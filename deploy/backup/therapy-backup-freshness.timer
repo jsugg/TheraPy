@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily TheraPy backup freshness check
+
+[Timer]
+OnCalendar=*-*-* 04:30:00 UTC
+Persistent=true
+Unit=therapy-backup-freshness.service
+
+[Install]
+WantedBy=timers.target
