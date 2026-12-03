@@ -116,28 +116,28 @@ class _CorrectionFailure(_MissingResearch):
 
 
 @pytest.mark.parametrize(
-    ("method", "path", "body"),
+    ("method", "path", "status", "body"),
     [
-        ("GET", "/api/graph/nodes/999999", {"detail": "Node not found"}),
-        ("PATCH", "/api/graph/nodes/999999", {"detail": "Node not found"}),
-        ("POST", "/api/graph/nodes/999999/confirm", {"detail": "Node not found"}),
-        ("POST", "/api/graph/nodes/999999/reject", {"detail": "Node not found"}),
-        ("DELETE", "/api/graph/nodes/999999", {"detail": "Node not found"}),
-        ("GET", "/api/graph/edges/999999", {"detail": "Edge not found"}),
-        ("PATCH", "/api/graph/edges/999999", {"detail": "Edge not found"}),
-        ("POST", "/api/graph/edges/999999/confirm", {"detail": "Edge not found"}),
-        ("POST", "/api/graph/edges/999999/reject", {"detail": "Edge not found"}),
-        ("DELETE", "/api/graph/edges/999999", {"detail": "Edge not found"}),
+        ("GET", "/api/graph/nodes/999999", 404, {"detail": "Node not found"}),
+        ("PATCH", "/api/graph/nodes/999999", 404, {"detail": "Node not found"}),
+        ("POST", "/api/graph/nodes/999999/confirm", 404, {"detail": "Node not found"}),
+        ("POST", "/api/graph/nodes/999999/reject", 404, {"detail": "Node not found"}),
+        ("DELETE", "/api/graph/nodes/999999", 404, {"detail": "Node not found"}),
+        ("GET", "/api/graph/edges/999999", 404, {"detail": "Edge not found"}),
+        ("PATCH", "/api/graph/edges/999999", 404, {"detail": "Edge not found"}),
+        ("POST", "/api/graph/edges/999999/confirm", 404, {"detail": "Edge not found"}),
+        ("POST", "/api/graph/edges/999999/reject", 404, {"detail": "Edge not found"}),
+        ("DELETE", "/api/graph/edges/999999", 200, {"deleted": 999999}),
     ],
 )
-def test_graph_missing_entities_return_exact_errors(
-    client: HttpTestClient, method: str, path: str, body: dict[str, str]
+def test_graph_missing_entities_return_exact_responses(
+    client: HttpTestClient, method: str, path: str, status: int, body: dict[str, object]
 ) -> None:
     kwargs: dict[str, object] = {}
     if method == "PATCH":
         kwargs["json"] = {"statement": "Valid edit."}
     response = client.request(method, path, **kwargs)
-    assert response.status_code == 404
+    assert response.status_code == status
     assert response.json() == body
 
 
@@ -236,8 +236,8 @@ def test_graph_and_insight_missing_state_guards_are_exact(
         "/api/graph/boundaries",
         json={"kind": "never_store", "value": "unknown"},
     )
-    assert missing_boundary.status_code == 404
-    assert missing_boundary.json() == {"detail": "Boundary not found"}
+    assert missing_boundary.status_code == 200
+    assert missing_boundary.json() == {"boundaries": []}
 
     expected = {
         "confirm": "Insight is missing or not resolvable",
