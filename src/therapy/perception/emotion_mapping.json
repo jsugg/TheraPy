@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "label_sets": {
+    "labels:c6e1e67f97b725a52c927353a3b7fbd079e9219b6efc92cc495c98c416f3b718": {
+      "angry": {
+        "hint": "angry",
+        "emotion": "angry",
+        "valence": null,
+        "arousal": null
+      },
+      "calm": {
+        "hint": "calm",
+        "emotion": "calm",
+        "valence": null,
+        "arousal": null
+      },
+      "disgust": {
+        "hint": "disgusted",
+        "emotion": "disgust",
+        "valence": null,
+        "arousal": null
+      },
+      "fearful": {
+        "hint": "fearful",
+        "emotion": "fearful",
+        "valence": null,
+        "arousal": null
+      },
+      "happy": {
+        "hint": "happy",
+        "emotion": "happy",
+        "valence": null,
+        "arousal": null
+      },
+      "neutral": {
+        "hint": "neutral",
+        "emotion": "neutral",
+        "valence": null,
+        "arousal": null
+      },
+      "sad": {
+        "hint": "sad",
+        "emotion": "sad",
+        "valence": null,
+        "arousal": null
+      },
+      "surprised": {
+        "hint": "surprised",
+        "emotion": "surprised",
+        "valence": null,
+        "arousal": null
+      }
+    }
+  }
+}
