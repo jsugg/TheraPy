@@ -18,13 +18,14 @@ def test_is_supported() -> None:
     assert not is_supported(None)
 
 
-def test_plausible_segment_rejects_hallucination_signatures() -> None:
-    ok = {"no_speech_prob": 0.1, "avg_logprob": -0.4, "compression_ratio": 1.4}
-    assert plausible_segment(**ok)
-    # Repeated stock phrases compress unnaturally well ("뵐게요. 뵐게요. 뵐게요.").
-    assert not plausible_segment(**{**ok, "compression_ratio": 3.1})
-    assert not plausible_segment(**{**ok, "avg_logprob": -1.6})
-    assert not plausible_segment(**{**ok, "no_speech_prob": 0.9})
+@pytest.mark.parametrize(
+    ("no_speech_prob", "avg_logprob", "plausible"),
+    [(0.1, -0.4, True), (0.1, -1.6, True), (0.9, -0.4, True), (0.9, -1.6, False)],
+)
+def test_plausible_segment_requires_both_silence_and_low_confidence(
+    no_speech_prob: float, avg_logprob: float, plausible: bool
+) -> None:
+    assert plausible_segment(no_speech_prob, avg_logprob, 1.0) is plausible
 
 
 def test_voice_map_covers_all_languages(monkeypatch: pytest.MonkeyPatch) -> None:

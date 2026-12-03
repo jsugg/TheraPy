@@ -637,12 +637,21 @@ def _load_boundary() -> _LoadWhisper:
     return cast(_LoadWhisper, value)
 
 
-def test_transcribe_utterance_filters_segments_and_preserves_language() -> None:
+@pytest.mark.parametrize(
+    ("opening_logprob", "expected"), [(-0.1, "Hola me llamo Ana"), (-4.0, "")]
+)
+def test_transcribe_utterance_keeps_or_rejects_whole_decode(
+    opening_logprob: float, expected: str
+) -> None:
     fake = _FakeWhisper(
         [
-            _Segment(" Hola "),
-            _Segment("discard", no_speech_prob=0.99, avg_logprob=-4.0),
-            _Segment(" mundo"),
+            _Segment(
+                " Hola ",
+                no_speech_prob=0.99,
+                avg_logprob=opening_logprob,
+                compression_ratio=3.1,
+            ),
+            _Segment("me llamo Ana", no_speech_prob=0.99, avg_logprob=-4.0),
         ],
         _TranscriptionInfo("es", 0.94),
     )
@@ -652,7 +661,7 @@ def test_transcribe_utterance_filters_segments_and_preserves_language() -> None:
         cast("WhisperModel", fake), audio, None, 0.6
     )
 
-    assert text == "Hola mundo"
+    assert text == expected
     assert language == "es"
     assert probability == 0.94
     assert fake.calls == [(None, False)]
