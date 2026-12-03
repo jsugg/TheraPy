@@ -4,13 +4,18 @@ import asyncio
 import json
 import os
 import sqlite3
+import tempfile
 from collections.abc import Generator, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal, cast
+from tempfile import SpooledTemporaryFile
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 if TYPE_CHECKING:
+    from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
     from therapy.acceptance import AcceptanceAgent
     from therapy.data import DataSovereignty
     from therapy.dialogue.outreach import ProactivityService
@@ -28,13 +33,14 @@ from fastapi import (
     Request,
     UploadFile,
 )
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette import formparsers
 
 from therapy import __version__
 from therapy.memory import MemoryStore
 from therapy.memory.store import RowDict, resume_window_secs
-from therapy.server import live
+from therapy.server import browser_headers, limits, live
 from therapy.server.protocol import session_state_message
 from therapy.server.schemas import (
     AcceptanceAgentTurn,
@@ -61,18 +67,34 @@ from therapy.voice.ports import VoiceGateway
 
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_OFFER_BODY_BYTES = 256 * 1024
+#: Any other `/api` body. The widest schema-valid one (a research block
+#: correction) is under a quarter of this.
+MAX_API_BODY_BYTES = 1024 * 1024
+_RESTORE_MAX_BYTES = 720 * 1024 * 1024
+_RESTORE_IDLE_DEADLINE_S = 30.0
+#: Room for the multipart framing around it, when counting the bytes arriving.
+_MULTIPART_FRAMING_BYTES = 64 * 1024
+#: Any other `/api` body that stops arriving this long is refused, freeing its
+#: spool and its in-flight slot.
+_BODY_IDLE_DEADLINE_S = 30.0
+_MAX_RESEARCH_UPLOADS = 2
+_RESEARCH_UPLOAD_PATH = "/api/research/ingest"
+_RESTORE_UPLOAD_PATH = "/api/data/restore"
 
 _voice_gateway: VoiceGateway | None = None
+_expensive_limits: limits.Limits | None = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _voice_gateway
+    global _voice_gateway, _expensive_limits
     from therapy.dialogue.outreach import ProactivityScheduler
     from therapy.observability import telemetry
     from therapy.observability.capture import start_capture
     from therapy.observability.config import ObservabilityConfig
     from therapy.observability.logging import emit_event
+
+    _expensive_limits = limits.load(os.environ)
 
     emit_event(
         "app.starting", component="server", operation="lifecycle",
@@ -108,6 +130,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        _expensive_limits = None
         # Shutdown order (plan O1.1): scheduler -> finalizers/gateway ->
         # journal/exporter flush (bounded) -> OTel. Never waits indefinitely.
         emit_event(
@@ -151,6 +174,138 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="TheraPy", version=__version__, lifespan=lifespan)
+
+
+def _api_body_limit(path: str) -> int:
+    if path == _RESTORE_UPLOAD_PATH:
+        return _RESTORE_MAX_BYTES + _MULTIPART_FRAMING_BYTES
+    if path == _RESEARCH_UPLOAD_PATH:
+        from therapy.knowledge.research_ingest import MAX_SOURCE_BYTES
+
+        return MAX_SOURCE_BYTES + _MULTIPART_FRAMING_BYTES
+    return MAX_API_BODY_BYTES
+
+
+_request_spools: ContextVar[list[SpooledTemporaryFile[bytes]] | None] = ContextVar(
+    "_request_spools", default=None
+)
+
+
+def _spool(*args: Any, **kwargs: Any) -> SpooledTemporaryFile[bytes]:
+    file: SpooledTemporaryFile[bytes] = tempfile.SpooledTemporaryFile(*args, **kwargs)
+    spools = _request_spools.get()
+    if spools is not None:
+        spools.append(file)
+    return file
+
+
+# Starlette closes a form's spooled files only on its own parse errors, so a
+# body refused, dropped or stalled part-way kept its spool until collected.
+formparsers.SpooledTemporaryFile = _spool  # type: ignore[misc]
+
+
+def _close_spools(spools: list[SpooledTemporaryFile[bytes]]) -> None:
+    for file in spools:
+        with suppress(OSError):
+            file.close()
+
+
+class _ApiBodyBoundMiddleware:
+    """Bound every `/api` body the application consumes, and free its spools.
+
+    A declared length past the limit is refused (413) before a byte is read. A
+    body with no length, or a false one, is refused the moment the bytes read
+    pass the limit, or once it stops arriving for `_BODY_IDLE_DEADLINE_S`
+    (408), so at most the limit is ever buffered or spooled. Every multipart
+    spool a request made is closed, and its disk freed, when its response
+    starts or the request ends.
+    """
+
+    def __init__(self, app: "ASGIApp") -> None:
+        self.app = app
+        self.research_uploads = 0
+
+    async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
+        path = str(scope.get("path", ""))
+        if scope["type"] != "http" or not path.startswith("/api"):
+            await self.app(scope, receive, send)
+            return
+        limit = _api_body_limit(path)
+        is_restore = path == _RESTORE_UPLOAD_PATH
+        for name, value in scope.get("headers", ()):
+            if name == b"content-length" and value.isdigit() and int(value) > limit:
+                detail = (
+                    "Restore snapshot is too large"
+                    if is_restore
+                    else "Request body is too large"
+                )
+                await JSONResponse({"detail": detail}, status_code=413)(
+                    scope, receive, send
+                )
+                return
+
+        is_research_upload = path == _RESEARCH_UPLOAD_PATH and scope["method"] == "POST"
+        if is_research_upload and self.research_uploads >= _MAX_RESEARCH_UPLOADS:
+            await JSONResponse(
+                {
+                    "detail": {
+                        "reason": "busy",
+                        "message": "The server is at its limit of work in progress.",
+                    }
+                },
+                status_code=503,
+                headers={"Retry-After": "5"},
+            )(scope, receive, send)
+            return
+        received = 0
+        complete = False
+
+        async def bounded_receive() -> "Message":
+            nonlocal received, complete
+            if complete:
+                return await receive()
+            deadline = _RESTORE_IDLE_DEADLINE_S if is_restore else _BODY_IDLE_DEADLINE_S
+            try:
+                async with asyncio.timeout(deadline):
+                    message = await receive()
+            except TimeoutError:
+                raise HTTPException(
+                    status_code=408, detail="Request body stopped arriving"
+                ) from None
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    detail = (
+                        "Restore snapshot is too large"
+                        if is_restore
+                        else "Request body is too large"
+                    )
+                    raise HTTPException(status_code=413, detail=detail)
+                complete = not message.get("more_body", False)
+            return message
+
+        spools: list[SpooledTemporaryFile[bytes]] = []
+
+        async def freeing_send(message: "Message") -> None:
+            if message["type"] == "http.response.start":
+                _close_spools(spools)
+            await send(message)
+
+        token = _request_spools.set(spools)
+        if is_research_upload:
+            self.research_uploads += 1
+        try:
+            await self.app(scope, bounded_receive, freeing_send)
+        finally:
+            _close_spools(spools)
+            _request_spools.reset(token)
+            if is_research_upload:
+                self.research_uploads -= 1
+
+
+app.add_middleware(limits.ExpensiveRouteGuard, limits=lambda: _expensive_limits)
+app.add_middleware(_ApiBodyBoundMiddleware)
+app.add_middleware(browser_headers.SecurityHeadersMiddleware)
 
 
 @lru_cache(maxsize=1)
@@ -940,7 +1095,7 @@ def research_documents() -> dict[str, object]:
     return {"documents": documents}
 
 
-@app.post("/api/research/ingest")
+@app.post(_RESEARCH_UPLOAD_PATH)
 async def research_ingest(
     file: Annotated[UploadFile, File(description="Owner-local research source")],
     source_title: Annotated[str | None, Form(max_length=300)] = None,
@@ -1145,14 +1300,25 @@ def export_owner_data() -> Response:
         )
 
 
-@app.post("/api/data/restore")
+def _restore_snapshot_from(payload: bytes) -> dict[str, int]:
+    """Decode and apply a validated owner-data JSON snapshot."""
+    decoded = json.loads(payload)
+    if not isinstance(decoded, dict):
+        raise ValueError("restore snapshot root must be an object")
+    raw_snapshot = cast(dict[object, object], decoded)
+    if not all(isinstance(key, str) for key in raw_snapshot):
+        raise ValueError("restore snapshot field names must be strings")
+    return _data().restore_snapshot(cast(dict[str, object], raw_snapshot))
+
+
+@app.post(_RESTORE_UPLOAD_PATH)
 async def restore_owner_data(
     file: Annotated[UploadFile, File(description="TheraPy owner-data JSON export")],
 ) -> dict[str, object]:
     """Validate completely and restore a prior owner snapshot with rollback."""
     with _audit("restore_owner_data", "data"):
         _assert_no_live_sessions()
-        maximum_upload = 720 * 1024 * 1024
+        maximum_upload = _RESTORE_MAX_BYTES
         payload = await file.read(maximum_upload + 1)
         await file.close()
         if len(payload) > maximum_upload:
@@ -1160,15 +1326,7 @@ async def restore_owner_data(
                 status_code=413, detail="Restore snapshot is too large"
             )
         try:
-            decoded = json.loads(payload)
-            if not isinstance(decoded, dict):
-                raise ValueError("restore snapshot root must be an object")
-            raw_snapshot = cast(dict[object, object], decoded)
-            if not all(isinstance(key, str) for key in raw_snapshot):
-                raise ValueError("restore snapshot field names must be strings")
-            result = _data().restore_snapshot(
-                cast(dict[str, object], raw_snapshot)
-            )
+            result = _restore_snapshot_from(payload)
         except (json.JSONDecodeError, ValueError, sqlite3.IntegrityError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"restored": result}

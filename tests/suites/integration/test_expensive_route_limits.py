@@ -1,0 +1,408 @@
+"""Per-client rate and server-wide in-flight bounds on the anonymous expensive routes."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Iterator, MutableMapping
+from typing import TYPE_CHECKING, Any, cast
+
+import pytest
+from fastapi import HTTPException, Request
+
+from therapy.voice.contracts import (
+    SessionTarget,
+    VoiceUnavailable,
+    WebRTCAnswer,
+    WebRTCOffer,
+)
+
+if TYPE_CHECKING:
+    from fastapi.testclient import TestClient
+
+type HttpTestClient = TestClient
+
+_TURN = json.dumps({"text": "hola"}).encode()
+_OFFER = json.dumps({"sdp": "offer-sdp", "type": "offer"}).encode()
+
+Reply = tuple[int, dict[str, str], bytes]
+
+
+async def _call(
+    path: str,
+    body: bytes = _TURN,
+    *,
+    peer: str = "203.0.113.5",
+    forwarded: tuple[str, ...] = (),
+    method: str = "POST",
+) -> Reply:
+    from therapy.server import app as app_mod
+
+    path, _, query = path.partition("?")
+    status = 0
+    headers: dict[str, str] = {}
+    chunks: list[bytes] = []
+    sent = False
+
+    async def receive() -> dict[str, object]:
+        nonlocal sent
+        if sent:
+            await asyncio.Event().wait()
+        sent = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        nonlocal status
+        if message["type"] == "http.response.start":
+            status = int(message["status"])
+            headers.update(
+                (k.decode().lower(), v.decode()) for k, v in message["headers"]
+            )
+        elif message["type"] == "http.response.body":
+            chunks.append(message.get("body", b""))
+
+    raw_headers = [
+        (b"host", b"testserver"),
+        (b"content-type", b"application/json"),
+        (b"content-length", str(len(body)).encode()),
+        *((b"x-forwarded-for", value.encode()) for value in forwarded),
+    ]
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": query.encode(),
+        "headers": raw_headers,
+        "client": (peer, 50000),
+        "server": ("testserver", 80),
+        "state": {},
+    }
+    await app_mod.app(scope, receive, send)
+    return status, headers, b"".join(chunks)
+
+
+def _run(
+    client: HttpTestClient, path: str, body: bytes = _TURN, **kwargs: Any
+) -> Reply:
+    portal = client.portal
+    assert portal is not None
+
+    async def once() -> Reply:
+        return await _call(path, body, **kwargs)
+
+    return portal.call(once)
+
+
+class _Turns:
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+        self.gate: asyncio.Event | None = None
+
+    async def turn(self, text: str, *_args: object, **_kwargs: object) -> object:
+        self.texts.append(text)
+        if self.gate is not None:
+            await self.gate.wait()
+        raise KeyError("no such session")
+
+
+@pytest.fixture
+def limits(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    return monkeypatch
+
+
+@pytest.fixture
+def served(
+    limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> Iterator[tuple[HttpTestClient, _Turns]]:
+    """The app, started after the test's own limits are in its environment."""
+    from therapy.server import app as app_mod
+
+    del limits
+    turns = _Turns()
+
+    async def probe_turn(request: Request) -> dict[str, object]:
+        payload = await request.json()
+        try:
+            await turns.turn(str(payload["text"]))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {}
+
+    app_mod.app.add_api_route("/api/turn", probe_turn, methods=["POST"])
+    routes = app_mod.app.router.routes
+    routes.insert(0, routes.pop())
+    try:
+        client = cast("HttpTestClient", request.getfixturevalue("client"))
+        yield client, turns
+    finally:
+        routes.pop(0)
+
+
+def _limit(monkeypatch: pytest.MonkeyPatch, **settings: str) -> None:
+    for name, value in settings.items():
+        monkeypatch.setenv(f"THERAPY_{name.upper()}", value)
+
+
+def test_a_client_past_its_turn_rate_is_told_when_to_come_back(
+    limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    _limit(limits, rate_turn="2/600")
+    client, turns = request.getfixturevalue("served")
+
+    replies = [_run(client, "/api/turn") for _ in range(3)]
+
+    assert [status for status, _, _ in replies] == [404, 404, 429]
+    assert int(replies[2][1]["retry-after"]) >= 1
+    assert turns.texts == ["hola", "hola"]
+
+
+def test_each_client_address_has_its_own_bucket(
+    limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    _limit(limits, rate_turn="1/600")
+    client, _ = request.getfixturevalue("served")
+
+    first = _run(client, "/api/turn", peer="203.0.113.5")[0]
+    again = _run(client, "/api/turn", peer="203.0.113.5")[0]
+    other = _run(client, "/api/turn", peer="203.0.113.6")[0]
+
+    assert (first, again, other) == (404, 429, 404)
+
+
+def test_a_forwarded_header_from_a_peer_that_is_not_the_proxy_is_ignored(
+    limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    _limit(limits, rate_turn="1/600")
+    client, _ = request.getfixturevalue("served")
+
+    first = _run(client, "/api/turn", forwarded=("198.51.100.1",))[0]
+    spoofed = _run(client, "/api/turn", forwarded=("198.51.100.2",))[0]
+
+    assert (first, spoofed) == (404, 429)
+
+
+def test_through_the_proxy_each_forwarded_client_has_its_own_bucket(
+    limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    _limit(limits, rate_turn="1/600")
+    client, _ = request.getfixturevalue("served")
+
+    first = _run(client, "/api/turn", peer="127.0.0.1", forwarded=("198.51.100.1",))
+    again = _run(client, "/api/turn", peer="127.0.0.1", forwarded=("198.51.100.1",))
+    other = _run(client, "/api/turn", peer="127.0.0.1", forwarded=("198.51.100.2",))
+
+    assert (first[0], again[0], other[0]) == (404, 429, 404)
+
+
+def test_through_the_proxy_only_the_hop_it_appended_names_the_client(
+    limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    _limit(limits, rate_turn="1/600")
+    client, _ = request.getfixturevalue("served")
+
+    first = _run(
+        client, "/api/turn", peer="127.0.0.1", forwarded=("1.1.1.1, 198.51.100.7",)
+    )[0]
+    new_spoof = _run(
+        client, "/api/turn", peer="127.0.0.1", forwarded=("8.8.8.8, 198.51.100.7",)
+    )[0]
+    split_lines = _run(
+        client,
+        "/api/turn",
+        peer="127.0.0.1",
+        forwarded=("9.9.9.9", "198.51.100.7"),
+    )[0]
+
+    assert (first, new_spoof, split_lines) == (404, 429, 429)
+
+
+def test_a_proxied_request_without_a_usable_hop_is_keyed_on_the_proxy(
+    limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    _limit(limits, rate_turn="1/600")
+    client, _ = request.getfixturevalue("served")
+
+    first = _run(client, "/api/turn", peer="127.0.0.1")[0]
+    garbled = _run(client, "/api/turn", peer="127.0.0.1", forwarded=("not-an-ip",))[0]
+
+    assert (first, garbled) == (404, 429)
+
+
+def test_one_ipv6_host_is_one_client_across_its_whole_prefix(
+    limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    _limit(limits, rate_turn="1/600")
+    client, _ = request.getfixturevalue("served")
+
+    first = _run(client, "/api/turn", peer="2001:db8:1:2::1")[0]
+    rotated = _run(client, "/api/turn", peer="2001:db8:1:2:ffff::9")[0]
+    neighbour = _run(client, "/api/turn", peer="2001:db8:1:3::1")[0]
+
+    assert (first, rotated, neighbour) == (404, 429, 404)
+
+
+def test_cheap_routes_are_not_rate_bound(
+    limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    _limit(limits, rate_turn="1/600", rate_offer="1/600")
+    client, _ = request.getfixturevalue("served")
+
+    statuses = {_run(client, "/api/sessions", b"", method="GET")[0] for _ in range(5)}
+
+    assert statuses == {200}
+
+
+class _HeldGateway:
+    def __init__(self) -> None:
+        self.calls: list[SessionTarget] = []
+        self.gate = asyncio.Event()
+
+    async def negotiate(
+        self,
+        offer: WebRTCOffer,
+        target: SessionTarget,
+    ) -> WebRTCAnswer:
+        self.calls.append(target)
+        await self.gate.wait()
+        return WebRTCAnswer(
+            sdp="answer-sdp", type="answer", pc_id=f"peer-{len(self.calls)}"
+        )
+
+    async def close(self) -> None:
+        return None
+
+
+def test_past_the_ceiling_a_new_offer_is_refused_and_connecting_ones_are_untouched(
+    limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    from therapy.server import app as app_mod
+
+    _limit(limits, inflight_offer="2")
+    client, _ = request.getfixturevalue("served")
+    gateway = _HeldGateway()
+    app_mod.app.dependency_overrides[app_mod.get_voice_gateway] = lambda: gateway
+    try:
+
+        async def scenario() -> tuple[Reply, list[Reply], Reply, int]:
+            held = [
+                asyncio.create_task(
+                    _call("/api/offer?new_session=1", _OFFER, peer=f"203.0.113.{n}")
+                )
+                for n in (1, 2)
+            ]
+            while len(gateway.calls) < 2:
+                await asyncio.sleep(0)
+            try:
+                async with asyncio.timeout(5):
+                    refused = await _call(
+                        "/api/offer?new_session=1", _OFFER, peer="203.0.113.3"
+                    )
+            finally:
+                reached = len(gateway.calls)
+                gateway.gate.set()
+            answered = list(await asyncio.gather(*held))
+            after = await _call("/api/offer?new_session=1", _OFFER, peer="203.0.113.3")
+            return refused, answered, after, reached
+
+        portal = client.portal
+        assert portal is not None
+        refused, answered, after, reached = portal.call(scenario)
+    finally:
+        app_mod.app.dependency_overrides.clear()
+
+    assert refused[0] == 503
+    assert json.loads(refused[2])["detail"]["reason"] == "busy"
+    assert "retry-after" in refused[1]
+    assert reached == 2
+    assert [status for status, _, _ in answered] == [200, 200]
+    assert after[0] == 200
+
+
+def test_past_the_ceiling_a_new_text_turn_is_refused_until_one_finishes(
+    limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    _limit(limits, inflight_turn="1")
+    client, turns = request.getfixturevalue("served")
+    turns.gate = asyncio.Event()
+
+    async def scenario() -> tuple[int, int, int]:
+        assert turns.gate is not None
+        held = asyncio.create_task(_call("/api/turn", peer="203.0.113.1"))
+        while not turns.texts:
+            await asyncio.sleep(0)
+        try:
+            async with asyncio.timeout(5):
+                refused = (await _call("/api/turn", peer="203.0.113.2"))[0]
+        finally:
+            turns.gate.set()
+        finished = (await held)[0]
+        after = (await _call("/api/turn", peer="203.0.113.2"))[0]
+        return refused, finished, after
+
+    portal = client.portal
+    assert portal is not None
+
+    assert portal.call(scenario) == (503, 404, 404)
+    assert turns.texts == ["hola", "hola"]
+
+
+def test_a_failed_turn_gives_its_place_back(
+    limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    _limit(limits, inflight_turn="1")
+    client, _ = request.getfixturevalue("served")
+
+    statuses = [_run(client, "/api/turn")[0] for _ in range(3)]
+
+    assert statuses == [404, 404, 404]
+
+
+def test_two_devices_behind_one_address_retrying_through_a_restart_never_meet_the_offer_rate(
+    limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    from therapy.server import app as app_mod
+    from therapy.server import limits as limits_mod
+
+    class _UnavailableGateway:
+        async def negotiate(
+            self, offer: WebRTCOffer, target: SessionTarget
+        ) -> WebRTCAnswer:
+            del offer, target
+            raise VoiceUnavailable("warming")
+
+        async def close(self) -> None:
+            return None
+
+    now = [1000.0]
+    limits.setattr(limits_mod, "_clock", lambda: now[0])
+    client, _ = request.getfixturevalue("served")
+    app_mod.app.dependency_overrides[app_mod.get_voice_gateway] = _UnavailableGateway
+    try:
+        statuses: set[int] = set()
+        for _ in range(90):
+            for _device in range(2):
+                status, _, _ = _run(client, "/api/offer", _OFFER)
+                statuses.add(status)
+            now[0] += 1.0
+    finally:
+        app_mod.app.dependency_overrides.clear()
+
+    assert statuses == {503}
+
+
+@pytest.mark.parametrize(
+    "setting", ["rate_turn=abc", "rate_offer=5", "inflight_turn=0"]
+)
+def test_a_malformed_limit_fails_startup(
+    limits: pytest.MonkeyPatch, request: pytest.FixtureRequest, setting: str
+) -> None:
+    name, value = setting.split("=")
+    _limit(limits, **{name: value})
+
+    with pytest.raises(ValueError, match=f"THERAPY_{name.upper()}"):
+        request.getfixturevalue("client")
