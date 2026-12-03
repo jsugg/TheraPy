@@ -30,6 +30,7 @@ from therapy.knowledge.research_ingest import (
     validate_input,
 )
 from therapy.knowledge.schema import migrate_database
+from therapy.knowledge.user_model import UserModel
 from therapy.server.data_marker import confined_data_path, confined_sqlite_path
 
 CHUNK_POLICY_VERSION = "research-blocks-v2-800"
@@ -158,6 +159,11 @@ class SearchResult(TypedDict):
     heading: str | None
     score: float
     citation: str
+
+
+class ReadingSuggestion(SearchResult):
+    pattern_id: int
+    pattern_statement: str
 
 
 def _utc_now() -> str:
@@ -723,6 +729,8 @@ class ResearchKB:
         k: int,
         *,
         threshold: float,
+        all_results: bool = False,
+        pattern: tuple[int, str] | None = None,
     ) -> list[SearchResult]:
         if not text.strip() or len(text) > 2_000:
             raise ValueError("query must be 1-2000 characters")
@@ -735,9 +743,22 @@ class ResearchKB:
         self._ensure_current_index()
         metadata = self.embedder.metadata
         with _research_stage("embed"):
-            query_vector = np.asarray(self.embedder.embed_query(text), dtype=np.float32)
-            if query_vector.shape != (metadata.dimension,):
-                raise RuntimeError("embedding backend returned invalid query dimension")
+            with self._connect() as connection:
+                with connection:
+                    if pattern is not None:
+                        connection.execute("BEGIN IMMEDIATE")
+                        boundaries = self._reading_boundaries(connection)
+                        if not self._current_pattern(
+                            connection, pattern[0], pattern[1], boundaries
+                        ):
+                            return []
+                    query_vector = np.asarray(
+                        self.embedder.embed_query(text), dtype=np.float32
+                    )
+                    if query_vector.shape != (metadata.dimension,):
+                        raise RuntimeError(
+                            "embedding backend returned invalid query dimension"
+                        )
         with _research_stage("index"):
             with self._connect() as connection:
                 rows = connection.execute(
@@ -800,7 +821,7 @@ class ResearchKB:
                         str(row["anchor"]),
                     ),
                 )
-                for score, row in scored[:k]
+                for score, row in (scored if all_results else scored[:k])
             ]
             _record_metric("therapy_research_query_results", len(results), {})
             if results:
@@ -808,6 +829,125 @@ class ResearchKB:
                     "therapy_research_query_top_score", results[0]["score"], {}
                 )
             return results
+
+    @staticmethod
+    def _reading_boundaries(connection: sqlite3.Connection) -> list[str]:
+        return [
+            str(row["value"]).casefold()
+            for row in connection.execute(
+                "SELECT value FROM boundaries WHERE kind = 'never_initiate'"
+            )
+        ]
+
+    @staticmethod
+    def _current_pattern(
+        connection: sqlite3.Connection,
+        pattern_id: int,
+        statement: str,
+        boundaries: list[str],
+    ) -> bool:
+        row = connection.execute(
+            "SELECT statement FROM nodes WHERE id = ? AND type = 'pattern' "
+            "AND status = 'confirmed' AND never_initiate = 0",
+            (pattern_id,),
+        ).fetchone()
+        return (
+            row is not None
+            and str(row["statement"]) == statement
+            and not any(topic in statement.casefold() for topic in boundaries)
+        )
+
+    @staticmethod
+    def _blocked_reading(reading: SearchResult, boundaries: list[str]) -> bool:
+        text = "\n".join(
+            reading[key] for key in ("text", "source_title", "source_ref", "citation")
+        ).casefold()
+        return any(topic in text for topic in boundaries)
+
+    @staticmethod
+    def current_readings(
+        connection: sqlite3.Connection, readings: list[ReadingSuggestion]
+    ) -> list[ReadingSuggestion]:
+        """Resolve reading authority and passages in the caller's write transaction."""
+        boundaries = ResearchKB._reading_boundaries(connection)
+        current: list[ReadingSuggestion] = []
+        for reading in readings:
+            if not ResearchKB._current_pattern(
+                connection,
+                reading["pattern_id"],
+                reading["pattern_statement"],
+                boundaries,
+            ):
+                continue
+            row = connection.execute(
+                """
+                SELECT d.source_title, d.source_ref, b.text, b.page, b.heading
+                FROM research_documents AS d
+                JOIN research_blocks AS b ON b.doc_id = d.id
+                WHERE d.id = ? AND d.corpus_state = 'active'
+                  AND b.anchor = ? AND b.needs_review = 0
+                """,
+                (reading["document_id"], reading["anchor"]),
+            ).fetchone()
+            if row is None or reading["text"] not in _split_chunk(str(row["text"])):
+                continue
+            resolved = reading.copy()
+            resolved["source_title"] = str(row["source_title"])
+            resolved["source_ref"] = str(row["source_ref"])
+            resolved["page"] = int(row["page"]) if row["page"] is not None else None
+            resolved["heading"] = (
+                str(row["heading"]) if row["heading"] is not None else None
+            )
+            resolved["citation"] = _citation(
+                resolved["source_title"],
+                resolved["page"],
+                resolved["heading"],
+                resolved["anchor"],
+            )
+            if not ResearchKB._blocked_reading(resolved, boundaries):
+                current.append(resolved)
+        return current
+
+    def suggest_readings(self, model: UserModel) -> list[ReadingSuggestion]:
+        """Match confirmed, outreach-safe patterns to at most three sources."""
+        patterns = model.nodes(type_="pattern", status="confirmed")
+        if not patterns or not self.documents():
+            return []
+        by_document: dict[int, ReadingSuggestion] = {}
+        for pattern in patterns:
+            with self._connect() as connection:
+                boundaries = self._reading_boundaries(connection)
+                if not self._current_pattern(
+                    connection, pattern["id"], pattern["statement"], boundaries
+                ):
+                    continue
+            results = self._query(
+                pattern["statement"][:2_000],
+                k=20,
+                threshold=DEFAULT_RELEVANCE_THRESHOLD,
+                all_results=True,
+                pattern=(pattern["id"], pattern["statement"]),
+            )
+            with self._connect() as connection:
+                boundaries = self._reading_boundaries(connection)
+                if not self._current_pattern(
+                    connection, pattern["id"], pattern["statement"], boundaries
+                ):
+                    continue
+            for result in results:
+                if self._blocked_reading(result, boundaries):
+                    continue
+                previous = by_document.get(result["document_id"])
+                if previous is None or result["score"] > previous["score"]:
+                    by_document[result["document_id"]] = ReadingSuggestion(
+                        **result,
+                        pattern_id=pattern["id"],
+                        pattern_statement=pattern["statement"],
+                    )
+        return sorted(
+            by_document.values(),
+            key=lambda result: (-result["score"], result["document_id"]),
+        )[:3]
 
     def ground(self, topic: str) -> str | None:
         """Return one labeled untrusted passage for silent technique grounding."""
