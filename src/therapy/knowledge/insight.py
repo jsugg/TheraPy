@@ -207,15 +207,21 @@ class InsightService:
                 "source_states": [item["source_state"] for item in evidence],
             }
             now = _utc_now()
+            table = "nodes" if kind == "node" else "edges"
             with self._connect() as connection:
                 with connection:
                     cursor = connection.execute(
-                        """
+                        f"""
                         INSERT OR IGNORE INTO pending_insights (
                             id, claim_kind, claim_id, proposal_event_id,
                             statement_snapshot, evidence_snapshot_json,
                             proposed_at, state, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+                        )
+                        SELECT ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?
+                        WHERE EXISTS (
+                            SELECT 1 FROM {table}
+                            WHERE id = ? AND status = 'proposed' AND statement = ?
+                        )
                         """,
                         (
                             uuid4().hex,
@@ -227,6 +233,8 @@ class InsightService:
                             event["created_at"],
                             now,
                             now,
+                            claim_id,
+                            claim["statement"],
                         ),
                     )
                     inserted = cursor.rowcount > 0

@@ -348,6 +348,69 @@ def test_session_deletion_sanitizes_quotes_or_removes_derived_claims(
     assert model.get_node(removed) is None
 
 
+def test_session_deletion_removing_a_claim_removes_its_vector_and_cascaded_insights(
+    tmp_path: Path,
+) -> None:
+    model = UserModel(tmp_path)
+    kept = model.add_user_statement("pattern", "Walks daily.")
+    removed: int | None = None
+    edge: int | None = None
+    for index in range(3):
+        removed = model.upsert_node(
+            "pattern",
+            "Fears the Faro clinic.",
+            session_id=f"gone-{index}",
+            evidence_key=f"gone-{index}",
+        )
+        assert kept is not None
+        assert removed is not None
+        edge = model.upsert_edge(
+            kept,
+            removed,
+            "triggers",
+            statement="Walking past the Faro clinic raises fear.",
+            session_id=f"kept-{index}",
+            evidence_key=f"kept-{index}",
+        )
+    assert removed is not None
+    assert edge is not None
+    assert model.propose_edge(edge)
+    assert InsightService(model).sync_proposals() == 1
+    with sqlite3.connect(tmp_path / "therapy.db") as connection:
+        connection.execute(
+            """
+            INSERT INTO semantic_embeddings (
+                entity_kind, entity_id, model_name, model_revision,
+                dimension, content_hash, vector, indexed_at
+            ) VALUES ('node', ?, 'test', 'v1', 1, 'hash', ?, 'now')
+            """,
+            (str(removed), b"\x00\x00\x00\x00"),
+        )
+
+    for index in range(3):
+        model.delete_session_evidence(f"gone-{index}", remove_derived=True)
+
+    assert model.get_node(removed) is None
+    assert model.get_edge(edge) is None
+    with sqlite3.connect(tmp_path / "therapy.db") as connection:
+        assert (
+            connection.execute(
+                "SELECT 1 FROM semantic_embeddings "
+                "WHERE entity_kind = 'node' AND entity_id = ?",
+                (str(removed),),
+            ).fetchone()
+            is None
+        )
+        assert (
+            connection.execute(
+                "SELECT statement_snapshot FROM pending_insights "
+                "WHERE claim_kind = 'edge' AND claim_id = ?",
+                (edge,),
+            ).fetchall()
+            == []
+        )
+
+
 def test_context_allows_never_initiate_only_when_user_raises_topic(
     tmp_path: Path,
 ) -> None:

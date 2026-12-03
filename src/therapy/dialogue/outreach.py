@@ -19,6 +19,8 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from therapy.dialogue.proactive import CHANNELS, CHECK_IN, GREETING, PUSH
+from therapy.knowledge import outreach_quotes
+from therapy.knowledge.outreach_quotes import ClaimKind, Quote
 from therapy.knowledge.schema import migrate_database
 from therapy.knowledge.user_model import UserModel
 from therapy.observability.logging import emit_event
@@ -546,20 +548,25 @@ class ProactivityService:
             rows = connection.execute(query, params).fetchall()
         return [self._job(row) for row in rows]
 
-    def _pending_statements(self, boundaries: list[str]) -> list[str]:
+    def _pending_statements(self, boundaries: list[str]) -> list[Quote]:
         from therapy.knowledge.insight import InsightService
 
         InsightService(self.model).sync_proposals()
         with self._connect() as connection:
             rows = connection.execute(
                 """
-                SELECT statement_snapshot FROM pending_insights
+                SELECT id, claim_kind, claim_id, statement_snapshot FROM pending_insights
                 WHERE state IN ('queued','delivered','snoozed')
                 ORDER BY proposed_at LIMIT 10
                 """
             ).fetchall()
         return [
-            str(row["statement_snapshot"])
+            Quote(
+                str(row["id"]),
+                cast(ClaimKind, row["claim_kind"]),
+                int(row["claim_id"]),
+                str(row["statement_snapshot"]),
+            )
             for row in rows
             if not _matches(str(row["statement_snapshot"]), boundaries)
         ][:5]
@@ -651,42 +658,73 @@ class ProactivityService:
     def _local_message(self, job: OutreachJob, message: str) -> None:
         with self._connect() as connection:
             with connection:
-                connection.execute(
-                    """
-                    INSERT OR IGNORE INTO in_app_messages (
-                        id, job_id, channel, message, state, created_at
-                    ) VALUES (?, ?, ?, ?, 'queued', ?)
-                    """,
-                    (uuid4().hex, job["id"], job["channel"], message, _iso(_utc_now())),
-                )
+                self._insert_message(connection, job, message)
 
-    def _digest(self, job: OutreachJob, statements: list[str], now: datetime) -> None:
+    @staticmethod
+    def _insert_message(
+        connection: sqlite3.Connection, job: OutreachJob, message: str
+    ) -> str | None:
+        message_id = uuid4().hex
+        cursor = connection.execute(
+            """
+            INSERT OR IGNORE INTO in_app_messages (
+                id, job_id, channel, message, state, created_at
+            ) VALUES (?, ?, ?, ?, 'queued', ?)
+            """,
+            (message_id, job["id"], job["channel"], message, _iso(_utc_now())),
+        )
+        return message_id if cursor.rowcount == 1 else None
+
+    def _greeting(self, job: OutreachJob, pending: list[Quote]) -> bool:
+        # A delete takes the write lock before it reads what to remove, so
+        # re-checking under this lock sees either the claim or its absence,
+        # never a greeting written back after the delete scrubbed it.
+        with self._connect() as connection:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                due = outreach_quotes.still_due(connection, pending)
+                if not due:
+                    return False
+                message_id = self._insert_message(
+                    connection, job, outreach_quotes.render_greeting(due[0].statement)
+                )
+                if message_id is not None:
+                    outreach_quotes.record(connection, due[:1], message_id=message_id)
+        return True
+
+    def _digest(self, job: OutreachJob, pending: list[Quote], now: datetime) -> bool:
         period_end = now.date()
         period = str(job["payload"].get("period", ""))
         days = 1 if period.count("-") == 2 else 7
         period_start = period_end - timedelta(days=days)
-        lines = ["Reflection digest"] + [f"• {statement}" for statement in statements]
-        content = "\n".join(lines)
         with self._connect() as connection:
             with connection:
-                connection.execute(
+                connection.execute("BEGIN IMMEDIATE")
+                due = outreach_quotes.still_due(connection, pending)
+                if not due:
+                    return False
+                digest_id = uuid4().hex
+                cursor = connection.execute(
                     """
                     INSERT OR IGNORE INTO digests (
                         id, job_id, period_start, period_end, content, state, created_at
                     ) VALUES (?, ?, ?, ?, ?, 'unread', ?)
                     """,
                     (
-                        uuid4().hex,
+                        digest_id,
                         job["id"],
                         period_start.isoformat(),
                         period_end.isoformat(),
-                        content,
+                        outreach_quotes.render_digest(quote.statement for quote in due),
                         _iso(now),
                     ),
                 )
-        self._local_message(
-            job, "A written reflection digest is ready when you want it."
-        )
+                if cursor.rowcount == 1:
+                    outreach_quotes.record(connection, due, digest_id=digest_id)
+                self._insert_message(
+                    connection, job, "A written reflection digest is ready when you want it."
+                )
+        return True
 
     def _deliver_content(
         self, job: OutreachJob, boundaries: list[str], now: datetime
@@ -697,12 +735,8 @@ class ProactivityService:
                 return {"suppressed": "nothing_due"}
             return {"push_subscriptions": self._send_push()}
         if job["channel"] == GREETING:
-            if not statements:
+            if not statements or not self._greeting(job, statements):
                 return {"suppressed": "nothing_due"}
-            self._local_message(
-                job,
-                f"One observation is waiting for your take: {statements[0]}",
-            )
             return {"in_app": 1}
         if job["channel"] == CHECK_IN:
             message = (
@@ -712,9 +746,8 @@ class ProactivityService:
             )
             self._local_message(job, message)
             return {"in_app": 1}
-        if not statements:
+        if not statements or not self._digest(job, statements, now):
             return {"suppressed": "nothing_due"}
-        self._digest(job, statements, now)
         push_settings = self.channel_settings(PUSH)
         push_sent = 0
         push_quiet, _ = _quiet(push_settings, now)

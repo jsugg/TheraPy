@@ -11,13 +11,14 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, NotRequired, Protocol, TypedDict, cast
 from uuid import uuid4
 
+from therapy.knowledge import outreach_quotes
 from therapy.knowledge.schema import (
     CLAIM_STATUSES,
     EDGE_TYPES,
@@ -383,6 +384,7 @@ class UserModel:
         try:
             with self._connect() as connection:
                 with connection:
+                    connection.execute("BEGIN IMMEDIATE")
                     connection.execute(
                         """
                         INSERT INTO boundaries (kind, value, created_at)
@@ -502,6 +504,16 @@ class UserModel:
                     "edge",
                     self._edge_base_signature(connection, src, dst, type_),
                 )
+        outreach_quotes.scrub(
+            connection,
+            [
+                *(("node", node_id) for node_id in node_ids),
+                *(("edge", edge_id) for edge_id in edge_ids),
+            ],
+            self._claim_texts(connection, "node", node_ids)
+            | self._claim_texts(connection, "edge", edge_ids),
+            containing=lambda text: pattern in text.casefold(),
+        )
         if node_ids:
             placeholders = ",".join("?" for _ in node_ids)
             connection.execute(
@@ -583,6 +595,30 @@ class UserModel:
             "summaries_removed": summaries_removed,
             "research_documents_removed": research_removed,
         }
+
+    @staticmethod
+    def _claim_texts(
+        connection: sqlite3.Connection, kind: ClaimKind, claim_ids: Iterable[int]
+    ) -> set[str]:
+        """Statements of claims about to be removed, as outreach may have copied them."""
+        table = "nodes" if kind == "node" else "edges"
+        texts: set[str] = set()
+        for claim_id in claim_ids:
+            texts.update(
+                str(row[0])
+                for row in connection.execute(
+                    f"SELECT statement FROM {table} WHERE id = ?", (claim_id,)
+                )
+            )
+            texts.update(
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT statement_snapshot FROM pending_insights "
+                    "WHERE claim_kind = ? AND claim_id = ?",
+                    (kind, claim_id),
+                )
+            )
+        return {text for text in texts if text.strip()}
 
     @staticmethod
     def _table_exists(connection: sqlite3.Connection, table: str) -> bool:
@@ -1893,11 +1929,17 @@ class UserModel:
         """Delete edge and write endpoint-stable keyed tombstone."""
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 row = connection.execute(
                     "SELECT * FROM edges WHERE id = ?", (edge_id,)
                 ).fetchone()
                 if row is None:
                     return False
+                outreach_quotes.scrub(
+                    connection,
+                    [("edge", edge_id)],
+                    self._claim_texts(connection, "edge", [edge_id]),
+                )
                 self._tombstone(
                     connection,
                     "edge",
@@ -1950,6 +1992,7 @@ class UserModel:
         """Delete node/incident edges and write privacy-safe tombstones."""
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 row = connection.execute(
                     "SELECT * FROM nodes WHERE id = ?", (node_id,)
                 ).fetchone()
@@ -1958,6 +2001,13 @@ class UserModel:
                 incident = connection.execute(
                     "SELECT * FROM edges WHERE src = ? OR dst = ?", (node_id, node_id)
                 ).fetchall()
+                incident_ids = [int(edge["id"]) for edge in incident]
+                outreach_quotes.scrub(
+                    connection,
+                    [("node", node_id), *(("edge", item) for item in incident_ids)],
+                    self._claim_texts(connection, "node", [node_id])
+                    | self._claim_texts(connection, "edge", incident_ids),
+                )
                 for edge in incident:
                     self._tombstone(
                         connection,
@@ -2380,6 +2430,7 @@ class UserModel:
         affected: set[tuple[ClaimKind, int]] = set()
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 rows = connection.execute(
                     """
                     SELECT id, claim_kind, claim_id FROM claim_evidence
@@ -2412,6 +2463,8 @@ class UserModel:
                         )
                 removed_claims = 0
                 revalidation = 0
+                removed_texts: set[str] = set()
+                removed_ids: list[tuple[ClaimKind, int]] = []
                 for kind, claim_id in affected:
                     table = "nodes" if kind == "node" else "edges"
                     self._refresh_counts(connection, kind, claim_id)
@@ -2422,6 +2475,31 @@ class UserModel:
                         continue
                     remaining = int(claim["n_occurrences"])
                     if remove_derived and remaining == 0:
+                        removed_texts |= self._claim_texts(connection, kind, [claim_id])
+                        removed_ids.append((kind, claim_id))
+                        if kind == "node":
+                            incident = [
+                                int(edge[0])
+                                for edge in connection.execute(
+                                    "SELECT id FROM edges WHERE src = ? OR dst = ?",
+                                    (claim_id, claim_id),
+                                )
+                            ]
+                            removed_texts |= self._claim_texts(
+                                connection, "edge", incident
+                            )
+                            removed_ids.extend(("edge", item) for item in incident)
+                            for edge_id in incident:
+                                connection.execute(
+                                    "DELETE FROM pending_insights "
+                                    "WHERE claim_kind = 'edge' AND claim_id = ?",
+                                    (edge_id,),
+                                )
+                            connection.execute(
+                                "DELETE FROM semantic_embeddings "
+                                "WHERE entity_kind = 'node' AND entity_id = ?",
+                                (str(claim_id),),
+                            )
                         connection.execute(
                             "DELETE FROM pending_insights "
                             "WHERE claim_kind = ? AND claim_id = ?",
@@ -2449,6 +2527,8 @@ class UserModel:
                             session_id=session_id,
                         )
                         revalidation += 1
+                if removed_ids:
+                    outreach_quotes.scrub(connection, removed_ids, removed_texts)
                 connection.execute(
                     "DELETE FROM observation_inbox WHERE session_id = ?", (session_id,)
                 )

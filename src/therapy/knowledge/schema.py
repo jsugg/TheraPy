@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import cast
 from uuid import uuid4
 
+from therapy.knowledge import outreach_quotes
+
 SCHEMA_COMPONENT = "knowledge"
 SCHEMA_VERSION = 3
 TOMBSTONE_KEY_FILE = "tombstone.key"
@@ -1104,6 +1106,7 @@ def migrate_database(db_path: Path) -> Path | None:
                     {"outcome": "success"},
                 )
                 current = migration.version
+            outreach_quotes.ensure_table(connection)
             record_metric(
                 "therapy_schema_version", current, {"component": "knowledge"}
             )
