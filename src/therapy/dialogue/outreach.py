@@ -19,6 +19,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from therapy.dialogue.proactive import CHANNELS, CHECK_IN, GREETING, PUSH
+from therapy.knowledge.research import ReadingSuggestion, ResearchKB
 from therapy.knowledge.schema import migrate_database
 from therapy.knowledge.user_model import UserModel
 from therapy.observability.logging import emit_event
@@ -660,15 +661,33 @@ class ProactivityService:
                     (uuid4().hex, job["id"], job["channel"], message, _iso(_utc_now())),
                 )
 
-    def _digest(self, job: OutreachJob, statements: list[str], now: datetime) -> None:
+    def _digest(
+        self,
+        job: OutreachJob,
+        statements: list[str],
+        now: datetime,
+        readings: list[ReadingSuggestion],
+    ) -> bool:
         period_end = now.date()
         period = str(job["payload"].get("period", ""))
         days = 1 if period.count("-") == 2 else 7
         period_start = period_end - timedelta(days=days)
-        lines = ["Reflection digest"] + [f"• {statement}" for statement in statements]
-        content = "\n".join(lines)
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                readings = ResearchKB.current_readings(connection, readings)
+                if not statements and not readings:
+                    return False
+                lines = ["Reflection digest"] + [
+                    f"• {statement}" for statement in statements
+                ]
+                if readings:
+                    lines += ["", "Suggested reading"]
+                    lines += [
+                        f"• {reading['citation']}, {reading['source_ref']}"
+                        for reading in readings
+                    ]
+                content = "\n".join(lines)
                 connection.execute(
                     """
                     INSERT OR IGNORE INTO digests (
@@ -687,6 +706,7 @@ class ProactivityService:
         self._local_message(
             job, "A written reflection digest is ready when you want it."
         )
+        return True
 
     def _deliver_content(
         self, job: OutreachJob, boundaries: list[str], now: datetime
@@ -712,9 +732,23 @@ class ProactivityService:
             )
             self._local_message(job, message)
             return {"in_app": 1}
-        if not statements:
+        readings: list[ReadingSuggestion] = []
+        if str(job["payload"].get("period", "")).count("-") != 2:
+            try:
+                readings = ResearchKB(self.data_dir).suggest_readings(self.model)
+            except Exception as exc:
+                emit_event(
+                    "proactivity.readings_failed",
+                    severity=logging.WARNING,
+                    component="proactivity",
+                    operation="digest",
+                    outcome="error",
+                    error_type=type(exc).__name__,
+                )
+        if not statements and not readings:
             return {"suppressed": "nothing_due"}
-        self._digest(job, statements, now)
+        if not self._digest(job, statements, now, readings):
+            return {"suppressed": "nothing_due"}
         push_settings = self.channel_settings(PUSH)
         push_sent = 0
         push_quiet, _ = _quiet(push_settings, now)
