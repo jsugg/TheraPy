@@ -1,0 +1,50 @@
+[Unit]
+Description=Memory-only TheraPy restore drill
+OnFailure=therapy-backup-alert.service
+
+[Service]
+Type=exec
+User=therapy-backup
+Group=therapy-backup
+RootDirectory=/var/lib/therapy-backup/jail
+MountAPIVFS=yes
+DevicePolicy=closed
+TemporaryFileSystem=/dev:ro,noswap,size=4M
+BindPaths=/dev/null /dev/zero /dev/random /dev/urandom
+ProtectProc=invisible
+BindReadOnlyPaths=/usr /opt/therapy-backup /etc/therapy-backup
+# Installer binds the chosen ciphertext directory read-only at /ciphertext.
+TemporaryFileSystem=/run/therapy-backup:rw,noswap,size=512M,mode=0700,uid=READER_UID,gid=READER_GID
+Environment=THERAPY_BACKUP_RUNTIME=/run/therapy-backup
+Environment=TMPDIR=/run/therapy-backup
+Environment=SQLITE_TMPDIR=/run/therapy-backup
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=LD_PRELOAD=/opt/therapy-backup/current/memory-guard.so
+WorkingDirectory=/opt/therapy-backup/current
+ExecStart=/opt/therapy-backup/current/.venv/bin/python -I /opt/therapy-backup/current/scripts/backup_nightly.py drill-worker --run /ciphertext
+StandardInput=socket
+StandardOutput=inherit
+StandardError=journal
+MemoryMax=1G
+MemorySwapMax=0
+LimitCORE=0
+LimitMEMLOCK=64K
+RuntimeMaxSec=15min
+TimeoutStopSec=10s
+KillMode=control-group
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/run/therapy-backup
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ReadOnlyPaths=/tmp /var/tmp
+InaccessiblePaths=-/dev/shm
+SystemCallFilter=~@mount @debug open_by_handle_at name_to_handle_at
+SystemCallErrorNumber=EPERM
+RestrictNamespaces=yes

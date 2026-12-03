@@ -1,0 +1,13 @@
+[Unit]
+Description=Owner terminal connection for TheraPy restore drill
+
+[Socket]
+ListenStream=/run/therapy-backup-drill.socket
+SocketUser=juan
+SocketMode=0600
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
