@@ -11,6 +11,11 @@ from typing import cast
 
 from therapy.data import DataSovereignty
 from therapy.knowledge.research import ResearchKB
+from therapy.server.data_marker import (
+    DataVolumeRefused,
+    confine_to_data_dir,
+    require_data_marker,
+)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -64,11 +69,16 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         if args.command == "export":
-            payload = DataSovereignty().export_json()
-            if args.output is None:
+            data_dir = Path(os.environ.get("THERAPY_DATA_DIR", "data"))
+            require_data_marker(data_dir)
+            output: Path | None = args.output
+            if output is not None:
+                output = confine_to_data_dir(output)
+            payload = DataSovereignty(data_dir).export_json()
+            if output is None:
                 sys.stdout.buffer.write(payload)
             else:
-                _private_write(args.output, payload)
+                _private_write(output, payload)
             return 0
         if args.command == "restore":
             if not args.yes:
@@ -129,6 +139,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("research document not found")
             _print_json({"deleted": args.document_id})
             return 0
+    except DataVolumeRefused as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
         print(f"error: {type(exc).__name__}", file=sys.stderr)
         return 1
