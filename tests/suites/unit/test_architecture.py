@@ -254,3 +254,13 @@ def test_raw_audio_can_only_reach_local_stt_or_owner_storage(repo_root: Path) ->
     assert not violations, "Raw audio crossed an unowned boundary:\n" + "\n".join(
         violations
     )
+
+
+def test_pipecat_does_not_import_the_server(repo_root: Path) -> None:
+    violations = [
+        f"{path.relative_to(repo_root)}:{line} imports {module}"
+        for path in sorted((repo_root / PIPECAT_ROOT).rglob("*.py"))
+        for line, module in _imports(path)
+        if _module_matches(module, ("therapy.server",))
+    ]
+    assert not violations, "\n".join(violations)

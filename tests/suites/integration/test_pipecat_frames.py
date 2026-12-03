@@ -77,7 +77,7 @@ from therapy.integrations.pipecat.pipeline import (  # noqa: E402
     tts_settings_for,
     vad_params,
 )
-from therapy.server.protocol import presence_message  # noqa: E402
+from therapy.voice.protocol import presence_message  # noqa: E402
 
 DOWN = FrameDirection.DOWNSTREAM
 
