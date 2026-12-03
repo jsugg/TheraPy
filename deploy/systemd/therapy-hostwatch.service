@@ -1,0 +1,44 @@
+[Unit]
+Description=TheraPy host health supervisor
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=therapy
+Group=therapy
+WorkingDirectory=/opt/therapy
+Environment=DOCKER_HOST=unix:///run/therapy-docker/docker.sock
+Environment=DOCKER_CONFIG=/etc/therapy/docker
+Environment=HOSTWATCH_URL=http://127.0.0.1:8000/health
+Environment=HOSTWATCH_STATE_FILE=/var/lib/therapy-hostwatch/state.json
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/therapy/.venv/bin/python /opt/therapy/scripts/hostwatch.py --provider rootless-docker --notify none
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=15s
+MemoryMax=128M
+TasksMax=32
+UMask=0077
+StateDirectory=therapy-hostwatch
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/therapy-hostwatch
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
