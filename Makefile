@@ -14,6 +14,7 @@
 
 COMPOSE := docker compose
 SVC     := therapy
+OBS_LOKI := http://127.0.0.1:3000/api/datasources/proxy/uid/loki
 EXEC    := $(COMPOSE) exec -T $(SVC)
 RUN     := $(EXEC) uv run
 VENV    := .venv/bin
@@ -137,3 +138,13 @@ obs-dashboards: ## Regenerate the six Grafana dashboards deterministically
 .PHONY: obs-fixtures
 obs-fixtures: ## Regenerate golden interaction fixtures + canaries
 	$(VENV)/python scripts/observability/gen_interaction_fixtures.py
+
+.PHONY: obs-turn-wait
+obs-turn-wait: ## Where each message's wait went, by stage, read from Loki and checked against its count (ARGS="--since 2026-11-01 --by day")
+	@python3 scripts/observability/turn_wait.py --loki $(OBS_LOKI) $(ARGS)
+
+.PHONY: obs-disk-guard
+obs-disk-guard: ## lgtm stack size and host free space; the guard exits 1 stack over, 2 unreadable or partial, 3 host low, and Make then exits 2 (ARGS="--max-stack-gib 10 --min-host-free-gib 10")
+	@reading=$$($(COMPOSE) exec -T lgtm sh -c 'du -sk /data/*; status=$$?; df -Pk /data || exit; exit $$status' 2>/dev/null) \
+		|| { echo "obs-disk-guard: measuring inside lgtm failed (exit $$?); no reading." >&2; exit 2; }; \
+		printf '%s\n' "$$reading" | python3 scripts/observability/disk_guard.py $(ARGS)

@@ -1,0 +1,15 @@
+# Overlay for the live stack: Loki keeps 35 days of records, then the
+# compactor deletes them. Kept out of compose.yaml so that file stays the one
+# every end-to-end tree carries. Not to be enabled without a procedure
+# rehearsed on the server that runs the stack: the first retention pass runs
+# when lgtm starts and makes every older record unqueryable at once. Size is
+# watched by scripts/observability/disk_guard.py; Loki has no size cap of its
+# own.
+services:
+  lgtm:
+    environment:
+      LOKI_EXTRA_ARGS: >-
+        -compactor.retention-enabled=true
+        -compactor.delete-request-store=filesystem
+        -compactor.working-directory=/data/loki/compactor
+        -store.retention=840h
