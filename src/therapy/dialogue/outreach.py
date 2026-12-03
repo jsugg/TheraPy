@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import time as time_module
 from collections.abc import Callable, Generator, Mapping
@@ -265,7 +266,14 @@ class WebPushSender:
     def __init__(self, keys: VapidKeys) -> None:
         self.keys = keys
 
-    def __call__(self, subscription: dict[str, object], payload: str) -> None:
+    def __call__(
+        self,
+        subscription: dict[str, object],
+        payload: str,
+        *,
+        urgency: str = "normal",
+        topic: str | None = None,
+    ) -> None:
         """Send one minimal encrypted notification with a bounded timeout."""
         from pywebpush import webpush
 
@@ -287,6 +295,11 @@ class WebPushSender:
             "endpoint": endpoint,
             "keys": {"auth": auth, "p256dh": p256dh},
         }
+        headers = {"Urgency": urgency}
+        if topic is not None:
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,32}", topic) is None:
+                raise ValueError("push topic must be 1-32 URL-safe characters")
+            headers["Topic"] = topic
         self.keys.ensure()
         try:
             response = webpush(
@@ -300,6 +313,7 @@ class WebPushSender:
                 },
                 ttl=3_600,
                 timeout=10,
+                headers=headers,
             )
         except Exception as exc:
             status_code = getattr(getattr(exc, "response", None), "status_code", None)
