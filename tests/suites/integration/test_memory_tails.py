@@ -264,6 +264,7 @@ def test_llm_summarizer_and_factory_delegate_with_configuration(
                 "provider": "ollama",
                 "model": "local-test",
                 "base_url": "http://ollama.test/v1",
+                "max_tokens": 200,
                 "operation": InteractionOperation.SUMMARY,
             },
         )
