@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import os
 import sqlite3
 import tempfile
@@ -80,14 +81,31 @@ _BODY_IDLE_DEADLINE_S = 30.0
 _MAX_RESEARCH_UPLOADS = 2
 _RESEARCH_UPLOAD_PATH = "/api/research/ingest"
 _RESTORE_UPLOAD_PATH = "/api/data/restore"
+_UPLOAD_DEADLINE_SETTINGS = {
+    _RESEARCH_UPLOAD_PATH: ("THERAPY_RESEARCH_UPLOAD_DEADLINE_S", 450.0),
+    _RESTORE_UPLOAD_PATH: ("THERAPY_RESTORE_UPLOAD_DEADLINE_S", 12_600.0),
+}
+_upload_deadlines = {
+    path: default for path, (_, default) in _UPLOAD_DEADLINE_SETTINGS.items()
+}
 
 _voice_gateway: VoiceGateway | None = None
 _expensive_limits: limits.Limits | None = None
 
 
+def _upload_deadline_seconds(name: str, default: float) -> float:
+    try:
+        seconds = float(os.environ.get(name, default))
+    except ValueError:
+        seconds = math.nan
+    if not 0 < seconds < math.inf:
+        raise ValueError(f"{name} must be a positive, finite number of seconds")
+    return seconds
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _voice_gateway, _expensive_limits
+    global _voice_gateway, _expensive_limits, _upload_deadlines
     from therapy.dialogue.outreach import ProactivityScheduler
     from therapy.observability import telemetry
     from therapy.observability.capture import start_capture
@@ -95,6 +113,10 @@ async def lifespan(app: FastAPI):
     from therapy.observability.logging import emit_event
 
     _expensive_limits = limits.load(os.environ)
+    _upload_deadlines = {
+        path: _upload_deadline_seconds(name, default)
+        for path, (name, default) in _UPLOAD_DEADLINE_SETTINGS.items()
+    }
 
     emit_event(
         "app.starting", component="server", operation="lifecycle",
@@ -218,7 +240,8 @@ class _ApiBodyBoundMiddleware:
     pass the limit, or once it stops arriving for `_BODY_IDLE_DEADLINE_S`
     (408), so at most the limit is ever buffered or spooled. Every multipart
     spool a request made is closed, and its disk freed, when its response
-    starts or the request ends.
+    starts or the request ends. Research and restore uploads also have a
+    deadline for receiving the entire body.
     """
 
     def __init__(self, app: "ASGIApp") -> None:
@@ -231,6 +254,7 @@ class _ApiBodyBoundMiddleware:
             await self.app(scope, receive, send)
             return
         limit = _api_body_limit(path)
+        is_post = scope["method"] == "POST"
         is_restore = path == _RESTORE_UPLOAD_PATH
         for name, value in scope.get("headers", ()):
             if name == b"content-length" and value.isdigit() and int(value) > limit:
@@ -244,7 +268,7 @@ class _ApiBodyBoundMiddleware:
                 )
                 return
 
-        is_research_upload = path == _RESEARCH_UPLOAD_PATH and scope["method"] == "POST"
+        is_research_upload = is_post and path == _RESEARCH_UPLOAD_PATH
         if is_research_upload and self.research_uploads >= _MAX_RESEARCH_UPLOADS:
             await JSONResponse(
                 {
@@ -259,19 +283,30 @@ class _ApiBodyBoundMiddleware:
             return
         received = 0
         complete = False
+        deadline = asyncio.timeout(_upload_deadlines.get(path) if is_post else None)
+        deadline_detail = (
+            "Restore upload deadline exceeded"
+            if is_restore
+            else "Research upload deadline exceeded"
+        )
 
         async def bounded_receive() -> "Message":
             nonlocal received, complete
             if complete:
                 return await receive()
-            deadline = _RESTORE_IDLE_DEADLINE_S if is_restore else _BODY_IDLE_DEADLINE_S
+            idle_deadline = (
+                _RESTORE_IDLE_DEADLINE_S if is_restore else _BODY_IDLE_DEADLINE_S
+            )
             try:
-                async with asyncio.timeout(deadline):
+                async with asyncio.timeout(idle_deadline):
                     message = await receive()
             except TimeoutError:
                 raise HTTPException(
                     status_code=408, detail="Request body stopped arriving"
                 ) from None
+            cutoff = deadline.when()
+            if cutoff is not None and asyncio.get_running_loop().time() >= cutoff:
+                raise HTTPException(status_code=408, detail=deadline_detail)
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
                 if received > limit:
@@ -282,12 +317,16 @@ class _ApiBodyBoundMiddleware:
                     )
                     raise HTTPException(status_code=413, detail=detail)
                 complete = not message.get("more_body", False)
+                if complete and cutoff is not None:
+                    deadline.reschedule(None)
             return message
 
         spools: list[SpooledTemporaryFile[bytes]] = []
 
         async def freeing_send(message: "Message") -> None:
             if message["type"] == "http.response.start":
+                if deadline.when() is not None:
+                    deadline.reschedule(None)
                 _close_spools(spools)
             await send(message)
 
@@ -295,12 +334,21 @@ class _ApiBodyBoundMiddleware:
         if is_research_upload:
             self.research_uploads += 1
         try:
-            await self.app(scope, bounded_receive, freeing_send)
+            async with deadline:
+                await self.app(scope, bounded_receive, freeing_send)
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+        else:
+            return
         finally:
             _close_spools(spools)
             _request_spools.reset(token)
             if is_research_upload:
                 self.research_uploads -= 1
+        await JSONResponse({"detail": deadline_detail}, status_code=408)(
+            scope, receive, send
+        )
 
 
 app.add_middleware(limits.ExpensiveRouteGuard, limits=lambda: _expensive_limits)

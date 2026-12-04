@@ -71,6 +71,7 @@ def _drive(
     ending: str = "eof",
     method: str = "POST",
     spools: _Spools | None = None,
+    chunk_delay_s: float = 0,
 ) -> _Arrival:
     """Run one request through the app's ASGI callable, counting every read.
 
@@ -93,6 +94,8 @@ def _drive(
         reads += 1
         piece = next(remaining, None)
         if piece is not None:
+            if chunk_delay_s:
+                await asyncio.sleep(chunk_delay_s)
             pulled += len(piece)
             return {"type": "http.request", "body": piece, "more_body": True}
         if ending == "stall":
@@ -409,10 +412,18 @@ def test_every_json_route_shares_the_bound(
 class _Research:
     def __init__(self) -> None:
         self.received: list[int] = []
+        self.accept_uploads = False
 
-    def ingest_bytes(self, payload: bytes, *_args: object, **_kwargs: object) -> object:
+    def ingest_bytes(
+        self, payload: bytes, *_args: object, **_kwargs: object
+    ) -> dict[str, str]:
         self.received.append(len(payload))
-        raise ValueError("not a source")
+        if not self.accept_uploads:
+            raise ValueError("not a source")
+        return {"document_id": "test-source"}
+
+    def document(self, document_id: str) -> dict[str, str]:
+        return {"id": document_id}
 
 
 @pytest.fixture
@@ -735,6 +746,101 @@ def test_a_restore_upload_whose_sender_goes_away_leaves_no_spool_or_freeze(
     assert spools.open_descriptors() == []
     assert list(spools.directory.iterdir()) == []
     assert _restore(client, b" " * _MIB).status == 200
+
+
+@dataclass
+class _DeadlineUpload:
+    path: str
+    detail: str
+    received: list[int]
+
+    def send(
+        self, client: HttpTestClient, spools: _Spools, *, slow: bool
+    ) -> _Arrival:
+        payload = b"{}" + b" " * (_RESTORE_SCALED_CAP - 2)
+        body, boundary = _multipart(payload)
+        prefix = 3 * _MIB // 2
+        pieces = (body[:prefix], body[prefix:-_CHUNK], body[-_CHUNK:])
+        return _drive(
+            client,
+            self.path,
+            {"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            pieces if slow else _chunks(body),
+            spools=spools,
+            chunk_delay_s=0.5 if slow else 0,
+        )
+
+
+@pytest.fixture(params=["research", "restore"])
+def deadline_upload(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    research: _Research,
+    restores: list[int],
+) -> _DeadlineUpload:
+    from therapy.server import app as app_mod
+
+    monkeypatch.setenv("THERAPY_RESEARCH_UPLOAD_DEADLINE_S", "1.25")
+    monkeypatch.setenv("THERAPY_RESTORE_UPLOAD_DEADLINE_S", "1.25")
+    monkeypatch.setenv("THERAPY_INFLIGHT_RESEARCH", "1")
+    monkeypatch.setattr(app_mod, "_MAX_RESEARCH_UPLOADS", 1)
+    monkeypatch.setattr(app_mod, "_BODY_IDLE_DEADLINE_S", 3.0)
+    monkeypatch.setattr(app_mod, "_RESTORE_IDLE_DEADLINE_S", 3.0)
+    research.accept_uploads = True
+    if request.param == "research":
+        return _DeadlineUpload(
+            "/api/research/ingest", "Research upload deadline exceeded", research.received
+        )
+    return _DeadlineUpload(
+        "/api/data/restore", "Restore upload deadline exceeded", restores
+    )
+
+
+def test_an_upload_deadline_refuses_the_body_and_releases_resources(
+    deadline_upload: _DeadlineUpload, client: HttpTestClient, spools: _Spools
+) -> None:
+    expired = deadline_upload.send(client, spools, slow=True)
+
+    assert expired.status == 408
+    assert json.loads(expired.body) == {"detail": deadline_upload.detail}
+    assert deadline_upload.received == []
+    assert spools.files
+    assert expired.open_at_response == expired.open_at_end == 0
+    assert all(file.closed for file in spools.files)
+    assert spools.open_descriptors() == []
+    assert list(spools.directory.iterdir()) == []
+
+    retry = deadline_upload.send(client, spools, slow=False)
+    assert retry.status == 200
+    assert deadline_upload.received == [_RESTORE_SCALED_CAP]
+
+
+def test_the_same_large_upload_succeeds_within_the_deadline(
+    deadline_upload: _DeadlineUpload, client: HttpTestClient, spools: _Spools
+) -> None:
+    within_deadline = deadline_upload.send(client, spools, slow=False)
+    beyond_deadline = deadline_upload.send(client, spools, slow=True)
+
+    assert within_deadline.status == 200
+    assert beyond_deadline.status == 408
+    assert deadline_upload.received == [_RESTORE_SCALED_CAP]
+
+
+@pytest.mark.parametrize(
+    "name", ["THERAPY_RESEARCH_UPLOAD_DEADLINE_S", "THERAPY_RESTORE_UPLOAD_DEADLINE_S"]
+)
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "invalid"])
+def test_an_invalid_upload_deadline_fails_startup(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from therapy.server import app as app_mod
+
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=f"{name} must be a positive, finite number"):
+        with TestClient(app_mod.app):
+            pytest.fail("invalid upload deadline allowed startup")
 
 
 class _MemoryTransport(asyncio.Transport):
