@@ -13,9 +13,9 @@ The mental model to hold the whole time:
 
 > **build → observe → capture evidence → replay → evaluate → ship**
 
-Everything below serves that loop. For product scope and configuration reference see
-[`../README.md`](../README.md); for the design contract and the numbered requirements
-(SPEC §…) referenced throughout the code see [`SPEC.md`](SPEC.md).
+Everything below serves that loop. See [`../README.md`](../README.md) for product scope
+and configuration. The numbered requirements cited in the code as SPEC §…
+come from the internal specification.
 
 ---
 
@@ -438,6 +438,6 @@ Each item maps to a real command — don't eyeball it:
 ## 12. Where to go next
 
 - [`../README.md`](../README.md) — product overview, configuration, crisis-contact setup, WebRTC/PWA notes
-- [`SPEC.md`](SPEC.md) — the design contract and the numbered requirements (SPEC §…) the code cites
+- The internal specification contains the design contract and numbered requirements (SPEC §…) the code cites.
 - `.env.example` — every environment knob, commented
 - `make help` — the authoritative, live list of developer commands

@@ -14,7 +14,7 @@ Conveniences that live here so individual tests stay lean:
 
 3. **Isolated storage + a ready TestClient.** The ``data_dir`` fixture redirects
    ``THERAPY_DATA_DIR`` at a throwaway temp dir — enforcing the "never touch the
-   real /data" invariant centrally (docs/SPEC.md Hardening 7-9) — and ``client``
+   real /data" invariant centrally (internal specification, Hardening 7-9) — and ``client``
    hands back a FastAPI TestClient with the app's cached singletons reset around
    each test. Any test hitting the app must go through ``client`` so the reset
    is centralized (no module-level TestClient that leaks state or storage).

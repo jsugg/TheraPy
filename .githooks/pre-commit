@@ -27,7 +27,7 @@ fi
 
 # 2) Data-safety: never commit personal audio / DBs / secrets, even when a
 #    .gitignore rule is bypassed with 'git add -f'. Mirrors the .gitignore
-#    patterns (docs/SPEC.md Hardening 7-9) as a committing-time backstop.
+#    patterns (internal specification, Hardening 7-9) as a committing-time backstop.
 # TEMPORARILY RELAXED (owner, 2026-07-17): wav/ogg/webm removed so the voice-e2e
 # lane can commit small SYNTHETIC audio fixtures (.local/voice-e2e-lane-spec.md
 # D-1). Personal recordings remain forbidden by policy — the (^|/)data/ block
