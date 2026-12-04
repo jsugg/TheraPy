@@ -66,6 +66,7 @@ def main() -> int:
         "therapy.server.app:app",
         host=os.environ.get("THERAPY_HOST", "0.0.0.0"),
         port=int(os.environ.get("THERAPY_PORT", "8000")),
+        proxy_headers=False,
         access_log=False,
         log_config=None,
     )

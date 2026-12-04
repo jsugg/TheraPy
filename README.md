@@ -121,6 +121,42 @@ tailscale serve --bg 8000       # https://<machine>.<tailnet>.ts.net → :8000
 Then install Tailscale on the phone, sign into the same tailnet, and open
 the `https://…ts.net` URL — secure context, so the mic works.
 
+**Reverse-proxy deployments**
+
+The server launcher (`python -m therapy.server`) leaves client IP forwarding to
+TheraPy's rate guard. On netcup, both public Caddy and owner-only Tailscale Serve
+reach the app from `172.18.0.1`. The default `THERAPY_TRUSTED_PROXIES=172.18.0.1/32`
+trusts that exact peer and uses the last address the proxy supplies in
+`X-Forwarded-For`. For another deployment, set the actual app-facing proxy IP
+or set `THERAPY_TRUSTED_PROXIES=` for direct-only serving. When launching Uvicorn
+manually, pass `--no-proxy-headers`.
+
+Caddy's public listener must reject `/api/data` and `/api/data/*`. Keep those
+routes on the owner-only path. Each ingress must overwrite incoming
+`X-Forwarded-For` or append the actual client IP as its last hop, and set
+`X-Forwarded-Proto` from its own connection. Stream request bodies to TheraPy
+so its upload deadlines apply during receipt. Serve HSTS at the TLS edge.
+
+Caddy strips the upstream `Connection: close` header. Enable
+`enable_full_duplex` in the Caddy listener's `servers` options so HTTP/1
+can receive an early response while the client is still uploading. In the
+app's `reverse_proxy` block, set the upstream `Expect: 100-continue` wait
+and close the downstream HTTP/1 connection on a 408.
+
+```caddyfile
+transport http {
+    expect_continue_timeout 2s
+}
+@upload_timeout status 408
+handle_response @upload_timeout {
+    header Connection close
+    copy_response
+}
+```
+
+Caddy can emit its own interim 100 before a final 413. TheraPy rejects an
+oversized declaration before reading the body.
+
 **Phone voice path (TURN):** the pipeline runs inside Docker and only
 advertises container-internal WebRTC candidates, which a phone can never
 reach — so the compose stack ships a `turn` relay (coturn) and the PWA
