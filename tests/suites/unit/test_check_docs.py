@@ -511,3 +511,53 @@ def test_cli_accepts_github_heading_slugs_explicit_anchors_and_source_lines(docs
     result = _run_cli(docs_repo)
 
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("space", ["&nbsp;", "\u00a0"], ids=["entity", "literal"])
+@pytest.mark.parametrize(("fragment", "exit_code"), [("voice-mode", 0), ("voicemode", 1)])
+def test_cli_nonbreaking_space_in_heading(
+    docs_repo: Path, space: str, fragment: str, exit_code: int,
+) -> None:
+    _track_doc(docs_repo, "guide.md", f"## Voice{space}mode\n\n[Jump](#{fragment})\n")
+
+    result = _run_cli(docs_repo)
+
+    assert result.returncode == exit_code, result.stdout + result.stderr
+    if exit_code:
+        assert f"guide.md:3: link `#{fragment}` anchor does not exist" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("html", "line"),
+    [
+        ('<a href="missing.md">Guide</a>', 3),
+        ('See <a href="missing.md">Guide</a>.', 3),
+        ('<div>\n<img src="missing.md" alt="Guide">\n</div>', 4),
+        ('This is on the first line.\n<img\n src="missing.md" alt="Guide">', 4),
+    ],
+    ids=["block-link", "inline-link", "block-image", "inline-image"],
+)
+def test_cli_reports_broken_html_destinations(docs_repo: Path, html: str, line: int) -> None:
+    _track_doc(docs_repo, "guide.md", f"Intro.\n\n{html}\n")
+
+    result = _run_cli(docs_repo)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"guide.md:{line}: link `missing.md` does not exist" in result.stdout
+
+
+def test_cli_accepts_valid_html_destinations(docs_repo: Path) -> None:
+    _track_doc(docs_repo, "target.md", "# Voice mode\n")
+    _track_doc(
+        docs_repo, "guide.md",
+        '<div>\n<a href="target.md#voice-mode">Guide</a>\n</div>\n\n'
+        'See <img src="https://example.com/logo.png" alt="Logo">.\n\n'
+        '<!-- <a href="missing.md">Comment</a> -->\n\n'
+        "```html\n"
+        '<a href="missing.md">Example</a>\n'
+        "```\n",
+    )
+
+    result = _run_cli(docs_repo)
+
+    assert result.returncode == 0, result.stdout + result.stderr

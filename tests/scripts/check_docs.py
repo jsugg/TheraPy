@@ -36,7 +36,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from markdown_it import MarkdownIt
-from markdown_it.rules_inline import StateInline, image, link
+from markdown_it.rules_inline import StateInline, html_inline, image, link
 from markdown_it.token import Token
 from regex import sub as unicode_sub
 
@@ -253,17 +253,24 @@ def _with_source_line(
 MARKDOWN = _MarkdownParser("commonmark").enable(("table", "strikethrough"))
 MARKDOWN.inline.ruler.at("link", _with_source_line(link, "link_open"))
 MARKDOWN.inline.ruler.at("image", _with_source_line(image, "image"))
+MARKDOWN.inline.ruler.at("html_inline", _with_source_line(html_inline, "html_inline"))
 
 
-class _ExplicitAnchors(HTMLParser):
+class _HTMLReferences(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.anchors: set[str] = set()
+        self.links: list[tuple[int, str]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        destination = {"a": "href", "img": "src"}.get(tag)
         for attribute, value in attrs:
-            if value and (attribute == "id" or (tag == "a" and attribute == "name")):
+            if not value:
+                continue
+            if attribute == "id" or (tag == "a" and attribute == "name"):
                 self.anchors.add(value)
+            if attribute == destination:
+                self.links.append((self.getpos()[0], value))
 
 
 def _heading_text(tokens: list[Token]) -> str:
@@ -281,10 +288,10 @@ def _heading_text(tokens: list[Token]) -> str:
 def _markdown_anchors(tokens: list[Token]) -> set[str]:
     headings: set[str] = set()
     duplicates: dict[str, int] = {}
-    explicit = _ExplicitAnchors()
+    explicit = _HTMLReferences()
     for index, token in enumerate(tokens):
         if token.type == "heading_open":
-            label = _heading_text(tokens[index + 1].children or [])
+            label = _heading_text(tokens[index + 1].children or []).replace("\N{NO-BREAK SPACE}", " ")
             base = unicode_sub(SLUG_PUNCTUATION, "", label.lower()).replace(" ", "-")
             slug = base
             while slug in headings:
@@ -299,19 +306,32 @@ def _markdown_anchors(tokens: list[Token]) -> set[str]:
     return headings | explicit.anchors
 
 
+def _html_links(content: str, line_offset: int) -> Iterator[tuple[int, str]]:
+    html = _HTMLReferences()
+    html.feed(content)
+    for line, target in html.links:
+        yield line_offset + line, target
+
+
 def _markdown_links(tokens: list[Token]) -> Iterator[tuple[int, str]]:
     attributes = {"link_open": "href", "image": "src"}
     for block in tokens:
         if block.map is None:
             continue
+        if block.type == "html_block":
+            yield from _html_links(block.content, block.map[0])
         for token in block.children or []:
+            offset = token.meta.get("line_offset")
+            if not isinstance(offset, int):
+                continue
+            line_offset = block.map[0] + offset
+            if token.type == "html_inline":
+                yield from _html_links(token.content, line_offset)
+                continue
             attribute = attributes.get(token.type)
             target = token.attrGet(attribute) if attribute else None
-            if not isinstance(target, str):
-                continue
-            offset = token.meta.get("line_offset")
-            if isinstance(offset, int):
-                yield block.map[0] + offset + 1, target
+            if isinstance(target, str):
+                yield line_offset + 1, target
 
 
 def check_markdown_links(
