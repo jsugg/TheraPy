@@ -141,14 +141,14 @@ Caddy strips the upstream `Connection: close` header. Enable
 `enable_full_duplex` in the Caddy listener's `servers` options so HTTP/1
 can receive an early response while the client is still uploading. In the
 app's `reverse_proxy` block, set the upstream `Expect: 100-continue` wait
-and close the downstream HTTP/1 connection on a 408.
+and close the downstream HTTP/1 connection on a 408 or 413.
 
 ```caddyfile
 transport http {
     expect_continue_timeout 2s
 }
-@upload_timeout status 408
-handle_response @upload_timeout {
+@upload_cut status 408 413
+handle_response @upload_cut {
     header Connection close
     copy_response
 }

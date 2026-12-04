@@ -347,7 +347,9 @@ class _ApiBodyBoundMiddleware:
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
                 if received > limit:
-                    raise HTTPException(status_code=413, detail=size_detail)
+                    raise HTTPException(
+                        status_code=413, detail=size_detail, headers=timeout_headers()
+                    )
                 if complete and cutoff is not None:
                     deadline.reschedule(None)
             return message
