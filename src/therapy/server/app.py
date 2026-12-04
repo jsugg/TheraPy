@@ -35,6 +35,7 @@ from therapy import __version__
 from therapy.memory import MemoryStore
 from therapy.memory.store import RowDict, resume_window_secs
 from therapy.server import live
+from therapy.server.data_marker import require_data_marker
 from therapy.server.protocol import session_state_message
 from therapy.server.schemas import (
     AcceptanceAgentTurn,
@@ -68,6 +69,8 @@ _voice_gateway: VoiceGateway | None = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _voice_gateway
+    require_data_marker(Path(os.environ.get("THERAPY_DATA_DIR", "data")))
+
     from therapy.dialogue.outreach import ProactivityScheduler
     from therapy.observability import telemetry
     from therapy.observability.capture import start_capture
