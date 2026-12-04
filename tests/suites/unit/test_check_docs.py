@@ -513,12 +513,25 @@ def test_cli_accepts_github_heading_slugs_explicit_anchors_and_source_lines(docs
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("space", ["&nbsp;", "\u00a0"], ids=["entity", "literal"])
-@pytest.mark.parametrize(("fragment", "exit_code"), [("voice-mode", 0), ("voicemode", 1)])
-def test_cli_nonbreaking_space_in_heading(
-    docs_repo: Path, space: str, fragment: str, exit_code: int,
+@pytest.mark.parametrize(
+    ("heading", "fragment", "exit_code"),
+    [
+        ("Voice mode", "voice-mode", 0),
+        ("Voice mode", "voicemode", 1),
+        ("Voice\u00a0mode", "voicemode", 0),
+        ("Voice\u00a0mode", "voice-mode", 1),
+        ("Voice&nbsp;mode", "voicemode", 0),
+        ("Voice&nbsp;mode", "voice-mode", 1),
+        ("a \u00a0 b", "a--b", 0),
+        ("a \u00a0 b", "a---b", 1),
+        ("a &nbsp; b", "a--b", 0),
+        ("a &nbsp; b", "a---b", 1),
+    ],
+)
+def test_cli_heading_slug_spaces(
+    docs_repo: Path, heading: str, fragment: str, exit_code: int,
 ) -> None:
-    _track_doc(docs_repo, "guide.md", f"## Voice{space}mode\n\n[Jump](#{fragment})\n")
+    _track_doc(docs_repo, "guide.md", f"## {heading}\n\n[Jump](#{fragment})\n")
 
     result = _run_cli(docs_repo)
 

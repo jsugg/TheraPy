@@ -291,7 +291,7 @@ def _markdown_anchors(tokens: list[Token]) -> set[str]:
     explicit = _HTMLReferences()
     for index, token in enumerate(tokens):
         if token.type == "heading_open":
-            label = _heading_text(tokens[index + 1].children or []).replace("\N{NO-BREAK SPACE}", " ")
+            label = _heading_text(tokens[index + 1].children or [])
             base = unicode_sub(SLUG_PUNCTUATION, "", label.lower()).replace(" ", "-")
             slug = base
             while slug in headings:
