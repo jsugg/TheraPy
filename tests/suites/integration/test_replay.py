@@ -324,7 +324,8 @@ def test_tampered_provider_request_fails_exact_render(
 def test_cli_emits_stdout_only_json_summary(
     tmp_path: Path, repo_root: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    cli = pytest.importorskip("scripts.observability.replay_interaction")
+    from scripts.observability import replay_interaction as cli
+
     journal_path = tmp_path / "cli.sqlite3"
     _, row = _journal_fixture(journal_path, repo_root)
 
