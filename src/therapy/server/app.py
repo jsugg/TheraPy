@@ -318,7 +318,7 @@ class _ApiBodyBoundMiddleware:
 
         def timeout_headers() -> dict[str, str] | None:
             if not complete and scope.get("http_version") in ("1.0", "1.1"):
-                return {"Connection": "close"}
+                return {"Connection": "close", "X-Therapy-Upload-Cut": "1"}
             return None
 
         async def bounded_receive() -> "Message":
@@ -347,7 +347,9 @@ class _ApiBodyBoundMiddleware:
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
                 if received > limit:
-                    raise HTTPException(status_code=413, detail=size_detail)
+                    raise HTTPException(
+                        status_code=413, detail=size_detail, headers=timeout_headers()
+                    )
                 if complete and cutoff is not None:
                     deadline.reschedule(None)
             return message
