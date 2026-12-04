@@ -35,6 +35,88 @@ def test_empty_or_undetectable_keeps_current() -> None:
     assert dominant_language("42", "es") == "es"
 
 
+@pytest.mark.parametrize("text", ["no", "me", "a", "ok", "Okay!", "¡OK!"])
+@pytest.mark.parametrize("current", ["es", "en", "pt"])
+def test_ambiguous_shared_words_keep_current(text: str, current: str) -> None:
+    assert dominant_language(text, current) == current
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Hoy estoy con mucho stress", "es"),
+        ("Hoje estou com muito stress", "pt"),
+        ("Estoy bien, todo ok", "es"),
+        ("Estou bem, tudo ok", "pt"),
+    ],
+)
+def test_loanwords_do_not_override_the_phrase_language(
+    text: str, expected: str
+) -> None:
+    assert dominant_language(text, "en") == expected
+
+
+@pytest.mark.parametrize("text", ["no", "me", "a", "ok"])
+def test_ambiguous_opening_does_not_establish_the_default_language(text: str) -> None:
+    choice = ReplyLanguage(initial="en")
+    assert choice.note_phrase(text) == "en"
+    assert choice.note_phrase("¡Hola! ¿Cómo estás?") == "es"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "established"),
+    [
+        ("Eu nao consigo dormir", "pt", True),
+        ("Me gusta ir al parque", "es", True),
+        ("Hola como estas", "es", False),
+    ],
+)
+def test_clear_unaccented_phrases_can_switch_language(
+    text: str,
+    expected: str,
+    established: bool,
+) -> None:
+    assert (
+        ReplyLanguage(initial="en", established=established).note_phrase(text)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("I am feeling en crisis", "en"), ("estoy mas tranquilo", "es")],
+)
+@pytest.mark.parametrize("current", ["en", "es", "pt"])
+def test_single_segment_uses_the_confidence_of_the_language_it_returns(
+    text: str,
+    expected: str,
+    current: str,
+) -> None:
+    assert dominant_language(text, current) == expected
+
+
+@pytest.mark.parametrize("text", ["ok 👍", "“ok”", "OK:", "\t✨Okay! 👍\n"])
+@pytest.mark.parametrize("current", ["en", "es", "pt"])
+def test_decorated_acknowledgements_do_not_establish_language(
+    text: str,
+    current: str,
+) -> None:
+    choice = ReplyLanguage(initial=current)
+    assert dominant_language(text, current) == current
+    assert choice.note_phrase(text) == current
+    assert choice.note_phrase("¡Hola! ¿Cómo estás?") == "es"
+
+
+@pytest.mark.parametrize("text", ["hospital", "normal", "animal"])
+@pytest.mark.parametrize("current", ["en", "es", "pt"])
+def test_shared_single_word_cognates_remain_uncertain(text: str, current: str) -> None:
+    assert dominant_language(text, current) == current
+
+
+def test_acknowledgement_in_a_multiword_phrase_still_detects_the_phrase() -> None:
+    assert dominant_language("Okay, preciso de ajuda para dormir", "en") == "pt"
+
+
 # --- ReplyLanguage: auto tracking + pin -------------------------------------
 
 

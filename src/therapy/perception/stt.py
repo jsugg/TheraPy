@@ -50,16 +50,10 @@ def plausible_segment(
     compression_ratio: float,
     no_speech_threshold: float = 0.6,
 ) -> bool:
-    """Whisper hallucination filter for one transcription segment.
+    """Apply Whisper's silence test to a segment.
 
-    Degraded audio makes Whisper emit repeated stock phrases, often in an
-    unrelated language (a Korean "뵐게요. 뵐게요." surfaced in field testing
-    mid-English-sentence). Repetition inflates the compression ratio and
-    the decoder's own confidence drops — the thresholds are the ones
-    Whisper itself uses to reject a decoding before falling back.
+    A high no-speech score rejects the segment only when confidence is also
+    low. The compression ratio remains available to callers for diagnostics.
+    Whisper uses it to request another decode.
     """
-    if no_speech_prob > no_speech_threshold:
-        return False
-    if avg_logprob < -1.2:
-        return False
-    return compression_ratio <= 2.4
+    return not (no_speech_prob > no_speech_threshold and avg_logprob < -1.2)

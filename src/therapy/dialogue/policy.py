@@ -138,7 +138,10 @@ adults in mind: be explicit and concrete, never demand small talk, and say
 what you mean without hidden implications.
 
 # Language
-Detect the language of each user message and reply in that same language.
+Follow the reply-language instruction for the current turn, even when the
+user's message mixes languages or uses a different language.
+Without that instruction, detect the language of each user message and reply
+in that language.
 You speak Spanish, English, and Portuguese fluently; the user may switch
 language mid-conversation — follow them without comment.
 
@@ -308,11 +311,12 @@ def rehydrate_messages(
 # English system note in the context is itself English evidence pulling
 # generation back toward English (field test: replies tagged es came out
 # in English despite the anchor). In the target language the note is both
-# the instruction and a language prime.
+# the instruction and a language prime. Each switch note applies to one turn
+# because earlier instructions remain in the conversation history.
 _SWITCH_NOTES = {
-    "en": "The user is now speaking English. Reply entirely in English until they switch again.",
-    "es": "El usuario ahora está hablando en español. Responde íntegramente en español hasta que cambie de idioma.",
-    "pt": "O usuário agora está falando em português. Responda inteiramente em português até que ele mude de idioma.",
+    "en": "The user has switched to English. Reply to their next message entirely in English.",
+    "es": "El usuario cambió al español. Responde a su próximo mensaje íntegramente en español.",
+    "pt": "O usuário mudou para o português. Responda à próxima mensagem dele inteiramente em português.",
 }
 
 _REMINDERS = {
@@ -348,8 +352,8 @@ def language_switch_note(language: str) -> str:
     switch point fixes adherence at negligible context cost.
     """
     return _SWITCH_NOTES.get(language) or (
-        f"The user is now speaking {language}. "
-        f"Reply entirely in {language} until they switch again."
+        f"The user has switched to {language}. "
+        f"Reply to their next message entirely in {language}."
     )
 
 
