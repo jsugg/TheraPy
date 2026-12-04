@@ -216,6 +216,33 @@ def test_edge_delete_overlapping_endpoint_delete_succeeds(
         ).fetchall() == [("edge", 2), ("node", 1)]
 
 
+def test_absent_edge_delete_does_not_wait_for_an_unrelated_writer(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from therapy.server import app as app_module
+
+    model = UserModel(data_dir)
+    monkeypatch.setattr(app_module, "_model", lambda: model)
+    requests = ThreadPoolExecutor(max_workers=1)
+    try:
+        with (
+            closing(sqlite3.connect(data_dir / "therapy.db", isolation_level=None)) as writer,
+            closing(TestClient(app_module.app, raise_server_exceptions=False)) as raw_client,
+        ):
+            client = cast(HttpTestClient, raw_client)
+            writer.execute("BEGIN IMMEDIATE")
+            pending = requests.submit(client.delete, "/api/graph/edges/999999")
+            try:
+                response = pending.result(timeout=5)
+            finally:
+                writer.execute("ROLLBACK")
+    finally:
+        requests.shutdown(wait=True)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"deleted": 999999}
+
+
 @pytest.mark.parametrize(
     ("path", "payload", "field"),
     [

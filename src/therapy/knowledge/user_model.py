@@ -1893,6 +1893,10 @@ class UserModel:
         """Delete edge and write endpoint-stable keyed tombstone."""
         with self._connect() as connection:
             with connection:
+                if connection.execute(
+                    "SELECT 1 FROM edges WHERE id = ?", (edge_id,)
+                ).fetchone() is None:
+                    return False
                 connection.execute("BEGIN IMMEDIATE")
                 row = connection.execute(
                     "SELECT * FROM edges WHERE id = ?", (edge_id,)
