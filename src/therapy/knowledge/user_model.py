@@ -1893,6 +1893,7 @@ class UserModel:
         """Delete edge and write endpoint-stable keyed tombstone."""
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 row = connection.execute(
                     "SELECT * FROM edges WHERE id = ?", (edge_id,)
                 ).fetchone()

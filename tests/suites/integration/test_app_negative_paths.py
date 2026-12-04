@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import sqlite3
+from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from pathlib import Path
+from threading import Event
 from typing import cast
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 from tests.type_contracts import HttpTestClient
 from therapy.knowledge.user_model import UserModel
@@ -139,6 +145,75 @@ def test_graph_missing_entities_return_exact_responses(
     response = client.request(method, path, **kwargs)
     assert response.status_code == status
     assert response.json() == body
+
+
+def test_edge_delete_overlapping_endpoint_delete_succeeds(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from therapy.server import app as app_module
+
+    model = UserModel(data_dir)
+    monkeypatch.setattr(app_module, "_model", lambda: model)
+    source = model.add_user_statement("pattern", "Concurrent delete source.")
+    target = model.add_user_statement("pattern", "Concurrent delete target.")
+    assert source is not None
+    assert target is not None
+    edge = model.upsert_edge(source, target, "triggers", statement="An incident edge.")
+    assert edge is not None
+
+    node_at_commit = Event()
+    edge_ready = Event()
+    node_committed = Event()
+    connect = model._connect  # pyright: ignore[reportPrivateUsage]
+
+    def coordinate_deletes(sql: str) -> None:
+        if sql == "COMMIT" and not node_at_commit.is_set():
+            node_at_commit.set()
+            edge_ready.wait(timeout=10)
+        elif sql == "BEGIN IMMEDIATE":
+            edge_ready.set()
+        elif node_at_commit.is_set() and sql.startswith(
+            "SELECT id, type, statement FROM nodes WHERE id IN"
+        ):
+            # The unfixed request already read the old edge row through WAL.
+            edge_ready.set()
+            node_committed.wait(timeout=10)
+
+    @contextmanager
+    def connect_with_trace() -> Generator[sqlite3.Connection]:
+        with connect() as connection:
+            connection.set_trace_callback(coordinate_deletes)
+            yield connection
+
+    monkeypatch.setattr(model, "_connect", connect_with_trace)
+    with (
+        closing(TestClient(app_module.app, raise_server_exceptions=False)) as raw_client,
+        ThreadPoolExecutor(max_workers=2) as requests,
+    ):
+        client = cast(HttpTestClient, raw_client)
+        node_request = requests.submit(client.delete, f"/api/graph/nodes/{source}")
+        try:
+            assert node_at_commit.wait(timeout=10)
+            edge_request = requests.submit(client.delete, f"/api/graph/edges/{edge}")
+            assert edge_ready.wait(timeout=10)
+            node_response = node_request.result(timeout=10)
+        finally:
+            edge_ready.set()
+            node_committed.set()
+        edge_response = edge_request.result(timeout=10)
+
+    assert node_response.status_code == 200, node_response.text
+    assert edge_response.status_code == 200, edge_response.text
+    assert node_response.json() == {"deleted": source}
+    assert edge_response.json() == {"deleted": edge}
+    assert model.get_node(source) is None
+    assert model.get_node(target) is not None
+    assert model.get_edge(edge) is None
+    with closing(sqlite3.connect(data_dir / "therapy.db")) as connection:
+        assert connection.execute(
+            "SELECT claim_kind, COUNT(*) FROM tombstones GROUP BY claim_kind"
+            " ORDER BY claim_kind"
+        ).fetchall() == [("edge", 2), ("node", 1)]
 
 
 @pytest.mark.parametrize(
