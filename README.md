@@ -137,17 +137,25 @@ routes on the owner-only path. Each ingress must overwrite incoming
 `X-Forwarded-Proto` from its own connection. Stream request bodies to TheraPy
 so its upload deadlines apply during receipt. Serve HSTS at the TLS edge.
 
-Caddy strips the upstream `Connection: close` header. In the app's
-`reverse_proxy` block, close the downstream HTTP/1 connection on a 408 so
-Caddy can forward the timeout without waiting for the rest of the upload.
+Caddy strips the upstream `Connection: close` header. Enable
+`enable_full_duplex` in the Caddy listener's `servers` options so HTTP/1
+can receive an early response while the client is still uploading. In the
+app's `reverse_proxy` block, set the upstream `Expect: 100-continue` wait
+and close the downstream HTTP/1 connection on a 408.
 
 ```caddyfile
+transport http {
+    expect_continue_timeout 2s
+}
 @upload_timeout status 408
 handle_response @upload_timeout {
     header Connection close
     copy_response
 }
 ```
+
+Caddy can emit its own interim 100 before a final 413. TheraPy rejects an
+oversized declaration before reading the body.
 
 **Phone voice path (TURN):** the pipeline runs inside Docker and only
 advertises container-internal WebRTC candidates, which a phone can never
