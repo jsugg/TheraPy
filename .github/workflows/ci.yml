@@ -37,6 +37,9 @@ jobs:
       - name: Sync locked dependencies
         run: uv sync --locked
 
+      - name: Check documentation links and citations
+        run: uv run --locked python tests/scripts/check_docs.py
+
       - name: Ruff
         run: uv run --locked ruff check .
 
