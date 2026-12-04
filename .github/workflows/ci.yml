@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Lint, types, and tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          version: "0.13.9"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libatomic1 libgl1 libglib2.0-0t64 libxcb1 \
+            tesseract-ocr tesseract-ocr-eng tesseract-ocr-spa tesseract-ocr-por
+
+      - name: Sync locked dependencies
+        run: uv sync --locked
+
+      - name: Ruff
+        run: uv run --locked ruff check .
+
+      - name: Strict Pyright
+        run: uv run --locked pyright --warnings
+
+      - name: Unit and integration coverage
+        env:
+          THERAPY_DATA_DIR: ${{ runner.temp }}/therapy-data
+        run: make coverage RUN='uv run --locked' ARGS=-rs
