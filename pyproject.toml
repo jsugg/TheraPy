@@ -35,7 +35,7 @@ dependencies = [
   "uvicorn[standard]>=0.30,<1.0",
 ]
 
-# Phase-gated dependencies — added when their phase lands (docs/SPEC.md §9):
+# Phase-gated dependencies — added when their phase lands (internal specification §9):
 #   ser (speech emotion recognition)            — phase 3
 
 [dependency-groups]

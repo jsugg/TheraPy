@@ -7,7 +7,7 @@ dogfood confirmation pending
 **Implementation log:** [phase4-impl-log.md](phase4-impl-log.md)
 **Owner:** Juan Pedro Sugg
 **Date:** 2026-07-12
-**Related:** [SPEC.md](SPEC.md) §3, §5, §9 (Phase 4), Appendix A · [ux-companion-spec.md](ux-companion-spec.md)
+**Related:** Internal specification §3, §5, §9 (Phase 4), Appendix A · [ux-companion-spec.md](ux-companion-spec.md)
 
 ---
 

@@ -33,8 +33,8 @@ last phrase, a pin constrains replies only (SPEC §7). Phase 2 adds local
 memory: every session is stored in SQLite under the data dir (transcripts +
 raw utterance audio, never leaving the host), summarized at disconnect, and
 distilled into user-model facts — new conversations open knowing the prior
-context, and a 📖 history view in the PWA browses past transcripts. See
-[`docs/SPEC.md`](docs/SPEC.md) for the full specification and roadmap.
+context, and a 📖 history view in the PWA browses past transcripts. The full
+specification and roadmap are internal.
 
 Latest dry-run result (2026-07-10, shipped image, fully-local pedrolucas/smollm3:3b-q4_k_m):
 all ten scenarios green — trilingual turns, typed-turn silence, barge-in,
