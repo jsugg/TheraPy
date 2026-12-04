@@ -859,8 +859,7 @@ def reject_edge(edge_id: int) -> dict[str, object]:
 def delete_edge(edge_id: int) -> dict[str, object]:
     """Delete an edge (tombstoned against re-learning)."""
     with _audit("delete_edge", "knowledge"):
-        if not _model().delete_edge(edge_id):
-            raise HTTPException(status_code=404, detail="Edge not found")
+        _model().delete_edge(edge_id)
         return {"deleted": edge_id}
 
 
@@ -881,8 +880,7 @@ def add_boundary(body: BoundaryRequest) -> dict[str, object]:
 def remove_boundary(body: BoundaryRequest) -> dict[str, object]:
     """Remove a boundary by kind + value."""
     with _audit("remove_boundary", "knowledge"):
-        if not _model().remove_boundary(body.kind, body.value):
-            raise HTTPException(status_code=404, detail="Boundary not found")
+        _model().remove_boundary(body.kind, body.value)
         return {"boundaries": _model().boundaries()}
 
 
