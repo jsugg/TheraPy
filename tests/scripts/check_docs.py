@@ -26,11 +26,19 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable, Iterator
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+
+from markdown_it import MarkdownIt
+from markdown_it.rules_inline import StateInline, image, link
+from markdown_it.token import Token
+from regex import sub as unicode_sub
 
 REPO = Path(__file__).resolve().parents[2]
 DOCS = REPO / ".local" / "voice-messaging"
@@ -61,7 +69,53 @@ def revisions_in_log(text: str) -> set[str]:
     return {m.group(1) for m in re.finditer(r"^\|\s*\*{0,2}r(\d+(?:\.\d+)?)\*{0,2}\s*\|", text, re.M)}
 
 
-def resolve(rel: str) -> tuple[Path | None, str]:
+class TrackedCheckout:
+    def __init__(self) -> None:
+        tracked = subprocess.run(
+            ["git", "ls-files", "-z"], cwd=REPO, check=True, capture_output=True,
+        )
+        self.files = {REPO / os.fsdecode(name) for name in tracked.stdout.split(b"\0") if name}
+        self.directories = {
+            parent
+            for path in self.files
+            if path.is_symlink() or path.is_file()
+            for parent in path.parents
+            if parent.is_relative_to(REPO)
+        }
+
+    def _tracked_path(self, path: Path) -> bool:
+        if not path.is_relative_to(REPO):
+            return False
+        current = REPO
+        for part in path.relative_to(REPO).parts:
+            current = current.parent if part == ".." else current / part
+            if current not in self.files and current not in self.directories:
+                return False
+            if current.is_symlink():
+                if not self._tracked_path(current.parent / current.readlink()):
+                    return False
+                current = current.resolve(strict=True)
+        return True
+
+    def target(self, path: Path) -> Path | None:
+        try:
+            resolved = path.resolve(strict=True)
+            if not resolved.is_relative_to(REPO) or not self._tracked_path(path):
+                return None
+            if resolved.is_file() and resolved in self.files:
+                return resolved
+            if resolved.is_dir() and resolved in self.directories:
+                return resolved
+        except (OSError, RuntimeError, ValueError):
+            pass  # A missing target, an invalid path, or a symlink loop.
+        return None
+
+    def file(self, path: Path) -> Path | None:
+        target = self.target(path)
+        return target if target is not None and target.is_file() else None
+
+
+def resolve(rel: str, tracked: TrackedCheckout | None = None) -> tuple[Path | None, str]:
     """Resolve a citation, distinguishing *missing* from *ambiguous*.
 
     They need different fixes: a missing file means the citation is wrong, an ambiguous one
@@ -69,21 +123,38 @@ def resolve(rel: str) -> tuple[Path | None, str]:
     `conftest.py:859` names none of them -- which is a defect in the document even though a
     file by that name exists.
     """
-    direct = REPO / rel
-    if direct.is_file():
+    path = REPO / rel
+    if tracked is None:
+        if path.is_file():
+            return path, "ok"
+    elif (direct := tracked.file(path)) is not None:
         return direct, "ok"
     if "/" in rel:
         return None, "no such file"
     name = Path(rel).name
     hits: list[Path] = []
-    for root in SEARCH_ROOTS:
-        if (REPO / root).is_dir():
-            hits.extend((REPO / root).rglob(name))
+    if tracked is None:
+        for root in SEARCH_ROOTS:
+            if (REPO / root).is_dir():
+                hits.extend((REPO / root).rglob(name))
+    else:
+        hits = [
+            target
+            for path in tracked.files
+            if path.name == name
+            and path.relative_to(REPO).parts[0] in SEARCH_ROOTS
+            and (target := tracked.file(path)) is not None
+        ]
     if len(hits) == 1:
         return hits[0], "ok"
     if len(hits) > 1:
         return None, f"ambiguous: {len(hits)} files named {name}; qualify the path"
     return None, "no such file"
+
+
+def _invalid_line_bounds(path: Path, start: int, end: int) -> int | None:
+    length = len(path.read_text(encoding="utf-8", errors="replace").splitlines())
+    return None if 1 <= start <= end <= length else length
 
 
 def check(
@@ -93,6 +164,7 @@ def check(
     check_revisions: bool = True,
     check_status: bool = True,
     paths: list[Path] | None = None,
+    tracked: TrackedCheckout | None = None,
 ) -> list[str]:
     problems: list[str] = []
     log_path = docs / REVLOG
@@ -125,13 +197,13 @@ def check(
         for m in FILELINE.finditer(text):
             citation, start = m.group(1), int(m.group(2))
             line = text.count("\n", 0, m.start()) + 1
-            target, why = resolve(citation)
+            target, why = resolve(citation, tracked)
             if target is None:
                 problems.append(f"{rel}:{line}: `{citation}` -- {why}")
                 continue
-            length = len(target.read_text(encoding="utf-8", errors="replace").splitlines())
             end = int(m.group(3) or start)
-            if not 1 <= start <= end <= length:
+            length = _invalid_line_bounds(target, start, end)
+            if length is not None:
                 problems.append(
                     f"{rel}:{line}: `{citation}:{start}-{end}` is outside valid line bounds "
                     f"(1 <= start <= end <= {length}). "
@@ -154,61 +226,145 @@ def check(
     return problems
 
 
-MARKDOWN_LINK = re.compile(
-    r"!?\[[^\]]*\]\(\s*(?:<([^>\n]+)>|([^\s)>]+))(?:\s+[^)]*)?\)"
-)
-FENCED_CODE = re.compile(r"^\s*(```|~~~).*?^\s*\1\s*$", re.M | re.S)
-INLINE_CODE = re.compile(r"(?<!`)`+[^`]*`+(?!`)")
-_ESCAPE_OR_WRAP = r"\\?\n(?![ \t]*\n)|\\."
-REFERENCE_DEFINITION = re.compile(
-    r"^ {0,3}\[([^\]\n]+)\]:[ \t]*(?:\n[ \t]*)?(?:<([^>\n]+)>|([^\s>]+))"
-    rf"(?:[ \t]+(?:\"(?:{_ESCAPE_OR_WRAP}|[^\"\\\n])*\"|'(?:{_ESCAPE_OR_WRAP}|[^'\\\n])*'"
-    rf"|\((?:{_ESCAPE_OR_WRAP}|[^()\\\n])*\)))?[ \t]*$",
-    re.M,
-)
-_LABEL = rf"(?:{_ESCAPE_OR_WRAP}|[^\\\[\]\n])"
-REFERENCE_LINK = re.compile(rf"!?\[({_LABEL}+)\](?:\[({_LABEL}*)\])?(?!\()")
+LINE_FRAGMENT = re.compile(r"L([0-9]+)(?:-L([0-9]+))?")
+# GitHub strips these Unicode categories, preserving alphabetic characters and underscores.
+SLUG_PUNCTUATION = r"(?V1)[[\p{No}\p{P}\p{S}\p{Cc}\p{Co}\p{Cf}\p{Cn}\p{Z}]--[\p{Alphabetic}\p{Pc} \-]]"
 
 
-def _mask_code(match: re.Match[str]) -> str:
-    return re.sub(r"[^\n]", " ", match.group(0))
+class _MarkdownParser(MarkdownIt):
+    def normalizeLink(self, url: str) -> str:
+        return url  # Keep the destination as written for diagnostics and local paths.
 
 
-def _reference_label(label: str) -> str:
-    return " ".join(label.split()).casefold()
+def _with_source_line(
+    rule: Callable[[StateInline, bool], bool], token_type: str,
+) -> Callable[[StateInline, bool], bool]:
+    def located_rule(state: StateInline, silent: bool) -> bool:
+        position, first_token = state.pos, len(state.tokens)
+        matched = rule(state, silent)
+        if matched and not silent:
+            token = next(token for token in state.tokens[first_token:] if token.type == token_type)
+            token.meta["line_offset"] = state.src.count("\n", 0, position)
+        return matched
+
+    return located_rule
 
 
-def check_markdown_links(docs: Path, *, paths: list[Path] | None = None) -> list[str]:
-    """Report missing local links in Markdown documents under ``docs``."""
-    problems: list[str] = []
-    for path in sorted(paths if paths is not None else docs.rglob("*.md")):
-        text = FENCED_CODE.sub(_mask_code, path.read_text(encoding="utf-8"))
-        text = INLINE_CODE.sub(_mask_code, text)
-        definitions: dict[str, str] = {}
-        for match in REFERENCE_DEFINITION.finditer(text):
-            destination = match.group(2) if match.group(2) is not None else match.group(3)
-            definitions.setdefault(_reference_label(match.group(1)), destination)
-        text = REFERENCE_DEFINITION.sub(_mask_code, text)
-        links = [
-            (match.start(), match.group(1) if match.group(1) is not None else match.group(2))
-            for match in MARKDOWN_LINK.finditer(text)
-        ]
-        for match in REFERENCE_LINK.finditer(text):
-            label = _reference_label(match.group(2) or match.group(1))
-            if label in definitions:
-                links.append((match.start(), definitions[label]))
-        for position, target in sorted(links):
-            parsed = urlsplit(target)
-            if parsed.scheme or parsed.netloc or not parsed.path:
+MARKDOWN = _MarkdownParser("commonmark").enable(("table", "strikethrough"))
+MARKDOWN.inline.ruler.at("link", _with_source_line(link, "link_open"))
+MARKDOWN.inline.ruler.at("image", _with_source_line(image, "image"))
+
+
+class _ExplicitAnchors(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.anchors: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        for attribute, value in attrs:
+            if value and (attribute == "id" or (tag == "a" and attribute == "name")):
+                self.anchors.add(value)
+
+
+def _heading_text(tokens: list[Token]) -> str:
+    parts: list[str] = []
+    for token in tokens:
+        if token.type in {"text", "code_inline"}:
+            parts.append(token.content)
+        elif token.type in {"softbreak", "hardbreak"}:
+            parts.append(" ")
+        elif token.type == "image" and token.children:
+            parts.append(_heading_text(token.children))
+    return "".join(parts)
+
+
+def _markdown_anchors(tokens: list[Token]) -> set[str]:
+    headings: set[str] = set()
+    duplicates: dict[str, int] = {}
+    explicit = _ExplicitAnchors()
+    for index, token in enumerate(tokens):
+        if token.type == "heading_open":
+            label = _heading_text(tokens[index + 1].children or [])
+            base = unicode_sub(SLUG_PUNCTUATION, "", label.lower()).replace(" ", "-")
+            slug = base
+            while slug in headings:
+                duplicates[base] = duplicates.get(base, 0) + 1
+                slug = f"{base}-{duplicates[base]}"
+            headings.add(slug)
+        if token.type == "html_block":
+            explicit.feed(token.content)
+        for child in token.children or []:
+            if child.type == "html_inline":
+                explicit.feed(child.content)
+    return headings | explicit.anchors
+
+
+def _markdown_links(tokens: list[Token]) -> Iterator[tuple[int, str]]:
+    attributes = {"link_open": "href", "image": "src"}
+    for block in tokens:
+        if block.map is None:
+            continue
+        for token in block.children or []:
+            attribute = attributes.get(token.type)
+            target = token.attrGet(attribute) if attribute else None
+            if not isinstance(target, str):
                 continue
+            offset = token.meta.get("line_offset")
+            if isinstance(offset, int):
+                yield block.map[0] + offset + 1, target
+
+
+def check_markdown_links(
+    docs: Path, *, paths: list[Path] | None = None, tracked: TrackedCheckout | None = None,
+) -> list[str]:
+    """Report broken local links in Markdown documents under ``docs``."""
+    problems: list[str] = []
+    parsed_docs: dict[Path, list[Token]] = {}
+    anchors: dict[Path, set[str]] = {}
+
+    def parse(path: Path) -> list[Token]:
+        if path not in parsed_docs:
+            parsed_docs[path] = MARKDOWN.parse(path.read_text(encoding="utf-8"))
+        return parsed_docs[path]
+
+    for path in sorted(paths if paths is not None else docs.rglob("*.md")):
+        for line, target in _markdown_links(parse(path)):
+            parsed = urlsplit(target)
+            if parsed.scheme or parsed.netloc or (not parsed.path and not parsed.fragment):
+                continue
+            location = f"{path.relative_to(docs).as_posix()}:{line}: link `{target}`"
             destination = unquote(parsed.path)
-            if destination.startswith("/"):
-                resolved = REPO / destination.lstrip("/")
+            if not destination:
+                candidate = path
+            elif destination.startswith("/"):
+                candidate = REPO / destination.lstrip("/")
             else:
-                resolved = path.parent / destination
-            if not resolved.exists():
-                line = text.count("\n", 0, position) + 1
-                problems.append(f"{path.relative_to(docs).as_posix()}:{line}: link `{target}` does not exist")
+                candidate = path.parent / destination
+            resolved = tracked.target(candidate) if tracked is not None else candidate
+            if resolved is None or not resolved.exists():
+                problems.append(f"{location} does not exist")
+                continue
+
+            fragment = unquote(parsed.fragment)
+            if not fragment or not resolved.is_file():
+                continue
+            source_lines = LINE_FRAGMENT.fullmatch(fragment)
+            if candidate.suffix.lower() in {".md", ".markdown"}:
+                if resolved not in anchors:
+                    anchors[resolved] = _markdown_anchors(parse(resolved))
+                if fragment in anchors[resolved]:
+                    continue
+                if source_lines is None or not parsed.path:
+                    problems.append(f"{location} anchor does not exist")
+                    continue
+            if source_lines is not None:
+                start = int(source_lines[1])
+                end = int(source_lines[2] or start)
+                length = _invalid_line_bounds(resolved, start, end)
+                if length is not None:
+                    problems.append(
+                        f"{location} is outside valid line bounds (1 <= start <= end <= {length})"
+                    )
     return problems
 
 
@@ -240,14 +396,12 @@ def main() -> int:
     problems = check(campaign_docs, args.stale_days) if campaign_docs.is_dir() else []
     checked = [str(campaign_docs)] if campaign_docs.is_dir() else []
     if args.docs is None and TRACKED_DOCS.is_dir():
-        tracked = subprocess.run(
-            ["git", "ls-files", "-z", "--", "*.md"],
-            cwd=TRACKED_DOCS,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        paths = [TRACKED_DOCS / name for name in tracked.stdout.split("\0") if name]
+        tracked = TrackedCheckout()
+        paths = [
+            path for path in tracked.files
+            if path.is_relative_to(TRACKED_DOCS) and path.suffix == ".md"
+            and tracked.file(path) is not None
+        ]
         checked.append(str(TRACKED_DOCS))
         problems.extend(
             check(
@@ -256,9 +410,10 @@ def main() -> int:
                 check_revisions=False,
                 check_status=False,
                 paths=paths,
+                tracked=tracked,
             )
         )
-        problems.extend(check_markdown_links(TRACKED_DOCS, paths=paths))
+        problems.extend(check_markdown_links(TRACKED_DOCS, paths=paths, tracked=tracked))
     if campaign_docs.is_dir():
         for note in _bloat_advisory(campaign_docs):
             print(f"check_docs: info: {note}")

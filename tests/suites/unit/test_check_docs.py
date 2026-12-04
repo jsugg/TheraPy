@@ -1,3 +1,4 @@
+import re
 import shutil
 import subprocess
 import sys
@@ -24,7 +25,7 @@ def test_check_markdown_links_resolves_from_nested_document(tmp_path: Path) -> N
     nested = tmp_path / "nested"
     nested.mkdir()
     (tmp_path / "page.md").touch()
-    (nested / "guide.md").write_text("[up](../page.md) [section](#intro)\n", encoding="utf-8")
+    (nested / "guide.md").write_text("# Intro\n\n[up](../page.md) [section](#intro)\n", encoding="utf-8")
 
     assert check_docs.check_markdown_links(tmp_path) == []
 
@@ -52,6 +53,7 @@ def test_tracked_docs_check_does_not_require_campaign_revision_log(tmp_path: Pat
 
 @pytest.fixture
 def docs_repo(tmp_path: Path) -> Path:
+    tmp_path = tmp_path / "checkout"
     script = tmp_path / "tests/scripts/check_docs.py"
     script.parent.mkdir(parents=True)
     shutil.copyfile(check_docs.__file__, script)
@@ -375,3 +377,137 @@ def test_cli_reports_only_checked_directories_with_explicit_docs(docs_repo: Path
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"check_docs: clean ({campaign})" in result.stdout
     assert "tracked docs" not in result.stdout
+
+
+def test_ci_runs_checker_on_checkout() -> None:
+    workflow = (check_docs.REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert re.search(r"^\s+run: uv run --locked python tests/scripts/check_docs\.py$", workflow, re.M)
+
+
+@pytest.mark.parametrize(
+    ("text", "diagnostic"),
+    [
+        ("[x](../../outside.py)", "link `../../outside.py` does not exist"),
+        ("`../outside.py:1`", "`../outside.py` -- no such file"),
+        ("[x](../alias.py)", "link `../alias.py` does not exist"),
+        ("`alias.py:1`", "`alias.py` -- no such file"),
+        ("[x](../external/)", "link `../external/` does not exist"),
+        ("[x](../scratch.py)", "link `../scratch.py` does not exist"),
+        ("`scratch.py:1`", "`scratch.py` -- no such file"),
+        ("[x](../src/)", "link `../src/` does not exist"),
+        ("[x](../untracked-alias.toml)", "link `../untracked-alias.toml` does not exist"),
+        ("[x](../untracked-dir/check_docs.py)", "link `../untracked-dir/check_docs.py` does not exist"),
+        ("[x](../alias-dir/scratch.py)", "link `../alias-dir/scratch.py` does not exist"),
+    ],
+    ids=[
+        "outside-link", "outside-citation", "symlink-link", "symlink-citation",
+        "symlink-directory", "untracked-link", "untracked-citation",
+        "untracked-directory", "untracked-file-alias", "untracked-directory-alias",
+        "tracked-alias-to-untracked-file",
+    ],
+)
+def test_cli_rejects_targets_missing_from_checkout(
+    docs_repo: Path, text: str, diagnostic: str,
+) -> None:
+    outside = docs_repo.parent / "outside.py"
+    outside.write_text("test\n", encoding="utf-8")
+    (docs_repo / "alias.py").symlink_to(outside)
+    (docs_repo / "external").symlink_to(docs_repo.parent, target_is_directory=True)
+    (docs_repo / "untracked-alias.toml").symlink_to("pyproject.toml")
+    (docs_repo / "untracked-dir").symlink_to("tests/scripts", target_is_directory=True)
+    (docs_repo / "alias-dir").symlink_to("src", target_is_directory=True)
+    subprocess.run(["git", "add", "alias.py", "external", "alias-dir"], cwd=docs_repo, check=True)
+    (docs_repo / "scratch.py").write_text("test\n", encoding="utf-8")
+    (docs_repo / "src").mkdir()
+    (docs_repo / "src/scratch.py").write_text("test\n", encoding="utf-8")
+    _track_doc(docs_repo, "guide.md", text + "\n")
+
+    result = _run_cli(docs_repo)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"guide.md:1: {diagnostic}" in result.stdout
+
+
+def test_cli_resolves_basename_among_tracked_files(docs_repo: Path) -> None:
+    (docs_repo / "src").mkdir()
+    (docs_repo / "src/check_docs.py").touch()
+    (docs_repo / "check_docs.py").touch()
+    _track_doc(docs_repo, "guide.md", "`check_docs.py:1` and [scripts](../tests/scripts/)\n")
+
+    result = _run_cli(docs_repo)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("text", "files", "diagnostic"),
+    [
+        ("[guide [v2]](missing.md)", [], "link `missing.md` does not exist"),
+        ("[page](release(v2).md)", ["release(v2).md"], None),
+        ("[page](release(v3).md)", ["release(v3"], "link `release(v3).md` does not exist"),
+        ("    [example](missing.md)\n", [], None),
+        ("~~~md\n[example](missing.md)\n", [], None),
+    ],
+    ids=["nested-label", "parenthesized-file", "truncated-lookalike", "indented-code", "open-fence"],
+)
+def test_cli_tokenizes_inline_markdown_links(
+    docs_repo: Path, text: str, files: list[str], diagnostic: str | None,
+) -> None:
+    for name in files:
+        _track_doc(docs_repo, name, "Target.\n")
+    _track_doc(docs_repo, "guide.md", "Intro.\n\n" + text + "\n")
+
+    result = _run_cli(docs_repo)
+
+    assert result.returncode == (1 if diagnostic else 0), result.stdout + result.stderr
+    if diagnostic:
+        assert f"guide.md:3: {diagnostic}" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("target", "diagnostic"),
+    [
+        ("#does-not-exist", "anchor does not exist"),
+        ("target.md#does-not-exist", "anchor does not exist"),
+        ("target.md#in-code", "anchor does not exist"),
+        ("../src/sample.py#L1-L999", "outside valid line bounds"),
+        ("../src/sample.py#L3", "outside valid line bounds"),
+        ("../src/sample.py#L2-L1", "outside valid line bounds"),
+        ("../src/sample.py#L0", "outside valid line bounds"),
+    ],
+)
+def test_cli_reports_invalid_local_fragments(docs_repo: Path, target: str, diagnostic: str) -> None:
+    (docs_repo / "src").mkdir()
+    (docs_repo / "src/sample.py").write_text("first\nsecond\n", encoding="utf-8")
+    subprocess.run(["git", "add", "src/sample.py"], cwd=docs_repo, check=True)
+    _track_doc(docs_repo, "target.md", "# Existing\n\n    <a id=\"in-code\"></a>\n")
+    _track_doc(docs_repo, "guide.md", f"# Intro\n\n[x]({target})\n")
+
+    result = _run_cli(docs_repo)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"guide.md:3: link \x60{target}\x60" in result.stdout
+    assert diagnostic in result.stdout
+
+
+def test_cli_accepts_github_heading_slugs_explicit_anchors_and_source_lines(docs_repo: Path) -> None:
+    (docs_repo / "src").mkdir()
+    (docs_repo / "src/sample.py").write_text("first\nsecond\n", encoding="utf-8")
+    subprocess.run(["git", "add", "src/sample.py"], cwd=docs_repo, check=True)
+    _track_doc(
+        docs_repo, "target.md",
+        "# Déjà **Vu**!\n\n# Déjà Vu!\n\nA [linked](#legacy) Heading\n===\n\n"
+        '<a name="legacy"></a>\n\n<span id="Explicit"></span>\n\n<a id="L999"></a>\n',
+    )
+    _track_doc(
+        docs_repo, "guide.md",
+        "# Intro\n\n"
+        "[same](#intro) [Unicode](target.md#d%C3%A9j%C3%A0-vu) "
+        "[duplicate](target.md#déjà-vu-1) [Setext](target.md#a-linked-heading) "
+        "[name](target.md#legacy) [id](target.md#Explicit) [numeric ID](target.md#L999) "
+        "[line](../src/sample.py#L2) [range](../src/sample.py#L1-L2)\n",
+    )
+
+    result = _run_cli(docs_repo)
+
+    assert result.returncode == 0, result.stdout + result.stderr

@@ -47,6 +47,8 @@ dev = [
   "pyright>=1.1.411,<2.0",
   "ruff>=0.6",
   "pytest-playwright>=0.5",  # phase-1 PWA browser E2E (install + connect/transcript)
+  "markdown-it-py>=4.0,<5",
+  "regex>=2026.6.28",
 ]
 
 [build-system]
