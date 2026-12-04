@@ -6,12 +6,13 @@ import math
 import os
 import sqlite3
 import tempfile
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
+from threading import Lock
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 if TYPE_CHECKING:
@@ -34,7 +35,7 @@ from fastapi import (
     Request,
     UploadFile,
 )
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette import formparsers
 
@@ -68,6 +69,7 @@ from therapy.voice.ports import VoiceGateway
 
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_OFFER_BODY_BYTES = 256 * 1024
+MAX_CLIENT_TELEMETRY_BYTES = 16 * 1024
 #: Any other `/api` body. The widest schema-valid one (a research block
 #: correction) is under a quarter of this.
 MAX_API_BODY_BYTES = 1024 * 1024
@@ -81,9 +83,11 @@ _BODY_IDLE_DEADLINE_S = 30.0
 _MAX_RESEARCH_UPLOADS = 2
 _RESEARCH_UPLOAD_PATH = "/api/research/ingest"
 _RESTORE_UPLOAD_PATH = "/api/data/restore"
+_OFFER_PATH = "/api/offer"
+_CLIENT_TELEMETRY_PATH = "/api/telemetry/client"
 _UPLOAD_DEADLINE_SETTINGS = {
-    _RESEARCH_UPLOAD_PATH: ("THERAPY_RESEARCH_UPLOAD_DEADLINE_S", 450.0),
-    _RESTORE_UPLOAD_PATH: ("THERAPY_RESTORE_UPLOAD_DEADLINE_S", 12_600.0),
+    _RESEARCH_UPLOAD_PATH: ("THERAPY_RESEARCH_UPLOAD_DEADLINE_S", 900.0),
+    _RESTORE_UPLOAD_PATH: ("THERAPY_RESTORE_UPLOAD_DEADLINE_S", 24_000.0),
 }
 _upload_deadlines = {
     path: default for path, (_, default) in _UPLOAD_DEADLINE_SETTINGS.items()
@@ -91,6 +95,9 @@ _upload_deadlines = {
 
 _voice_gateway: VoiceGateway | None = None
 _expensive_limits: limits.Limits | None = None
+_data_change = Lock()
+_voice_admission = Lock()
+_offers_in_progress = 0
 
 
 def _upload_deadline_seconds(name: str, default: float) -> float:
@@ -199,6 +206,10 @@ app = FastAPI(title="TheraPy", version=__version__, lifespan=lifespan)
 
 
 def _api_body_limit(path: str) -> int:
+    if path == _OFFER_PATH:
+        return MAX_OFFER_BODY_BYTES
+    if path == _CLIENT_TELEMETRY_PATH:
+        return MAX_CLIENT_TELEMETRY_BYTES
     if path == _RESTORE_UPLOAD_PATH:
         return _RESTORE_MAX_BYTES + _MULTIPART_FRAMING_BYTES
     if path == _RESEARCH_UPLOAD_PATH:
@@ -206,6 +217,13 @@ def _api_body_limit(path: str) -> int:
 
         return MAX_SOURCE_BYTES + _MULTIPART_FRAMING_BYTES
     return MAX_API_BODY_BYTES
+
+
+_BODY_LIMIT_DETAILS = {
+    _OFFER_PATH: "Offer body is too large",
+    _CLIENT_TELEMETRY_PATH: "telemetry batch too large",
+    _RESTORE_UPLOAD_PATH: "Restore snapshot is too large",
+}
 
 
 _request_spools: ContextVar[list[SpooledTemporaryFile[bytes]] | None] = ContextVar(
@@ -247,6 +265,12 @@ class _ApiBodyBoundMiddleware:
     def __init__(self, app: "ASGIApp") -> None:
         self.app = app
         self.research_uploads = 0
+        self.restore_upload = False
+
+    def _release_restore_upload(self, work: asyncio.Task[dict[str, int]]) -> None:
+        self.restore_upload = False
+        if not work.cancelled():
+            work.exception()
 
     async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
         path = str(scope.get("path", ""))
@@ -256,18 +280,20 @@ class _ApiBodyBoundMiddleware:
         limit = _api_body_limit(path)
         is_post = scope["method"] == "POST"
         is_restore = path == _RESTORE_UPLOAD_PATH
+        size_detail = _BODY_LIMIT_DETAILS.get(path, "Request body is too large")
         for name, value in scope.get("headers", ()):
             if name == b"content-length" and value.isdigit() and int(value) > limit:
-                detail = (
-                    "Restore snapshot is too large"
-                    if is_restore
-                    else "Request body is too large"
-                )
-                await JSONResponse({"detail": detail}, status_code=413)(
+                await JSONResponse({"detail": size_detail}, status_code=413)(
                     scope, receive, send
                 )
                 return
 
+        is_restore_upload = is_post and is_restore
+        if is_restore_upload and self.restore_upload:
+            await JSONResponse(
+                {"detail": "Another data restore is still in progress"}, status_code=409
+            )(scope, receive, send)
+            return
         is_research_upload = is_post and path == _RESEARCH_UPLOAD_PATH
         if is_research_upload and self.research_uploads >= _MAX_RESEARCH_UPLOADS:
             await JSONResponse(
@@ -290,6 +316,11 @@ class _ApiBodyBoundMiddleware:
             else "Research upload deadline exceeded"
         )
 
+        def timeout_headers() -> dict[str, str] | None:
+            if not complete and scope.get("http_version") in ("1.0", "1.1"):
+                return {"Connection": "close"}
+            return None
+
         async def bounded_receive() -> "Message":
             nonlocal received, complete
             if complete:
@@ -302,21 +333,21 @@ class _ApiBodyBoundMiddleware:
                     message = await receive()
             except TimeoutError:
                 raise HTTPException(
-                    status_code=408, detail="Request body stopped arriving"
+                    status_code=408,
+                    detail="Request body stopped arriving",
+                    headers=timeout_headers(),
                 ) from None
+            if message["type"] == "http.request":
+                complete = not message.get("more_body", False)
             cutoff = deadline.when()
             if cutoff is not None and asyncio.get_running_loop().time() >= cutoff:
-                raise HTTPException(status_code=408, detail=deadline_detail)
+                raise HTTPException(
+                    status_code=408, detail=deadline_detail, headers=timeout_headers()
+                )
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
                 if received > limit:
-                    detail = (
-                        "Restore snapshot is too large"
-                        if is_restore
-                        else "Request body is too large"
-                    )
-                    raise HTTPException(status_code=413, detail=detail)
-                complete = not message.get("more_body", False)
+                    raise HTTPException(status_code=413, detail=size_detail)
                 if complete and cutoff is not None:
                     deadline.reschedule(None)
             return message
@@ -331,6 +362,8 @@ class _ApiBodyBoundMiddleware:
             await send(message)
 
         token = _request_spools.set(spools)
+        if is_restore_upload:
+            self.restore_upload = True
         if is_research_upload:
             self.research_uploads += 1
         try:
@@ -346,14 +379,32 @@ class _ApiBodyBoundMiddleware:
             _request_spools.reset(token)
             if is_research_upload:
                 self.research_uploads -= 1
-        await JSONResponse({"detail": deadline_detail}, status_code=408)(
-            scope, receive, send
-        )
+            if is_restore_upload:
+                work = scope.get("state", {}).get("restore_work")
+                if work is not None and not work.done():
+                    # Cancellation can end the request while its worker still owns the archive.
+                    work.add_done_callback(self._release_restore_upload)
+                else:
+                    self.restore_upload = False
+        await JSONResponse(
+            {"detail": deadline_detail}, status_code=408, headers=timeout_headers()
+        )(scope, receive, send)
 
 
 app.add_middleware(limits.ExpensiveRouteGuard, limits=lambda: _expensive_limits)
 app.add_middleware(_ApiBodyBoundMiddleware)
 app.add_middleware(browser_headers.SecurityHeadersMiddleware)
+
+
+def _unhandled_error(_request: Request, _exc: Exception) -> Response:
+    return PlainTextResponse(
+        "Internal Server Error",
+        status_code=500,
+        headers=dict(browser_headers.SECURITY_HEADERS),
+    )
+
+
+app.add_exception_handler(500, _unhandled_error)
 
 
 @lru_cache(maxsize=1)
@@ -595,7 +646,7 @@ def resolve_session(
     return resumed, resumed is not None
 
 
-@app.post("/api/offer")
+@app.post(_OFFER_PATH)
 async def offer(
     request: Request,
     gateway: Annotated[VoiceGateway, Depends(get_voice_gateway)],
@@ -646,6 +697,15 @@ async def offer(
     except HTTPException:
         record_metric("therapy_offers_total", 1, {"outcome": "rejected"})
         raise
+
+    with _admit_voice_offer():
+        return await _negotiate_offer(request, gateway, webrtc_offer)
+
+
+async def _negotiate_offer(
+    request: Request, gateway: VoiceGateway, webrtc_offer: WebRTCOffer
+) -> dict[str, object]:
+    from therapy.observability.telemetry import broad_span, record_metric
 
     store = _store()
     new_session = request.query_params.get("new_session") == "1"
@@ -851,7 +911,7 @@ def delete_session(
 
     # Distinct staged children (plan O3.1): guard / evidence-policy / delete
     # (the store adds db-delete and audio-delete children of its own).
-    with _audit("delete_session", "memory"):
+    with _audit("delete_session", "memory"), _owner_data_change(require_quiet=False):
         store = _store()
         with broad_span(
             "session_delete.guard", component="memory", operation="guard"
@@ -1326,12 +1386,44 @@ def proactivity_digests() -> dict[str, object]:
     return {"digests": digests}
 
 
-def _assert_no_live_sessions() -> None:
-    if any(live.is_active(str(session["id"])) for session in _store().sessions()):
-        raise HTTPException(
-            status_code=409,
-            detail="Disconnect live conversations before data restore/delete",
-        )
+@contextmanager
+def _admit_voice_offer() -> Generator[None]:
+    global _offers_in_progress
+    with _voice_admission:
+        if _data_change.locked():
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "reason": "warming",
+                    "message": "Your data is being restored or deleted.",
+                },
+                headers={"Retry-After": "1"},
+            )
+        _offers_in_progress += 1
+    try:
+        yield
+    finally:
+        with _voice_admission:
+            _offers_in_progress -= 1
+
+
+@contextmanager
+def _owner_data_change(*, require_quiet: bool = True) -> Generator[None]:
+    with _voice_admission:
+        if require_quiet and (_offers_in_progress or live.any_active()):
+            raise HTTPException(
+                status_code=409,
+                detail="Disconnect live conversations before data restore/delete",
+            )
+        if not _data_change.acquire(blocking=False):
+            raise HTTPException(
+                status_code=409,
+                detail="Another data restore or delete is still in progress",
+            )
+    try:
+        yield
+    finally:
+        _data_change.release()
 
 
 @app.get("/api/data/export")
@@ -1348,24 +1440,29 @@ def export_owner_data() -> Response:
         )
 
 
-def _restore_snapshot_from(payload: bytes) -> dict[str, int]:
-    """Decode and apply a validated owner-data JSON snapshot."""
+def _prepare_restore(payload: bytes) -> Callable[[], dict[str, int]]:
     decoded = json.loads(payload)
     if not isinstance(decoded, dict):
         raise ValueError("restore snapshot root must be an object")
     raw_snapshot = cast(dict[object, object], decoded)
     if not all(isinstance(key, str) for key in raw_snapshot):
         raise ValueError("restore snapshot field names must be strings")
-    return _data().restore_snapshot(cast(dict[str, object], raw_snapshot))
+    return _data().prepare_restore(cast(dict[str, object], raw_snapshot))
+
+
+def _apply_restore(payload: bytes) -> dict[str, int]:
+    apply = _prepare_restore(payload)
+    with _owner_data_change():
+        return apply()
 
 
 @app.post(_RESTORE_UPLOAD_PATH)
 async def restore_owner_data(
+    request: Request,
     file: Annotated[UploadFile, File(description="TheraPy owner-data JSON export")],
 ) -> dict[str, object]:
     """Validate completely and restore a prior owner snapshot with rollback."""
     with _audit("restore_owner_data", "data"):
-        _assert_no_live_sessions()
         maximum_upload = _RESTORE_MAX_BYTES
         payload = await file.read(maximum_upload + 1)
         await file.close()
@@ -1373,9 +1470,11 @@ async def restore_owner_data(
             raise HTTPException(
                 status_code=413, detail="Restore snapshot is too large"
             )
+        work = asyncio.create_task(asyncio.to_thread(_apply_restore, payload))
+        request.state.restore_work = work
         try:
-            result = _restore_snapshot_from(payload)
-        except (json.JSONDecodeError, ValueError, sqlite3.IntegrityError) as exc:
+            result = await asyncio.shield(work)
+        except (ValueError, sqlite3.IntegrityError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"restored": result}
 
@@ -1384,8 +1483,7 @@ async def restore_owner_data(
 def delete_owner_data(body: DeleteAllRequest) -> dict[str, bool]:
     """Erase every Phase 4 personal/corpus store after exact confirmation."""
     del body
-    with _audit("delete_owner_data", "data"):
-        _assert_no_live_sessions()
+    with _audit("delete_owner_data", "data"), _owner_data_change():
         _data().delete_all()
         return {"deleted": True}
 
@@ -1447,7 +1545,6 @@ def acceptance_proactivity_run(body: AcceptanceOutreachRun) -> dict[str, object]
 # never keyed by client IP, refills 1 token/s up to 60.
 _client_bucket = {"tokens": 60.0, "updated": 0.0}
 _CLIENT_BUCKET_CAPACITY = 60.0
-MAX_CLIENT_TELEMETRY_BYTES = 16 * 1024
 
 
 def _client_bucket_take() -> bool:
@@ -1639,7 +1736,7 @@ async def _ingest_client_telemetry(request: Request) -> dict[str, str]:
     return {"status": "accepted"}
 
 
-@app.post("/api/telemetry/client")
+@app.post(_CLIENT_TELEMETRY_PATH)
 async def client_telemetry(request: Request) -> dict[str, str]:
     """Strict first-party browser telemetry (obs plan O4.1).
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Iterator, MutableMapping
+from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -24,6 +26,8 @@ type HttpTestClient = TestClient
 
 _TURN = json.dumps({"text": "hola"}).encode()
 _OFFER = json.dumps({"sdp": "offer-sdp", "type": "offer"}).encode()
+_ERASE = b'{"confirmation":"DELETE EVERYTHING"}'
+_RESTORE_MULTIPART = "multipart/form-data; boundary=b"
 
 Reply = tuple[int, dict[str, str], bytes]
 
@@ -35,6 +39,7 @@ async def _call(
     peer: str = "203.0.113.5",
     forwarded: tuple[str, ...] = (),
     method: str = "POST",
+    content_type: str = "application/json",
 ) -> Reply:
     from therapy.server import app as app_mod
 
@@ -63,7 +68,7 @@ async def _call(
 
     raw_headers = [
         (b"host", b"testserver"),
-        (b"content-type", b"application/json"),
+        (b"content-type", content_type.encode()),
         (b"content-length", str(len(body)).encode()),
         *((b"x-forwarded-for", value.encode()) for value in forwarded),
     ]
@@ -96,6 +101,15 @@ def _run(
         return await _call(path, body, **kwargs)
 
     return portal.call(once)
+
+
+def _exported_archive(client: HttpTestClient) -> bytes:
+    status, _, snapshot = _run(client, "/api/data/export", b"", method="GET")
+    assert status == 200
+    return (
+        b'--b\r\nContent-Disposition: form-data; name="file"; filename="archive.json"'
+        b"\r\nContent-Type: application/json\r\n\r\n" + snapshot + b"\r\n--b--\r\n"
+    )
 
 
 class _Turns:
@@ -189,7 +203,7 @@ def test_a_forwarded_header_from_a_peer_that_is_not_the_proxy_is_ignored(
 def test_through_the_proxy_each_forwarded_client_has_its_own_bucket(
     limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
-    _limit(limits, rate_turn="1/600")
+    _limit(limits, rate_turn="1/600", trusted_proxies="127.0.0.1")
     client, _ = request.getfixturevalue("served")
 
     first = _run(client, "/api/turn", peer="127.0.0.1", forwarded=("198.51.100.1",))
@@ -202,7 +216,7 @@ def test_through_the_proxy_each_forwarded_client_has_its_own_bucket(
 def test_through_the_proxy_only_the_hop_it_appended_names_the_client(
     limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
-    _limit(limits, rate_turn="1/600")
+    _limit(limits, rate_turn="1/600", trusted_proxies="127.0.0.1")
     client, _ = request.getfixturevalue("served")
 
     first = _run(
@@ -224,13 +238,26 @@ def test_through_the_proxy_only_the_hop_it_appended_names_the_client(
 def test_a_proxied_request_without_a_usable_hop_is_keyed_on_the_proxy(
     limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
-    _limit(limits, rate_turn="1/600")
+    _limit(limits, rate_turn="1/600", trusted_proxies="127.0.0.1")
     client, _ = request.getfixturevalue("served")
 
     first = _run(client, "/api/turn", peer="127.0.0.1")[0]
     garbled = _run(client, "/api/turn", peer="127.0.0.1", forwarded=("not-an-ip",))[0]
 
     assert (first, garbled) == (404, 429)
+
+
+def test_only_the_documented_bridge_peer_can_name_a_forwarded_client(
+    limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    _limit(limits, rate_turn="1/600")
+    limits.delenv("THERAPY_TRUSTED_PROXIES", raising=False)
+    client, _ = request.getfixturevalue("served")
+
+    for peer, expected in [("172.18.0.1", 404), ("172.18.0.2", 429), ("127.0.0.1", 429)]:
+        first = _run(client, "/api/turn", peer=peer, forwarded=("198.51.100.1",))[0]
+        other = _run(client, "/api/turn", peer=peer, forwarded=("198.51.100.2",))[0]
+        assert (first, other) == (404, expected), peer
 
 
 def test_one_ipv6_host_is_one_client_across_its_whole_prefix(
@@ -275,6 +302,97 @@ class _HeldGateway:
 
     async def close(self) -> None:
         return None
+
+
+def test_restore_and_erase_refuse_to_apply_while_an_offer_is_connecting(
+    client: HttpTestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from therapy.server import app as app_mod
+
+    gateway = _HeldGateway()
+    monkeypatch.setitem(
+        app_mod.app.dependency_overrides, app_mod.get_voice_gateway, lambda: gateway
+    )
+    archive = _exported_archive(client)
+
+    async def scenario() -> None:
+        offer = asyncio.create_task(_call("/api/offer?new_session=1", _OFFER))
+        try:
+            async with asyncio.timeout(5):
+                while not gateway.calls:
+                    await asyncio.sleep(0)
+                restore = await _call(
+                    "/api/data/restore", archive, content_type=_RESTORE_MULTIPART
+                )
+                erase = await _call("/api/data", _ERASE, method="DELETE")
+        finally:
+            gateway.gate.set()
+            answer = await offer
+
+        assert (restore[0], erase[0], answer[0]) == (409, 409, 200)
+        retry = await _call(
+            "/api/data/restore", archive, content_type=_RESTORE_MULTIPART
+        )
+        assert retry[0] == 200
+
+    portal = client.portal
+    assert portal is not None
+    portal.call(scenario)
+
+
+def test_cancelled_restore_keeps_admission_closed_until_apply_finishes(
+    client: HttpTestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from therapy.data import DataSovereignty
+    from therapy.server import app as app_mod
+
+    gateway = _HeldGateway()
+    monkeypatch.setitem(
+        app_mod.app.dependency_overrides, app_mod.get_voice_gateway, lambda: gateway
+    )
+    archive = _exported_archive(client)
+    applying, finish = Event(), Event()
+    backup = vars(DataSovereignty)["_backup_private_files"]
+
+    def hold_backup(data: DataSovereignty, destination: Path) -> None:
+        applying.set()
+        if not finish.wait(5):
+            raise TimeoutError("restore apply was never released")
+        backup(data, destination)
+
+    monkeypatch.setattr(DataSovereignty, "_backup_private_files", hold_backup)
+
+    async def restore() -> Reply:
+        return await _call("/api/data/restore", archive, content_type=_RESTORE_MULTIPART)
+
+    async def scenario() -> None:
+        first = asyncio.create_task(restore())
+        try:
+            assert await asyncio.to_thread(applying.wait, 3)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            gateway.gate.set()
+            async with asyncio.timeout(2):
+                assert (await restore())[0] == 409
+                assert (await _call("/api/data/restore", b""))[0] == 409
+                assert (await _call("/api/offer?new_session=1", _OFFER))[0] == 503
+                assert (await _call("/api/data", _ERASE, method="DELETE"))[0] == 409
+                assert (await _call("/api/sessions/1", b"", method="DELETE"))[0] == 409
+            assert gateway.calls == []
+        finally:
+            finish.set()
+            await asyncio.gather(first, return_exceptions=True)
+
+        async with asyncio.timeout(5):
+            while (retry := await restore())[0] == 409:
+                await asyncio.sleep(0.01)
+        assert retry[0] == 200
+        assert (await _call("/api/offer?new_session=1", _OFFER))[0] == 200
+
+    portal = client.portal
+    assert portal is not None
+    portal.call(scenario)
 
 
 def test_past_the_ceiling_a_new_offer_is_refused_and_connecting_ones_are_untouched(

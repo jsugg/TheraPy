@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Protocol
+from typing import Protocol, cast
 
 import pytest
 
@@ -11,6 +11,7 @@ import pytest
 class _Response(Protocol):
     status_code: int
     headers: Mapping[str, str]
+    text: str
 
 
 class _Client(Protocol):
@@ -85,3 +86,27 @@ def test_a_header_set_by_a_route_is_not_overwritten(client: _Client) -> None:
         routes.pop(0)
 
     assert response.headers["referrer-policy"] == "no-referrer"
+
+
+def test_an_unhandled_500_carries_the_hardening_headers(client: _Client) -> None:
+    from fastapi.testclient import TestClient
+
+    from therapy.server import app as app_mod
+
+    def probe() -> None:
+        raise RuntimeError("synthetic failure")
+
+    app_mod.app.add_api_route("/__probe_raise", probe)
+    routes = app_mod.app.router.routes
+    routes.insert(0, routes.pop())
+    try:
+        errors = cast(
+            "_Client", TestClient(app_mod.app, raise_server_exceptions=False)
+        )
+        response = errors.get("/__probe_raise")
+    finally:
+        routes.pop(0)
+
+    assert response.status_code == 500
+    assert response.text == "Internal Server Error"
+    assert {name: response.headers.get(name) for name in _EXPECTED} == _EXPECTED

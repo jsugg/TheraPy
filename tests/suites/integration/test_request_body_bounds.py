@@ -7,9 +7,12 @@ import json
 import os
 import tempfile
 import time
-from collections.abc import Iterable, Iterator, Mapping, MutableMapping
+import tracemalloc
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from typing import IO, TYPE_CHECKING, Any, Protocol, cast
 
 import pytest
@@ -626,12 +629,15 @@ def restores(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 
     seen: list[int] = []
 
-    def restore(payload: bytes) -> dict[str, bool]:
-        seen.append(len(payload))
-        return {"synthetic": True}
+    def prepare(payload: bytes) -> Callable[[], dict[str, int]]:
+        def restore() -> dict[str, int]:
+            seen.append(len(payload))
+            return {"rows_restored": 0}
+
+        return restore
 
     monkeypatch.setattr(app_mod, "_RESTORE_MAX_BYTES", _RESTORE_SCALED_CAP)
-    monkeypatch.setattr(app_mod, "_restore_snapshot_from", restore)
+    monkeypatch.setattr(app_mod, "_prepare_restore", prepare)
     return seen
 
 
@@ -748,6 +754,47 @@ def test_a_restore_upload_whose_sender_goes_away_leaves_no_spool_or_freeze(
     assert _restore(client, b" " * _MIB).status == 200
 
 
+def test_a_second_restore_is_refused_unread_while_voice_can_start(
+    client: HttpTestClient, restores: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from therapy.server import app as app_mod
+    from therapy.voice.contracts import SessionTarget, WebRTCAnswer, WebRTCOffer
+
+    class Gateway:
+        async def negotiate(self, offer: WebRTCOffer, target: SessionTarget) -> WebRTCAnswer:
+            return WebRTCAnswer(sdp="answer-sdp", type="answer", pc_id="synthetic")
+
+    monkeypatch.setitem(app_mod.app.dependency_overrides, app_mod.get_voice_gateway, Gateway)
+    monkeypatch.setattr(app_mod, "_RESTORE_IDLE_DEADLINE_S", 2.0)
+    body, boundary = _multipart(b"{}")
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    receiving = Event()
+
+    def incoming() -> Iterator[bytes]:
+        receiving.set()
+        yield body[:32]
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(
+            _drive, client, "/api/data/restore", headers, incoming(), ending="stall"
+        )
+        assert receiving.wait(5)
+        competing = _drive(client, "/api/data/restore", headers, [body])
+        offer = client.post(
+            "/api/offer?new_session=1",
+            content=b'{"sdp":"offer-sdp","type":"offer"}',
+            headers={"Content-Type": "application/json"},
+        )
+        assert not first.done()
+
+    assert competing.status == 409
+    assert competing.reads == 0
+    assert offer.status_code == 200
+    assert first.result().status == 408
+    assert restores == []
+    assert _restore(client, b"{}").status == 200
+
+
 @dataclass
 class _DeadlineUpload:
     path: str
@@ -843,6 +890,83 @@ def test_an_invalid_upload_deadline_fails_startup(
             pytest.fail("invalid upload deadline allowed startup")
 
 
+@pytest.mark.parametrize(
+    ("path", "setting", "expected"),
+    [
+        ("/api/research/ingest", "THERAPY_RESEARCH_UPLOAD_DEADLINE_S", 900),
+        ("/api/data/restore", "THERAPY_RESTORE_UPLOAD_DEADLINE_S", 24_000),
+    ],
+)
+def test_the_default_deadline_fits_the_full_envelope_at_256_kbit_per_second(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch, path: str, setting: str, expected: int
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from therapy.server import app as app_mod
+
+    monkeypatch.delenv(setting, raising=False)
+    api_body_limit: Callable[[str], int] = vars(app_mod)["_api_body_limit"]
+    with TestClient(app_mod.app):
+        deadlines: dict[str, float] = vars(app_mod)["_upload_deadlines"]
+        deadline = deadlines[path]
+
+    assert deadline * 256_000 >= api_body_limit(path) * 8
+    assert deadline == expected
+
+
+def test_a_declared_oversize_offer_is_refused_before_busy_admission(
+    client: HttpTestClient,
+) -> None:
+    from therapy.server import app as app_mod
+    from therapy.server.limits import Limits
+
+    limits: Limits | None = vars(app_mod)["_expensive_limits"]
+    assert limits is not None
+    entered = 0
+    try:
+        for _ in range(limits.inflight["offer"]):
+            assert limits.enter("offer")
+            entered += 1
+        arrival = _drive(
+            client,
+            "/api/offer",
+            {"Content-Length": str(app_mod.MAX_OFFER_BODY_BYTES + 1)},
+            [],
+        )
+    finally:
+        for _ in range(entered):
+            limits.leave("offer")
+
+    assert arrival.status == 413
+    assert json.loads(arrival.body) == {"detail": "Offer body is too large"}
+    assert arrival.reads == 0
+
+
+@pytest.mark.parametrize("path", ["/api/offer", "/api/telemetry/client"])
+def test_a_streamed_body_stops_at_its_route_specific_limit(
+    client: HttpTestClient, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    from therapy.server import app as app_mod
+
+    monkeypatch.setenv("THERAPY_CLIENT_TELEMETRY", "1")
+    cap, detail = (
+        (app_mod.MAX_OFFER_BODY_BYTES, "Offer body is too large")
+        if path == "/api/offer"
+        else (app_mod.MAX_CLIENT_TELEMETRY_BYTES, "telemetry batch too large")
+    )
+    arrival = _drive(
+        client,
+        path,
+        {"Content-Type": "application/json", "Origin": "http://testserver"},
+        [b"x" * cap, b"x", b"should stay unread"],
+    )
+
+    assert arrival.status == 413
+    assert json.loads(arrival.body) == {"detail": detail}
+    assert arrival.pulled == cap + 1
+    assert arrival.reads == 2
+
+
 class _MemoryTransport(asyncio.Transport):
     def __init__(self) -> None:
         super().__init__()
@@ -866,18 +990,32 @@ class _MemoryTransport(asyncio.Transport):
         return self.closed
 
 
+def _take_wire_response(transport: _MemoryTransport, status: int) -> bytes:
+    headers, delimiter, body = bytes(transport.output).partition(b"\r\n\r\n")
+    assert delimiter
+    status_line, *fields = headers.split(b"\r\n")
+    assert status_line.split(b" ", 2)[:2] == [b"HTTP/1.1", str(status).encode()]
+    headers_by_name = dict(field.lower().split(b":", 1) for field in fields)
+    assert len(body) == int(headers_by_name[b"content-length"])
+    transport.output.clear()
+    return body
+
+
 @pytest.mark.parametrize("protocol", ["h11", "httptools"])
+@pytest.mark.parametrize("refused", [False, True], ids=["unread", "refused"])
 def test_an_unread_body_stays_in_its_http_request(
     client: HttpTestClient,
     monkeypatch: pytest.MonkeyPatch,
     spools: _Spools,
     protocol: str,
+    refused: bool,
 ) -> None:
     from uvicorn import Config
     from uvicorn.protocols.http.h11_impl import H11Protocol
     from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol
     from uvicorn.server import ServerState
 
+    from therapy import __version__
     from therapy.server import app as app_mod
 
     class _Reindexing:
@@ -890,6 +1028,8 @@ def test_an_unread_body_stays_in_its_http_request(
     monkeypatch.setattr(app_mod, "_research", _Reindexing)
     paths: list[str] = []
     reads = 0
+    path = "/api/offer" if refused else "/api/research/41/reindex"
+    status = 413 if refused else 200
 
     async def counted(scope: dict[str, Any], receive: Any, send: Any) -> None:
         paths.append(scope["path"])
@@ -909,38 +1049,125 @@ def test_an_unread_body_stays_in_its_http_request(
         connection = protocol_class(config, state, {})
         transport = _MemoryTransport()
         connection.connection_made(transport)
+        chunk = b"x" * _CHUNK
+        body_size = 16 * _MIB
+        start = f"POST {path} HTTP/1.1\r\nHost: localhost\r\n".encode()
+        framing = (
+            f"Content-Length: {body_size}\r\n\r\n".encode()
+            if refused
+            else b"Transfer-Encoding: chunked\r\n\r\n"
+        )
+        frame = chunk if refused else b"%x\r\n" % len(chunk) + chunk + b"\r\n"
         try:
-            connection.data_received(
-                b"POST /api/research/41/reindex HTTP/1.1\r\nHost: localhost\r\n"
-                b"Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n"
-            )
+            tracemalloc.start()
+            baseline, _ = tracemalloc.get_traced_memory()
+            try:
+                connection.data_received(start + framing + frame)
+                async with asyncio.timeout(4):
+                    await asyncio.gather(*state.tasks)
+                assert reads == 0
+                first_output = bytes(transport.output)
+                assert json.loads(_take_wire_response(transport, status)) == (
+                    {"detail": "Offer body is too large"}
+                    if refused
+                    else {"chunks_indexed": 1}
+                )
+
+                initially_buffered = len(connection.cycle.body)
+                assert initially_buffered <= _CHUNK
+                for _ in range(body_size // len(chunk) - 1):
+                    assert transport.reading
+                    connection.data_received(frame)
+                    assert len(connection.cycle.body) == initially_buffered
+                assert paths == [path]
+                assert transport.output == b""
+                peak = tracemalloc.get_traced_memory()[1] - baseline
+            finally:
+                tracemalloc.stop()
+            assert peak < 2 * _MIB
+
+            end = b"" if refused else b"0\r\n\r\n"
+            connection.data_received(end + b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
             async with asyncio.timeout(4):
                 await asyncio.gather(*state.tasks)
-            assert reads == 0
-            initially_buffered = len(connection.cycle.body)
-            assert initially_buffered <= _CHUNK
-
-            chunk = b"x" * _CHUNK
-            frame = b"%x\r\n" % len(chunk) + chunk + b"\r\n"
-            for _ in range(2 * _MIB // len(chunk)):
-                assert transport.reading
-                connection.data_received(frame)
-                assert len(connection.cycle.body) == initially_buffered
-            assert paths == ["/api/research/41/reindex"]
-
-            connection.data_received(
-                b"0\r\n\r\nGET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
-            )
-            async with asyncio.timeout(4):
-                await asyncio.gather(*state.tasks)
-            return bytes(transport.output)
+            output = first_output + bytes(transport.output)
+            assert json.loads(_take_wire_response(transport, 200)) == {
+                "status": "ok",
+                "version": __version__,
+            }
+            assert transport.output == b""
+            return output
         finally:
             connection.connection_lost(None)
 
     output = asyncio.run(run())
 
-    assert paths == ["/api/research/41/reindex", "/health"]
+    assert paths == [path, "/health"]
     assert reads == 0
     assert spools.files == []
-    assert output.count(b"HTTP/1.1 200 OK\r\n") == 2
-    assert b'{"chunks_indexed":1}' in output
+    if refused:
+        assert output.count(b"HTTP/1.1 413 Request Entity Too Large\r\n") == 1
+        assert output.count(b"HTTP/1.1 200 OK\r\n") == 1
+    else:
+        assert output.count(b"HTTP/1.1 200 OK\r\n") == 2
+        assert b'{"chunks_indexed":1}' in output
+
+
+@pytest.mark.parametrize("protocol", ["h11", "httptools"])
+@pytest.mark.parametrize("idle", [False, True], ids=["whole-body", "idle"])
+def test_an_incomplete_upload_408_closes_its_http1_transport(
+    client: HttpTestClient, monkeypatch: pytest.MonkeyPatch, protocol: str, idle: bool
+) -> None:
+    from uvicorn import Config
+    from uvicorn.protocols.http.h11_impl import H11Protocol
+    from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol
+    from uvicorn.server import ServerState
+
+    from therapy import __version__
+    from therapy.server import app as app_mod
+
+    path = "/api/data/restore"
+    if idle:
+        monkeypatch.setattr(app_mod, "_RESTORE_IDLE_DEADLINE_S", 0.05)
+    else:
+        deadlines: dict[str, float] = vars(app_mod)["_upload_deadlines"]
+        monkeypatch.setitem(deadlines, path, 0.05)
+    detail = "Request body stopped arriving" if idle else "Restore upload deadline exceeded"
+
+    async def run() -> None:
+        config = Config(app_mod.app, http=protocol, ws="none", log_config=None)
+        config.load()
+        state = ServerState()
+        protocol_class = H11Protocol if protocol == "h11" else HttpToolsProtocol
+        connection = protocol_class(config, state, {})
+        transport = _MemoryTransport()
+        connection.connection_made(transport)
+        try:
+            connection.data_received(
+                b"POST /api/data/restore HTTP/1.1\r\nHost: localhost\r\n"
+                b"Content-Type: multipart/form-data; boundary=b\r\n"
+                b"Content-Length: 4096\r\n\r\n--b\r\n"
+            )
+            async with asyncio.timeout(4):
+                await asyncio.gather(*state.tasks)
+            assert json.loads(_take_wire_response(transport, 408)) == {"detail": detail}
+            assert transport.is_closing()
+        finally:
+            connection.connection_lost(None)
+
+        fresh = protocol_class(config, state, {})
+        fresh_transport = _MemoryTransport()
+        fresh.connection_made(fresh_transport)
+        try:
+            fresh.data_received(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            async with asyncio.timeout(4):
+                await asyncio.gather(*state.tasks)
+            assert json.loads(_take_wire_response(fresh_transport, 200)) == {
+                "status": "ok",
+                "version": __version__,
+            }
+            assert not fresh_transport.is_closing()
+        finally:
+            fresh.connection_lost(None)
+
+    asyncio.run(run())

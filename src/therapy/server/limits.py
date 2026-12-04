@@ -8,8 +8,8 @@ is what costs, a ceiling on how many run at once across every client
 malformed one fails startup.
 
 The client address is the direct peer, unless that peer is one of
-`THERAPY_TRUSTED_PROXIES` (default: loopback). Then it is the last
-`X-Forwarded-For` hop, which is the one the proxy itself appended: every
+`THERAPY_TRUSTED_PROXIES` (default: the netcup ingress peer, `172.18.0.1`). Use
+the last `X-Forwarded-For` hop, which is the address the proxy set or appended. Every
 `X-Forwarded-For` line is joined with "," in arrival order, split on ",", and
 the last non-empty element must be a bare IP address, or the peer is used.
 IPv6 clients are keyed by their /64.
@@ -50,7 +50,7 @@ _ROUTES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("POST", re.compile(r"/api/sessions/[^/]+/finalize"), "session_work"),
 )
 
-_TRUSTED_DEFAULT = "127.0.0.0/8,::1/128"
+_TRUSTED_DEFAULT = "172.18.0.1/32"
 _MAX_CLIENTS = 4096
 _BUSY_RETRY_AFTER_S = 5
 
