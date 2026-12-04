@@ -115,6 +115,36 @@ def test_queue_records_snapshot_delivery_and_exact_confirmation(
     ] == [1, 0, 0]
 
 
+@pytest.mark.parametrize("route", ["node", "session", "purge"])
+def test_proposal_sync_cannot_enqueue_a_claim_deleted_after_its_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    model = UserModel(tmp_path)
+    node = _proposed_node(model)
+    service = insight.InsightService(model)
+    read = model.get_node
+
+    def delete_after_read(node_id: int) -> GraphNode | None:
+        claim = read(node_id)
+        if claim is None:
+            return None
+        if route == "node":
+            assert model.delete_node(node)
+        elif route == "session":
+            for session_id in ("s1", "s2"):
+                model.delete_session_evidence(session_id, remove_derived=True)
+        else:
+            model.add_boundary("never_store", "skips lunch")
+        assert read(node) is None
+        return claim
+
+    monkeypatch.setattr(model, "get_node", delete_after_read)
+
+    assert service.sync_proposals() == 0
+    assert service.list() == []
+    assert service.next_for_topic("lunch", "current") is None
+
+
 def test_rejection_updates_only_claim_just_delivered(
     tmp_path: Path, metric_calls: list[MetricCall]
 ) -> None:
