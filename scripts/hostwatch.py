@@ -397,6 +397,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the bounded hostwatch notification adapter selection."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--notify", choices=("none", "macos"), default="none")
+    parser.add_argument(
+        "--provider", choices=("macos", "rootless-docker"), default="macos"
+    )
     return parser.parse_args(argv)
 
 
@@ -409,10 +412,29 @@ def main(argv: list[str] | None = None) -> int:
             probe_timeout=_float_env("HOSTWATCH_TIMEOUT", DEFAULT_TIMEOUT),
             interval=_float_env("HOSTWATCH_INTERVAL", DEFAULT_INTERVAL),
             max_failures=_int_env("HOSTWATCH_FAILURES", DEFAULT_FAILURES),
-            container_cmd=DEFAULT_CONTAINER_CMD,
+            container_cmd=(
+                ["docker", "compose", "--project-name", "therapy", "restart", "therapy"]
+                if args.provider == "rootless-docker"
+                else DEFAULT_CONTAINER_CMD
+            ),
             daemon_check_cmd=DEFAULT_DAEMON_CHECK_CMD,
-            provider_restart_cmds=DEFAULT_PROVIDER_RESTART_CMDS,
-            post_restart_cmd=DEFAULT_POST_RESTART_CMD,
+            provider_restart_cmds=(
+                []
+                if args.provider == "rootless-docker"
+                else DEFAULT_PROVIDER_RESTART_CMDS
+            ),
+            post_restart_cmd=(
+                [
+                    "docker",
+                    "compose",
+                    "--project-name",
+                    "therapy",
+                    "restart",
+                    "therapy",
+                ]
+                if args.provider == "rootless-docker"
+                else DEFAULT_POST_RESTART_CMD
+            ),
             settle=_float_env("HOSTWATCH_SETTLE", DEFAULT_SETTLE),
             state_file=Path(
                 os.environ.get("HOSTWATCH_STATE_FILE", str(DEFAULT_STATE_FILE))
