@@ -318,7 +318,7 @@ class _ApiBodyBoundMiddleware:
 
         def timeout_headers() -> dict[str, str] | None:
             if not complete and scope.get("http_version") in ("1.0", "1.1"):
-                return {"Connection": "close"}
+                return {"Connection": "close", "X-Therapy-Upload-Cut": "1"}
             return None
 
         async def bounded_receive() -> "Message":

@@ -141,15 +141,22 @@ Caddy strips the upstream `Connection: close` header. Enable
 `enable_full_duplex` in the Caddy listener's `servers` options so HTTP/1
 can receive an early response while the client is still uploading. In the
 app's `reverse_proxy` block, set the upstream `Expect: 100-continue` wait
-and close the downstream HTTP/1 connection on a 408 or 413.
+and close the downstream HTTP/1 connection when TheraPy cut off an upload
+with a 408 or 413. TheraPy marks those replies with `X-Therapy-Upload-Cut`;
+HTTP/2 and HTTP/3 must not carry `Connection`.
 
 ```caddyfile
 transport http {
     expect_continue_timeout 2s
 }
-@upload_cut status 408 413
+header_down -X-Therapy-Upload-Cut
+@upload_cut {
+    status 408 413
+    header X-Therapy-Upload-Cut 1
+}
 handle_response @upload_cut {
-    header Connection close
+    @downstream_http1 expression {http.request.proto}.startsWith("HTTP/1.")
+    header @downstream_http1 Connection close
     copy_response
 }
 ```

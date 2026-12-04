@@ -1072,6 +1072,7 @@ def test_an_unread_body_stays_in_its_http_request(
                     if refused
                     else {"chunks_indexed": 1}
                 )
+                assert not transport.is_closing()
 
                 initially_buffered = len(connection.cycle.body)
                 assert initially_buffered <= _CHUNK
@@ -1174,8 +1175,9 @@ def test_an_incomplete_upload_408_closes_its_http1_transport(
 
 
 @pytest.mark.parametrize("protocol", ["h11", "httptools"])
+@pytest.mark.parametrize("complete", [False, True], ids=["incomplete", "complete"])
 def test_a_chunked_body_past_its_cap_413_closes_its_http1_transport(
-    client: HttpTestClient, protocol: str
+    client: HttpTestClient, protocol: str, complete: bool
 ) -> None:
     from uvicorn import Config
     from uvicorn.protocols.http.h11_impl import H11Protocol
@@ -1199,13 +1201,16 @@ def test_a_chunked_body_past_its_cap_413_closes_its_http1_transport(
                 b"Content-Type: application/json\r\n"
                 b"Transfer-Encoding: chunked\r\n\r\n"
                 + (b"%x\r\n" % len(chunk) + chunk + b"\r\n") * 5
+                + (b"0\r\n\r\n" if complete else b"")
             )
             async with asyncio.timeout(4):
                 await asyncio.gather(*state.tasks)
+            head = bytes(transport.output).partition(b"\r\n\r\n")[0].lower()
             assert json.loads(_take_wire_response(transport, 413)) == {
                 "detail": "Offer body is too large"
             }
-            assert transport.is_closing()
+            assert (b"\r\nx-therapy-upload-cut: 1" in head) is not complete
+            assert transport.is_closing() is not complete
         finally:
             connection.connection_lost(None)
 
