@@ -100,6 +100,11 @@ class ReplyLanguage:
     def pinned(self) -> str | None:
         return self._pin
 
+    @property
+    def established(self) -> bool:
+        """Whether auto has detected a language or resumed a conversation."""
+        return self._established
+
     @staticmethod
     def _transition(outcome: str) -> None:
         """Finite reply-language transition evidence (plan O3.2) — only on
