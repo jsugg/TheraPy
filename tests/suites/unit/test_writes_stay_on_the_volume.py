@@ -117,12 +117,14 @@ def test_guarded_export_refuses_database_links(
     assert "outside the data directory" in capsys.readouterr().err
 
 
-def test_guarded_export_replaces_hard_link_without_changing_target(
-    required: Path, tmp_path: Path
+@pytest.mark.parametrize("setting", ["0", "1"])
+def test_export_replaces_hard_link_without_changing_target(
+    volume: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str,
 ) -> None:
+    monkeypatch.setenv("THERAPY_REQUIRE_DATA_MARKER", setting)
     outside = tmp_path / "original"
     outside.write_bytes(b"original")
-    output = required / "exports" / "export.json"
+    output = volume / "exports" / "export.json"
     output.parent.mkdir()
     output.hardlink_to(outside)
 
@@ -231,10 +233,55 @@ def test_guarded_commands_refuse_a_missing_data_directory(
     assert "Verify the volume is mounted" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("path", ["therapy.db", "therapy.db-wal", "audio/capture.json", ".encrypted-volume"])
-def test_guarded_export_refuses_live_storage(
-    required: Path, capsys: pytest.CaptureFixture[str], path: str,
+@pytest.mark.parametrize("path", ["therapy.db", "therapy.db-wal", "therapy.db-shm", "audio/capture.json", ".encrypted-volume"])
+@pytest.mark.parametrize("setting", ["0", "1"])
+def test_export_refuses_live_storage(
+    volume: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    path: str, setting: str,
 ) -> None:
-    assert memory_main(["export", "--output", str(required / path)]) == 1
+    monkeypatch.setenv("THERAPY_REQUIRE_DATA_MARKER", setting)
+    assert memory_main(["export", "--output", str(volume / path)]) == 1
     assert "live storage" in capsys.readouterr().err
-    assert list(required.iterdir()) == [required / MARKER_NAME]
+    assert list(volume.iterdir()) == [volume / MARKER_NAME]
+
+
+@pytest.mark.parametrize("setting", ["0", "1"])
+def test_export_refuses_a_hard_link_to_live_database(
+    volume: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    setting: str,
+) -> None:
+    from therapy.memory import MemoryStore
+
+    monkeypatch.setenv("THERAPY_REQUIRE_DATA_MARKER", setting)
+    MemoryStore(volume).create_session()
+    database = volume / "therapy.db"
+    before = database.read_bytes()
+    output = volume / "exports" / "alias.json"
+    output.parent.mkdir()
+    output.hardlink_to(database)
+
+    assert memory_main(["export", "--output", str(output)]) == 1
+    assert "live storage" in capsys.readouterr().err
+    assert output.samefile(database)
+    assert database.read_bytes() == before
+
+
+@pytest.mark.parametrize("setting", ["0", "1"])
+def test_delete_reports_removing_only_the_exports_symlink(
+    volume: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], setting: str,
+) -> None:
+    monkeypatch.setenv("THERAPY_REQUIRE_DATA_MARKER", setting)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    snapshot = outside / "snapshot.json"
+    snapshot.write_text("original")
+    exports = volume / "exports"
+    exports.symlink_to(outside, target_is_directory=True)
+
+    assert memory_main(["delete", "--yes"]) == 0
+    assert not exports.is_symlink()
+    assert snapshot.read_text() == "original"
+    err = capsys.readouterr().err
+    assert "Removed the exports/ symlink." in err
+    assert "Removed exports/." not in err

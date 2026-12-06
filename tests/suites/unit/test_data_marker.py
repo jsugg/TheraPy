@@ -286,3 +286,20 @@ def test_dm_crypt_probe_failure_logs_at_warning_and_allows_startup(
         and getattr(record, "outcome", None) == "unavailable"
         for record in caplog.records
     )
+
+
+@pytest.mark.parametrize("target", ["INTEGRITY", "VERITY"])
+def test_dm_crypt_does_not_count_non_encrypting_targets(tmp_path: Path, target: str) -> None:
+    from therapy.server.data_marker import (
+        _dm_crypt,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    mapped = tmp_path / "mapped"
+    (mapped / "dm").mkdir(parents=True)
+    (mapped / "dm" / "uuid").write_text(f"CRYPT-{target}-fixture")
+    (mapped / "slaves").mkdir()
+    (mapped / "slaves" / "disk").symlink_to(disk, target_is_directory=True)
+
+    assert _dm_crypt(mapped, set()) == "no"
