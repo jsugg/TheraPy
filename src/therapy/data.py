@@ -619,8 +619,8 @@ class DataSovereignty:
         with self._connect() as connection:
             connection.execute("VACUUM")
 
-    def delete_all(self) -> bool:
-        """Erase owner data and report whether the exports directory was removed."""
+    def delete_all(self) -> Literal["directory", "symlink"] | None:
+        """Erase owner data and report what was removed at exports/."""
         from therapy.observability.logging import emit_event
 
         exports = self.data_dir / EXPORTS_DIR
@@ -630,18 +630,18 @@ class DataSovereignty:
                 if live.resolve().is_relative_to(exports_root):
                     raise DataVolumeRefused(f"Cannot remove {exports}/ containing live storage {live}")
 
-        removed_exports = False
+        removed_exports: Literal["directory", "symlink"] | None = None
 
         def delete_private_files_backups_and_exports() -> None:
             nonlocal removed_exports
             self._delete_private_files_and_backups()
             if exports.is_symlink():
                 exports.unlink()
+                removed_exports = "symlink"
             elif exports.is_dir():
-                shutil.rmtree(confined_data_path(exports))
-            else:
-                return
-            removed_exports = True
+                confined_data_path(exports)
+                shutil.rmtree(exports)
+                removed_exports = "directory"
 
         stages = (
             ("proactivity", self.proactivity.delete_all),

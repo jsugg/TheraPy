@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from tempfile import mkstemp
 from typing import cast
 
 from therapy.data import DataSovereignty
@@ -55,9 +56,13 @@ def _parser() -> argparse.ArgumentParser:
 
 def _private_write(path: Path, payload: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "wb") as handle:
-        handle.write(payload)
+    descriptor, temporary = mkstemp(dir=path.parent, prefix=".export-", suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def _print_json(value: object) -> None:
@@ -87,6 +92,7 @@ def main(argv: list[str] | None = None) -> int:
                 if output is None:
                     sys.stdout.buffer.write(payload)
                 else:
+                    refuse_live_export_path(data_dir, output)
                     _private_write(output, payload)
             return 0
         if args.command == "restore":
@@ -108,8 +114,10 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             removed_exports = DataSovereignty().delete_all()
             print("Deleted all TheraPy owner data and corpus.", file=sys.stderr)
-            if removed_exports:
+            if removed_exports == "directory":
                 print("Removed exports/.", file=sys.stderr)
+            elif removed_exports == "symlink":
+                print("Removed the exports/ symlink.", file=sys.stderr)
             return 0
 
         research = ResearchKB()

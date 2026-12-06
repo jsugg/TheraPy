@@ -15,6 +15,10 @@ from uuid import uuid4
 MARKER_NAME = ".encrypted-volume"
 EXPORTS_DIR = "exports"
 _SETTING = "THERAPY_REQUIRE_DATA_MARKER"
+_CRYPT_UUID_PREFIXES = (
+    "CRYPT-LUKS1-", "CRYPT-LUKS2-", "CRYPT-PLAIN-", "CRYPT-LOOPAES-",
+    "CRYPT-TCRYPT-", "CRYPT-BITLK-", "CRYPT-FVAULT2-",
+)
 
 
 class DataVolumeRefused(RuntimeError):
@@ -55,7 +59,7 @@ def _dm_crypt(device: Path, ancestors: set[Path]) -> CryptStatus:
         if device in ancestors:
             return "unavailable"
         uuid = device / "dm" / "uuid"
-        if uuid.is_file() and uuid.read_text().startswith("CRYPT-"):
+        if uuid.is_file() and uuid.read_text().startswith(_CRYPT_UUID_PREFIXES):
             return "yes"
         try:
             slaves = list((device / "slaves").iterdir())
@@ -99,12 +103,19 @@ def live_storage_paths(root: Path) -> tuple[Path, ...]:
 
 def refuse_live_export_path(root: Path, output: Path) -> None:
     destination = output.resolve()
+    absolute_output = Path(os.path.abspath(output))
     for live in live_storage_paths(root):
         if (
             destination.is_relative_to(live.resolve())
-            or Path(os.path.abspath(output)).is_relative_to(Path(os.path.abspath(live)))
+            or absolute_output.is_relative_to(Path(os.path.abspath(live)))
         ):
             raise DataVolumeRefused(f"Export output {output} overlaps live storage {live}")
+        try:
+            aliases_live_storage = destination.samefile(live)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if aliases_live_storage:
+            raise DataVolumeRefused(f"Export output {output} aliases live storage {live}")
 
 
 @dataclass(frozen=True)
