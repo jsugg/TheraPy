@@ -20,6 +20,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import ParamSpec, TypeVar, cast
 
+from therapy.server.data_marker import confined_data_path, confined_sqlite_path
+
 JsonScalar = str | int | None
 RowDict = dict[str, JsonScalar]
 P = ParamSpec("P")
@@ -91,7 +93,7 @@ class MemoryStore:
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
         """Open a configured SQLite connection for one method call."""
-        connection = sqlite3.connect(self._db_path, timeout=30.0)
+        connection = sqlite3.connect(confined_sqlite_path(self._db_path), timeout=30.0)
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA journal_mode=WAL")
@@ -319,7 +321,7 @@ class MemoryStore:
 
                 if audio is not None:
                     relative_path = Path("audio") / session_id / f"{turn_id}.wav"
-                    archive_path = self.data_dir / relative_path
+                    archive_path = confined_data_path(self.data_dir / relative_path)
                     archive_path.parent.mkdir(parents=True, exist_ok=True)
                     _write_wav(archive_path, audio, sample_rate)
                     connection.execute(

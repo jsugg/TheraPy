@@ -54,6 +54,7 @@ from therapy.observability.model import (
     Outcome,
     Provider,
 )
+from therapy.server.data_marker import DataVolumeRefused, confined_sqlite_path
 
 
 class CaptureUnavailable(RuntimeError):
@@ -575,6 +576,7 @@ def inspect_product_storage() -> None:
 
 def _inspect_product_backlogs(db_path: Path) -> bool:
     """Publish content-free pending-work gauges from the product database."""
+    db_path = confined_sqlite_path(db_path)
     if not db_path.is_file():
         return False
     from datetime import UTC, datetime
@@ -584,7 +586,7 @@ def _inspect_product_backlogs(db_path: Path) -> bool:
     connection: sqlite3.Connection | None = None
     try:
         connection = sqlite3.connect(
-            f"file:{db_path}?mode=ro", uri=True, timeout=1.0
+            f"{db_path.absolute().as_uri()}?mode=ro", uri=True, timeout=1.0
         )
         connection.row_factory = sqlite3.Row
         tables = {
@@ -836,6 +838,8 @@ async def start_capture(
             group_commit_ms=config.group_commit_ms,
         )
         await writer.start()
+    except DataVolumeRefused:
+        raise
     except Exception as exc:
         emit_event(
             "capture_degraded",

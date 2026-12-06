@@ -93,6 +93,11 @@ def _otlp_endpoint(name: str, default: str | None) -> str | None:
     return raw.rstrip("/")
 
 
+def interaction_journal_path(data_dir: Path) -> Path:
+    configured = os.environ.get("THERAPY_INTERACTION_JOURNAL", "").strip()
+    return Path(configured) if configured else data_dir / "interaction-journal.sqlite3"
+
+
 @dataclass(frozen=True, slots=True)
 class ObservabilityConfig:
     """Validated once at startup; safe to log via `fingerprint()`."""
@@ -115,9 +120,7 @@ class ObservabilityConfig:
     @classmethod
     def from_env(cls) -> ObservabilityConfig:
         data_dir = Path(os.environ.get("THERAPY_DATA_DIR", "data"))
-        journal_default = data_dir / "interaction-journal.sqlite3"
-        journal_raw = os.environ.get("THERAPY_INTERACTION_JOURNAL", "").strip()
-        journal_path = Path(journal_raw) if journal_raw else journal_default
+        journal_path = interaction_journal_path(data_dir)
 
         # The journal must never share a file with the product database.
         # `therapy.db` is THE product DB (MemoryStore/UserModel/research all

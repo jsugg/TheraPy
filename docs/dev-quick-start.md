@@ -382,6 +382,36 @@ docker compose exec therapy uv run --no-dev python -m therapy.memory export > th
 docker compose exec therapy uv run --no-dev python -m therapy.memory delete --yes
 ```
 
+### Require an attested data volume
+
+For an existing encrypted install, first unlock the volume and verify that the
+running service and maintenance CLI see the same writable mount at
+`THERAPY_DATA_DIR`. On Linux, use `findmnt -T "$THERAPY_DATA_DIR"` to check the
+mount and its source. Confirm encryption using your storage tooling. With an
+account that can write to that mount, create a regular, non-symlink file named
+`.encrypted-volume` in the data root. The service account needs directory
+traversal and write access.
+
+Set `THERAPY_REQUIRE_DATA_MARKER=1` in the service and CLI environment, then
+restart and confirm the app reaches ready. The marker is the operator's
+attestation. Linux startup reports whether it detects dm-crypt in the backing
+device stack. Guarded startup rejects tmpfs and ramfs. Keep the product database
+and interaction journal, including SQLite sidecars, on the marked volume.
+
+With the guard enabled, pass `--output` under the data root's `exports/`
+directory. Other destinations inside the root are refused. `delete --yes`
+removes `exports/` with the owner data. Move any snapshot you intend to keep
+using your own storage tools before deleting.
+
+On Linux, a nested btrfs subvolume may report a device ID absent from mountinfo.
+The guard refuses that layout when it cannot identify the filesystem.
+
+For a Compose service with the encrypted volume mounted at `/data`, run:
+
+```bash
+docker compose exec therapy uv run --no-dev python -m therapy.memory export --output /data/exports/therapy-data.json
+```
+
 ---
 
 ## 10. Debugging playbook

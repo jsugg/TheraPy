@@ -25,6 +25,7 @@ from therapy.knowledge.user_model import (
 )
 from therapy.memory.summarizer import complete, render_transcript
 from therapy.observability.model import InteractionOperation
+from therapy.server.data_marker import confined_sqlite_path
 
 type Recapper = Callable[[str], Awaitable[str]]
 type InsightState = Literal[
@@ -165,7 +166,7 @@ class InsightService:
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
-        connection = sqlite3.connect(self._db_path, timeout=30.0)
+        connection = sqlite3.connect(confined_sqlite_path(self._db_path), timeout=30.0)
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA foreign_keys=ON")

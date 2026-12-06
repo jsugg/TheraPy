@@ -7,10 +7,16 @@ import json
 import os
 import sys
 from pathlib import Path
+from tempfile import mkstemp
 from typing import cast
 
 from therapy.data import DataSovereignty
 from therapy.knowledge.research import ResearchKB
+from therapy.server.data_marker import (
+    DataVolumeRefused,
+    refuse_live_export_path,
+    require_data_marker,
+)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -49,10 +55,18 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _private_write(path: Path, payload: bytes) -> None:
+    if path.exists() and not path.is_file():
+        with path.open("wb") as handle:
+            handle.write(payload)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "wb") as handle:
-        handle.write(payload)
+    descriptor, temporary = mkstemp(dir=path.parent, prefix=".export-", suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def _print_json(value: object) -> None:
@@ -63,12 +77,27 @@ def main(argv: list[str] | None = None) -> int:
     """Run one owner maintenance command and return a process exit code."""
     args = _parser().parse_args(argv)
     try:
+        data_dir = Path(os.environ.get("THERAPY_DATA_DIR", "data"))
+        volume = require_data_marker(data_dir)
         if args.command == "export":
-            payload = DataSovereignty().export_json()
-            if args.output is None:
-                sys.stdout.buffer.write(payload)
+            output: Path | None = args.output
+            if output is not None:
+                refuse_live_export_path(data_dir, output)
+            if volume is not None:
+                if output is None:
+                    raise DataVolumeRefused("Guarded export requires --output inside exports/")
+                volume.sqlite_path(volume.root / "therapy.db")
+                volume.export_parent(output)
+                payload = DataSovereignty(volume.root).export_json()
+                refuse_live_export_path(data_dir, output)
+                volume.write_export(output, payload)
             else:
-                _private_write(args.output, payload)
+                payload = DataSovereignty(data_dir).export_json()
+                if output is None:
+                    sys.stdout.buffer.write(payload)
+                else:
+                    refuse_live_export_path(data_dir, output)
+                    _private_write(output, payload)
             return 0
         if args.command == "restore":
             if not args.yes:
@@ -87,8 +116,12 @@ def main(argv: list[str] | None = None) -> int:
             if not args.yes:
                 print("Refusing to delete personal data without --yes.", file=sys.stderr)
                 return 2
-            DataSovereignty().delete_all()
+            removed_exports = DataSovereignty().delete_all()
             print("Deleted all TheraPy owner data and corpus.", file=sys.stderr)
+            if removed_exports == "directory":
+                print("Removed exports/.", file=sys.stderr)
+            elif removed_exports == "symlink":
+                print("Removed the exports/ symlink.", file=sys.stderr)
             return 0
 
         research = ResearchKB()
@@ -129,6 +162,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("research document not found")
             _print_json({"deleted": args.document_id})
             return 0
+    except DataVolumeRefused as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
         print(f"error: {type(exc).__name__}", file=sys.stderr)
         return 1

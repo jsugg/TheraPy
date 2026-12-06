@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import cast
 from uuid import uuid4
 
+from therapy.server.data_marker import confined_data_path, confined_sqlite_path
+
 SCHEMA_COMPONENT = "knowledge"
 SCHEMA_VERSION = 3
 TOMBSTONE_KEY_FILE = "tombstone.key"
@@ -98,7 +100,7 @@ def normalize_statement(value: str) -> str:
 
 def load_or_create_tombstone_key(data_dir: Path) -> bytes:
     """Load the local tombstone HMAC key, creating it with owner-only mode."""
-    path = data_dir / TOMBSTONE_KEY_FILE
+    path = confined_data_path(data_dir / TOMBSTONE_KEY_FILE)
     if path.exists():
         key = path.read_bytes()
         if len(key) != 32:
@@ -980,7 +982,7 @@ def backup_if_needed(db_path: Path, connection: sqlite3.Connection) -> Path | No
             destination = db_path.with_name(
                 f"{db_path.name}.pre-phase4-{timestamp}.bak"
             )
-            shutil.copy2(db_path, destination)
+            shutil.copy2(confined_data_path(db_path), confined_data_path(destination))
         except Exception as exc:
             record_metric("therapy_backups_total", 1, {"outcome": "error"})
             emit_event(
@@ -1009,6 +1011,7 @@ def migrate_database(db_path: Path) -> Path | None:
     connection: sqlite3.Connection | None = None
     backup_failed = False
     try:
+        db_path = confined_sqlite_path(db_path)
         connection = sqlite3.connect(db_path, timeout=30.0)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")

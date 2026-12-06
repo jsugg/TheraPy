@@ -30,6 +30,7 @@ from therapy.knowledge.research_ingest import (
     validate_input,
 )
 from therapy.knowledge.schema import migrate_database
+from therapy.server.data_marker import confined_data_path, confined_sqlite_path
 
 CHUNK_POLICY_VERSION = "research-blocks-v2-800"
 DEFAULT_RELEVANCE_THRESHOLD = 0.28
@@ -216,13 +217,13 @@ class ResearchKB:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / "therapy.db"
         migrate_database(self.db_path)
-        self.artifact_dir = self.data_dir / "research" / "sources"
+        self.artifact_dir = confined_data_path(self.data_dir / "research" / "sources")
         self.artifact_dir.mkdir(parents=True, exist_ok=True)
         self.embedder = embedder or FastEmbedBackend(self.data_dir)
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
-        connection = sqlite3.connect(self.db_path, timeout=30.0)
+        connection = sqlite3.connect(confined_sqlite_path(self.db_path), timeout=30.0)
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA foreign_keys=ON")
@@ -244,7 +245,7 @@ class ResearchKB:
     def _artifact_path(self, digest: str, filename: str) -> Path:
         suffix = Path(filename).suffix.casefold()[:12]
         safe_suffix = suffix if re.fullmatch(r"\.[a-z0-9]+", suffix) else ".bin"
-        return self.artifact_dir / f"{digest}{safe_suffix}"
+        return confined_data_path(self.artifact_dir / f"{digest}{safe_suffix}")
 
     def _write_artifact(self, digest: str, filename: str, data: bytes) -> Path:
         with _research_stage("artifact"):
@@ -1009,7 +1010,7 @@ class ResearchKB:
             artifact_path = document.get("artifact_path")
             artifact = self.data_dir / str(artifact_path) if artifact_path else None
             document["artifact_base64"] = (
-                base64.b64encode(artifact.read_bytes()).decode("ascii")
+                base64.b64encode(confined_data_path(artifact).read_bytes()).decode("ascii")
                 if artifact is not None and artifact.is_file()
                 else None
             )
