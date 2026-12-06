@@ -51,3 +51,8 @@ def release(session_id: str, token: object) -> None:
 def is_active(session_id: str) -> bool:
     """Whether any live pipeline currently owns this session."""
     return session_id in _owners
+
+
+def any_active() -> bool:
+    """Whether any voice pipeline owns a session."""
+    return bool(_owners)

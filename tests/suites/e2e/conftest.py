@@ -3,7 +3,7 @@
 Everything runs against an *isolated* server: a second uvicorn on a test port
 with its own temp data dir. The E2E therefore never touches the real /data —
 a scripted client sharing the container's store polluted the owner's sessions
-during field testing (docs/SPEC.md Hardening 7-9), and this keeps the browser
+during field testing (internal specification, Hardening 7-9), and this keeps the browser
 tests deterministic besides.
 """
 
