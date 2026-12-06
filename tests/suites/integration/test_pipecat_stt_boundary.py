@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import shutil
+import subprocess
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Protocol, cast
 
 import numpy as np
@@ -49,9 +55,7 @@ class _TranscriptionInfo:
 class _FakeWhisper:
     """Small faster-whisper behavioral fake; decoding stays lazy-compatible."""
 
-    def __init__(
-        self, segments: list[_Segment], info: _TranscriptionInfo
-    ) -> None:
+    def __init__(self, segments: list[_Segment], info: _TranscriptionInfo) -> None:
         self._segments = segments
         self._info = info
         self.calls: list[tuple[str | None, bool]] = []
@@ -96,21 +100,13 @@ def _load_boundary() -> _LoadWhisper:
     return cast(_LoadWhisper, value)
 
 
-@pytest.mark.parametrize(
-    ("opening_logprob", "expected"), [(-0.1, "Hola me llamo Ana"), (-4.0, "")]
-)
-def test_transcribe_utterance_keeps_or_rejects_whole_decode(
-    opening_logprob: float, expected: str
-) -> None:
+def test_transcribe_utterance_drops_rejected_segments_from_a_valid_decode() -> None:
     fake = _FakeWhisper(
         [
-            _Segment(
-                " Hola ",
-                no_speech_prob=0.99,
-                avg_logprob=opening_logprob,
-                compression_ratio=3.1,
-            ),
-            _Segment("me llamo Ana", no_speech_prob=0.99, avg_logprob=-4.0),
+            _Segment(" Hola "),
+            _Segment("You", no_speech_prob=0.860, avg_logprob=-0.923),
+            _Segment(" me llamo Ana "),
+            _Segment("Me llamo Ana. Me llamo Ana.", compression_ratio=3.1),
         ],
         _TranscriptionInfo("es", 0.94),
     )
@@ -120,10 +116,143 @@ def test_transcribe_utterance_keeps_or_rejects_whole_decode(
         cast("WhisperModel", fake), audio, None, 0.6
     )
 
-    assert text == expected
+    assert text == "Hola me llamo Ana"
     assert language == "es"
     assert probability == 0.94
     assert fake.calls == [(None, False)]
+
+
+def test_unsupported_hallucination_redecodes_in_conversation_language(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    foreign = _FakeWhisper(
+        [_Segment("뵐게요. 뵐게요.", 0.2, -1.6, 3.1)],
+        _TranscriptionInfo("ko", 0.99),
+    )
+    anchored = _FakeWhisper([_Segment("I need time.")], _TranscriptionInfo("en", 1.0))
+
+    def transcribe(
+        audio: NDArray[np.float32],
+        *,
+        language: str | None,
+        condition_on_previous_text: bool,
+    ) -> tuple[list[_Segment], _TranscriptionInfo]:
+        decoder = foreign if language is None else anchored
+        return decoder.transcribe(
+            audio,
+            language=language,
+            condition_on_previous_text=condition_on_previous_text,
+        )
+
+    monkeypatch.setattr(MultilingualWhisperSTTService, "_load", lambda _service: None)
+    service = MultilingualWhisperSTTService()
+    monkeypatch.setattr(service, "_model", SimpleNamespace(transcribe=transcribe))
+
+    async def collect() -> list[str]:
+        return [frame.text async for frame in service.run_stt(bytes(3200))]
+
+    assert asyncio.run(collect()) == ["I need time."]
+    assert foreign.calls == [(None, False)]
+    assert anchored.calls == [("en", False)]
+
+
+@pytest.fixture(scope="module")
+def cached_whisper() -> WhisperModel:
+    from faster_whisper import WhisperModel
+    from faster_whisper.utils import download_model
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    try:
+        model_path = download_model("small", local_files_only=True)
+    except LocalEntryNotFoundError:
+        pytest.skip("cached faster-whisper small model is required")
+    return WhisperModel(model_path, device="cpu", compute_type="int8", cpu_threads=2)
+
+
+@pytest.fixture
+def flite_audio(tmp_path: Path) -> Callable[[str], NDArray[np.float32]]:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("ffmpeg with flite is required")
+    filters = subprocess.check_output([ffmpeg, "-hide_banner", "-filters"], text=True)
+    if "flite" not in filters:
+        pytest.skip("ffmpeg with flite is required")
+
+    def synthesize(phrase: str) -> NDArray[np.float32]:
+        (tmp_path / "phrase.txt").write_text(phrase, encoding="utf-8")
+        audio = subprocess.check_output(
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "flite=textfile=phrase.txt",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-f",
+                "f32le",
+                "-",
+            ],
+            cwd=tmp_path,
+        )
+        return np.frombuffer(audio, dtype=np.float32)
+
+    return synthesize
+
+
+@pytest.mark.integration
+def test_real_whisper_emits_no_frame_for_silence(
+    cached_whisper: WhisperModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pipeline, "_whisper_model", cached_whisper)
+    service = MultilingualWhisperSTTService()
+
+    async def collect() -> list[str]:
+        return [frame.text async for frame in service.run_stt(bytes(3 * 16000 * 2))]
+
+    texts = asyncio.run(collect())
+    print(f"silence frames: {texts!r}")
+    assert texts == []
+
+
+@pytest.mark.integration
+def test_real_whisper_drops_noise_tail(
+    cached_whisper: WhisperModel, flite_audio: Callable[[str], NDArray[np.float32]]
+) -> None:
+    noise = np.random.default_rng(32).normal(0, 0.035, 32 * 16000).astype(np.float32)
+    audio = np.concatenate((flite_audio("I need time."), noise))
+    text, _, _ = _transcribe_boundary()(cached_whisper, audio, None, 0.6)
+
+    print(f"noise tail transcript: {text!r}")
+    assert text == "I need time."
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("phrase", "repetitions", "expected"),
+    [
+        ("I need time.", 3, r"I need time[.!]"),
+        ("No, no, I need time!", 2, r"No(?:pe)?, no(?:pe)?, I need time[.!]"),
+    ],
+)
+def test_real_whisper_preserves_repetition(
+    cached_whisper: WhisperModel,
+    flite_audio: Callable[[str], NDArray[np.float32]],
+    phrase: str,
+    repetitions: int,
+    expected: str,
+) -> None:
+    passage = np.concatenate((flite_audio(phrase), np.zeros(6400, dtype=np.float32)))
+    text, _, _ = _transcribe_boundary()(
+        cached_whisper, np.tile(passage, repetitions), None, 0.6
+    )
+
+    print(f"{phrase!r} x{repetitions}: {text!r}")
+    assert re.fullmatch(" ".join([expected] * repetitions), text, re.IGNORECASE)
 
 
 def test_run_stt_decodes_in_worker_thread_and_records_turn(

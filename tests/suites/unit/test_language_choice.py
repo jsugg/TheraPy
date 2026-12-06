@@ -219,3 +219,35 @@ def test_label_language_falls_back_on_empty_or_uncertain() -> None:
     assert label_language("   ", "es") == "es"
     # A bare number carries no language signal — keep the fallback.
     assert label_language("42", "en") == "en"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"), [("sí", "es"), ("hola", "es"), ("yes", "en")]
+)
+@pytest.mark.parametrize("initial", ["en", "es"])
+def test_short_opening_establishes_reply_language(
+    initial: str, text: str, expected: str
+) -> None:
+    choice = ReplyLanguage(initial=initial)
+    assert choice.note_phrase(text) == expected
+    assert choice.note_phrase("yes" if expected == "es" else "hola") == expected
+
+
+def test_cold_start_then_bilingual_switches() -> None:
+    choice = ReplyLanguage(initial="en")
+    phrases = [
+        "sí",
+        "necesito ayuda",
+        "I need some help today",
+        "Hoy sí necesito más ayuda",
+    ]
+    assert [choice.note_phrase(phrase) for phrase in phrases] == [
+        "es",
+        "es",
+        "en",
+        "es",
+    ]
+
+
+def test_mixed_opening_chooses_the_majority_language() -> None:
+    assert ReplyLanguage(initial="es").note_phrase("estoy having a bad day") == "en"
