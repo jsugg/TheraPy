@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import os
+import stat
+import threading
 from pathlib import Path
 from typing import cast
 
@@ -65,6 +69,23 @@ def test_export_cli_writes_anywhere_when_not_required(
     assert memory_main(["export", "--output", str(outside)]) == 0
 
     assert outside.is_file()
+
+
+def test_export_cli_writes_into_an_existing_pipe_when_not_required(
+    not_required: Path, tmp_path: Path
+) -> None:
+    pipe = tmp_path / "export.pipe"
+    os.mkfifo(pipe)
+    received: list[bytes] = []
+    reader = threading.Thread(target=lambda: received.append(pipe.read_bytes()), daemon=True)
+    reader.start()
+
+    assert memory_main(["export", "--output", str(pipe)]) == 0
+    reader.join(timeout=10)
+
+    assert stat.S_ISFIFO(pipe.lstat().st_mode)
+    assert received
+    assert json.loads(received[0])
 
 
 def test_export_cli_refuses_a_symlink_outside_the_volume(
