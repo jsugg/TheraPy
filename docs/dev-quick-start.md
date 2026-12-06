@@ -23,11 +23,15 @@ come from the internal specification.
 
 ```bash
 git clone https://github.com/jsugg/TheraPy && cd TheraPy
-cp .env.example .env          # defaults are safe and fully local
-make up                       # build + start the stack (Docker)
+cp .env.example .env          # set ANTHROPIC_API_KEY, or go fully local (§5)
+make up                       # build + start the app (Docker)
 make status                   # wait until the therapy container is "healthy"
-open http://localhost:8000    # or http://<machine-name>:8000 to install the PWA
+open http://localhost:8000    # phone: see "On your phone" in the README
 ```
+
+Before starting, follow the [access restrictions](../README.md#before-you-start).
+`make up` starts only the app; the [phone setup](../README.md#on-your-phone)
+starts the TURN relay separately.
 
 To talk to a model you need **one** of:
 
