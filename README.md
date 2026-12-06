@@ -33,8 +33,8 @@ last phrase, a pin constrains replies only (SPEC §7). Phase 2 adds local
 memory: every session is stored in SQLite under the data dir (transcripts +
 raw utterance audio, never leaving the host), summarized at disconnect, and
 distilled into user-model facts — new conversations open knowing the prior
-context, and a 📖 history view in the PWA browses past transcripts. See
-[`docs/SPEC.md`](docs/SPEC.md) for the full specification and roadmap.
+context, and a 📖 history view in the PWA browses past transcripts. The full
+specification and roadmap are internal.
 
 Latest dry-run result (2026-07-10, shipped image, fully-local pedrolucas/smollm3:3b-q4_k_m):
 all ten scenarios green — trilingual turns, typed-turn silence, barge-in,
@@ -120,6 +120,49 @@ tailscale serve --bg 8000       # https://<machine>.<tailnet>.ts.net → :8000
 
 Then install Tailscale on the phone, sign into the same tailnet, and open
 the `https://…ts.net` URL — secure context, so the mic works.
+
+**Reverse-proxy deployments**
+
+The server launcher (`python -m therapy.server`) leaves client IP forwarding to
+TheraPy's rate guard. On netcup, both public Caddy and owner-only Tailscale Serve
+reach the app from `172.18.0.1`. The default `THERAPY_TRUSTED_PROXIES=172.18.0.1/32`
+trusts that exact peer and uses the last address the proxy supplies in
+`X-Forwarded-For`. For another deployment, set the actual app-facing proxy IP
+or set `THERAPY_TRUSTED_PROXIES=` for direct-only serving. When launching Uvicorn
+manually, pass `--no-proxy-headers`.
+
+Caddy's public listener must reject `/api/data` and `/api/data/*`. Keep those
+routes on the owner-only path. Each ingress must overwrite incoming
+`X-Forwarded-For` or append the actual client IP as its last hop, and set
+`X-Forwarded-Proto` from its own connection. Stream request bodies to TheraPy
+so its upload deadlines apply during receipt. Serve HSTS at the TLS edge.
+
+Caddy strips the upstream `Connection: close` header. Enable
+`enable_full_duplex` in the Caddy listener's `servers` options so HTTP/1
+can receive an early response while the client is still uploading. In the
+app's `reverse_proxy` block, set the upstream `Expect: 100-continue` wait
+and close the downstream HTTP/1 connection when TheraPy cut off an upload
+with a 408 or 413. TheraPy marks those replies with `X-Therapy-Upload-Cut`;
+HTTP/2 and HTTP/3 must not carry `Connection`.
+
+```caddyfile
+transport http {
+    expect_continue_timeout 2s
+}
+header_down -X-Therapy-Upload-Cut
+@upload_cut {
+    status 408 413
+    header X-Therapy-Upload-Cut 1
+}
+handle_response @upload_cut {
+    @downstream_http1 expression {http.request.proto}.startsWith("HTTP/1.")
+    header @downstream_http1 Connection close
+    copy_response
+}
+```
+
+Caddy can emit its own interim 100 before a final 413. TheraPy rejects an
+oversized declaration before reading the body.
 
 **Phone voice path (TURN):** the pipeline runs inside Docker and only
 advertises container-internal WebRTC candidates, which a phone can never
