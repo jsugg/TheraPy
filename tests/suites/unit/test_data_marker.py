@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from fastapi import FastAPI
@@ -12,7 +14,11 @@ from fastapi import FastAPI
 from therapy.observability import capture
 from therapy.observability.config import ObservabilityConfig
 from therapy.server import app as server
-from therapy.server.data_marker import MARKER_NAME, DataVolumeRefused
+from therapy.server.data_marker import (
+    MARKER_NAME,
+    DataVolumeRefused,
+    require_data_marker,
+)
 
 
 class _ReachedCapture(Exception):
@@ -139,3 +145,61 @@ def test_an_unrecognised_setting_refuses_rather_than_guessing(
 
     assert capture_attempts == []
     assert list(data.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux tmpfs")
+def test_marker_on_tmpfs_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    if not Path("/dev/shm").is_dir():
+        pytest.skip("no /dev/shm tmpfs")
+    monkeypatch.setenv("THERAPY_REQUIRE_DATA_MARKER", "1")
+    with TemporaryDirectory(dir="/dev/shm") as directory:
+        data = Path(directory)
+        (data / MARKER_NAME).touch(mode=0)
+        with pytest.raises(DataVolumeRefused, match="tmpfs"):
+            require_data_marker(data)
+
+
+@pytest.mark.parametrize("name", ["journal.sqlite3", "journal.sqlite3-wal"])
+def test_startup_refuses_outside_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / MARKER_NAME).touch()
+    outside = tmp_path / name
+    journal = outside if name == "journal.sqlite3" else data / "journal.sqlite3"
+    if journal != outside:
+        (data / name).symlink_to(outside)
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(data))
+    monkeypatch.setenv("THERAPY_REQUIRE_DATA_MARKER", "1")
+    monkeypatch.setenv("THERAPY_INTERACTION_JOURNAL", str(journal))
+
+    with pytest.raises(DataVolumeRefused, match="outside the data directory"):
+        _enter_lifespan()
+
+    assert not outside.exists()
+    assert not (data / "therapy.db").exists()
+
+
+def test_marker_diagnostics_distinguish_upgrade_from_access_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("THERAPY_REQUIRE_DATA_MARKER", "1")
+    marker = tmp_path / MARKER_NAME
+    with pytest.raises(DataVolumeRefused, match=r"marker.*missing") as missing:
+        require_data_marker(tmp_path)
+    assert str(marker) in str(missing.value)
+    marker.touch()
+    require_data_marker(tmp_path)
+    lstat = Path.lstat
+
+    def inaccessible(path: Path) -> os.stat_result:
+        if path == marker:
+            raise PermissionError(13, "Permission denied", str(path))
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", inaccessible)
+    with pytest.raises(DataVolumeRefused, match=r"(?i)permission denied") as denied:
+        require_data_marker(tmp_path)
+    assert str(marker) in str(denied.value)
+    assert "missing" not in str(denied.value)

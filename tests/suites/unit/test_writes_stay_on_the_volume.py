@@ -87,3 +87,65 @@ def test_export_cli_checks_marker_before_opening_store(
 
     assert not absent.exists()
     assert MARKER_NAME in capsys.readouterr().err
+
+
+def test_guarded_export_requires_output_before_opening_storage(
+    required: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert memory_main(["export"]) == 1
+
+    captured = capsys.readouterr()
+    assert "--output" in captured.err
+    assert captured.out == ""
+    assert list(required.iterdir()) == [required / MARKER_NAME]
+
+
+@pytest.mark.parametrize("name", ["therapy.db", "therapy.db-wal", "therapy.db-shm"])
+def test_guarded_export_refuses_database_links(
+    required: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    outside = tmp_path / name
+    (required / name).symlink_to(outside)
+
+    assert memory_main(["export", "--output", str(required / "export.json")]) == 1
+
+    assert not outside.exists()
+    assert "outside the data directory" in capsys.readouterr().err
+
+
+def test_guarded_export_replaces_hard_link_without_changing_target(
+    required: Path, tmp_path: Path
+) -> None:
+    outside = tmp_path / "original"
+    outside.write_bytes(b"original")
+    output = required / "export.json"
+    output.hardlink_to(outside)
+
+    assert memory_main(["export", "--output", str(output)]) == 0
+
+    assert outside.read_bytes() == b"original"
+    assert output.stat().st_ino != outside.stat().st_ino
+    assert output.read_bytes().startswith(b"{")
+
+
+def test_guarded_export_does_not_follow_a_swapped_output_parent(
+    required: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from therapy.data import DataSovereignty
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    parent = required / "exports"
+    parent.mkdir()
+
+    def export_after_parent_changes(_store: DataSovereignty) -> bytes:
+        parent.rename(required / "previous")
+        parent.symlink_to(outside, target_is_directory=True)
+        return b"{}"
+
+    monkeypatch.setattr(DataSovereignty, "export_json", export_after_parent_changes)
+    result = memory_main(["export", "--output", str(parent / "export.json")])
+
+    assert not (outside / "export.json").exists()
+    if result == 0:
+        assert (required / "previous" / "export.json").read_bytes() == b"{}"
