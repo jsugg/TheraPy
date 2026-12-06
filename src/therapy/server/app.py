@@ -44,6 +44,7 @@ from therapy.memory import MemoryStore
 from therapy.memory.store import RowDict, resume_window_secs
 from therapy.server import browser_headers, limits
 from therapy.server.data_marker import (
+    DataVolumeRefused,
     confined_data_path,
     confined_sqlite_path,
     require_data_marker,
@@ -1487,7 +1488,7 @@ async def restore_owner_data(
         request.state.restore_work = work
         try:
             result = await asyncio.shield(work)
-        except (ValueError, sqlite3.IntegrityError) as exc:
+        except (DataVolumeRefused, ValueError, sqlite3.IntegrityError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"restored": result}
 

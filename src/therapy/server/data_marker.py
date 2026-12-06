@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 MARKER_NAME = ".encrypted-volume"
+EXPORTS_DIR = "exports"
 _SETTING = "THERAPY_REQUIRE_DATA_MARKER"
 
 
@@ -43,21 +46,65 @@ def _mount_type(root: Path, device: str) -> str:
     return max(candidates)[1]
 
 
-def _dm_crypt(device: Path, visited: set[Path]) -> bool | None:
+type CryptStatus = Literal["yes", "no", "partial", "unavailable"]
+
+
+def _dm_crypt(device: Path, ancestors: set[Path]) -> CryptStatus:
     try:
         device = device.resolve(strict=True)
-        if device in visited:
-            return False
-        visited.add(device)
+        if device in ancestors:
+            return "unavailable"
         uuid = device / "dm" / "uuid"
         if uuid.is_file() and uuid.read_text().startswith("CRYPT-"):
-            return True
-        results = [_dm_crypt(slave, visited) for slave in (device / "slaves").iterdir()]
+            return "yes"
+        try:
+            slaves = list((device / "slaves").iterdir())
+        except FileNotFoundError:
+            slaves = []
+        ancestors = ancestors | {device}
+        if (device / "partition").is_file():
+            return _dm_crypt(device.parent, ancestors)
     except OSError:
-        return None
-    if True in results:
-        return True
-    return None if None in results else False
+        return "unavailable"
+    if not slaves:
+        return "no"
+    outcomes = {_dm_crypt(slave, ancestors) for slave in slaves}
+    if "unavailable" in outcomes:
+        return "unavailable"
+    if "partial" in outcomes or {"yes", "no"} <= outcomes:
+        return "partial"
+    return "yes" if outcomes == {"yes"} else "no"
+
+
+def live_storage_paths(root: Path) -> tuple[Path, ...]:
+    from therapy.observability.config import interaction_journal_path
+
+    databases = (root / "therapy.db", interaction_journal_path(root))
+    sidecars = tuple(
+        path.with_name(path.name + suffix)
+        for database in databases
+        for path in (database, database.resolve())
+        for suffix in ("-wal", "-shm", "-journal")
+    )
+    return (
+        *databases,
+        *sidecars,
+        root / MARKER_NAME,
+        root / "audio",
+        root / "research",
+        root / "tombstone.key",
+        root / "vapid-private.pem",
+    )
+
+
+def refuse_live_export_path(root: Path, output: Path) -> None:
+    destination = output.resolve()
+    for live in live_storage_paths(root):
+        if (
+            destination.is_relative_to(live.resolve())
+            or Path(os.path.abspath(output)).is_relative_to(Path(os.path.abspath(live)))
+        ):
+            raise DataVolumeRefused(f"Export output {output} overlaps live storage {live}")
 
 
 @dataclass(frozen=True)
@@ -98,24 +145,39 @@ class MarkedVolume:
         return resolved
 
     def report_backing_device(self) -> None:
-        if sys.platform == "linux":
-            device = f"{os.major(self.device)}:{os.minor(self.device)}"
-            crypt = _dm_crypt(Path("/sys/dev/block") / device, set())
-            status = "yes" if crypt is True else "no" if crypt is False else "unavailable"
-            from therapy.observability.logging import emit_event
+        if sys.platform != "linux":
+            return
+        from therapy.observability.logging import emit_event
 
-            emit_event(
-                "storage.data_volume_dm_crypt",
-                component="storage",
-                operation="attest",
-                outcome=status,
-            )
+        try:
+            device = f"{os.major(self.device)}:{os.minor(self.device)}"
+            status = _dm_crypt(Path("/sys/dev/block") / device, set())
+        except Exception:
+            status = "unavailable"
+        emit_event(
+            "storage.data_volume_dm_crypt",
+            severity=logging.INFO if status == "yes" else logging.WARNING,
+            component="storage",
+            operation="attest",
+            outcome=status,
+        )
+
+    def export_parent(self, output: Path) -> Path:
+        resolved = self.confine(output)
+        parent = self.confine(output.parent)
+        exports = self.root / EXPORTS_DIR
+        if (
+            not parent.is_relative_to(exports)
+            or not resolved.is_relative_to(exports)
+            or exports.is_symlink()
+        ):
+            raise DataVolumeRefused(f"Guarded --output must be inside {exports}/")
+        return parent
 
     def write_export(self, output: Path, payload: bytes) -> None:
-        self.confine(output)
+        parent = self.export_parent(output)
         if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
             raise DataVolumeRefused("Guarded export requires directory-relative, no-follow opens")
-        parent = self.confine(output.parent)
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         directory = os.open(self.root.anchor, flags)
         try:

@@ -91,6 +91,17 @@ def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+@pytest.fixture
+def disk_backed_guard_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise guarded storage even when pytest's temp directory is tmpfs."""
+    from therapy.server import data_marker
+
+    def filesystem(_root: Path, _device: str) -> str:
+        return "ext4"
+
+    monkeypatch.setattr(data_marker, "_mount_type", filesystem)
+
+
 def _reset_app_singletons() -> None:
     """Clear the app's lru_cache singletons so each test rebuilds them fresh."""
     from therapy.server import app as app_mod

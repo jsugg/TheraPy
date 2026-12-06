@@ -13,7 +13,7 @@ from therapy.data import DataSovereignty
 from therapy.knowledge.research import ResearchKB
 from therapy.server.data_marker import (
     DataVolumeRefused,
-    data_marker_required,
+    refuse_live_export_path,
     require_data_marker,
 )
 
@@ -68,16 +68,19 @@ def main(argv: list[str] | None = None) -> int:
     """Run one owner maintenance command and return a process exit code."""
     args = _parser().parse_args(argv)
     try:
+        data_dir = Path(os.environ.get("THERAPY_DATA_DIR", "data"))
+        volume = require_data_marker(data_dir)
         if args.command == "export":
-            data_dir = Path(os.environ.get("THERAPY_DATA_DIR", "data"))
             output: Path | None = args.output
-            if data_marker_required() and output is None:
-                raise DataVolumeRefused("Guarded export requires --output inside the data directory")
-            volume = require_data_marker(data_dir)
-            if volume is not None and output is not None:
+            if output is not None:
+                refuse_live_export_path(data_dir, output)
+            if volume is not None:
+                if output is None:
+                    raise DataVolumeRefused("Guarded export requires --output inside exports/")
                 volume.sqlite_path(volume.root / "therapy.db")
-                volume.confine(output)
+                volume.export_parent(output)
                 payload = DataSovereignty(volume.root).export_json()
+                refuse_live_export_path(data_dir, output)
                 volume.write_export(output, payload)
             else:
                 payload = DataSovereignty(data_dir).export_json()
@@ -103,8 +106,10 @@ def main(argv: list[str] | None = None) -> int:
             if not args.yes:
                 print("Refusing to delete personal data without --yes.", file=sys.stderr)
                 return 2
-            DataSovereignty().delete_all()
+            removed_exports = DataSovereignty().delete_all()
             print("Deleted all TheraPy owner data and corpus.", file=sys.stderr)
+            if removed_exports:
+                print("Removed exports/.", file=sys.stderr)
             return 0
 
         research = ResearchKB()

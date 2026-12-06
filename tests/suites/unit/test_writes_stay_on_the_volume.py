@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import cast
 
 import pytest
 
+from tests.type_contracts import HttpTestClient
 from therapy.memory.__main__ import main as memory_main
 from therapy.server.data_marker import MARKER_NAME
+
+pytestmark = pytest.mark.usefixtures("disk_backed_guard_fixture")
 
 
 @pytest.fixture
@@ -107,7 +111,7 @@ def test_guarded_export_refuses_database_links(
     outside = tmp_path / name
     (required / name).symlink_to(outside)
 
-    assert memory_main(["export", "--output", str(required / "export.json")]) == 1
+    assert memory_main(["export", "--output", str(required / "exports" / "export.json")]) == 1
 
     assert not outside.exists()
     assert "outside the data directory" in capsys.readouterr().err
@@ -118,7 +122,8 @@ def test_guarded_export_replaces_hard_link_without_changing_target(
 ) -> None:
     outside = tmp_path / "original"
     outside.write_bytes(b"original")
-    output = required / "export.json"
+    output = required / "exports" / "export.json"
+    output.parent.mkdir()
     output.hardlink_to(outside)
 
     assert memory_main(["export", "--output", str(output)]) == 0
@@ -152,12 +157,12 @@ def test_guarded_export_does_not_follow_a_swapped_output_parent(
 
 
 @pytest.mark.parametrize("entrypoint", ["cli", "http"])
-def test_guarded_restore_refuses_linked_audio(
-    data_dir: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, entrypoint: str
+@pytest.mark.parametrize("directory", ["audio", "research/sources"])
+def test_guarded_restore_refuses_linked_private_storage(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
+    entrypoint: str, directory: str,
 ) -> None:
     import shutil
-
-    from fastapi.testclient import TestClient
 
     from therapy.data import DataSovereignty
     from therapy.memory import MemoryStore
@@ -168,21 +173,23 @@ def test_guarded_restore_refuses_linked_audio(
     store = MemoryStore(required)
     session = store.create_session()
     store.add_turn(session, "user", "voice", "en", "fixture", audio=b"\x00\x00")
-    snapshot = DataSovereignty(required).export_json()
+    service = DataSovereignty(required)
+    storage = required / directory
+    if directory == "research/sources":
+        (storage / "fixture.txt").write_text("research")
+    snapshot = service.export_json()
     current = store.create_session()
     outside = required.with_name(required.name + "-outside")
     outside.mkdir()
-    audio = required / "audio"
-    shutil.rmtree(audio)
-    audio.symlink_to(outside, target_is_directory=True)
+    shutil.rmtree(storage)
+    storage.symlink_to(outside, target_is_directory=True)
 
     if entrypoint == "cli":
         source = required / "snapshot.json"
         source.write_bytes(snapshot)
         assert memory_main(["restore", "--yes", "--input", str(source)]) == 1
     else:
-        client = request.getfixturevalue("client")
-        assert isinstance(client, TestClient)
+        client = cast(HttpTestClient, request.getfixturevalue("client"))
         response = client.post(
             "/api/data/restore",
             files={"file": ("snapshot.json", snapshot, "application/json")},
@@ -210,7 +217,7 @@ def test_guarded_exports_must_use_exports_directory_and_delete_removes_it(
     assert "exports/" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("command", [["delete", "--yes"], ["research-list"]])
+@pytest.mark.parametrize("command", [["delete", "--yes"], ["research-list"], ["export"]])
 def test_guarded_commands_refuse_a_missing_data_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str], command: list[str],

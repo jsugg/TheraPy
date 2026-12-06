@@ -98,6 +98,7 @@ def test_required_marker_that_is_a_symlink_is_refused(
     assert capture_attempts == []
 
 
+@pytest.mark.usefixtures("disk_backed_guard_fixture")
 def test_required_marker_present_starts_as_before(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capture_attempts: list[str]
 ) -> None:
@@ -163,6 +164,7 @@ def test_marker_on_tmpfs_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("name", ["journal.sqlite3", "journal.sqlite3-wal"])
+@pytest.mark.usefixtures("disk_backed_guard_fixture")
 def test_startup_refuses_outside_journal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
@@ -184,6 +186,7 @@ def test_startup_refuses_outside_journal(
     assert not (data / "therapy.db").exists()
 
 
+@pytest.mark.usefixtures("disk_backed_guard_fixture")
 def test_marker_diagnostics_distinguish_upgrade_from_access_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -209,6 +212,7 @@ def test_marker_diagnostics_distinguish_upgrade_from_access_error(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux backing device report")
+@pytest.mark.usefixtures("disk_backed_guard_fixture")
 def test_guarded_startup_creates_database_and_journal_on_volume(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -227,13 +231,15 @@ def test_guarded_startup_creates_database_and_journal_on_volume(
     assert (data_dir / "capture.sqlite3").is_file()
     assert any(
         record.message == "storage.data_volume_dm_crypt"
-        and getattr(record, "outcome", None) in {"yes", "no", "unavailable"}
+        and getattr(record, "outcome", None) in {"yes", "no", "partial", "unavailable"}
         for record in caplog.records
     )
 
 
 def test_dm_crypt_reports_partition_and_mixed_backing_devices(tmp_path: Path) -> None:
-    from therapy.server.data_marker import _dm_crypt
+    from therapy.server.data_marker import (
+        _dm_crypt,  # pyright: ignore[reportPrivateUsage]
+    )
 
     disk = tmp_path / "disk"
     partition = disk / "partition1"
@@ -255,6 +261,7 @@ def test_dm_crypt_reports_partition_and_mixed_backing_devices(tmp_path: Path) ->
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux backing device report")
+@pytest.mark.usefixtures("disk_backed_guard_fixture")
 def test_dm_crypt_probe_failure_logs_at_warning_and_allows_startup(
     data_dir: Path, monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture, request: pytest.FixtureRequest,

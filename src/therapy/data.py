@@ -21,7 +21,14 @@ from therapy.knowledge.research import ResearchKB
 from therapy.knowledge.schema import SCHEMA_VERSION, migrate_database
 from therapy.knowledge.user_model import UserModel
 from therapy.memory import MemoryStore
-from therapy.server.data_marker import confined_data_path, confined_sqlite_path
+from therapy.server.data_marker import (
+    EXPORTS_DIR,
+    DataVolumeRefused,
+    confined_data_path,
+    confined_sqlite_path,
+    data_marker_required,
+    live_storage_paths,
+)
 
 EXPORT_FORMAT: Final = "therapy-owner-data"
 EXPORT_VERSION: Final = 1
@@ -413,6 +420,9 @@ class DataSovereignty:
         tables: dict[str, list[dict[str, object]]],
         files: list[tuple[str, bytes]],
     ) -> dict[str, int]:
+        self._check_restore_private_paths()
+        for relative, _ in files:
+            confined_data_path(self.data_dir / relative)
         token = uuid4().hex
         database_backup = self.data_dir / f".pre-restore-{token}.db"
         files_backup = self.data_dir / f".pre-restore-{token}-files"
@@ -422,24 +432,25 @@ class DataSovereignty:
         primary_error: Exception | None = None
         try:
             with _sovereignty_stage("restore", "stage_files"):
-                staged.mkdir(mode=0o700)
+                confined_data_path(staged).mkdir(mode=0o700)
                 for relative, payload in files:
-                    destination = staged / relative
+                    destination = confined_data_path(staged / relative)
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     descriptor = os.open(
-                        destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                        confined_data_path(destination),
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
                     )
                     with os.fdopen(descriptor, "wb") as handle:
                         handle.write(payload)
             with _sovereignty_stage("restore", "backup_database"):
                 with (
                     self._connect() as source,
-                    sqlite3.connect(database_backup) as target,
+                    sqlite3.connect(confined_sqlite_path(database_backup)) as target,
                 ):
                     source.backup(target)
                 database_backup_ready = True
             with _sovereignty_stage("restore", "backup_files"):
-                files_backup.mkdir(mode=0o700)
+                confined_data_path(files_backup).mkdir(mode=0o700)
                 self._backup_private_files(files_backup)
                 files_backup_ready = True
             with self._connect() as connection:
@@ -466,13 +477,14 @@ class DataSovereignty:
                                     "snapshot table rows violate database constraints",
                                 ) from exc
             with _sovereignty_stage("restore", "replace_files"):
+                self._check_restore_private_paths()
                 self._remove_private_files()
-                for path in staged.rglob("*"):
+                for path in confined_data_path(staged).rglob("*"):
                     if not path.is_file():
                         continue
-                    destination = self.data_dir / path.relative_to(staged)
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    path.replace(destination)
+                    destination = self.data_dir / path.relative_to(confined_data_path(staged))
+                    confined_data_path(destination).parent.mkdir(parents=True, exist_ok=True)
+                    confined_data_path(path).replace(confined_data_path(destination))
             with _sovereignty_stage("restore", "refresh_keys"):
                 self._refresh_keys()
             return {
@@ -494,7 +506,7 @@ class DataSovereignty:
                 try:
                     with _sovereignty_stage("restore", "rollback_database"):
                         with (
-                            sqlite3.connect(database_backup) as source,
+                            sqlite3.connect(confined_sqlite_path(database_backup)) as source,
                             self._connect() as target,
                         ):
                             source.backup(target)
@@ -503,6 +515,7 @@ class DataSovereignty:
             if files_backup_ready:
                 try:
                     with _sovereignty_stage("restore", "rollback_files"):
+                        self._check_restore_private_paths()
                         self._remove_private_files()
                         self._restore_private_files(files_backup)
                 except Exception as rollback_error:
@@ -543,6 +556,7 @@ class DataSovereignty:
             for stage, path, is_directory in cleanup_stages:
                 try:
                     with _sovereignty_stage("restore", stage):
+                        confined_data_path(path)
                         if is_directory:
                             if path.exists():
                                 shutil.rmtree(path)
@@ -561,15 +575,23 @@ class DataSovereignty:
             relative = path.relative_to(self.data_dir).as_posix()
             if _allowed_file(relative):
                 target = destination / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(path, target)
+                confined_data_path(target).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(confined_data_path(path), confined_data_path(target))
 
     def _restore_private_files(self, source: Path) -> None:
+        source = confined_data_path(source)
         for path in source.rglob("*"):
             if path.is_file():
                 destination = self.data_dir / path.relative_to(source)
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(path, destination)
+                confined_data_path(destination).parent.mkdir(parents=True, exist_ok=True)
+                if data_marker_required():
+                    confined_data_path(path).replace(confined_data_path(destination))
+                else:
+                    shutil.copy2(path, destination)
+
+    def _check_restore_private_paths(self) -> None:
+        for name in ("audio", "research", *_PRIVATE_FILES):
+            confined_data_path(self.data_dir / name)
 
     def _remove_private_files(self) -> None:
         shutil.rmtree(self.data_dir / "audio", ignore_errors=True)
@@ -597,16 +619,36 @@ class DataSovereignty:
         with self._connect() as connection:
             connection.execute("VACUUM")
 
-    def delete_all(self) -> None:
-        """Erase sessions/audio, graph/provenance, outreach, corpus, keys, and backups."""
+    def delete_all(self) -> bool:
+        """Erase owner data and report whether the exports directory was removed."""
         from therapy.observability.logging import emit_event
+
+        exports = self.data_dir / EXPORTS_DIR
+        if exports.is_dir() and not exports.is_symlink():
+            exports_root = confined_data_path(exports).resolve()
+            for live in live_storage_paths(self.data_dir):
+                if live.resolve().is_relative_to(exports_root):
+                    raise DataVolumeRefused(f"Cannot remove {exports}/ containing live storage {live}")
+
+        removed_exports = False
+
+        def delete_private_files_backups_and_exports() -> None:
+            nonlocal removed_exports
+            self._delete_private_files_and_backups()
+            if exports.is_symlink():
+                exports.unlink()
+            elif exports.is_dir():
+                shutil.rmtree(confined_data_path(exports))
+            else:
+                return
+            removed_exports = True
 
         stages = (
             ("proactivity", self.proactivity.delete_all),
             ("research", self.research.delete_all),
             ("model", self.model.delete_all),
             ("sessions_audio", self.store.delete_all),
-            ("private_files_backups", self._delete_private_files_and_backups),
+            ("private_files_backups", delete_private_files_backups_and_exports),
             ("wal_checkpoint", self._checkpoint_wal),
             ("vacuum", self._vacuum),
         )
@@ -627,6 +669,7 @@ class DataSovereignty:
                     )
                 raise
             succeeded += 1
+        return removed_exports
 
 
 __all__ = ["DataSovereignty", "EXPORT_FORMAT", "EXPORT_VERSION", "MAX_RESTORE_BYTES"]
