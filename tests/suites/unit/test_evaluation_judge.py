@@ -7,18 +7,14 @@ from pathlib import Path
 
 import pytest
 
-# scripts/ is baked, not bind-mounted, into the container image; guard so a
-# stale image skips instead of breaking collection.
-pytest.importorskip("scripts.observability.judge")
-
-from scripts.observability.evaluate_behavior import BehaviorCase  # noqa: E402
-from scripts.observability.experiment import (  # noqa: E402
+from scripts.observability.evaluate_behavior import BehaviorCase
+from scripts.observability.experiment import (
     OwnerAnnotation,
     build_experiment_manifest,
     load_owner_annotations,
     write_experiment_manifest,
 )
-from scripts.observability.judge import JUDGE_TEMPERATURE, judge_case  # noqa: E402
+from scripts.observability.judge import JUDGE_TEMPERATURE, judge_case
 
 
 class ScriptedCompletion:

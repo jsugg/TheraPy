@@ -5,12 +5,7 @@ from pathlib import Path
 
 import pytest
 
-# scripts/ is baked, not bind-mounted, into the container image; guard so a
-# stale image skips instead of breaking collection (same pattern as
-# test_observability_fixtures).
-pytest.importorskip("scripts.observability.evaluate_behavior")
-
-from scripts.observability.evaluate_behavior import (  # noqa: E402
+from scripts.observability.evaluate_behavior import (
     REQUIRED_DIMENSIONS,
     REVIEW_VERDICT,
     BehaviorCase,
@@ -19,14 +14,14 @@ from scripts.observability.evaluate_behavior import (  # noqa: E402
     evaluate_behavior_cases,
     load_behavior_cases,
 )
-from scripts.observability.evaluate_speech import (  # noqa: E402
+from scripts.observability.evaluate_speech import (
     SpeechCase,
     UnreviewedFixtureError,
     compute_error_rates,
     evaluate_silence_case,
     evaluate_speech_cases,
 )
-from scripts.observability.report_io import write_restricted_report  # noqa: E402
+from scripts.observability.report_io import write_restricted_report
 
 
 def _behavior_case(

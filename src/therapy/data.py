@@ -8,9 +8,10 @@ import logging
 import os
 import shutil
 import sqlite3
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Final, Literal, cast
 from uuid import uuid4
@@ -397,7 +398,20 @@ class DataSovereignty:
 
     def restore_snapshot(self, snapshot: Mapping[str, object]) -> dict[str, int]:
         """Validate fully, then replace personal rows/files with rollback backups."""
+        return self.prepare_restore(snapshot)()
+
+    def prepare_restore(
+        self, snapshot: Mapping[str, object]
+    ) -> Callable[[], dict[str, int]]:
+        """Validate a snapshot and bind its parsed data to the apply operation."""
         tables, files = self._validate_snapshot(snapshot)
+        return partial(self._apply_restore, tables, files)
+
+    def _apply_restore(
+        self,
+        tables: dict[str, list[dict[str, object]]],
+        files: list[tuple[str, bytes]],
+    ) -> dict[str, int]:
         token = uuid4().hex
         database_backup = self.data_dir / f".pre-restore-{token}.db"
         files_backup = self.data_dir / f".pre-restore-{token}-files"
