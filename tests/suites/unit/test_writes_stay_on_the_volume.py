@@ -149,3 +149,85 @@ def test_guarded_export_does_not_follow_a_swapped_output_parent(
     assert not (outside / "export.json").exists()
     if result == 0:
         assert (required / "previous" / "export.json").read_bytes() == b"{}"
+
+
+@pytest.mark.parametrize("entrypoint", ["cli", "http"])
+def test_guarded_restore_refuses_linked_audio(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    import shutil
+
+    from fastapi.testclient import TestClient
+
+    from therapy.data import DataSovereignty
+    from therapy.memory import MemoryStore
+
+    required = data_dir
+    (required / MARKER_NAME).touch()
+    monkeypatch.setenv("THERAPY_REQUIRE_DATA_MARKER", "1")
+    store = MemoryStore(required)
+    session = store.create_session()
+    store.add_turn(session, "user", "voice", "en", "fixture", audio=b"\x00\x00")
+    snapshot = DataSovereignty(required).export_json()
+    current = store.create_session()
+    outside = required.with_name(required.name + "-outside")
+    outside.mkdir()
+    audio = required / "audio"
+    shutil.rmtree(audio)
+    audio.symlink_to(outside, target_is_directory=True)
+
+    if entrypoint == "cli":
+        source = required / "snapshot.json"
+        source.write_bytes(snapshot)
+        assert memory_main(["restore", "--yes", "--input", str(source)]) == 1
+    else:
+        client = request.getfixturevalue("client")
+        assert isinstance(client, TestClient)
+        response = client.post(
+            "/api/data/restore",
+            files={"file": ("snapshot.json", snapshot, "application/json")},
+        )
+        assert response.status_code == 422
+
+    assert list(outside.iterdir()) == []
+    assert store.has_session(current)
+
+
+def test_guarded_exports_must_use_exports_directory_and_delete_removes_it(
+    required: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    outside_exports = required / "snapshot.json"
+    assert memory_main(["export", "--output", str(outside_exports)]) == 1
+    assert "exports/" in capsys.readouterr().err
+    assert not outside_exports.exists()
+
+    output = required / "exports" / "nested" / "snapshot.json"
+    assert memory_main(["export", "--output", str(output)]) == 0
+    assert output.is_file()
+
+    assert memory_main(["delete", "--yes"]) == 0
+    assert not (required / "exports").exists()
+    assert "exports/" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", [["delete", "--yes"], ["research-list"]])
+def test_guarded_commands_refuse_a_missing_data_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], command: list[str],
+) -> None:
+    absent = tmp_path / "missing"
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(absent))
+    monkeypatch.setenv("THERAPY_REQUIRE_DATA_MARKER", "1")
+
+    assert memory_main(command) == 1
+    assert not absent.exists()
+    assert "Verify the volume is mounted" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("path", ["therapy.db", "therapy.db-wal", "audio/capture.json", ".encrypted-volume"])
+def test_guarded_export_refuses_live_storage(
+    required: Path, capsys: pytest.CaptureFixture[str], path: str,
+) -> None:
+    assert memory_main(["export", "--output", str(required / path)]) == 1
+    assert "live storage" in capsys.readouterr().err
+    assert list(required.iterdir()) == [required / MARKER_NAME]

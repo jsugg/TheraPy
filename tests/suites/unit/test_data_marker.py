@@ -230,3 +230,52 @@ def test_guarded_startup_creates_database_and_journal_on_volume(
         and getattr(record, "outcome", None) in {"yes", "no", "unavailable"}
         for record in caplog.records
     )
+
+
+def test_dm_crypt_reports_partition_and_mixed_backing_devices(tmp_path: Path) -> None:
+    from therapy.server.data_marker import _dm_crypt
+
+    disk = tmp_path / "disk"
+    partition = disk / "partition1"
+    partition.mkdir(parents=True)
+    (partition / "partition").touch()
+    crypt = tmp_path / "crypt"
+    (crypt / "dm").mkdir(parents=True)
+    (crypt / "dm" / "uuid").write_text("CRYPT-LUKS2-fixture")
+    stack = tmp_path / "stack"
+    slaves = stack / "slaves"
+    slaves.mkdir(parents=True)
+    (slaves / "crypt").symlink_to(crypt, target_is_directory=True)
+
+    assert _dm_crypt(partition, set()) == "no"
+    assert _dm_crypt(stack, set()) == "yes"
+    (slaves / "plain").symlink_to(partition, target_is_directory=True)
+    assert _dm_crypt(stack, set()) == "partial"
+    assert _dm_crypt(tmp_path / "absent", set()) == "unavailable"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux backing device report")
+def test_dm_crypt_probe_failure_logs_at_warning_and_allows_startup(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, request: pytest.FixtureRequest,
+) -> None:
+    from therapy.server import data_marker
+
+    def broken_probe(_device: Path, _visited: set[Path]) -> str:
+        raise ValueError("synthetic sysfs failure")
+
+    monkeypatch.setattr(data_marker, "_dm_crypt", broken_probe)
+    monkeypatch.setenv("THERAPY_REQUIRE_DATA_MARKER", "1")
+    (data_dir / MARKER_NAME).touch()
+    logger = broad_logger()
+    monkeypatch.setattr(logger, "propagate", True)
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        assert isinstance(request.getfixturevalue("client"), TestClient)
+
+    assert (data_dir / "therapy.db").is_file()
+    assert any(
+        record.message == "storage.data_volume_dm_crypt"
+        and record.levelno == logging.WARNING
+        and getattr(record, "outcome", None) == "unavailable"
+        for record in caplog.records
+    )
