@@ -15,8 +15,6 @@ and lives here as server-authoritative state.
   keeps tracking the user underneath, so unpinning restores it.
 """
 
-import re
-
 from lingua import Language, LanguageDetectorBuilder
 
 from therapy.dialogue.policy import language_pin_note
@@ -55,26 +53,15 @@ def word_language_counts(text: str) -> dict[str, int]:
 
 
 def dominant_language(text: str, current: str) -> str:
-    """Dominant language of a phrase, keeping `current` when uncertain."""
-    return _dominant_language(text, word_language_counts(text)) or current
-
-
-def _dominant_language(
-    text: str, counts: dict[str, int], *, cold_start: bool = False
-) -> str | None:
-    words = re.findall(r"[^\W\d_]+", text.casefold())
-    if not counts or (len(words) == 1 and words[0] in {"a", "me", "no", "ok", "okay"}):
-        return None
+    """Dominant language of a phrase; ties and no-detection keep `current`."""
+    counts = word_language_counts(text)
+    if not counts:
+        return current
     best = max(counts.values())
     winners = [code for code, count in counts.items() if count == best]
-    if len(winners) != 1:
-        return None
-    if len(counts) > 1 or (cold_start and len(words) == 1):
+    if len(winners) == 1:
         return winners[0]
-    confidences = _detector_instance().compute_language_confidence_values(text)
-    if not confidences or (len(words) == 1 and confidences[0].value < 0.70):
-        return None
-    return _LINGUA_TO_CODE.get(confidences[0].language)
+    return current
 
 
 class ReplyLanguage:
@@ -99,11 +86,6 @@ class ReplyLanguage:
     @property
     def pinned(self) -> str | None:
         return self._pin
-
-    @property
-    def established(self) -> bool:
-        """Whether auto has detected a language or resumed a conversation."""
-        return self._established
 
     @staticmethod
     def _transition(outcome: str) -> None:
@@ -147,11 +129,8 @@ class ReplyLanguage:
         counts = word_language_counts(text)
         total = sum(counts.values())
         if total and (not self._established or total >= self.MIN_WORDS_TO_SWITCH):
-            detected = _dominant_language(text, counts, cold_start=not self._established)
-            if detected is None:
-                return self.language
             previous = self._auto
-            self._auto = detected
+            self._auto = dominant_language(text, self._auto)
             self._established = True
             if self._auto != previous:
                 self._transition("changed")

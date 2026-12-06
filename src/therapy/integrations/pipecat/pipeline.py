@@ -601,8 +601,10 @@ class TurnRelay(FrameProcessor):
         self._modality = modality
         self._reply_language = reply_language
         self._memory_refresher = memory_refresher
+        self._last_note_at: float = 0.0
 
     async def _note(self, content: str) -> None:
+        self._last_note_at = time.monotonic()
         await self.push_frame(
             LLMMessagesAppendFrame(messages=[{"role": "system", "content": content}])
         )
@@ -620,6 +622,7 @@ class TurnRelay(FrameProcessor):
             return False
         self._language = language
         await self.push_frame(tts_settings_for(language))
+        await self._note(language_switch_note(language))
         return True
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
@@ -648,11 +651,15 @@ class TurnRelay(FrameProcessor):
                 language = clamp_language(base, self._language or DEFAULT_LANGUAGE)
                 reply = self._reply_language.note_phrase(frame.text)
             switched = await self._maybe_switch(reply)
-            if self._reply_language.pinned:
-                await self._note(language_pin_note(reply))
-            elif self._reply_language.established:
-                note = language_switch_note(reply) if switched else reply_language_reminder(reply)
-                await self._note(note)
+            # Anchor EVERY turn, not just switches: small local models drift
+            # back to English mid-conversation (field test 2026-07-10) while
+            # the tag and voice stay correct. Bursty fragments of one
+            # aggregated turn share a single note (4 s dedupe).
+            if not switched and time.monotonic() - self._last_note_at > 4.0:
+                if self._reply_language.pinned and language != reply:
+                    await self._note(language_pin_note(reply))
+                else:
+                    await self._note(reply_language_reminder(reply))
             # Spoken turn → spoken reply unless the user overrode the speaker.
             speak = self._modality.note_turn(VOICE)
             await self.push_frame(LLMConfigureOutputFrame(skip_tts=not speak))
