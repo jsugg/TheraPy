@@ -21,6 +21,7 @@ from therapy.knowledge.research import ResearchKB
 from therapy.knowledge.schema import SCHEMA_VERSION, migrate_database
 from therapy.knowledge.user_model import UserModel
 from therapy.memory import MemoryStore
+from therapy.server.data_marker import confined_data_path, confined_sqlite_path
 
 EXPORT_FORMAT: Final = "therapy-owner-data"
 EXPORT_VERSION: Final = 1
@@ -221,7 +222,7 @@ class DataSovereignty:
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
-        connection = sqlite3.connect(self.db_path, timeout=30.0)
+        connection = sqlite3.connect(confined_sqlite_path(self.db_path), timeout=30.0)
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA foreign_keys=ON")
@@ -252,7 +253,7 @@ class DataSovereignty:
                 relative = path.relative_to(self.data_dir).as_posix()
                 if not _allowed_file(relative):
                     continue
-                payload = path.read_bytes()
+                payload = confined_data_path(path).read_bytes()
                 files.append(
                     {
                         "path": relative,

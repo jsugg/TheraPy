@@ -46,6 +46,7 @@ from therapy.observability.model import (
     InteractionEventKind,
     InteractionStatus,
 )
+from therapy.server.data_marker import confined_sqlite_path
 
 JOURNAL_SCHEMA_VERSION = 2
 
@@ -211,6 +212,7 @@ class JournalStore:
     """Synchronous core; always driven by the single async writer or tests."""
 
     def __init__(self, path: Path, *, busy_timeout_ms: int = 5000) -> None:
+        path = confined_sqlite_path(path)
         self.path = path
         self._busy_timeout_ms = busy_timeout_ms
         self._last_checkpoint_at: str | None = None

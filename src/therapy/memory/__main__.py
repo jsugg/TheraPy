@@ -13,7 +13,7 @@ from therapy.data import DataSovereignty
 from therapy.knowledge.research import ResearchKB
 from therapy.server.data_marker import (
     DataVolumeRefused,
-    confine_to_data_dir,
+    data_marker_required,
     require_data_marker,
 )
 
@@ -70,15 +70,21 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "export":
             data_dir = Path(os.environ.get("THERAPY_DATA_DIR", "data"))
-            require_data_marker(data_dir)
             output: Path | None = args.output
-            if output is not None:
-                output = confine_to_data_dir(output)
-            payload = DataSovereignty(data_dir).export_json()
-            if output is None:
-                sys.stdout.buffer.write(payload)
+            if data_marker_required() and output is None:
+                raise DataVolumeRefused("Guarded export requires --output inside the data directory")
+            volume = require_data_marker(data_dir)
+            if volume is not None and output is not None:
+                volume.sqlite_path(volume.root / "therapy.db")
+                volume.confine(output)
+                payload = DataSovereignty(volume.root).export_json()
+                volume.write_export(output, payload)
             else:
-                _private_write(output, payload)
+                payload = DataSovereignty(data_dir).export_json()
+                if output is None:
+                    sys.stdout.buffer.write(payload)
+                else:
+                    _private_write(output, payload)
             return 0
         if args.command == "restore":
             if not args.yes:

@@ -33,6 +33,7 @@ from therapy.knowledge.schema import (
     normalize_statement,
     tombstone_digest,
 )
+from therapy.server.data_marker import confined_sqlite_path
 
 STATUSES = CLAIM_STATUSES
 SOURCES: tuple[str, ...] = ("conversation", "user-stated", "ser")
@@ -249,7 +250,7 @@ class UserModel:
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
-        connection = sqlite3.connect(self._db_path, timeout=30.0)
+        connection = sqlite3.connect(confined_sqlite_path(self._db_path), timeout=30.0)
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA journal_mode=WAL")

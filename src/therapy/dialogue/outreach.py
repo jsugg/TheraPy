@@ -23,6 +23,7 @@ from therapy.knowledge.schema import migrate_database
 from therapy.knowledge.user_model import UserModel
 from therapy.observability.logging import emit_event
 from therapy.observability.telemetry import SpanLike
+from therapy.server.data_marker import confined_data_path, confined_sqlite_path
 
 type Channel = Literal["push", "greeting", "check_in", "digest"]
 type JobState = Literal[
@@ -232,7 +233,7 @@ class VapidKeys:
             serialization.PrivateFormat.PKCS8,
             serialization.NoEncryption(),
         )
-        descriptor = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        descriptor = os.open(confined_data_path(self.path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(payload)
         from therapy.observability.telemetry import record_metric
@@ -249,7 +250,7 @@ class VapidKeys:
 
         self.ensure()
         private = serialization.load_pem_private_key(
-            self.path.read_bytes(), password=None
+            confined_data_path(self.path).read_bytes(), password=None
         )
         public = private.public_key().public_bytes(
             serialization.Encoding.X962,
@@ -291,7 +292,7 @@ class WebPushSender:
             response = webpush(
                 subscription_info=subscription_info,
                 data=payload,
-                vapid_private_key=str(self.keys.path),
+                vapid_private_key=str(confined_data_path(self.keys.path)),
                 vapid_claims={
                     "sub": os.getenv(
                         "THERAPY_VAPID_SUBJECT", "mailto:therapy@localhost"
@@ -350,7 +351,7 @@ class ProactivityService:
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
-        connection = sqlite3.connect(self.db_path, timeout=30.0)
+        connection = sqlite3.connect(confined_sqlite_path(self.db_path), timeout=30.0)
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA foreign_keys=ON")

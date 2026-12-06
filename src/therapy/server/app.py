@@ -43,7 +43,11 @@ from therapy import __version__
 from therapy.memory import MemoryStore
 from therapy.memory.store import RowDict, resume_window_secs
 from therapy.server import browser_headers, limits
-from therapy.server.data_marker import require_data_marker
+from therapy.server.data_marker import (
+    confined_data_path,
+    confined_sqlite_path,
+    require_data_marker,
+)
 from therapy.server.schemas import (
     AcceptanceAgentTurn,
     AcceptanceOutreachRun,
@@ -115,7 +119,11 @@ def _upload_deadline_seconds(name: str, default: float) -> float:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _voice_gateway, _expensive_limits, _upload_deadlines
-    require_data_marker(Path(os.environ.get("THERAPY_DATA_DIR", "data")))
+    data_dir = Path(os.environ.get("THERAPY_DATA_DIR", "data"))
+    volume = require_data_marker(data_dir)
+    if volume is not None:
+        volume.sqlite_path(volume.root / "therapy.db")
+        volume.report_backing_device()
 
     from therapy.dialogue.outreach import ProactivityScheduler
     from therapy.observability import telemetry
@@ -150,9 +158,10 @@ async def lifespan(app: FastAPI):
 
     # Interaction capture (plan O1.1/O1.2): journal opens and recovers before
     # any LLM boundary can run; failure degrades visibly, never blocks start.
-    capture_runtime = await start_capture(
-        ObservabilityConfig.from_env(), build_version=__version__
-    )
+    config = ObservabilityConfig.from_env()
+    if volume is not None:
+        volume.sqlite_path(config.journal_path)
+    capture_runtime = await start_capture(config, build_version=__version__)
 
     scheduler = ProactivityScheduler(_proactivity())
     scheduler_task = asyncio.create_task(scheduler.run(), name="therapy-proactivity")
@@ -509,7 +518,7 @@ def ready() -> dict[str, object]:
     db_path = data_dir / "therapy.db"
 
     try:
-        connection = sqlite3.connect(db_path, timeout=2.0)
+        connection = sqlite3.connect(confined_sqlite_path(db_path), timeout=2.0)
         try:
             connection.execute("SELECT 1").fetchone()
             row = connection.execute("PRAGMA user_version").fetchone()
@@ -896,7 +905,7 @@ def turn_audio(session_id: str, turn_id: int, request: Request) -> FileResponse:
         record_metric("therapy_audio_serve_bytes", Path(path).stat().st_size)
     except OSError:
         pass
-    return FileResponse(path, media_type="audio/wav")
+    return FileResponse(confined_data_path(Path(path)), media_type="audio/wav")
 
 
 @app.patch("/api/sessions/{session_id}")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sys
 from pathlib import Path
@@ -10,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from therapy.observability import capture
 from therapy.observability.config import ObservabilityConfig
@@ -203,3 +205,25 @@ def test_marker_diagnostics_distinguish_upgrade_from_access_error(
         require_data_marker(tmp_path)
     assert str(marker) in str(denied.value)
     assert "missing" not in str(denied.value)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux backing device report")
+def test_guarded_startup_creates_database_and_journal_on_volume(
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    request: pytest.FixtureRequest,
+) -> None:
+    (data_dir / MARKER_NAME).touch()
+    monkeypatch.setenv("THERAPY_REQUIRE_DATA_MARKER", "1")
+    monkeypatch.setenv("THERAPY_INTERACTION_JOURNAL", str(data_dir / "capture.sqlite3"))
+    with caplog.at_level(logging.INFO):
+        assert isinstance(request.getfixturevalue("client"), TestClient)
+
+    assert (data_dir / "therapy.db").is_file()
+    assert (data_dir / "capture.sqlite3").is_file()
+    assert any(
+        record.message == "storage.data_volume_dm_crypt"
+        and getattr(record, "outcome", None) in {"yes", "no", "unavailable"}
+        for record in caplog.records
+    )

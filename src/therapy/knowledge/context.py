@@ -33,6 +33,7 @@ from therapy.knowledge.user_model import (
     tokens,
 )
 from therapy.memory.store import MemoryStore, RowDict
+from therapy.server.data_marker import confined_sqlite_path
 
 type ContextStage = Literal["graph", "episode", "insight", "research", "embed"]
 
@@ -134,7 +135,7 @@ class ContextAssembler:
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
-        connection = sqlite3.connect(self._db_path, timeout=30.0)
+        connection = sqlite3.connect(confined_sqlite_path(self._db_path), timeout=30.0)
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA foreign_keys=ON")
