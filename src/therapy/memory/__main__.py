@@ -55,6 +55,10 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _private_write(path: Path, payload: bytes) -> None:
+    if path.exists() and not path.is_file():
+        with path.open("wb") as handle:
+            handle.write(payload)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = mkstemp(dir=path.parent, prefix=".export-", suffix=".tmp")
     try:
