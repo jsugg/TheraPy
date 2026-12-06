@@ -103,31 +103,59 @@ def test_turnrelay_pinned_reply_language_emits_pin_note(
     assert language_pin_note("en") in _system_notes(pushed)
 
 
-def test_turnrelay_reply_reminder_anchors_after_4s_and_dedupes_within(
+@pytest.mark.parametrize("text", ["No.", "OK."])
+def test_turnrelay_cold_fallback_sets_voice_without_language_instruction(
+    monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    relay = TurnRelay(ReplyModality(), ReplyLanguage(initial="en"))
+    pushed = _capture(monkeypatch, relay)
+    frame = _transcription(text, Language.ES)
+
+    asyncio.run(relay.process_frame(frame, DOWN))
+
+    assert relay.language == "en"
+    assert len(_of_type(pushed, TTSUpdateSettingsFrame)) == 1
+    assert _system_notes(pushed) == []
+    assert pushed[-1] == (frame, DOWN)
+
+
+def test_turnrelay_keeps_spanish_instruction_on_short_english_followup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _Clock(102.0)
+    monkeypatch.setattr(pipeline, "time", types.SimpleNamespace(monotonic=clock))
+    relay = TurnRelay(ReplyModality(), ReplyLanguage(initial="en"))
+    pushed = _capture(monkeypatch, relay)
+
+    asyncio.run(relay.process_frame(_transcription("Sí.", Language.ES), DOWN))
+    assert _system_notes(pushed) == [language_switch_note("es")]
+
+    clock.value = 104.0
+    pushed.clear()
+    followup = _transcription("I agree.", Language.EN)
+    asyncio.run(relay.process_frame(followup, DOWN))
+
+    assert _system_notes(pushed) == [reply_language_reminder("es")]
+    assert not _of_type(pushed, TTSUpdateSettingsFrame)
+    assert pushed[-1] == (followup, DOWN)
+
+
+def test_turnrelay_instructs_each_distinct_turn_inside_four_seconds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = _Clock(100.0)
     monkeypatch.setattr(pipeline, "time", types.SimpleNamespace(monotonic=clock))
-    relay = TurnRelay(ReplyModality(), ReplyLanguage())
-    relay.note_language("en")  # established → English input causes no switch
+    relay = TurnRelay(ReplyModality(), ReplyLanguage(initial="en", established=True))
+    relay.note_language("en")
     pushed = _capture(monkeypatch, relay)
-    frame = _transcription("I feel pretty tired today and low on energy.", Language.EN)
 
-    # last_note_at=0, clock=100 → 100 s elapsed > 4 s → anchor emitted.
-    asyncio.run(relay.process_frame(frame, DOWN))
-    assert reply_language_reminder("en") in _system_notes(pushed)
-
-    # +2 s (within the 4 s window) → suppressed (the field-test dedupe).
-    clock.value = 102.0
-    pushed.clear()
-    asyncio.run(relay.process_frame(frame, DOWN))
-    assert not _system_notes(pushed)
-
-    # +7 s from the last note → anchored again.
-    clock.value = 107.0
-    pushed.clear()
-    asyncio.run(relay.process_frame(frame, DOWN))
-    assert reply_language_reminder("en") in _system_notes(pushed)
+    for timestamp, text in [(100.0, "I feel tired today."), (102.0, "I slept badly last night.")]:
+        clock.value = timestamp
+        pushed.clear()
+        frame = _transcription(text, Language.EN)
+        asyncio.run(relay.process_frame(frame, DOWN))
+        assert _system_notes(pushed) == [reply_language_reminder("en")]
+        assert pushed[-1] == (frame, DOWN)
 
 
 @pytest.mark.parametrize(("override", "expected_skip"), [(None, False), (False, True)])
