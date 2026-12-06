@@ -153,7 +153,7 @@ def test_guarded_export_does_not_follow_a_swapped_output_parent(
 
 @pytest.mark.parametrize("entrypoint", ["cli", "http"])
 def test_guarded_restore_refuses_linked_audio(
-    data_dir: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, entrypoint: str
 ) -> None:
     import shutil
 
