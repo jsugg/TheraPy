@@ -139,7 +139,7 @@ def test_delete_session_endpoint_removes_one_session(
 def test_delete_session_refuses_while_pipeline_is_live(
     data_dir: Path, client: HttpTestClient
 ) -> None:
-    from therapy.server import live
+    from therapy.voice import live
 
     store = MemoryStore(data_dir)
     session_id = store.create_session()

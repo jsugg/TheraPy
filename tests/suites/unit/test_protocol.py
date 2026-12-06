@@ -1,9 +1,9 @@
-"""Data-channel payload shapes shared with the PWA (server/protocol.py)."""
+"""Data-channel payload shapes shared with the PWA (voice/protocol.py)."""
 
 import pytest
 
-from therapy.server import live
-from therapy.server.protocol import (
+from therapy.voice import live
+from therapy.voice.protocol import (
     PRESENCE_STATES,
     presence_message,
     session_state_message,

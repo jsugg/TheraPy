@@ -125,9 +125,9 @@ from therapy.perception.stt import (
     plausible_segment,
     whisper_model,
 )
-from therapy.server import live
-from therapy.server.protocol import presence_message, session_state_message
 from therapy.speech.tts import voice_for
+from therapy.voice import live
+from therapy.voice.protocol import presence_message, session_state_message
 
 if TYPE_CHECKING:
     from faster_whisper import WhisperModel
