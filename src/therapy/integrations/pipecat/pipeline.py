@@ -413,22 +413,16 @@ def _transcribe_utterance(
         # hallucinations on degraded audio.
         condition_on_previous_text=False,
     )
-    decoded = list(segments)
-    # Keep quiet or repeated passages when the decode contains plausible speech.
-    has_speech = any(
-        plausible_segment(
+    text = " ".join(
+        segment.text.strip()
+        for segment in segments
+        if plausible_segment(
             segment.no_speech_prob,
             segment.avg_logprob,
             segment.compression_ratio,
             no_speech_threshold,
         )
-        for segment in decoded
-    )
-    text = (
-        " ".join(segment.text.strip() for segment in decoded).strip()
-        if has_speech
-        else ""
-    )
+    ).strip()
     return text, info.language, info.language_probability
 
 

@@ -59,15 +59,17 @@ def dominant_language(text: str, current: str) -> str:
     return _dominant_language(text, word_language_counts(text)) or current
 
 
-def _dominant_language(text: str, counts: dict[str, int]) -> str | None:
+def _dominant_language(
+    text: str, counts: dict[str, int], *, cold_start: bool = False
+) -> str | None:
     words = re.findall(r"[^\W\d_]+", text.casefold())
-    if not counts or (len(words) == 1 and words[0] in {"ok", "okay"}):
+    if not counts or (len(words) == 1 and words[0] in {"a", "me", "no", "ok", "okay"}):
         return None
     best = max(counts.values())
     winners = [code for code, count in counts.items() if count == best]
     if len(winners) != 1:
         return None
-    if len(counts) > 1:
+    if len(counts) > 1 or (cold_start and len(words) == 1):
         return winners[0]
     confidences = _detector_instance().compute_language_confidence_values(text)
     if not confidences or (len(words) == 1 and confidences[0].value < 0.70):
@@ -140,7 +142,7 @@ class ReplyLanguage:
         counts = word_language_counts(text)
         total = sum(counts.values())
         if total and (not self._established or total >= self.MIN_WORDS_TO_SWITCH):
-            detected = _dominant_language(text, counts)
+            detected = _dominant_language(text, counts, cold_start=not self._established)
             if detected is None:
                 return self.language
             previous = self._auto

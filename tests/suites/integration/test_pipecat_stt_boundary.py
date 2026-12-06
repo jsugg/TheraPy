@@ -144,9 +144,8 @@ def test_unsupported_hallucination_redecodes_in_conversation_language(
             condition_on_previous_text=condition_on_previous_text,
         )
 
-    monkeypatch.setattr(MultilingualWhisperSTTService, "_load", lambda _service: None)
+    monkeypatch.setattr(pipeline, "_whisper_model", SimpleNamespace(transcribe=transcribe))
     service = MultilingualWhisperSTTService()
-    monkeypatch.setattr(service, "_model", SimpleNamespace(transcribe=transcribe))
 
     async def collect() -> list[str]:
         return [frame.text async for frame in service.run_stt(bytes(3200))]
@@ -159,14 +158,18 @@ def test_unsupported_hallucination_redecodes_in_conversation_language(
 @pytest.fixture(scope="module")
 def cached_whisper() -> WhisperModel:
     from faster_whisper import WhisperModel
-    from faster_whisper.utils import download_model
     from huggingface_hub.errors import LocalEntryNotFoundError
 
     try:
-        model_path = download_model("small", local_files_only=True)
+        return WhisperModel(
+            "small",
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=2,
+            local_files_only=True,
+        )
     except LocalEntryNotFoundError:
         pytest.skip("cached faster-whisper small model is required")
-    return WhisperModel(model_path, device="cpu", compute_type="int8", cpu_threads=2)
 
 
 @pytest.fixture
