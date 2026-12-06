@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from therapy.observability import capture
 from therapy.observability.config import ObservabilityConfig
+from therapy.observability.logging import broad_logger
 from therapy.server import app as server
 from therapy.server.data_marker import (
     MARKER_NAME,
@@ -217,7 +218,9 @@ def test_guarded_startup_creates_database_and_journal_on_volume(
     (data_dir / MARKER_NAME).touch()
     monkeypatch.setenv("THERAPY_REQUIRE_DATA_MARKER", "1")
     monkeypatch.setenv("THERAPY_INTERACTION_JOURNAL", str(data_dir / "capture.sqlite3"))
-    with caplog.at_level(logging.INFO):
+    logger = broad_logger()
+    monkeypatch.setattr(logger, "propagate", True)
+    with caplog.at_level(logging.INFO, logger=logger.name):
         assert isinstance(request.getfixturevalue("client"), TestClient)
 
     assert (data_dir / "therapy.db").is_file()
