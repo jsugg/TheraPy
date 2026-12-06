@@ -42,9 +42,8 @@ from starlette import formparsers
 from therapy import __version__
 from therapy.memory import MemoryStore
 from therapy.memory.store import RowDict, resume_window_secs
-from therapy.server import browser_headers, limits, live
+from therapy.server import browser_headers, limits
 from therapy.server.data_marker import require_data_marker
-from therapy.server.protocol import session_state_message
 from therapy.server.schemas import (
     AcceptanceAgentTurn,
     AcceptanceOutreachRun,
@@ -59,6 +58,7 @@ from therapy.server.schemas import (
     RenameSessionRequest,
     ResearchBlockCorrection,
 )
+from therapy.voice import live
 from therapy.voice.contracts import (
     ConnectionConflict,
     InvalidOffer,
@@ -67,6 +67,7 @@ from therapy.voice.contracts import (
     WebRTCOffer,
 )
 from therapy.voice.ports import VoiceGateway
+from therapy.voice.protocol import session_state_message
 
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_OFFER_BODY_BYTES = 256 * 1024

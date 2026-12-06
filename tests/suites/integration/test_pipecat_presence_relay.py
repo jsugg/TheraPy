@@ -26,7 +26,7 @@ from tests.utils.pipecat_frames_harness import metrics as metrics  # noqa: E402
 from tests.utils.pipecat_frames_harness import named as _named  # noqa: E402
 from therapy.dialogue.modality import ReplyModality  # noqa: E402
 from therapy.integrations.pipecat.pipeline import PresenceRelay  # noqa: E402
-from therapy.server.protocol import presence_message  # noqa: E402
+from therapy.voice.protocol import presence_message  # noqa: E402
 
 
 def test_presencerelay_emits_listening_thinking_speaking(
