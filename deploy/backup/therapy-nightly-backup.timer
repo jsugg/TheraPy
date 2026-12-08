@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly encrypted TheraPy backup
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+Persistent=true
+Unit=therapy-nightly-backup.service
+
+[Install]
+WantedBy=timers.target
