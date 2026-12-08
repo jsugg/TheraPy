@@ -12,4 +12,5 @@ def webpush(
     vapid_claims: Mapping[str, str],
     ttl: int,
     timeout: int,
+    headers: Mapping[str, str] | None = ...,
 ) -> WebPushResponse: ...
