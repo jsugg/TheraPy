@@ -23,11 +23,15 @@ come from the internal specification.
 
 ```bash
 git clone https://github.com/jsugg/TheraPy && cd TheraPy
-cp .env.example .env          # defaults are safe and fully local
-make up                       # build + start the stack (Docker)
+cp .env.example .env          # set ANTHROPIC_API_KEY, or go fully local (§5)
+make up                       # build + start the app (Docker)
 make status                   # wait until the therapy container is "healthy"
-open http://localhost:8000    # or http://<machine-name>:8000 to install the PWA
+open http://localhost:8000    # phone: see "On your phone" in the README
 ```
+
+Before starting, follow the [access restrictions](../README.md#before-you-start).
+`make up` starts only the app; the [phone setup](../README.md#on-your-phone)
+starts the TURN relay separately.
 
 To talk to a model you need **one** of:
 
@@ -160,8 +164,9 @@ make up
 make logs        # follow startup; Ctrl-C to detach (the stack keeps running)
 ```
 
-Then open `http://localhost:8000` on the host, or `http://<machine-name>:8000` from another
-device on the LAN/tailnet to install the PWA. `.env.example` is thoroughly commented — it is
+Then open `http://localhost:8000` on the host. To use the microphone or install the PWA
+from a phone or another device, serve it over HTTPS (see the phone HTTPS setup in
+[`../README.md`](../README.md) and [`deploy.md`](deploy.md)). `.env.example` is thoroughly commented — it is
 the canonical reference for every knob (speech, VAD, sessions, crisis contacts, OCR, push, TURN).
 
 ---
@@ -192,7 +197,7 @@ with `ARGS`, e.g. `make test ARGS="-k memory -x"`.
 | `make e2e` | all browser e2e (auto-installs Chromium + Firefox) |
 | `make lint` | Ruff (host) |
 | `make typecheck` | Pyright in the container (the supported runtime) |
-| `make coverage` | full suite + coverage report + `COV_MIN` fail-under gate (default 80) |
+| `make coverage` | full suite + coverage report + `COV_MIN` fail-under gate (default 85) |
 | `make check` | **lint + typecheck + coverage** — the pre-push gate (see [§11](#11-contributor-checklist-runnable)) |
 | `make hooks` | install the repo git hooks (`.githooks`) into your clone |
 
@@ -217,7 +222,7 @@ Ollama runs on the **host**; the server runs in the container and reaches it via
 `host.docker.internal`:
 
 ```bash
-# host
+# host (on Linux Docker, bind Ollama to a container-reachable address — see ../README.md)
 ollama serve
 ollama pull pedrolucas/smollm3:3b-q4_k_m     # default local model — CPU-friendly es/en/pt
 
@@ -460,7 +465,7 @@ Each item maps to a real command — don't eyeball it:
 > using — the connections evict each other and cross-contaminate results. See the reliability
 > notes in [`../README.md`](../README.md).
 
-> Coverage floor is ratcheted via `COV_MIN` (currently 80). If you add code, add tests —
+> Coverage floor is ratcheted via `COV_MIN` (currently 85). If you add code, add tests —
 > the floor only goes up.
 
 ---
