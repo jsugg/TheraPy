@@ -14,6 +14,7 @@ from typing import Protocol
 
 import httpx
 
+from therapy.llm_compat import post_ollama_completion
 from therapy.observability.capture import AttemptHandle, capture_service
 from therapy.observability.interactions import (
     InteractionError,
@@ -43,6 +44,8 @@ main topic. Write the title in {language}. Output only the title itself —
 no quotes, no trailing punctuation, no explanation."""
 
 _TITLE_LANGUAGES = {"en": "English", "es": "Spanish", "pt": "Portuguese"}
+_DEFAULT_MAX_TOKENS = 500
+_OLLAMA_SUMMARY_MAX_TOKENS = 200
 
 
 def _runtime_value(value: object) -> object:
@@ -116,7 +119,7 @@ async def complete(
     provider: str | None = None,
     model: str | None = None,
     base_url: str | None = None,
-    max_tokens: int = 500,
+    max_tokens: int = _DEFAULT_MAX_TOKENS,
     operation: InteractionOperation = InteractionOperation.SUMMARY,
     session_id: str | None = None,
     turn_id: int | None = None,
@@ -156,6 +159,11 @@ async def complete(
     else:
         raise ValueError(f"Unknown THERAPY_LLM provider: {provider!r}")
 
+    ollama_options: dict[str, JsonValue] = (
+        {"reasoning_effort": "none", "max_tokens": max_tokens}
+        if provider == "ollama"
+        else {}
+    )
     handle: AttemptHandle | None = None
     service = capture_service()
     if service is not None:
@@ -170,6 +178,7 @@ async def complete(
             "system": system,
             "messages": [{"role": "user", "content": user}],
             "stream": False,
+            **ollama_options,
         }
         handle = await service.start_attempt(
             operation=operation,
@@ -187,7 +196,7 @@ async def complete(
         )
     assert base_url is not None  # both non-anthropic branches set it above
     return await _complete_openai_style(
-        system, user, resolved_model, base_url, provider, handle
+        system, user, resolved_model, base_url, provider, handle, ollama_options
     )
 
 
@@ -337,6 +346,7 @@ async def _complete_openai_style(
     base_url: str,
     provider: str,
     handle: AttemptHandle | None,
+    ollama_options: dict[str, JsonValue],
 ) -> str:
     headers = None
     if provider == "openrouter":
@@ -348,23 +358,28 @@ async def _complete_openai_style(
     )
 
     request_started = time.monotonic()
+    retried_without_reasoning_effort = False
     try:
         async with instrumented_async_client(provider, timeout=120.0) as client:
-            response = await client.post(
-                f"{base_url.rstrip('/')}/chat/completions",
-                json={
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": user},
-                    ],
-                    "stream": False,
-                },
-                headers=headers,
-            )
+            url = f"{base_url.rstrip('/')}/chat/completions"
+            payload: dict[str, JsonValue] = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                "stream": False,
+                **ollama_options,
+            }
+            if provider == "ollama":
+                response, retried_without_reasoning_effort = (
+                    await post_ollama_completion(client, url, payload)
+                )
+            else:
+                response = await client.post(url, json=payload, headers=headers)
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
-        record_outbound_retry_count(provider, 0)
+        record_outbound_retry_count(provider, int(retried_without_reasoning_effort))
         if handle is not None:
             await handle.fail(
                 InteractionError(
@@ -381,7 +396,7 @@ async def _complete_openai_style(
             )
         raise
     except httpx.HTTPError as exc:
-        record_outbound_retry_count(provider, 0)
+        record_outbound_retry_count(provider, int(retried_without_reasoning_effort))
         record_outbound_failure(
             provider,
             "post",
@@ -402,7 +417,7 @@ async def _complete_openai_style(
                 finish_class="transport_error",
             )
         raise
-    record_outbound_retry_count(provider, 0)
+    record_outbound_retry_count(provider, int(retried_without_reasoning_effort))
     body = response.json()
     content = str(body["choices"][0]["message"]["content"]).strip()
     if handle is not None:
@@ -449,6 +464,11 @@ class LLMSummarizer:
             provider=self._provider,
             model=self._model,
             base_url=self._base_url,
+            max_tokens=(
+                _OLLAMA_SUMMARY_MAX_TOKENS
+                if self._provider == "ollama"
+                else _DEFAULT_MAX_TOKENS
+            ),
             operation=InteractionOperation.SUMMARY,
         )
 
