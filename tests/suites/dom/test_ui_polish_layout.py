@@ -2261,7 +2261,7 @@ def test_the_talk_hint_names_no_single_device(
     expect(page.locator("#talk-hint")).to_have_text(talk)
     hint = page.evaluate("() => I18n.t('focusHint')")
     if locale == "en":
-        assert hint == "Just speak to talk; use ✕ to leave focus", hint
+        assert hint == "Just speak to talk; use the close button to leave focus", hint
     for touch_word in ("tap", "toca", "toque"):
         assert touch_word not in hint.lower(), hint
 
