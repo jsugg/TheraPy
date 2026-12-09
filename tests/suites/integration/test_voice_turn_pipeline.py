@@ -20781,6 +20781,12 @@ def test_a_current_turn_draining_a_noted_turn_is_still_answered(
     assert _completed(turn_u)
     assert len(dispatched) == 1
     assert dispatched[0].said("user").count(fresh) == 1, dispatched[0].said("user")
+    dialogue = [said for said in dispatched[0].messages if said[0] != "system"]
+    assert dialogue[-3:] == [
+        ("assistant", _reply_deadline_note()),
+        ("user", words),
+        ("user", fresh),
+    ], f"the request did not end note, U's words, then the current turn: {dialogue}"
     print(f"GATE_ASSERTION G1 {current}: current answered once; U not answered twice")
 
 
