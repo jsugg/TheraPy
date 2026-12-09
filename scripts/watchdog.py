@@ -1,9 +1,16 @@
-"""PID-1 HTTP watchdog for deployment reliability (SPEC §5).
+"""PID-1 HTTP watchdog for deployment reliability.
 
 A wedged event loop can keep the server process alive while HTTP handling is
 dead, so process-liveness checks alone are insufficient. Docker restart
 policies only cover process exits; this supervisor restarts the app when the
 health endpoint stops answering.
+
+It also owns the out-of-process stall dump (`therapy.observability.stall_dump`):
+when the server's loop heartbeat goes stale, and before any hang restart, every
+thread of the server is dumped with `py-spy` from outside, where a GIL held by
+native code cannot blind the observer. The inference service and each of the
+`THERAPY_VOICE_WORKERS` conversation workers the server starts run loops of
+their own, and are watched and dumped the same way.
 """
 
 from __future__ import annotations
@@ -13,16 +20,31 @@ import os
 import shlex
 import signal
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 from types import FrameType
 from typing import Literal
 
+from therapy.accounts.scope import auth_required
+from therapy.control_format import check_compatibility
+from therapy.observability.stall_dump import (
+    UNAVAILABLE_EVENT,
+    JsonValue,
+    StallDumpMonitors,
+    StallDumps,
+    StallDumpSettings,
+    StallEvent,
+)
+from therapy.observability.stall_evidence import STALL_EVIDENCE_PATH_ENV
+from therapy.voice.workers.settings import voice_worker_count
+
 # `-m therapy.server` bootstraps JSON logging + the owned OTel provider
-# BEFORE the FastAPI app imports (observability plan O1.1).
+# BEFORE the FastAPI app imports.
 DEFAULT_CMD = "uv run --no-dev python -m therapy.server"
 DEFAULT_URL = "http://127.0.0.1:8000/health"
 DEFAULT_INTERVAL = 15.0
@@ -32,9 +54,11 @@ DEFAULT_GRACE = 120.0
 STOP_TIMEOUT = 10.0
 LOOP_SLEEP = 0.05
 
-_SignalHandler = Callable[[int, FrameType | None], object] | int | signal.Handlers | None
-type Operation = Literal["start", "stop", "restart", "probe"]
-type Outcome = Literal["success", "error", "timeout"]
+_SignalHandler = (
+    Callable[[int, FrameType | None], object] | int | signal.Handlers | None
+)
+type Operation = Literal["start", "stop", "restart", "probe", "stall_dump"]
+type Outcome = Literal["success", "error", "timeout", "stale"]
 type Severity = Literal["INFO", "WARNING", "ERROR"]
 
 
@@ -47,6 +71,7 @@ def _service_version() -> str:
 
 
 SERVICE_VERSION = _service_version()
+_EMIT_LOCK = threading.Lock()
 
 
 def _log(
@@ -59,14 +84,17 @@ def _log(
     error_type: str | None = None,
     retry_count: int | None = None,
     count: int | None = None,
+    fields: Mapping[str, JsonValue] | None = None,
 ) -> None:
-    """Write one fixed-schema watchdog record to container stdout."""
+    """Write one fixed-schema watchdog record to container stdout.
+
+    `fields` carries an event's own structured body (a stall dump's threads);
+    it can add keys but never overwrite the fixed schema's.
+    """
     try:
         created = time.time()
-        payload: dict[str, str | float | int] = {
-            "timestamp": time.strftime(
-                "%Y-%m-%dT%H:%M:%S", time.gmtime(created)
-            )
+        payload: dict[str, JsonValue] = {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(created))
             + f".{int(created % 1 * 1000):03d}Z",
             "severity": severity,
             "event.name": event_name,
@@ -86,9 +114,27 @@ def _log(
             payload["retry_count"] = retry_count
         if count is not None:
             payload["count"] = count
-        print(json.dumps(payload, sort_keys=True), flush=True)
+        for key, value in (fields or {}).items():
+            payload.setdefault(key, value)
+        line = json.dumps(payload, sort_keys=True)
+        # The stall dump monitor logs from its own thread; one line per record.
+        with _EMIT_LOCK:
+            print(line, flush=True)
     except Exception:
         print(f"[watchdog] {event_name}", flush=True)
+
+
+def log_stall_event(event: StallEvent) -> None:
+    """Route the stall dump monitor's records through the fixed schema."""
+    _log(
+        event.name,
+        operation="stall_dump",
+        outcome=event.outcome,
+        severity=event.severity,
+        duration_ms=event.duration_ms,
+        error_type=event.error_type,
+        fields=event.fields,
+    )
 
 
 def _environment() -> str:
@@ -128,6 +174,7 @@ class Watchdog:
         timeout: float,
         max_failures: int,
         grace: float,
+        stall_dumps: StallDumps | None = None,
     ) -> None:
         if not cmd:
             raise ValueError("cmd must contain at least one argument")
@@ -148,6 +195,7 @@ class Watchdog:
         self.grace = grace
         self.child: subprocess.Popen[bytes] | None = None
         self.restart_count = 0
+        self.stall_dumps = stall_dumps
 
         self._consecutive_failures = 0
         self._last_exit_code = 0
@@ -162,8 +210,10 @@ class Watchdog:
 
     def start_child(self) -> None:
         """Start the supervised command in its own process session."""
+        check_compatibility()
+        env = self._child_env()
         try:
-            self.child = subprocess.Popen(self.cmd, start_new_session=True)
+            self.child = subprocess.Popen(self.cmd, start_new_session=True, env=env)
         except OSError as exc:
             _log(
                 "watchdog.child.start",
@@ -177,6 +227,8 @@ class Watchdog:
         self._last_success = self._last_start
         self._next_probe = self._last_start + self.grace
         self._consecutive_failures = 0
+        if self.stall_dumps is not None:
+            self.stall_dumps.child_started(self.child.pid)
         _log("watchdog.child.start", operation="start", outcome="success")
 
     def stop_child(self) -> None:
@@ -185,6 +237,8 @@ class Watchdog:
         if child is None:
             self._last_exit_code = 0
             return
+        if self.stall_dumps is not None:
+            self.stall_dumps.child_stopped()
 
         if child.poll() is not None:
             self._last_exit_code = _exit_code(child.returncode)
@@ -230,7 +284,13 @@ class Watchdog:
 
     def run_forever(self) -> int:
         """Run until a stop request or signal, returning the child exit code."""
+        check_compatibility()
         previous_handlers = self._install_signal_handlers()
+        if self.stall_dumps is not None:
+            try:
+                self.stall_dumps.start()
+            except Exception as exc:  # noqa: BLE001 - a diagnostic never blocks the server
+                self._disable_stall_dumps(exc)
         try:
             self.start_child()
             while not self._stop_requested.is_set():
@@ -247,9 +307,41 @@ class Watchdog:
                 self._stop_requested.wait(sleep_for)
         finally:
             self.stop_child()
+            if self.stall_dumps is not None:
+                self.stall_dumps.stop()
             self._restore_signal_handlers(previous_handlers)
 
         return self._last_exit_code
+
+    def _child_env(self) -> dict[str, str] | None:
+        """The child's environment, with the stall dump channel when it works."""
+        if self.stall_dumps is None:
+            return None
+        try:
+            return {**os.environ, **self.stall_dumps.child_env()}
+        except Exception as exc:  # noqa: BLE001 - a diagnostic never blocks the server
+            self._disable_stall_dumps(exc)
+            return None
+
+    def _disable_stall_dumps(self, exc: Exception) -> None:
+        """Carry on without stall dumps, and say so loudly.
+
+        The dump explains outages; it must never cause one. The supervisor's
+        real job, keeping the server up, goes on without it.
+        """
+        _log(
+            UNAVAILABLE_EVENT,
+            operation="stall_dump",
+            outcome="error",
+            severity="ERROR",
+            error_type=type(exc).__name__,
+        )
+        stall_dumps, self.stall_dumps = self.stall_dumps, None
+        if stall_dumps is not None:
+            try:
+                stall_dumps.stop()
+            except Exception:  # noqa: BLE001 - already reported as unavailable
+                pass
 
     def _install_signal_handlers(self) -> list[tuple[int, _SignalHandler]]:
         """Install stop handlers when running in the main thread."""
@@ -350,6 +442,9 @@ class Watchdog:
             count=self._consecutive_failures,
         )
         uptime_ms = self._child_uptime_ms()
+        # Last look at the hung server, while it is still the hung server.
+        if self.stall_dumps is not None:
+            self.stall_dumps.dump_before_restart()
         self.stop_child()
         self.restart_count += 1
         try:
@@ -409,17 +504,67 @@ def _int_env(name: str, default: int) -> int:
         raise ValueError(f"{name} must be an integer") from exc
 
 
+def _watched_worker_count() -> int:
+    """How many worker loops to watch: the server's setting, or none if invalid.
+
+    The server degrades on the same invalid setting rather than refusing to
+    start (it runs no workers then), so the supervisor does too: refusing would
+    leave a container whose PID 1 never starts the server at all.
+    """
+    try:
+        return voice_worker_count(os.environ)
+    except ValueError as exc:
+        _log(
+            "watchdog.configuration.invalid",
+            operation="start",
+            outcome="error",
+            severity="ERROR",
+            error_type=type(exc).__name__,
+        )
+        return 0
+
+
 def main() -> int:
     """Build a watchdog from environment variables and run it."""
     try:
+        auth_required()
+    except SystemExit as error:
+
+        def stop(_signum: int, _frame: FrameType | None) -> None:
+            raise SystemExit(0)
+
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(signum, stop)
+        print(error, file=sys.stderr, flush=True)
+        # Stay alive so Docker's restart policy does not repeat the error.
+        while True:
+            signal.pause()
+
+    try:
         cmd = shlex.split(os.environ.get("WATCHDOG_CMD", DEFAULT_CMD))
+        grace = _float_env("WATCHDOG_GRACE", DEFAULT_GRACE)
+        settings = StallDumpSettings.from_env(os.environ)
+        evidence_path = os.environ.get(STALL_EVIDENCE_PATH_ENV)
         watchdog = Watchdog(
             cmd=cmd,
             url=os.environ.get("WATCHDOG_URL", DEFAULT_URL),
             interval=_float_env("WATCHDOG_INTERVAL", DEFAULT_INTERVAL),
             timeout=_float_env("WATCHDOG_TIMEOUT", DEFAULT_TIMEOUT),
             max_failures=_int_env("WATCHDOG_FAILURES", DEFAULT_FAILURES),
-            grace=_float_env("WATCHDOG_GRACE", DEFAULT_GRACE),
+            grace=grace,
+            # The startup allowance the health probe already grants doubles as
+            # the deadline for the first heartbeat.
+            stall_dumps=(
+                None
+                if settings is None
+                else StallDumpMonitors.for_each_loop(
+                    settings,
+                    emit=log_stall_event,
+                    first_beat_s=grace,
+                    worker_count=_watched_worker_count(),
+                    guest_evidence_path=Path(evidence_path) if evidence_path else None,
+                )
+            ),
         )
     except ValueError as exc:
         _log(

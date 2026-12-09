@@ -1,4 +1,4 @@
-"""Host-side Docker supervisor for two-layer recovery (SPEC §5 deployment).
+"""Host-side Docker supervisor for two-layer recovery on deployment.
 
 The in-container watchdog handles hung app processes while Docker still
 answers. This host watcher escalates further: restart the container when the
@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -26,7 +27,14 @@ DEFAULT_INTERVAL = 30.0
 DEFAULT_TIMEOUT = 10.0
 DEFAULT_FAILURES = 4
 DEFAULT_SETTLE = 180.0
-DEFAULT_CONTAINER_CMD = ["docker", "restart", "therapy-therapy-1"]
+TURN_LAUNCHER = Path(__file__).with_name("ensure_turn_password.py")
+
+
+def _guarded_compose(action: str, *options: str) -> list[str]:
+    return [sys.executable, str(TURN_LAUNCHER), action, "therapy", "docker", "compose", *options]
+
+
+DEFAULT_CONTAINER_CMD = _guarded_compose("recover-existing")
 DEFAULT_DAEMON_CHECK_CMD = ["docker", "version", "--format", "{{.Server.Version}}"]
 DEFAULT_PROVIDER_RESTART_CMDS = [
     ["osascript", "-e", 'quit app "OrbStack"'],
@@ -34,7 +42,7 @@ DEFAULT_PROVIDER_RESTART_CMDS = [
     ["open", "-a", "OrbStack"],
     ["sleep", "25"],
 ]
-DEFAULT_POST_RESTART_CMD = ["docker", "compose", "up", "-d"]
+DEFAULT_POST_RESTART_CMD = _guarded_compose("recover")
 DEFAULT_STATE_FILE = Path.home() / ".therapy" / "hostwatch-state.json"
 NOTIFICATION_EVENTS = frozenset({"container-restart", "provider-restart"})
 
@@ -75,9 +83,7 @@ def _log(
     try:
         created = time.time()
         payload: dict[str, str | float | int] = {
-            "timestamp": time.strftime(
-                "%Y-%m-%dT%H:%M:%S", time.gmtime(created)
-            )
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(created))
             + f".{int(created % 1 * 1000):03d}Z",
             "severity": severity,
             "event.name": event_name,
@@ -127,7 +133,7 @@ def run(cmd: list[str], timeout: float) -> bool:
             timeout=timeout,
             check=False,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=None if cmd[:2] == [sys.executable, str(TURN_LAUNCHER)] else subprocess.DEVNULL,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return False
@@ -413,7 +419,7 @@ def main(argv: list[str] | None = None) -> int:
             interval=_float_env("HOSTWATCH_INTERVAL", DEFAULT_INTERVAL),
             max_failures=_int_env("HOSTWATCH_FAILURES", DEFAULT_FAILURES),
             container_cmd=(
-                ["docker", "compose", "--project-name", "therapy", "restart", "therapy"]
+                _guarded_compose("recover-existing", "--project-name", "therapy")
                 if args.provider == "rootless-docker"
                 else DEFAULT_CONTAINER_CMD
             ),
@@ -424,14 +430,7 @@ def main(argv: list[str] | None = None) -> int:
                 else DEFAULT_PROVIDER_RESTART_CMDS
             ),
             post_restart_cmd=(
-                [
-                    "docker",
-                    "compose",
-                    "--project-name",
-                    "therapy",
-                    "restart",
-                    "therapy",
-                ]
+                _guarded_compose("recover-existing", "--project-name", "therapy")
                 if args.provider == "rootless-docker"
                 else DEFAULT_POST_RESTART_CMD
             ),

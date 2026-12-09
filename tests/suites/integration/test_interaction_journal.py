@@ -1,4 +1,4 @@
-"""Interaction journal durability contract (plan §5.3, O1 test list).
+"""Interaction journal durability contract.
 
 Covers pragma configuration, monotonic/idempotent transitions, duplicate and
 conflict behavior, restart recovery, busy writer, torn/corrupt payloads,
@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.type_contracts import MetricCall, metric_recorder
+from tests.utils.type_contracts import MetricCall, metric_recorder
 from therapy.observability.interactions import (
     InteractionRecord,
     InteractionRequest,
@@ -117,14 +117,26 @@ def test_lifecycle_success_and_idempotent_duplicates(store: JournalStore) -> Non
     store.start_attempt(record)  # identical duplicate: fine
 
     store.append_stream_event(
-        record.interaction_id, 0, InteractionEventKind.STREAM_DELTA, "t0", {"delta": "he"}
+        record.interaction_id,
+        0,
+        InteractionEventKind.STREAM_DELTA,
+        "t0",
+        {"delta": "he"},
     )
     store.append_stream_event(
-        record.interaction_id, 1, InteractionEventKind.STREAM_DELTA, "t1", {"delta": "llo"}
+        record.interaction_id,
+        1,
+        InteractionEventKind.STREAM_DELTA,
+        "t1",
+        {"delta": "llo"},
     )
     # identical duplicate event: idempotent
     store.append_stream_event(
-        record.interaction_id, 1, InteractionEventKind.STREAM_DELTA, "t1", {"delta": "llo"}
+        record.interaction_id,
+        1,
+        InteractionEventKind.STREAM_DELTA,
+        "t1",
+        {"delta": "llo"},
     )
     store.finish_success(record.interaction_id, {"completion": "hello"})
     store.finish_success(record.interaction_id, {"completion": "hello"})  # idempotent
@@ -145,11 +157,19 @@ def test_conflicting_duplicates_fail_visibly(store: JournalStore) -> None:
         store.start_attempt(conflicting)
 
     store.append_stream_event(
-        record.interaction_id, 0, InteractionEventKind.STREAM_DELTA, "t0", {"delta": "a"}
+        record.interaction_id,
+        0,
+        InteractionEventKind.STREAM_DELTA,
+        "t0",
+        {"delta": "a"},
     )
     with pytest.raises(JournalConflict):
         store.append_stream_event(
-            record.interaction_id, 0, InteractionEventKind.STREAM_DELTA, "t0", {"delta": "b"}
+            record.interaction_id,
+            0,
+            InteractionEventKind.STREAM_DELTA,
+            "t0",
+            {"delta": "b"},
         )
 
 
@@ -183,7 +203,11 @@ def test_restart_recovery_marks_incomplete_never_success(tmp_path: Path) -> None
     record = _record()
     first.start_attempt(record)
     first.append_stream_event(
-        record.interaction_id, 0, InteractionEventKind.STREAM_DELTA, "t0", {"delta": "par"}
+        record.interaction_id,
+        0,
+        InteractionEventKind.STREAM_DELTA,
+        "t0",
+        {"delta": "par"},
     )
     # simulate process death: no terminal write, no clean close
     _connection(first).close()
@@ -223,10 +247,14 @@ def test_torn_payload_detected_by_checksum(store: JournalStore) -> None:
     record = _record()
     store.start_attempt(record)
     store.append_stream_event(
-        record.interaction_id, 0, InteractionEventKind.STREAM_DELTA, "t0", {"delta": "x"}
+        record.interaction_id,
+        0,
+        InteractionEventKind.STREAM_DELTA,
+        "t0",
+        {"delta": "x"},
     )
     _connection(store).execute(
-        "UPDATE interaction_events SET payload_json='{\"delta\": \"TORN' "
+        'UPDATE interaction_events SET payload_json=\'{"delta": "TORN\' '
         "WHERE interaction_id=?",
         (record.interaction_id,),
     )
@@ -234,7 +262,7 @@ def test_torn_payload_detected_by_checksum(store: JournalStore) -> None:
         store.verify_checksums(record.interaction_id)  # torn JSON surfaces
 
     _connection(store).execute(
-        "UPDATE interaction_events SET payload_json='{\"delta\": \"tampered\"}' "
+        'UPDATE interaction_events SET payload_json=\'{"delta": "tampered"}\' '
         "WHERE interaction_id=?",
         (record.interaction_id,),
     )
@@ -429,7 +457,7 @@ def test_kill_during_stream_preserves_prefix(tmp_path: Path) -> None:
 
 
 def test_exact_reconstruction_and_tamper_detection(store: JournalStore) -> None:
-    """Audit F-01/F-05: the full §5.2 envelope round-trips; corrupting the
+    """The full envelope round-trips; corrupting the
     canonical row is detected."""
     record = _record("itx-recon")
     store.start_attempt(record)
@@ -484,9 +512,11 @@ def test_v1_to_v2_migration_flags_legacy_rows(tmp_path: Path) -> None:
     _connection(first).close()
 
     second = JournalStore(path)
-    version = _connection(second).execute(
-        "SELECT value FROM journal_metadata WHERE key='schema_version'"
-    ).fetchone()[0]
+    version = (
+        _connection(second)
+        .execute("SELECT value FROM journal_metadata WHERE key='schema_version'")
+        .fetchone()[0]
+    )
     assert version == "2"
     with pytest.raises(JournalError, match="legacy v1 row"):
         second.reconstruct("itx-legacy")
@@ -494,15 +524,13 @@ def test_v1_to_v2_migration_flags_legacy_rows(tmp_path: Path) -> None:
 
 
 def test_group_commit_is_one_transaction(tmp_path: Path) -> None:
-    """Audit F-14: a batch with a conflicting member rolls back entirely."""
+    """A batch with a conflicting member rolls back entirely."""
     store = JournalStore(tmp_path / "batch.sqlite3")
     store.start_attempt(_record("itx-batch"))
     store.append_stream_event(
         "itx-batch", 0, InteractionEventKind.STREAM_DELTA, "t", {"delta": "a"}
     )
-    items: list[
-        tuple[str, int, InteractionEventKind, str, dict[str, JsonValue]]
-    ] = [
+    items: list[tuple[str, int, InteractionEventKind, str, dict[str, JsonValue]]] = [
         ("itx-batch", 1, InteractionEventKind.STREAM_DELTA, "t", {"delta": "b"}),
         # sequence 0 with DIFFERENT content: a visible conflict
         ("itx-batch", 0, InteractionEventKind.STREAM_DELTA, "t", {"delta": "X"}),
@@ -513,3 +541,20 @@ def test_group_commit_is_one_transaction(tmp_path: Path) -> None:
     events = _loaded(store, "itx-batch")["events"]
     assert [e["sequence"] for e in events] == [0]
     store.close()
+
+
+def test_a_checkpoint_is_not_refused_while_another_reader_walks_the_journal(
+    store: JournalStore,
+) -> None:
+    """Maintenance checkpoints while the exporter or replay may still be reading.
+
+    All of them share the store's one connection from different worker
+    threads, and a read left open there made the checkpoint fail with
+    `database table is locked` (`make test`, 2026-10-12, twice).
+    """
+    store.start_attempt(_record("itx-j-0001"))
+    store.start_attempt(_record("itx-j-0002"))
+    ids = store.iter_interaction_ids()
+    first = next(ids)
+    store.checkpoint()
+    assert sorted([first, *ids]) == ["itx-j-0001", "itx-j-0002"]

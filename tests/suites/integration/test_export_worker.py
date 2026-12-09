@@ -1,4 +1,4 @@
-"""Export worker outage/retry/ACK contract (plan O1.2, O1 gate)."""
+"""Export worker outage/retry/ACK contract."""
 
 import asyncio
 import sqlite3
@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.type_contracts import MetricCall, metric_recorder
+from tests.utils.type_contracts import MetricCall, metric_recorder
 from therapy.observability.exporters import (
     ExportError,
     ExportWorker,
@@ -112,10 +112,14 @@ def test_backend_outage_keeps_records_until_ack(
         worker = ExportWorker(
             store, exporter, ExportWorkerConfig(base_backoff_s=0.0, max_backoff_s=0.0)
         )
-        # cycle 1: both fail; records stay pending with backoff recorded
+        # cycle 1: both fail; zero-backoff retry state stays immediately due
         await worker.drain_once()
         assert exporter.acked == []
         assert store.health().unexported_records == 2
+        retry_rows = _connection(store).execute(
+            "SELECT next_attempt_at FROM interaction_exports ORDER BY interaction_id"
+        )
+        assert [row["next_attempt_at"] for row in retry_rows] == [None, None]
 
         # cycle 2: retries succeed; ACK recorded idempotently
         await worker.drain_once()
@@ -129,7 +133,9 @@ def test_backend_outage_keeps_records_until_ack(
 
     asyncio.run(scenario())
     capture = [item for item in metrics if item[0].startswith("therapy_llm_capture")]
-    durations = [attrs["outcome"] for name, _, attrs in capture if name.endswith("seconds")]
+    durations = [
+        attrs["outcome"] for name, _, attrs in capture if name.endswith("seconds")
+    ]
     assert durations == ["error", "error", "success", "success"]
     records = [
         attrs
@@ -172,10 +178,14 @@ def test_permanent_rejection_is_parked_not_looped(
         # parked far in the future; the record itself is preserved
         assert store.pending_exports("phoenix") == []
         assert store.load("itx-perm") is not None
-        row = _connection(store).execute(
-            "SELECT state, last_error_type FROM interaction_exports "
-            "WHERE interaction_id='itx-perm'"
-        ).fetchone()
+        row = (
+            _connection(store)
+            .execute(
+                "SELECT state, last_error_type FROM interaction_exports "
+                "WHERE interaction_id='itx-perm'"
+            )
+            .fetchone()
+        )
         assert row["state"] == "pending"
         assert row["last_error_type"] == "PermanentExportError"
         store.close()

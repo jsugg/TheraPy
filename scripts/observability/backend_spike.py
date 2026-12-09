@@ -1,6 +1,6 @@
 """Measure lossless OTLP round-trips against local observability backends.
 
-The O0.3 spike sends the committed synthetic interaction corpus through an
+This spike sends the committed synthetic interaction corpus through an
 OpenInference-shaped OpenTelemetry span, queries it through each backend's
 official Python client, and records raw acceptance evidence. Phoenix's CLI also
 starts an IPv6-any gRPC listener, so the ``serve-phoenix`` subcommand disables
@@ -43,7 +43,7 @@ from opentelemetry.sdk.trace.id_generator import IdGenerator
 from opentelemetry.trace import Status, StatusCode
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-FIXTURE_ROOT = REPO_ROOT / "tests/fixtures/observability"
+FIXTURE_ROOT = REPO_ROOT / "tests/data/observability"
 INTERACTIONS_ROOT = FIXTURE_ROOT / "interactions"
 PROJECT_NAME = "therapy-observability-spike"
 CANONICAL_RECORD_ATTRIBUTE = "therapy.canonical_record"
@@ -179,9 +179,7 @@ def _load_constant_group(
     return group
 
 
-def _load_enum_group(
-    module_name: str, attribute: str, names: Sequence[str]
-) -> object:
+def _load_enum_group(module_name: str, attribute: str, names: Sequence[str]) -> object:
     """Load and validate a semantic-convention enum group."""
     group = _load_attribute(module_name, attribute)
     if not all(
@@ -613,7 +611,7 @@ def build_spans(fixtures: Sequence[Fixture]) -> list[ReadableSpan]:
         ),
     )
     provider.add_span_processor(SimpleSpanProcessor(collector))
-    tracer = provider.get_tracer("therapy.observability.spike", "O0.3")
+    tracer = provider.get_tracer("therapy.observability.spike", "1")
     for fixture in fixtures:
         record = fixture.record
         span = tracer.start_span(
@@ -1365,7 +1363,7 @@ def measure(args: argparse.Namespace) -> int:
             }
         )
     )
-    # A failing acceptance run must FAIL the shell gate (audit F-03).
+    # A failing acceptance run must FAIL the shell gate.
     return 0 if result["overall_pass"] else 1
 
 
@@ -1373,9 +1371,7 @@ def serve_phoenix(args: argparse.Namespace) -> int:
     """Run Phoenix HTTP on loopback with its unused any-address gRPC server disabled."""
     if args.host != "127.0.0.1":
         raise ValueError("Phoenix spike server must bind to 127.0.0.1")
-    grpc_server_value = _load_attribute(
-        "phoenix.server.grpc_server", "GrpcServer"
-    )
+    grpc_server_value = _load_attribute("phoenix.server.grpc_server", "GrpcServer")
     if not isinstance(grpc_server_value, type):
         raise RuntimeError("phoenix.server.grpc_server.GrpcServer is not a class")
     grpc_server = cast(type[object], grpc_server_value)
@@ -1425,7 +1421,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the selected O0.3 command."""
+    """Run the selected spike command."""
     args = parse_args(sys.argv[1:] if argv is None else argv)
     return int(args.handler(args))
 

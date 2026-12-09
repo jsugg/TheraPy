@@ -1,45 +1,35 @@
 :root {
-  --bg: #f6f4ef;
-  --ink: #22271f;
-  --muted: #687063;
-  --accent: #1b4332;
-  --accent-soft: #d8e8dd;
-  --user: #e7e2d6;
-  --card: #ffffff;
-  --card-soft: #fbfaf7;
-  --border: rgb(27 67 50 / 0.14);
-  --danger: #9d2f2f;
-  --shadow: 0 18px 45px rgb(34 39 31 / 0.10);
-  --bubble-shadow: 0 8px 22px rgb(34 39 31 / 0.08);
-  --serif: Georgia, "Iowan Old Style", "Palatino Linotype", Palatino, serif;
-  color-scheme: light;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #171a15;
-    --ink: #e8e6df;
-    --muted: #a8afa2;
-    --accent: #74c69d;
-    --accent-soft: #24352b;
-    --user: #262b22;
-    --card: #1f231c;
-    --card-soft: #1a1e17;
-    --border: rgb(116 198 157 / 0.18);
-    --danger: #ef9a9a;
-    --shadow: 0 18px 45px rgb(0 0 0 / 0.34);
-    --bubble-shadow: 0 10px 24px rgb(0 0 0 / 0.24);
-    color-scheme: dark;
-  }
+  /* Compatibility names keep the transport-facing DOM stable while each
+     surface migrates to the canonical redesign tokens. */
+  --bg: var(--ink-000);
+  --ink: var(--text-hi);
+  --muted: var(--text-mid);
+  --accent-soft: var(--accent-dim);
+  --user: var(--ink-200);
+  --card: var(--ink-100);
+  --card-soft: var(--ink-200);
+  --border: rgb(255 255 255 / 0.08);
+  --shadow: 0 18px 45px rgb(0 0 0 / 0.34);
+  --bubble-shadow: var(--edge-1);
+  --serif: var(--font-display);
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-html, body { min-height: 100%; }
+html { height: 100%; background: var(--ink-000); }
 body {
   margin: 0;
-  min-height: 100dvh;
+  /* A *definite* height is what makes #chat a scroll container. With
+     min-height the column grows past the viewport, #chat's overflow-y never
+     engages and the document scrolls instead — invisible on desktop, and on a
+     phone the transcript simply cannot be scrolled (and addMessage's
+     scrollTop assignment becomes a silent no-op). svh first so an older
+     engine still gets a stable height; dvh where supported. */
+  height: 100svh;
+  height: 100dvh;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  font: 16px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font: var(--t-body)/1.55 var(--font-body);
   background: var(--bg);
   color: var(--ink);
   text-rendering: optimizeLegibility;
@@ -47,7 +37,9 @@ body {
 }
 
 .app-shell {
-  min-height: 100dvh;
+  /* min-height:0 lets this shrink to the body's definite height instead of
+     being floored at its content size, which is what lets #chat scroll. */
+  min-height: 0;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -57,34 +49,37 @@ body {
   position: sticky;
   top: 0;
   z-index: 10;
-  display: grid;
-  grid-template-columns: minmax(3rem, 1fr) auto minmax(3rem, 1fr);
-  align-items: baseline;
+  /* Flex, not fixed columns: which controls show depends on state — the threads
+     button goes once the rail docks — and the bar must hold its shape whatever
+     is hidden, never letting a control grow to fill a vacated cell. */
+  display: flex;
+  align-items: center;
   gap: 0.75rem;
-  padding: 0.75rem max(1rem, env(safe-area-inset-right)) 0.55rem max(1rem, env(safe-area-inset-left));
+  padding:
+    calc(0.75rem + env(safe-area-inset-top, 0px))
+    max(1rem, env(safe-area-inset-right))
+    0.55rem
+    max(1rem, env(safe-area-inset-left));
   background:
     linear-gradient(180deg, var(--bg) 74%, rgb(246 244 239 / 0));
   backdrop-filter: blur(18px);
 }
 
-.header-left {
-  justify-self: start;
-}
-
-.companion-heading {
-  justify-self: center;
-  min-width: 0;
-  text-align: center;
-}
+/* The chip absorbs the leading slack, pinning the speaker and menu to the
+   trailing edge whatever precedes them (the threads button, or nothing). */
+.app-header > .persona-chip { margin-inline-end: auto; }
 
 #avatar-name {
   margin: 0;
-  color: var(--accent);
-  font-family: var(--serif);
-  font-size: clamp(1.7rem, 5vw, 2.25rem);
-  font-weight: 600;
+  color: var(--text-hi);
+  font-family: var(--font-display);
+  font-size: var(--t-display);
+  font-weight: 500;
   line-height: 1;
   letter-spacing: 0.015em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 #header-controls {
@@ -93,6 +88,7 @@ body {
   display: flex;
   align-items: center;
   gap: 0.45rem;
+  flex-wrap: nowrap;
 }
 
 .sr-only {
@@ -108,55 +104,464 @@ body {
   border: 0;
 }
 
-/* Owner model workspace: readable list is primary; SVG is an optional overview. */
-.workspace { padding: 0 0 2rem; }
+.network-banner {
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  margin: 0.2rem 1rem 0;
+  padding: 0.55rem 0.8rem;
+  border: 1px solid var(--accent-dim);
+  border-radius: 0.8rem;
+  background: var(--ink-100);
+  color: var(--text-hi);
+  text-align: center;
+  font-size: var(--t-meta);
+}
+.network-banner[hidden] { display: none; }
+.network-banner:not([hidden]) + .turn-banner { margin-top: 0.5rem; }
+
+/* A lost turn is smaller news than a lost connection: the conversation is still
+ * there, one thing in it did not arrive. Announced in place rather than by
+ * appearing, so a failure mid-conversation does not shift the transcript. */
+.turn-banner {
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  min-height: 1.4rem;
+  margin: 0 1rem;
+  color: var(--text-low);
+  text-align: center;
+  font-size: var(--t-meta);
+}
+
+/* The way out of a failed connection, next to the sentence explaining it. */
+.banner-action {
+  min-height: 2.75rem;
+  padding: 0.25rem 0.85rem;
+  border: 1px solid var(--accent-dim);
+  border-radius: 0.6rem;
+  background: transparent;
+  color: var(--text-hi);
+  font: inherit;
+  cursor: pointer;
+}
+.banner-action:hover { background: var(--accent-soft); }
+
+.avatar-frame, .avatar-chip-frame {
+  --mic-level: 0;
+  /* The ring bleeds outside the portrait; the bleed has to scale with the
+     frame or the 48px app-bar chip renders a 72px ring inside a ~56px pill. */
+  --ring-inset: -0.75rem;
+  position: relative;
+  isolation: isolate;
+}
+.breath-ring {
+  position: absolute;
+  inset: var(--ring-inset);
+  z-index: -1;
+  border: 2px solid var(--offline);
+  border-radius: 50%;
+  opacity: 0.8;
+  pointer-events: none;
+  transform: scale(1);
+  transition: border-color var(--dur) var(--ease), opacity var(--dur) var(--ease),
+    transform 80ms linear;
+}
+.breath-ring::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border: 2px solid transparent;
+  border-radius: 50%;
+  pointer-events: none;
+}
+[data-presence="offline"] > .breath-ring {
+  border-color: var(--offline);
+  border-style: dashed;
+  opacity: 0.55;
+}
+/* A bright arc retracing a faint whole ring: still a ring when it holds still. */
+[data-presence="connecting"] > .breath-ring,
+[data-presence="reconnecting"] > .breath-ring {
+  --ring-track: color-mix(in srgb, var(--text-low) 30%, transparent);
+  border-color: var(--warn) var(--ring-track) var(--ring-track) var(--ring-track);
+  opacity: 1;
+  animation: ring-sweep 1.6s linear infinite;
+}
+[data-presence="listening"] > .breath-ring {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 0.3rem color-mix(in srgb, var(--accent) 10%, transparent);
+  transform: scale(calc(1 + var(--mic-level) * 0.14));
+}
+/* Amber is for the connection; thinking is the companion's own colour. */
+[data-presence="thinking"] > .breath-ring {
+  border-color: var(--accent);
+  border-style: dashed;
+  animation: ring-think 4.8s linear infinite;
+}
+[data-presence="speaking"] > .breath-ring {
+  border-color: var(--accent-glow);
+  animation: ring-breathe 2.8s var(--ease) infinite;
+}
+[data-presence="speaking"] > .breath-ring::after {
+  border-color: var(--accent-glow);
+  animation: ring-ripple 1.4s var(--ease) infinite;
+}
+[data-presence="mic-off"] > .breath-ring {
+  border-color: var(--offline);
+  border-style: dashed;
+  animation: ring-drift 8s ease-in-out infinite alternate;
+}
+@keyframes ring-sweep { to { transform: rotate(360deg); } }
+@keyframes ring-think { to { transform: rotate(360deg); } }
+@keyframes ring-breathe { 50% { transform: scale(1.035); opacity: 1; } }
+@keyframes ring-ripple { to { opacity: 0; transform: scale(1.32); } }
+@keyframes ring-drift { to { transform: rotate(22deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .breath-ring, .breath-ring::after { animation: none !important; transition: none; }
+}
+
+/* Shared-memory workspace. */
+/* Sibling panes carry their own gutters; this one had none, so the heading was
+   clipped against the left screen edge (audit C3). */
+.workspace {
+  padding:
+    0
+    max(1rem, env(safe-area-inset-right))
+    2rem
+    max(1rem, env(safe-area-inset-left));
+  overflow-x: hidden;
+}
+/* body is overflow:hidden and the shell is height-bounded for every state now,
+   so the memory surface no longer needs to re-establish either one. */
+/* The session heading is a sibling of #chat, not a child, so hiding the chat in
+   setWorkspaceVisible left the open conversation's title behind — it bled
+   through the memory surface. Hide it with the rest of the conversation chrome
+   here, so it comes back on its own `hidden` state when memory closes. */
+.memory-open .app-header,
+.memory-open .companion-portrait,
+.memory-open .session-heading { display: none; }
+.memory-open .turn-banner:has(> #turn-status:empty) { min-height: 0; }
+.memory-open .workspace {
+  flex: 1;
+  overflow-y: auto;
+  padding-top: calc(0.75rem + env(safe-area-inset-top, 0px));
+}
 .workspace-header, .card-heading, .boundary-row, .item-actions {
   display: flex; align-items: center; justify-content: space-between; gap: .75rem;
 }
-.workspace-header { align-items: flex-start; }
+.workspace-header { justify-content: flex-start; }
 .workspace-header h2, .workspace-card h3, .workspace-card h4 { margin: 0; }
-.workspace-header p { margin: .25rem 0; }
+.workspace-header h2 { font: 500 var(--t-title)/1.2 var(--font-display); }
+#model-list h3 { margin: 0.5rem 0 0; font: 500 var(--t-lead)/1.3 var(--font-display); }
+#model-subtitle { margin: 0.35rem 0 0.75rem; color: var(--text-mid); }
+.memory-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.5rem;
+  margin: 1rem 0;
+}
+.memory-tabs button {
+  min-width: 0;
+  padding-inline: 0.65rem;
+  background: transparent;
+  color: var(--text-mid);
+  box-shadow: var(--edge-1);
+}
+.memory-tabs button[aria-selected="true"] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.memory-panel { min-width: 0; }
 .eyebrow { color: var(--muted, #52665d); font-size: .78rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+/* `--surface` was never defined, so this resolved to near-white — a white card
+   carrying near-white text in dark mode, i.e. invisible copy and a retina
+   flashbang (audit C3). Use the real surface token, which tracks the scheme. */
 .workspace-card {
-  background: color-mix(in srgb, var(--surface, #fff) 94%, #d8f3dc);
-  border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+  background: var(--card);
+  border: 1px solid var(--border);
   border-radius: 1rem; margin-top: 1rem; padding: 1rem;
 }
+/* Buttons step up one surface from the card they sit on. */
+.workspace-card button:not(.danger-outline):not(.filter-chip):not(.confirm):not(.icon-button) {
+  background: var(--ink-200);
+  border-color: var(--ink-400);
+}
 .filter-row { display: flex; align-items: end; flex-wrap: wrap; gap: .75rem; margin: 1rem 0; }
+.chip-filter { min-width: 100%; margin: 0; padding: 0; border: 0; }
+.chip-filter legend { margin-bottom: .35rem; font-size: .84rem; }
+.filter-chips {
+  display: flex;
+  gap: .4rem;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  padding-bottom: 0.15rem;
+  scrollbar-width: none;
+}
+.filter-chips::-webkit-scrollbar { display: none; }
+.filter-chip { flex: 0 0 auto; min-height: 2.75rem; padding: .45rem .75rem; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--text-hi); }
+/* Chosen reads as a raised, outlined chip: the page's one accent fill is its tab. */
+.filter-chip[aria-pressed="true"] { border-color: var(--text-hi); background: var(--ink-300); }
 .filter-row label { display: grid; gap: .3rem; min-width: 9rem; font-size: .84rem; }
 .filter-row input, .filter-row select { max-width: 20rem; }
-.model-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
-.model-item { border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); padding: .8rem 0; }
-.model-item:first-child { border-top: 0; }
+/* Memory's forms use the app's field, not the browser's default control. */
+.workspace input:not([type="file"]):not([type="checkbox"]):not([type="radio"]):not(.sr-only),
+.workspace select:not(.sr-only),
+.workspace textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 2.75rem;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--field-edge);
+  border-radius: 0.75rem;
+  background: var(--ink-200);
+  color: var(--text-hi);
+  font: inherit;
+  font-size: max(16px, 1rem);
+  box-shadow: none;
+  color-scheme: dark;
+}
+.workspace textarea { min-height: 5.5rem; resize: vertical; }
+.claim-inline-editor { display: grid; gap: 0.75rem; }
+.workspace input[type="file"] { width: 100%; max-width: 100%; color: var(--text-mid); font: inherit; }
+/* The picker's "No file chosen" needs the row; its submit goes below it. */
+.filter-row label:has(> input[type="file"]) { flex: 1 1 100%; min-width: 0; }
+.workspace input[type="file"]::file-selector-button {
+  min-height: 2.75rem;
+  margin-inline-end: 0.75rem;
+  padding: 0 1rem;
+  border: 1px solid var(--ink-400);
+  border-radius: 999px;
+  background: var(--ink-200);
+  color: var(--text-hi);
+  font: inherit;
+  cursor: pointer;
+}
+.workspace-card h3 { font: 500 var(--t-title)/1.25 var(--font-display); }
+/* Two columns only where each can be wider than a phone; beside the desktop rail, one. */
+.model-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: 1rem; }
+.model-item {
+  margin: 0.75rem 0;
+  padding: 1rem;
+  border: 1px solid var(--ink-300);
+  border-radius: 1rem;
+  background: var(--ink-100);
+}
+/* Body size, like a message: the serif section heading above stays the larger voice. */
+.model-item strong { font-size: var(--t-body); font-weight: 500; line-height: 1.45; text-wrap: pretty; }
 .model-item .meta { color: var(--muted, #52665d); font-size: .8rem; margin: .25rem 0 .55rem; }
+/* "No matching …" is an empty state, quieter than the list it stands in for. */
+#model-nodes > p, #model-edges > p { margin: 0.5rem 0 0; color: var(--text-low); }
+/* With nothing shown below it, the meta line ends the card on its padding alone. */
+.model-item > .meta:has(+ .claim-detail[hidden]) { margin-bottom: 0; }
 .item-actions { justify-content: flex-start; flex-wrap: wrap; }
-.item-actions button { min-height: 2.4rem; }
+.item-actions button { min-height: 2.75rem; }
+
+/* Statement and overflow share the first row. As a full-width block button
+   below the meta line, `More` made one proposed claim ~380px tall and three of
+   them filled the screen, so the queue could never show its own size. */
+.claim-head { display: flex; align-items: start; gap: .5rem; }
+.claim-head .claim-statement { flex: 1; min-width: 0; }
+.claim-more {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  margin-left: auto;
+  /* The row is text-height; negative block margins keep the 2.75rem tap
+     target from growing the row and dragging it down. */
+  position: relative;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  margin-block: -0.5rem;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-mid);
+}
+.claim-more .icon { width: 1.25rem; height: 1.25rem; }
+
+/* Sized to content, side by side: two full-width stacked buttons read as two
+   separate decisions rather than one either/or. */
+.claim-decide { gap: .5rem; margin-top: .1rem; }
+.claim-decide button { flex: 0 0 auto; padding-inline: 1rem; }
+.claim-decide button:not(.confirm) { background: var(--ink-200); border-color: var(--ink-400); }
+button.confirm {
+  border-color: transparent;
+  background: var(--positive);
+  color: var(--positive-ink);
+  font-weight: 700;
+}
+button.confirm:hover { border-color: var(--positive); }
 .boundary-row { border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); padding: .55rem 0; }
-.model-graph { width: 100%; min-height: 18rem; background: #f4fbf6; border-radius: .75rem; }
-.graph-edge { stroke: #8aa398; stroke-width: 2; }
-.graph-edge.status-confirmed { stroke: #2d6a4f; stroke-width: 3; }
-.graph-node circle { fill: #b7e4c7; stroke: #2d6a4f; stroke-width: 2; cursor: pointer; }
-.graph-node.status-proposed circle { fill: #ffe8a3; stroke: #9c6b00; }
-.graph-node.status-rejected circle { fill: #eee; stroke: #777; }
-.graph-node text { text-anchor: middle; font-size: 11px; fill: #183a2c; }
+/* Graph surfaces follow the scheme tokens too — the fixed mint/white fills below
+   were the other half of the dark-mode flashbang (audit C3). */
+/* A band, not a canvas. At 18rem tall the graph floated in a void and pushed
+   the claims it filters below the fold; sticky keeps the control in reach
+   while the list it drives scrolls under it. */
+.constellation-card {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  margin-block: 0.5rem 0.75rem;
+  padding-bottom: 0.35rem;
+  background: var(--bg);
+}
+.model-graph {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 720 / 300;
+  max-height: 11rem;
+  background: transparent;
+  border-radius: 0.75rem;
+}
+.graph-mark { cursor: pointer; }
+/* Lines are decoration. They radiate from the centre, so leaving them hit-
+   testable puts an invisible wall over the centre mark — the only way back
+   out of a drilled-in type. */
+.graph-edge {
+  stroke: color-mix(in srgb, var(--text-low) 55%, transparent);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+/* Accent budget: exactly one accent fill on this page — the active tab. Type
+   stars take a neutral ground and borrow the status palette below, so colour
+   here means "this needs you", not "this is a button". */
+.graph-cluster circle { fill: var(--ink-200); stroke: var(--muted); stroke-width: 1.5; cursor: pointer; }
+/* Opaque on the band's own ground, so the edge into a star never strikes through its count. */
+.graph-cluster.status-proposed circle { fill: color-mix(in srgb, var(--warn) 26%, var(--bg)); stroke: var(--warn); }
+/* Active reads as emphasis, not another fill. */
+.graph-cluster.active circle { stroke: var(--text-hi); stroke-width: 2.5; }
+.graph-cluster.active .graph-label { fill: var(--text-hi); }
+.graph-cluster text { fill: var(--text-hi); font-size: 22px; pointer-events: none; }
+.graph-cluster .graph-label, .graph-type-label {
+  fill: var(--text-mid);
+  font-size: 22px;
+  /* A halo in the page colour, so an edge never runs through a label. */
+  paint-order: stroke;
+  stroke: var(--bg);
+  stroke-width: 8px;
+  stroke-linejoin: round;
+}
+/* Hit areas only: the status fills above must never paint them. */
+.model-graph .graph-hit { fill: transparent !important; stroke: none !important; }
+@media (max-width: 520px) {
+  .graph-cluster text, .graph-cluster .graph-label, .graph-type-label { font-size: 26px; }
+}
+.graph-node circle { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 2; cursor: pointer; }
+.graph-node.status-confirmed circle { fill: var(--accent); stroke: var(--accent-glow); }
+.graph-node.status-proposed circle { fill: color-mix(in srgb, var(--warn) 26%, var(--bg)); stroke: var(--warn); }
+.graph-node.status-rejected circle { fill: color-mix(in srgb, var(--muted) 22%, var(--bg)); stroke: var(--muted); }
+.graph-node.status-needs_revalidation circle { fill: color-mix(in srgb, var(--danger) 25%, var(--bg)); stroke: var(--danger); }
+.constellation-orbit {
+  transform-box: fill-box;
+}
+.constellation-ambient {
+  fill: none;
+  stroke: var(--ink-300);
+  stroke-width: 1;
+  stroke-dasharray: 2 9;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: constellation-drift 300s linear infinite;
+}
+@keyframes constellation-drift { to { transform: rotate(360deg); } }
 .danger-zone { border-color: #b74d4d; }
 .channel-settings { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .65rem; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); padding: 1rem 0; }
 .channel-settings h4 { grid-column: 1 / -1; text-transform: capitalize; }
-.channel-settings label { display: grid; gap: .25rem; font-size: .8rem; }
-.channel-settings button { align-self: end; }
-.outreach-message { background: #edf8f0; border-left: .25rem solid #40916c; padding: .75rem; }
-#digest-list pre { white-space: pre-wrap; font: inherit; }
-#model-detail { width: min(42rem, calc(100% - 2rem)); max-height: 85vh; overflow: auto; border: 0; border-radius: 1rem; }
-#model-detail::backdrop { background: rgb(0 0 0 / .42); }
+/* min-width: 0 lets each field shrink to its grid cell; native inputs and
+   selects otherwise keep an intrinsic min width and overflow the card on a
+   phone. width: 100% then fills the cell they can now fit inside. */
+.channel-settings label { display: grid; gap: .25rem; font-size: .8rem; min-width: 0; }
+.channel-settings label :is(input, select) { min-width: 0; width: 100%; box-sizing: border-box; }
+/* The three-state cadence chips get their own full-width row, and wrap rather
+   than scroll, so all of Off/Weekly/Daily show at once at any width or locale. */
+.channel-settings .cadence-field { grid-column: 1 / -1; min-width: 0; margin: 0; padding: 0; border: 0; font-size: .8rem; }
+.channel-settings .cadence-field legend { padding: 0; margin-bottom: .25rem; }
+/* Timezone takes its own row so quiet hours and the delivery time each read as a pair. */
+.channel-settings > label:first-of-type { grid-column: 1 / -1; }
+.channel-settings > label:last-of-type { grid-column: span 3; }
+.channel-settings .cadence-field .filter-chips { flex-wrap: wrap; overflow-x: visible; mask-image: none; }
+.channel-settings button { align-self: end; min-width: 0; }
+.outreach-message { background: var(--accent-soft); border-left: .25rem solid var(--accent); padding: .75rem; }
+#digest-list pre { white-space: pre-wrap; font: inherit; overflow-x: auto; }
+#model-detail, #crisis-resources {
+  width: min(42rem, calc(100% - 2rem)); max-height: 85vh; overflow: auto;
+  border: 0; border-radius: 1rem;
+  background: var(--card); color: var(--ink);
+  box-shadow: var(--edge-2), var(--shadow);
+}
+#model-detail::backdrop, #crisis-resources::backdrop { background: rgb(0 0 0 / .55); }
 #model-detail dl { display: grid; grid-template-columns: max-content 1fr; gap: .3rem .8rem; }
 #model-detail dt { font-weight: 700; }
 #model-detail dd { margin: 0; overflow-wrap: anywhere; }
 .dialog-close { float: right; }
+#crisis-resources { width: min(28rem, calc(100% - 2rem)); padding: 1rem; }
+#crisis-resources label { display: block; }
+#crisis-country {
+  width: 100%;
+  max-width: 100%;
+  min-height: 2.75rem;
+  margin-block-start: .25rem;
+  padding: .5rem .8rem;
+  border: 1px solid var(--field-edge);
+  border-radius: .75rem;
+  background: var(--ink-200);
+  color: var(--text-hi);
+  font: inherit;
+  font-size: max(16px, 1rem);
+  color-scheme: dark;
+}
+#crisis-country:disabled { opacity: .6; }
+/* The app's chevron, clear of the border, instead of the browser's arrow. */
+.workspace select:not(.sr-only),
+#crisis-country {
+  appearance: none;
+  padding-inline-end: 2.25rem;
+  background: var(--ink-200) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23A7B4B1' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right .8rem center / 1.125rem;
+}
+#model-detail h2, #crisis-resources h2 { margin: .35rem 0 .75rem; font: 500 var(--t-title)/1.25 var(--font-display); }
+/* Centred on the 44px close button floated beside it. */
+#crisis-resources h2 { margin-top: calc((2.75rem - 1.25em) / 2); }
+#model-detail a, #crisis-resources a { color: var(--accent-glow); text-underline-offset: .2em; }
+/* The dialog's one action: a 44px button, not an inline link. */
+#crisis-fallback a {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding-block: .75rem;
+  line-height: 1.25rem;
+  margin-top: .75rem;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+  text-decoration: none;
+}
+#crisis-country-status { color: var(--text-mid); font-size: var(--t-meta); }
+#crisis-contacts { padding-inline-start: 1.4rem; }
+#crisis-contacts li { margin-block: .4rem; overflow-wrap: anywhere; }
+#crisis-resources :empty:not(svg) { margin-block: 0; }
 
 @media (max-width: 720px) {
   .model-columns { grid-template-columns: 1fr; }
   .filter-row > label { flex: 1 1 9rem; }
+  /* A select shows only its chosen line, so it takes the row rather than cut it. */
+  .filter-row > label:has(> select) { flex-basis: 100%; }
   .channel-settings { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .channel-settings > label:last-of-type,
+  .channel-settings > button[type="submit"] { grid-column: 1 / -1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .constellation-ambient { animation: none; }
 }
 
 .presence-pill {
@@ -210,30 +615,78 @@ body {
   place-items: center;
   gap: 0.55rem;
   padding: 0.25rem 1rem 0.65rem;
+  max-height: 18rem;
+  opacity: 1;
+  visibility: visible;
+  transition: max-height var(--dur) var(--ease), opacity var(--dur) var(--ease),
+    padding var(--dur) var(--ease), visibility 0s linear 0s;
 }
 
 .avatar-frame {
   position: relative;
   display: grid;
   place-items: center;
-  width: clamp(128px, 34vw, 150px);
+  width: clamp(180px, 56vw, 220px);
   aspect-ratio: 1;
   border-radius: 50%;
+  transition: width var(--dur) var(--ease), transform var(--dur) var(--ease),
+    opacity var(--dur) var(--ease);
 }
 
 .avatar-frame::before {
-  content: "";
-  position: absolute;
-  inset: -0.5rem;
-  border: 2px solid var(--accent);
-  border-radius: 50%;
-  opacity: 0.46;
-  box-shadow: 0 0 0 0.45rem var(--accent-soft);
+  content: none;
 }
 
 .avatar-frame.is-pulsing::before {
-  animation: companion-ring 2.6s ease-in-out infinite;
+  animation: none;
 }
+
+.avatar-chip-frame {
+  display: grid;
+  flex: 0 0 1.75rem;
+  width: 1.75rem;
+  height: 1.75rem;
+  /* Chip-scale bleed: the 0.75rem used around the 220px portrait would be
+     half the width of this frame. */
+  --ring-inset: -0.25rem;
+  place-items: center;
+  border-radius: 50%;
+  transition: width var(--dur) var(--ease), height var(--dur) var(--ease);
+}
+.avatar-chip-frame > .breath-ring { display: none; }
+/* Clip the chip portrait to the same circle the ring draws — a square image
+   (the source is a full-bleed portrait) otherwise pushes its corners out past
+   the round ring, which is the overlap the frame's border-radius alone cannot
+   fix without overflow clipping. Matches #avatar's treatment. */
+.avatar-chip-frame img {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+}
+
+/* Collapsed, the portrait leaves the tab order and the accessibility tree too,
+   once its fade has run. */
+html.conversation-active .companion-portrait {
+  max-height: 0;
+  padding-block: 0;
+  opacity: 0;
+  visibility: hidden;
+  overflow: hidden;
+  transition: max-height var(--dur) var(--ease), opacity var(--dur) var(--ease),
+    padding var(--dur) var(--ease), visibility 0s linear var(--dur);
+}
+html.conversation-active .avatar-chip-frame {
+  /* 40px frame + 2×4px ring = the ~48px presence indicator the design asks for,
+     sized so the ring lands *inside* the chip's pill instead of breaking out
+     of it. Pinning the pill to the same 48px keeps the app-bar height stable
+     across every presence state. */
+  flex-basis: 2rem;
+  width: 2rem;
+  height: 2rem;
+}
+html.conversation-active .persona-chip { min-height: 2.75rem; padding-block: 0.125rem; padding-inline-start: 0.5rem; align-items: center; }
+html.conversation-active .avatar-chip-frame > .breath-ring { display: block; }
 
 #avatar {
   position: relative;
@@ -247,10 +700,20 @@ body {
 }
 
 #avatar-tagline {
-  margin: 0;
+  /* Clear of the breathing ring, which draws 0.75rem outside the portrait. */
+  margin: 0.5rem 0 0;
   color: var(--muted);
   font-size: 0.86rem;
 }
+/* Just above the mic it describes, until the first turn. */
+.talk-hint {
+  margin: 0 0 0.75rem;
+  color: var(--text-mid);
+  font-size: var(--t-meta);
+  text-align: center;
+}
+html.conversation-active .talk-hint,
+.memory-open .talk-hint { display: none; }
 
 .content-shell {
   min-height: 0;
@@ -258,12 +721,32 @@ body {
   flex: 1;
   flex-direction: column;
 }
+/* Before the first turn the portrait sits in the middle of the free space and
+   the start hint stays down by the mic. */
+html:not(.conversation-active):not(.memory-open) .content-shell:has(> #chat:empty) {
+  flex: 0 0 auto;
+}
+html:not(.conversation-active):not(.memory-open) #chat:empty { padding-block: 0; }
+html:not(.conversation-active):not(.memory-open) .app-shell:has(#chat:empty) .companion-portrait {
+  margin-block: auto;
+}
+
+#chat {
+  overscroll-behavior-y: contain;
+  position: relative; /* containing block for the leaving skeleton overlay */
+}
+
+#chat .msg, #chat .msg * {
+  user-select: auto;
+  -webkit-user-select: auto;
+}
 
 #chat,
 #history-view {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 0.55rem max(1rem, env(safe-area-inset-right)) 1rem max(1rem, env(safe-area-inset-left));
+  padding: 1.5rem max(1rem, env(safe-area-inset-right)) 1rem max(1rem, env(safe-area-inset-left));
 }
 
 #chat {
@@ -271,6 +754,24 @@ body {
   flex-direction: column;
   gap: 0.65rem;
   scroll-padding-block: 1rem;
+  /* Bubbles scrolling under the title fade out instead of being cut flat. */
+  -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 1.5rem);
+  mask-image: linear-gradient(180deg, transparent 0, #000 1.5rem);
+}
+body.toast-open #chat { padding-bottom: 6rem; }
+
+/* Names the conversation without competing with it: the transcript is what is
+   being read, and this only has to answer "which one is this". */
+.session-heading {
+  margin: 0;
+  padding: 0.5rem max(1rem, env(safe-area-inset-right)) 0 max(1rem, env(safe-area-inset-left));
+  font-size: 0.82rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 #session-turns {
@@ -301,16 +802,11 @@ body {
 }
 
 #session-title {
-  margin: 0.35rem 0 0.75rem;
-  color: var(--accent);
-  font-family: var(--serif);
-  font-size: 1.25rem;
-}
-
-#session-new {
-  display: block;
-  width: 100%;
-  margin-bottom: 0.85rem;
+  margin: 0.35rem 0 0;
+  color: var(--text-hi);
+  font-family: var(--font-display);
+  font-size: var(--t-title);
+  font-weight: 500;
 }
 
 #session-actions {
@@ -340,10 +836,367 @@ body {
   background: var(--user);
 }
 
+/* Written, kept, not yet delivered — or delivered and found to hold no words.
+   Outlined rather than filled, and set back from the edge the sent messages
+   hold, so the difference is legible without a label — the words stay exactly
+   where the owner left them, and a note about a message is never dressed as
+   the message itself. */
+.msg.user[data-queued],
+.msg.user[data-voice-pending],
+.msg.user[data-voice-unheard],
+.msg.user[data-voice-undelivered],
+.msg.user[data-voice-unsent],
+.msg.user[data-voice-storage-full],
+.msg.user[data-voice-no-sound],
+.msg.user[data-voice-capture-failed],
+.msg.user[data-voice-still-finishing],
+.msg.user[data-voice-memory-only],
+.msg.user[data-voice-recovery-unavailable] {
+  background: transparent;
+  border-style: dashed;
+  /* The outline is the whole signal, so it holds 3:1 like a field's edge. */
+  border-color: var(--field-edge);
+  color: var(--muted);
+  margin-right: 0.5rem;
+  max-width: min(74%, 36rem);
+  text-wrap: pretty;
+}
+
+.msg.user:not([data-voice-pending]) .voice-processing-notice {
+  margin-top: 0.3rem;
+  color: var(--muted);
+  font-size: 0.85em;
+  text-wrap: pretty;
+}
+/* The words wrap inside the player's width, so the bubble is its settled size. */
+html[data-voice-debug="true"] .msg.user:not([data-voice-pending]) > .voice-processing-notice {
+  margin-bottom: 0.5rem;
+  contain: inline-size;
+}
+/* Debug notices off, a voice turn still being worked on keeps its dots at the
+   free end of the transcript row, whichever arrived first: the bubble is the
+   size it settles at, so the cue leaving moves nothing. */
+html:not([data-voice-debug="true"]) .msg.user:not([data-voice-pending]):has(> .voice-wave .voice-transcript) {
+  position: relative;
+}
+html:not([data-voice-debug="true"]) .msg.user:not([data-voice-pending]):has(> .voice-wave .voice-transcript) > .voice-processing-notice {
+  position: absolute;
+  /* The bubble's top padding, the wave's margin and its 44px row: the summary's top. */
+  top: calc(0.78rem + 0.25rem + 2.75rem);
+  /* Whole pixels, so these dots and a pending chip's share one column. */
+  right: 0.9375rem;
+  display: flex;
+  align-items: center;
+  height: 2.75rem;
+  height: calc(1.5rem + 1lh);
+  margin: 0;
+  font-size: var(--t-meta);
+  pointer-events: none;
+}
+/* Pending, it is a compact chip the height of the player row it grows into. */
+html:not([data-voice-debug="true"]) .msg.user[data-voice-pending] {
+  display: flex;
+  align-items: center;
+  min-height: 2.75rem;
+  padding-block: 0;
+  padding-inline: 0.9375rem;
+}
+.msg.user[data-voice-pending] { margin-right: 0; }
+html[data-voice-debug="true"] .msg.user[data-voice-pending] { text-wrap: balance; }
+/* An outline while it is only on this phone; a sent bubble once the server has it. */
+.msg.user[data-voice-pending][data-voice-status]:not([data-voice-status="voiceMessageSending"]) {
+  border-style: solid;
+  border-color: var(--border);
+  background: var(--user);
+}
+/* The row's end is the dots' slot, so a long label wraps before reaching it. */
+html:not([data-voice-debug="true"]) .msg.user:not([data-voice-pending]):has(> .voice-processing-notice) .voice-transcript summary {
+  padding-inline-end: 2.5rem;
+}
+
+/* Debug notices off (the default): a voice turn in flight is three dots, its
+   words kept for screen readers, and a notice nobody can act on leaves the chat
+   for a cue on the mic. Debug notices on, the words come back. */
+html:not([data-voice-debug="true"]) .voice-status-text {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+html:not([data-voice-debug="true"]) #chat .msg[data-voice-diagnostic] { display: none; }
+.voice-status-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3125rem;
+  height: 1.2em;
+  vertical-align: middle;
+}
+html[data-voice-debug="true"] .voice-status-dots { display: none; }
+.voice-status-dots > span {
+  width: 0.375rem;
+  height: 0.375rem;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.35;
+  animation: voice-status-dot 1.4s var(--ease) infinite;
+}
+.voice-status-dots > span:nth-child(2) { animation-delay: 0.2s; }
+.voice-status-dots > span:nth-child(3) { animation-delay: 0.4s; }
+@keyframes voice-status-dot {
+  0%, 80%, 100% { opacity: 0.35; }
+  40% { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .voice-status-dots > span { animation: none; opacity: 0.6; }
+}
+
+/* The only way a preserved recording reaches the server, so it is offered where
+   the recording is — inside its own note, under the words about it, rather than
+   as a control somewhere else that has to explain which message it means. */
+.voice-unsent-send {
+  display: block;
+  margin-top: 0.4rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  text-align: left;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.voice-unsent-discard {
+  display: block;
+  margin-top: 0.4rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  text-align: left;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .msg.assistant {
   align-self: flex-start;
   border-bottom-left-radius: 0.45rem;
-  background: var(--accent-soft);
+  /* Ink, not accent. One accent-filled element per screen (the halo); a
+     saturated fill repeated down the transcript flattens the hierarchy the
+     token system exists to create. */
+  background: var(--ink-100);
+}
+
+/* A continued reply keeps the run's rhythm without repeating the chip. */
+.msg.assistant[data-companion-run="continued"] {
+  margin-top: -0.25rem;
+  border-top-left-radius: 0.45rem;
+}
+
+/* Loading a conversation shows the *shape* of what is coming, breathing on the
+   same rhythm as the speaking ring — the companion gathering itself, not a
+   machine working. Geometry matches a real bubble so nothing jumps on arrival. */
+/* Mirrors #chat's own column so the placeholders sit exactly where the real
+   bubbles will, left and right — otherwise align-self has no flex parent to
+   act on and they all stack flush left. */
+.transcript-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+.msg-skeleton {
+  max-width: min(86%, 44rem);
+  height: 3.1rem;
+  border: 1px solid var(--border);
+  border-radius: 1.2rem;
+  background: var(--ink-100);
+  opacity: 0.55;
+  animation: skeleton-breathe 2.8s var(--ease) infinite;
+}
+.msg-skeleton.user {
+  align-self: flex-end;
+  border-bottom-right-radius: 0.45rem;
+  background: var(--ink-200);
+}
+.msg-skeleton.assistant {
+  align-self: flex-start;
+  border-bottom-left-radius: 0.45rem;
+}
+.msg-skeleton:nth-child(1) { width: 78%; }
+.msg-skeleton:nth-child(2) { width: 62%; animation-delay: 0.35s; }
+.msg-skeleton:nth-child(3) { width: 84%; animation-delay: 0.7s; }
+.msg-skeleton:nth-child(4) { width: 71%; animation-delay: 1.05s; }
+@keyframes skeleton-breathe {
+  50% { opacity: 0.28; }
+}
+
+/* Arrival is a cross-fade. Leaving the flow instantly lets the real bubbles
+   take their place with no reflow, while the placeholders fade out over them. */
+.transcript-loading.leaving {
+  position: absolute;
+  left: max(1rem, env(safe-area-inset-left));
+  right: max(1rem, env(safe-area-inset-right));
+  top: 0.55rem;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur) var(--ease);
+}
+#chat.hydrating .msg { animation: msg-arrive var(--dur) var(--ease) both; }
+@keyframes msg-arrive { from { opacity: 0; } }
+
+/* A load that failed says so, in the product's voice, where the transcript
+   was promised — never a grey list left breathing at nothing. */
+.transcript-retry {
+  align-self: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.6rem;
+  margin: auto 0;
+  padding: 1.25rem 1rem;
+  color: var(--text-mid);
+  text-align: center;
+}
+.transcript-retry p { margin: 0; }
+
+@media (prefers-reduced-motion: reduce) {
+  .msg-skeleton { animation: none; opacity: 0.4; }
+  #chat.hydrating .msg { animation: none; }
+}
+
+/* Memory: scale and urgency as chrome, the explanation as a one-off. */
+.memory-stat {
+  margin: 0.15rem 0 0.5rem;
+  color: var(--text-mid);
+  font-size: var(--t-meta);
+}
+.memory-note {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  margin: 0 0 0.75rem;
+  padding: 0.5rem 0.5rem 0.5rem 0.75rem;
+  border-radius: 0.75rem;
+  background: var(--ink-100);
+  box-shadow: var(--edge-1);
+  color: var(--text-mid);
+  font-size: var(--t-meta);
+}
+.memory-note span { flex: 1; min-width: 0; }
+.memory-note .icon-button {
+  margin-block: -0.25rem;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-mid);
+}
+
+/* Equal columns that never wrap — "Reaching out" used to break onto a second
+   line and leave the strip ragged. */
+.memory-tabs { display: flex; gap: 0.4rem; }
+.memory-tabs button {
+  flex: 1 1 0;
+  min-width: 0;
+  padding-inline: 0.4rem;
+  text-wrap: nowrap;
+}
+
+.graph-hint {
+  margin: 0.15rem 0 0;
+  color: var(--text-low);
+  font-size: var(--t-micro);
+  text-align: center;
+}
+
+.review-queue-wrap { margin-bottom: 0.6rem; }
+
+.review-queue {
+  width: 100%;
+  min-height: 2.75rem;
+  border: 1px solid var(--warn);
+  border-radius: 0.75rem;
+  background: transparent;
+  color: var(--warn);
+  font-weight: 600;
+  text-align: center;
+}
+/* It opens in place, so it carries the app's disclosure chevron. */
+.review-queue::after {
+  content: "";
+  display: inline-block;
+  width: 1rem;
+  height: 1rem;
+  margin-inline-start: 0.375rem;
+  vertical-align: -0.15em;
+  background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") center / contain no-repeat;
+  transition: transform var(--dur) var(--ease);
+}
+.review-queue[aria-expanded="true"]::after { transform: rotate(180deg); }
+
+/* Expanded, it joins the button into one block: the decision and the thing
+   being decided stay visually attached. */
+.review-queue[aria-expanded="true"] {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  border-bottom-color: transparent;
+}
+
+.review-queue-list {
+  padding: 0.5rem 0.6rem 0.6rem;
+  border: 1px solid var(--warn);
+  border-top: 0;
+  border-radius: 0 0 0.75rem 0.75rem;
+}
+
+.review-queue-list .model-item + .model-item { margin-top: 0.5rem; }
+
+/* One row, and the cut-off edge reads as scrollable rather than broken. */
+.filter-chips {
+  display: flex;
+  gap: 0.4rem;
+  overflow-x: auto;
+  scroll-snap-type: x proximity;
+  overscroll-behavior-x: contain;
+  padding-bottom: 0.2rem;
+  mask-image: linear-gradient(90deg, #000 calc(100% - 2rem), transparent);
+}
+.filter-chips .filter-chip { flex: 0 0 auto; scroll-snap-align: start; }
+/* Full row width, so the fade only lands on a chip when the row really scrolls. */
+.filter-row .filter-chips { flex: 1 1 100%; }
+/* On a phone the row runs to the screen edge, so a cut chip reads as more to
+   scroll, not as a crop at the gutter. */
+@media (max-width: 520px) {
+  .workspace .filter-row .filter-chips {
+    margin-inline: calc(-1 * max(1rem, env(safe-area-inset-left))) calc(-1 * max(1rem, env(safe-area-inset-right)));
+    padding-inline: max(1rem, env(safe-area-inset-left)) max(1rem, env(safe-area-inset-right));
+    scroll-padding-inline: max(1rem, env(safe-area-inset-left));
+  }
+}
+.active-filter { display: flex; gap: 0.4rem; margin-bottom: 0.4rem; }
+.filter-chip.active-type {
+  display: inline-flex;
+  gap: 0.35rem;
+  align-items: center;
+  border-color: var(--accent-dim);
+  color: var(--text-hi);
+}
+.filter-chip.active-type .icon { width: 0.85rem; height: 0.85rem; }
+
+.lang-divider {
+  align-self: center;
+  margin: 0.55rem 0 0.35rem;
+  color: var(--text-low);
+  font-size: var(--t-micro);
+  letter-spacing: 0.04em;
+  text-align: center;
 }
 
 .msg.assistant[data-companion-decorated="true"] {
@@ -358,10 +1211,9 @@ body {
   width: 2rem;
   height: 2rem;
   overflow: hidden;
-  border: 2px solid rgb(255 255 255 / 0.78);
+  border: 1px solid var(--ink-400);
   border-radius: 50%;
   background: var(--card);
-  box-shadow: 0 5px 14px rgb(34 39 31 / 0.12);
 }
 
 .assistant-chip img {
@@ -373,16 +1225,22 @@ body {
 
 .assistant-name {
   grid-column: 2;
-  color: var(--accent);
+  color: var(--text-hi);
   font-family: var(--serif);
   font-size: 0.92rem;
-  font-weight: 700;
+  font-weight: 500;
   line-height: 1.15;
 }
 
 .msg.assistant .lang,
-.msg.assistant .message-playback {
+.msg.assistant .message-playback,
+.msg.assistant .voice-wave {
   grid-column: 2;
+}
+
+.msg.assistant .voice-wave {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .msg .lang {
@@ -392,7 +1250,9 @@ body {
   font-size: 0.68rem;
   font-weight: 700;
   letter-spacing: 0.04em;
-  text-transform: uppercase;
+  /* No uppercasing: the tag now carries language NAMES for anything outside
+     es/en/pt, and "ALEMÁN" shouts (audit M4). The pinned codes are already
+     upper-cased at the source. */
 }
 
 .message-playback {
@@ -430,6 +1290,37 @@ body {
   gap: 0.55rem;
 }
 
+/* Recording made visible — the one cue channel that is never optional. A live
+   dot above the dock, pulsing so it reads as "listening now" rather than a
+   static ornament, but standing that pulse down when less motion is asked for.
+   The reduced-motion override repeats the full `.on` selector on purpose: a
+   plainer `.rec-dot` rule would lose on specificity and animate anyway. */
+.recording-cue {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 0.9rem;
+  margin: 0 0 0.5rem;
+}
+.recording-cue[hidden] { display: none; }
+
+.rec-dot {
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 50%;
+  background: var(--danger);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--danger) 55%, transparent);
+}
+.recording-cue.on .rec-dot { animation: rec-pulse 1.4s var(--ease) infinite; }
+@keyframes rec-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--danger) 55%, transparent); }
+  70% { box-shadow: 0 0 0 0.5rem color-mix(in srgb, var(--danger) 0%, transparent); }
+  100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--danger) 0%, transparent); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .recording-cue.on .rec-dot { animation: none; }
+}
+
 .composer-row {
   display: grid;
   grid-template-columns: 2.75rem minmax(0, 1fr) 2.75rem 2.75rem;
@@ -462,27 +1353,27 @@ button {
   color: var(--ink);
   cursor: pointer;
   touch-action: manipulation;
-  transition: transform 160ms ease, border-color 160ms ease, box-shadow 160ms ease, opacity 160ms ease;
+  transition: transform var(--dur) var(--ease), border-color var(--dur) var(--ease),
+    box-shadow var(--dur) var(--ease), opacity var(--dur) var(--ease);
 }
 
-button:hover {
+/* Element-level weight only: a component's own hover and rings always win. */
+button:where(:hover:not(:disabled)) {
   border-color: var(--accent);
   box-shadow: 0 6px 16px rgb(34 39 31 / 0.08);
 }
 
-button:active { transform: translateY(1px) scale(0.99); }
+button:where(:active:not(:disabled)) { transform: translateY(1px) scale(0.99); }
 
-button:focus-visible,
-input:focus-visible,
-select:focus-visible {
-  outline: 3px solid var(--accent-soft);
+:focus-visible {
+  outline: 2px solid var(--accent-glow);
   outline-offset: 2px;
 }
 
 button.primary {
   width: 100%;
   background: var(--accent);
-  color: #fff;
+  color: var(--accent-ink);
   padding: 0.82rem 1rem;
   border-color: transparent;
   font-size: 1.05rem;
@@ -493,6 +1384,13 @@ button.primary {
   display: inline-grid;
   place-items: center;
   padding: 0;
+}
+
+.icon {
+  display: block;
+  width: 1.5rem;
+  height: 1.5rem;
+  pointer-events: none;
 }
 
 button.toggle[aria-pressed="false"] { opacity: 0.44; }
@@ -508,6 +1406,32 @@ button.toggle[aria-pressed="false"] { opacity: 0.44; }
 }
 
 .danger { color: var(--danger); }
+
+/* Danger as an outline, not a fill: present enough to warn, restrained enough
+ * not to spend the accent budget the delete action does not deserve. */
+.danger-outline { color: var(--danger); border-color: var(--danger); background: transparent; }
+
+.stored-counts { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.5rem; }
+.stored-count {
+  min-height: 2.75rem; padding: 0.5rem 0.9rem;
+  border: 1px solid var(--ink-400); border-radius: 999px;
+  background: var(--ink-200); color: var(--text-hi); font-weight: 600;
+}
+
+.panel-intro { margin: 0 0 0.75rem; color: var(--text-hi); font-size: 0.95rem; }
+.consequence { margin: 0.5rem 0 0; color: var(--text-low); font-size: 0.85rem; }
+.check-in-group { margin-top: 0.75rem; }
+.check-in-group h4 { margin: 0 0 0.35rem; font-size: 0.8rem; color: var(--text-low); }
+.check-in-entry { padding: 0.35rem 0; border-top: 1px solid var(--border); }
+.check-in-status { margin-left: 0.4rem; color: var(--muted); font-size: 0.8rem; white-space: nowrap; }
+.check-in-status::before { content: "· "; }
+
+.upcoming-when { margin: 0 0 0.6rem; }
+.upcoming-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.upcoming-actions button { min-width: 0; }
+.upcoming-mute[disabled] { opacity: 0.5; cursor: not-allowed; }
+/* A button that cannot act says so. The mic and persona chip carry their own disabled looks. */
+:is(.workspace, #chat) button:disabled { opacity: 0.55; cursor: not-allowed; }
 
 .lang-chip {
   display: inline-flex;
@@ -581,6 +1505,705 @@ input::placeholder { color: var(--muted); }
 .mode-button[aria-pressed="true"] {
   background: var(--accent-soft);
 }
+
+/* Voice-first dock: three targets at rest, one row, no visible mode labels. */
+.dock {
+  --dock-button-size: 2.875rem;
+  --dock-halo-size: 4.5rem;
+  padding: 0.625rem max(1.125rem, var(--safe-r)) calc(0.75rem + var(--safe-b))
+    max(1.125rem, var(--safe-l));
+  background: var(--ink-000);
+}
+
+.dock-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.875rem;
+}
+.dock #controls { display: flex; }
+
+.dock .aux {
+  display: grid;
+  place-items: center;
+  flex: 0 0 var(--dock-button-size);
+  width: var(--dock-button-size);
+  min-width: var(--dock-button-size);
+  height: var(--dock-button-size);
+  min-height: var(--dock-button-size);
+  padding: 0;
+  border: 0;
+  border-radius: 0.875rem;
+  background: transparent;
+  color: var(--text-mid);
+  box-shadow: var(--edge-2);
+}
+.dock .aux[aria-pressed="true"] {
+  color: var(--accent-glow);
+  box-shadow: inset 0 0 0 1px var(--accent-dim);
+}
+
+.halo {
+  --mic-level: 0;
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: 0 0 var(--dock-halo-size);
+  width: var(--dock-halo-size);
+  min-width: var(--dock-halo-size);
+  height: var(--dock-halo-size);
+  min-height: var(--dock-halo-size);
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  /* The one primary action on the screen reads as one. */
+  background: color-mix(in srgb, var(--accent) 14%, var(--ink-100));
+  color: var(--accent-glow);
+  box-shadow: inset 0 0 0 2px var(--accent);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.halo::before {
+  content: "";
+  position: absolute;
+  inset: -0.375rem;
+  border: 1px solid transparent;
+  border-radius: 50%;
+  pointer-events: none;
+}
+.halo.hands-free::before {
+  border-color: var(--accent-dim);
+  border-style: dashed;
+  animation: halo-hands-free 8s linear infinite;
+}
+/* A voice notice told quietly: one thin ring leaves the mic, twice. Neutral,
+   so it is never mistaken for the armed mic's accent or for a warning. */
+.halo::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 1.5px solid color-mix(in srgb, var(--text-hi) 60%, transparent);
+  border-radius: 50%;
+  opacity: 0;
+  pointer-events: none;
+}
+html[data-voice-cue] .halo::after { animation: voice-cue 0.8s ease-out 2; }
+.halo::after { --cue-from: 1.06; --cue-to: 1.26; }
+/* Never across another ring: inside the hands-free one, outside the armed glow. */
+.halo.hands-free::after { --cue-from: 1.03; --cue-to: 1.1; }
+.halo.armed::after { --cue-from: 1.2; --cue-to: 1.28; }
+@keyframes voice-cue {
+  0% { opacity: 0.9; transform: scale(var(--cue-from)); }
+  60% { opacity: 0.55; }
+  100% { opacity: 0; transform: scale(var(--cue-to)); }
+}
+/* Still, it is the same ring held a gap away from the mic's own edge. */
+@media (prefers-reduced-motion: reduce) {
+  html[data-voice-cue] .halo::after {
+    animation: none;
+    opacity: 0.85;
+    /* Outside the armed glow; between the mic and the hands-free ring. */
+    transform: scale(1.22);
+  }
+  html[data-voice-cue] .halo.hands-free::after { transform: scale(1.1); }
+}
+.halo.armed {
+  background: color-mix(in srgb, var(--accent) 26%, var(--ink-100));
+  box-shadow: inset 0 0 0 2px var(--accent-glow),
+    0 0 0 0.375rem color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.halo:active:not(:disabled) { transform: scale(0.94); }
+/* Off while the connection is down: it must not look ready to record. */
+.halo:disabled {
+  background: var(--ink-100);
+  color: var(--text-low);
+  box-shadow: inset 0 0 0 2px var(--ink-400);
+  cursor: not-allowed;
+}
+.persona-chip:disabled { cursor: default; }
+.persona-chip:disabled .persona-chev { visibility: hidden; }
+.halo > .icon { position: relative; z-index: 2; width: 1.625rem; height: 1.625rem; }
+.halo-level {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  box-shadow: 0 0 0 calc(var(--mic-level) * 0.75rem)
+    color-mix(in srgb, var(--accent) 24%, transparent);
+  pointer-events: none;
+}
+
+.textfield {
+  display: none;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 0.5rem;
+}
+.dock.typing .textfield { display: flex; }
+.dock.typing #text-toggle,
+.dock.typing #hands-free { display: none; }
+.dock.typing { --dock-halo-size: var(--dock-button-size); }
+.dock #text {
+  min-height: var(--dock-button-size);
+  border-color: var(--field-edge);
+  border-radius: 0.875rem;
+  background: var(--ink-100);
+  box-shadow: none;
+}
+.dock #send {
+  display: grid;
+  place-items: center;
+  flex: 0 0 var(--dock-button-size);
+  width: var(--dock-button-size);
+  min-width: var(--dock-button-size);
+  height: var(--dock-button-size);
+  min-height: var(--dock-button-size);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-glow);
+  box-shadow: none;
+}
+
+@keyframes halo-hands-free { to { transform: rotate(1turn); } }
+
+/* Archived voice turns use the existing shared audio element; this module only
+   supplies waveform presentation, progress, and scrub controls. */
+.voice-wave {
+  margin-top: 0.25rem;
+  min-width: 0;
+  max-width: 100%;
+}
+.voice-wave-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.6875rem;
+  min-width: 0;
+  max-width: 100%;
+}
+.voice-wave .play-button {
+  display: grid;
+  place-items: center;
+  flex: 0 0 2.75rem;
+  width: 2.75rem;
+  min-width: 44px;
+  height: 2.75rem;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--ink-200);
+  color: var(--accent-glow);
+  box-shadow: var(--edge-1);
+}
+.msg.user .voice-wave .play-button {
+  background: var(--ink-300);
+  box-shadow: var(--edge-2);
+}
+.wave-bars {
+  --wave-gap: 2px;
+  display: flex;
+  /* The bubble sizes itself to the full track, so opening the transcript
+     cannot restyle the bars; a narrow bubble shrinks them before wrapping.
+     44px to touch, 30px of bars. */
+  flex: 1 1 calc(40px + 39 * var(--wave-gap));
+  width: calc(40 * 3px + 39 * var(--wave-gap));
+  min-width: 0;
+  align-items: center;
+  gap: var(--wave-gap);
+  max-width: calc(40 * 3px + 39 * var(--wave-gap));
+  height: 2.75rem;
+  padding-block: 0.4375rem;
+  overflow: hidden;
+  cursor: pointer;
+  touch-action: none;
+}
+.wave-bar {
+  flex: 1;
+  min-width: 1px;
+  border-radius: 999px;
+  /* 3:1 on either bubble: the bars are the seek control, not decoration. */
+  background: color-mix(in srgb, var(--text-low) 70%, var(--ink-200));
+}
+.wave-bar.played { background: var(--accent); }
+.voice-duration {
+  flex: 0 0 auto;
+  color: var(--text-mid);
+  font-size: var(--t-meta);
+  font-variant-numeric: tabular-nums;
+}
+/* The voice row sets the bubble's width; opening the transcript never widens it. */
+.voice-transcript { margin-top: 0; contain: inline-size; }
+/* A closed toggle's own 0.75rem hit padding is the bubble's bottom edge. */
+.msg:has(.voice-transcript:not([open])) { padding-bottom: 0.25rem; }
+.voice-transcript summary {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  list-style: none;
+  padding-block: 0.75rem;
+  color: var(--text-mid);
+  font-size: var(--t-meta);
+  cursor: pointer;
+}
+.voice-transcript summary::-webkit-details-marker { display: none; }
+/* The app's chevron, turning as the transcript opens. */
+.voice-transcript summary::before {
+  content: "";
+  flex: 0 0 1rem;
+  height: 1rem;
+  /* The turned chevron draws from 5px into its box; this puts it on the play button's edge. */
+  margin-inline-start: -0.3125rem;
+  background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") center / contain no-repeat;
+  transform: rotate(-90deg);
+  transition: transform var(--dur) var(--ease);
+}
+.voice-transcript[open] summary::before { transform: none; }
+.voice-transcript p {
+  margin: 0.375rem 0 0;
+  color: var(--text-mid);
+  font-size: var(--t-body);
+}
+
+/* CP3 app bar + conversation slide-over. */
+.app-header {
+  grid-template-columns: 2.75rem minmax(0, 1fr) 2.75rem 2.75rem;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.persona-chip {
+  display: flex;
+  align-items: center;
+  justify-self: start;
+  min-width: 0;
+  /* The header's 2.75rem, the conversation chip's too, so the bar stays still on the first turn. */
+  min-height: 2.75rem;
+  padding: 0.35rem 0.625rem 0.35rem 0.35rem;
+  border: 0;
+  border-radius: 999px;
+  background: var(--ink-100);
+  color: var(--text-hi);
+  box-shadow: var(--edge-1);
+}
+.persona-chip > img {
+  flex: 0 0 1.75rem;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 50%;
+  object-fit: cover;
+}
+.persona-chip #avatar-name {
+  overflow: hidden;
+  margin-inline-start: 0.5rem;
+  font-family: var(--font-display);
+  font-size: var(--t-lead);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.persona-chev { flex: 0 0 1rem; width: 1rem; height: 1rem; margin-inline-start: 0.25rem; }
+
+html.sessions-open { overflow: hidden; }
+.sessions-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  background: rgb(0 0 0 / 0.56);
+  opacity: 0;
+  transition: opacity var(--dur) var(--ease);
+}
+.sessions-scrim.show { opacity: 1; }
+.sessions-panel {
+  position: fixed;
+  inset: 0 12% 0 0;
+  z-index: 910;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding-top: var(--safe-t);
+  border-right: 1px solid var(--ink-300);
+  background: var(--ink-000);
+  box-shadow: 0.125rem 0 1.875rem rgb(0 0 0 / 0.52);
+  transform: translateX(-102%);
+  transition: transform var(--dur) var(--ease);
+}
+.sessions-panel.show { transform: none; }
+
+/* Desktop (≥60rem): the phone column earns a persistent sessions rail and a
+   bounded, centred transcript, rather than a strip of empty margin. Mobile-first
+   holds below this width. The rail is docked by ui/sessions.js, which sheds its
+   modal role there — no scrim, no focus trap — and only then sets `sessions-docked`,
+   so the rail never paints while still marked aria-hidden. `--measure` keeps the
+   transcript, composer and heading to one comfortable line length instead of
+   letting text run the full width. */
+@media (min-width: 60rem) {
+  :root {
+    --rail: 20rem;
+    --measure: 46rem;
+  }
+  .sessions-docked .app-shell { padding-left: var(--rail); }
+  .sessions-docked .sessions-panel {
+    inset: 0 auto 0 0;
+    width: var(--rail);
+    transform: none;
+    box-shadow: none;
+  }
+  /* The hamburger and the panel's own close both belong to the slide-over; a
+     standing rail makes them dead controls, so they step aside for it. */
+  .sessions-docked #history,
+  .sessions-docked #sessions-close,
+  .sessions-docked .sessions-scrim { display: none; }
+  /* Without its close button the rail's head keeps the header's 2.75rem row, so
+     the two top lines meet across the divider. */
+  .sessions-docked .sessions-head { min-height: calc(0.75rem + 2.75rem + 0.5rem); }
+
+  .sessions-docked .app-header,
+  .sessions-docked #chat,
+  .sessions-docked #history-view,
+  .sessions-docked .composer,
+  .sessions-docked .session-heading,
+  .sessions-docked .workspace {
+    padding-inline: max(1rem, calc((100% - var(--measure)) / 2));
+  }
+  .sessions-docked .network-banner,
+  .sessions-docked .turn-banner {
+    width: min(var(--measure), calc(100% - 2rem));
+    margin-inline: auto;
+  }
+  /* The side controls stay beside the mic, not at the column's far edges. */
+  .sessions-docked .dock:not(.typing) .dock-row { max-width: 22rem; margin-inline: auto; }
+  /* Docked, the rail is chrome beside the conversation: the mic keeps the
+     primary weight, and on Memory the accent belongs to the tab. */
+  .sessions-docked .sessions-new {
+    background: transparent;
+    color: var(--text-hi);
+    /* An outlined pill, the app's secondary action, not a second field. */
+    border-radius: 999px;
+    box-shadow: inset 0 0 0 1px var(--accent);
+  }
+  /* Room for every filter: wrap instead of scrolling under a fade. */
+  .sessions-docked .filter-chips { flex-wrap: wrap; overflow-x: visible; mask-image: none; }
+  /* Overlays centre on the conversation, not across the rail. */
+  /* With a pointer and room to spare, a menu is a dialog in the middle of the
+     conversation, not a phone sheet rising far from what opened it. `translate`
+     centres it, leaving `transform` to the entrance and to sheet.js's drag. */
+  .sessions-docked .sheet {
+    left: var(--rail);
+    top: 50%;
+    bottom: auto;
+    translate: 0 -50%;
+    max-height: min(calc(100dvh - 2rem), 48rem);
+    padding-block: 1.125rem;
+    border-radius: 1.375rem;
+    box-shadow: var(--edge-2), var(--shadow);
+    opacity: 0;
+    transform: translateY(1rem);
+    transition: transform var(--dur) var(--ease), opacity var(--dur) var(--ease);
+  }
+  .sessions-docked .sheet.show { opacity: 1; transform: none; }
+  .sessions-docked .sheet .grab { display: none; }
+  .sessions-docked .toast { left: calc(var(--rail) + 1rem); max-width: var(--measure); }
+}
+.sessions-head {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.75rem 1rem 0.5rem;
+}
+.sessions-head h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--t-title);
+  font-weight: 500;
+}
+.sessions-search {
+  display: flex;
+  align-items: center;
+  gap: 0.5625rem;
+  min-height: 2.75rem;
+  margin: 0.25rem 1rem 0.5rem;
+  padding: 0 0.75rem;
+  border-radius: 0.75rem;
+  background: var(--ink-100);
+  box-shadow: inset 0 0 0 1px var(--field-edge);
+}
+.sessions-search .icon { flex: 0 0 1.125rem; color: var(--text-low); }
+.sessions-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  min-height: 2.75rem;
+  color: var(--text-hi);
+  font: inherit;
+  font-size: max(16px, var(--t-body));
+  box-shadow: none;
+}
+/* The whole field takes the ring, not the bare input: now that the count and
+   the clear button share the row, outlining the input alone draws a box round
+   a sub-region of a control that looks like one box. */
+.sessions-search:focus-within { outline: 2px solid var(--accent-glow); outline-offset: 2px; }
+.sessions-search input:focus-visible { outline: none; }
+/* One clear control, and it is ours — the engine's built-in cancel button put
+   a second cross in the field right beside it. */
+.sessions-search input::-webkit-search-cancel-button { display: none; }
+/* The field owns the count, so a filtered list never costs vertical space or
+   shifts the rows below it — and the silence between keystroke and result is
+   filled by a number instead of by nothing. */
+.sessions-count {
+  flex: 0 0 auto;
+  color: var(--text-low);
+  font-size: var(--t-micro);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transition: opacity var(--dur) var(--ease);
+}
+/* Mid-debounce the figure is one keystroke behind; dimming says "settling"
+   rather than flashing a wrong number (often zero) and correcting it. */
+.sessions-count.stale { opacity: .45; }
+.sessions-search-clear {
+  flex: 0 0 auto;
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  min-width: 1.75rem;
+  min-height: 1.75rem;
+  margin-right: -0.25rem;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-mid);
+}
+/* Keeps the 2.75rem tap target without widening the glyph and squeezing the
+   field it sits in. */
+.sessions-search-clear::before { content: ""; position: absolute; inset: -0.5rem; }
+.sessions-search-clear .icon { flex: none; width: 1.125rem; height: 1.125rem; }
+.sessions-empty-action {
+  display: block;
+  min-height: 2.75rem;
+  margin: 0 auto .5rem;
+}
+.sessions-new {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  min-height: 3rem;
+  margin: 0 1rem 0.5rem;
+  border: 0;
+  /* A pill, like every filled primary in the app. */
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.sessions-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 1rem calc(1rem + var(--safe-b));
+}
+/* Claims group exactly like sessions do — one list pattern across the app. */
+.session-group,
+.claim-group {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  margin: 0;
+  padding: 0.625rem 0 0.3125rem;
+  background: var(--ink-000);
+  color: var(--text-low);
+  font-size: var(--t-micro);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+/* The claim list scrolls under the sticky constellation, so its headers park
+   below that band, not at the pane's top edge where the graph already sits.
+   The height is measured (fonts and translations change it), and the lower
+   z-index keeps a header behind the graph rather than punching through it. */
+.claim-group {
+  top: var(--constellation-h, 0px);
+  z-index: 1;
+  background: var(--bg);
+}
+.sessions-list .session-row {
+  position: relative;
+  overflow: hidden;
+  width: auto;
+  margin: 0.125rem 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0.75rem;
+  background: transparent;
+  box-shadow: none;
+}
+.session-swipe-actions {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: stretch;
+  justify-content: flex-end;
+  gap: 0.125rem;
+  padding-inline-end: 0.25rem;
+  pointer-events: none;
+}
+/* Reached by keyboard, the row slides open as a swipe would open it. */
+.sessions-list .session-row:has(.session-swipe-actions :focus-visible) .session-card {
+  transform: translateX(-11rem);
+}
+.session-swipe-actions button {
+  display: grid;
+  place-items: center;
+  width: 3.5rem;
+  min-width: 3.5rem;
+  min-height: 2.75rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  pointer-events: auto;
+}
+.session-swipe-actions .pin { color: var(--accent); }
+.session-swipe-actions .archive { color: var(--text-mid); }
+.session-swipe-actions .delete { color: var(--danger); }
+.session-card {
+  position: relative;
+  z-index: 1;
+  padding: 0.75rem 0.8125rem;
+  border-radius: 0.75rem;
+  background: var(--ink-100);
+  transition: transform 0.18s var(--ease), background 0.18s;
+  touch-action: pan-y;
+  /* Chrome, not content: swiping a row must not select its title. */
+  user-select: none;
+  -webkit-user-select: none;
+}
+.session-rename-input {
+  user-select: text;
+  -webkit-user-select: text;
+}
+.session-snippet {
+  margin: 0.2rem 0 0;
+  overflow: hidden;
+  color: var(--text-low);
+  font-size: var(--t-meta);
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-snippet-role { color: var(--text-mid); }
+.session-snippet mark {
+  /* The browser default is a highlighter yellow that fights twilight ink and
+     spends the screen's one accent. Emphasis, not fluorescence. */
+  padding: 0 0.15rem;
+  border-radius: 0.1875rem;
+  background: var(--accent-dim);
+  color: var(--text-hi);
+}
+/* A straight bar inside the rounded card, not an inset shadow that bends round it. */
+.session-card.pinned::before {
+  content: "";
+  position: absolute;
+  inset: 0.75rem auto 0.75rem 0;
+  width: 0.1875rem;
+  border-radius: 0 0.125rem 0.125rem 0;
+  background: var(--ink-400);
+}
+/* The live conversation is the one that reads as current, not the pinned one. */
+.session-card:has(.session-active) {
+  background: var(--ink-200);
+  box-shadow: inset 0 0 0 1px var(--accent-dim);
+}
+.session-card:active { background: var(--ink-200); }
+.session-title {
+  display: -webkit-box;
+  overflow: hidden;
+  margin: 0;
+  color: var(--text-hi);
+  font-family: var(--font-display);
+  font-size: var(--t-lead);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.session-preview {
+  overflow: hidden;
+  margin: 0.1875rem 0 0;
+  color: var(--text-low);
+  font-size: var(--t-body);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+  white-space: nowrap;
+  min-height: 1.75rem;
+  margin-top: 0.3125rem;
+  color: var(--text-low);
+  font-size: var(--t-meta);
+  font-variant-numeric: tabular-nums;
+}
+/* The row's 6px gap less 3px: the dot sits a space from "messages", like the others. */
+.session-active { margin-inline-start: -0.1875rem; color: var(--accent); }
+.session-active::before { content: "·" / ""; margin-inline-end: .25rem; color: var(--text-low); }
+.session-end {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  /* A 44px target that overhangs the meta line rather than heightening the card. */
+  margin-block: -0.5rem;
+  margin-inline-start: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-mid);
+  font-size: var(--t-meta);
+  box-shadow: none;
+}
+.session-end .icon { width: 1.125rem; height: 1.125rem; }
+/* The row clips its swiped card, so the ring is drawn inside the edge it marks. */
+.session-card:focus-visible,
+.session-swipe-actions button:focus-visible { outline-offset: -2px; }
+.session-rename-input {
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0.4rem 0.65rem;
+  border: 0;
+  border-radius: 0.5rem;
+  background: var(--ink-200);
+  color: var(--text-hi);
+  font: var(--t-lead)/1.4 var(--font-display);
+  box-shadow: inset 0 0 0 1px var(--field-edge);
+}
+.sessions-empty { padding: 1.5rem 0; color: var(--text-low); }
+
+.sheet-input { display: grid; gap: 0.375rem; margin-bottom: 0.75rem; color: var(--text-mid); }
+.sheet-input input,
+.sheet-input textarea {
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0.62rem 0.95rem;
+  border: 0;
+  border-radius: 0.75rem;
+  background: var(--ink-200);
+  color: var(--text-hi);
+  font: inherit;
+  font-size: max(16px, 1rem);
+  box-shadow: inset 0 0 0 1px var(--field-edge);
+}
+.sheet-input textarea { min-height: 6rem; resize: vertical; }
 
 .avatar-picker {
   position: absolute;
@@ -665,9 +2288,257 @@ input::placeholder { color: var(--muted); }
   }
 }
 
+/* Shared overlay primitives. Content and behavior live in ui/sheet.js and
+   ui/toast.js; these classes deliberately stay light-DOM and token-driven. */
+html.sheet-open { overflow: hidden; }
+
+.sheet-layer {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.sheet-layer::backdrop { background: transparent; }
+
+.scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: rgb(0 0 0 / 0.55);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur) var(--ease);
+}
+
+.scrim.show { opacity: 1; pointer-events: auto; }
+
+.sheet {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 1001;
+  max-height: min(88dvh, 48rem);
+  overflow-y: auto;
+  padding: 0.625rem max(1.125rem, var(--safe-r)) calc(1.125rem + var(--safe-b))
+    max(1.125rem, var(--safe-l));
+  border: 0;
+  border-radius: 1.375rem 1.375rem 0 0;
+  background: var(--ink-100);
+  color: var(--text-hi);
+  box-shadow: 0 -0.75rem 2.5rem rgb(0 0 0 / 0.55);
+  transform: translateY(102%);
+  transition: transform var(--dur) var(--ease);
+  touch-action: pan-y;
+  /* A row reached by keyboard scrolls clear of the pinned Cancel. */
+  scroll-padding-block-end: 3.5rem;
+}
+
+.sheet.show { transform: none; }
+@media (min-width: 40rem) {
+  .sheet { max-width: 32rem; margin-inline: auto; }
+}
+.sheet .grab {
+  width: 2.375rem;
+  height: 0.25rem;
+  margin: 0.125rem auto 0.875rem;
+  border-radius: 999px;
+  background: var(--ink-400);
+}
+.sheet h3 {
+  margin: 0 0 0.1875rem;
+  font: 500 var(--t-title)/1.2 var(--font-display);
+}
+.sheet h3:has(+ .sub[hidden]) { margin-bottom: 0.875rem; }
+.sheet .sub {
+  margin: 0 0 0.875rem;
+  color: var(--text-mid);
+  font-size: var(--t-meta);
+  overflow-wrap: anywhere;
+}
+.sheet .opt {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  width: 100%;
+  min-height: 3.25rem;
+  margin-bottom: 0.5625rem;
+  padding: 0.8125rem 0.9375rem;
+  border: 0;
+  border-radius: 0.875rem;
+  background: var(--ink-200);
+  color: var(--text-hi);
+  text-align: left;
+  box-shadow: var(--edge-1);
+}
+.sheet .opt:hover { background: var(--ink-300); }
+/* The lighter ground needs the brighter description, as a chosen row does. */
+.sheet .opt:hover .od { color: var(--text-mid); }
+.sheet .opt .ot { font-weight: 500; }
+.sheet .opt .ov {
+  grid-row: 1;
+  grid-column: 2;
+  align-self: center;
+  padding-inline-start: 0.75rem;
+  color: var(--text-mid);
+  font-size: var(--t-meta);
+}
+.sheet .opt .od {
+  grid-column: 1;
+  margin-top: 0.1875rem;
+  color: var(--text-low);
+  font-size: var(--t-meta);
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+.sheet .opt.danger .ot { color: var(--danger); }
+/* On the hover ground --danger alone reads 4.24:1; lift it, and let the final
+   Delete, which keeps its own transparent ground, answer the pointer too. */
+.sheet .opt.danger:hover .ot { color: color-mix(in srgb, var(--danger) 75%, var(--text-hi)); }
+.sheet .opt.danger.hard {
+  /* Its outline is its only edge, so it holds 3:1. */
+  border: 1px solid var(--danger);
+  background: transparent;
+}
+.sheet .opt.danger.hard:hover { background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.sheet .opt.persona {
+  grid-template-columns: 2.75rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.75rem;
+}
+/* The persona row has the portrait as its first column; name, tagline and
+   check move one column over. */
+.sheet .opt.persona { row-gap: 0; }
+.sheet .opt.persona .ot,
+.sheet .opt.persona .od { grid-column: 2; }
+.sheet .opt.persona .check { grid-column: 3; grid-row: 1 / span 2; margin-inline-start: 0; }
+.sheet .opt.persona img {
+  grid-row: 1 / span 2;
+  width: 2.75rem;
+  height: 2.75rem;
+  border-radius: 50%;
+  object-fit: cover;
+  background: var(--ink-300);
+}
+/* The current choice is marked by its own fill, not only by focus. */
+.sheet .opt[aria-checked="true"] {
+  background: color-mix(in srgb, var(--accent) 12%, var(--ink-200));
+  box-shadow: inset 0 0 0 1px var(--accent-dim);
+}
+.sheet .opt[aria-checked="true"] .od { color: var(--text-mid); }
+.sheet .opt:focus-visible { outline-offset: -2px; }
+.sheet .opt .check {
+  grid-row: 1 / span 2;
+  grid-column: 2;
+  align-self: center;
+  margin-inline-start: 0.75rem;
+  color: var(--accent);
+}
+.sheet .opt .check svg { width: 1.375rem; height: 1.375rem; }
+/* Cancel stays pinned at the foot of a long sheet; rows fade under it, which
+   also says the list scrolls. */
+.sheet .opt.ghost {
+  --sheet-foot: calc(1.125rem + var(--safe-b));
+  display: block;
+  position: sticky;
+  /* Pinned to the sheet's very edge, its own padding standing in for the
+     sheet's, so no row shows through beneath it. */
+  bottom: calc(-1 * var(--sheet-foot));
+  z-index: 1;
+  margin-bottom: calc(-1 * var(--sheet-foot));
+  padding-bottom: calc(0.8125rem + var(--sheet-foot));
+  border-radius: 0;
+  background: var(--ink-100);
+  color: var(--text-hi);
+  text-align: center;
+  box-shadow: 0 -1.25rem 1rem -0.5rem var(--ink-100);
+}
+
+/* Borderless controls get no answer from the global border hover; with a
+   pointer they lift a step instead. The mic keeps its own states. */
+@media (hover: hover) {
+  .dock .aux:hover:not(:disabled),
+  .sessions-docked .sessions-new:hover:not(:disabled) { background: var(--ink-200); }
+  /* Cancel is pinned flush to the sheet's edge; its label answers, not a slab. */
+  .sheet .opt.ghost:hover { color: var(--accent-glow); }
+  .persona-chip:hover:not(:disabled),
+  .session-card:hover { background: var(--ink-200); }
+  .voice-wave .play-button:hover:not(:disabled) { background: var(--ink-300); }
+  /* The live card is already raised; a lighter ground would drop its quiet
+     text under 4.5:1, so its ring answers instead. */
+  .session-card:has(.session-active):hover {
+    background: var(--ink-200);
+    box-shadow: inset 0 0 0 1px var(--accent);
+  }
+  .msg.user .voice-wave .play-button:hover:not(:disabled) { background: var(--ink-400); }
+}
+
+.toast {
+  position: fixed;
+  right: max(1rem, var(--safe-r));
+  /* Above the dock (95px tall), so a "try again" never covers the mic. */
+  bottom: calc(var(--safe-b) + 6.75rem);
+  left: max(1rem, var(--safe-l));
+  z-index: 1100;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  max-width: 40rem;
+  min-height: 3.25rem;
+  margin-inline: auto;
+  padding: 0.8125rem 0.9375rem;
+  border-radius: 0.875rem;
+  background: var(--ink-300);
+  box-shadow: var(--edge-2), 0 0.625rem 1.875rem rgb(0 0 0 / 0.5);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(140%);
+  transition: transform var(--dur) var(--ease), opacity var(--dur) var(--ease);
+}
+/* Every failure, general or naming its action, carries the warn edge. */
+.toast[data-notice^="request-failed"]::before {
+  /* A straight bar, like the pinned card's, not a shadow bending with the corner. */
+  content: "";
+  position: absolute;
+  inset: 0.75rem auto 0.75rem 0;
+  width: 0.25rem;
+  border-radius: 0 0.125rem 0.125rem 0;
+  background: var(--warn);
+}
+.toast.show { opacity: 1; pointer-events: auto; transform: none; }
+/* The toast's text span shares the chat bubble's class name; undo the bubble. */
+.toast .msg {
+  flex: 1;
+  max-width: none;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  white-space: normal;
+}
+.toast .undo {
+  min-width: auto;
+  min-height: 2.75rem;
+  border: 0;
+  background: transparent;
+  color: var(--accent-glow);
+  font-weight: 600;
+  box-shadow: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  button {
-    transition: none;
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: .001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .001ms !important;
   }
 
   .avatar-frame.is-pulsing::before {
@@ -679,8 +2550,54 @@ input::placeholder { color: var(--muted); }
 
 @media (max-width: 520px) {
   .app-header {
-    gap: 0.45rem;
-    padding-top: 0.6rem;
+    gap: min(0.45rem, 8px);
+    padding-top: calc(0.6rem + env(safe-area-inset-top, 0px));
+    padding-left: max(min(1rem, 16px), env(safe-area-inset-left));
+    padding-right: max(min(1rem, 16px), env(safe-area-inset-right));
+  }
+
+  .app-header > .icon-button,
+  .app-header > .persona-chip {
+    min-width: 44px;
+  }
+
+  .app-header > .icon-button { min-height: 44px; }
+  .app-header > .icon-button .icon {
+    width: min(1.5rem, 28px);
+    height: min(1.5rem, 28px);
+  }
+
+  .app-header > .persona-chip {
+    padding-inline: min(0.35rem, 6px) min(0.625rem, 10px);
+  }
+
+  .persona-chip #avatar-name { margin-inline-start: min(0.5rem, 8px); }
+  .persona-chip .persona-chev {
+    flex-basis: min(1rem, 16px);
+    height: min(1rem, 16px);
+    margin-inline-start: min(0.25rem, 4px);
+  }
+
+  html.conversation-active .app-header .avatar-chip-frame {
+    flex-basis: min(2rem, 32px);
+    width: min(2rem, 32px);
+    height: min(2rem, 32px);
+  }
+
+  .dock {
+    --dock-button-size: clamp(44px, 2.875rem, 60px);
+    --dock-halo-size: clamp(44px, 4.5rem, 88px);
+    padding-left: max(min(1.125rem, 22px), var(--safe-l));
+    padding-right: max(min(1.125rem, 22px), var(--safe-r));
+  }
+
+  .dock #controls { gap: min(0.875rem, 16px); }
+  .dock #send { padding: 0; }
+  .dock #text { padding-inline: min(0.95rem, 16px); }
+
+  .dock.typing .halo > .icon {
+    width: min(1.625rem, 32px);
+    height: min(1.625rem, 32px);
   }
 
   .presence-pill {
@@ -708,6 +2625,14 @@ input::placeholder { color: var(--muted); }
 
   .msg {
     max-width: 92%;
+  }
+
+  .voice-wave-row {
+    column-gap: 0.5rem;
+  }
+
+  .wave-bars {
+    --wave-gap: 1px;
   }
 }
 
@@ -749,7 +2674,8 @@ html.focus-active {
 .focus-mode {
   position: fixed;
   inset: 0;
-  z-index: 100;
+  /* Above the docked rail (910), below sheets and toasts. */
+  z-index: 950;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding:
@@ -775,8 +2701,9 @@ html.focus-active {
   text-align: center;
 }
 
+/* Fixed, not absolute: on a short screen focus mode scrolls, and its only exit must not. */
 #focus-exit {
-  position: absolute;
+  position: fixed;
   z-index: 2;
   top: calc(0.75rem + env(safe-area-inset-top, 0px));
   right: calc(0.75rem + env(safe-area-inset-right, 0px));
@@ -817,8 +2744,9 @@ html.focus-active {
   animation: companion-ring 2.6s ease-in-out infinite;
 }
 
-#focus-avatar-frame[data-presence="connecting"] {
-  --focus-ring-color: #c28b2c;
+#focus-avatar-frame[data-presence="connecting"],
+#focus-avatar-frame[data-presence="reconnecting"] {
+  --focus-ring-color: var(--warn);
 }
 
 #focus-avatar-frame[data-presence="listening"],
@@ -827,11 +2755,11 @@ html.focus-active {
 }
 
 #focus-avatar-frame[data-presence="thinking"] {
-  --focus-ring-color: #8f6f36;
+  --focus-ring-color: var(--accent);
 }
 
 #focus-avatar-frame[data-presence="mic-off"] {
-  --focus-ring-color: #b35d4b;
+  --focus-ring-color: var(--offline);
 }
 
 #focus-avatar {
@@ -851,7 +2779,7 @@ html.focus-active {
   color: var(--accent);
   font-family: var(--serif);
   font-size: clamp(2rem, 8vw, 3.25rem);
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1.08;
   letter-spacing: 0.015em;
 }
@@ -859,6 +2787,7 @@ html.focus-active {
 #focus-hint {
   max-width: 32ch;
   margin: 0;
+  text-wrap: balance;
   color: var(--muted);
   line-height: 1.5;
 }
@@ -877,3 +2806,64 @@ html.focus-active {
     transform: none;
   }
 }
+
+/* Launch: only an installed app shows it, handing the OS splash (the icon on
+   --ink-000) over to the first paint. Pure CSS, so no failed script can leave
+   it up, and it never takes a pointer. */
+.launch { display: none; }
+@media (display-mode: standalone), (display-mode: fullscreen), (display-mode: minimal-ui) {
+  .launch {
+    position: fixed;
+    inset: 0;
+    z-index: 2000;
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+    pointer-events: none;
+    /* The maskable icon's own ground, at the size the OS splash drew it. */
+    background:
+      radial-gradient(circle 77px at calc(50% - 2px) calc(50% - 3px),
+        #2C3E39, #22312D 28%, #172120 58%, #0F1513 84%, var(--ink-000));
+    animation: launch-out var(--dur) cubic-bezier(.45, 0, .25, 1) .34s forwards;
+  }
+  /* Then the night opens around it: the moonlight widens, the leaf warms and
+     the name breathes in. Mark and name are gone before the ink lifts, so
+     neither ghosts over the portrait. */
+  .launch::before { animation: launch-bloom var(--dur) var(--ease) both; }
+  .launch-mark { animation: launch-exhale calc(var(--dur) * .55) var(--ease) .16s forwards; }
+  .launch-name {
+    animation:
+      launch-arrive calc(var(--dur) * .45) var(--ease) both,
+      launch-fade calc(var(--dur) * .5) var(--ease) .2s forwards;
+  }
+}
+/* Grain dithers the dark gradient, which otherwise bands into rings. */
+.launch::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  left: 50%;
+  top: 50%;
+  width: 600px;
+  height: 600px;
+  translate: -50% -50%;
+  background:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 .12 0 0 0 -.02'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E"),
+    radial-gradient(circle 84px at 58% 41%, rgb(150 96 56 / .2), transparent),
+    radial-gradient(closest-side, rgb(44 62 57 / .5), rgb(23 33 32 / .3) 45%, transparent);
+  mask-image: radial-gradient(closest-side, #000 55%, transparent);
+}
+.launch-mark { grid-area: 1 / 1; width: 120px; height: 120px; overflow: visible; }
+.launch-name {
+  grid-area: 1 / 1;
+  margin: 0;
+  transform: translateY(5.75rem);
+  color: #EDE9DF;
+  font: 400 1.875rem/1 var(--font-display);
+  letter-spacing: .02em;
+}
+@keyframes launch-out { to { opacity: 0; visibility: hidden; } }
+@keyframes launch-bloom { from { opacity: 0; transform: scale(.7); } }
+@keyframes launch-exhale { to { opacity: 0; transform: translateY(-6px) scale(1.04); } }
+@keyframes launch-arrive { from { opacity: .25; letter-spacing: .12em; } }
+@keyframes launch-fade { to { opacity: 0; } }

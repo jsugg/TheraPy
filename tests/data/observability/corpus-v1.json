@@ -1,0 +1,22 @@
+{
+  "files": {
+    "canaries.json": "16faaf53285987a8c13b94fa0d2de43e5fe798c0e04f70c78b0ca7a5636efc02",
+    "classification.json": "0df805312a5a5e74c5bf04b115a24299a1810c28e409099329d07a4417f706d4",
+    "interactions/anthropic_empty_output.json": "f29a366c1a2230f0acb49ac8a71908ec04ac0fd7dbd745e3e3a47a66bf09de97",
+    "interactions/anthropic_instream_error_after_200.json": "1d6c93e9b8b0593b7bdfc52e03fccdce00ee0c797b37263d74953b748f724261",
+    "interactions/anthropic_retry_then_success.json": "944b6b706841b34d1775e827538894e372e2f0dfb86fe68ba7411bc72d87ce33",
+    "interactions/anthropic_structured_output.json": "3c12f4b03d99a496e893587b118ed5978f801e45e092551e653b2c9c62b79711",
+    "interactions/anthropic_success.json": "c42803d77a83a930bfd946073f833979ca062fb5c55f05c8a082a9c2ed76ed4e",
+    "interactions/anthropic_tools.json": "cb7f63d1ad657a3141a787698e626e5244ccca0062ede2d2f7a856faf6245df6",
+    "interactions/cancellation.json": "5f708f9909d8a7afc26a78e44982fc6538d781bf04823708610a2ef99621107c",
+    "interactions/ollama_error_body.json": "fa9331b4b5dd5e5c760c0f36d9955b9cde464c569cdadf4f8e017b1d5e95ac4d",
+    "interactions/ollama_success.json": "be7619f381879d759af8e2e6b0feb3808608cc36b46991b71ade2bfbd371499e",
+    "interactions/openrouter_fallback_midstream_error.json": "81a444171dad0ff9134cc177ba695cb896ee7ac47a87b56073ff4cd4848812b6",
+    "interactions/openrouter_http_error.json": "aaa832b5c97ac85adda1cb03db9a6498298b6050bbf004c83aee1b354e4b9098",
+    "interactions/openrouter_success.json": "72d9f08b30dd57a8656eabcec4cebf1765ad5fe9877ce2e492be4172ffed771b",
+    "interactions/openrouter_truncation.json": "cca6324fba4c51a3002bc33b762e3ab921ed50b66fd63ddd4911b4fc4e8251ae",
+    "interactions/partial_stream_disconnect.json": "9ea5dc66f7dc24066b742426df91ca6bfee7b07b8d65f4459c7e61ceefdc0798",
+    "interactions/timeout.json": "99d36d50f82c77e4d6e51c301018b06dded3ec2f56684f29bcdeec6b1ef65a30"
+  },
+  "version": 1
+}

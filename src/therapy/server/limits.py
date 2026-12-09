@@ -8,7 +8,7 @@ is what costs, a ceiling on how many run at once across every client
 malformed one fails startup.
 
 The client address is the direct peer, unless that peer is one of
-`THERAPY_TRUSTED_PROXIES` (default: the netcup ingress peer, `172.18.0.1`). Use
+`THERAPY_TRUSTED_PROXIES` (default: the Compose ingress peer, `172.18.0.1`). Use
 the last `X-Forwarded-For` hop, which is the address the proxy set or appended. Every
 `X-Forwarded-For` line is joined with "," in arrival order, split on ",", and
 the last non-empty element must be a bare IP address, or the peer is used.

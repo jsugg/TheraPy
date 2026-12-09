@@ -1,0 +1,14 @@
+{
+  "channel": "Stable",
+  "version": "158.0.8127.88",
+  "archives": {
+    "linux64": {
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.88/linux64/chrome-linux64.zip",
+      "sha256": "59e3b43f8b3aaa292238fbdcfb36a93127debd53e212510dcdc2cc8812b4b57e"
+    },
+    "mac-arm64": {
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.88/mac-arm64/chrome-mac-arm64.zip",
+      "sha256": "6caf16b007aafaf6d4a4db252262be8ebbf0d91a2af005257e388996dbe463d6"
+    }
+  }
+}

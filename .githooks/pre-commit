@@ -35,8 +35,12 @@ fi
 # if git diff --cached --name-only --diff-filter=ACM \
 #      | grep -Ev '\.env\.example$' \
 #      | grep -Eiq '(^|/)data/|\.(wav|ogg|webm|db|sqlite3|key)$|(^|/)\.env(\.|$)|data-backup-.*\.tgz'; then
+# The 'data/' pattern is about the live tree, and it was catching tests/data/
+# too — where the synthetic fixture the relaxation above exists for actually
+# lives. Excluded by exact prefix rather than by loosening the pattern, so a
+# real recording under ./data/ is refused exactly as before.
 if git diff --cached --name-only --diff-filter=ACM \
-     | grep -Ev '\.env\.example$' \
+     | grep -Ev '\.env\.example$|^tests/data/' \
      | grep -Eiq '(^|/)data/|\.(db|sqlite3|key)$|(^|/)\.env(\.|$)|data-backup-.*\.tgz'; then
   echo "pre-commit: refusing to stage personal data / secrets (see .gitignore)" >&2
   exit 1

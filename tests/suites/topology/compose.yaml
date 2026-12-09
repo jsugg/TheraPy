@@ -1,0 +1,274 @@
+services:
+  coturn:
+    image: coturn/coturn:4.6
+    command:
+      - --listening-port=3478
+      - --lt-cred-mech
+      - --user=therapy:therapy-local
+      - --realm=therapy
+      - --no-cli
+      - --no-tls
+      - --no-dtls
+      - --prometheus
+      - --prometheus-port=9641
+      - --min-port=49160
+      - --max-port=49200
+      # Allocations enter on client_net, but their relay sockets face server_net.
+      - --relay-ip=172.31.250.2
+    networks:
+      server_net:
+        ipv4_address: 172.31.250.2
+      client_net:
+        ipv4_address: 172.31.250.18
+    healthcheck:
+      test: ["CMD", "turnutils_stunclient", "-p", "3478", "127.0.0.1"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+      start_period: 2s
+    mem_limit: 256m
+
+  server-probe:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      coturn:
+        condition: service_healthy
+    init: true
+    networks:
+      - server_net
+    volumes:
+      - signaling:/signaling
+
+  turn-edge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      - python
+      - /probe/turn_edge.py
+      - serve
+      - --upstream-host
+      - coturn
+    depends_on:
+      coturn:
+        condition: service_healthy
+    init: true
+    networks:
+      client_net:
+        ipv4_address: 172.31.250.19
+    volumes:
+      - signaling:/signaling
+
+  client-probe:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      coturn:
+        condition: service_healthy
+      turn-edge:
+        condition: service_started
+    init: true
+    networks:
+      - client_net
+    volumes:
+      - signaling:/signaling
+
+  therapy-app:
+    profiles: ["pwa"]
+    build:
+      context: ../../..
+      dockerfile: Dockerfile
+    command: ["/app/.venv/bin/python", "-m", "therapy.server"]
+    depends_on:
+      coturn:
+        condition: service_healthy
+    init: true
+    environment:
+      THERAPY_CLIENT_TELEMETRY: "0"
+      THERAPY_DATA_DIR: /data
+      THERAPY_ENVIRONMENT: test
+      THERAPY_INTERACTION_BACKEND: journal
+      THERAPY_OTEL_ENABLED: "0"
+      THERAPY_TEST_MODE: "1"
+      THERAPY_TURN_PASSWORD: therapy-local
+      THERAPY_TURN_PORT: "3478"
+      THERAPY_TURN_USER: therapy
+    networks:
+      - server_net
+    volumes:
+      - pwa-data:/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 1s
+      timeout: 4s
+      retries: 60
+      start_period: 5s
+    mem_limit: 2g
+
+  therapy-message-app:
+    profiles: ["pwa-message"]
+    build:
+      context: ../../..
+      dockerfile: Dockerfile
+    command:
+      - /app/.venv/bin/python
+      - tests/suites/topology/pwa_test_server.py
+    depends_on:
+      coturn:
+        condition: service_healthy
+    init: true
+    environment:
+      THERAPY_CLIENT_TELEMETRY: "0"
+      THERAPY_DATA_DIR: /data
+      THERAPY_ENVIRONMENT: test
+      THERAPY_INTERACTION_BACKEND: journal
+      THERAPY_OTEL_ENABLED: "0"
+      THERAPY_TEST_MODE: "1"
+      THERAPY_TURN_PASSWORD: therapy-local
+      THERAPY_TURN_PORT: "3478"
+      THERAPY_TURN_USER: therapy
+    networks:
+      - server_net
+    volumes:
+      - pwa-message-data:/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 1s
+      timeout: 4s
+      retries: 60
+      start_period: 5s
+    mem_limit: 2g
+
+  pwa-proxy:
+    profiles: ["pwa"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      - python
+      - /probe/pwa_proxy.py
+      - --upstream-host
+      - therapy-app
+    depends_on:
+      therapy-app:
+        condition: service_healthy
+    init: true
+    networks:
+      - server_net
+      - client_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/__proxy_health', timeout=3)"]
+      interval: 1s
+      timeout: 4s
+      retries: 30
+    mem_limit: 256m
+
+  pwa-message-proxy:
+    profiles: ["pwa-message"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      - python
+      - /probe/pwa_proxy.py
+      - --upstream-host
+      - therapy-message-app
+    depends_on:
+      therapy-message-app:
+        condition: service_healthy
+    init: true
+    networks:
+      client_net:
+        aliases:
+          - pwa-proxy
+      server_net:
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/__proxy_health', timeout=3)"]
+      interval: 1s
+      timeout: 4s
+      retries: 30
+    mem_limit: 256m
+
+  pwa-browser:
+    profiles: ["pwa"]
+    build:
+      context: ../../..
+      dockerfile: tests/suites/topology/PwaDockerfile
+    # A command-line -m replaces the shipped rootdir addopts, which deselect `topology`.
+    command: ["pytest", "-q", "-m", "topology_app", "test_pwa_connection.py"]
+    depends_on:
+      coturn:
+        condition: service_healthy
+      pwa-proxy:
+        condition: service_healthy
+      turn-edge:
+        condition: service_started
+    init: true
+    environment:
+      THERAPY_PWA_APP_SERVICE: therapy-app
+      THERAPY_PWA_BROWSER_SERVICE: pwa-browser
+      THERAPY_PWA_PROXY_SERVICE: pwa-proxy
+    networks:
+      - client_net
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./pwa_harness.py:/pwa/pwa_harness.py:ro
+      - ./test_pwa_connection.py:/pwa/test_pwa_connection.py:ro
+      - signaling:/signaling
+    mem_limit: 2g
+
+  pwa-message-browser:
+    profiles: ["pwa-message"]
+    build:
+      context: ../../..
+      dockerfile: tests/suites/topology/PwaDockerfile
+    # A command-line -m replaces the shipped rootdir addopts, which deselect `topology`.
+    command: ["pytest", "-q", "-m", "topology_app", "test_pwa_message_delivery.py"]
+    depends_on:
+      coturn:
+        condition: service_healthy
+      pwa-message-proxy:
+        condition: service_healthy
+      turn-edge:
+        condition: service_started
+    init: true
+    environment:
+      THERAPY_PWA_APP_SERVICE: therapy-message-app
+      THERAPY_PWA_BROWSER_SERVICE: pwa-message-browser
+      THERAPY_PWA_PROXY_SERVICE: pwa-message-proxy
+    networks:
+      - client_net
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # SQLite in WAL mode has to create the shared-memory index beside the
+      # journal even to read it, so a read-only mount cannot be opened at all.
+      # The connection itself still asks for mode=ro, and this volume belongs
+      # to the disposable project, so the test can neither reach nor change any
+      # real conversation.
+      - pwa-message-data:/app-data
+      - ./pwa_harness.py:/pwa/pwa_harness.py:ro
+      - ./test_pwa_message_delivery.py:/pwa/test_pwa_message_delivery.py:ro
+      - signaling:/signaling
+    mem_limit: 2g
+
+networks:
+  server_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.250.0/28
+  client_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.250.16/28
+
+volumes:
+  signaling:
+  pwa-data:
+  pwa-message-data:

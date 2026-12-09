@@ -1,0 +1,338 @@
+{
+  "product": "51b3fbc5",
+  "machine": "reference-host",
+  "execution": "host-lock, separate bounded invocations, -n4",
+  "runs": {
+    "before-default": {
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[worker-error]": "green",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[cancel]": "green",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[reply]": "green",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[timeout]": "green",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[lifecycle]": "green",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[release]": "green",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[close]": "green",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[malformed]": "green",
+      "test_stopping_and_current_turns_are_parked_in_original_order": "green",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[cancel-after-reply]": "green",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[foreign]": "green",
+      "test_a_recovery_reply_cannot_finish_a_new_worklet_gesture": "green",
+      "test_an_empty_ended_source_cannot_discard_an_older_live_turn": "green",
+      "test_hands_free_recovery_excludes_idle_before_its_preroll_cap": "green",
+      "test_recovery_retires_sending_when_only_a_stopped_turn_is_parked": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[reply]": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[worker-error]": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[lifecycle]": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[timeout]": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[foreign]": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[cancel-after-reply]": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[malformed]": "skip",
+      "test_worklet_stopping_and_current_turns_are_parked_in_original_order": "skip",
+      "test_worklet_a_recovery_reply_cannot_finish_a_new_worklet_gesture": "skip",
+      "test_worklet_hands_free_recovery_excludes_idle_before_its_preroll_cap": "skip",
+      "test_worklet_an_empty_ended_source_cannot_discard_an_older_live_turn": "skip",
+      "test_worklet_recovery_retires_sending_when_only_a_stopped_turn_is_parked": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[cancel]": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[release]": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[close]": "skip"
+    },
+    "before-worklet": {
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[worker-error]": "skip",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[reply]": "skip",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[timeout]": "skip",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[cancel]": "skip",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[close]": "skip",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[release]": "skip",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[lifecycle]": "skip",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[foreign]": "skip",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[cancel-after-reply]": "skip",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[malformed]": "skip",
+      "test_stopping_and_current_turns_are_parked_in_original_order": "skip",
+      "test_a_recovery_reply_cannot_finish_a_new_worklet_gesture": "skip",
+      "test_hands_free_recovery_excludes_idle_before_its_preroll_cap": "skip",
+      "test_an_empty_ended_source_cannot_discard_an_older_live_turn": "skip",
+      "test_recovery_retires_sending_when_only_a_stopped_turn_is_parked": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[reply]": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[cancel]": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[close]": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[release]": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[worker-error]": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[timeout]": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[lifecycle]": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[foreign]": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[cancel-after-reply]": "green",
+      "test_worklet_a_recovery_reply_cannot_finish_a_new_worklet_gesture": "green",
+      "test_worklet_stopping_and_current_turns_are_parked_in_original_order": "green",
+      "test_worklet_hands_free_recovery_excludes_idle_before_its_preroll_cap": "green",
+      "test_worklet_an_empty_ended_source_cannot_discard_an_older_live_turn": "green",
+      "test_worklet_recovery_retires_sending_when_only_a_stopped_turn_is_parked": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[malformed]": "green"
+    },
+    "final-after-default": {
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[worker-error]": "green",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[reply]": "green",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[cancel]": "green",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[timeout]": "green",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[lifecycle]": "green",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[close]": "green",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[release]": "green",
+      "test_stopping_and_current_turns_are_parked_in_original_order": "green",
+      "test_a_recovery_reply_cannot_finish_a_new_worklet_gesture": "green",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[cancel-after-reply]": "green",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[foreign]": "green",
+      "test_an_empty_ended_source_cannot_discard_an_older_live_turn": "green",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[malformed]": "green",
+      "test_hands_free_recovery_excludes_idle_before_its_preroll_cap": "green",
+      "test_recovery_retires_sending_when_only_a_stopped_turn_is_parked": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[release]": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[worker-error]": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[lifecycle]": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[timeout]": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[foreign]": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[cancel-after-reply]": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[malformed]": "skip",
+      "test_worklet_stopping_and_current_turns_are_parked_in_original_order": "skip",
+      "test_worklet_a_recovery_reply_cannot_finish_a_new_worklet_gesture": "skip",
+      "test_worklet_hands_free_recovery_excludes_idle_before_its_preroll_cap": "skip",
+      "test_worklet_an_empty_ended_source_cannot_discard_an_older_held_draft": "skip",
+      "test_worklet_a_hold_armed_on_an_ended_empty_source_ends_at_release_like_one_ended_under_it": "skip",
+      "test_worklet_an_ended_source_attached_during_a_live_hold_is_deferred_and_cannot_discard_it": "skip",
+      "test_worklet_recovery_retires_sending_when_only_a_stopped_turn_is_parked": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[cancel]": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[reply]": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[close]": "skip"
+    },
+    "final-after-worklet": {
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[timeout]": "skip",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[cancel]": "skip",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[reply]": "skip",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[foreign]": "skip",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[worker-error]": "skip",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[cancel-after-reply]": "skip",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[release]": "skip",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[close]": "skip",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[malformed]": "skip",
+      "test_stopping_and_current_turns_are_parked_in_original_order": "skip",
+      "test_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[lifecycle]": "skip",
+      "test_a_recovery_reply_cannot_finish_a_new_worklet_gesture": "skip",
+      "test_an_empty_ended_source_cannot_discard_an_older_live_turn": "skip",
+      "test_recovery_retires_sending_when_only_a_stopped_turn_is_parked": "skip",
+      "test_hands_free_recovery_excludes_idle_before_its_preroll_cap": "skip",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[close]": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[cancel]": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[reply]": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[release]": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[foreign]": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[worker-error]": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[timeout]": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[lifecycle]": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[malformed]": "green",
+      "test_worklet_parked_recovery_cannot_send_or_resurrect_a_retired_gesture[cancel-after-reply]": "green",
+      "test_worklet_a_recovery_reply_cannot_finish_a_new_worklet_gesture": "green",
+      "test_worklet_hands_free_recovery_excludes_idle_before_its_preroll_cap": "green",
+      "test_worklet_an_empty_ended_source_cannot_discard_an_older_held_draft": "green",
+      "test_worklet_a_hold_armed_on_an_ended_empty_source_ends_at_release_like_one_ended_under_it": "red",
+      "test_worklet_an_ended_source_attached_during_a_live_hold_is_deferred_and_cannot_discard_it": "green",
+      "test_worklet_stopping_and_current_turns_are_parked_in_original_order": "green",
+      "test_worklet_recovery_retires_sending_when_only_a_stopped_turn_is_parked": "green"
+    }
+  },
+  "existingStatusesChanged": [],
+  "renamed": {
+    "test_worklet_an_empty_ended_source_cannot_discard_an_older_live_turn": "test_worklet_an_empty_ended_source_cannot_discard_an_older_held_draft"
+  },
+  "knownRed": {
+    "name": "empty-ended-arm-no-source",
+    "test": "test_worklet_a_hold_armed_on_an_ended_empty_source_ends_at_release_like_one_ended_under_it",
+    "failure": "own terminal wait times out at 3000 ms",
+    "step3Stop": "excluded by LEAD ruling"
+  },
+  "focused": "retention/live-deferral/neighbor 3 passed",
+  "mutations": {
+    "no-attach": "RED actual ended-source attach wait, 5000ms",
+    "drop-A": "RED retained sole-A draft assertion, [] instead of [first]",
+    "B-audio": "RED retained sole-A draft assertion, [second,first] instead of [first]"
+  },
+  "boundEmptySourceReference": {
+    "commands": [
+      {
+        "type": "attach",
+        "id": null,
+        "source": 2,
+        "hasReadable": false,
+        "hasPort": true,
+        "timeKind": "render",
+        "frameEpoch": "5e977e7d-38ef-4cc3-8f7c-a26a748dddac",
+        "sourceEpoch": "31967cd3-e451-4ff7-b94d-7a01e79d8a8e",
+        "frameMapping": null,
+        "pending": false
+      },
+      {
+        "type": "detach",
+        "id": null,
+        "source": 1,
+        "hasReadable": false,
+        "hasPort": false,
+        "timeKind": null,
+        "frameEpoch": null,
+        "sourceEpoch": null,
+        "frameMapping": null,
+        "pending": false
+      },
+      {
+        "type": "arm",
+        "id": "cfba10ef-73d3-4715-9401-401dda4c1520",
+        "source": null,
+        "hasReadable": false,
+        "hasPort": false,
+        "timeKind": null,
+        "frameEpoch": null,
+        "sourceEpoch": null,
+        "frameMapping": {
+          "epoch": "5e977e7d-38ef-4cc3-8f7c-a26a748dddac",
+          "sourceEpoch": "31967cd3-e451-4ff7-b94d-7a01e79d8a8e",
+          "markId": "5e977e7d-38ef-4cc3-8f7c-a26a748dddac:mark:2",
+          "rate": 16000,
+          "blockFrames": 128,
+          "observationPeriodMs": 8,
+          "mappingValid": false,
+          "frameLow": 0,
+          "lowerKnown": false,
+          "mappingPending": true
+        },
+        "pending": false
+      },
+      {
+        "type": "promote",
+        "id": "cfba10ef-73d3-4715-9401-401dda4c1520",
+        "source": null,
+        "hasReadable": false,
+        "hasPort": false,
+        "timeKind": null,
+        "frameEpoch": null,
+        "sourceEpoch": null,
+        "frameMapping": null,
+        "pending": false
+      },
+      {
+        "type": "policy",
+        "id": "cfba10ef-73d3-4715-9401-401dda4c1520",
+        "source": null,
+        "hasReadable": false,
+        "hasPort": false,
+        "timeKind": null,
+        "frameEpoch": null,
+        "sourceEpoch": null,
+        "frameMapping": null,
+        "pending": false
+      },
+      {
+        "type": "detach",
+        "id": null,
+        "source": 2,
+        "hasReadable": false,
+        "hasPort": false,
+        "timeKind": null,
+        "frameEpoch": null,
+        "sourceEpoch": null,
+        "frameMapping": null,
+        "pending": false
+      }
+    ],
+    "messages": [
+      {
+        "type": "effect",
+        "id": null,
+        "effect": "diagnostic",
+        "reason": "verified"
+      },
+      {
+        "type": "effect",
+        "id": null,
+        "effect": "release-source",
+        "reason": null
+      },
+      {
+        "type": "effect",
+        "id": "cfba10ef-73d3-4715-9401-401dda4c1520",
+        "effect": "armed",
+        "reason": null
+      },
+      {
+        "type": "effect",
+        "id": null,
+        "effect": "capture-live",
+        "reason": null
+      },
+      {
+        "type": "effect",
+        "id": "cfba10ef-73d3-4715-9401-401dda4c1520",
+        "effect": "admitted",
+        "reason": null
+      },
+      {
+        "type": "effect",
+        "id": "cfba10ef-73d3-4715-9401-401dda4c1520",
+        "effect": "not-recorded",
+        "reason": "unproved_capture"
+      },
+      {
+        "type": "effect",
+        "id": null,
+        "effect": "capture-live",
+        "reason": null
+      },
+      {
+        "type": "effect",
+        "id": null,
+        "effect": "source-ended",
+        "reason": null
+      }
+    ],
+    "streams": [
+      {
+        "source": 1,
+        "frames": [
+          1024,
+          1152,
+          1280,
+          1408
+        ],
+        "end": {
+          "type": "render-end",
+          "protocolVersion": 4,
+          "sequence": 4,
+          "source": 1,
+          "sourceEpoch": "a876b9e4-972e-4731-92ab-fde60e6fbcba",
+          "frameEpoch": "5e977e7d-38ef-4cc3-8f7c-a26a748dddac",
+          "processedThrough": 1536,
+          "dropped": 0
+        }
+      },
+      {
+        "source": 2,
+        "frames": [],
+        "end": null
+      }
+    ],
+    "context": "suspended",
+    "rows": [],
+    "turn": "failed",
+    "notices": [
+      {
+        "text": "That voice message was not recorded. Please try again.",
+        "hidden": false,
+        "visible": true,
+        "noSound": false,
+        "failed": true
+      }
+    ],
+    "drafts": [],
+    "outbox": []
+  },
+  "referenceInstrumentation": "Normal unparked worker; suspend context, suppress resumeRender in scratch, attach fresh live clone before arm; no blocks delivered on source2; stop actual ramp input clone and dispatch ended to graph; real worker detach/EOF. Failed first two probe attempts used unavailable clone properties, no product conclusions drawn from them.",
+  "earlierAfterWorklet": "Preserved after-worklet.xml includes an unchanged hands-free preroll case red as well as the pre-deadline-fix retention timeout. Final unmutated whole-file worklet run has neither red.",
+  "artifacts": "/path/to/TheraPy/.e2e-tmp/suite4/step3-recovery",
+  "report": "V62-suite-step3-recovery-proposal.md",
+  "testFileSha256": "1510e1d3022f0eedbd1511b6408d30d1ad1b1c2db1b7ae8c1d42d2ed2b5502ad",
+  "approvedPostRunChange": "Split new conjunction assertion into isinstance and nonempty assertions, logically identical; LEAD explicitly approved before edit."
+}

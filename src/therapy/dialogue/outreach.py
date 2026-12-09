@@ -11,14 +11,16 @@ import os
 import re
 import sqlite3
 import time as time_module
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from typing import Literal, Protocol, TypedDict, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from therapy.control_format import check_compatibility
+from therapy.database import open_database_path, owner_key_directory
 from therapy.dialogue.proactive import CHANNELS, CHECK_IN, GREETING, PUSH
 from therapy.knowledge.research import ReadingSuggestion, ResearchKB
 from therapy.knowledge.schema import migrate_database
@@ -31,16 +33,70 @@ type Channel = Literal["push", "greeting", "check_in", "digest"]
 type JobState = Literal[
     "pending", "processing", "retry", "delivered", "suppressed", "failed"
 ]
-type PushSender = Callable[[dict[str, object], str], None]
+
+
+class PushSender(Protocol):
+    """Anything that can put one encrypted payload on one subscription.
+
+    `urgency` is part of the contract rather than the adapter's private business
+    because the caller is the only one who knows whether the owner is waiting:
+    a digest can be batched behind a push service's power saving, an answer
+    cannot. It carries a default so a caller with no opinion stays a two-argument
+    call.
+    """
+
+    def __call__(
+        self,
+        subscription: dict[str, object],
+        payload: str,
+        /,
+        *,
+        urgency: str = "normal",
+    ) -> None: ...
+
 
 _DEFAULT_DATA_DIR = Path.home() / ".local" / "share" / "therapy"
 _MAX_ATTEMPTS = 3
+# AC-8 allows 30 s from completion to receipt; push services answer in ~1 s (max 3.6 s
+# measured) but ~1.3% exceed 10 s and still deliver, so 10 s misreported real sends.
+_WEBPUSH_TIMEOUT_SECONDS = 25
 
 logger = logging.getLogger(__name__)
-_GENERIC_PUSH = json.dumps(
-    {"type": "reflection_available", "title": "TheraPy", "url": "/#model"},
-    separators=(",", ":"),
-)
+
+
+def _content_free(**fields: str) -> str:
+    """Serialize one push that says where to go and nothing about what is there.
+
+    A payload crosses a third party's push service, so whatever it carries is
+    what leaks: these carry navigation and opaque ids only, never a line of what
+    was written.
+    """
+    return json.dumps({"title": "TheraPy", **fields}, separators=(",", ":"))
+
+
+def digest_payload(job_id: str) -> str:
+    """A content-free push that names its job so a tap can report the open.
+
+    Only navigation and the delivering job's opaque id reach the device, never
+    any reflection text; the service worker echoes the id back on a tap so the
+    check-ins ledger can mark that contact opened without ever guessing.
+    """
+    return _content_free(type="reflection_available", url="/#model", job_id=job_id)
+
+
+def answer_payload(session_id: str) -> str:
+    """A content-free push that an answer is waiting, and which one holds it.
+
+    The owner backgrounded the app with a question in flight; the answer landed
+    without them. The conversation's own id travels so the tap can open the
+    conversation the answer is in rather than the workspace, which is what makes
+    the notification worth the interruption.
+    """
+    return _content_free(
+        type="answer_available",
+        url=f"/#session/{session_id}",
+        session_id=session_id,
+    )
 
 
 class ChannelSettings(TypedDict):
@@ -49,6 +105,8 @@ class ChannelSettings(TypedDict):
     channel: Channel
     enabled: bool
     timezone: str
+    timezone_source: Literal["auto", "user"]
+    timezone_declined: str | None
     quiet_start: str
     quiet_end: str
     schedule_time: str
@@ -56,6 +114,16 @@ class ChannelSettings(TypedDict):
     frequency: Literal["daily", "weekly"]
     topic: str | None
     updated_at: str
+
+
+class TimezoneState(TypedDict):
+    """What the clock is set to, who set it, and what we would offer instead."""
+
+    timezone: str
+    source: Literal["auto", "user"]
+    #: Populated only when the owner set the zone by hand and detection now
+    #: disagrees. The client offers it once; the server never applies it.
+    suggested: str | None
 
 
 class OutreachJob(TypedDict):
@@ -74,6 +142,7 @@ class OutreachJob(TypedDict):
     created_at: str
     updated_at: str
     delivered_at: str | None
+    opened_at: str | None
 
 
 def _utc_now() -> datetime:
@@ -119,7 +188,7 @@ def _bounded_channel(channel: object) -> str:
 
 
 def _record_job(stage: str, channel: object) -> None:
-    """Record one content-free proactivity state transition."""
+    """Record one content-free proactivity job event."""
     from therapy.observability.telemetry import record_metric
 
     record_metric(
@@ -133,9 +202,7 @@ def _record_webpush(status_class: str) -> None:
     """Record one bounded Web Push delivery outcome."""
     from therapy.observability.telemetry import record_metric
 
-    record_metric(
-        "therapy_webpush_deliveries_total", 1, {"status_class": status_class}
-    )
+    record_metric("therapy_webpush_deliveries_total", 1, {"status_class": status_class})
     record_metric("therapy_webpush_ttl_seconds", 3_600)
 
 
@@ -152,7 +219,14 @@ def _record_suppression(reason: object, channel: object) -> None:
 
     finite_reason = (
         str(reason)
-        if reason in {"channel_disabled", "never_initiate", "nothing_due"}
+        if reason
+        in {
+            "channel_disabled",
+            "never_initiate",
+            "nothing_due",
+            "skipped",
+            "topic_suppressed",
+        }
         else "unknown"
     )
     record_metric(
@@ -218,14 +292,20 @@ class VapidKeys:
     """Local VAPID key provisioner with a mode-0600 private key."""
 
     def __init__(self, data_dir: Path) -> None:
-        self.path = data_dir / "vapid-private.pem"
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        check_compatibility(data_dir)
+        self.data_dir = data_dir
+        self.data_dir.mkdir(parents=True, exist_ok=True)
 
-    def ensure(self) -> None:
+    @property
+    def path(self) -> Path:
+        return owner_key_directory(self.data_dir) / "vapid-private.pem"
+
+    def ensure(self) -> Path:
         """Create the P-256 key once, entirely on the owner host."""
-        if self.path.exists():
-            os.chmod(self.path, 0o600)
-            return
+        path = self.path
+        if path.exists():
+            os.chmod(path, 0o600)
+            return path
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import ec
 
@@ -235,7 +315,9 @@ class VapidKeys:
             serialization.PrivateFormat.PKCS8,
             serialization.NoEncryption(),
         )
-        descriptor = os.open(confined_data_path(self.path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        descriptor = os.open(
+            confined_data_path(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+        )
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(payload)
         from therapy.observability.telemetry import record_metric
@@ -245,14 +327,15 @@ class VapidKeys:
             1,
             {"event": "key_created"},
         )
+        return path
 
     def public_key(self) -> str:
         """Return URL-safe uncompressed P-256 application-server key."""
         from cryptography.hazmat.primitives import serialization
 
-        self.ensure()
+        path = self.ensure()
         private = serialization.load_pem_private_key(
-            confined_data_path(self.path).read_bytes(), password=None
+            confined_data_path(path).read_bytes(), password=None
         )
         public = private.public_key().public_bytes(
             serialization.Encoding.X962,
@@ -275,7 +358,15 @@ class WebPushSender:
         urgency: str = "normal",
         topic: str | None = None,
     ) -> None:
-        """Send one minimal encrypted notification with a bounded timeout."""
+        """Send one minimal encrypted notification with a bounded timeout.
+
+        `urgency` is the Web Push `Urgency` header. Left unset, push services are
+        free to batch a message behind their own power-saving heuristics, and the
+        delay that buys is measured in minutes -- indistinguishable, from the
+        outside, from the app simply not having sent anything. A scheduled digest
+        can afford that and says so by defaulting to `normal`; an answer the owner
+        is waiting on cannot, and asks for `high`.
+        """
         from pywebpush import webpush
 
         endpoint = subscription.get("endpoint")
@@ -290,9 +381,7 @@ class WebPushSender:
         p256dh = subscription_keys.get("p256dh")
         if not isinstance(auth, str) or not isinstance(p256dh, str):
             raise ValueError("push subscription keys have an invalid shape")
-        subscription_info: dict[
-            str, str | bytes | dict[str, str | bytes]
-        ] = {
+        subscription_info: dict[str, str | bytes | dict[str, str | bytes]] = {
             "endpoint": endpoint,
             "keys": {"auth": auth, "p256dh": p256dh},
         }
@@ -301,19 +390,19 @@ class WebPushSender:
             if re.fullmatch(r"[A-Za-z0-9_-]{1,32}", topic) is None:
                 raise ValueError("push topic must be 1-32 URL-safe characters")
             headers["Topic"] = topic
-        self.keys.ensure()
+        path = self.keys.ensure()
         try:
             response = webpush(
                 subscription_info=subscription_info,
                 data=payload,
-                vapid_private_key=str(confined_data_path(self.keys.path)),
+                vapid_private_key=str(confined_data_path(path)),
                 vapid_claims={
                     "sub": os.getenv(
                         "THERAPY_VAPID_SUBJECT", "mailto:therapy@localhost"
                     )
                 },
                 ttl=3_600,
-                timeout=10,
+                timeout=_WEBPUSH_TIMEOUT_SECONDS,
                 headers=headers,
             )
         except Exception as exc:
@@ -330,7 +419,9 @@ class WebPushSender:
             raise
         status_code = getattr(response, "status_code", 201)
         _record_webpush(
-            "2xx" if isinstance(status_code, int) and 200 <= status_code < 300 else "invalid"
+            "2xx"
+            if isinstance(status_code, int) and 200 <= status_code < 300
+            else "invalid"
         )
 
 
@@ -348,7 +439,7 @@ class ProactivityService:
             data_dir or os.getenv("THERAPY_DATA_DIR", str(_DEFAULT_DATA_DIR))
         )
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.db_path = self.data_dir / "therapy.db"
+        self.db_path = open_database_path(self.data_dir)
         migrate_database(self.db_path)
         self.model = model or UserModel(self.data_dir)
         self.vapid = VapidKeys(self.data_dir)
@@ -402,6 +493,81 @@ class ProactivityService:
             raise ValueError(f"Unknown channel: {channel!r}")
         return next(item for item in self.settings() if item["channel"] == channel)
 
+    def detected_timezone(self, zone: str) -> TimezoneState:
+        """Reconcile a browser-reported IANA zone with the stored one.
+
+        Called on every launch, because the browser's answer follows the OS and
+        therefore follows the person when they travel. What happens next is
+        decided entirely by who set the current value:
+
+        - **auto** — apply it silently. Nobody chose the old value, so there is
+          nothing to overrule and nothing worth interrupting anyone about.
+        - **user** — never apply it. Return it as a *suggestion* for the client
+          to offer once, unless this is the same zone they already declined.
+
+        The zone is validated before it is stored: an unparseable value would
+        otherwise sit in the row until the scheduler tried to use it and every
+        check-in silently stopped firing.
+        """
+        _timezone(zone)
+        current = self.channel_settings("check_in")
+        stored = str(current["timezone"])
+        source = str(current["timezone_source"])
+        if source == "user":
+            agrees = stored == zone
+            declined = current["timezone_declined"]
+            return TimezoneState(
+                timezone=stored,
+                source="user",
+                suggested=None if agrees or declined == zone else zone,
+            )
+        if stored != zone:
+            self._write_timezone(zone, source="auto")
+        return TimezoneState(timezone=zone, source="auto", suggested=None)
+
+    def accept_timezone(self, zone: str) -> TimezoneState:
+        """Adopt a suggested zone as the owner's deliberate choice."""
+        _timezone(zone)
+        self._write_timezone(zone, source="user", declined=None)
+        return TimezoneState(timezone=zone, source="user", suggested=None)
+
+    def decline_timezone(self, zone: str) -> TimezoneState:
+        """Remember a refusal so the same suggestion is not offered twice.
+
+        Without this, a laptop that keeps reporting Madrid would keep asking
+        about Madrid on every launch — which is how a well-meant prompt turns
+        into the thing people disable the app over.
+        """
+        _timezone(zone)
+        current = self.channel_settings("check_in")
+        self._write_timezone(str(current["timezone"]), source="user", declined=zone)
+        return TimezoneState(
+            timezone=str(current["timezone"]), source="user", suggested=None
+        )
+
+    def _write_timezone(
+        self,
+        zone: str,
+        *,
+        source: Literal["auto", "user"],
+        declined: str | None = None,
+    ) -> None:
+        """One zone across all four channels — a person has one clock.
+
+        The column is per-channel because the table is, not because the
+        product ever wanted four different timezones.
+        """
+        with self._connect() as connection:
+            with connection:
+                connection.execute(
+                    """
+                    UPDATE proactivity_settings
+                    SET timezone = ?, timezone_source = ?,
+                        timezone_declined = ?, updated_at = ?
+                    """,
+                    (zone, source, declined, _iso(_utc_now())),
+                )
+
     def update_settings(
         self,
         channel: Channel,
@@ -430,9 +596,12 @@ class ProactivityService:
         now = _iso(_utc_now())
         with self._connect() as connection:
             with connection:
+                # An explicit PUT is a person choosing, so it latches the
+                # source and detection stops overriding it from here on.
                 connection.execute(
                     """
                     UPDATE proactivity_settings SET enabled = ?, timezone = ?,
+                        timezone_source = 'user', timezone_declined = NULL,
                         quiet_start = ?, quiet_end = ?, schedule_time = ?,
                         schedule_day = ?, frequency = ?, topic = ?, updated_at = ?
                     WHERE channel = ?
@@ -523,6 +692,8 @@ class ProactivityService:
         for settings in self.settings():
             if not settings["enabled"] or settings["channel"] == GREETING:
                 continue
+            if self._is_topic_suppressed(settings["topic"]):
+                continue
             due_at, period = self._scheduled_due(settings, current)
             key = f"schedule:{settings['channel']}:{settings['frequency']}:{period}"
             before = len(self.jobs())
@@ -561,6 +732,146 @@ class ProactivityService:
         with self._connect() as connection:
             rows = connection.execute(query, params).fetchall()
         return [self._job(row) for row in rows]
+
+    def suppress_job(
+        self, job_id: str, *, now: datetime | None = None
+    ) -> OutreachJob | None:
+        """Skip one upcoming job at the owner's request: pending/retry to suppressed.
+
+        Atomic like `deliver`'s claim so a hand skip can never race the scheduler
+        into cancelling an in-flight delivery. Returns `None` when the job is gone
+        or already past skipping.
+        """
+        current = (now or _utc_now()).astimezone(UTC)
+        with self._connect() as connection:
+            with connection:
+                cursor = connection.execute(
+                    """
+                    UPDATE proactivity_jobs SET state = 'suppressed', result_json = ?,
+                        next_attempt_at = NULL, updated_at = ?
+                    WHERE id = ? AND state IN ('pending','retry')
+                    """,
+                    (
+                        json.dumps(
+                            {"reason": "skipped"}, ensure_ascii=False, sort_keys=True
+                        ),
+                        _iso(current),
+                        job_id,
+                    ),
+                )
+                if not cursor.rowcount:
+                    return None
+                row = connection.execute(
+                    "SELECT * FROM proactivity_jobs WHERE id = ?", (job_id,)
+                ).fetchone()
+        finished = self._job(row)
+        _record_job("suppressed", finished["channel"])
+        _record_suppression("skipped", finished["channel"])
+        _record_job("finalized", finished["channel"])
+        return finished
+
+    def suppressed_topics(self) -> list[str]:
+        """Return topics the owner has muted from proactive outreach."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT topic FROM outreach_topic_suppressions ORDER BY topic"
+            ).fetchall()
+        return [str(row["topic"]) for row in rows]
+
+    def _is_topic_suppressed(self, topic: str | None) -> bool:
+        """Report whether this topic is muted from proactive outreach."""
+        if not topic:
+            return False
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM outreach_topic_suppressions "
+                "WHERE lower(topic) = lower(?) LIMIT 1",
+                (topic,),
+            ).fetchone()
+        return row is not None
+
+    def suppress_topic(self, topic: str, *, now: datetime | None = None) -> int:
+        """Mute a proactive topic and retire its upcoming jobs.
+
+        Records the topic so future scheduling skips it, cancels any pending or
+        retrying job about it, and returns how many jobs the mute retired.
+        """
+        normalized = topic.strip()
+        if not normalized:
+            raise ValueError("topic is empty")
+        current = (now or _utc_now()).astimezone(UTC)
+        with self._connect() as connection:
+            with connection:
+                connection.execute(
+                    "INSERT OR IGNORE INTO outreach_topic_suppressions "
+                    "(topic, created_at) VALUES (?, ?)",
+                    (normalized, _iso(current)),
+                )
+                cancelled = connection.execute(
+                    """
+                    SELECT id, channel FROM proactivity_jobs
+                    WHERE state IN ('pending','retry') AND topic IS NOT NULL
+                      AND lower(topic) = lower(?)
+                    """,
+                    (normalized,),
+                ).fetchall()
+                connection.execute(
+                    """
+                    UPDATE proactivity_jobs SET state = 'suppressed', result_json = ?,
+                        next_attempt_at = NULL, updated_at = ?
+                    WHERE state IN ('pending','retry') AND topic IS NOT NULL
+                      AND lower(topic) = lower(?)
+                    """,
+                    (
+                        json.dumps(
+                            {"reason": "topic_suppressed"},
+                            ensure_ascii=False,
+                            sort_keys=True,
+                        ),
+                        _iso(current),
+                        normalized,
+                    ),
+                )
+        for row in cancelled:
+            _record_job("suppressed", row["channel"])
+            _record_suppression("topic_suppressed", row["channel"])
+            _record_job("finalized", row["channel"])
+        return len(cancelled)
+
+    def mark_opened(
+        self, job_id: str, *, now: datetime | None = None
+    ) -> OutreachJob | None:
+        """Record the first time a delivered contact was opened.
+
+        The open signal is real: the service worker pings this when the owner
+        taps the notification the push raised. A job that never went out has
+        nothing to open (returns ``None``); a second tap keeps the first
+        moment, so the ledger says when the contact first landed rather than
+        overwriting it with the latest glance.
+        """
+        current = (now or _utc_now()).astimezone(UTC)
+        with self._connect() as connection:
+            with connection:
+                row = connection.execute(
+                    "SELECT * FROM proactivity_jobs WHERE id = ?", (job_id,)
+                ).fetchone()
+                if row is None or self._job(row)["state"] != "delivered":
+                    return None
+                cursor = connection.execute(
+                    """
+                    UPDATE proactivity_jobs SET opened_at = ?, updated_at = ?
+                    WHERE id = ? AND state = 'delivered' AND opened_at IS NULL
+                    """,
+                    (_iso(current), _iso(current), job_id),
+                )
+                first_open = cursor.rowcount > 0
+                row = connection.execute(
+                    "SELECT * FROM proactivity_jobs WHERE id = ?", (job_id,)
+                ).fetchone()
+        opened = self._job(row)
+        if first_open:
+            _record_job("opened", opened["channel"])
+        return opened
 
     def _pending_statements(self, boundaries: list[str]) -> list[str]:
         from therapy.knowledge.insight import InsightService
@@ -645,14 +956,50 @@ class ProactivityService:
             _record_active_subscriptions(len(self._subscriptions()))
         return deactivated
 
-    def _send_push(self) -> int:
+    def notify_answer_ready(self, session_id: str) -> int:
+        """Tell the owner an answer they are not present for is now waiting.
+
+        Unlike a scheduled job this is not a contact the owner opted into on a
+        timetable — it is the reply to something they asked seconds ago, so a
+        device with no subscription is an owner who cannot be reached rather
+        than a misconfiguration worth raising: the answer is already stored and
+        will be there when they open the app. `high` urgency because they are
+        waiting; the default would let a push service batch this behind its own
+        power saving, and minutes of that is the field symptom itself.
+        """
+        return self._deliver_to_devices(answer_payload(session_id), urgency="high")
+
+    def _send_push(self, job: OutreachJob) -> int:
+        # Judged on what was delivered rather than on what was subscribed a
+        # moment earlier. The precondition it replaces was read separately from
+        # the send, so losing the last device in between recorded the job as
+        # delivered having reached nobody; this cannot, and it also covers the
+        # case the precondition never did — every listed device turning out dead.
+        sent = self._deliver_to_devices(digest_payload(job["id"]))
+        if not sent:
+            raise RuntimeError(
+                "push enabled but no browser subscription could be reached"
+            )
+        return sent
+
+    def _deliver_to_devices(self, payload: str, *, urgency: str = "normal") -> int:
+        """Put one payload on every active subscription, pruning dead endpoints.
+
+        Every device is tried even after one refuses. Failing where the first
+        refusal happened meant a subscription the push service had given up on —
+        a retired laptop, an uninstalled app — silenced every device listed after
+        it, and subscriptions come back oldest first, which is exactly where a
+        retired one sits. The failure is still reported, but only when nothing
+        landed anywhere: a send that reached the owner's phone did reach the
+        owner, and re-running it would duplicate the notification on the device
+        that already has it.
+        """
         subscriptions = self._subscriptions()
-        if not subscriptions:
-            raise RuntimeError("push enabled but no active browser subscription exists")
         sent = 0
+        refusal: Exception | None = None
         for subscription_id, subscription in subscriptions:
             try:
-                self.push_sender(subscription, _GENERIC_PUSH)
+                self.push_sender(subscription, payload, urgency=urgency)
                 sent += 1
             except Exception as exc:
                 response = getattr(exc, "response", None)
@@ -661,7 +1008,10 @@ class ProactivityService:
                     410,
                 }:
                     self.unsubscribe(subscription_id)
-                raise
+                if refusal is None:
+                    refusal = exc
+        if sent == 0 and refusal is not None:
+            raise refusal
         return sent
 
     def _local_message(self, job: OutreachJob, message: str) -> None:
@@ -730,7 +1080,7 @@ class ProactivityService:
         if job["channel"] == PUSH:
             if not statements and not job["topic"]:
                 return {"suppressed": "nothing_due"}
-            return {"push_subscriptions": self._send_push()}
+            return {"push_subscriptions": self._send_push(job)}
         if job["channel"] == GREETING:
             if not statements:
                 return {"suppressed": "nothing_due"}
@@ -768,7 +1118,7 @@ class ProactivityService:
         push_sent = 0
         push_quiet, _ = _quiet(push_settings, now)
         if push_settings["enabled"] and not push_quiet and self._subscriptions():
-            push_sent = self._send_push()
+            push_sent = self._send_push(job)
         return {"digest": 1, "push_subscriptions": push_sent}
 
     def deliver(self, job_id: str, *, now: datetime | None = None) -> OutreachJob:
@@ -811,6 +1161,10 @@ class ProactivityService:
             if job["topic"] and _matches(job["topic"], boundaries):
                 return self._finish(
                     job_id, "suppressed", {"reason": "never_initiate"}, current
+                )
+            if job["topic"] and self._is_topic_suppressed(job["topic"]):
+                return self._finish(
+                    job_id, "suppressed", {"reason": "topic_suppressed"}, current
                 )
             if quiet and allowed_at is not None:
                 return self._postpone(job_id, allowed_at, current)
@@ -912,7 +1266,9 @@ class ProactivityService:
                         retry_at = None
                     else:
                         state = "retry"
-                        digest = hashlib.sha256(f"{job_id}:{attempts}".encode()).digest()
+                        digest = hashlib.sha256(
+                            f"{job_id}:{attempts}".encode()
+                        ).digest()
                         jitter = digest[0] % 31
                         retry_at = _iso(
                             now + timedelta(seconds=(2**attempts) * 30 + jitter)
@@ -1066,18 +1422,20 @@ _scheduler_heartbeat: dict[str, float | None] = {"last_tick": None}
 def last_scheduler_tick() -> float | None:
     """Unix time of the last completed scheduler tick in this process.
 
-    Feeds the `/ready` scheduler check (plan O3.1) without reaching into
+    Feeds the `/ready` scheduler check without reaching into
     the scheduler instance owned by the application lifespan.
     """
     return _scheduler_heartbeat["last_tick"]
 
 
+class Ticks(Protocol):
+    def tick(self) -> int: ...
+
+
 class ProactivityScheduler:
     """Bounded in-process scheduler whose durable state lives in SQLite."""
 
-    def __init__(
-        self, service: ProactivityService, *, interval_seconds: float = 30.0
-    ) -> None:
+    def __init__(self, service: Ticks, *, interval_seconds: float = 30.0) -> None:
         self.service = service
         self.interval_seconds = max(1.0, interval_seconds)
         self._stop = asyncio.Event()

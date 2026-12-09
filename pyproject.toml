@@ -2,7 +2,7 @@
 name = "therapy"
 version = "0.1.0"
 description = "Voice-first personal assistant for self-understanding — CBT/OT-informed, emotion-aware."
-authors = [{ name = "Juan Sugg", email = "juanpedrosugg@gmail.com" }]
+authors = [{ name = "Juan Sugg" }]
 license = { text = "MIT" }
 license-files = ["LICENSE"]
 readme = "README.md"
@@ -18,7 +18,7 @@ dependencies = [
   "lingua-language-detector>=2.1.1",
   "loguru>=0.7,<1.0",
   "numpy>=1.26,<3.0",
-  # Broad-plane telemetry (obs plan O2.1): stable SDK + OTLP HTTP only.
+  # Broad-plane telemetry: stable SDK + OTLP HTTP only.
   # Instrumentation pins track the 0.x semconv train; routing/compat tests
   # gate every upgrade (semconv maturity re-audited per dependency bump).
   "opentelemetry-sdk>=1.43,<2.0",
@@ -27,26 +27,55 @@ dependencies = [
   "opentelemetry-instrumentation-httpx>=0.64b0,<1.0",
   "opentelemetry-instrumentation-system-metrics>=0.64b0,<1.0",
   "pillow>=11,<13",
-  "pipecat-ai[silero,webrtc,whisper]~=1.5.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+  # Installs everywhere, including Intel-mac dev hosts; overrides below pin
+  # pipecat's unconditional dependencies to available macOS x86_64 wheels.
+  "pipecat-ai[silero,webrtc,whisper]~=1.5.0",
   "pymupdf>=1.26,<2.0",
   "python-multipart>=0.0.20,<1.0",
   "pytesseract>=0.3.13,<1.0",
   "pywebpush>=2.3,<3.0",
+  # Continuous profiling. Shipped rather than made an extra because the whole
+  # point is that it is there the moment a slow turn needs explaining, and an
+  # unimported wheel costs nothing at runtime; `observability/profiling.py`
+  # still imports it fail-open so a host without it starts normally. Publishes
+  # binary wheels for every platform used here (cp312 manylinux x86_64 in the
+  # container, macOS arm64/x86_64 on dev hosts), so no build step is added.
+  "pyroscope-io>=1.2.1,<2.0",
+  # The PID-1 supervisor's out-of-process stall dump (AC-15 blind spot 2):
+  # reads a frozen server's threads from outside, where a GIL held by native
+  # code cannot blind it. Runtime, not dev: it ships in the image the supervisor
+  # runs in. A static binary in a wheel for every platform used here.
+  "py-spy>=0.4.2,<0.5",
   "uvicorn[standard]>=0.30,<1.0",
+  "pyjwt[crypto]>=2.10,<3",
 ]
 
 # Phase-gated dependencies — added when their phase lands (internal specification §9):
-#   ser (speech emotion recognition)            — phase 3
+[project.optional-dependencies]
+emotion = ["ser[medium-onnx] @ git+https://github.com/jsugg/ser.git@c754d6d31548feacdf8446869b2858904cb7dd72"]  # v1.5.1
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [dependency-groups]
 dev = [
   "pytest>=8,<10",
+  "pytest-xdist>=3,<4",
   "pytest-cov>=5,<8",
   "httpx>=0.27,<1.0",
   "jiwer>=4,<5",
   "pyright>=1.1.411,<2.0",
   "ruff>=0.6",
   "pytest-playwright>=0.5",  # phase-1 PWA browser E2E (install + connect/transcript)
+  # PyAV arrives transitively through pipecat's webrtc extra, which the marker
+  # above drops on darwin x86_64 — so on that host the three voice verification
+  # scripts imported `av.AudioFrame` against nothing and Pyright reported 25
+  # diagnostics that were all the same non-defect. PyAV itself publishes a wheel
+  # for that platform, so the gap was inherited rather than real. Declared here
+  # because the need is a development one (honest types on every host), and
+  # bounded to what aiortc asks for (`av<17,>=14`) so it resolves to the same
+  # 16.1.0 the container already installs and changes nothing there.
+  "av>=14,<17",
   "markdown-it-py>=4.0,<5",
   "regex>=2026.6.28",
 ]
@@ -59,18 +88,77 @@ build-backend = "hatchling.build"
 packages = ["src/therapy"]
 
 [tool.uv]
+# Load-bearing, not tidying. These are what let the voice stack install on the
+# Intel-mac dev host at all, and each one names a package whose macOS x86_64
+# wheels stopped at a specific version while pipecat's requirement moved past
+# it. The supported runtime is the Linux container and that is unaffected: the
+# non-darwin branch of each pair holds the version the image already ships.
+#
+#   * onnxruntime — 1.24.x is arm64-only on macOS; 1.23.2 is the last x86_64 wheel.
+#   * numba/llvmlite — 0.62.1/0.45.1 are the last macOS x86_64 releases within
+#     pipecat's requirements. This pins numpy to 2.3.5 on the host.
 override-dependencies = [
   "onnxruntime==1.23.2; sys_platform == 'darwin' and platform_machine == 'x86_64'",
   "onnxruntime==1.24.4; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+  "numba==0.62.1; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+  "llvmlite==0.45.1; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+  # Both halves of each pair are required, and the second half is the one that
+  # matters. With only the darwin branch present, 0.62.1 also satisfies every
+  # other platform, so the resolver picks one version for all of them and
+  # quietly downgrades the CONTAINER — measured: numba 0.66.0 -> 0.62.1 in the
+  # Linux lock entry. Naming the runtime's own versions here forces the fork
+  # instead, so the image keeps exactly what it ships today.
+  "numba==0.66.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+  "llvmlite==0.48.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/suites"]
-addopts = ["-m", "not e2e"]
+addopts = [
+    "-m",
+    "not e2e and not topology and not ac1_native_campaign",
+    "-ra",
+    "--strict-markers",
+]
+# Keep fatal dumps, but do not start a dump thread pytest might hang joining.
+hard_test_timeout = 600
 markers = [
     "unit: fast single-module tests, no external I/O (framework-free)",
+    "meta: tests for repository structure and test tooling",
     "integration: wire the app/DB/HTTP/CLI across components",
     "e2e: full browser end-to-end tests (Playwright)",
+    "needs_pipecat: reaches pipecat through the app rather than importing it, so the\n     container half of `make test` is the only place it can run",
+    "needs_container: needs the container's Linux itself (ptrace, /proc, the real\n     py-spy), so the container half of `make test` is the only place it can run",
+    "topology: isolated Docker network controls for real ICE/DTLS/SCTP paths",
+    # Roles inside the topology lane. Every topology test carries `topology`; these say
+    # what kind it is, because the three answer different questions and a failure in the
+    # first voids the other two.
+    "topology_selfcheck: proves the lane's own isolation holds — if this reds, every other topology result is VOID",
+    "topology_control: transport behaviour driven by probes, not by the shipped app",
+    "topology_app: the SHIPPED APP over a hostile network — real e2e that needs its own topology",
+    # Selected by default, unlike `e2e`: the point of the lane is that a client
+    # test costs about what a Python one does, and a lane that has to be asked
+    # for is a lane the client findings quietly do without.
+    "dom: one client module in a blank page — no app, server, or navigation",
+    # Selected by default for the same reason as `dom`: it reads the repository's
+    # own test sources as data and costs milliseconds, and a check that has to be
+    # asked for is a check that stops running the week after it is written.
+    # Every other test has its metrics checked against the instrument manifest,
+    # so a label production would drop fails the test that produced it. These
+    # are the tests where the drop IS the subject and must be feedable on purpose.
+    "raw_metrics: test feeds record_metric values the manifest rejects, deliberately",
+    "block_service_worker: browser test intercepts requests and must bypass SW",
+    "browser_process_isolated: browser E2E requires a fresh pytest/Playwright process",
+    "field_session: continuous three-turn T1 replay with an intentional 60-second hidden dwell",
+    "lifecycle_carrier: C2 lifecycle carrier whose bounded H7 quiescence wait precedes its own windows",
+    "mstp: dom node that needs the track-processor producer by construction; a lane run\n     as a browser without one (THERAPY_DOM_CAPTURE_WORKLET=1) selects -m \"not mstp\"",
+    "fake_clock: dom test drives page time itself, so waits cost no wall clock",
+    "ac1_native_rtc: DOM diagnostic may retain the native RTCPeerConnection before the lane installs its fake",
+    "ac1_native_campaign: repeated native-RTC evidence campaign excluded from the default DOM lane",
+    "realtime_audio: dom test asserting sample-exact audio across Chromium's real-time MediaStream path; runs serially after the parallel host lane",
+    "real_device: dom test whose stimulus this host cannot produce; collected by `make test-real-device`, run by no server lane, kept on the owner's real-device checklist",
+    "t1: real Chrome on host (subscribe/VAPID/FCM/SW latency)",
+    "t2: Android emulator (OS notification, backgrounding, tap-to-open)",
 ]
 
 [tool.ruff]
@@ -94,6 +182,20 @@ pythonVersion = "3.12"
 pythonPlatform = "Linux"
 typeCheckingMode = "strict"
 reportUnnecessaryTypeIgnoreComment = "error"
+# `make typecheck` runs in the container, where `uv run` activates the venv and
+# Pyright inherits it. Nothing does that for an editor on the host, so without
+# these it resolves against the system interpreter and reports every third-party
+# and first-party import as missing — hundreds of failures that are all the same
+# non-defect, which is a good way to learn to ignore real ones. Both paths are
+# relative to this file, and both hosts keep the venv in the same place
+# (`/app/.venv` in the container), so one setting serves both.
+venvPath = "."
+venv = ".venv"
+# The editable install points at `src` through a `.pth` carrying an absolute
+# path, which is regenerated per machine by `uv sync`. Naming it here resolves
+# `therapy.*` from the layout itself instead, so a fresh checkout type-checks
+# before anything has been installed.
+extraPaths = ["src"]
 
 [tool.coverage.run]
 # Denominator = testable code. Omit the thin launcher and the SER roadmap stubs

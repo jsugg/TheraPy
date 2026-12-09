@@ -1,4 +1,4 @@
-"""Framework-free voice runtime contracts (SPEC §5)."""
+"""Framework-free voice runtime contracts."""
 
 from therapy.voice.contracts import SessionTarget, WebRTCAnswer, WebRTCOffer
 from therapy.voice.ports import VoiceGateway

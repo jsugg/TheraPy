@@ -1,0 +1,521 @@
+(() => {
+  "use strict";
+
+  const FOCUSABLE_SELECTOR = [
+    "a[href]",
+    "button:not([disabled])",
+    "input:not([disabled])",
+    "select:not([disabled])",
+    "textarea:not([disabled])",
+    "[contenteditable='true']",
+    "[tabindex]",
+  ].join(",");
+
+  const elements = {
+    layer: null,
+    scrim: null,
+    sheet: null,
+    grab: null,
+    title: null,
+    subtitle: null,
+  };
+  const state = {
+    current: null,
+    cancelHide: null,
+    drag: null,
+  };
+  const pending = [];
+
+  window.Sheet = Object.freeze({ open, text: requestText, close, isOpen, keepDialogFocus });
+  document.addEventListener("close", (event) => {
+    if (event.target instanceof HTMLDialogElement) queueMicrotask(showNext);
+  }, true);
+  document.addEventListener("therapy:uncovered", showNext);
+
+  async function requestText(config, options) {
+    if (!config || typeof config !== "object") throw new TypeError("Invalid prompt config");
+    const input = {
+      label: config.label,
+      value: config.value || "",
+      multiline: config.multiline === true,
+    };
+    if (Number.isInteger(config.maxLength)) input.maxLength = config.maxLength;
+    return enqueue({
+      title: config.title,
+      subtitle: config.subtitle || "",
+      input,
+      options: [{ id: "save", label: config.saveLabel }],
+      cancelLabel: config.cancelLabel,
+    }, options, (choice) => (
+      choice === "save" ? elements.sheet.querySelector("[data-sheet-input]").value.trim() : null
+    ));
+  }
+
+  function open(config, options) {
+    return enqueue(config, options, choice => choice);
+  }
+
+  function enqueue(config, { overCrisis = false } = {}, readResult) {
+    return new Promise((resolve) => {
+      validateConfig(config);
+      const entry = { config, overCrisis, readResult, resolve };
+      if (overCrisis) pending.unshift(entry);
+      else pending.push(entry);
+      showNext();
+    });
+  }
+
+  function showNext() {
+    const entry = pending[0];
+    if (!entry || (state.current && (!entry.overCrisis || entry.focusReturn))) return;
+    const modals = [...document.querySelectorAll("dialog:modal")];
+    const crisis = modals.find(modal => modal.id === "crisis-resources");
+    if (modals.some(modal => modal !== elements.layer && (modal !== crisis || !entry.overCrisis))) return;
+
+    pending.shift();
+    if (state.current) {
+      const displaced = state.current;
+      const field = elements.sheet.querySelector("[data-sheet-input]");
+      displaced.draft = field?.value;
+      displaced.focusIndex = focusableElements().indexOf(document.activeElement);
+      beginClose();
+      pending.unshift(displaced);
+    }
+
+    ensureElements();
+    cancelPendingHide();
+    resetDrag();
+    entry.focusReturn ??= document.activeElement;
+    buildContent(entry.config);
+    state.current = entry;
+
+    elements.scrim.hidden = false;
+    elements.sheet.hidden = false;
+    document.documentElement.classList.add("sheet-open");
+    document.addEventListener("keydown", handleKeydown);
+    elements.scrim.classList.add("show");
+    elements.sheet.classList.add("show");
+    if (crisis) showAboveCrisis();
+    const field = elements.sheet.querySelector("[data-sheet-input]");
+    if (field && entry.draft !== undefined) field.value = entry.draft;
+    (focusableElements()[entry.focusIndex] || field || firstOption())?.focus();
+  }
+
+  function showAboveCrisis() {
+    if (!elements.layer) {
+      const layer = document.createElement("dialog");
+      layer.className = "sheet-layer";
+      layer.setAttribute("aria-labelledby", "sheet-title");
+      layer.addEventListener("cancel", (event) => {
+        event.preventDefault();
+        close();
+      });
+      document.body.append(layer);
+      elements.layer = layer;
+    }
+    elements.sheet.removeAttribute("role");
+    elements.sheet.removeAttribute("aria-modal");
+    elements.layer.append(elements.scrim, elements.sheet);
+    elements.layer.showModal();
+  }
+
+  function close() {
+    settle(null);
+  }
+
+  function isOpen() {
+    return Boolean(state.current);
+  }
+
+  function validateConfig(config) {
+    if (!config || typeof config !== "object") throw new TypeError("Invalid sheet config");
+    if (typeof config.title !== "string") throw new TypeError("Invalid sheet title");
+    if (Object.hasOwn(config, "subtitle") && typeof config.subtitle !== "string") {
+      throw new TypeError("Invalid sheet subtitle");
+    }
+    if (!Array.isArray(config.options) || config.options.length === 0) {
+      throw new TypeError("Invalid sheet options");
+    }
+    if (typeof config.cancelLabel !== "string") throw new TypeError("Invalid sheet cancel label");
+    if (Object.hasOwn(config, "cancelId") && typeof config.cancelId !== "string") {
+      throw new TypeError("Invalid sheet cancel identity");
+    }
+    if (Object.hasOwn(config, "input")) {
+      const input = config.input;
+      if (!input || typeof input !== "object" || typeof input.label !== "string") {
+        throw new TypeError("Invalid sheet input");
+      }
+      if (typeof input.value !== "string") throw new TypeError("Invalid sheet input value");
+      if (
+        Object.hasOwn(input, "maxLength")
+        && (!Number.isInteger(input.maxLength) || input.maxLength < 1)
+      ) throw new TypeError("Invalid sheet input length");
+    }
+
+    for (const option of config.options) {
+      if (!option || typeof option !== "object") throw new TypeError("Invalid sheet option");
+      if (typeof option.id !== "string" || typeof option.label !== "string") {
+        throw new TypeError("Invalid sheet option identity");
+      }
+      for (const key of ["description", "tone", "avatar"]) {
+        if (Object.hasOwn(option, key) && typeof option[key] !== "string") {
+          throw new TypeError(`Invalid sheet option ${key}`);
+        }
+      }
+      if (Object.hasOwn(option, "selected") && typeof option.selected !== "boolean") {
+        throw new TypeError("Invalid sheet option selection");
+      }
+    }
+  }
+
+  function ensureElements() {
+    if (elements.sheet) return;
+
+    const scrim = document.createElement("div");
+    scrim.className = "scrim";
+    scrim.dataset.sheetScrim = "";
+    scrim.hidden = true;
+
+    const sheet = document.createElement("div");
+    sheet.className = "sheet";
+    sheet.setAttribute("role", "dialog");
+    sheet.setAttribute("aria-modal", "true");
+    sheet.setAttribute("aria-labelledby", "sheet-title");
+    sheet.hidden = true;
+
+    const grab = document.createElement("div");
+    grab.className = "grab";
+    grab.setAttribute("aria-hidden", "true");
+
+    const title = document.createElement("h3");
+    title.id = "sheet-title";
+
+    const subtitle = document.createElement("p");
+    subtitle.className = "sub";
+    subtitle.hidden = true;
+
+    sheet.append(grab, title, subtitle);
+    document.body.append(scrim, sheet);
+
+    elements.scrim = scrim;
+    elements.sheet = sheet;
+    elements.grab = grab;
+    elements.title = title;
+    elements.subtitle = subtitle;
+
+    scrim.addEventListener("click", close);
+    if ("PointerEvent" in window) setupSwipe();
+  }
+
+  function buildContent(config) {
+    for (const child of [...elements.sheet.children]) {
+      if (child !== elements.grab && child !== elements.title && child !== elements.subtitle) {
+        child.remove();
+      }
+    }
+
+    elements.title.textContent = config.title;
+    const hasSubtitle = Object.hasOwn(config, "subtitle");
+    elements.subtitle.textContent = hasSubtitle ? config.subtitle : "";
+    elements.subtitle.hidden = !hasSubtitle;
+
+    if (Object.hasOwn(config, "input")) {
+      elements.sheet.appendChild(buildInput(config.input));
+    }
+
+    const radioOptions = config.options.some((option) => Object.hasOwn(option, "selected"));
+    for (const option of config.options) {
+      elements.sheet.appendChild(buildOption(option, radioOptions));
+    }
+
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "opt ghost";
+    cancel.textContent = config.cancelLabel;
+    cancel.addEventListener("click", () => settle(config.cancelId ?? null));
+    elements.sheet.appendChild(cancel);
+  }
+
+  function buildInput(config) {
+    const label = document.createElement("label");
+    label.className = "sheet-input";
+    const text = document.createElement("span");
+    text.textContent = config.label;
+    const input = document.createElement(config.multiline ? "textarea" : "input");
+    input.dataset.sheetInput = "";
+    input.value = config.value;
+    if (config.maxLength) input.maxLength = config.maxLength;
+    if (!config.multiline) input.type = "text";
+    label.append(text, input);
+    return label;
+  }
+
+  function buildOption(option, radioOptions) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "opt";
+    button.dataset.id = option.id;
+
+    if (option.tone === "danger") button.classList.add("danger");
+    if (option.tone === "danger-hard") button.classList.add("danger", "hard");
+
+    if (Object.hasOwn(option, "avatar")) {
+      const avatar = document.createElement("img");
+      avatar.src = option.avatar;
+      avatar.alt = "";
+      avatar.loading = "lazy";
+      avatar.decoding = "async";
+      button.classList.add("persona");
+      button.appendChild(avatar);
+    }
+
+    const label = document.createElement("span");
+    label.className = "ot";
+    label.textContent = option.label;
+    button.appendChild(label);
+
+    if (Object.hasOwn(option, "value")) {
+      const value = document.createElement("span");
+      value.className = "ov";
+      value.textContent = option.value;
+      button.appendChild(value);
+    }
+
+    if (Object.hasOwn(option, "description")) {
+      const description = document.createElement("span");
+      description.className = "od";
+      description.textContent = option.description;
+      button.appendChild(description);
+    }
+
+    if (radioOptions) {
+      button.setAttribute("role", "menuitemradio");
+      button.setAttribute("aria-checked", String(option.selected === true));
+    }
+    if (option.selected === true) button.appendChild(buildCheck());
+
+    button.addEventListener("click", () => settle(option.id));
+    return button;
+  }
+
+  function buildCheck() {
+    const check = document.createElement("span");
+    check.className = "check";
+
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("aria-hidden", "true");
+    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    use.setAttribute("href", "#i-check");
+    svg.appendChild(use);
+    check.appendChild(svg);
+    return check;
+  }
+
+  function settle(value) {
+    const current = state.current;
+    if (!current) return;
+    current.resolve(current.readResult(value));
+    beginClose(current.focusReturn);
+    queueMicrotask(showNext);
+  }
+
+  function beginClose(focusReturn) {
+    state.current = null;
+    elements.scrim.classList.remove("show");
+    elements.sheet.classList.remove("show");
+    document.documentElement.classList.remove("sheet-open");
+    document.removeEventListener("keydown", handleKeydown);
+    resetDrag();
+    const layered = elements.layer?.open;
+    if (layered) {
+      elements.layer.close();
+      hideElements();
+      elements.sheet.setAttribute("role", "dialog");
+      elements.sheet.setAttribute("aria-modal", "true");
+      document.body.append(elements.scrim, elements.sheet);
+    }
+    restoreFocus(focusReturn);
+    if (!layered) waitUntilHidden();
+  }
+
+  function handleKeydown(event) {
+    const active = document.activeElement;
+    if (document.querySelector("dialog:modal") &&
+        (!elements.layer?.open || active?.closest("dialog:modal") !== elements.layer)) return;
+    if (event.key === "Escape") {
+      if (!elements.sheet.contains(event.target)) return;
+      event.preventDefault();
+      close();
+      return;
+    }
+    if (event.key !== "Tab") return;
+
+    event.preventDefault();
+    nextControl(focusableElements(), active, event.shiftKey)?.focus();
+  }
+
+  function focusableElements(container = elements.sheet) {
+    return [...container.querySelectorAll(FOCUSABLE_SELECTOR)].filter((element) => (
+      element instanceof HTMLElement
+      && element.tabIndex >= 0
+      && !element.matches(":disabled")
+      && !element.closest("[hidden], [inert]")
+      && getComputedStyle(element).visibility === "visible"
+      && Array.from(element.getClientRects()).some(rect => rect.width > 0 && rect.height > 0)
+    ));
+  }
+
+  function nextControl(controls, active, reverse) {
+    const index = controls.indexOf(active);
+    if (index < 0) return reverse ? controls.at(-1) : controls[0];
+    return controls[(index + (reverse ? -1 : 1) + controls.length) % controls.length];
+  }
+
+  function keepDialogFocus(dialog) {
+    if (!dialog) return;
+    const focusDialog = () => {
+      if (dialog.getAttribute("tabindex") !== "-1") dialog.tabIndex = -1;
+      dialog.focus();
+    };
+    const repairFocus = () => {
+      const active = document.activeElement;
+      const modal = active?.closest("dialog:modal");
+      if (!dialog.matches(":modal") || (modal && modal !== dialog)) return;
+      if (active !== dialog && !focusableElements(dialog).includes(active)) focusDialog();
+    };
+    new MutationObserver(repairFocus).observe(dialog, {
+      attributes: true, childList: true, characterData: true, subtree: true,
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Tab" || !dialog.matches(":modal")) return;
+      const active = document.activeElement;
+      const ownsFocus = active?.closest("dialog:modal") === dialog;
+      const lostFocus = active === document.body && document.querySelectorAll("dialog:modal").length === 1;
+      if (!ownsFocus && !lostFocus) return;
+      event.preventDefault();
+      const target = nextControl(focusableElements(dialog), active, event.shiftKey);
+      if (target) target.focus();
+      else focusDialog();
+    });
+  }
+
+  function firstOption() {
+    return elements.sheet.querySelector('button.opt[aria-checked="true"]')
+      || elements.sheet.querySelector("button.opt:not(.ghost)");
+  }
+
+  function restoreFocus(target) {
+    if (
+      target instanceof HTMLElement
+      && document.contains(target)
+      && target.matches(FOCUSABLE_SELECTOR)
+      && !target.closest("[hidden], [inert]")
+      && target.getClientRects().length > 0
+    ) {
+      target.focus();
+    }
+  }
+
+  function waitUntilHidden() {
+    if (prefersReducedMotion()) {
+      hideElements();
+      return;
+    }
+
+    let timeoutId = null;
+    const cleanup = () => {
+      elements.sheet.removeEventListener("transitionend", finish);
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+    };
+    const cancel = () => {
+      cleanup();
+      if (state.cancelHide === cancel) state.cancelHide = null;
+    };
+    const finish = (event) => {
+      if (event && event.target !== elements.sheet) return;
+      cancel();
+      hideElements();
+    };
+
+    elements.sheet.addEventListener("transitionend", finish);
+    // A fallback for a missed transitionend, after the transition, not before it.
+    const slide = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--dur")) * 1000 || 420;
+    timeoutId = window.setTimeout(finish, slide + 40);
+    state.cancelHide = cancel;
+  }
+
+  function cancelPendingHide() {
+    state.cancelHide?.();
+  }
+
+  function hideElements() {
+    elements.scrim.hidden = true;
+    elements.sheet.hidden = true;
+  }
+
+  function prefersReducedMotion() {
+    return Boolean(
+      typeof window.matchMedia === "function"
+      && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    );
+  }
+
+  function setupSwipe() {
+    elements.sheet.addEventListener("pointerdown", startDrag);
+    elements.sheet.addEventListener("pointermove", moveDrag);
+    elements.sheet.addEventListener("pointerup", endDrag);
+    elements.sheet.addEventListener("pointercancel", resetDrag);
+    elements.sheet.addEventListener("lostpointercapture", resetDrag);
+  }
+
+  function startDrag(event) {
+    if (!state.current || !event.isPrimary || event.button !== 0) return;
+    if (event.target instanceof Element && event.target.closest("button")) return;
+
+    state.drag = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+    };
+    try {
+      elements.sheet.setPointerCapture(event.pointerId);
+    } catch {
+      resetDrag();
+    }
+  }
+
+  function moveDrag(event) {
+    if (!state.drag || event.pointerId !== state.drag.pointerId) return;
+    const deltaX = Math.abs(event.clientX - state.drag.startX);
+    const deltaY = event.clientY - state.drag.startY;
+    if (deltaY > 0 && deltaY >= deltaX) {
+      if (event.cancelable) event.preventDefault();
+      elements.sheet.style.transform = `translateY(${deltaY}px)`;
+    } else {
+      elements.sheet.style.transform = "";
+    }
+  }
+
+  function endDrag(event) {
+    if (!state.drag || event.pointerId !== state.drag.pointerId) return;
+    const deltaX = Math.abs(event.clientX - state.drag.startX);
+    const deltaY = event.clientY - state.drag.startY;
+    const dismiss = deltaY > 72 && deltaY >= deltaX;
+    resetDrag();
+    if (dismiss) close();
+  }
+
+  function resetDrag() {
+    if (!elements.sheet) return;
+    const pointerId = state.drag?.pointerId;
+    state.drag = null;
+    elements.sheet.style.transform = "";
+    if (pointerId === undefined || !elements.sheet.hasPointerCapture?.(pointerId)) return;
+    try {
+      elements.sheet.releasePointerCapture(pointerId);
+    } catch {
+      /* The browser may release capture before dispatching cancellation. */
+    }
+  }
+})();

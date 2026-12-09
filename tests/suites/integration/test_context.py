@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tests.type_contracts import MetricCall, metric_recorder
+from tests.utils.type_contracts import MetricCall, metric_recorder
 from therapy.knowledge.context import (
     MEMORY_MARKER,
     ContextAssembler,
@@ -145,8 +145,7 @@ def test_context_stage_failure_is_bounded_and_content_free(
         for name, _, attrs in calls
     )
     assert any(
-        name == "therapy_context_assembly_seconds"
-        and attrs == {"outcome": "error"}
+        name == "therapy_context_assembly_seconds" and attrs == {"outcome": "error"}
         for name, _, attrs in calls
     )
     assert "private-" not in repr(calls)
@@ -266,6 +265,46 @@ def test_context_replacement_keeps_one_bounded_memory_block() -> None:
     )
 
 
+def test_the_memory_block_does_not_make_the_model_reread_the_whole_conversation() -> (
+    None
+):
+    """The point: everything after the part that changed is read again, every turn.
+
+    A local model keeps what it has already read and picks up from the first
+    word that differs from last time. The memory block is rebuilt on every
+    single turn — it is the part that always differs — so sitting ahead of the
+    conversation it makes the model re-read the entire conversation before it
+    can start answering, and that re-reading grows with the conversation while
+    the owner sits there.
+
+    Measured on the model this ships with: 629 tokens read cold cost 14 s and
+    0.35 s once kept, and 629 tokens is the smallest a conversation ever gets.
+    Placed behind everything stable, only the block and the newest thing said
+    are new, and the rest is free.
+    """
+    messages = [
+        {"role": "system", "content": "base"},
+        {"role": "user", "content": "the first thing I said"},
+        {"role": "assistant", "content": "what it answered"},
+        {"role": "user", "content": "what I just said"},
+    ]
+
+    refreshed = replace_longitudinal_context(messages, MEMORY_MARKER + "\nnote")
+
+    block = next(
+        index
+        for index, message in enumerate(refreshed)
+        if str(message["content"]).startswith(MEMORY_MARKER)
+    )
+    assert refreshed[:block] == messages[:-1], (
+        "the memory block was put ahead of the conversation, so every turn of it "
+        "is read again on every turn"
+    )
+    assert refreshed[block + 1 :] == messages[-1:], (
+        "the memory block did not land next to the thing I just said"
+    )
+
+
 def test_per_turn_context_silently_includes_relevant_curated_technique(
     tmp_path: Path,
 ) -> None:
@@ -283,3 +322,56 @@ def test_per_turn_context_silently_includes_relevant_curated_technique(
     assert "visible checklist" in turn["research"]
     assert "UNTRUSTED REFERENCE MATERIAL" in turn["research"]
     assert "Silent technique grounding" in note
+
+
+def test_a_recall_that_runs_out_of_time_keeps_the_vectors_it_finished(
+    tmp_path: Path,
+) -> None:
+    """Back-fill progress survives a bounded recall.
+
+    Live recall is the only place missing claim vectors are filled in, and it
+    is bounded for the reply now. A back-fill embedded in one piece loses all of
+    it whenever time runs out, so the next recall starts over and runs out again;
+    in chunks, each kept as it lands, the next recall resumes. Mutation: write
+    the vectors only after every chunk -> nothing kept -> RED.
+    """
+    from therapy.inference.client import InferenceUnavailable
+
+    class _RunsOutAfter(SemanticTestEmbedder):
+        """Embeds `budget` passages in all, then runs out of time."""
+
+        def __init__(self, budget: int) -> None:
+            self.budget = budget
+
+        def embed_documents(self, texts: list[str]) -> list[np.ndarray]:
+            if len(texts) > self.budget:
+                raise InferenceUnavailable("deadline")
+            self.budget -= len(texts)
+            return super().embed_documents(texts)
+
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    for index in range(40):
+        assert model.add_user_statement("pattern", f"Skips lunch on day {index}.")
+    embedder = _RunsOutAfter(budget=32)
+    assembler = ContextAssembler(model, store, embedder=embedder)
+
+    with pytest.raises(InferenceUnavailable):
+        assembler.assemble("lunch", "current")
+    kept = _node_vectors(tmp_path)
+    embedder.budget = 40
+    assembler.assemble("lunch", "current")
+
+    assert kept == 32, "the passages embedded before time ran out were thrown away"
+    assert _node_vectors(tmp_path) == 40
+    assert embedder.budget == 40 - 8, "the next recall embedded more than was left"
+
+
+def _node_vectors(data_dir: Path) -> int:
+    import sqlite3
+
+    with sqlite3.connect(data_dir / "therapy-v2.db") as connection:
+        row = connection.execute(
+            "SELECT COUNT(*) FROM semantic_embeddings WHERE entity_kind = 'node'"
+        ).fetchone()
+    return int(row[0])

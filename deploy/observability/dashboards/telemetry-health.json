@@ -20,6 +20,7 @@
         "x": 0,
         "y": 0
       },
+      "id": 1,
       "targets": [
         {
           "datasource": {
@@ -50,6 +51,7 @@
         "x": 12,
         "y": 0
       },
+      "id": 2,
       "targets": [
         {
           "datasource": {
@@ -80,6 +82,7 @@
         "x": 18,
         "y": 0
       },
+      "id": 3,
       "targets": [
         {
           "datasource": {
@@ -98,6 +101,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
+      "description": "Two instruments in one panel, and they do NOT share a unit: reason=forbidden_attribute counts KEYS removed from spans that still shipped, everything else counts whole SPANS that never shipped. Read the series, never the total. They are unioned with `or` rather than added because their reason values are disjoint, so this is a genuine union with nothing masked. Scope is the dimension that matters: on a vendor scope a forbidden_attribute drop is routine and constant, on therapy.broad it is a leak that nearly happened.",
       "fieldConfig": {
         "defaults": {
           "unit": "ops"
@@ -110,17 +114,18 @@
         "x": 0,
         "y": 8
       },
+      "id": 4,
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(therapy_broad_span_drops_total[5m])) by (reason)",
+          "expr": "sum(rate(therapy_broad_span_attribute_drops_total[5m])) by (scope, reason) or sum(rate(therapy_broad_spans_dropped_total[5m])) by (scope, reason)",
           "refId": "A"
         }
       ],
-      "title": "Broad span drops by reason (routing violations)",
+      "title": "Broad-plane drops by scope and reason",
       "type": "timeseries"
     },
     {
@@ -140,6 +145,7 @@
         "x": 12,
         "y": 8
       },
+      "id": 5,
       "targets": [
         {
           "datasource": {
@@ -170,6 +176,7 @@
         "x": 0,
         "y": 16
       },
+      "id": 6,
       "targets": [
         {
           "datasource": {

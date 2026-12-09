@@ -1,0 +1,41 @@
+{
+  "base": "a7e5eaf0",
+  "verdict": "FAIL",
+  "files": [
+    {
+      "file": "tests/suites/dom/test_capture_review_regressions.py",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 62,
+          "after": 61,
+          "removedOrChanged": 1,
+          "beforeSha256": "f83d2b1abce224d12115769995f71e1f04bb8d1410d99abf530a0b9da4941cce",
+          "missingSha256": [
+            "be468ecc7d7f90d99aec6d4edb4ff27e67317709db8ade7a701cff19745c2a50"
+          ]
+        },
+        "expected": {
+          "before": 27,
+          "after": 26,
+          "removedOrChanged": 1,
+          "beforeSha256": "2ba63e7f2af881c5fec0a0e2aa54308653f3f2a231856390ca86d4e4ea94ef7c",
+          "missingSha256": [
+            "a66b798aef3bfff6c623a13e996c35bb97346500d7d80f9dc11159450d0759dd"
+          ]
+        },
+        "waits": {
+          "before": 30,
+          "after": 30,
+          "removedOrChanged": 0,
+          "beforeSha256": "7ca48c085278e0dc5d59b04e93aaafc42d1d16ac3844eecf9b6c0bb73393a90e",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "7a465fb51fd42b6f23ebd59b9a8e271d5360c7fb7c56f091848f1c37c2b18f83",
+      "afterFileSha256": "845c850a91f41c54aefcbc1e59ed7cffb1bfa02a28555fd3c48ff2af80256e3a"
+    }
+  ]
+}

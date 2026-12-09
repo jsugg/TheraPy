@@ -1,0 +1,205 @@
+{
+  "base": "d10eb03e",
+  "verdict": "FAIL",
+  "files": [
+    {
+      "file": "tests/suites/dom/capture_turn_ledger_r52_replays.js",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 21,
+          "after": 20,
+          "removedOrChanged": 4,
+          "beforeSha256": "94c8673d234f18fd40de632c9923cc396513ac847787a6c729ce7f59b039e620",
+          "missingSha256": [
+            "e25907a729c418368f382c81cc3a9f5bbd13405fd5c4a8f00e61cf98c24088b1",
+            "74b5f8d070d27110bf35454368be7117aab2030b46968d68d1bd084ef954b69d",
+            "2e5b98d66f017ebd2120cb5b09b161fe3f45c5024cddcc41ccfcc731e505df49",
+            "2360a7f1d2bb6e415f3d22f3087742fc632554a51543975e20dbbb7ccfe5e986"
+          ]
+        },
+        "expected": {
+          "before": 2,
+          "after": 2,
+          "removedOrChanged": 0,
+          "beforeSha256": "f6821a321eaed096bf750e879c5fd0b4ca1e14e2cee3e29d2407fc8d8605f98e",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "fdc90f9738e53499d2ae11fbb4ba486cb3046e75bd9cef22a66adb61fe61747c",
+      "afterFileSha256": "4d03cc5b55f00eb7873c1748a0850376c4349dad4a25ae8cd8b607c5f07a0b2d"
+    },
+    {
+      "file": "tests/suites/dom/test_capture_turn_ledger_r52.py",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 8,
+          "after": 11,
+          "removedOrChanged": 0,
+          "beforeSha256": "4c0dfb2968d717275d4fbc39732dc35d34195bc6c4a20e29942b31e6afe1ebd7",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 1,
+          "after": 1,
+          "removedOrChanged": 0,
+          "beforeSha256": "c2f5813f5535f2eb8f01a79de516bc3c43d15f64dcb7fe5129a65028d1f5f21a",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "f9a87e0c1244842dfaf821c356efb68e56974117ef2f173c8e16bae3af97894d",
+      "afterFileSha256": "3cba8e6a074c7542366d544098f18a490840a7cf28307a1dacb1a3aeaaeab2f6"
+    },
+    {
+      "file": "tests/suites/dom/test_capture_turn_ledger_boundaries.py",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 23,
+          "after": 33,
+          "removedOrChanged": 0,
+          "beforeSha256": "0c48117a457da653f0e691bcb30f972ee6c3542fd53c768e2fe734a72cebcd6e",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 15,
+          "after": 17,
+          "removedOrChanged": 1,
+          "beforeSha256": "94350bc47a0c0f7fe57eb7b304434037fbc304fd925a3e4f9b97a6338841f9c6",
+          "missingSha256": [
+            "8d14f6967683335966c5b8c04109b5c5bf04885c8ad24ee3f3510a9707a14fde"
+          ]
+        },
+        "waits": {
+          "before": 1,
+          "after": 1,
+          "removedOrChanged": 0,
+          "beforeSha256": "e443ba34cf60c1d792b998b47605a3e48c3963c666aedc009bfc463dfb3cde9f",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "86b1e373a0f1dd303b3fe434b16c292f6f7247dde56161ab4d86b648b89b8bba",
+      "afterFileSha256": "12cd9074e15da5275bf0e91ffe813ce7670bbf5fdedb6d09cd0e4bdc42dcb20a"
+    },
+    {
+      "file": "tests/suites/dom/test_capture_turn_ledger_silence.py",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 12,
+          "after": 23,
+          "removedOrChanged": 2,
+          "beforeSha256": "5ad5e3a3c99fc38930c283699fab19f845dba46558099f9bca27899022a214c7",
+          "missingSha256": [
+            "d709d613e1667e23aa2aa17adc73de8c2602e5ff169de7ec19562ebf4b764455",
+            "9777ce58ee679c77e836fcb8bb319d906148255c83bdfb0ea8fe75990cab7b99"
+          ]
+        },
+        "expected": {
+          "before": 12,
+          "after": 13,
+          "removedOrChanged": 2,
+          "beforeSha256": "d0240c2bc579f4bbb286c2640cbda5bc9e4f8da73d7a4e13a34db478c290bc7a",
+          "missingSha256": [
+            "83b08827e5d6da6ec1c08d416a77f8c9df22280f9128b102dec6fcff8a15b654",
+            "7a3bda899b8bbc84c827b56ad70e9a8cc971c06a302464710c7044f2fca547e5"
+          ]
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "709f383179da61d6a68018a58a719d88c9ace0637f499ca2a034f5cee45f8ac3",
+      "afterFileSha256": "61e4a1fe8c8b671950e67e3d42ed42cf62c75831db6e8b4463d1650eccb88e94"
+    },
+    {
+      "file": "tests/suites/dom/test_capture_turn_ledger_invariants.py",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 12,
+          "after": 12,
+          "removedOrChanged": 0,
+          "beforeSha256": "b71d0c289df2fd3be52bdd48edf0e0dbd10ac4fa3d6c635c2ded4db16ecb899b",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 1,
+          "after": 1,
+          "removedOrChanged": 0,
+          "beforeSha256": "3b46e5480ed29f273c8f86e8727b56c1eea5eda3a7ab0da7cc6266fbe7becbda",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "0a0adb38bd58130c891554f382e784b2884502b5b8d22ef9494e15d36045bed6",
+      "afterFileSha256": "2d9de53e4285f1084f18dc4a3223e84ae74995afe24f1e1d609f459272f51ae5"
+    },
+    {
+      "file": "tests/suites/dom/capture_turn_ledger_unknown_assignment_cases.js",
+      "newFixtureFile": true,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 0,
+          "after": 7,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "afterFileSha256": "8ea91aedfb5b250cfbe1b9167607ec5c06e7b8ec4346081c1ced6ca27a875b81"
+    }
+  ]
+}

@@ -1,0 +1,359 @@
+{
+  "AR": [
+    {
+      "label": "National mental-health crisis line",
+      "value": "0800-999-0091",
+      "kind": "crisis",
+      "source": "https://www.argentina.gob.ar/salud/hospitalbonaparte/hospital-en-red/dispositivo-0800",
+      "checked": "2026-12-04"
+    },
+    {
+      "label": "Emergency services",
+      "value": "911",
+      "kind": "emergency",
+      "source": "https://www.argentina.gob.ar/tema/emergencias",
+      "checked": "2026-12-04"
+    }
+  ],
+  "AU": [
+    {
+      "label": "Lifeline crisis support",
+      "value": "13 11 14",
+      "kind": "crisis",
+      "source": "https://www.lifeline.org.au/chat",
+      "checked": "2026-12-04"
+    },
+    {
+      "label": "Triple Zero emergency services",
+      "value": "000",
+      "kind": "emergency",
+      "source": "https://www.lifeline.org.au/chat",
+      "checked": "2026-12-04"
+    }
+  ],
+  "BR": [
+    {
+      "label": "CVV crisis support",
+      "value": "188",
+      "kind": "crisis",
+      "source": "https://cvv.org.br/",
+      "checked": "2026-12-04"
+    },
+    {
+      "label": "SAMU emergency ambulance (free, 24/7 where SAMU operates)",
+      "value": "192",
+      "kind": "emergency",
+      "source": "https://www.gov.br/saude/pt-br/composicao/saes/samu-192",
+      "checked": "2026-12-05"
+    }
+  ],
+  "CA": [
+    {
+      "label": "9-8-8 Suicide Crisis Helpline (24/7, toll-free calls, carrier text charges may apply)",
+      "value": "988",
+      "kind": "crisis",
+      "source": "https://988.ca/get-help/what-to-expect",
+      "checked": "2026-12-05"
+    },
+    {
+      "label": "Emergency services (where available)",
+      "value": "911",
+      "kind": "emergency",
+      "source": "https://www.gov.uk/foreign-travel-advice/canada/getting-help#emergency-services-in-canada",
+      "checked": "2026-12-05"
+    }
+  ],
+  "CL": [
+    {
+      "label": "Suicide prevention line (free, 24/7)",
+      "value": "*4141",
+      "kind": "crisis",
+      "source": "https://findahelpline.com/organizations/4141-linea-de-prevencion-del-suicidio-y-saludablemente",
+      "checked": "2026-12-05"
+    },
+    {
+      "label": "Emergency ambulance",
+      "value": "131",
+      "kind": "emergency",
+      "source": "https://www.gov.uk/foreign-travel-advice/chile/getting-help#emergency-services-in-chile",
+      "checked": "2026-12-04"
+    }
+  ],
+  "CO": [
+    {
+      "label": "Línea Nacional 106 mental-health support (24/7)",
+      "value": "106",
+      "kind": "crisis",
+      "source": "https://www.minsalud.gov.co/sites/rid/Lists/BibliotecaDigital/RIDE/VS/PP/ET/directorio-salud-mental-prevencion-suicidio-minsalud.pdf",
+      "checked": "2026-12-05"
+    },
+    {
+      "label": "Police emergency line",
+      "value": "123",
+      "kind": "emergency",
+      "source": "https://www.policia.gov.co/",
+      "checked": "2026-12-05"
+    }
+  ],
+  "DE": [
+    {
+      "label": "TelefonSeelsorge crisis support",
+      "value": "116 123",
+      "kind": "crisis",
+      "source": "https://www.telefonseelsorge.de/",
+      "checked": "2026-12-04"
+    },
+    {
+      "label": "Emergency services",
+      "value": "112",
+      "kind": "emergency",
+      "source": "https://digital-strategy.ec.europa.eu/en/policies/112",
+      "checked": "2026-12-04"
+    }
+  ],
+  "ES": [
+    {
+      "label": "Suicide prevention line",
+      "value": "024",
+      "kind": "crisis",
+      "source": "https://www.sanidad.gob.es/linea024/home.htm",
+      "checked": "2026-12-04"
+    },
+    {
+      "label": "Emergency services",
+      "value": "112",
+      "kind": "emergency",
+      "source": "https://www.sanidad.gob.es/linea024/home.htm",
+      "checked": "2026-12-04"
+    }
+  ],
+  "FR": [
+    {
+      "label": "National suicide prevention line",
+      "value": "3114",
+      "kind": "crisis",
+      "source": "https://3114.fr/",
+      "checked": "2026-12-04"
+    },
+    {
+      "label": "Emergency services",
+      "value": "112",
+      "kind": "emergency",
+      "source": "https://digital-strategy.ec.europa.eu/en/policies/112",
+      "checked": "2026-12-04"
+    }
+  ],
+  "GB": [
+    {
+      "label": "Samaritans crisis support",
+      "value": "116 123",
+      "kind": "crisis",
+      "source": "https://www.samaritans.org/how-we-can-help/contact-samaritan/",
+      "checked": "2026-12-04"
+    },
+    {
+      "label": "Emergency services",
+      "value": "999",
+      "kind": "emergency",
+      "source": "https://www.nhs.uk/nhs-services/urgent-and-emergency-care-services/when-to-call-999/",
+      "checked": "2026-12-04"
+    }
+  ],
+  "IE": [
+    {
+      "label": "Samaritans crisis support",
+      "value": "116 123",
+      "kind": "crisis",
+      "source": "https://www.samaritans.org/samaritans-ireland/",
+      "checked": "2026-12-04"
+    },
+    {
+      "label": "Emergency services",
+      "value": "112",
+      "kind": "emergency",
+      "source": "https://www.gov.uk/foreign-travel-advice/ireland/getting-help#emergency-services-in-ireland",
+      "checked": "2026-12-04"
+    }
+  ],
+  "IN": [
+    {
+      "label": "Tele-MANAS mental-health support",
+      "value": "14416",
+      "kind": "crisis",
+      "source": "https://findahelpline.com/organizations/tele-manas",
+      "checked": "2026-12-04"
+    },
+    {
+      "label": "Emergency services",
+      "value": "112",
+      "kind": "emergency",
+      "source": "https://www.gov.uk/foreign-travel-advice/india/getting-help#emergency-services-in-india",
+      "checked": "2026-12-04"
+    }
+  ],
+  "IT": [
+    {
+      "label": "Telefono Amico Italia crisis support (24/7, carrier landline charges may apply)",
+      "value": "02 2327 2327",
+      "kind": "crisis",
+      "source": "https://www.telefonoamico.it/cosa-facciamo/come-contattarci/",
+      "checked": "2026-12-05"
+    },
+    {
+      "label": "Emergency services",
+      "value": "112",
+      "kind": "emergency",
+      "source": "https://digital-strategy.ec.europa.eu/en/policies/112",
+      "checked": "2026-12-04"
+    }
+  ],
+  "JP": [
+    {
+      "label": "Inochi SOS suicide prevention",
+      "value": "0120-061-338",
+      "kind": "crisis",
+      "source": "https://www.mhlw.go.jp/mamorouyokokoro/soudan/tel/",
+      "checked": "2026-12-04"
+    },
+    {
+      "label": "Emergency ambulance",
+      "value": "119",
+      "kind": "emergency",
+      "source": "https://www.gov.uk/foreign-travel-advice/japan/getting-help#emergency-services-in-japan",
+      "checked": "2026-12-04"
+    }
+  ],
+  "MX": [
+    {
+      "label": "Línea de la Vida crisis support",
+      "value": "800-911-2000",
+      "kind": "crisis",
+      "source": "https://www.gob.mx/lineadelavida",
+      "checked": "2026-12-04"
+    },
+    {
+      "label": "Emergency services",
+      "value": "911",
+      "kind": "emergency",
+      "source": "https://www.gob.mx/911",
+      "checked": "2026-12-04"
+    }
+  ],
+  "NL": [
+    {
+      "label": "113 Zelfmoordpreventie suicide prevention",
+      "value": "113",
+      "kind": "crisis",
+      "source": "https://www.113.nl/",
+      "checked": "2026-12-04"
+    },
+    {
+      "label": "Emergency services",
+      "value": "112",
+      "kind": "emergency",
+      "source": "https://digital-strategy.ec.europa.eu/en/policies/112",
+      "checked": "2026-12-04"
+    }
+  ],
+  "NZ": [
+    {
+      "label": "TAUTOKO suicide crisis helpline (free, daily with reduced hours)",
+      "value": "0508 828 865",
+      "kind": "crisis",
+      "source": "https://www.lifeline.org.nz/services/suicide-crisis-helpline",
+      "checked": "2026-12-05"
+    },
+    {
+      "label": "Emotional support (free, call or text, 24/7)",
+      "value": "1737",
+      "kind": "crisis",
+      "source": "https://1737.org.nz/",
+      "checked": "2026-12-05"
+    },
+    {
+      "label": "Emergency services (free)",
+      "value": "111",
+      "kind": "emergency",
+      "source": "https://www.police.govt.nz/call-111",
+      "checked": "2026-12-05"
+    }
+  ],
+  "PE": [
+    {
+      "label": "Mental-health support (option 5, free, 24/7)",
+      "value": "113",
+      "kind": "crisis",
+      "source": "https://www.gob.pe/555-recibir-informacion-y-orientacion-en-salud-linea-113-salud",
+      "checked": "2026-12-05"
+    },
+    {
+      "label": "SAMU ambulance (Lima and participating regions)",
+      "value": "106",
+      "kind": "emergency",
+      "source": "https://www.gob.pe/547-telefonos-de-emergencia",
+      "checked": "2026-12-04"
+    },
+    {
+      "label": "Fire and rescue emergencies",
+      "value": "116",
+      "kind": "emergency",
+      "source": "https://www.gob.pe/547-telefonos-de-emergencia",
+      "checked": "2026-12-04"
+    }
+  ],
+  "PT": [
+    {
+      "label": "National suicide prevention and psychological support",
+      "value": "1411",
+      "kind": "crisis",
+      "source": "https://www.spms.min-saude.pt/2025/09/lancamento-da-linha-nacional-de-prevencao-do-suicidio-e-apoio-psicologico-1411/",
+      "checked": "2026-12-04"
+    },
+    {
+      "label": "Emergency services",
+      "value": "112",
+      "kind": "emergency",
+      "source": "https://digital-strategy.ec.europa.eu/en/policies/112",
+      "checked": "2026-12-04"
+    }
+  ],
+  "US": [
+    {
+      "label": "Suicide & Crisis Lifeline",
+      "value": "988",
+      "kind": "crisis",
+      "source": "https://www.nimh.nih.gov/health/find-help",
+      "checked": "2026-12-04"
+    },
+    {
+      "label": "Emergency services",
+      "value": "911",
+      "kind": "emergency",
+      "source": "https://www.nimh.nih.gov/health/find-help",
+      "checked": "2026-12-04"
+    }
+  ],
+  "UY": [
+    {
+      "label": "Suicide prevention line",
+      "value": "0800 0767",
+      "kind": "crisis",
+      "source": "https://www.gub.uy/ministerio-salud-publica/salud-mental",
+      "checked": "2026-12-04"
+    },
+    {
+      "label": "Suicide prevention short code",
+      "value": "*0767",
+      "kind": "crisis",
+      "source": "https://www.gub.uy/ministerio-salud-publica/salud-mental",
+      "checked": "2026-12-04"
+    },
+    {
+      "label": "Emergency services",
+      "value": "911",
+      "kind": "emergency",
+      "source": "https://www.gov.uk/foreign-travel-advice/uruguay/getting-help#emergency-services-in-uruguay",
+      "checked": "2026-12-04"
+    }
+  ]
+}

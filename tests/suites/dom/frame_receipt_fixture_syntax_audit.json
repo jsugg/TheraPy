@@ -1,0 +1,361 @@
+{
+  "base": "671b32a6",
+  "verdict": "FAIL",
+  "files": [
+    {
+      "file": "tests/suites/dom/capture_frame_clock_legacy.js",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 16,
+          "after": 16,
+          "removedOrChanged": 1,
+          "beforeSha256": "fd2aa1c52623603fd9d57e43308b35d40041ae0dee01301a00080de90afb617c",
+          "missingSha256": [
+            "738be40c26a6da4bfaf437c36ac072c1fb5459166524ff39ef0e76bfdbb09d1e"
+          ]
+        },
+        "expected": {
+          "before": 1,
+          "after": 1,
+          "removedOrChanged": 0,
+          "beforeSha256": "88ce8d982e8c2313afe3ab883a1f6422e9f4bc188cebe251775500c07bc523ed",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "b748874613dd75a6fcfd0eb3894527d68de382b7e5ae04be44d289956be0ca3b",
+      "afterFileSha256": "5ab220700f56e761c1363a7236455446062b6baf1dd239d0759919b060538364"
+    },
+    {
+      "file": "tests/suites/dom/capture_frame_clock_input.mjs",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 14,
+          "after": 14,
+          "removedOrChanged": 0,
+          "beforeSha256": "e950f33112d6c8d9e3d6c1305ab6a30d07ebd435e1d9a6f2a1f413001e8803cf",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "1eba8455c1baaf065365c50137d9ce3063817857c05d4614a1c851f9113fb4da",
+      "afterFileSha256": "85bc0d4e47c6b8cb2ed0714957bf6840994380be4e9e8fdf2437aef329f5d03a"
+    },
+    {
+      "file": "tests/suites/dom/capture_frame_clock_epoch_oracles.mjs",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 18,
+          "after": 18,
+          "removedOrChanged": 0,
+          "beforeSha256": "4b6a4895e9639821cdf89223db60923b112188a08f188e65e30e7b035c28ad9b",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "32a8c55c397c2545d688205b7baaf0cd799ba7baae08e7765250efbdebadc0af",
+      "afterFileSha256": "7b4a5fd7a90ee96dc73cf74b3141ba2451e1a080dc01ac92708b67b82c3bb840"
+    },
+    {
+      "file": "tests/suites/dom/capture_frame_clock_width_oracles.mjs",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 4,
+          "after": 4,
+          "removedOrChanged": 0,
+          "beforeSha256": "b5b911760db21fb95c6183a8fa29c8f0a4829b2e50c79bdd187ffe29cde6f431",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "02f9a6871a199189c95712317e29276ce5f9724caa1b4c03e3742293639d8499",
+      "afterFileSha256": "cbdf91d46e00479fe0979734888123f011e7a11238a4730efaf40f31c3e54744"
+    },
+    {
+      "file": "tests/suites/dom/capture_frame_fixture_input.js",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "2c37d51c90adb5ca2e6032b5ea34a5732a90259c41157fe71071babc640011d4",
+      "afterFileSha256": "e17b825569f75914d5b55f6bd0b044c5aa0191796afad0b2f8036c7a9ee1c5a6"
+    },
+    {
+      "file": "tests/suites/dom/capture_frame_fixture_input_audit.mjs",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 12,
+          "after": 18,
+          "removedOrChanged": 0,
+          "beforeSha256": "56ce95235430f5580b82176f0ecbc5e5dd0a9417bce07cc15fd1725b40e54b3f",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "a6b156cf26a219649e9a5f2839d0151004b55d37c794ae5f675809ec7af96ad0",
+      "afterFileSha256": "3806e9f322a94e69761d03325089ead2e5ee0cabd5b9ccc46e13a0f1d798f91e"
+    },
+    {
+      "file": "tests/suites/dom/capture_frame_clock_guard.py",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "20b05392d4274ece2abcad6bd976e7c8e053f942e11906266d23e1607384b341",
+      "afterFileSha256": "837cf86df7cddfe58b2469df0d0b507c78980c61003ed69e11e8bbfa2c9e7039"
+    },
+    {
+      "file": "tests/suites/dom/test_v62_frame_clock_mapping.py",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 3,
+          "after": 3,
+          "removedOrChanged": 0,
+          "beforeSha256": "1c24b5a19262e1fbb21733d4b1a4a586bb1eff708128db1ce0c0c541619fac49",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 3,
+          "after": 3,
+          "removedOrChanged": 0,
+          "beforeSha256": "70426df86fed7c157eeeb24a65bea6e09742b543bb5990ba44662d2011db07f2",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "cd65ea1c39930f79cb77a6e4e2a143825fc9ca15ca3c8ff8ba6d9913829fc82e",
+      "afterFileSha256": "7e7e54298eb0756326363edd9f01260bb0df14fa40f253c3ee16f73013c32b8c"
+    },
+    {
+      "file": "tests/suites/dom/capture_frame_clock_mapping.mjs",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 39,
+          "after": 40,
+          "removedOrChanged": 0,
+          "beforeSha256": "6e3dcca96deef2b7aa8013dcc252e636883477623a510169c68b69a686acc3a5",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "21f39e924a8c396b9bdae43056f6ccfea1153fb8328e9d731ed89a26acf95471",
+      "afterFileSha256": "4f4289b13e5398cff644736a00cbefa435e03d5757b5b7f7be7c12b030b63ab0"
+    },
+    {
+      "file": "tests/suites/dom/capture_frame_clock_receipts.mjs",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 14,
+          "after": 17,
+          "removedOrChanged": 0,
+          "beforeSha256": "e2a9376d5723886f6030be945c573d9e07422830d1b7ea8de690167dc52c74c2",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "6aa3a54902dd4ec36ee14957f47c455bff2545fd27039f959f19272de02bd794",
+      "afterFileSha256": "ac416e9d696d647487d274240186f65cc8800580dd84c5c65c72d3090f302a7e"
+    },
+    {
+      "file": "tests/suites/dom/capture_turn_ledger_r52_timed_park_trace.js",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 2,
+          "after": 2,
+          "removedOrChanged": 0,
+          "beforeSha256": "66e9905a127c555a2214bf735644c613f53b409cbcdab0a98934d621286af811",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "d5de90ea958e241d1346ed358df4497a64bee13052248f883d1b7843a866843e",
+      "afterFileSha256": "b0051530f8aff27a6c49988a5f3c10e5cfe5fc2885bc9559bd88379231f43620"
+    }
+  ],
+  "approvedChanges": [
+    {
+      "file": "tests/suites/dom/capture_frame_clock_legacy.js",
+      "kind": "assertions",
+      "count": 1,
+      "authority": "LEAD ruling on causal receipt input audit, 2026-11-30",
+      "old": "truth < frameLow || truth > frameHigh || frameHigh-frameLow > 128",
+      "new": "truth < frameLow || truth > frameHigh || truth-frameLow > 128 || frameHigh !== physicalReceiptFrame || widthFrames !== frameHigh-frameLow"
+    }
+  ],
+  "unapprovedChanges": 0,
+  "reviewVerdict": "ONLY_APPROVED_PREDICATE_CHANGED"
+}

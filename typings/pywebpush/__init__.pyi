@@ -3,7 +3,6 @@ from collections.abc import Mapping
 class WebPushResponse:
     status_code: int
 
-
 def webpush(
     *,
     subscription_info: Mapping[str, object],

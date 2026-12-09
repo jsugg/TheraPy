@@ -1,0 +1,483 @@
+/* One audio train per peer and one acceptance frontier per conversation. */
+import {CAPTURE_RATE} from "./capture-pcm.js";
+
+const CHUNK_SAMPLES = 6000;
+const MAX_CHANNEL_BUFFER = 4 * 1024 * 1024;
+const MAX_UNRESOLVED = 16;
+const MAX_SAMPLES = CAPTURE_RATE * 600;
+const MAX_AUTO_REPLAYS = 8;
+const REPLAY_AGE_MS = 24 * 60 * 60 * 1000;
+
+function validIntent(intent) {
+  return typeof intent?.id === "string" && typeof intent.owner === "string"
+    && typeof intent.session === "string" && Boolean(intent.session)
+    && typeof intent.digest === "string" && intent.digest.length > 0
+    && intent.rate === CAPTURE_RATE && intent.pcm instanceof Int16Array
+    && intent.pcm.length > 0 && intent.pcm.length <= MAX_SAMPLES;
+}
+
+function samePayload(a, b) {
+  return a.id === b.id && a.session === b.session && a.owner === b.owner && a.digest === b.digest
+    && a.pcm.length === b.pcm.length && a.pcm.every((value, index) => value === b.pcm[index]);
+}
+
+function frame(row, phase, seq, pcm = null) {
+  const message = {type: "audio_turn", phase, turn_id: row.id, rate: CAPTURE_RATE, seq};
+  if (phase === "begin" && row.session) message.session_id = row.session;
+  // Whether the recording is still going on as its begin goes out: a finished one does not
+  // interrupt the reply the server is speaking.
+  if (phase === "begin") message.live = !(row.finished || row.intent);
+  if (pcm) {
+    const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+    let binary = "";
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    message.pcm = btoa(binary);
+  }
+  return message;
+}
+
+function record({id, owner, session, ordinal, live = false}) {
+  return {id, owner, session: session ?? null, ordinal, live, intent: null,
+    attempts: new Map(), attempted: false, replay: false, settled: false, finished: false};
+}
+
+export class OrderedDispatch {
+  #rows = new Map();
+  #settled = new Set();
+  #conflicts = new Set();
+  #peer = null;
+  #slot = null;
+  #expiredClosures = new Map();
+  #joined = false;
+  #automatic = true;
+  #ordinal = 0;
+  #onState;
+  #onBackpressure;
+
+  constructor({onState = () => {}, onBackpressure = () => {}} = {}) {
+    this.#onState = onState;
+    this.#onBackpressure = onBackpressure;
+  }
+
+  fenceAutomatic() { this.#automatic = false; }
+
+  join({v62, legacy}) {
+    if (!Array.isArray(v62) || !Array.isArray(legacy)) return false;
+    for (const intent of [...v62, ...legacy]) {
+      if (!validIntent(intent) || !Number.isSafeInteger(intent.ordinal) || intent.ordinal <= 0) {
+        if (!intent?.session) return false;
+        this.#conflicts.add(intent.session);
+        continue;
+      }
+      if (this.#settled.has(intent.id)) continue;
+      const current = this.#rows.get(intent.id);
+      if (current?.owner !== undefined && (current.owner !== intent.owner
+        || (current.session && current.session !== intent.session)
+        || (current.intent && (!samePayload(current.intent, intent) || current.ordinal !== intent.ordinal)))) {
+        if (current.session) this.#conflicts.add(current.session);
+        this.#conflicts.add(intent.session);
+        this.#onState({type: "join-conflict", id: intent.id, session: intent.session});
+        continue;
+      }
+      if (current?.intent) continue;
+      const row = record(intent);
+      row.intent = {...intent, pcm: intent.pcm.slice()};
+      row.attempted = intent.attempted !== false;
+      row.failed = intent.failed === true;
+      row.recovered = true;
+      row.replay = row.attempted && !intent.explicit && !intent.manualOnly;
+      this.#rows.set(row.id, row);
+      this.#ordinal = Math.max(this.#ordinal, row.ordinal);
+    }
+    for (const row of this.#rows.values()) if (!row.ordinal) row.ordinal = ++this.#ordinal;
+    this.#joined = true;
+    this.#limitAutomaticReplay(true);
+    this.pump();
+    return true;
+  }
+
+  reserve({id, owner, session, live = true}) {
+    if (this.#settled.has(id) || this.#rows.has(id) || this.#rows.size >= MAX_UNRESOLVED) return false;
+    const ordinal = this.#joined ? ++this.#ordinal : 0;
+    this.#rows.set(id, record({id, owner, session, ordinal, live}));
+    this.pump();
+    return true;
+  }
+
+  reserveLegacy({id, owner, session}) {
+    const current = this.#rows.get(id);
+    if (current) return current.legacy === true;
+    if (!this.reserve({id, owner, session, live: false})) return false;
+    this.#rows.get(id).legacy = true;
+    return true;
+  }
+
+  sendLegacy(message, lease) {
+    const row = this.#rows.get(message.turn_id);
+    if (!row?.legacy || !this.#joined || lease !== this.#peer?.lease || !this.#eligible(row)) return false;
+    const slot = this.#slot;
+    if (message.phase === "begin") {
+      if (!this.#automatic || slot || !this.#canStartPcm(row)) return false;
+      if (!this.#send(message, lease)) return false;
+      this.#slot = {row, lease, phase: "legacy", seq: 1, hasPcm: false};
+      return true;
+    }
+    if (slot?.phase !== "legacy" || slot.row !== row || slot.seq !== message.seq) return false;
+    if (!this.#send(message, lease)) return false;
+    slot.seq++;
+    if (message.phase === "chunk") slot.hasPcm = true;
+    if (message.phase === "end") {
+      this.#slot = null;
+      if (slot.hasPcm) row.attempts.set(lease, {ended: true});
+      else this.#rows.delete(row.id);
+      this.pump();
+    }
+    return true;
+  }
+
+  settleLegacy(id) {
+    if (!this.#rows.get(id)?.legacy || this.#slot?.row.id === id) return false;
+    this.#rows.delete(id);
+    this.#settled.add(id);
+    this.pump();
+    return true;
+  }
+
+  abandonLegacy(id) {
+    const row = this.#rows.get(id);
+    if (!row?.legacy || row.attempts.size) return false;
+    const slot = this.#slot;
+    if (slot?.row === row) {
+      if (slot.phase !== "legacy" || slot.hasPcm) return false;
+      slot.phase = "metadata";
+    }
+    this.#rows.delete(id);
+    row.settled = true;
+    this.pump();
+    return true;
+  }
+
+  bind(owner, session) {
+    if (typeof session !== "string" || !session) return 0;
+    // A new conversation is named by its channel after the peer was set: the peer carries it now.
+    if (this.#peer && this.#peer.session === null && this.#peer.owner === owner) {
+      this.#peer = {...this.#peer, session};
+    }
+    let bound = 0;
+    for (const row of this.#rows.values()) {
+      if (row.owner === owner && row.session === null) {
+        row.session = session;
+        bound++;
+      }
+    }
+    this.pump();
+    return bound;
+  }
+
+  ordinal(id) { return this.#rows.get(id)?.ordinal ?? 0; }
+
+  admit(id) {
+    const row = this.#rows.get(id);
+    if (!row || row.intent) return false;
+    row.live = true;
+    this.pump();
+    return true;
+  }
+
+  disarm(id) {
+    const row = this.#rows.get(id);
+    if (row) row.live = false;
+  }
+
+  released(id) {
+    const row = this.#rows.get(id);
+    if (row) row.finished = true;
+  }
+
+  setPeer(peer) {
+    const sameLease = this.#peer && peer && this.#peer.lease === peer.lease;
+    if (sameLease && (this.#peer.channel !== peer.channel || (this.#peer.session && this.#peer.session !== peer.session))) {
+      throw new Error("audio peer lease changed routes");
+    }
+    if (!sameLease) {
+      this.#slot = null;
+      this.#expiredClosures.clear();
+      for (const row of this.#rows.values()) {
+        if (!row.legacy && row.attempts.size && !row.intent?.manualOnly
+          && (this.#automatic || row.intent?.explicit)) row.replay = true;
+      }
+    }
+    this.#peer = peer;
+    this.pump();
+  }
+
+  // The page calls this from its input-revision check. True means nonempty PCM
+  // reached the channel in this task and the chosen payload is now immutable.
+  publish(intent) {
+    if (!validIntent(intent) || !this.#joined || (!this.#automatic && !intent.explicit)) return false;
+    const row = this.#rows.get(intent.id);
+    if (!row || row.intent || row.owner !== intent.owner || row.session !== intent.session
+      || !this.#canStartPcm(row)) return false;
+    if (this.#slot && (this.#slot.row !== row || this.#slot.phase !== "metadata")) return false;
+    const pinned = {...intent, ordinal: row.ordinal, pcm: intent.pcm.slice()};
+    row.finished = true;
+    if (!this.#slot && !this.#open(row)) return false;
+    if (!this.#startPcm(this.#slot, pinned)) return false;
+    this.pump();
+    return true;
+  }
+
+  retry(id, manual = false) {
+    const row = this.#rows.get(id);
+    if (!row?.intent || (!manual && (row.intent.manualOnly || row.failed))
+      || (!this.#automatic && !row.intent.explicit && !manual)
+      || this.#slot?.row === row && this.#slot.phase === "pcm") return false;
+    if (manual && row.failed) {
+      row.failed = false;
+      this.#onState({type: "publication-retrying", id, session: row.session, memoryOnly: row.intent.memoryOnly});
+    }
+    row.manualRequested = manual;
+    row.replay = true;
+    this.pump();
+    return true;
+  }
+
+  resumeExplicit(intent) {
+    const row = this.#rows.get(intent.id);
+    if (!row?.intent?.explicit || !intent.explicit || !samePayload(row.intent, intent)) return false;
+    return this.retry(row.id, true);
+  }
+
+  // The page let go of a held turn that has sent no audio (its capture was parked): the opening is
+  // closed now, while the channel can still carry the end, and the turn does not reopen.
+  closeOpening(id) {
+    const slot = this.#slot;
+    if (slot?.row.id !== id || slot.phase !== "metadata") return false;
+    slot.row.live = false;
+    if (!this.#send(frame(slot.row, "end", 1), slot.lease)) return false;
+    slot.phase = "awaiting-empty";
+    return true;
+  }
+
+  expire(id) {
+    const row = this.#rows.get(id);
+    if (!row?.intent || row.failed) return false;
+    row.failed = true;
+    row.replay = false;
+    row.manualRequested = false;
+    const slot = this.#slot;
+    if (slot?.phase === "awaiting-empty" && slot.waitedFor === id) {
+      this.#expiredClosures.set(slot.row.id, slot.lease);
+      this.#slot = null;
+    }
+    this.#onState({type: "publication-failed", id, session: row.session, memoryOnly: row.intent.memoryOnly});
+    this.pump();
+    return true;
+  }
+
+  discard(id, session) {
+    const row = this.#rows.get(id);
+    if (!row || row.session !== session) return false;
+    if (this.#slot?.row === row && this.#slot.phase === "pcm") return false;
+    this.#settle(row, "omitted");
+    return true;
+  }
+
+  blockedByPrior({id}) {
+    const row = this.#rows.get(id);
+    const active = this.#slot?.row;
+    return Boolean(row && (this.#hasPrior(row) || active?.ordinal < row.ordinal));
+  }
+
+  // This path is for a ledger disposition with positively no published PCM.
+  omit(id, {unattemptedExplicit = false} = {}) {
+    const row = this.#rows.get(id);
+    if (!row || row.intent && !(unattemptedExplicit && row.intent.explicit && !row.attempted)) return false;
+    row.intent = null;
+    this.#settle(row);
+    return true;
+  }
+
+  ack(reply, lease) {
+    const slot = this.#slot;
+    if (reply?.type !== "audio_turn_ack") return false;
+    if (reply.status === "rejected" && reply.reason === "empty" && this.#expiredClosures.get(reply.turn_id) === lease) {
+      this.#expiredClosures.delete(reply.turn_id);
+      return true;
+    }
+    if (slot?.phase === "awaiting-empty" && slot.lease === lease && slot.row.id === reply.turn_id
+      && reply.status === "rejected" && reply.reason === "empty") {
+      this.#slot = null;
+      this.pump();
+      return true;
+    }
+    const row = this.#rows.get(reply.turn_id);
+    if (row?.legacy) return false;
+    if (!row) return false;
+    const ended = row.attempts.get(lease)?.ended;
+    if (ended && reply.status === "rejected" && lease === this.#peer?.lease
+      && (!reply.session_id || reply.session_id === row.session)
+      && ![...row.attempts].some(([otherLease, attempt]) => otherLease !== lease && attempt.ended)) {
+      this.#settle(row, "rejected", reply.reason, reply.quiet === true);
+      return true;
+    }
+    const restoredAttempt = row.recovered && row.attempted && lease === this.#peer?.lease
+      && row.session === this.#peer?.session;
+    if (!(ended || restoredAttempt) || reply.status !== "accepted" || reply.acceptance !== "durable_audio"
+      || reply.session_id !== row.session) return false;
+    this.#settle(row);
+    return true;
+  }
+
+  // The caller only supplies an intake from authenticated session history.
+  intake(session, id) {
+    const row = this.#rows.get(id);
+    // The page can die after the first send and before persisting the attempt bit.
+    if (!row?.intent || row.session !== session) return false;
+    this.#settle(row);
+    return true;
+  }
+
+  pendingEndIds(lease) {
+    return this.#ordered().filter(row => row.attempts.get(lease)?.ended).map(row => row.id);
+  }
+
+  #settle(row, type = row.intent ? "accepted" : "omitted", reason, quiet = false) {
+    row.settled = true;
+    this.#rows.delete(row.id);
+    this.#settled.add(row.id);
+    this.#onState({type, id: row.id, session: row.session, digest: row.intent?.digest, reason, quiet,
+      memoryOnly: row.intent?.memoryOnly});
+    this.pump();
+  }
+
+  #ordered() { return [...this.#rows.values()].sort((a, b) => a.ordinal - b.ordinal); }
+
+  #eligible(row) {
+    if (!this.#peer || (row.session && this.#conflicts.has(row.session))) return false;
+    return row.session ? row.session === this.#peer.session : row.owner === this.#peer.owner;
+  }
+
+  #canStartPcm(row) {
+    return Boolean(row.session && this.#eligible(row) && !this.#hasPrior(row));
+  }
+
+  #hasPrior(row) {
+    return [...this.#rows.values()].some(prior => prior.ordinal < row.ordinal && !prior.failed
+      && !(row.legacy && prior.legacy)
+      && (prior.session === row.session || prior.session === null && prior.owner === row.owner));
+  }
+
+  #limitAutomaticReplay(restoring = false) {
+    const attempted = this.#ordered().filter(row => row.attempted && row.intent && !row.intent.explicit);
+    const auto = attempted.filter(row => !row.intent.manualOnly);
+    const cutoff = Date.now() - REPLAY_AGE_MS;
+    const retained = new Set(auto.filter(row => !(row.intent.createdAt < cutoff)).slice(-MAX_AUTO_REPLAYS));
+    const demoted = auto.filter(row => !retained.has(row));
+    for (const row of demoted) {
+      row.intent.manualOnly = true;
+      row.replay = false;
+      row.failed = true;
+    }
+    for (const row of restoring ? attempted.filter(row => row.intent.manualOnly) : demoted) {
+      row.failed = true;
+      const {id, owner, session, createdAt, memoryOnly} = row.intent;
+      this.#onState({type: "publication-manual", id, owner, session, createdAt, memoryOnly});
+    }
+  }
+
+  #send(message, lease) {
+    const peer = this.#peer;
+    if (!peer || peer.lease !== lease || peer.channel.readyState !== "open") return false;
+    if ((peer.channel.bufferedAmount || 0) > MAX_CHANNEL_BUFFER) {
+      this.#onBackpressure();
+      return false;
+    }
+    try {
+      peer.channel.send(JSON.stringify(message));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  #open(row) {
+    // Every voice turn names its conversation: a turn recorded before the channel named it waits.
+    if (!row.session) return false;
+    const lease = this.#peer.lease;
+    if (!this.#send(frame(row, "begin", 0), lease)) return false;
+    this.#slot = {row, lease, phase: "metadata", offset: 0, seq: 1};
+    return true;
+  }
+
+  #startPcm(slot, pinned) {
+    const end = Math.min(CHUNK_SAMPLES, pinned.pcm.length);
+    if (!this.#send(frame(slot.row, "chunk", 1, pinned.pcm.subarray(0, end)), slot.lease)) return false;
+    slot.offset = end;
+    slot.seq = 2;
+    slot.phase = "pcm";
+    slot.row.intent ??= pinned;
+    slot.row.replay = false;
+    slot.row.manualRequested = false;
+    if (!slot.row.attempts.has(slot.lease)) slot.row.attempts.set(slot.lease, {ended: false});
+    if (!slot.row.attempted) {
+      slot.row.attempted = true;
+      this.#onState({type: "attempted", id: pinned.id, session: pinned.session,
+        ordinal: pinned.ordinal, revision: pinned.revision, digest: pinned.digest, memoryOnly: pinned.memoryOnly});
+    }
+    return true;
+  }
+
+  #append(slot) {
+    const {row, lease, seq, offset} = slot;
+    const pcm = row.intent.pcm;
+    if (offset < pcm.length) {
+      const end = Math.min(offset + CHUNK_SAMPLES, pcm.length);
+      if (!this.#send(frame(row, "chunk", seq, pcm.subarray(offset, end)), lease)) return false;
+      slot.offset = end;
+      slot.seq++;
+    } else {
+      if (!this.#send(frame(row, "end", seq), lease)) return false;
+      row.attempts.get(lease).ended = true;
+      this.#slot = null;
+      this.#onState({type: "completed-end", id: row.id, session: row.session, lease});
+    }
+    return true;
+  }
+
+  pump() {
+    if (!this.#joined) return;
+    this.#limitAutomaticReplay();
+    if (!this.#peer) return;
+    for (;;) {
+      const rows = this.#ordered();
+      const replay = rows.find(row => row.replay && (this.#automatic || row.intent?.explicit || row.manualRequested)
+        && this.#canStartPcm(row));
+      const slot = this.#slot;
+      if (slot?.phase === "awaiting-empty" || slot?.phase === "legacy") return;
+      if (slot?.phase === "pcm") {
+        if (!this.#append(slot)) return;
+        continue;
+      }
+      if (slot) {
+        if (slot.row.settled || replay && replay !== slot.row) {
+          if (this.#send(frame(slot.row, "end", 1), slot.lease)) {
+            slot.phase = "awaiting-empty";
+            slot.waitedFor = replay?.id;
+          }
+          return;
+        }
+        if (replay === slot.row && this.#startPcm(slot, replay.intent)) continue;
+        return;
+      }
+      if (replay) {
+        if (!this.#open(replay)) return;
+        continue;
+      }
+      const next = rows.find(row => !row.intent && this.#eligible(row)
+        && (!row.legacy || !row.attempts.size));
+      if (this.#automatic && next?.live) this.#open(next);
+      return;
+    }
+  }
+}

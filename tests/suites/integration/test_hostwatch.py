@@ -13,7 +13,7 @@ import pytest
 
 import scripts.hostwatch as hostwatch_module
 from scripts.hostwatch import StackWatch, notify_macos, probe, run, write_state
-from tests.type_contracts import FreePort, WaitUntil
+from tests.utils.type_contracts import FreePort, WaitUntil
 
 
 class _HostwatchArguments(Protocol):
@@ -32,6 +32,7 @@ class _RecordBuilder(Protocol):
     def __call__(
         self, *, scenario: str, duration_s: float, result: str
     ) -> dict[str, object]: ...
+
 
 ALLOWED_LOG_FIELDS = frozenset(
     {
@@ -138,8 +139,7 @@ def test_run_returns_false_for_timeout_promptly() -> None:
     start = time.monotonic()
 
     assert (
-        run([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.1)
-        is False
+        run([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.1) is False
     )
 
     assert time.monotonic() - start < 3.0
@@ -375,10 +375,10 @@ def test_hostwatch_notify_cli_accepts_only_none_or_macos() -> None:
 @pytest.mark.parametrize(
     ("module_name", "scenario"),
     [
-        ("scripts.verify_relay_connectivity", "relay-only"),
-        ("scripts.verify_voice_text_loop", "voice-text-loop"),
-        ("scripts.verify_memory_continuity", "memory-continuity"),
-        ("scripts.verify_longitudinal_loop", "longitudinal-loop"),
+        ("tests.scripts.verify_relay_connectivity", "relay-only"),
+        ("tests.scripts.verify_voice_text_loop", "voice-text-loop"),
+        ("tests.scripts.verify_memory_continuity", "memory-continuity"),
+        ("tests.scripts.verify_longitudinal_loop", "longitudinal-loop"),
     ],
 )
 def test_verification_script_record_builder(

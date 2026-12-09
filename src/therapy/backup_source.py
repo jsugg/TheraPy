@@ -32,7 +32,7 @@ class SourceError(RuntimeError):
 def check_source_budget(root: Path) -> None:
     if shutil.disk_usage(root).free < SOURCE_RESERVE:
         raise SourceError("live data filesystem is below the free-space reserve")
-    paths = [root / "therapy.db", root / "therapy.db-wal"]
+    paths = [root / "therapy-v2.db", root / "therapy-v2.db-wal"]
     paths += [
         p
         for name in ("audio", "research/sources")
@@ -190,7 +190,7 @@ def read_into_memory(
 class _ExportReader(DataSovereignty):
     def __init__(self, data_dir: Path, connection: sqlite3.Connection) -> None:
         self.data_dir = data_dir
-        self.db_path = data_dir / "therapy.db"
+        self.db_path = data_dir / "therapy-v2.db"
         self._snapshot = connection
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA query_only=ON")
@@ -206,7 +206,7 @@ class _ExportReader(DataSovereignty):
 def reader_export(root: Path) -> bytes:
     check_source_budget(root)
     generation = (root.stat().st_dev, root.stat().st_ino)
-    with closing(snapshot(root / "therapy.db")) as database:
+    with closing(snapshot(root / "therapy-v2.db")) as database:
         version = database.execute(
             "SELECT version FROM schema_migrations WHERE component=?",
             (SCHEMA_COMPONENT,),

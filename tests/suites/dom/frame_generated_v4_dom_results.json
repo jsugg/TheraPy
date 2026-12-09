@@ -1,0 +1,512 @@
+{
+  "product": "e266aa13",
+  "productTurnLedgerSha256": "61c205d902d7280279b12ff41d7039ef4a72d22b6fdd0969672e0de28a7f4226",
+  "browserHead": "ae8c88dc",
+  "machine": "reference-host",
+  "copiedFrom": "cfb57d09",
+  "hashes": {
+    "capture_turn_ledger_v4_dom_suite.js": "c3d75c9a4947e0440a4933a63ee30a5d9b404474fec02d939c636e4005811e61",
+    "capture_turn_ledger_v4_dom_oracle.js": "53c83411458d1f1dd16ca879acd946bd0857bcb225bf3d3f405595b73e68904a"
+  },
+  "runs": {
+    "default": [
+      {
+        "id": "tests/suites/dom/test_capture_turn_ledger_invariants.py::test_v4_dom_oracle_copies_match_the_accepted_gate",
+        "status": "passed"
+      },
+      {
+        "id": "tests/suites/dom/test_capture_turn_ledger_invariants.py::test_generated_schedules_keep_every_invariant[3]",
+        "status": "passed"
+      },
+      {
+        "id": "tests/suites/dom/test_capture_turn_ledger_invariants.py::test_generated_schedules_keep_every_invariant[1]",
+        "status": "passed"
+      },
+      {
+        "id": "tests/suites/dom/test_capture_turn_ledger_invariants.py::test_discarding_cards_releases_their_turns",
+        "status": "passed"
+      },
+      {
+        "id": "tests/suites/dom/test_capture_turn_ledger_invariants.py::test_each_reviewer_finding_keeps_its_invariant",
+        "status": "passed"
+      },
+      {
+        "id": "tests/suites/dom/test_capture_review_regressions.py::test_closure_keyboard_hold_carries_keydown_time",
+        "status": "passed"
+      },
+      {
+        "id": "tests/suites/dom/test_capture_review_regressions.py::test_review_deferred_hold_uses_the_press_clock[pointer-arm]",
+        "status": "passed"
+      },
+      {
+        "id": "tests/suites/dom/test_capture_review_regressions.py::test_review_deferred_hold_uses_the_press_clock[direct]",
+        "status": "passed"
+      },
+      {
+        "id": "tests/suites/dom/test_capture_turn_ledger_invariants.py::test_generated_schedules_keep_every_invariant[2]",
+        "status": "passed"
+      },
+      {
+        "id": "tests/suites/dom/test_capture_turn_ledger_invariants.py::test_successor_exits_deadlines_and_receipts_keep_every_invariant",
+        "status": "passed"
+      }
+    ],
+    "worklet": [
+      {
+        "id": "tests/suites/dom/test_capture_turn_ledger_invariants.py::test_v4_dom_oracle_copies_match_the_accepted_gate",
+        "status": "passed"
+      },
+      {
+        "id": "tests/suites/dom/test_capture_turn_ledger_invariants.py::test_generated_schedules_keep_every_invariant[1]",
+        "status": "passed"
+      },
+      {
+        "id": "tests/suites/dom/test_capture_turn_ledger_invariants.py::test_discarding_cards_releases_their_turns",
+        "status": "passed"
+      },
+      {
+        "id": "tests/suites/dom/test_capture_turn_ledger_invariants.py::test_generated_schedules_keep_every_invariant[3]",
+        "status": "passed"
+      },
+      {
+        "id": "tests/suites/dom/test_capture_turn_ledger_invariants.py::test_each_reviewer_finding_keeps_its_invariant",
+        "status": "passed"
+      },
+      {
+        "id": "tests/suites/dom/test_capture_review_regressions.py::test_closure_keyboard_hold_carries_keydown_time",
+        "status": "passed"
+      },
+      {
+        "id": "tests/suites/dom/test_capture_review_regressions.py::test_review_deferred_hold_uses_the_press_clock[pointer-arm]",
+        "status": "passed"
+      },
+      {
+        "id": "tests/suites/dom/test_capture_review_regressions.py::test_review_deferred_hold_uses_the_press_clock[direct]",
+        "status": "passed"
+      },
+      {
+        "id": "tests/suites/dom/test_capture_turn_ledger_invariants.py::test_generated_schedules_keep_every_invariant[2]",
+        "status": "passed"
+      },
+      {
+        "id": "tests/suites/dom/test_capture_turn_ledger_invariants.py::test_successor_exits_deadlines_and_receipts_keep_every_invariant",
+        "status": "passed"
+      }
+    ]
+  },
+  "hashControls": {
+    "stock": "green",
+    "restored": "green",
+    "mutations": [
+      {
+        "copy": "capture_turn_ledger_v4_dom_suite.js",
+        "red": true
+      },
+      {
+        "copy": "capture_turn_ledger_v4_dom_oracle.js",
+        "red": true
+      }
+    ]
+  },
+  "mutationProof": {
+    "product": "e266aa13",
+    "browserHead": "ae8c88dc",
+    "node": "v24.22.3",
+    "stockSchedules": 400,
+    "stock": "green",
+    "mutations": [
+      {
+        "mutation": "omit-first-sample",
+        "schedules": 400,
+        "redIds": 53,
+        "counts": {
+          "1": 53
+        },
+        "assertion": "assert failing == [], (len(failing), failing[:10])",
+        "line": 112,
+        "example": {
+          "name": "seed 1:0",
+          "violations": [
+            {
+              "invariant": 1,
+              "detail": {
+                "id": "A",
+                "effect": "publication",
+                "range": [
+                  12640,
+                  20736
+                ],
+                "pcmLength": 8095,
+                "delivered": 20736
+              }
+            },
+            {
+              "invariant": 1,
+              "detail": {
+                "id": "B",
+                "effect": "publication",
+                "range": [
+                  20736,
+                  24576
+                ],
+                "pcmLength": 3839,
+                "delivered": 24576
+              }
+            }
+          ]
+        }
+      },
+      {
+        "mutation": "omit-last-sample",
+        "schedules": 400,
+        "redIds": 53,
+        "counts": {
+          "1": 53
+        },
+        "assertion": "assert failing == [], (len(failing), failing[:10])",
+        "line": 112,
+        "example": {
+          "name": "seed 1:0",
+          "violations": [
+            {
+              "invariant": 1,
+              "detail": {
+                "id": "A",
+                "effect": "publication",
+                "range": [
+                  12640,
+                  20736
+                ],
+                "pcmLength": 8095,
+                "delivered": 20736
+              }
+            },
+            {
+              "invariant": 1,
+              "detail": {
+                "id": "B",
+                "effect": "publication",
+                "range": [
+                  20736,
+                  24576
+                ],
+                "pcmLength": 3839,
+                "delivered": 24576
+              }
+            }
+          ]
+        }
+      },
+      {
+        "mutation": "duplicate-first-sample",
+        "schedules": 400,
+        "redIds": 53,
+        "counts": {
+          "1": 53
+        },
+        "assertion": "assert failing == [], (len(failing), failing[:10])",
+        "line": 112,
+        "example": {
+          "name": "seed 1:0",
+          "violations": [
+            {
+              "invariant": 1,
+              "detail": {
+                "id": "A",
+                "effect": "publication",
+                "range": [
+                  12640,
+                  20736
+                ],
+                "pcmLength": 8097,
+                "delivered": 20736
+              }
+            },
+            {
+              "invariant": 1,
+              "detail": {
+                "id": "B",
+                "effect": "publication",
+                "range": [
+                  20736,
+                  24576
+                ],
+                "pcmLength": 3841,
+                "delivered": 24576
+              }
+            }
+          ]
+        }
+      },
+      {
+        "mutation": "short-inclusive-end",
+        "schedules": 400,
+        "redIds": 134,
+        "counts": {
+          "1": 69,
+          "4": 19,
+          "5": 8,
+          "6": 88
+        },
+        "assertion": "assert failing == [], (len(failing), failing[:10])",
+        "line": 112,
+        "example": {
+          "name": "seed 1:0",
+          "violations": [
+            {
+              "invariant": 1,
+              "detail": {
+                "id": "A",
+                "lost": 128,
+                "firstLostFrame": 20768,
+                "required": [
+                  12800,
+                  20896
+                ],
+                "outcomes": [
+                  "sealed"
+                ]
+              }
+            },
+            {
+              "invariant": 1,
+              "detail": {
+                "id": "B",
+                "lost": 128,
+                "firstLostFrame": 24608,
+                "required": [
+                  20896,
+                  24736
+                ],
+                "outcomes": [
+                  "sealed"
+                ]
+              }
+            },
+            {
+              "invariant": 6,
+              "detail": {
+                "id": "B",
+                "prePressFrames": 128,
+                "earliest": 20896
+              }
+            }
+          ]
+        }
+      },
+      {
+        "mutation": "wrong-pcm-right-range",
+        "schedules": 400,
+        "redIds": 53,
+        "counts": {
+          "1": 53
+        },
+        "assertion": "assert failing == [], (len(failing), failing[:10])",
+        "line": 112,
+        "example": {
+          "name": "seed 1:0",
+          "violations": [
+            {
+              "invariant": 1,
+              "detail": {
+                "id": "A",
+                "effect": "publication",
+                "sample": 12640,
+                "expected": 12641,
+                "actual": 12642
+              }
+            },
+            {
+              "invariant": 1,
+              "detail": {
+                "id": "B",
+                "effect": "publication",
+                "sample": 20736,
+                "expected": 20737,
+                "actual": 20738
+              }
+            }
+          ]
+        }
+      },
+      {
+        "mutation": "omit-checkpoints",
+        "schedules": 400,
+        "redIds": 178,
+        "counts": {
+          "8": 178
+        },
+        "assertion": "assert failing == [], (len(failing), failing[:10])",
+        "line": 112,
+        "example": {
+          "name": "seed 1:0",
+          "violations": [
+            {
+              "invariant": 8,
+              "detail": {
+                "id": "A",
+                "missingCheckpoint": true
+              }
+            },
+            {
+              "invariant": 8,
+              "detail": {
+                "id": "B",
+                "missingCheckpoint": true
+              }
+            }
+          ]
+        }
+      },
+      {
+        "mutation": "unsafe-checkpoint",
+        "schedules": 400,
+        "redIds": 9,
+        "counts": {
+          "8": 9
+        },
+        "assertion": "assert failing == [], (len(failing), failing[:10])",
+        "line": 112,
+        "example": {
+          "name": "seed 1:42",
+          "violations": [
+            {
+              "invariant": 8,
+              "detail": {
+                "id": "A",
+                "unprovedSafeRange": {
+                  "first": 12800,
+                  "end": 14208
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "mutation": "B-before-E-A",
+        "schedules": 400,
+        "redIds": 11,
+        "counts": {
+          "1": 1,
+          "2": 11,
+          "6": 11
+        },
+        "assertion": "assert failing == [], (len(failing), failing[:10])",
+        "line": 112,
+        "example": {
+          "name": "seed 1:0",
+          "violations": [
+            {
+              "invariant": 2,
+              "detail": {
+                "sample": 20608,
+                "in": [
+                  "A",
+                  "B"
+                ]
+              }
+            },
+            {
+              "invariant": 6,
+              "detail": {
+                "id": "B",
+                "prePressFrames": 128,
+                "earliest": 20896
+              }
+            }
+          ]
+        }
+      },
+      {
+        "mutation": "unsent-A-past-B-press",
+        "schedules": 400,
+        "redIds": 11,
+        "counts": {
+          "1": 11,
+          "6": 10
+        },
+        "assertion": "assert failing == [], (len(failing), failing[:10])",
+        "line": 112,
+        "example": {
+          "name": "seed 1:8",
+          "violations": [
+            {
+              "invariant": 6,
+              "detail": {
+                "id": "A",
+                "pastOwnershipEnd": 1808,
+                "latest": 19184,
+                "actualEnd": 20992
+              }
+            },
+            {
+              "invariant": 1,
+              "detail": {
+                "id": "B",
+                "lost": 1808,
+                "firstLostFrame": 19184,
+                "required": [
+                  19184,
+                  24576
+                ],
+                "outcomes": [
+                  "sealed"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "maskedMutation": {
+      "name": "unsafe-checkpoint first attempt",
+      "redIds": 0,
+      "evidence": "unsafe-checkpoint-masked.json",
+      "acceptedAsProof": false
+    }
+  },
+  "remainingOriginalReaders": [
+    {
+      "file": "tests/suites/dom/run_capture_turn_ledger_invariants.mjs",
+      "role": "protected old outcome runner",
+      "schedules": 1472,
+      "redIds": 358,
+      "counts": {
+        "1": 215,
+        "3": 4,
+        "4": 3,
+        "5": 4,
+        "6": 323
+      }
+    },
+    {
+      "file": "tests/suites/dom/run_capture_frame_clock_bridge_audit.mjs",
+      "role": "input translation audit only",
+      "schedules": 1472,
+      "inputAudits": "all green",
+      "recorderOutcomesChecked": false
+    }
+  ],
+  "scope": {
+    "unchangedTestFunctions": [
+      "test_each_reviewer_finding_keeps_its_invariant",
+      "test_generated_schedules_keep_every_invariant",
+      "test_successor_exits_deadlines_and_receipts_keep_every_invariant",
+      "test_discarding_cards_releases_their_turns"
+    ],
+    "allOldPythonAssertionsByteIdenticalAsSyntax": true,
+    "waitsAndTimeoutsUnchanged": true,
+    "protectedOriginalEdited": false,
+    "changedDrivers": [
+      "test_capture_turn_ledger_invariants.py::_run",
+      "test_capture_turn_ledger_invariants.py::_RUN"
+    ],
+    "callers": [
+      "test_each_reviewer_finding_keeps_its_invariant",
+      "test_generated_schedules_keep_every_invariant[1|2|3]",
+      "test_successor_exits_deadlines_and_receipts_keep_every_invariant"
+    ]
+  },
+  "evidenceDirectory": "/path/to/TheraPy/.e2e-tmp/suite4/classa"
+}

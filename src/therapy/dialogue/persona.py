@@ -1,4 +1,15 @@
-"""Companion identities and their language-specific voices."""
+"""Personas: the conversation's identity, not a portrait swap.
+
+A persona is the character the user talks to. Every persona shares the app's
+rules — the languages, the boundaries, the plain-text reply format — but not
+its character or its voice: those are theirs. The character reaches the system
+prompt; the voice reaches the synthesizer. The picker names one of these, and
+the id travels with the conversation so a later turn is answered — and spoken —
+by the same persona that opened it.
+
+Framework-free and standalone: `policy.py` reads the character and `speech/tts`
+reads the voice; nothing here imports back.
+"""
 
 from __future__ import annotations
 
@@ -69,7 +80,13 @@ _ALIASES: Mapping[str, str] = MappingProxyType({"rowan": "alder"})
 
 
 def persona_for(persona_id: str | None) -> Persona:
-    """Resolve current and legacy ids, defaulting to Luna for unknown ids."""
+    """Resolve an id to a persona, defaulting to Luna.
+
+    Tolerant by design: nothing, an unknown id, or a renamed one (`rowan`)
+    resolves to the default rather than raising. This sits on the path that
+    builds every prompt, and a stale stored id must not be able to end a
+    conversation.
+    """
     if not persona_id:
         return DEFAULT_PERSONA
     key = persona_id.strip().lower()

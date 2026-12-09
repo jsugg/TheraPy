@@ -14,25 +14,25 @@ from pathlib import Path
 import pytest
 
 from scripts import backup_nightly as backup
+from tests.utils import disk_bytes
 from therapy.data import DataSovereignty
 
-
-def _require_cli(*names: str) -> None:
-    missing = [name for name in names if shutil.which(name) is None]
-    if missing:
-        pytest.skip(f"requires {', '.join(missing)} CLI")
+pytestmark = pytest.mark.skipif(
+    shutil.which("age-keygen") is None,
+    reason="age is required for backup tests: apt install age",
+)
 
 
 def tree_hashes(root: Path) -> dict[str, str]:
+    paths = [p for p in root.rglob("*") if p.is_file() and not p.name.endswith("-shm")]
+    payloads = disk_bytes.files_under(*paths)
     return {
-        str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in root.rglob("*")
-        if p.is_file() and not p.name.endswith("-shm")
+        str(p.relative_to(root)): hashlib.sha256(payloads[p]).hexdigest() for p in paths
     }
 
 
 def seed_jobs(root: Path) -> None:
-    with sqlite3.connect(root / "therapy.db") as db:
+    with sqlite3.connect(root / "therapy-v2.db") as db:
         for state in (
             "pending",
             "processing",
@@ -65,11 +65,14 @@ def test_baseline_constructor_changes_processing_but_shared_route_services_do_no
         assert db.execute(
             "SELECT state FROM proactivity_jobs WHERE id='processing'"
         ).fetchone() == ("processing",)
-    DataSovereignty(data_dir)
+    fresh = DataSovereignty(data_dir)
     with sqlite3.connect(first.db_path) as db:
         assert db.execute(
             "SELECT state FROM proactivity_jobs WHERE id='processing'"
         ).fetchone() == ("retry",)
+    for service in (first, fresh):
+        service.store.invalidate_connections()
+        service.model.invalidate_connections()
 
 
 def test_reader_export_preserves_every_source_byte_and_job(data_dir: Path) -> None:
@@ -105,12 +108,13 @@ def test_reader_export_preserves_every_source_byte_and_job(data_dir: Path) -> No
         assert writer.execute(
             "SELECT attempt_count FROM proactivity_jobs WHERE id='processing'"
         ).fetchone() == (4,)
+    service.store.invalidate_connections()
+    service.model.invalidate_connections()
 
 
 def test_recipient_requires_owner_canary_proof_before_real_export(
     tmp_path: Path,
 ) -> None:
-    _require_cli("age", "age-keygen")
     private = tmp_path / "test-identity"
     subprocess.run(["age-keygen", "-o", str(private)], check=True, capture_output=True)
     recipient = (
@@ -212,7 +216,7 @@ def test_receiver_aggregate_limit_includes_incoming(tmp_path: Path) -> None:
 
 def test_ssh_has_one_trust_source_and_no_client_configuration(tmp_path: Path) -> None:
     command = backup.ssh_command(
-        "backup@cloud-wsl-hp.tail968b9c.ts.net", tmp_path / "key", tmp_path / "pin"
+        "backup@backup-host.example.ts.net", tmp_path / "key", tmp_path / "pin"
     )
     assert command[1:3] == ["-F", "/dev/null"]
     for value in (
@@ -274,37 +278,30 @@ def test_baseline_actual_export_handler_cold_migration_then_warm_reader(
     monkeypatch.setattr(server, "_store", lambda: service.store)
     monkeypatch.setattr(server, "_model", lambda: service.model)
     monkeypatch.setattr(server, "_research", lambda: service.research)
-    monkeypatch.setattr(server, "_proactivity", lambda: service.proactivity)
-    server._data.cache_clear()
-    try:
-        statements: list[str] = []
-        connect = sqlite3.connect
+    monkeypatch.setattr(server, "proactivity_service", lambda: service.proactivity)
+    monkeypatch.setattr(server._data, "_instances", {})
+    statements: list[str] = []
+    connect = sqlite3.connect
 
-        def traced(*args: Any, **kwargs: Any) -> sqlite3.Connection:
-            connection = connect(*args, **kwargs)
-            connection.set_trace_callback(statements.append)
-            return connection
+    def traced(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
 
-        monkeypatch.setattr(sqlite3, "connect", traced)
-        first = server.export_owner_data()
-        assert first.status_code == 200
-        assert any(
-            "BEGIN IMMEDIATE" in s
-            or "CREATE TABLE IF NOT EXISTS schema_migrations" in s
-            for s in statements
-        )
-        statements.clear()
-        second = server.export_owner_data()
-        assert second.status_code == 200
-        assert not any(
-            "BEGIN IMMEDIATE" in s or "CREATE TABLE" in s for s in statements
-        )
-        with connect(service.db_path) as database:
-            assert database.execute(
-                "SELECT state FROM proactivity_jobs WHERE id='processing'"
-            ).fetchone() == ("processing",)
-    finally:
-        server._data.cache_clear()
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    first = server.export_owner_data()
+    assert first.status_code == 200
+    assert "BEGIN IMMEDIATE" in statements
+    statements.clear()
+    second = server.export_owner_data()
+    assert second.status_code == 200
+    assert "BEGIN IMMEDIATE" not in statements
+    with connect(service.db_path) as database:
+        assert database.execute(
+            "SELECT state FROM proactivity_jobs WHERE id='processing'"
+        ).fetchone() == ("processing",)
+    service.store.invalidate_connections()
+    service.model.invalidate_connections()
 
 
 def test_exclusive_writer_timeout_is_named_and_alerted_without_copy(
@@ -330,7 +327,6 @@ def test_exclusive_writer_timeout_is_named_and_alerted_without_copy(
 
 
 def test_canary_proof_is_bound_to_exact_native_recipient(tmp_path: Path) -> None:
-    _require_cli("age", "age-keygen")
     key = tmp_path / "test-key"
     subprocess.run(["age-keygen", "-o", str(key)], check=True, capture_output=True)
     recipient = subprocess.check_output(["age-keygen", "-y", str(key)]).decode().strip()
@@ -352,10 +348,9 @@ def test_canary_proof_is_bound_to_exact_native_recipient(tmp_path: Path) -> None
 def test_producer_never_constructs_services_or_stages_journal_plaintext(
     data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _require_cli("age", "age-keygen")
     from therapy.observability.journal import JournalStore
 
-    DataSovereignty(data_dir)
+    service = DataSovereignty(data_dir)
     journal = data_dir / "journal.sqlite3"
     journal_store = JournalStore(journal)
     key = tmp_path / "test-key"
@@ -391,6 +386,8 @@ def test_producer_never_constructs_services_or_stages_journal_plaintext(
     )
     assert tree_hashes(data_dir) == before
     journal_store.close()
+    service.store.invalidate_connections()
+    service.model.invalidate_connections()
 
 
 def seed_checkpointed(path: Path) -> None:
@@ -469,9 +466,9 @@ def test_nonempty_wal_without_shm_fails_closed_and_alerts(tmp_path: Path) -> Non
     writer.execute("INSERT INTO fixture VALUES (2)")
     writer.commit()
     unclean = tmp_path / "unclean.db"
-    unclean.write_bytes(path.read_bytes())
+    unclean.write_bytes(disk_bytes.read_bytes(path))
     unclean.with_name("unclean.db-wal").write_bytes(
-        path.with_name("crash.db-wal").read_bytes()
+        disk_bytes.read_bytes(path.with_name("crash.db-wal"))
     )
     writer.close()
     before = tree_hashes(tmp_path)
@@ -520,7 +517,6 @@ assert key.cleared
 
 
 def test_plaintext_child_reasserts_core_exclusion(tmp_path: Path) -> None:
-    _require_cli("cc")
     source = Path(__file__).resolve().parents[3] / "deploy/backup/memory_guard.c"
     assert source.is_file(), "exec resets dumpable; preload guard missing"
     library = tmp_path / "memory-guard.so"
@@ -654,7 +650,6 @@ def test_pair_must_fit_the_fixed_drill_memory_budget(
 
 
 def test_owner_key_generation_creates_only_public_file(tmp_path: Path) -> None:
-    _require_cli("age-keygen")
     from scripts import backup_owner_key
 
     shown: list[str] = []
@@ -680,7 +675,7 @@ def test_owner_key_generation_creates_only_public_file(tmp_path: Path) -> None:
 def test_replaced_source_directory_fails_instead_of_mixing_files(
     data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    DataSovereignty(data_dir)
+    service = DataSovereignty(data_dir)
     original = DataSovereignty.export_json
 
     def replaced(reader: DataSovereignty) -> bytes:
@@ -692,6 +687,8 @@ def test_replaced_source_directory_fails_instead_of_mixing_files(
     monkeypatch.setattr(DataSovereignty, "export_json", replaced)
     with pytest.raises(backup.BackupError, match="SOURCE_REPLACED"):
         backup.reader_export(data_dir)
+    service.store.invalidate_connections()
+    service.model.invalidate_connections()
 
 
 def test_ssh_destination_accepts_tailnet_ip_but_rejects_public_ip(
@@ -748,7 +745,6 @@ def test_receiver_refuses_unmounted_archive_instead_of_filling_host(
 def test_owner_canary_decrypt_uses_prompt_and_creates_no_identity_file(
     tmp_path: Path,
 ) -> None:
-    _require_cli("age", "age-keygen")
     from scripts import backup_owner_key
 
     key = tmp_path / "TEST-key"

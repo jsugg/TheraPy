@@ -1,0 +1,321 @@
+"""The "Your data" page was a form dump, and it is the page a worried person opens.
+
+It carries more emotional weight than any other screen, so the one thing it must
+never do is speak the database's language back at the person it is reassuring. It
+did exactly that: a boundary read ``never_store: my brother`` — the raw enum
+and the colon and the snake_case — and the export, import and delete controls
+sat in one undivided block with no word about what each would do.
+
+The rebuild is a set of labelled cards: what is stored, said as plain counts that
+link to where they live; the limits, said as sentences; export and import, each
+stating what it does before it does it; and delete, set apart and last, drawn as a
+danger *outline* rather than a fill, naming what it removes and what survives.
+
+These pin that page now that it exists.
+"""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+
+from tests.suites.dom.harness import AppHarness
+
+pytestmark = pytest.mark.dom
+
+DATA_PANEL = "[data-memory-panel='data']"
+# These cards sit below the fold in the scrolling workspace; a shot has to be
+# scoped to the card or it frames the panel top instead of the block under test.
+_STORED_CARD = "#stored-summary"
+_LIMITS_CARD = f"{DATA_PANEL} section[aria-labelledby='boundaries-heading']"
+_DELETE_CARD = f"{DATA_PANEL} #delete-card"
+
+# A snake_case identifier of the kind a schema leaks: two lowercase runs joined
+# by an underscore. `never_store`, `schedule_day`, `needs_review` all match; an
+# ordinary hyphenated or spaced phrase does not.
+SNAKE_CASE = re.compile(r"[a-z]+_[a-z]+")
+
+# The head of an ISO 8601 timestamp — a date, then the `T`, then a clock. Enough
+# to catch a raw `updated_at` that reached the surface without a false positive
+# on a plain year.
+ISO_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
+
+
+def _stub_workspace(
+    app: AppHarness,
+    *,
+    claims: int = 0,
+    conversations: int = 0,
+    boundaries: list[dict[str, str]] | None = None,
+) -> None:
+    """Answer every endpoint the workspace loads, with counts a test can name.
+
+    `loadWorkspace` fans out across the graph, the corpus, proactivity and — once
+    the page carries a scale summary — the conversation list. Any one of them
+    unanswered is a 404 that aborts the render before the assertion is reached, so
+    the failure would read as a fixture bug rather than the finding.
+    """
+    nodes = [{"id": f"n{index}", "status": "confirmed"} for index in range(claims)]
+    app.api["/api/graph"] = {
+        "nodes": nodes,
+        "edges": [],
+        "boundaries": boundaries or [],
+        "pending_insights": [],
+    }
+    app.api["/api/research"] = {"documents": []}
+    app.api["/api/proactivity"] = {"channels": []}
+    app.api["/api/proactivity/in-app"] = {"messages": []}
+    app.api["/api/proactivity/digests"] = {"digests": []}
+    app.api["/api/proactivity/jobs"] = {"jobs": []}
+    app.api["/api/sessions"] = {
+        "sessions": [{"id": f"s{index}"} for index in range(conversations)],
+    }
+
+
+def _open_data_panel(app: AppHarness) -> None:
+    """Open the workspace and show its data tab, settled enough to read.
+
+    `setWorkspaceVisible` fires `loadWorkspace` and forgets it, so the wait is on
+    a signal the render actually reaches — the boundary list always renders, even
+    when empty — rather than on a fixed delay.
+    """
+    app.page.evaluate("() => setWorkspaceVisible(true)")
+    app.page.evaluate("() => window.MemorySurface.select('data')")
+    app.page.wait_for_function(
+        "() => document.querySelectorAll('#boundary-list > *').length > 0",
+    )
+
+
+def _panel_text(app: AppHarness) -> str:
+    """Everything the data panel says, whether or not it is on screen."""
+    return app.page.locator(DATA_PANEL).text_content() or ""
+
+
+def test_a_boundary_reads_as_a_sentence_not_an_enum(app: AppHarness) -> None:
+    """A pin: a limit reads as a sentence, not ``never_store: my brother``.
+
+    The stored kind is unchanged — only how it is shown. A person setting a
+    boundary about their brother should not be shown the column name it lands in.
+    """
+    _stub_workspace(
+        app,
+        boundaries=[
+            {"kind": "never_store", "value": "my brother"},
+            {"kind": "never_initiate", "value": "work"},
+        ],
+    )
+    _open_data_panel(app)
+
+    listing = app.page.locator("#boundary-list").text_content() or ""
+    assert "never_store" not in listing, f"a raw enum reached the page: {listing!r}"
+    assert "never_initiate" not in listing, f"a raw enum reached the page: {listing!r}"
+    assert "never_store: my brother" not in listing, (
+        "the boundary is still an enum dump"
+    )
+    assert "my brother" in listing, "the store boundary lost its topic"
+    assert "work" in listing, "the reach-out boundary lost its topic"
+    # A sentence, not a key: the brother rule reads as a refusal to store.
+    assert re.search(r"[A-Za-z].*\bmy brother\b", listing), (
+        f"the boundary does not read as a sentence: {listing!r}"
+    )
+    app.screenshot("your-data-limits", _LIMITS_CARD)
+
+
+def test_adding_a_boundary_offers_human_labels_not_enum_values(app: AppHarness) -> None:
+    """A pin: the add-a-limit control offers human labels, not the raw enum values.
+
+    The value the form submits stays the enum the server knows; the words the
+    owner reads must not be it.
+    """
+    options = app.page.evaluate(
+        """() => [...document.querySelectorAll('#boundary-kind option')]
+            .map((option) => ({ value: option.value, label: option.textContent }))""",
+    )
+    assert options, "the boundary-kind control offers nothing"
+    for option in options:
+        assert not SNAKE_CASE.search(option["label"]), (
+            f"a raw enum is shown as a choice: {option['label']!r}"
+        )
+    # The submitted values are still the kinds the server validates.
+    assert {option["value"] for option in options} == {"never_store", "never_initiate"}
+
+
+def test_the_data_page_carries_a_whats_stored_summary(app: AppHarness) -> None:
+    """A pin: the page says, in plain words, how much it holds.
+
+    The first thing the worried person needs is scale — how much learned, how many
+    conversations — each a way in to the surface that holds it, not a dead number.
+    """
+    _stub_workspace(app, claims=68, conversations=14)
+    _open_data_panel(app)
+
+    summary = app.page.locator("#stored-summary")
+    assert summary.count() == 1, "the data page has no 'what's stored' summary"
+
+    app.page.wait_for_function(
+        "() => document.querySelectorAll('#stored-counts button').length >= 2",
+    )
+    counts = app.page.locator("#stored-counts button")
+    text = " · ".join(counts.all_text_contents())
+    assert "68" in text, f"the learned-things count is missing or wrong: {text!r}"
+    assert "14" in text, f"the conversation count is missing or wrong: {text!r}"
+
+    # Shot the populated summary before the click navigates away from it.
+    app.screenshot("your-data-whats-stored", _STORED_CARD)
+
+    # Each count is a way in, not an ornament: the learned things lead back to the
+    # memory surface, the conversations to the list that holds them.
+    app.page.locator("#stored-counts button", has_text="68").click()
+    assert (
+        app.page.evaluate(
+            "() => document.querySelector('[data-memory-tab=\"memories\"]')"
+            ".getAttribute('aria-selected')",
+        )
+        == "true"
+    ), "the learned-things count did not lead to the memory surface"
+
+
+def test_the_whats_stored_counts_reflect_the_real_data(app: AppHarness) -> None:
+    """The inverse: the counts are read from the data, not printed constants.
+
+    A summary that always says the same thing would pass the test above while
+    reassuring nobody — this is what fails if the counts were hard-coded.
+    """
+    _stub_workspace(app, claims=3, conversations=1)
+    _open_data_panel(app)
+    app.page.wait_for_function(
+        "() => document.querySelectorAll('#stored-counts button').length >= 2",
+    )
+    text = " · ".join(app.page.locator("#stored-counts button").all_text_contents())
+    assert "3" in text, f"the learned-things count does not follow the data: {text!r}"
+    assert "1" in text, f"the conversation count does not follow the data: {text!r}"
+    assert "68" not in text, "the learned-things count looks hard-coded"
+    assert "14" not in text, "the conversation count looks hard-coded"
+
+
+def test_the_conversation_count_leads_to_the_conversation_list(app: AppHarness) -> None:
+    """A pin: the conversation count is a way into the conversations.
+
+    Linking each count to its surface is the whole point of the summary; a number
+    that goes nowhere is the dead number it replaces.
+    """
+    _stub_workspace(app, claims=2, conversations=5)
+    _open_data_panel(app)
+    app.page.wait_for_function(
+        "() => document.querySelectorAll('#stored-counts button').length >= 2",
+    )
+
+    app.page.locator("#stored-counts button", has_text="5").click()
+    app.page.wait_for_function(
+        "() => document.getElementById('sessions-panel')"
+        ".getAttribute('aria-hidden') === 'false'",
+    )
+
+
+def test_delete_is_a_separated_final_card(app: AppHarness) -> None:
+    """A pin: delete is the separated final card, apart from export and import.
+
+    Delete has to be set apart and last, so the destructive control is never a
+    neighbour of the routine ones and never reached by accident.
+    """
+    _stub_workspace(app)
+    _open_data_panel(app)
+
+    last_card_has = app.page.evaluate(
+        """() => {
+            const cards = [...document.querySelectorAll(
+                "[data-memory-panel='data'] .workspace-card")];
+            const last = cards[cards.length - 1];
+            return {
+                delete: last.contains(document.getElementById('data-delete')),
+                export: last.contains(document.getElementById('data-export')),
+            };
+        }""",
+    )
+    assert last_card_has["delete"], "delete is not the final card on the page"
+    assert not last_card_has["export"], "delete still shares its card with export"
+
+
+def test_delete_is_a_danger_outline_not_a_danger_fill(app: AppHarness) -> None:
+    """A pin: delete is drawn as a danger outline, not a danger fill.
+
+    The accent budget rules out a red fill; the control earns a danger *border*
+    instead — present enough to warn, restrained enough not to shout.
+    """
+    _stub_workspace(app)
+    _open_data_panel(app)
+
+    colours = app.page.evaluate(
+        """() => {
+            const button = document.getElementById('data-delete');
+            const style = getComputedStyle(button);
+            const probe = document.createElement('span');
+            probe.style.color = 'var(--danger)';
+            document.body.appendChild(probe);
+            const danger = getComputedStyle(probe).color;
+            probe.remove();
+            return {
+                border: style.borderColor,
+                background: style.backgroundColor,
+                danger,
+            };
+        }""",
+    )
+    assert colours["border"] == colours["danger"], (
+        f"delete is not outlined in the danger colour: {colours!r}"
+    )
+    assert colours["background"] != colours["danger"], (
+        "delete is a danger fill, which the accent budget forbids"
+    )
+    app.screenshot("your-data-delete", _DELETE_CARD)
+
+
+def test_export_and_import_each_say_what_they_do(app: AppHarness) -> None:
+    """A pin: export and import each state what they do, not bare buttons.
+
+    Before a download starts or a restore overwrites, the page states what the
+    file holds and that a restore swaps rather than merges — said, not assumed.
+    """
+    _stub_workspace(app)
+    _open_data_panel(app)
+
+    described = app.page.evaluate(
+        """() => {
+            const cardFor = (id) => document.getElementById(id).closest('.workspace-card');
+            const prose = (card) => [...card.querySelectorAll('p')]
+                .map((p) => (p.textContent || '').trim()).filter(Boolean).join(' ');
+            return {
+                export: prose(cardFor('data-export')),
+                import: prose(cardFor('data-restore')),
+            };
+        }""",
+    )
+    assert len(described["export"]) > 20, "export does not say what it downloads"
+    assert len(described["import"]) > 20, "import does not say it replaces a backup"
+
+
+def test_the_data_page_speaks_in_sentences_not_raw_enums_or_timestamps(
+    app: AppHarness,
+) -> None:
+    """A pin: the page speaks in sentences, never raw snake_case or a timestamp.
+
+    The contract for the whole surface in one assertion: no raw enum, no
+    snake_case, no ISO timestamp anywhere a worried person can read it.
+    """
+    _stub_workspace(
+        app,
+        claims=5,
+        conversations=2,
+        boundaries=[
+            {"kind": "never_store", "value": "my brother"},
+            {"kind": "never_initiate", "value": "work"},
+        ],
+    )
+    _open_data_panel(app)
+
+    text = _panel_text(app)
+    leak = SNAKE_CASE.search(text)
+    assert leak is None, f"the data page leaked a schema token: {leak.group(0)!r}"
+    stamp = ISO_TIMESTAMP.search(text)
+    assert stamp is None, f"the data page shows a raw timestamp: {stamp.group(0)!r}"

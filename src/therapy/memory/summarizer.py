@@ -1,4 +1,4 @@
-"""Session-summary distillation, provider-swappable (SPEC §8).
+"""Session-summary distillation, provider-swappable.
 
 Only transcript text reaches the LLM — raw audio never leaves the data
 directory. Provider selection mirrors the pipeline's `THERAPY_LLM`
@@ -7,14 +7,16 @@ SDK or plain HTTP, no pipeline services. Summarization runs once, at session
 end, off the realtime path.
 """
 
+import asyncio
 import os
-import time
 from collections.abc import Mapping, Sequence
 from typing import Protocol
 
 import httpx
 
+from therapy import llm_defaults
 from therapy.llm_compat import post_ollama_completion
+from therapy.observability import clock
 from therapy.observability.capture import AttemptHandle, capture_service
 from therapy.observability.interactions import (
     InteractionError,
@@ -29,6 +31,7 @@ from therapy.observability.model import (
     Provider,
     normalize_enum,
 )
+from therapy.voice import attention
 
 SUMMARY_PROMPT = """Distill the session transcript into a compact English summary.
 Write plain prose for a future conversation to rely on, using at most about
@@ -38,14 +41,30 @@ and any commitments or open threads. Phrase claims as remembered context, e.g.
 "The user said..." Do not add advice, diagnoses, or facts not present in the
 transcript."""
 
+#: What the summary above is allowed to cost, in tokens.
+#:
+#: Everything here queues behind one model server, so how long a write-up runs
+#: is how long the machine is gone — and the app leaves it alone for only thirty
+#: seconds after a conversation ends before starting one. Uncapped, this
+#: inherited the generic five-hundred-token budget and was measured at 46.4 s,
+#: long enough to still be holding the machine when the owner opened their next
+#: conversation and to fail the connect they were waiting on.
+#:
+#: Sized at what the prompt already asks for — about eight sentences — rather
+#: than at what the settle can absorb, because a summary nobody reads to the end
+#: is not worth a second of somebody's evening either way.
+SUMMARY_MAX_TOKENS = 200
+# Ollama replies and summaries; typed and voice replies measured well under it.
+LOCAL_REPLY_MAX_TOKENS = 512
+
 
 TITLE_PROMPT = """Give this session a very short title: three to six words naming its
 main topic. Write the title in {language}. Output only the title itself —
-no quotes, no trailing punctuation, no explanation."""
+no quotes, no colon or subtitle, no trailing punctuation, no explanation.
+Keep it within 48 characters."""
 
 _TITLE_LANGUAGES = {"en": "English", "es": "Spanish", "pt": "Portuguese"}
 _DEFAULT_MAX_TOKENS = 500
-_OLLAMA_SUMMARY_MAX_TOKENS = 200
 
 
 def _runtime_value(value: object) -> object:
@@ -70,19 +89,43 @@ def clean_title(raw: str) -> str | None:
     if not stripped:
         return None
     line = stripped.splitlines()[0].strip().strip("\"'“”«»").rstrip(".!…").strip()
-    return line[:80] or None
+    title = line.split(":", 1)[0].strip()[:48].rstrip()
+    return title or None
+
+
+#: Below this the conversation has nothing to summarise, so the opening line
+#: the store already saved is a better title than anything the model can infer
+#: — and a cheaper one. Deliberately counted in *user* turns: an assistant
+#: that answered at length has not made the session more substantial.
+TITLE_UPGRADE_MIN_USER_TURNS = 3
+
+
+def user_turns(
+    turns: Sequence[Mapping[str, object]],
+) -> list[Mapping[str, object]]:
+    """Only what the person said."""
+    return [turn for turn in turns if turn.get("role") == "user"]
 
 
 async def entitle(turns: Sequence[Mapping[str, object]]) -> str | None:
-    """A short topic title in the session's dominant language."""
-    if not turns:
+    """A short topic title in the session's dominant language.
+
+    **The titler never sees an assistant turn.** A session was observed titled
+    "Claro. Aquí soy yo, lista para ayudarte…" — the companion clearing its
+    throat, promoted to the name of someone's conversation. Filtering here
+    rather than prompting against it makes that outcome unreachable instead of
+    unlikely: titles exist to help a person find their own thoughts again, so
+    only their own words are eligible input.
+    """
+    spoken = user_turns(turns)
+    if len(spoken) < TITLE_UPGRADE_MIN_USER_TURNS:
         return None
-    language = dominant_turn_language(turns)
+    language = dominant_turn_language(spoken)
     raw = await complete(
         TITLE_PROMPT.format(
             language=_TITLE_LANGUAGES.get(language, "the user's language")
         ),
-        render_transcript(turns),
+        render_transcript(spoken),
         max_tokens=40,
         operation=InteractionOperation.TITLE,
     )
@@ -130,40 +173,80 @@ async def complete(
     single-shot calls that must not depend on the realtime pipeline.
 
     Every attempt is captured through the interaction journal BEFORE
-    dispatch (plan O1.3); `operation` defaults to SUMMARY only for direct
+    dispatch; `operation` defaults to SUMMARY only for direct
     compatibility callers — production callers pass it explicitly.
     """
-    # Hard boundary (plan O3.2): raw audio objects/bytes must be
+    # Hard boundary: raw audio objects/bytes must be
     # unrepresentable at every cloud LLM adapter — only text crosses here.
     if not isinstance(_runtime_value(system), str) or not isinstance(
         _runtime_value(user), str
     ):
-        raise TypeError("LLM boundaries accept text only; raw audio/bytes are forbidden")
+        raise TypeError(
+            "LLM boundaries accept text only; raw audio/bytes are forbidden"
+        )
+    # Nobody is waiting on this one. Somebody may well be waiting on the reply
+    # to a voice message, and on this machine the two share a model server and
+    # a handful of cores, so going ahead now is time taken directly out of the
+    # owner's silence — as does going ahead alongside the three sibling jobs
+    # that finalizing a conversation starts in the same breath. Both waits
+    # happen out here, before the journal, so that a job held back is not an
+    # open attempt whose recorded duration is mostly it waiting its turn.
+    async with attention.my_turn_at_the_machine(operation.value):
+        return await _dispatch(
+            system,
+            user,
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            max_tokens=max_tokens,
+            operation=operation,
+            session_id=session_id,
+            turn_id=turn_id,
+        )
+
+
+async def _dispatch(
+    system: str,
+    user: str,
+    *,
+    provider: str | None,
+    model: str | None,
+    base_url: str | None,
+    max_tokens: int,
+    operation: InteractionOperation,
+    session_id: str | None,
+    turn_id: int | None,
+) -> str:
+    """Resolve the provider, open the journal attempt, and make the call."""
     provider = (provider or os.environ.get("THERAPY_LLM", "anthropic")).lower()
     if provider == "anthropic":
-        resolved_model = model or "claude-opus-4-8"
+        resolved_model = model or llm_defaults.ANTHROPIC_MODEL
     elif provider == "ollama":
         base_url = (
-            base_url
-            or os.environ.get("OLLAMA_BASE_URL")
-            or "http://localhost:11434/v1"
+            base_url or os.environ.get("OLLAMA_BASE_URL") or llm_defaults.OLLAMA_BASE_URL
         )
         resolved_model = (
-            model or os.environ.get("THERAPY_LLM_MODEL") or "pedrolucas/smollm3:3b-q4_k_m"
+            model
+            or os.environ.get("THERAPY_LLM_MODEL")
+            or llm_defaults.OLLAMA_MODEL
         )
     elif provider == "openrouter":
         base_url = base_url or "https://openrouter.ai/api/v1"
         resolved_model = (
-            model or os.environ.get("THERAPY_LLM_MODEL") or "openrouter/free"
+            model or os.environ.get("THERAPY_LLM_MODEL") or llm_defaults.OPENROUTER_MODEL
         )
     else:
         raise ValueError(f"Unknown THERAPY_LLM provider: {provider!r}")
 
-    ollama_options: dict[str, JsonValue] = (
-        {"reasoning_effort": "none", "max_tokens": max_tokens}
-        if provider == "ollama"
-        else {}
-    )
+    if provider == "ollama" and max_tokens <= 0:
+        raise ValueError("Ollama max_tokens must be a positive integer")
+
+    ollama_options: dict[str, JsonValue] = {}
+    if provider == "ollama":
+        ollama_options["reasoning_effort"] = "none"
+        if operation is InteractionOperation.SUMMARY:
+            ollama_options["max_tokens"] = max_tokens
+
     handle: AttemptHandle | None = None
     service = capture_service()
     if service is not None:
@@ -190,14 +273,22 @@ async def complete(
             turn_id=turn_id,
         )
 
-    if provider == "anthropic":
-        return await _complete_anthropic(
-            system, user, resolved_model, max_tokens, handle
+    try:
+        if provider == "anthropic":
+            return await _complete_anthropic(
+                system, user, resolved_model, max_tokens, handle
+            )
+        assert base_url is not None  # both non-anthropic branches set it above
+        return await _complete_openai_style(
+            system, user, resolved_model, base_url, provider, handle, ollama_options
         )
-    assert base_url is not None  # both non-anthropic branches set it above
-    return await _complete_openai_style(
-        system, user, resolved_model, base_url, provider, handle, ollama_options
-    )
+    except asyncio.CancelledError:
+        # The finalizer gives housekeeping up part-way when the owner starts
+        # waiting. CancelledError skips both providers' `except Exception`
+        # closers, and an attempt with no terminal reads as a call in flight forever.
+        if handle is not None:
+            await handle.abandon("cancelled")
+        raise
 
 
 async def _complete_anthropic(
@@ -224,17 +315,20 @@ async def _complete_anthropic(
     request_id: str | None = None
     retries_taken = 0
     request_attempts = 0
-    request_started = time.monotonic()
+    request_started = clock.now()
 
     async def _count_request(_request: httpx.Request) -> None:
         nonlocal request_attempts
         request_attempts += 1
 
     async def _capture_retry(response: httpx.Response) -> None:
-        if handle is None or not (
-            response.status_code in {408, 409, 429}
-            or response.status_code >= 500
-        ) or request_attempts > DEFAULT_MAX_RETRIES:
+        if (
+            handle is None
+            or not (
+                response.status_code in {408, 409, 429} or response.status_code >= 500
+            )
+            or request_attempts > DEFAULT_MAX_RETRIES
+        ):
             return
         await response.aread()
         await handle.record_event(
@@ -281,8 +375,7 @@ async def _complete_anthropic(
                     http_status=getattr(exc, "status_code", None),
                     provider_type=getattr(exc, "type", None) or type(exc).__name__,
                     provider_code=None,
-                    provider_error_body=getattr(exc, "body", None)
-                    and str(exc.body),
+                    provider_error_body=getattr(exc, "body", None) and str(exc.body),
                     retry_attempt=0,
                     provider_request_id=getattr(exc, "request_id", None),
                 )
@@ -357,12 +450,12 @@ async def _complete_openai_style(
         record_outbound_retry_count,
     )
 
-    request_started = time.monotonic()
+    request_started = clock.now()
     retried_without_reasoning_effort = False
     try:
         async with instrumented_async_client(provider, timeout=120.0) as client:
             url = f"{base_url.rstrip('/')}/chat/completions"
-            payload: dict[str, JsonValue] = {
+            payload = {
                 "model": model,
                 "messages": [
                     {"role": "system", "content": system},
@@ -391,7 +484,9 @@ async def _complete_openai_style(
                     provider_request_id=None,
                 ),
                 finish_class=(
-                    "rate_limit" if exc.response.status_code == 429 else "provider_error"
+                    "rate_limit"
+                    if exc.response.status_code == 429
+                    else "provider_error"
                 ),
             )
         raise
@@ -450,7 +545,9 @@ class LLMSummarizer:
         model: str | None = None,
         base_url: str | None = None,
     ) -> None:
-        self._provider = (provider or os.environ.get("THERAPY_LLM", "anthropic")).lower()
+        self._provider = (
+            provider or os.environ.get("THERAPY_LLM", "anthropic")
+        ).lower()
         self._model = model
         self._base_url = base_url
 
@@ -464,11 +561,7 @@ class LLMSummarizer:
             provider=self._provider,
             model=self._model,
             base_url=self._base_url,
-            max_tokens=(
-                _OLLAMA_SUMMARY_MAX_TOKENS
-                if self._provider == "ollama"
-                else _DEFAULT_MAX_TOKENS
-            ),
+            max_tokens=SUMMARY_MAX_TOKENS,
             operation=InteractionOperation.SUMMARY,
         )
 

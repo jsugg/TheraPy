@@ -7,7 +7,7 @@ from typing import cast
 
 import pytest
 
-from tests.type_contracts import HttpTestClient
+from tests.utils.type_contracts import HttpTestClient
 from therapy.observability.interactions import require_json_object
 
 
@@ -18,9 +18,7 @@ def test_mode(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def acceptance_client(
-    test_mode: None, client: HttpTestClient
-) -> HttpTestClient:
+def acceptance_client(test_mode: None, client: HttpTestClient) -> HttpTestClient:
     """Return the centrally isolated client after test mode is active."""
     del test_mode
     return client
@@ -179,7 +177,7 @@ def test_real_agent_loop_context_privacy_research_and_proactivity(
 
     from therapy.server import app as app_module
 
-    proactivity_factory = getattr(app_module, "_proactivity", None)
+    proactivity_factory = getattr(app_module, "proactivity_service", None)
     cache_clear = getattr(proactivity_factory, "cache_clear", None)
     if not callable(cache_clear):
         raise TypeError("proactivity cache is unavailable")
@@ -203,15 +201,21 @@ def test_real_agent_loop_context_privacy_research_and_proactivity(
 def test_acceptance_routes_are_hidden_without_test_mode(
     client: HttpTestClient,
 ) -> None:
-    assert client.post(
-        "/api/testing/agent/turn", json={"text": "hello", "language": "en"}
-    ).status_code == 404
-    assert client.post(
-        "/api/testing/proactivity/run",
-        json={
-            "channel": "check_in",
-            "due_at": "2036-07-15T02:00:00+00:00",
-            "now": "2036-07-15T02:00:00+00:00",
-            "idempotency_key": "hidden",
-        },
-    ).status_code == 404
+    assert (
+        client.post(
+            "/api/testing/agent/turn", json={"text": "hello", "language": "en"}
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            "/api/testing/proactivity/run",
+            json={
+                "channel": "check_in",
+                "due_at": "2036-07-15T02:00:00+00:00",
+                "now": "2036-07-15T02:00:00+00:00",
+                "idempotency_key": "hidden",
+            },
+        ).status_code
+        == 404
+    )

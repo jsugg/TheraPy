@@ -1,0 +1,1221 @@
+{
+ "_source": "R5 review (army/R5-loaded-discovery-review-2.md): .e2e-tmp/<server>/ of its AC-15 sweep (zw55sl6s) and main-replacement mutate (ecpwogpi). progress and evidence verbatim; watch is a subset of resource-watch.jsonl (each pid's first and last three samples, and all from 0.5 s before its readiness), each sample given the starttime of its pid's import record; roles are the teardown process table's, else the pid's own progress line, else the main the R5 header named.",
+ "servers": {
+  "supervised-fault-ecpwogpi": {
+   "announced": {
+    "264682": "8be85f8623ba472b88d3db175525ca7e",
+    "264953": "67c4d959e98541b89defe44987133d38"
+   },
+   "evidence": {
+    "arm_kind": "loaded",
+    "clock_ticks_per_second": 100,
+    "container_effective_cpus": "0-7",
+    "in_flight_confirmed": true,
+    "mean_pinned_cpu_capacity_fraction": 0.027329,
+    "memory_max_bytes": 8589934592,
+    "minimum_runqueue_wait_ns": 1000000,
+    "observation_seconds": 2.378428,
+    "observed_server_cpus": "0-1",
+    "pid": 264682,
+    "process_cpu_seconds": 0.13,
+    "process_cpu_ticks_delta": 13,
+    "process_cpu_ticks_end": 575,
+    "process_cpu_ticks_start": 562,
+    "process_runqueue_wait_ns_delta": 56563615,
+    "process_runqueue_wait_ns_end": 971586399,
+    "process_runqueue_wait_ns_start": 915022784,
+    "requested_server_cpus": "0-1",
+    "roles": {
+     "inference": {
+      "observed_cpus": [
+       "0-1"
+      ],
+      "pids_end": [
+       264963
+      ],
+      "pids_start": [
+       264698
+      ],
+      "process_cpu_ticks_delta": 0,
+      "process_cpu_ticks_end": 0,
+      "process_cpu_ticks_start": 0,
+      "process_runqueue_wait_ns_delta": 0,
+      "process_runqueue_wait_ns_end": 0,
+      "process_runqueue_wait_ns_start": 0
+     },
+     "launcher": {
+      "observed_cpus": [
+       "0-1"
+      ],
+      "pids_end": [
+       264646,
+       264944
+      ],
+      "pids_start": [
+       264646,
+       264673
+      ],
+      "process_cpu_ticks_delta": 0,
+      "process_cpu_ticks_end": 138,
+      "process_cpu_ticks_start": 138,
+      "process_runqueue_wait_ns_delta": 0,
+      "process_runqueue_wait_ns_end": 2977331,
+      "process_runqueue_wait_ns_start": 2977331
+     },
+     "server": {
+      "observed_cpus": [
+       "0-1"
+      ],
+      "pids_end": [
+       264953
+      ],
+      "pids_start": [
+       264682
+      ],
+      "process_cpu_ticks_delta": 0,
+      "process_cpu_ticks_end": 0,
+      "process_cpu_ticks_start": 0,
+      "process_runqueue_wait_ns_delta": 0,
+      "process_runqueue_wait_ns_end": 0,
+      "process_runqueue_wait_ns_start": 0
+     },
+     "supervisor": {
+      "observed_cpus": [
+       "0-1"
+      ],
+      "pids_end": [
+       264660
+      ],
+      "pids_start": [
+       264660
+      ],
+      "process_cpu_ticks_delta": 20,
+      "process_cpu_ticks_end": 61,
+      "process_cpu_ticks_start": 41,
+      "process_runqueue_wait_ns_delta": 118407402,
+      "process_runqueue_wait_ns_end": 262521850,
+      "process_runqueue_wait_ns_start": 144114448
+     },
+     "supervisor.child": {
+      "observed_cpus": [
+       "0-1"
+      ],
+      "pids_end": [
+       264661,
+       264664,
+       264667,
+       264670
+      ],
+      "pids_start": [
+       264661,
+       264664,
+       264667,
+       264670
+      ],
+      "process_cpu_ticks_delta": 4,
+      "process_cpu_ticks_end": 72,
+      "process_cpu_ticks_start": 68,
+      "process_runqueue_wait_ns_delta": 42396584,
+      "process_runqueue_wait_ns_end": 1005437963,
+      "process_runqueue_wait_ns_start": 963041379
+     },
+     "worker-1": {
+      "observed_cpus": [
+       "0-1"
+      ],
+      "pids_end": [
+       265025
+      ],
+      "pids_start": [
+       264759
+      ],
+      "process_cpu_ticks_delta": 0,
+      "process_cpu_ticks_end": 0,
+      "process_cpu_ticks_start": 0,
+      "process_runqueue_wait_ns_delta": 0,
+      "process_runqueue_wait_ns_end": 0,
+      "process_runqueue_wait_ns_start": 0
+     },
+     "worker-2": {
+      "observed_cpus": [
+       "0-1"
+      ],
+      "pids_end": [
+       265030
+      ],
+      "pids_start": [
+       264766
+      ],
+      "process_cpu_ticks_delta": 0,
+      "process_cpu_ticks_end": 0,
+      "process_cpu_ticks_start": 0,
+      "process_runqueue_wait_ns_delta": 0,
+      "process_runqueue_wait_ns_end": 0,
+      "process_runqueue_wait_ns_start": 0
+     }
+    },
+    "run_id": "cec4da5681be42c1a5ea06606b158a86",
+    "schema_version": 1,
+    "server_id": "supervised-fault-ecpwogpi",
+    "supervised": true
+   },
+   "imports": [
+    [
+     264660,
+     89584718
+    ],
+    [
+     264661,
+     89584747
+    ],
+    [
+     264664,
+     89584747
+    ],
+    [
+     264667,
+     89584748
+    ],
+    [
+     264670,
+     89584749
+    ],
+    [
+     264682,
+     89584920
+    ],
+    [
+     264698,
+     89585158
+    ],
+    [
+     264759,
+     89586568
+    ],
+    [
+     264766,
+     89586573
+    ],
+    [
+     264953,
+     89588380
+    ],
+    [
+     264963,
+     89588580
+    ],
+    [
+     265025,
+     89589929
+    ],
+    [
+     265030,
+     89589937
+    ]
+   ],
+   "live_processes": [
+    {
+     "pid": 264646,
+     "role": "launcher",
+     "starttime": 89584085
+    },
+    {
+     "pid": 264660,
+     "role": "supervisor",
+     "starttime": 89584718
+    },
+    {
+     "pid": 264661,
+     "role": "supervisor.child",
+     "starttime": 89584747
+    },
+    {
+     "pid": 264664,
+     "role": "supervisor.child",
+     "starttime": 89584747
+    },
+    {
+     "pid": 264667,
+     "role": "supervisor.child",
+     "starttime": 89584748
+    },
+    {
+     "pid": 264670,
+     "role": "supervisor.child",
+     "starttime": 89584749
+    },
+    {
+     "pid": 264944,
+     "role": "launcher",
+     "starttime": 89587961
+    },
+    {
+     "pid": 264953,
+     "role": "server",
+     "starttime": 89588380
+    },
+    {
+     "pid": 264963,
+     "role": "inference",
+     "starttime": 89588580
+    },
+    {
+     "pid": 265025,
+     "role": "worker-1",
+     "starttime": 89589929
+    },
+    {
+     "pid": 265030,
+     "role": "worker-2",
+     "starttime": 89589937
+    }
+   ],
+   "progress": [
+    "supervised-fault-ecpwogpi 8be85f8623ba472b88d3db175525ca7e 895849.263405353 bootstrap",
+    "supervised-fault-ecpwogpi 8be85f8623ba472b88d3db175525ca7e 895851.173096473 app imports",
+    "supervised-fault-ecpwogpi 8be85f8623ba472b88d3db175525ca7e 895851.267131877 lifespan",
+    "supervised-fault-ecpwogpi 8be85f8623ba472b88d3db175525ca7e 895851.483591712 warm budgets 180.0 180.0 240.0 2",
+    "supervised-fault-ecpwogpi 8be85f8623ba472b88d3db175525ca7e 895851.578681095 listener bind",
+    "supervised-fault-ecpwogpi 8be85f8623ba472b88d3db175525ca7e 895854.77870059 warm phase reply setup",
+    "supervised-fault-ecpwogpi 8be85f8623ba472b88d3db175525ca7e 895854.779841325 warm phase reply I/O",
+    "supervised-fault-ecpwogpi 8be85f8623ba472b88d3db175525ca7e 895855.832472294 warm phase STT prewarm",
+    "supervised-fault-ecpwogpi 8be85f8623ba472b88d3db175525ca7e 895860.359928766 warm phase inference model 264698 tts",
+    "supervised-fault-ecpwogpi 8be85f8623ba472b88d3db175525ca7e 895863.178648446 warm phase inference model 264698 recall",
+    "supervised-fault-ecpwogpi 8be85f8623ba472b88d3db175525ca7e 895865.657718429 warm phase inference model 264698 stt",
+    "supervised-fault-ecpwogpi 8be85f8623ba472b88d3db175525ca7e 895865.658571433 warm phase worker pool 53e687261b694f52b5565bacbe336959",
+    "supervised-fault-ecpwogpi 8be85f8623ba472b88d3db175525ca7e 895865.659142066 warm phase memory prewarm",
+    "supervised-fault-ecpwogpi 8be85f8623ba472b88d3db175525ca7e 895865.836787783 warm phase heap freeze",
+    "supervised-fault-ecpwogpi 8be85f8623ba472b88d3db175525ca7e 895865.933685729 warm phase local models settled",
+    "supervised-fault-ecpwogpi 8be85f8623ba472b88d3db175525ca7e 895876.453946105 warm phase slot ready 2 264766",
+    "supervised-fault-ecpwogpi 8be85f8623ba472b88d3db175525ca7e 895876.488106329 warm phase slot ready 1 264759",
+    "supervised-fault-ecpwogpi 67c4d959e98541b89defe44987133d38 895883.864279024 bootstrap",
+    "supervised-fault-ecpwogpi 67c4d959e98541b89defe44987133d38 895885.465665577 app imports",
+    "supervised-fault-ecpwogpi 67c4d959e98541b89defe44987133d38 895885.562921388 lifespan",
+    "supervised-fault-ecpwogpi 67c4d959e98541b89defe44987133d38 895885.729867389 warm budgets 180.0 180.0 240.0 2",
+    "supervised-fault-ecpwogpi 67c4d959e98541b89defe44987133d38 895885.796528336 listener bind",
+    "supervised-fault-ecpwogpi 67c4d959e98541b89defe44987133d38 895888.010539283 warm phase reply setup",
+    "supervised-fault-ecpwogpi 67c4d959e98541b89defe44987133d38 895888.011778476 warm phase reply I/O",
+    "supervised-fault-ecpwogpi 67c4d959e98541b89defe44987133d38 895888.216885753 warm phase STT prewarm",
+    "supervised-fault-ecpwogpi 67c4d959e98541b89defe44987133d38 895894.269920905 warm phase inference model 264963 tts",
+    "supervised-fault-ecpwogpi 67c4d959e98541b89defe44987133d38 895897.016083413 warm phase inference model 264963 recall",
+    "supervised-fault-ecpwogpi 67c4d959e98541b89defe44987133d38 895899.226755564 warm phase inference model 264963 stt",
+    "supervised-fault-ecpwogpi 67c4d959e98541b89defe44987133d38 895899.227588821 warm phase worker pool 20792b800c1f44d7a5b162b677e185e1",
+    "supervised-fault-ecpwogpi 67c4d959e98541b89defe44987133d38 895899.228186365 warm phase memory prewarm",
+    "supervised-fault-ecpwogpi 67c4d959e98541b89defe44987133d38 895899.433894622 warm phase heap freeze",
+    "supervised-fault-ecpwogpi 67c4d959e98541b89defe44987133d38 895899.475662287 warm phase local models settled",
+    "supervised-fault-ecpwogpi 67c4d959e98541b89defe44987133d38 895907.718352909 warm phase slot ready 2 265030",
+    "supervised-fault-ecpwogpi 67c4d959e98541b89defe44987133d38 895907.735047516 warm phase slot ready 1 265025"
+   ],
+   "roles": {
+    "264660": "supervisor",
+    "264661": "supervisor.child",
+    "264664": "supervisor.child",
+    "264667": "supervisor.child",
+    "264670": "supervisor.child",
+    "264682": "server",
+    "264698": "inference",
+    "264759": "worker-1",
+    "264766": "worker-2",
+    "264953": "server",
+    "264963": "inference",
+    "265025": "worker-1",
+    "265030": "worker-2"
+   },
+   "watch": [
+    {
+     "cpu_ticks": 7,
+     "cpus": "0-1",
+     "monotonic": 895849.289054253,
+     "pid": 264682,
+     "runqueue_wait_ns": 897413,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 15,
+     "cpus": "0-1",
+     "monotonic": 895849.394265745,
+     "pid": 264682,
+     "runqueue_wait_ns": 1086097,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 23,
+     "cpus": "0-1",
+     "monotonic": 895849.498486979,
+     "pid": 264682,
+     "runqueue_wait_ns": 1421136,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 556,
+     "cpus": "0-1",
+     "monotonic": 895875.989739498,
+     "pid": 264682,
+     "runqueue_wait_ns": 891036259,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 556,
+     "cpus": "0-1",
+     "monotonic": 895876.095388968,
+     "pid": 264682,
+     "runqueue_wait_ns": 896180835,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 557,
+     "cpus": "0-1",
+     "monotonic": 895876.199788954,
+     "pid": 264682,
+     "runqueue_wait_ns": 901030619,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 557,
+     "cpus": "0-1",
+     "monotonic": 895876.305163757,
+     "pid": 264682,
+     "runqueue_wait_ns": 901977124,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 558,
+     "cpus": "0-1",
+     "monotonic": 895876.409759668,
+     "pid": 264682,
+     "runqueue_wait_ns": 908145421,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 558,
+     "cpus": "0-1",
+     "monotonic": 895876.515090296,
+     "pid": 264682,
+     "runqueue_wait_ns": 912748531,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 559,
+     "cpus": "0-1",
+     "monotonic": 895876.621319135,
+     "pid": 264682,
+     "runqueue_wait_ns": 912854910,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 560,
+     "cpus": "0-1",
+     "monotonic": 895876.726416987,
+     "pid": 264682,
+     "runqueue_wait_ns": 913304813,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 561,
+     "cpus": "0-1",
+     "monotonic": 895876.831495763,
+     "pid": 264682,
+     "runqueue_wait_ns": 913623451,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 561,
+     "cpus": "0-1",
+     "monotonic": 895876.936242493,
+     "pid": 264682,
+     "runqueue_wait_ns": 914411107,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 562,
+     "cpus": "0-1",
+     "monotonic": 895877.040569169,
+     "pid": 264682,
+     "runqueue_wait_ns": 915015551,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 562,
+     "cpus": "0-1",
+     "monotonic": 895877.146509314,
+     "pid": 264682,
+     "runqueue_wait_ns": 915031790,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 562,
+     "cpus": "0-1",
+     "monotonic": 895877.250427076,
+     "pid": 264682,
+     "runqueue_wait_ns": 915119865,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 562,
+     "cpus": "0-1",
+     "monotonic": 895877.35450245,
+     "pid": 264682,
+     "runqueue_wait_ns": 917759587,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 563,
+     "cpus": "0-1",
+     "monotonic": 895877.45822576,
+     "pid": 264682,
+     "runqueue_wait_ns": 917759587,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 564,
+     "cpus": "0-1",
+     "monotonic": 895877.562899179,
+     "pid": 264682,
+     "runqueue_wait_ns": 917903386,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 564,
+     "cpus": "0-1",
+     "monotonic": 895877.668209508,
+     "pid": 264682,
+     "runqueue_wait_ns": 918571167,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 565,
+     "cpus": "0-1",
+     "monotonic": 895877.774398872,
+     "pid": 264682,
+     "runqueue_wait_ns": 918611291,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 566,
+     "cpus": "0-1",
+     "monotonic": 895877.878427376,
+     "pid": 264682,
+     "runqueue_wait_ns": 919729458,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 567,
+     "cpus": "0-1",
+     "monotonic": 895877.983480021,
+     "pid": 264682,
+     "runqueue_wait_ns": 920012208,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 567,
+     "cpus": "0-1",
+     "monotonic": 895878.088427025,
+     "pid": 264682,
+     "runqueue_wait_ns": 925468129,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 567,
+     "cpus": "0-1",
+     "monotonic": 895878.194355058,
+     "pid": 264682,
+     "runqueue_wait_ns": 925468129,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 568,
+     "cpus": "0-1",
+     "monotonic": 895878.299956535,
+     "pid": 264682,
+     "runqueue_wait_ns": 928882601,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 568,
+     "cpus": "0-1",
+     "monotonic": 895878.404085311,
+     "pid": 264682,
+     "runqueue_wait_ns": 928910443,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 569,
+     "cpus": "0-1",
+     "monotonic": 895878.507922289,
+     "pid": 264682,
+     "runqueue_wait_ns": 938732508,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 570,
+     "cpus": "0-1",
+     "monotonic": 895878.6121583,
+     "pid": 264682,
+     "runqueue_wait_ns": 940130569,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 570,
+     "cpus": "0-1",
+     "monotonic": 895878.716273741,
+     "pid": 264682,
+     "runqueue_wait_ns": 943878427,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 571,
+     "cpus": "0-1",
+     "monotonic": 895878.821923931,
+     "pid": 264682,
+     "runqueue_wait_ns": 955499546,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 571,
+     "cpus": "0-1",
+     "monotonic": 895878.927273124,
+     "pid": 264682,
+     "runqueue_wait_ns": 956182046,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 572,
+     "cpus": "0-1",
+     "monotonic": 895879.033172382,
+     "pid": 264682,
+     "runqueue_wait_ns": 958437766,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 574,
+     "cpus": "0-1",
+     "monotonic": 895879.137215083,
+     "pid": 264682,
+     "runqueue_wait_ns": 965951214,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 575,
+     "cpus": "0-1",
+     "monotonic": 895879.240782815,
+     "pid": 264682,
+     "runqueue_wait_ns": 971586399,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 575,
+     "cpus": "0-1",
+     "monotonic": 895879.344153067,
+     "pid": 264682,
+     "runqueue_wait_ns": 971586399,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 575,
+     "cpus": "0-1",
+     "monotonic": 895879.44732429,
+     "pid": 264682,
+     "runqueue_wait_ns": 971586399,
+     "starttime": 89584920
+    },
+    {
+     "cpu_ticks": 2,
+     "cpus": "0-1",
+     "monotonic": 895883.832169339,
+     "pid": 264953,
+     "runqueue_wait_ns": 783338,
+     "starttime": 89588380
+    },
+    {
+     "cpu_ticks": 12,
+     "cpus": "0-1",
+     "monotonic": 895883.935527849,
+     "pid": 264953,
+     "runqueue_wait_ns": 2845002,
+     "starttime": 89588380
+    },
+    {
+     "cpu_ticks": 22,
+     "cpus": "0-1",
+     "monotonic": 895884.039744454,
+     "pid": 264953,
+     "runqueue_wait_ns": 4087822,
+     "starttime": 89588380
+    },
+    {
+     "cpu_ticks": 552,
+     "cpus": "0-1",
+     "monotonic": 895907.334115585,
+     "pid": 264953,
+     "runqueue_wait_ns": 706811109,
+     "starttime": 89588380
+    },
+    {
+     "cpu_ticks": 552,
+     "cpus": "0-1",
+     "monotonic": 895907.440338562,
+     "pid": 264953,
+     "runqueue_wait_ns": 717707870,
+     "starttime": 89588380
+    },
+    {
+     "cpu_ticks": 553,
+     "cpus": "0-1",
+     "monotonic": 895907.544717165,
+     "pid": 264953,
+     "runqueue_wait_ns": 717889972,
+     "starttime": 89588380
+    },
+    {
+     "cpu_ticks": 553,
+     "cpus": "0-1",
+     "monotonic": 895907.648395337,
+     "pid": 264953,
+     "runqueue_wait_ns": 724374973,
+     "starttime": 89588380
+    },
+    {
+     "cpu_ticks": 554,
+     "cpus": "0-1",
+     "monotonic": 895907.752301897,
+     "pid": 264953,
+     "runqueue_wait_ns": 729946138,
+     "starttime": 89588380
+    },
+    {
+     "cpu_ticks": 555,
+     "cpus": "0-1",
+     "monotonic": 895907.856139154,
+     "pid": 264953,
+     "runqueue_wait_ns": 729946138,
+     "starttime": 89588380
+    },
+    {
+     "cpu_ticks": 555,
+     "cpus": "0-1",
+     "monotonic": 895907.960917001,
+     "pid": 264953,
+     "runqueue_wait_ns": 730164718,
+     "starttime": 89588380
+    },
+    {
+     "cpu_ticks": 556,
+     "cpus": "0-1",
+     "monotonic": 895908.065683728,
+     "pid": 264953,
+     "runqueue_wait_ns": 730376777,
+     "starttime": 89588380
+    },
+    {
+     "cpu_ticks": 556,
+     "cpus": "0-1",
+     "monotonic": 895908.170316668,
+     "pid": 264953,
+     "runqueue_wait_ns": 730542287,
+     "starttime": 89588380
+    },
+    {
+     "cpu_ticks": 557,
+     "cpus": "0-1",
+     "monotonic": 895908.276909424,
+     "pid": 264953,
+     "runqueue_wait_ns": 730862286,
+     "starttime": 89588380
+    },
+    {
+     "cpu_ticks": 558,
+     "cpus": "0-1",
+     "monotonic": 895908.383224937,
+     "pid": 264953,
+     "runqueue_wait_ns": 730953557,
+     "starttime": 89588380
+    },
+    {
+     "cpu_ticks": 558,
+     "cpus": "0-1",
+     "monotonic": 895908.489216961,
+     "pid": 264953,
+     "runqueue_wait_ns": 734480120,
+     "starttime": 89588380
+    }
+   ]
+  },
+  "supervised-fault-zw55sl6s": {
+   "announced": {
+    "263418": "91fca3d87d174e3586da27bf1487796b"
+   },
+   "evidence": {
+    "arm_kind": "loaded",
+    "clock_ticks_per_second": 100,
+    "container_effective_cpus": "0-7",
+    "in_flight_confirmed": true,
+    "mean_pinned_cpu_capacity_fraction": 0.026061,
+    "memory_max_bytes": 8589934592,
+    "minimum_runqueue_wait_ns": 1000000,
+    "observation_seconds": 0.76743,
+    "observed_server_cpus": "0-1",
+    "pid": 263418,
+    "process_cpu_seconds": 0.04,
+    "process_cpu_ticks_delta": 4,
+    "process_cpu_ticks_end": 563,
+    "process_cpu_ticks_start": 559,
+    "process_runqueue_wait_ns_delta": 6482647,
+    "process_runqueue_wait_ns_end": 840544498,
+    "process_runqueue_wait_ns_start": 834061851,
+    "requested_server_cpus": "0-1",
+    "roles": {
+     "inference": {
+      "observed_cpus": [
+       "0-1"
+      ],
+      "pids_end": [
+       263434
+      ],
+      "pids_start": [
+       263434
+      ],
+      "process_cpu_ticks_delta": 1,
+      "process_cpu_ticks_end": 1315,
+      "process_cpu_ticks_start": 1314,
+      "process_runqueue_wait_ns_delta": 4072727,
+      "process_runqueue_wait_ns_end": 493039526,
+      "process_runqueue_wait_ns_start": 488966799
+     },
+     "launcher": {
+      "observed_cpus": [
+       "0-1"
+      ],
+      "pids_end": [
+       263373,
+       263409
+      ],
+      "pids_start": [
+       263373,
+       263409
+      ],
+      "process_cpu_ticks_delta": 0,
+      "process_cpu_ticks_end": 235,
+      "process_cpu_ticks_start": 235,
+      "process_runqueue_wait_ns_delta": 0,
+      "process_runqueue_wait_ns_end": 17790348,
+      "process_runqueue_wait_ns_start": 17790348
+     },
+     "server": {
+      "observed_cpus": [
+       "0-1"
+      ],
+      "pids_end": [
+       263418
+      ],
+      "pids_start": [
+       263418
+      ],
+      "process_cpu_ticks_delta": 4,
+      "process_cpu_ticks_end": 563,
+      "process_cpu_ticks_start": 559,
+      "process_runqueue_wait_ns_delta": 6482647,
+      "process_runqueue_wait_ns_end": 840544498,
+      "process_runqueue_wait_ns_start": 834061851
+     },
+     "supervisor": {
+      "observed_cpus": [
+       "0-1"
+      ],
+      "pids_end": [
+       263396
+      ],
+      "pids_start": [
+       263396
+      ],
+      "process_cpu_ticks_delta": 1,
+      "process_cpu_ticks_end": 45,
+      "process_cpu_ticks_start": 44,
+      "process_runqueue_wait_ns_delta": 1492127,
+      "process_runqueue_wait_ns_end": 102171477,
+      "process_runqueue_wait_ns_start": 100679350
+     },
+     "supervisor.child": {
+      "observed_cpus": [
+       "0-1"
+      ],
+      "pids_end": [
+       263397,
+       263400,
+       263403,
+       263406
+      ],
+      "pids_start": [
+       263397,
+       263400,
+       263403,
+       263406
+      ],
+      "process_cpu_ticks_delta": 0,
+      "process_cpu_ticks_end": 70,
+      "process_cpu_ticks_start": 70,
+      "process_runqueue_wait_ns_delta": 0,
+      "process_runqueue_wait_ns_end": 1082754878,
+      "process_runqueue_wait_ns_start": 1082754878
+     },
+     "worker-1": {
+      "observed_cpus": [
+       "0-1"
+      ],
+      "pids_end": [
+       263491
+      ],
+      "pids_start": [
+       263491
+      ],
+      "process_cpu_ticks_delta": 3,
+      "process_cpu_ticks_end": 770,
+      "process_cpu_ticks_start": 767,
+      "process_runqueue_wait_ns_delta": 13472512,
+      "process_runqueue_wait_ns_end": 518931349,
+      "process_runqueue_wait_ns_start": 505458837
+     },
+     "worker-2": {
+      "observed_cpus": [
+       "0-1"
+      ],
+      "pids_end": [
+       263496
+      ],
+      "pids_start": [
+       263496
+      ],
+      "process_cpu_ticks_delta": 4,
+      "process_cpu_ticks_end": 803,
+      "process_cpu_ticks_start": 799,
+      "process_runqueue_wait_ns_delta": 8004096,
+      "process_runqueue_wait_ns_end": 516099627,
+      "process_runqueue_wait_ns_start": 508095531
+     }
+    },
+    "run_id": "b6d7c48ec9bd430199247c26a4482b90",
+    "schema_version": 1,
+    "server_id": "supervised-fault-zw55sl6s",
+    "supervised": true
+   },
+   "imports": [
+    [
+     263396,
+     89474408
+    ],
+    [
+     263397,
+     89474435
+    ],
+    [
+     263400,
+     89474435
+    ],
+    [
+     263403,
+     89474437
+    ],
+    [
+     263406,
+     89474437
+    ],
+    [
+     263418,
+     89474611
+    ],
+    [
+     263434,
+     89474809
+    ],
+    [
+     263491,
+     89476085
+    ],
+    [
+     263496,
+     89476094
+    ]
+   ],
+   "live_processes": [
+    {
+     "pid": 263373,
+     "role": "launcher",
+     "starttime": 89473925
+    },
+    {
+     "pid": 263396,
+     "role": "supervisor",
+     "starttime": 89474408
+    },
+    {
+     "pid": 263397,
+     "role": "supervisor.child",
+     "starttime": 89474435
+    },
+    {
+     "pid": 263400,
+     "role": "supervisor.child",
+     "starttime": 89474435
+    },
+    {
+     "pid": 263403,
+     "role": "supervisor.child",
+     "starttime": 89474437
+    },
+    {
+     "pid": 263406,
+     "role": "supervisor.child",
+     "starttime": 89474437
+    },
+    {
+     "pid": 263409,
+     "role": "launcher",
+     "starttime": 89474438
+    },
+    {
+     "pid": 263418,
+     "role": "server",
+     "starttime": 89474611
+    },
+    {
+     "pid": 263434,
+     "role": "inference",
+     "starttime": 89474809
+    },
+    {
+     "pid": 263491,
+     "role": "worker-1",
+     "starttime": 89476085
+    },
+    {
+     "pid": 263496,
+     "role": "worker-2",
+     "starttime": 89476094
+    }
+   ],
+   "progress": [
+    "supervised-fault-zw55sl6s 91fca3d87d174e3586da27bf1487796b 894746.174218426 bootstrap",
+    "supervised-fault-zw55sl6s 91fca3d87d174e3586da27bf1487796b 894747.663223363 app imports",
+    "supervised-fault-zw55sl6s 91fca3d87d174e3586da27bf1487796b 894747.741206072 lifespan",
+    "supervised-fault-zw55sl6s 91fca3d87d174e3586da27bf1487796b 894747.996481394 warm budgets 180.0 180.0 240.0 2",
+    "supervised-fault-zw55sl6s 91fca3d87d174e3586da27bf1487796b 894748.090656295 listener bind",
+    "supervised-fault-zw55sl6s 91fca3d87d174e3586da27bf1487796b 894750.407984883 warm phase reply setup",
+    "supervised-fault-zw55sl6s 91fca3d87d174e3586da27bf1487796b 894750.409691965 warm phase reply I/O",
+    "supervised-fault-zw55sl6s 91fca3d87d174e3586da27bf1487796b 894750.618219561 warm phase STT prewarm",
+    "supervised-fault-zw55sl6s 91fca3d87d174e3586da27bf1487796b 894756.067809242 warm phase inference model 263434 tts",
+    "supervised-fault-zw55sl6s 91fca3d87d174e3586da27bf1487796b 894758.82272337 warm phase inference model 263434 recall",
+    "supervised-fault-zw55sl6s 91fca3d87d174e3586da27bf1487796b 894760.81713707 warm phase inference model 263434 stt",
+    "supervised-fault-zw55sl6s 91fca3d87d174e3586da27bf1487796b 894760.81797731 warm phase worker pool d55e95d9c3984910a46e8e210fb4503c",
+    "supervised-fault-zw55sl6s 91fca3d87d174e3586da27bf1487796b 894760.818653838 warm phase memory prewarm",
+    "supervised-fault-zw55sl6s 91fca3d87d174e3586da27bf1487796b 894760.995634104 warm phase heap freeze",
+    "supervised-fault-zw55sl6s 91fca3d87d174e3586da27bf1487796b 894761.019874727 warm phase local models settled",
+    "supervised-fault-zw55sl6s 91fca3d87d174e3586da27bf1487796b 894770.017490827 warm phase slot ready 2 263496",
+    "supervised-fault-zw55sl6s 91fca3d87d174e3586da27bf1487796b 894770.028604844 warm phase slot ready 1 263491"
+   ],
+   "roles": {
+    "263396": "supervisor",
+    "263397": "supervisor.child",
+    "263400": "supervisor.child",
+    "263403": "supervisor.child",
+    "263406": "supervisor.child",
+    "263418": "server",
+    "263434": "inference",
+    "263491": "worker-1",
+    "263496": "worker-2"
+   },
+   "watch": [
+    {
+     "cpu_ticks": 4,
+     "cpus": "0-1",
+     "monotonic": 894746.164776153,
+     "pid": 263418,
+     "runqueue_wait_ns": 391323,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 14,
+     "cpus": "0-1",
+     "monotonic": 894746.269642333,
+     "pid": 263418,
+     "runqueue_wait_ns": 1023169,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 25,
+     "cpus": "0-1",
+     "monotonic": 894746.373938739,
+     "pid": 263418,
+     "runqueue_wait_ns": 1397581,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 0,
+     "cpus": "0-1",
+     "monotonic": 894760.965883768,
+     "pid": 263496,
+     "runqueue_wait_ns": 3241128,
+     "starttime": 89476094
+    },
+    {
+     "cpu_ticks": 552,
+     "cpus": "0-1",
+     "monotonic": 894769.586093891,
+     "pid": 263418,
+     "runqueue_wait_ns": 811264897,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 552,
+     "cpus": "0-1",
+     "monotonic": 894769.693119411,
+     "pid": 263418,
+     "runqueue_wait_ns": 816927524,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 553,
+     "cpus": "0-1",
+     "monotonic": 894769.799144152,
+     "pid": 263418,
+     "runqueue_wait_ns": 821547819,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 554,
+     "cpus": "0-1",
+     "monotonic": 894769.905056739,
+     "pid": 263418,
+     "runqueue_wait_ns": 826695540,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 555,
+     "cpus": "0-1",
+     "monotonic": 894770.009427338,
+     "pid": 263418,
+     "runqueue_wait_ns": 829082687,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 555,
+     "cpus": "0-1",
+     "monotonic": 894770.113456384,
+     "pid": 263418,
+     "runqueue_wait_ns": 829650502,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 556,
+     "cpus": "0-1",
+     "monotonic": 894770.218469245,
+     "pid": 263418,
+     "runqueue_wait_ns": 829655512,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 556,
+     "cpus": "0-1",
+     "monotonic": 894770.323338691,
+     "pid": 263418,
+     "runqueue_wait_ns": 830214740,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 556,
+     "cpus": "0-1",
+     "monotonic": 894770.429766857,
+     "pid": 263418,
+     "runqueue_wait_ns": 831084911,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 557,
+     "cpus": "0-1",
+     "monotonic": 894770.535110612,
+     "pid": 263418,
+     "runqueue_wait_ns": 831090000,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 558,
+     "cpus": "0-1",
+     "monotonic": 894770.63976679,
+     "pid": 263418,
+     "runqueue_wait_ns": 832724233,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 559,
+     "cpus": "0-1",
+     "monotonic": 894770.745480515,
+     "pid": 263418,
+     "runqueue_wait_ns": 833544691,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 559,
+     "cpus": "0-1",
+     "monotonic": 894770.85046991,
+     "pid": 263418,
+     "runqueue_wait_ns": 834061851,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 560,
+     "cpus": "0-1",
+     "monotonic": 894770.955266428,
+     "pid": 263418,
+     "runqueue_wait_ns": 834313714,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 560,
+     "cpus": "0-1",
+     "monotonic": 894771.062211141,
+     "pid": 263418,
+     "runqueue_wait_ns": 835823154,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 561,
+     "cpus": "0-1",
+     "monotonic": 894771.168195916,
+     "pid": 263418,
+     "runqueue_wait_ns": 836597156,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 561,
+     "cpus": "0-1",
+     "monotonic": 894771.273488454,
+     "pid": 263418,
+     "runqueue_wait_ns": 836887370,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 561,
+     "cpus": "0-1",
+     "monotonic": 894771.37917753,
+     "pid": 263418,
+     "runqueue_wait_ns": 836951700,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 562,
+     "cpus": "0-1",
+     "monotonic": 894771.483385248,
+     "pid": 263418,
+     "runqueue_wait_ns": 837588223,
+     "starttime": 89474611
+    },
+    {
+     "cpu_ticks": 563,
+     "cpus": "0-1",
+     "monotonic": 894771.587892821,
+     "pid": 263418,
+     "runqueue_wait_ns": 839481313,
+     "starttime": 89474611
+    }
+   ]
+  }
+ }
+}

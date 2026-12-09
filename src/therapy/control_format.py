@@ -1,0 +1,118 @@
+"""Read-only compatibility checks for dormant data-control formats."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+from contextlib import closing
+from pathlib import Path
+from typing import cast
+
+from therapy import root_publication
+
+FORMAT_MARKER = ".data-control-format.json"
+SUPPORTED_CONTROL_FORMAT = 0
+
+
+class ControlFormatError(RuntimeError):
+    pass
+
+
+class ControlFormatUnavailable(RuntimeError):
+    pass
+
+
+def check_compatibility(root: Path | None = None, *, supported: int = SUPPORTED_CONTROL_FORMAT) -> int:
+    directory = root if root is not None else Path(os.environ.get("THERAPY_DATA_DIR", "./data"))
+    try:
+        root_publication.require_admission(directory)
+    except (OSError, root_publication.PublicationConflict) as exc:
+        raise ControlFormatError(str(exc)) from exc
+    marker = directory / FORMAT_MARKER
+    try:
+        with marker.open("rb") as source:
+            raw = source.read(4097)
+    except FileNotFoundError:
+        if marker.is_symlink():
+            raise ControlFormatError("Unreadable data control format marker") from None
+        version = _database_format(directory)
+        if version > supported:
+            raise ControlFormatError(f"Data control format {version} requires a newer executable") from None
+        return version
+    except OSError as exc:
+        raise ControlFormatError("Unreadable data control format marker") from exc
+    try:
+        value = json.loads(raw) if len(raw) <= 4096 else None
+        version = cast(dict[str, object], value).get("format_version") if isinstance(value, dict) else None
+        if type(version) is not int or version <= 0:
+            raise ValueError
+    except (ValueError, UnicodeError) as exc:
+        raise ControlFormatError("Invalid data control format marker") from exc
+    database_version = _database_format(directory)
+    if database_version and database_version != version:
+        raise ControlFormatError("Conflicting data control format markers")
+    if version > supported:
+        raise ControlFormatError(f"Data control format {version} requires a newer executable")
+    return version
+
+
+def launch_rollback(
+    root: Path, command: list[str], *, executable_format: int | None,
+    active_root: Path | None = None, executable_revision: str | None = None,
+    supported_writer_revisions: frozenset[str] = frozenset(),
+) -> int:
+    if active_root is not None and root.resolve() != active_root.resolve():
+        raise ControlFormatError("Rollback requires the canonical active root")
+    version = check_compatibility(root, supported=0 if executable_format is None else executable_format)
+    if version and (active_root is None or executable_revision not in supported_writer_revisions):
+        raise ControlFormatError("Rollback writer revision is below or unverified for the supported floor")
+    return subprocess.call(command)
+
+
+def _database_format(directory: Path) -> int:
+    active = directory / "therapy-v2.db"
+    if not active.exists():
+        return 0
+    active = active.resolve()
+    try:
+        wal = active.with_name(active.name + "-wal")
+        if not wal.exists() and _header(active)[18:20] == b"\x02\x02":
+            version = _read_database_format(active, immutable=True)
+            if not wal.exists():
+                return version
+        return _read_database_format(active, immutable=False)
+    except sqlite3.Error as exc:
+        raise ControlFormatError("Unreadable data control format migration record") from exc
+
+
+def _header(active: Path) -> bytes:
+    # Closing any descriptor on the database drops every SQLite lock this process
+    # holds on it, so another process reads the header.
+    try:
+        return subprocess.run(["head", "-c", "20", "--", str(active)], capture_output=True, check=True, timeout=30.0).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ControlFormatUnavailable("Data control format header is unreadable") from exc
+
+
+def _read_database_format(active: Path, *, immutable: bool) -> int:
+    try:
+        with closing(sqlite3.connect(f"{active.as_uri()}?mode=ro" + ("&immutable=1" if immutable else ""), uri=True, timeout=30.0)) as reader:
+            names = {row[0] for row in reader.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+            if "schema_migrations" not in names:
+                if "data_control" in names:
+                    raise ControlFormatError("Missing data control format migration record")
+                return 0
+            row = reader.execute("SELECT version FROM schema_migrations WHERE component='data_control'").fetchone()
+            if row is None:
+                if "data_control" in names:
+                    raise ControlFormatError("Missing data control format migration record")
+                return 0
+            if type(row[0]) is not int or row[0] <= 0:
+                raise ControlFormatError("Invalid data control format migration record")
+            return row[0]
+    except sqlite3.Error as exc:
+        if (getattr(exc, "sqlite_errorcode", 0) & 255) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+            raise ControlFormatUnavailable("Data control format check is temporarily busy") from exc
+        raise ControlFormatError("Unreadable data control format migration record") from exc

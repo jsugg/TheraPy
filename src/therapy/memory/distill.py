@@ -1,10 +1,7 @@
-"""User-model v1 distillation: session transcript → durable facts (SPEC §8).
+"""Session distillation: extract stable personal facts as canonical statements.
 
-The full property-graph model (SPEC Appendix A) lands in later phases; v1
-keeps the core loop honest — distinctive personal facts are extracted at
-session end as canonical-English statements and accumulated in the store,
-so every new conversation starts knowing who it is talking to. Exact
-re-statements reinforce (occurrence counts), never duplicate.
+Facts extracted at session end are accumulated and reinforced by re-occurrence;
+exact duplicates increment counters rather than accumulate.
 """
 
 from therapy.memory.summarizer import complete, render_transcript

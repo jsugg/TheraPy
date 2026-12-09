@@ -1,4 +1,4 @@
-from tests.type_contracts import HttpTestClient
+from tests.utils.type_contracts import HttpTestClient
 from therapy import __version__
 
 

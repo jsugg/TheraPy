@@ -1,4 +1,4 @@
-"""Langfuse Cloud leg of the O0.3 backend acceptance spike (audit F-04).
+"""Langfuse Cloud leg of the backend acceptance spike.
 
 Runs the identical checked-in fixture corpus against Langfuse Cloud using an
 owner-scoped test key (LANGFUSE_{PUBLIC,SECRET}_KEY / LANGFUSE_BASE_URL from
@@ -81,9 +81,7 @@ def _api(
     url = f"{base}{path}"
     if params:
         url += "?" + urllib.parse.urlencode(params)
-    request = urllib.request.Request(
-        url, headers={"Authorization": f"Basic {auth}"}
-    )
+    request = urllib.request.Request(url, headers={"Authorization": f"Basic {auth}"})
     for attempt in range(6):
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
@@ -203,9 +201,7 @@ def main() -> int:
                 raise TypeError("Langfuse observations must be JSON objects")
             stored = None
             for index, observation in enumerate(cast(list[object], observations)):
-                obs = _json_object(
-                    observation, f"Langfuse observations[{index}]"
-                )
+                obs = _json_object(observation, f"Langfuse observations[{index}]")
                 metadata = obs.get("metadata")
                 meta = (
                     _json_object(metadata, "Langfuse observation metadata")
@@ -214,9 +210,7 @@ def main() -> int:
                 )
                 attributes_value = meta.get("attributes")
                 attrs = (
-                    _json_object(
-                        attributes_value, "Langfuse observation attributes"
-                    )
+                    _json_object(attributes_value, "Langfuse observation attributes")
                     if attributes_value is not None
                     else {}
                 )
@@ -272,9 +266,7 @@ def main() -> int:
         else "trace_set_changed",
     }
 
-    result["overall_pass"] = all(
-        bool(check["passed"]) for check in checks.values()
-    )
+    result["overall_pass"] = all(bool(check["passed"]) for check in checks.values())
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     print(

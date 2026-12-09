@@ -1,4 +1,4 @@
-"""Pipecat signaling and pipeline runtime adapter (SPEC §5)."""
+"""Pipecat signaling and pipeline runtime adapter."""
 
 from therapy.integrations.pipecat.runtime import PipecatVoiceGateway
 

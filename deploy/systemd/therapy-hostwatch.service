@@ -12,6 +12,7 @@ Group=therapy
 WorkingDirectory=/opt/therapy
 Environment=DOCKER_HOST=unix:///run/therapy-docker/docker.sock
 Environment=DOCKER_CONFIG=/etc/therapy/docker
+Environment=COMPOSE_ENV_FILES=/etc/therapy/vps.env
 Environment=HOSTWATCH_URL=http://127.0.0.1:8000/health
 Environment=HOSTWATCH_STATE_FILE=/var/lib/therapy-hostwatch/state.json
 Environment=PYTHONDONTWRITEBYTECODE=1

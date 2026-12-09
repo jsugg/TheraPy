@@ -81,9 +81,14 @@ def _dm_crypt(device: Path, ancestors: set[Path]) -> CryptStatus:
 
 
 def live_storage_paths(root: Path) -> tuple[Path, ...]:
+    from therapy.database import DATABASE_NAME, LEGACY_DATABASE_NAME
     from therapy.observability.config import interaction_journal_path
 
-    databases = (root / "therapy.db", interaction_journal_path(root))
+    databases = (
+        root / DATABASE_NAME,
+        root / LEGACY_DATABASE_NAME,
+        interaction_journal_path(root),
+    )
     sidecars = tuple(
         path.with_name(path.name + suffix)
         for database in databases
@@ -94,6 +99,7 @@ def live_storage_paths(root: Path) -> tuple[Path, ...]:
         *databases,
         *sidecars,
         root / MARKER_NAME,
+        root / ".owner-keys",
         root / "audio",
         root / "research",
         root / "tombstone.key",

@@ -1,4 +1,4 @@
-"""Privacy-safe property-graph self-model (SPEC Appendix A; Phase 4 A–D).
+"""Privacy-safe property-graph self-model.
 
 Nodes and edges share one evidence-gated lifecycle. Evidence is normalized and
 auditable; model-supplied source authority is rejected; deletions create keyed
@@ -11,13 +11,17 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager
+import threading
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, NotRequired, Protocol, TypedDict, cast
 from uuid import uuid4
 
+from therapy.control_format import check_compatibility
+from therapy.database import open_database_path, owner_key_directory
 from therapy.knowledge.schema import (
     CLAIM_STATUSES,
     EDGE_TYPES,
@@ -34,6 +38,7 @@ from therapy.knowledge.schema import (
     tombstone_digest,
 )
 from therapy.server.data_marker import confined_sqlite_path
+from therapy.write_fence import FencedConnection
 
 STATUSES = CLAIM_STATUSES
 SOURCES: tuple[str, ...] = ("conversation", "user-stated", "ser")
@@ -64,6 +69,7 @@ type GraphMutationOperation = Literal[
 ]
 type GraphMutationOutcome = Literal["success", "error", "timeout", "rejected"]
 type SuppressionTableClass = Literal["node", "edge", "file", "turn"]
+type DroppedEdgeReason = Literal["endpoint_unresolved", "self_loop"]
 
 
 def _record_graph_mutation(
@@ -101,6 +107,18 @@ def _graph_error_outcome(error: BaseException) -> Literal["error", "timeout"]:
     ) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
         return "timeout"
     return "error"
+
+
+class SessionLeaseRevokedError(RuntimeError):
+    """A finalizer's lease was revoked by a start that committed since (C2 LD20)."""
+
+
+@dataclass(frozen=True, slots=True)
+class SessionLease:
+    """What a finalizer writes under: a graph write names no session of its own."""
+
+    session_id: str
+    lease_g: int
 
 
 class GraphQuote(TypedDict):
@@ -242,23 +260,61 @@ class UserModel:
     def __init__(self, data_dir: Path | None = None) -> None:
         """Open graph store and apply ordered migrations."""
         self.data_dir = data_dir or Path(os.environ.get("THERAPY_DATA_DIR", "./data"))
+        check_compatibility(self.data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self._db_path = self.data_dir / "therapy.db"
+        self._db_path = open_database_path(self.data_dir)
         self.schema_backup_path = migrate_database(self._db_path)
         self._tombstone_key = self._load_tombstone_key()
+        self._thread_local = threading.local()
         self.migrate_v1_facts()
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
-        connection = sqlite3.connect(confined_sqlite_path(self._db_path), timeout=30.0)
-        connection.row_factory = sqlite3.Row
-        try:
-            connection.execute("PRAGMA journal_mode=WAL")
+        """Yield a per-thread SQLite connection, reused across calls.
+
+        AC-1 P1-a: one connection per worker thread instead of one per read.
+        `journal_mode=WAL` is declared once in `migrate_database`; the only
+        connection-scoped pragmas left here are `foreign_keys`, `busy_timeout`,
+        and `synchronous=NORMAL` (durable under WAL). A connection that raises is
+        dropped so a corrupted or locked handle cannot poison later calls on the
+        same thread.
+        """
+        connection = getattr(self._thread_local, "conn", None)
+        if connection is None:
+            connection = sqlite3.connect(
+                confined_sqlite_path(self._db_path), timeout=30.0, factory=FencedConnection
+            )
+            connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA busy_timeout=30000")
+            connection.execute("PRAGMA synchronous=NORMAL")
+            # Disable auto-checkpoint; maintenance truncates the WAL explicitly.
+            connection.execute("PRAGMA wal_autocheckpoint=0")
+            self._thread_local.conn = connection
+        try:
             yield connection
-        finally:
-            connection.close()
+        except Exception:
+            # Drop a handle that may be locked or corrupted; the next call
+            # reopens clean. Swallowing the error would leave a bad conn cached.
+            self._invalidate_connection()
+            raise
+
+    def _invalidate_connection(self) -> None:
+        """Close and discard the current thread's cached connection."""
+        connection = getattr(self._thread_local, "conn", None)
+        if connection is not None:
+            self._thread_local.conn = None
+            with suppress(sqlite3.Error):
+                connection.close()
+
+    def invalidate_connections(self) -> None:
+        """Flush every cached per-thread connection to the graph database.
+
+        AC-1 P1-a: after a validated owner-data restore replaces `therapy.db`
+        on disk, a handle cached on a live worker thread still points at the old
+        inode. Drop it so the next call reopens the restored file.
+        """
+        self._invalidate_connection()
 
     def _load_tombstone_key(self) -> bytes:
         return load_or_create_tombstone_key(self.data_dir)
@@ -267,7 +323,8 @@ class UserModel:
         """Reload keyed deletion identity after a validated owner-data restore."""
         self._tombstone_key = self._load_tombstone_key()
 
-    def _digest(self, value: str) -> str:
+    def digest(self, value: str) -> str:
+        """`value` under this model's tombstone key, as a tombstone records it."""
         return tombstone_digest(self._tombstone_key, value)
 
     def _node_signature(self, type_: str, statement: str) -> str:
@@ -316,7 +373,7 @@ class UserModel:
     ) -> bool:
         row = connection.execute(
             "SELECT 1 FROM tombstones WHERE digest = ? AND claim_kind = ?",
-            (self._digest(signature), claim_kind),
+            (self.digest(signature), claim_kind),
         ).fetchone()
         return row is not None
 
@@ -328,7 +385,7 @@ class UserModel:
             INSERT OR IGNORE INTO tombstones (digest, claim_kind, created_at)
             VALUES (?, ?, ?)
             """,
-            (self._digest(signature), claim_kind, _utc_now()),
+            (self.digest(signature), claim_kind, _utc_now()),
         )
 
     # ------------------------------------------------------------------
@@ -411,7 +468,7 @@ class UserModel:
                             ) VALUES (?, ?, ?, ?, ?, ?)
                             """,
                             (
-                                self._digest(f"boundary:{value}"),
+                                self.digest(f"boundary:{value}"),
                                 counts["graph_claims_removed"],
                                 counts["inbox_rows_removed"],
                                 counts["summaries_removed"],
@@ -666,9 +723,14 @@ class UserModel:
     # ------------------------------------------------------------------
 
     def add_observation(
-        self, text: str, *, session_id: str | None = None, language: str | None = None
+        self,
+        text: str,
+        *,
+        session_id: str | None = None,
+        language: str | None = None,
+        client_turn_id: str | None = None,
     ) -> int | None:
-        """Append session-scoped freeform observation unless blocked."""
+        """Append or resolve a session-scoped observation unless blocked."""
         text = text.strip()
         if not text or len(text) > _MAX_QUOTE_CHARS:
             return None
@@ -680,12 +742,28 @@ class UserModel:
                 cursor = connection.execute(
                     """
                     INSERT INTO observation_inbox
-                        (session_id, text, language, created_at)
-                    VALUES (?, ?, ?, ?)
+                        (session_id, text, language, client_turn_id, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(client_turn_id) WHERE client_turn_id IS NOT NULL
+                    DO NOTHING
+                    RETURNING id
                     """,
-                    (session_id, text, language, _utc_now()),
+                    (session_id, text, language, client_turn_id, _utc_now()),
                 )
-        return cast(int, cursor.lastrowid)
+                inserted = cursor.fetchone()
+                if inserted is not None:
+                    return cast(int, inserted["id"])
+                if client_turn_id is None:
+                    raise RuntimeError("SQLite did not return an observation id")
+                existing = connection.execute(
+                    "SELECT id FROM observation_inbox WHERE client_turn_id = ?",
+                    (client_turn_id,),
+                ).fetchone()
+                if existing is None:
+                    raise RuntimeError(
+                        "SQLite did not resolve the existing observation id"
+                    )
+                return cast(int, existing["id"])
 
     def pending_observations(
         self,
@@ -874,7 +952,9 @@ class UserModel:
         except Exception as error:
             _record_graph_mutation("add_node", _graph_error_outcome(error))
             raise
-        _record_graph_mutation("add_node", "success" if node_id is not None else "rejected")
+        _record_graph_mutation(
+            "add_node", "success" if node_id is not None else "rejected"
+        )
         return node_id
 
     def add_user_statement(
@@ -905,7 +985,9 @@ class UserModel:
         except Exception as error:
             _record_graph_mutation("add_node", _graph_error_outcome(error))
             raise
-        _record_graph_mutation("add_node", "success" if node_id is not None else "rejected")
+        _record_graph_mutation(
+            "add_node", "success" if node_id is not None else "rejected"
+        )
         return node_id
 
     def _upsert_node(
@@ -1088,7 +1170,9 @@ class UserModel:
         except Exception as error:
             _record_graph_mutation("add_edge", _graph_error_outcome(error))
             raise
-        _record_graph_mutation("add_edge", "success" if edge_id is not None else "rejected")
+        _record_graph_mutation(
+            "add_edge", "success" if edge_id is not None else "rejected"
+        )
         return edge_id
 
     def add_user_edge(
@@ -1121,7 +1205,9 @@ class UserModel:
         except Exception as error:
             _record_graph_mutation("add_edge", _graph_error_outcome(error))
             raise
-        _record_graph_mutation("add_edge", "success" if edge_id is not None else "rejected")
+        _record_graph_mutation(
+            "add_edge", "success" if edge_id is not None else "rejected"
+        )
         return edge_id
 
     def _upsert_edge(
@@ -1177,9 +1263,9 @@ class UserModel:
     ) -> int | None:
         signature = self._edge_signature(connection, src, dst, edge_type, statement)
         base_signature = self._edge_base_signature(connection, src, dst, edge_type)
-        if self._is_tombstoned(
-            connection, "edge", signature
-        ) or self._is_tombstoned(connection, "edge", base_signature):
+        if self._is_tombstoned(connection, "edge", signature) or self._is_tombstoned(
+            connection, "edge", base_signature
+        ):
             return None
         now = _utc_now()
         row = connection.execute(
@@ -1274,16 +1360,29 @@ class UserModel:
         extractor_version: str,
         candidates: Sequence[Mapping[str, object]],
         inbox_ids: Sequence[int],
+        lease_g: int | None = None,
+        on_dropped_edge: Callable[[DroppedEdgeReason], None] | None = None,
     ) -> tuple[str, list[int], list[int]]:
-        """Apply one distillation transaction with a bounded mutation outcome."""
+        """Apply one distillation transaction with a bounded mutation outcome.
+
+        A finalizer passes the lease it started with: the transaction applies
+        only while the session still carries it, and otherwise raises
+        `SessionLeaseRevokedError` having written nothing (C2 LD20).
+
+        Without `on_dropped_edge` an unresolvable or self-referencing edge
+        rejects the whole batch. With it, such an edge is skipped and reported,
+        unless every candidate is such an edge, which still rejects the batch.
+        """
         try:
             result = self._apply_distillation(
                 session_id=session_id,
                 extractor_version=extractor_version,
                 candidates=candidates,
                 inbox_ids=inbox_ids,
+                lease_g=lease_g,
+                on_dropped_edge=on_dropped_edge,
             )
-        except (KeyError, PermissionError, ValueError):
+        except (KeyError, PermissionError, ValueError, SessionLeaseRevokedError):
             _record_graph_mutation("distill_apply", "rejected")
             raise
         except Exception as error:
@@ -1299,6 +1398,8 @@ class UserModel:
         extractor_version: str,
         candidates: Sequence[Mapping[str, object]],
         inbox_ids: Sequence[int],
+        lease_g: int | None,
+        on_dropped_edge: Callable[[DroppedEdgeReason], None] | None,
     ) -> tuple[str, list[int], list[int]]:
         """Atomically apply validated candidates, evidence, and inbox consumption."""
         if not session_id:
@@ -1322,6 +1423,10 @@ class UserModel:
             with self._connect() as connection:
                 with connection:
                     connection.execute("BEGIN IMMEDIATE")
+                    self._require_lease(
+                        connection,
+                        None if lease_g is None else SessionLease(session_id, lease_g),
+                    )
                     locked_run = connection.execute(
                         "SELECT state, result_json FROM distillation_runs WHERE id = ?",
                         (run_id,),
@@ -1387,17 +1492,30 @@ class UserModel:
                                     _utc_now(),
                                 ),
                             )
+                    endpoint_errors: list[ValueError] = []
                     for index, candidate in enumerate(candidates):
                         if candidate["kind"] != "edge":
                             continue
-                        src = self._resolve_node_reference(
-                            connection, str(candidate["src"]), references
-                        )
-                        dst = self._resolve_node_reference(
-                            connection, str(candidate["dst"]), references
-                        )
+                        try:
+                            src = self._resolve_node_reference(
+                                connection, str(candidate["src"]), references
+                            )
+                            dst = self._resolve_node_reference(
+                                connection, str(candidate["dst"]), references
+                            )
+                        except ValueError as error:
+                            if on_dropped_edge is None:
+                                raise
+                            endpoint_errors.append(error)
+                            on_dropped_edge("endpoint_unresolved")
+                            continue
                         if src == dst:
-                            raise ValueError("edge endpoints must be different")
+                            error = ValueError("edge endpoints must be different")
+                            if on_dropped_edge is None:
+                                raise error
+                            endpoint_errors.append(error)
+                            on_dropped_edge("self_loop")
+                            continue
                         quotes = cast(list[GraphQuote], candidate.get("quotes", []))
                         try:
                             edge_statement = self._validate_content(
@@ -1421,6 +1539,8 @@ class UserModel:
                         )
                         if edge_id is not None:
                             edge_ids.append(edge_id)
+                    if endpoint_errors and len(endpoint_errors) == len(candidates):
+                        raise endpoint_errors[0]
                     if inbox_ids:
                         placeholders = ",".join("?" for _ in inbox_ids)
                         matching = connection.execute(
@@ -1456,6 +1576,9 @@ class UserModel:
                         (_utc_now(), result, run_id),
                     )
             return run_id, node_ids, edge_ids
+        except SessionLeaseRevokedError:
+            # Not a failed run: the run is the new lease holder's to finish.
+            raise
         except Exception as error:
             with self._connect() as connection:
                 with connection:
@@ -2085,10 +2208,33 @@ class UserModel:
             and sessions >= GRADUATION_MIN_SESSIONS
         )
 
-    def _propose(self, claim_kind: ClaimKind, claim_id: int) -> bool:
+    @staticmethod
+    def _require_lease(
+        connection: sqlite3.Connection, lease: SessionLease | None
+    ) -> None:
+        """Refuse a finalizer's write once its lease is gone (C2 LD20).
+
+        Called inside the write transaction, after `BEGIN IMMEDIATE`: a commit
+        can then neither land between this check and the write nor be missed.
+        None is a caller that is not a finalizer.
+        """
+        if lease is not None and (
+            connection.execute(
+                "SELECT 1 FROM sessions WHERE id = ? AND lease_g = ?",
+                (lease.session_id, lease.lease_g),
+            ).fetchone()
+            is None
+        ):
+            raise SessionLeaseRevokedError("lease revoked")
+
+    def _propose(
+        self, claim_kind: ClaimKind, claim_id: int, lease: SessionLease | None
+    ) -> bool:
         table = "nodes" if claim_kind == "node" else "edges"
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                self._require_lease(connection, lease)
                 row = connection.execute(
                     f"SELECT * FROM {table} WHERE id = ?", (claim_id,)
                 ).fetchone()
@@ -2160,11 +2306,19 @@ class UserModel:
             claim["n_auditable_occurrences"]
         )
 
-    def defer_proposal(self, claim_kind: ClaimKind, claim_id: int) -> bool:
+    def defer_proposal(
+        self,
+        claim_kind: ClaimKind,
+        claim_id: int,
+        *,
+        lease: SessionLease | None = None,
+    ) -> bool:
         """Durably record negative longitudinal judgment for evidence snapshot."""
         table = "nodes" if claim_kind == "node" else "edges"
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                self._require_lease(connection, lease)
                 row = connection.execute(
                     f"SELECT * FROM {table} WHERE id = ?", (claim_id,)
                 ).fetchone()
@@ -2184,13 +2338,13 @@ class UserModel:
                 )
         return True
 
-    def propose(self, node_id: int) -> bool:
+    def propose(self, node_id: int, *, lease: SessionLease | None = None) -> bool:
         """Compatibility alias for evidence-gated node proposal."""
-        return self._propose("node", node_id)
+        return self._propose("node", node_id, lease)
 
-    def propose_edge(self, edge_id: int) -> bool:
+    def propose_edge(self, edge_id: int, *, lease: SessionLease | None = None) -> bool:
         """Propose eligible edge after explicit longitudinal judgment."""
-        return self._propose("edge", edge_id)
+        return self._propose("edge", edge_id, lease)
 
     def _resolve(
         self,
@@ -2410,9 +2564,7 @@ class UserModel:
                             """,
                             (
                                 now,
-                                self._digest(
-                                    f"deleted-source:{session_id}:{row['id']}"
-                                ),
+                                self.digest(f"deleted-source:{session_id}:{row['id']}"),
                                 row["id"],
                             ),
                         )
@@ -2467,6 +2619,11 @@ class UserModel:
                 )
                 connection.execute(
                     "UPDATE insight_history SET session_id = NULL WHERE session_id = ?",
+                    (session_id,),
+                )
+                connection.execute(
+                    "UPDATE pending_insights SET delivery_session_id = NULL "
+                    "WHERE delivery_session_id = ?",
                     (session_id,),
                 )
                 connection.execute(
@@ -2719,7 +2876,7 @@ class UserModel:
             with connection:
                 for table in tables:
                     connection.execute(f"DELETE FROM {table}")
-        key_path = self.data_dir / TOMBSTONE_KEY_FILE
+        key_path = owner_key_directory(self.data_dir) / TOMBSTONE_KEY_FILE
         key_path.unlink(missing_ok=True)
         self._tombstone_key = self._load_tombstone_key()
 

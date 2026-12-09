@@ -1,0 +1,37 @@
+{
+  "base": "5b75853a",
+  "verdict": "PASS",
+  "files": [
+    {
+      "file": "tests/suites/dom/capture_frame_clock_stamp_proof.mjs",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 36,
+          "after": 36,
+          "removedOrChanged": 0,
+          "beforeSha256": "ea6ef1c2850357bba0fd3635f7ef1d11e8494a3fa665c9090d83343c28e0472a",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "c50e39dd5c7dc703d278f1e04878b31852f0fa41052fd61025f631523c79acc0",
+      "afterFileSha256": "9b2fe0044fae81666fc426c8752d4a769c6a3689678ed81c9f9d9f1420cd8b81"
+    }
+  ]
+}

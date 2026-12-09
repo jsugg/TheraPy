@@ -18,7 +18,13 @@ from typing import cast
 
 import pytest
 
+from tests.utils import disk_bytes
 from therapy.data import DataSovereignty
+
+pytestmark = pytest.mark.skipif(
+    shutil.which("age") is None or shutil.which("age-keygen") is None,
+    reason="age is required for backup tests: apt install age",
+)
 
 
 def tool() -> ModuleType:
@@ -29,8 +35,6 @@ def tool() -> ModuleType:
 
 @pytest.fixture
 def keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[str, bytes]:
-    if shutil.which("age") is None or shutil.which("age-keygen") is None:
-        pytest.skip("requires age and age-keygen CLIs")
     identity = tmp_path / "test-identity"
     subprocess.run(["age-keygen", "-o", str(identity)], check=True, capture_output=True)
     public = (
@@ -82,6 +86,8 @@ def owner(data_dir: Path) -> Iterator[DataSovereignty]:
         )
     yield service
     journal_store.close()
+    service.store.invalidate_connections()
+    service.model.invalidate_connections()
 
 
 def packet(header: dict[str, object], paths: list[Path]) -> bytes:
@@ -123,30 +129,34 @@ def test_export_round_trip_uses_the_app_export_and_separates_journal(
     snapshot = json.loads(archive)
     assert "diagnostics" not in snapshot["tables"]
     restored = DataSovereignty(tmp_path / "restored")
-    restored.restore_snapshot(snapshot)
-    result = restored.export_snapshot()
-    expected_turns = snapshot["tables"]["turns"]
-    actual_tables = cast(dict[str, list[dict[str, object]]], result["tables"])
-    actual_turns = actual_tables["turns"]
-    saved_files = {
-        f["path"]: base64.b64decode(f["content_base64"]) for f in snapshot["files"]
-    }
-    actual_files = {
-        cast(str, f["path"]): base64.b64decode(cast(str, f["content_base64"]))
-        for f in cast(list[dict[str, object]], result["files"])
-    }
-    assert len(actual_files) == len(saved_files)
-    for expected, actual in zip(expected_turns, actual_turns, strict=True):
-        assert (
-            saved_files[expected["audio_path"]]
-            == actual_files[cast(str, actual["audio_path"])]
-        )
-        assert {k: v for k, v in actual.items() if k != "audio_path"} == {
-            k: v for k, v in expected.items() if k != "audio_path"
+    try:
+        restored.restore_snapshot(snapshot)
+        result = restored.export_snapshot()
+        expected_turns = snapshot["tables"]["turns"]
+        actual_tables = cast(dict[str, list[dict[str, object]]], result["tables"])
+        actual_turns = actual_tables["turns"]
+        saved_files = {
+            f["path"]: base64.b64decode(f["content_base64"]) for f in snapshot["files"]
         }
-    assert {k: v for k, v in actual_tables.items() if k != "turns"} == {
-        k: v for k, v in snapshot["tables"].items() if k != "turns"
-    }
+        actual_files = {
+            cast(str, f["path"]): base64.b64decode(cast(str, f["content_base64"]))
+            for f in cast(list[dict[str, object]], result["files"])
+        }
+        assert len(actual_files) == len(saved_files)
+        for expected, actual in zip(expected_turns, actual_turns, strict=True):
+            assert (
+                saved_files[expected["audio_path"]]
+                == actual_files[cast(str, actual["audio_path"])]
+            )
+            assert {k: v for k, v in actual.items() if k != "audio_path"} == {
+                k: v for k, v in expected.items() if k != "audio_path"
+            }
+        assert {k: v for k, v in actual_tables.items() if k != "turns"} == {
+            k: v for k, v in snapshot["tables"].items() if k != "turns"
+        }
+    finally:
+        restored.store.invalidate_connections()
+        restored.model.invalidate_connections()
     journal = backup.decrypt_bytes(run / "journal.sqlite3.age", bytearray(keys[1]))
     with sqlite3.connect(":memory:") as db:
         db.deserialize(journal)
@@ -398,7 +408,7 @@ def test_real_client_pipe_sends_only_ciphertext_to_restricted_receiver(
     monkeypatch.setenv("PATH", str(fake_bin) + os.pathsep + os.environ["PATH"])
     (tmp_path / "upload-key").touch()
     transport = backup.ssh_transport(
-        "backup@cloud-wsl-hp.tail968b9c.ts.net",
+        "backup@backup-host.example.ts.net",
         tmp_path / "upload-key",
         known_hosts=tmp_path / "hosts",
     )
@@ -558,7 +568,7 @@ def test_incompatible_journal_blocks_producer_and_real_drill(
         db.backup(copy)
 
     damaged = subprocess.check_output(
-        ["age", "-r", keys[0]], input=portable.read_bytes()
+        ["age", "-r", keys[0]], input=disk_bytes.read_bytes(portable)
     )
     (run / "journal.sqlite3.age").write_bytes(damaged)
     metadata = run / "receipt.json"

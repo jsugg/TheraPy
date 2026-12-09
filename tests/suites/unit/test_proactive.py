@@ -1,4 +1,4 @@
-"""Tests for the proactivity engine: quiet hours + never_initiate (W5)."""
+"""Tests for the proactivity engine: quiet hours + never_initiate."""
 
 from __future__ import annotations
 
@@ -58,7 +58,11 @@ def test_never_initiate_topic_blocks_outreach() -> None:
     )
     assert (
         should_fire(
-            CHECK_IN, _at(14), config, topic="how did the run go", never_initiate=["father"]
+            CHECK_IN,
+            _at(14),
+            config,
+            topic="how did the run go",
+            never_initiate=["father"],
         )
         is True
     )

@@ -50,9 +50,15 @@ your edits are live — but the server process is not always reloaded automatica
 | A test | nothing — `make test` / `make e2e` read it directly |
 | A dependency (`pyproject.toml`/`uv.lock`) | **`make rebuild`** |
 
-> ⚠️ **The container is the supported environment.** `uv sync` on the host is only for
-> IDE/tooling (types, autocomplete) and **fails on macOS x86_64** — some wheels have no
-> Intel-mac build. Never rely on the host venv to *run* the app; use `make up`.
+> ⚠️ **The container is the supported runtime for the app.** Never rely on the host venv
+> to *run* the server; use `make up`. The host venv is still a real, uv-managed
+> environment — the browser E2E and DOM lanes execute in it — it just does not host the
+> app.
+>
+> `uv sync` **does** work on macOS x86_64. `[tool.uv] override-dependencies` in
+> `pyproject.toml` pins onnxruntime/numba/llvmlite to their last Intel-mac wheels; this
+> note previously claimed the sync failed, which stopped being true when those overrides
+> landed.
 
 > ⚠️ If tests suddenly fail with `StopIteration` on *every* case, the bind-mounted
 > `pyproject.toml`/`uv.lock` inode went stale after an edit. Fix: **`make restart`**.
@@ -93,7 +99,7 @@ explicit new threat-model decision before the corresponding gate is flipped (see
                      Browser / PWA   http://localhost:8000
                             │
         WebRTC audio  +  DataChannel (events / live transcript)
-                            │  ⇄  coturn TURN relay  (for phone-over-Tailscale)
+                            │  ⇄  coturn TURN relays x2  (for phone-over-Tailscale)
                             ▼
                      FastAPI server            src/therapy/server
              ┌──────────────┼───────────────────────────────┐
@@ -133,7 +139,7 @@ break the user, they record a gap).
 | Voice out | TTS | Kokoro (`THERAPY_VOICE_{EN,ES,PT}`) | `speech/tts.py` |
 | Memory | storage | SQLite | `memory/store.py` |
 | Retrieval | embeddings / context | local pipeline | `knowledge/` |
-| Transport | WebRTC + TURN | coturn (`turn` compose service) | `compose.yaml` |
+| Transport | WebRTC + TURN | coturn x2 (`turn` :3478, `turn2` :3479) | `compose.yaml` |
 | Restricted telemetry | journal / export | SQLite journal → Phoenix | `observability/journal.py`, `exporters.py` |
 | Broad telemetry | logs / metrics / traces | stdout JSON → Collector → Grafana | `observability/{logging,telemetry,metrics}.py` |
 
@@ -147,6 +153,7 @@ defaults live in `make_llm_service` (the source of truth — don't hard-code mod
 **Required**
 
 - Docker (the runtime and the test bed)
+- Python 3 (used by `make up` to populate `.env` with a TURN password)
 - Python via `uv` (host tooling / IDE only — see the caveat in [§0](#0-tldr--running-in-30-seconds))
 - A provider API key **or** a local Ollama
 - A browser with microphone permission
@@ -164,14 +171,31 @@ make up
 make logs        # follow startup; Ctrl-C to detach (the stack keeps running)
 ```
 
-Then open `http://localhost:8000` on the host. To use the microphone or install the PWA
-from a phone or another device, serve it over HTTPS (see the phone HTTPS setup in
-[`../README.md`](../README.md) and [`deploy.md`](deploy.md)). `.env.example` is thoroughly commented — it is
-the canonical reference for every knob (speech, VAD, sessions, crisis contacts, OCR, push, TURN).
+Run `make up` once before using recovery tooling or direct Docker Compose commands.
+If you explicitly set the sample TURN password, replace it in the env file before running
+`make up`. After this first migration, reload open browser tabs or the installed PWA.
+The relays may restart during the migration.
+
+Open `http://localhost:8000` on the host. Docker publishes port 8000 on loopback only.
+For a phone, enable HTTPS in Tailscale and run
+`tailscale serve --bg --https=8001 http://127.0.0.1:8000` on the host. Open the HTTPS URL
+from `tailscale serve status` on the phone. For WebRTC, the phone must also be able to
+reach TURN ports 3478 and 3479 over UDP and TCP.
+
+`.env.example` is thoroughly commented and is the canonical reference for every knob
+(speech, VAD, sessions, crisis contacts, OCR, push, TURN).
 
 ---
 
 ## 4. Everyday commands
+
+**Every lane runs through uv**, both halves: host targets are `uv run --locked …`, and
+container targets are `docker compose exec -T therapy uv run --locked …`. Nothing calls
+`.venv/bin/python` directly any more. `--locked` means a `uv.lock` that no longer matches
+`pyproject.toml` fails the target loudly instead of resyncing the environment underneath a
+run — which is what kept a drifted host venv testing green against packages the lock never
+declared. The one exception is the container's `CMD`, which uses `--frozen` so a stale lock
+cannot stop the server from booting.
 
 Everything routes through `make` (run `make help` for the live list). Pass extra pytest flags
 with `ARGS`, e.g. `make test ARGS="-k memory -x"`.
@@ -180,26 +204,103 @@ with `ARGS`, e.g. `make test ARGS="-k memory -x"`.
 
 | Command | Does |
 | --- | --- |
-| `make up` | build if needed + (re)start the stack in the background |
-| `make restart` | restart the server to pick up **Python** edits (no rebuild) |
+| `make up` | build if needed and start the app and both TURN relays in the background |
+| `make restart` | recreate the app and TURN relays to pick up **Python** edits (no rebuild) |
 | `make rebuild` | clean image rebuild (use when **dependencies** change) |
 | `make down` | stop the stack |
 | `make status` | container status + health |
 | `make logs` | follow server logs |
 | `make shell` | interactive shell in the running container |
 
-**Tests & quality**
+**Test lanes.** There are five, and *where* each one executes decides whether it works at all.
+`make up` first for anything that runs in the container.
+
+| Command | Lane | Executes | Marker |
+| --- | --- | --- | --- |
+| `make test` | unit + integration + dom | **container and host, concurrently** | split by file content, not by marker (see below) |
+| `make test-unit` / `make unit` | unit | container | `-m unit` |
+| `make test-integration` / `make integration` | integration | container | `-m integration` |
+| `make test-dom` / `make dom` | dom — one client module in a blank page | **host** | `-m dom`, path-scoped to `tests/suites/dom` |
+| `make e2e` / `make test-e2e` | browser e2e | **browser on host → server in container** | `-m e2e` |
+| `make e2e ARGS="… <file>"` | one e2e file | host | `-m e2e` |
+| `make e2e-t1` | push tier 1 (real Chrome, real FCM) | container | `-m "e2e and t1"` |
+| `make e2e-t2` | push tier 2 (Android emulator) | host + `emu-up` | `-m "e2e and t2"` |
+| `make topology` / `make test-topology` | one-sided TURN path | **host, its own compose project** | `-m topology` |
+| `make test-fast` | whatever the host venv can collect | host | none |
+
+`make test` runs its two halves **at the same time** and fails if either fails —
+it is not "container, then host", and it does not select by marker. The split is
+by file content: integration files mentioning `pipecat` go to the container half
+(serial, because that is the supported runtime); everything else — `tests/suites/unit`,
+the remaining integration files, and **`tests/suites/dom`** — goes to the host half
+under `xdist -n 4 --dist loadfile`. Two consequences worth knowing: the dom lane
+runs inside `make test` (so `make e2e` alone never covers it), and the container
+serves the working tree read-only, so editing `src/` or `tests/` while a lane is
+in flight changes what that lane is testing.
+
+**Gates.** `make preflight` runs the quiet-host check alone. `make gate` is the
+canonical one — quiet-host preflight, then `make test` x3 **and** `make e2e` x3
+(`GATE_ARGS=--measure-flake`). Substituting `make e2e` for it does not gate the
+unit, integration or dom lanes.
+
+**Which lane answers which question** — work up this list, not down it:
+
+| Lane | Answers | Cost |
+| --- | --- | --- |
+| `unit` | does this function do what it says, alone? | seconds |
+| `integration` | do these modules agree at their seams (app/DB/HTTP/CLI)? | ~8 min — **this is the gate a production edit owes**, with `make typecheck`; lint alone has shipped a crash |
+| `dom` | does one client module behave in a real DOM? | ~6 min |
+| `topology` | does the transport survive a network built to break it? | slow; needs its own compose project |
+| `e2e` | does the shipped app work for a person? | slowest; the only lane that proves real end-to-end behaviour |
+
+A defect a unit test can show should never be diagnosed from an e2e log.
+
+Things that are easy to get wrong:
+
+- **`make test` does not run e2e or topology.** `addopts` filters `-m "not e2e"`, and
+  `addopts` also filters `-m "not topology"`, so the Docker-backed topology lane stays out of it. Say which
+  lane you ran; "the full suite passed" has meant a subset before.
+- **The `dom` lane runs on the host**, for the same reason the `e2e` lane moved its browser
+  there: page loads crashed inside the VM at an unstable 3.3–19.3% and at 0 of 336 on the
+  host. Because `make test` therefore spans two machines, its log carries **two** collection
+  lines and **two** summaries, and both have to reconcile before the run means anything. One
+  collection line means one half never ran.
+- **The `dom` half must be path-scoped.** A bare `-m dom` collects the whole suite first,
+  four integration modules raise `ImportError` because pipecat is not installed on the host,
+  collection is interrupted, and zero DOM tests run while the log still reads plausibly. Go
+  through the Make target.
+- **Do not hand a bare node id to `pytest` directly.** The marker is applied by folder, so an
+  unmarked selection is silently deselected and pytest exits **0 having run nothing**. Go
+  through the Make target.
+- **Tests stay on this host.** `tests/conftest.py` removes every `ANTHROPIC_*`, `OPENAI_*`
+  and `OPENROUTER_*` variable, points the Anthropic client at a closed local port, and fails
+  any test that connects to an address this machine does not own. A cold test cache still
+  needs the pinned recall-model weights: run the suite once with
+  `THERAPY_TESTS_ALLOW_NETWORK=1` to fetch them into `~/.cache/therapy/test-embeddings`.
+
+**Quality gates**
 
 | Command | Does |
 | --- | --- |
-| `make test` | unit + integration in the container (the real test bed) |
-| `make test-unit` / `make test-integration` | just one suite |
-| `make e2e` | all browser e2e (auto-installs Chromium + Firefox) |
 | `make lint` | Ruff (host) |
-| `make typecheck` | Pyright in the container (the supported runtime) |
-| `make coverage` | full suite + coverage report + `COV_MIN` fail-under gate (default 85) |
-| `make check` | **lint + typecheck + coverage** — the pre-push gate (see [§11](#11-contributor-checklist-runnable)) |
+| `make typecheck` | Pyright in the container (**the authoritative runtime**) |
+| `make typecheck-host` | Pyright on the host, minus what this platform cannot install |
+| `make coverage` | full in-container suite + coverage report + `COV_MIN` fail-under gate (default 85) |
+| `make gates` | definition-of-done + security baseline |
+| `make preflight` | quiet-host pre-flight only: Ollama up, no competing GUI, no gate already running |
+| `make gate` | **the canonical 3x gate** — `preflight`, then 3x `make e2e` and 3x `make test` back to back. A flaky lane cannot pass it by being re-run, which is the whole point; expect it to take a long time |
+| `make check` | **lint + typecheck + gates + coverage** — the pre-push gate (see [§11](#11-contributor-checklist-runnable)) |
 | `make hooks` | install the repo git hooks (`.githooks`) into your clone |
+
+**Emulator + standalone verifiers**
+
+| Command | Does |
+| --- | --- |
+| `make t2-bootstrap` | install/ensure every T2 host dep (brew openjdk@21, android-commandlinetools cask, sdkmanager packages, AVD) then boot the AVD |
+| `make emu-up` / `make emu-down` | boot the AVD + adb reverse tunnels / kill it |
+| `make verify-longitudinal-loop` | longitudinal self-knowledge loop (host, isolated data) |
+| `make verify-lanes` | collect every lane, record counts, diff vs the last run (executes nothing) |
+| `tests/scripts/check_docs.py` | documentation drift: orphan revision ids, dead `file:line`, stale status lines |
 
 > There is **no CI**. `make check` run locally *is* the gate. Install the hooks
 > (`make hooks`) so `check` runs on push automatically (bypass any hook with `--no-verify`).
@@ -334,7 +435,7 @@ edit code → run fixtures → capture journal → replay deterministically
 ### Fixture corpus
 
 ```
-tests/fixtures/observability/
+tests/data/observability/
   interactions/   provider requests, streams, tool calls, failures
   speech/         ES / EN / PT, silence, code-switching
   research/       documents, OCR, embeddings, retrieval
@@ -453,8 +554,8 @@ Each item maps to a real command — don't eyeball it:
 
 - [ ] **`make check`** passes — lint + Pyright + suite w/ coverage floor (the pre-push gate)
 - [ ] **`make e2e`** passes (if you touched voice/UI/transport)
-- [ ] Voice loop verified — `docker compose exec therapy uv run --no-dev python scripts/verify_voice_text_loop.py`
-- [ ] Memory continuity verified — `docker compose exec therapy uv run --no-dev python scripts/verify_memory_continuity.py`
+- [ ] Voice loop verified — `docker compose exec therapy uv run --no-dev python tests/scripts/verify_voice_text_loop.py`
+- [ ] Memory continuity verified — `docker compose exec therapy uv run --no-dev python tests/scripts/verify_memory_continuity.py`
 - [ ] **`make obs-canary-scan`** passes — no sensitive data reachable by the broad plane
 - [ ] **`make obs-fixture-hash`** unchanged (or intentionally regenerated with `make obs-fixtures`) — replay stays deterministic
 - [ ] Metric attribute sets remain bounded (`observability/metrics.py`)

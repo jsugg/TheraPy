@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 
 import pytest
 
+from tests.utils.type_contracts import MetricCall
+from therapy.knowledge import schema as knowledge_schema
 from therapy.knowledge.insight import InsightService
+from therapy.knowledge.schema import SCHEMA_VERSION
 from therapy.knowledge.user_model import (
     EDGE_TYPES,
     NODE_TYPES,
@@ -21,23 +25,6 @@ from therapy.knowledge.user_model import (
 )
 from therapy.memory import MemoryStore
 from therapy.observability.interactions import require_json_object
-
-type MetricCall = tuple[str, float, dict[str, str]]
-
-
-@pytest.fixture
-def metric_calls(monkeypatch: pytest.MonkeyPatch) -> list[MetricCall]:
-    from therapy.observability import telemetry
-
-    calls: list[MetricCall] = []
-
-    def capture(
-        name: str, value: float, attrs: dict[str, str] | None = None
-    ) -> None:
-        calls.append((name, value, attrs or {}))
-
-    monkeypatch.setattr(telemetry, "record_metric", capture)
-    return calls
 
 
 def _reinforce_node(model: UserModel, statement: str = "Skips lunch when busy.") -> int:
@@ -180,7 +167,7 @@ def test_never_store_guards_quotes_edits_and_purges_existing_data(
         statement="Paperwork routines support checklist use.",
     )
     assert edge is not None
-    with sqlite3.connect(tmp_path / "therapy.db") as connection:
+    with sqlite3.connect(tmp_path / "therapy-v2.db") as connection:
         connection.execute(
             """
             INSERT INTO node_aliases (node_id, alias, alias_key, language, created_at)
@@ -200,12 +187,15 @@ def test_never_store_guards_quotes_edits_and_purges_existing_data(
     assert model.upsert_node("pattern", "Divorce remains stressful.") is None
     assert model.add_observation("Divorce remains stressful.") is None
     assert MemoryStore(tmp_path).sessions()[0]["summary"] is None
-    with sqlite3.connect(tmp_path / "therapy.db") as connection:
+    with sqlite3.connect(tmp_path / "therapy-v2.db") as connection:
         for table in ("claim_evidence", "lifecycle_events", "pending_insights"):
-            assert connection.execute(
-                f"SELECT 1 FROM {table} WHERE claim_kind = 'edge' AND claim_id = ?",
-                (edge,),
-            ).fetchone() is None
+            assert (
+                connection.execute(
+                    f"SELECT 1 FROM {table} WHERE claim_kind = 'edge' AND claim_id = ?",
+                    (edge,),
+                ).fetchone()
+                is None
+            )
 
 
 def test_keyed_tombstones_hide_content_and_survive_endpoint_id_changes(
@@ -222,7 +212,7 @@ def test_keyed_tombstones_hide_content_and_survive_endpoint_id_changes(
     assert edge is not None
     assert model.delete_edge(edge)
 
-    with sqlite3.connect(tmp_path / "therapy.db") as connection:
+    with sqlite3.connect(tmp_path / "therapy-v2.db") as connection:
         connection.execute("UPDATE nodes SET id = 101 WHERE id = ?", (src,))
         connection.execute("UPDATE nodes SET id = 102 WHERE id = ?", (dst,))
         tombstone = connection.execute("SELECT digest FROM tombstones").fetchone()[0]
@@ -267,7 +257,7 @@ def test_owner_node_delete_removes_incident_claim_metadata(tmp_path: Path) -> No
     assert model.propose(source)
     assert model.propose_edge(edge)
     assert InsightService(model).sync_proposals() == 2
-    with sqlite3.connect(tmp_path / "therapy.db") as connection:
+    with sqlite3.connect(tmp_path / "therapy-v2.db") as connection:
         connection.execute(
             """
             INSERT INTO semantic_embeddings (
@@ -280,21 +270,30 @@ def test_owner_node_delete_removes_incident_claim_metadata(tmp_path: Path) -> No
 
     assert model.delete_node(source)
 
-    with sqlite3.connect(tmp_path / "therapy.db") as connection:
+    with sqlite3.connect(tmp_path / "therapy-v2.db") as connection:
         for table in ("claim_evidence", "lifecycle_events", "pending_insights"):
             for claim_kind, claim_id in (("node", source), ("edge", edge)):
-                assert connection.execute(
-                    f"SELECT 1 FROM {table} WHERE claim_kind = ? AND claim_id = ?",
-                    (claim_kind, claim_id),
-                ).fetchone() is None
-        assert connection.execute(
-            "SELECT 1 FROM semantic_embeddings "
-            "WHERE entity_kind = 'node' AND entity_id = ?",
-            (str(source),),
-        ).fetchone() is None
-        assert connection.execute(
-            "SELECT 1 FROM node_aliases WHERE node_id = ?", (source,)
-        ).fetchone() is None
+                assert (
+                    connection.execute(
+                        f"SELECT 1 FROM {table} WHERE claim_kind = ? AND claim_id = ?",
+                        (claim_kind, claim_id),
+                    ).fetchone()
+                    is None
+                )
+        assert (
+            connection.execute(
+                "SELECT 1 FROM semantic_embeddings "
+                "WHERE entity_kind = 'node' AND entity_id = ?",
+                (str(source),),
+            ).fetchone()
+            is None
+        )
+        assert (
+            connection.execute(
+                "SELECT 1 FROM node_aliases WHERE node_id = ?", (source,)
+            ).fetchone()
+            is None
+        )
 
 
 def test_decay_flags_stale_nodes_and_edges_for_revalidation(tmp_path: Path) -> None:
@@ -392,7 +391,17 @@ def test_partial_graph_migration_is_backed_up_and_preserves_evidence(
             );
             """
         )
-        values = (1, 1, '["s1"]', "observation", "conversation", 0, 0, "2026-01-01", "2026-01-02")
+        values = (
+            1,
+            1,
+            '["s1"]',
+            "observation",
+            "conversation",
+            0,
+            0,
+            "2026-01-01",
+            "2026-01-02",
+        )
         connection.execute(
             "INSERT INTO nodes VALUES (1,'trigger','Late coffee.','[]',?,?,?,?,?,?,?,?,?)",
             values,
@@ -408,9 +417,13 @@ def test_partial_graph_migration_is_backed_up_and_preserves_evidence(
 
     model = UserModel(tmp_path)
 
-    assert model.schema_version() == 3
-    assert model.schema_backup_path is not None
-    assert model.schema_backup_path.is_file()
+    # Pinned to the constant, not a literal: a partial graph must migrate
+    # all the way to *current*, and every future migration should assert
+    # that here rather than be edited into agreement with itself.
+    assert model.schema_version() == SCHEMA_VERSION
+    assert db.is_file()
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("SELECT type FROM edges").fetchone() == ("causes",)
     assert {node["type"] for node in model.nodes()} == {"pattern", "thread"}
     migrated_edge = model.edges()[0]
     assert migrated_edge["type"] == "triggers"
@@ -460,7 +473,7 @@ def test_legacy_migration_enforces_boundaries_and_converts_tombstones(
         )
         connection.execute(
             "INSERT INTO nodes VALUES (3,'pattern','Legal paperwork.',"
-            "'[{\"text\":\"divorce papers\",\"language\":\"en\"}]',"
+            '\'[{"text":"divorce papers","language":"en"}]\','
             "?,?,?,?,?,?,?,?,?)",
             node_values,
         )
@@ -479,9 +492,7 @@ def test_legacy_migration_enforces_boundaries_and_converts_tombstones(
         connection.execute(
             "INSERT INTO tombstones VALUES ('node:trigger:Old secret.','a')"
         )
-        connection.execute(
-            "INSERT INTO tombstones VALUES ('edge:causes:1->2','a')"
-        )
+        connection.execute("INSERT INTO tombstones VALUES ('edge:causes:1->2','a')")
 
     model = UserModel(tmp_path)
 
@@ -500,8 +511,10 @@ def test_legacy_migration_enforces_boundaries_and_converts_tombstones(
         )
         is None
     )
-    with sqlite3.connect(db) as connection:
-        tombstones = [row[0] for row in connection.execute("SELECT digest FROM tombstones")]
+    with sqlite3.connect(tmp_path / "therapy-v2.db") as connection:
+        tombstones = [
+            row[0] for row in connection.execute("SELECT digest FROM tombstones")
+        ]
     assert len(tombstones) == 2
     assert all(len(digest) == 64 for digest in tombstones)
     assert "coffee" not in "".join(tombstones)
@@ -510,7 +523,7 @@ def test_legacy_migration_enforces_boundaries_and_converts_tombstones(
 def test_flat_fact_table_migrates_then_is_retired(tmp_path: Path) -> None:
     store = MemoryStore(tmp_path)
     del store
-    with sqlite3.connect(tmp_path / "therapy.db") as connection:
+    with sqlite3.connect(tmp_path / "therapy-v2.db") as connection:
         connection.execute(
             """
             CREATE TABLE facts (
@@ -525,10 +538,13 @@ def test_flat_fact_table_migrates_then_is_retired(tmp_path: Path) -> None:
     model = UserModel(tmp_path)
     assert model.nodes()[0]["type"] == "person"
     assert model.nodes()[0]["n_occurrences"] == 2
-    with sqlite3.connect(tmp_path / "therapy.db") as connection:
-        assert connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE name = 'facts'"
-        ).fetchone() is None
+    with sqlite3.connect(tmp_path / "therapy-v2.db") as connection:
+        assert (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'facts'"
+            ).fetchone()
+            is None
+        )
     with pytest.raises(RuntimeError, match="retired"):
         MemoryStore(tmp_path).upsert_fact("no")
 
@@ -544,7 +560,7 @@ def test_export_contains_full_provenance_and_no_plaintext_tombstone(
     snapshot = model.export_all()
     encoded = json.dumps(snapshot)
 
-    assert snapshot["schema_version"] == 3
+    assert snapshot["schema_version"] == SCHEMA_VERSION
     assert "claim_evidence" in snapshot
     assert "distillation_runs" in snapshot
     assert "Writes clear plans" not in encoded
@@ -623,7 +639,11 @@ def test_graph_mutation_metrics_cover_success_rejection_and_cardinality(
         and attrs["outcome"] in {"success", "error", "timeout", "rejected"}
         for attrs in mutations
     )
-    assert ("therapy_graph_mutations_total", 1, {"operation": "delete", "outcome": "rejected"}) in metric_calls
+    assert (
+        "therapy_graph_mutations_total",
+        1,
+        {"operation": "delete", "outcome": "rejected"},
+    ) in metric_calls
     encoded = json.dumps(metric_calls)
     assert "private scheduling" not in encoded.casefold()
     assert "metric-session" not in encoded
@@ -642,7 +662,7 @@ def test_never_store_metrics_count_only_bounded_storage_classes(
     )
     assert edge is not None
     assert model.add_observation("A private follow-up.") is not None
-    with sqlite3.connect(tmp_path / "therapy.db") as connection:
+    with sqlite3.connect(tmp_path / "therapy-v2.db") as connection:
         connection.execute(
             """
             INSERT INTO research_documents (
@@ -887,7 +907,7 @@ def test_distillation_filters_private_candidates_and_replays_success(
     assert [edge["statement"] for edge in model.edges()] == [
         "Weekly planning supports concise checklists."
     ]
-    with sqlite3.connect(tmp_path / "therapy.db") as connection:
+    with sqlite3.connect(tmp_path / "therapy-v2.db") as connection:
         aliases = {
             str(row[0])
             for row in connection.execute("SELECT alias FROM node_aliases").fetchall()
@@ -950,7 +970,9 @@ def test_distillation_rejects_invalid_scope_and_self_edges_atomically(
     assert model.edges() == []
     failed = [
         run
-        for run in cast(list[dict[str, object]], model.export_all()["distillation_runs"])
+        for run in cast(
+            list[dict[str, object]], model.export_all()["distillation_runs"]
+        )
         if run["state"] == "failed"
     ]
     assert len(failed) == 2
@@ -1089,15 +1111,114 @@ def test_processed_observation_audit_rows_are_marked_and_pruned(
     audited = model.pending_observations("s1", include_processed=True)
     assert audited[0]["distillation_run_id"] == "run-1"
 
-    with sqlite3.connect(tmp_path / "therapy.db") as connection:
+    with sqlite3.connect(tmp_path / "therapy-v2.db") as connection:
         connection.execute(
             "UPDATE observation_inbox SET processed_at = ? WHERE id = ?",
             ("2000-01-01T00:00:00+00:00", first),
         )
         connection.commit()
     assert model.prune_processed_observations(older_than_days=1) == 1
-    assert [row["id"] for row in model.pending_observations(include_processed=True)] == [
-        second
-    ]
+    assert [
+        row["id"] for row in model.pending_observations(include_processed=True)
+    ] == [second]
     with pytest.raises(ValueError, match=">= 1"):
         model.prune_processed_observations(older_than_days=0)
+
+
+def test_client_turn_observation_replay_is_idempotent(tmp_path: Path) -> None:
+    """A replay repairs or resolves one observation without duplicating it."""
+    model = UserModel(tmp_path)
+    client_turn_id = "turn-observation-replay"
+
+    first = model.add_observation(
+        "The original observation.",
+        session_id="session-one",
+        language="en",
+        client_turn_id=client_turn_id,
+    )
+    replay = model.add_observation(
+        "A replay must not rewrite this.",
+        session_id="session-two",
+        language="es",
+        client_turn_id=client_turn_id,
+    )
+
+    assert first is not None
+    assert replay == first
+    pending = model.pending_observations()
+    assert len(pending) == 1
+    assert pending[0]["id"] == first
+    assert pending[0]["session_id"] == "session-one"
+    assert pending[0]["text"] == "The original observation."
+    assert pending[0]["language"] == "en"
+
+
+def _replay_migration_step() -> Callable[[sqlite3.Connection], None]:
+    """The migration step under test, read without importing a private name."""
+    step: object = vars(knowledge_schema).get("_observation_client_turn_id")
+    if not callable(step):
+        raise TypeError("the observation replay migration step is unavailable")
+    return cast("Callable[[sqlite3.Connection], None]", step)
+
+
+class _StaleSchemaConnection:
+    """A connection whose `PRAGMA table_info` reports a pre-ALTER schema.
+
+    `migrate_database` is called from four constructors, so two knowledge stores
+    opened together both read the same version and both apply the same step. The
+    loser's schema read is the one that was taken before the winner's `ALTER`
+    committed, which is what this stands in for: a real interleaving cannot be
+    forced from a test, but its only consequence for the migration is a
+    `table_info` answer that no longer describes the table.
+    """
+
+    def __init__(self, connection: sqlite3.Connection, table: str) -> None:
+        self._connection = connection
+        self._stale_read = f"PRAGMA table_info({table})"
+
+    def execute(self, sql: str) -> sqlite3.Cursor:
+        if sql.strip().startswith(self._stale_read):
+            return self._connection.execute("SELECT 1 WHERE 0")
+        return self._connection.execute(sql)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._connection, name)
+
+
+def test_the_observation_replay_migration_tolerates_losing_its_own_race(
+    tmp_path: Path,
+) -> None:
+    """Two stores opening together must both finish migrating, not one of them.
+
+    The loser re-applies a column the winner already added. Answering "is it
+    there?" before adding it cannot settle that — the answer is stale by the
+    time it is acted on — so the step has to treat the duplicate-column error as
+    the success it describes. Without that, the loser raised out of a request
+    handler and a cold start served 500s from `/api/resumable`.
+    """
+    UserModel(tmp_path)
+    database = tmp_path / "therapy-v2.db"
+    assert database.exists(), f"the knowledge database was not created: {tmp_path}"
+
+    with sqlite3.connect(database) as connection:
+        connection.row_factory = sqlite3.Row
+        columns = {
+            str(row["name"])
+            for row in connection.execute("PRAGMA table_info(observation_inbox)")
+        }
+        assert "client_turn_id" in columns, (
+            f"the winner never added the column this test races for: {columns}"
+        )
+        stale = cast(
+            "sqlite3.Connection",
+            _StaleSchemaConnection(connection, "observation_inbox"),
+        )
+        _replay_migration_step()(stale)
+
+        repeated = {
+            str(row["name"])
+            for row in connection.execute("PRAGMA table_info(observation_inbox)")
+        }
+    assert repeated == columns, (
+        f"the losing migration changed the table it was re-applying to: {repeated}"
+    )

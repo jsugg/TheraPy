@@ -1,0 +1,117 @@
+"""Locate the active product database and publish an isolated legacy upgrade."""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from typing import Final
+
+from therapy import write_fence
+from therapy.control_format import check_compatibility
+
+LEGACY_DATABASE_NAME: Final = "therapy.db"
+DATABASE_NAME: Final = "therapy-v2.db"
+
+
+def database_path(data_dir: Path) -> Path:
+    """Locate the new database without creating or opening it."""
+    return data_dir / DATABASE_NAME
+
+
+def open_database_path(data_dir: Path) -> Path:
+    """Publish a fully upgraded SQLite copy before opening existing owner data."""
+    check_compatibility(data_dir)
+    active = database_path(data_dir)
+    legacy = data_dir / LEGACY_DATABASE_NAME
+    if active.exists() or not legacy.exists():
+        return active
+
+    staging = data_dir / f".{DATABASE_NAME}.upgrade"
+    # Lock the directory inode so concurrent workers cannot race each other's
+    # staging cleanup or copy a second snapshot over a published database.
+    descriptor = os.open(data_dir, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        if active.exists():
+            return active
+        _remove_staging(staging)
+        try:
+            _copy_database(legacy, staging)
+            _upgrade_database(data_dir, staging)
+            _flush_database(staging)
+            with write_fence.durable():
+                os.replace(staging, active)
+                os.fsync(descriptor)
+        finally:
+            _remove_staging(staging)
+    finally:
+        os.close(descriptor)
+    return active
+
+
+def _remove_staging(staging: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        staging.with_name(staging.name + suffix).unlink(missing_ok=True)
+
+
+def _copy_database(legacy: Path, staging: Path) -> None:
+    # A read-only SQLite backup includes committed pages still in the legacy
+    # WAL. Copying only the main file could lose an acknowledged write.
+    descriptor = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(descriptor)
+    with (
+        closing(sqlite3.connect(f"{legacy.resolve().as_uri()}?mode=ro", uri=True)) as source,
+        closing(sqlite3.connect(staging)) as target,
+    ):
+        source.backup(target)
+
+
+def _upgrade_database(data_dir: Path, staging: Path) -> None:
+    from therapy.knowledge.schema import migrate_database
+    from therapy.memory.store import MemoryStore
+
+    migrate_database(staging, create_backup=False)
+    store = MemoryStore(data_dir, _database_path=staging)
+    store.invalidate_connections()
+
+
+def _flush_database(staging: Path) -> None:
+    with closing(sqlite3.connect(staging)) as connection:
+        mode = connection.execute("PRAGMA journal_mode=DELETE").fetchone()
+        if mode != ("delete",):
+            raise RuntimeError("The staged database still depends on its WAL")
+        if connection.execute("PRAGMA quick_check").fetchone() != ("ok",):
+            raise RuntimeError("The staged database failed its integrity check")
+    with staging.open("rb") as staged:
+        os.fsync(staged.fileno())
+
+
+def owner_key_directory(data_dir: Path, connection: sqlite3.Connection | None = None) -> Path:
+    """Resolve owner keys from the same generation as the active database."""
+    if connection is None:
+        active = database_path(data_dir)
+        if not active.is_file():
+            return data_dir
+        with closing(sqlite3.connect(f"{active.resolve().as_uri()}?mode=ro", uri=True)) as reader:
+            return owner_key_directory(data_dir, reader)
+    generation = owner_generation(connection)
+    return data_dir if generation == "original" else data_dir / ".owner-keys" / generation
+
+
+def owner_generation(connection: sqlite3.Connection) -> str:
+    """Return the transcript generation in the caller's SQLite view."""
+    table = connection.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'owner_restore_generation'"
+    ).fetchone()
+    if table is None:
+        return "original"
+    row = connection.execute("SELECT token FROM owner_restore_generation WHERE id = 1").fetchone()
+    if row is None:
+        return "original"
+    token = str(row[0])
+    if len(token) != 32 or any(character not in "0123456789abcdef" for character in token):
+        raise RuntimeError("Invalid owner-data generation")
+    return token

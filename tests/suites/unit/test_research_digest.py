@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from therapy.database import open_database_path
 from therapy.dialogue.outreach import ProactivityService
 from therapy.knowledge import research
 from therapy.knowledge.embeddings import EmbeddingMetadata
@@ -44,7 +45,7 @@ def embedder(monkeypatch: pytest.MonkeyPatch) -> ConceptEmbedder:
     def backend_for(data_dir: Path) -> ConceptEmbedder:
         return backend
 
-    monkeypatch.setattr(research, "FastEmbedBackend", backend_for)
+    monkeypatch.setattr(research, "backend_for", backend_for)
     return backend
 
 
@@ -115,7 +116,7 @@ def test_only_confirmed_patterns_are_used_for_readings(
     if status == "deleted":
         assert model.delete_node(other)
     else:
-        with sqlite3.connect(tmp_path / "therapy.db") as connection:
+        with sqlite3.connect(open_database_path(tmp_path)) as connection:
             connection.execute(
                 "UPDATE nodes SET status = ? WHERE id = ?", (status, other)
             )
@@ -518,7 +519,7 @@ def test_pattern_authorization_and_query_embedding_share_the_write_lock(
     blocked_writes: list[bool] = []
 
     def try_withdrawal_at_embedding(text: str) -> np.ndarray:
-        with sqlite3.connect(tmp_path / "therapy.db", timeout=0) as writer:
+        with sqlite3.connect(open_database_path(tmp_path), timeout=0) as writer:
             try:
                 writer.execute(
                     "UPDATE nodes SET never_initiate = 1 WHERE id = ?", (node_id,)

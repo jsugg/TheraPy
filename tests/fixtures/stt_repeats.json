@@ -1,0 +1,8 @@
+[
+  {"id": "en-repeat", "language": "en", "sentences": ["I need time.", "I need time.", "I need time."]},
+  {"id": "es-repeat", "language": "es", "sentences": ["Necesito más tiempo.", "Necesito más tiempo."]},
+  {"id": "pt-repeat", "language": "pt", "sentences": ["Preciso de mais tempo.", "Preciso de mais tempo."]},
+  {"id": "en-emphasis", "language": "en", "sentences": ["No, no, I need time!", "No, no, I need time!"]},
+  {"id": "es-emphasis", "language": "es", "sentences": ["No, no, necesito más tiempo!", "No, no, necesito más tiempo!"]},
+  {"id": "pt-emphasis", "language": "pt", "sentences": ["Não, não, preciso de mais tempo!", "Não, não, preciso de mais tempo!"]}
+]

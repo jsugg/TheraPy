@@ -1,0 +1,68 @@
+{
+  "base": "a229adc0",
+  "verdict": "PASS",
+  "files": [
+    {
+      "file": "tests/suites/dom/test_v62_frame_clock_mapping.py",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 3,
+          "after": 3,
+          "removedOrChanged": 0,
+          "beforeSha256": "1c24b5a19262e1fbb21733d4b1a4a586bb1eff708128db1ce0c0c541619fac49",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 3,
+          "after": 3,
+          "removedOrChanged": 0,
+          "beforeSha256": "70426df86fed7c157eeeb24a65bea6e09742b543bb5990ba44662d2011db07f2",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "7e7e54298eb0756326363edd9f01260bb0df14fa40f253c3ee16f73013c32b8c",
+      "afterFileSha256": "7f0a42e72810fe22d3637eff11dba8d41e6563573ea6f0163c6d488c812d638b"
+    },
+    {
+      "file": "tests/suites/dom/capture_frame_clock_block_only.mjs",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 25,
+          "after": 29,
+          "removedOrChanged": 0,
+          "beforeSha256": "0e26fdf38b4cd0321fb0b335d9f2e87bea63b270f2d7bd952c18397e826af73c",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 0,
+          "after": 1,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "17a106345697db505d64da62aa493853352012d1974cc204c22fb12aa5441d4d",
+      "afterFileSha256": "de5ad6c399e05cd99995cc59d82a0bc019c89b23d034cd740f6dab9992406d37"
+    }
+  ]
+}

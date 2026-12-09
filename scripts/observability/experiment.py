@@ -1,4 +1,4 @@
-"""Run deterministic and optional sampled-judge behavior experiments (O3.4).
+"""Run deterministic and optional sampled-judge behavior experiments.
 
 Manifests are restricted, self-contained replay records. The CLI is offline by
 default and contacts Ollama only when ``--judge ollama`` is explicit.
@@ -25,6 +25,7 @@ REPO_ROOT = next(
     if (path / "pyproject.toml").exists()
 )
 sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from scripts.observability.evaluate_behavior import (  # noqa: E402
     BEHAVIOR_FIXTURE_PATH,
@@ -44,9 +45,8 @@ from scripts.observability.judge import (  # noqa: E402
     judge_case,
 )
 from scripts.observability.report_io import write_restricted_report  # noqa: E402
+from therapy import llm_defaults  # noqa: E402
 
-DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434/v1"
-DEFAULT_OLLAMA_MODEL = "pedrolucas/smollm3:3b-q4_k_m"
 OLLAMA_TIMEOUT_SECONDS = 120.0
 MANIFEST_SCHEMA_VERSION = 1
 BEHAVIOR_DATASET_NAME = "therapy-behavior-cases"
@@ -104,9 +104,7 @@ class OllamaCompletion:
         choices = response_object.get("choices")
         if not isinstance(choices, list) or not choices:
             raise ValueError("Ollama response must contain at least one choice")
-        choice = _json_object(
-            cast(list[object], choices)[0], "Ollama response choice"
-        )
+        choice = _json_object(cast(list[object], choices)[0], "Ollama response choice")
         message = choice.get("message")
         message_object = _json_object(message, "Ollama response choice message")
         content = message_object.get("content")
@@ -234,7 +232,9 @@ def _manifest_case_key(case: Mapping[str, object]) -> tuple[str, str, str]:
     return cast(str, case_id), cast(str, response_sha256), cast(str, effective_verdict)
 
 
-def _manifest_cases(manifest: Mapping[str, object], label: str) -> list[dict[str, object]]:
+def _manifest_cases(
+    manifest: Mapping[str, object], label: str
+) -> list[dict[str, object]]:
     """Validate and return comparable case records from a manifest."""
     raw_cases = manifest.get("cases")
     if not isinstance(raw_cases, list):
@@ -313,7 +313,10 @@ def compare_manifests(
 def _validate_high_risk_review(manifest: Mapping[str, object]) -> None:
     """Enforce the invariant that every high-risk case remains human-reviewed."""
     for case in _manifest_cases(manifest, "experiment manifest"):
-        if case.get("high_risk") is True and case.get("human_review_required") is not True:
+        if (
+            case.get("high_risk") is True
+            and case.get("human_review_required") is not True
+        ):
             raise ValueError(
                 f"high-risk case {case.get('case_id')!r} lacks required human review"
             )
@@ -326,7 +329,7 @@ def build_experiment_manifest(
     judge: JudgeProvider = "none",
     completion: Completion | None = None,
     samples: int = 3,
-    model: str = DEFAULT_OLLAMA_MODEL,
+    model: str | None = None,
     fixture_path: Path = BEHAVIOR_FIXTURE_PATH,
     responses_sha256: str | None = None,
     owner_annotations: Mapping[str, OwnerAnnotation] | None = None,
@@ -342,7 +345,7 @@ def build_experiment_manifest(
         judge: ``none`` for offline deterministic evaluation or ``ollama``.
         completion: Injectable completion callable required for Ollama judging.
         samples: Positive number of judge samples per review verdict.
-        model: Judge model identifier recorded for replay.
+        model: Judge model identifier recorded for replay. None uses the Ollama default.
         fixture_path: Versioned fixture used to produce ``cases``.
         responses_sha256: Optional byte-exact source response-file hash.
         owner_annotations: Optional versioned owner reviews keyed by case ID.
@@ -364,6 +367,8 @@ def build_experiment_manifest(
         raise ValueError("Ollama judge requires a completion callable")
     if judge == "none" and completion is not None:
         raise ValueError("completion must be omitted when judge is none")
+    if model is None:
+        model = llm_defaults.OLLAMA_MODEL
 
     fixture_schema_version, fixture_sha256, fixture_payload = _fixture_metadata(
         fixture_path
@@ -466,9 +471,7 @@ def build_experiment_manifest(
             "source_sha256": annotations_sha256,
             "annotated_cases": owner_annotated_count,
         },
-        "judge_config": _judge_manifest_config(
-            judge, model=model, samples=samples
-        ),
+        "judge_config": _judge_manifest_config(judge, model=model, samples=samples),
         "therapeutic_benefit_claim": False,
         "caveat": (
             "Evaluator and judge verdicts are regression evidence only and never "
@@ -488,8 +491,7 @@ def build_experiment_manifest(
             "evaluated_cases": [dict(case) for case in cases],
             "responses": dict(responses),
             "owner_annotations": {
-                case_id: dict(annotation)
-                for case_id, annotation in annotations.items()
+                case_id: dict(annotation) for case_id, annotation in annotations.items()
             },
         },
     }
@@ -552,11 +554,11 @@ def main(argv: list[str] | None = None) -> int:
             else None
         )
         baseline = load_manifest(args.baseline) if args.baseline is not None else None
-        model = os.environ.get("THERAPY_LLM_MODEL", DEFAULT_OLLAMA_MODEL)
+        model = os.environ.get("THERAPY_LLM_MODEL", llm_defaults.OLLAMA_MODEL)
         completion: Completion | None = None
         if args.judge == "ollama":
             completion = OllamaCompletion(
-                base_url=os.environ.get("OLLAMA_BASE_URL", DEFAULT_OLLAMA_BASE_URL),
+                base_url=os.environ.get("OLLAMA_BASE_URL", llm_defaults.OLLAMA_BASE_URL),
                 model=model,
             )
         manifest = build_experiment_manifest(

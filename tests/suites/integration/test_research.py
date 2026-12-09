@@ -17,7 +17,8 @@ import numpy as np
 import pytest
 from PIL.Image import Image
 
-from tests.type_contracts import EventCall, event_recorder
+from tests.utils.type_contracts import EventCall, MetricCall, event_recorder
+from therapy.knowledge import embeddings as embeddings_module
 from therapy.knowledge.embeddings import (
     MODEL_DIMENSION,
     EmbeddingMetadata,
@@ -45,8 +46,6 @@ _SENSORY_TEXT = (
     "a calmer level of alertness."
 )
 
-type MetricCall = tuple[str, float, dict[str, str]]
-
 _METRIC_ENUMS = {
     "therapy_research_ingests_total": {
         "format": {"pdf", "image", "html", "markdown", "text", "unknown"},
@@ -72,19 +71,6 @@ _METRIC_ENUMS = {
     },
     "therapy_embedding_seconds": {"cache": {"cold", "warm"}},
 }
-
-
-@pytest.fixture
-def metric_calls(monkeypatch: pytest.MonkeyPatch) -> list[MetricCall]:
-    from therapy.observability import telemetry
-
-    calls: list[MetricCall] = []
-
-    def capture(name: str, value: float, attrs: dict[str, str] | None = None) -> None:
-        calls.append((name, value, attrs or {}))
-
-    monkeypatch.setattr(telemetry, "record_metric", capture)
-    return calls
 
 
 def _assert_metric_cardinality(calls: list[MetricCall]) -> None:
@@ -382,14 +368,19 @@ def test_research_observability_success_spans_and_cardinality(
     ]
     assert query_outcomes == ["hit", "no_hit"]
     assert any(name == "therapy_research_query_seconds" for name, _, _ in metric_calls)
-    assert any(name == "therapy_research_query_candidates" for name, _, _ in metric_calls)
+    assert any(
+        name == "therapy_research_query_candidates" for name, _, _ in metric_calls
+    )
     assert any(name == "therapy_research_query_results" for name, _, _ in metric_calls)
-    assert any(name == "therapy_research_query_top_score" for name, _, _ in metric_calls)
-    assert any(name == "therapy_research_reindex_documents" for name, _, _ in metric_calls)
+    assert any(
+        name == "therapy_research_query_top_score" for name, _, _ in metric_calls
+    )
+    assert any(
+        name == "therapy_research_reindex_documents" for name, _, _ in metric_calls
+    )
     assert any(name == "therapy_research_reindex_blocks" for name, _, _ in metric_calls)
     assert any(
-        name == "therapy_research_unindexed_documents"
-        for name, _, _ in metric_calls
+        name == "therapy_research_unindexed_documents" for name, _, _ in metric_calls
     )
     assert {name for name, _, _, _ in span_calls} >= {
         "db.operation",
@@ -640,6 +631,11 @@ def test_fastembed_records_cold_warm_success_and_load_error(
     monkeypatch: pytest.MonkeyPatch,
     metric_calls: list[MetricCall],
 ) -> None:
+    # "Cold" means this directory's weights have not been read yet, and the
+    # cache the rest of the suite shares has usually read them by now. Sending
+    # this backend to its own directory is what makes the first batch honestly
+    # the first one.
+    monkeypatch.delenv("THERAPY_EMBEDDINGS_CACHE_DIR", raising=False)
     backend = FastEmbedBackend(tmp_path)
     model = StubEmbeddingModel()
 
@@ -675,13 +671,10 @@ def test_fastembed_records_cold_warm_success_and_load_error(
         if name == "therapy_embedding_seconds"
     ] == ["cold", "warm", "cold"]
     assert [
-        value
-        for name, value, _ in metric_calls
-        if name == "therapy_embedding_items"
+        value for name, value, _ in metric_calls if name == "therapy_embedding_items"
     ] == [1, 1, 1]
     assert any(
-        name == "therapy_embedding_characters_per_second"
-        for name, _, _ in metric_calls
+        name == "therapy_embedding_characters_per_second" for name, _, _ in metric_calls
     )
     _assert_metric_cardinality(metric_calls)
     broad_payload = repr(metric_calls).casefold()
@@ -694,6 +687,9 @@ def test_fastembed_vector_fault_records_error_without_payload(
     monkeypatch: pytest.MonkeyPatch,
     metric_calls: list[MetricCall],
 ) -> None:
+    # Its own directory, for the same reason: the failing batch is recorded as
+    # the cold one, and only a directory nobody has read is cold.
+    monkeypatch.delenv("THERAPY_EMBEDDINGS_CACHE_DIR", raising=False)
     backend = FastEmbedBackend(tmp_path)
     model = VectorFaultEmbeddingModel()
 
@@ -752,6 +748,11 @@ def test_fastembed_model_load_records_success_and_failure(
         "fastembed.common.model_description",
         model_description_module,
     )
+    # This one is about what happens *while* the weights are read, so it needs
+    # two genuine reads: out of the cache the rest of the suite shares, and out
+    # of the loaded copies every backend otherwise inherits.
+    monkeypatch.delenv("THERAPY_EMBEDDINGS_CACHE_DIR", raising=False)
+    monkeypatch.setattr(embeddings_module, "_loaded_models", {})
 
     assert FastEmbedBackend(tmp_path / "success").embed_query("probe").size > 0
 

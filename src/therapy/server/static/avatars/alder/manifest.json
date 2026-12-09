@@ -1,0 +1,7 @@
+{
+  "id": "alder",
+  "name": "Alder",
+  "tagline": "Warm, grounded, direct",
+  "light": { "accent": "#5E4433", "accentSoft": "#EFDCCB" },
+  "dark":  { "accent": "#C08457", "accentSoft": "#5E4433" }
+}

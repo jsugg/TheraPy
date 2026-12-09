@@ -1,0 +1,16 @@
+FROM mcr.microsoft.com/playwright/python:v1.61.0-noble
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+WORKDIR /pwa
+
+RUN pip install --no-cache-dir playwright==1.61.0 pytest==8.4.2
+
+# Image pytest rootdir: registers the lane markers, and its addopts deselect `topology`,
+# so every pytest run here must pass its own -m expression to replace them.
+COPY pyproject.toml /pwa/pyproject.toml
+COPY tests/suites/topology/pwa_harness.py /pwa/pwa_harness.py
+COPY tests/suites/topology/test_pwa_connection.py /pwa/test_pwa_connection.py
+COPY tests/suites/topology/test_pwa_message_delivery.py /pwa/test_pwa_message_delivery.py
+
+CMD ["pytest", "-q", "-m", "topology_app", "test_pwa_connection.py"]

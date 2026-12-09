@@ -133,7 +133,8 @@ def test_marker_not_required_starts_as_before_without_it(
         _enter_lifespan()
 
     assert capture_attempts == [str(data)]
-    assert list(data.iterdir()) == []
+    # Startup still takes its data-directory lock; the guard adds nothing.
+    assert [path.name for path in data.iterdir()] == ["voice-workers.json.lock"]
 
 
 def test_an_unrecognised_setting_refuses_rather_than_guessing(
@@ -183,7 +184,7 @@ def test_startup_refuses_outside_journal(
         _enter_lifespan()
 
     assert not outside.exists()
-    assert not (data / "therapy.db").exists()
+    assert not (data / "therapy-v2.db").exists()
 
 
 @pytest.mark.usefixtures("disk_backed_guard_fixture")
@@ -227,7 +228,7 @@ def test_guarded_startup_creates_database_and_journal_on_volume(
     with caplog.at_level(logging.INFO, logger=logger.name):
         assert isinstance(request.getfixturevalue("client"), TestClient)
 
-    assert (data_dir / "therapy.db").is_file()
+    assert (data_dir / "therapy-v2.db").is_file()
     assert (data_dir / "capture.sqlite3").is_file()
     assert any(
         record.message == "storage.data_volume_dm_crypt"
@@ -279,7 +280,7 @@ def test_dm_crypt_probe_failure_logs_at_warning_and_allows_startup(
     with caplog.at_level(logging.WARNING, logger=logger.name):
         assert isinstance(request.getfixturevalue("client"), TestClient)
 
-    assert (data_dir / "therapy.db").is_file()
+    assert (data_dir / "therapy-v2.db").is_file()
     assert any(
         record.message == "storage.data_volume_dm_crypt"
         and record.levelno == logging.WARNING

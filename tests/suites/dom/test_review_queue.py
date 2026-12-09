@@ -1,0 +1,269 @@
+"""The review queue is the memory tab's highest-value action. The companion
+proposes a claim about the owner, and nothing it proposes is kept until the
+owner confirms it. That decision used to sit below two rows of filters; it now
+rides above the fold as a single count that expands the proposals in place.
+
+Nothing exercised it. Every other memories test renders a *settled* claim — one
+already confirmed, or awaiting revalidation — so the queue's own condition, a
+proposed claim, never arose: the button stayed hidden, and the confirm/reject
+row it grows was never rendered, let alone reached, photographed, or clicked.
+These drive it end to end — the count that appears only when a decision waits,
+the tap that opens the list, and the deferred, undoable confirm and reject that
+are the whole point of the surface — and photograph what a person actually sees.
+"""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+from playwright.sync_api import Locator, expect
+
+from tests.suites.dom.harness import AppHarness
+
+pytestmark = pytest.mark.dom
+
+MEMORIES_PANEL = "[data-memory-panel='memories']"
+_QUEUE_WRAP = "#review-queue-wrap"
+_QUEUE_BUTTON = "#review-queue"
+_QUEUE_LIST = "#review-queue-list"
+_TOAST = ".toast[role='status']"
+
+
+def _claim(
+    claim_id: str, *, status: str = "proposed", **overrides: object
+) -> dict[str, object]:
+    """One graph node as ``/api/graph`` returns it, proposed unless told otherwise.
+
+    ``renderClaim`` reads the statement, the ``type · status · source`` triple and
+    the seen timestamps; a missing field throws mid-render and the failure would
+    read as a fixture bug rather than the surface under test.
+    """
+    base: dict[str, object] = {
+        "id": claim_id,
+        "statement": f"Feels lighter after {claim_id}.",
+        "type": "pattern",
+        "status": status,
+        "source": "distilled",
+        "first_seen": "2026-07-20T10:00",
+        "last_seen": "2026-07-20T10:00",
+    }
+    base.update(overrides)
+    return base
+
+
+def _stub(
+    app: AppHarness,
+    *,
+    nodes: list[dict[str, object]],
+    edges: list[dict[str, object]] | None = None,
+) -> None:
+    """Answer every endpoint ``loadWorkspace`` fans out to, so the tab renders.
+
+    Any one left unanswered is a 404 that aborts the render before the assertion
+    is reached, so the failure would read as a fixture bug rather than the finding.
+    """
+    app.api["/api/graph"] = {
+        "nodes": nodes,
+        "edges": edges or [],
+        "boundaries": [],
+        "pending_insights": [],
+    }
+    app.api["/api/research"] = {"documents": []}
+    app.api["/api/proactivity"] = {"channels": []}
+    app.api["/api/proactivity/in-app"] = {"messages": []}
+    app.api["/api/proactivity/digests"] = {"digests": []}
+    app.api["/api/proactivity/jobs"] = {"jobs": []}
+    app.api["/api/sessions"] = {"sessions": []}
+
+
+def _open_memories(app: AppHarness) -> None:
+    """Open the workspace on its Memories tab, settled enough to read."""
+    app.page.evaluate("() => setWorkspaceVisible(true)")
+    app.page.evaluate("() => window.MemorySurface.select('memories')")
+    app.page.wait_for_selector(f"{MEMORIES_PANEL}:not([hidden])")
+
+
+def _expand_queue(app: AppHarness) -> None:
+    """Tap the count to open the queue in place, and wait for it to render."""
+    app.page.locator(_QUEUE_BUTTON).click()
+    expect(app.page.locator(_QUEUE_BUTTON)).to_have_attribute("aria-expanded", "true")
+    app.page.wait_for_selector(f"{_QUEUE_LIST}:not([hidden]) .model-item")
+
+
+def _confirm(item: Locator) -> Locator:
+    """The confirm control on a queued proposal — the filled, primary decision."""
+    return item.locator(".claim-decide button.confirm")
+
+
+def _reject(item: Locator) -> Locator:
+    """The reject control — the other decision in the same row, the unfilled one."""
+    return item.locator(".claim-decide button:not(.confirm)")
+
+
+def _t(app: AppHarness, expr: str) -> str:
+    """Read a shipped label off the page's own i18n, so a test tracks the copy."""
+    return app.page.evaluate(f"() => {expr}")
+
+
+def test_nothing_to_review_keeps_the_queue_out_of_the_way(app: AppHarness) -> None:
+    """A settled memory raises no queue: with nothing proposed, the button is gone.
+
+    The queue is an interruption earned only by a pending decision. A confirmed
+    claim and one awaiting revalidation are the store's steady state, and neither
+    should put a call to action on the page.
+    """
+    _stub(
+        app,
+        nodes=[
+            _claim("n1", status="confirmed"),
+            _claim("n2", status="needs_revalidation"),
+        ],
+    )
+    _open_memories(app)
+    app.page.wait_for_function(
+        "() => document.querySelectorAll('#model-nodes article').length >= 2",
+    )
+
+    expect(app.page.locator(_QUEUE_WRAP)).to_be_hidden()
+
+
+def test_a_proposed_claim_raises_a_count_to_confirm(app: AppHarness) -> None:
+    """One proposal, and the queue appears reading how many decisions wait.
+
+    The count is the whole affordance while collapsed: it says a decision is
+    waiting and how many, in words a person reads, not a bare badge.
+    """
+    _stub(app, nodes=[_claim("n1"), _claim("n2")])
+    _open_memories(app)
+
+    expect(app.page.locator(_QUEUE_WRAP)).to_be_visible()
+    expected = _t(app, "window.I18n.plural('reviewQueue', 2)")
+    expect(app.page.locator(_QUEUE_BUTTON)).to_have_text(expected)
+    app.screenshot("review-queue-count", _QUEUE_WRAP)
+
+
+def test_expanding_the_queue_shows_each_proposal_with_confirm_and_reject(
+    app: AppHarness,
+) -> None:
+    """Tapping the count opens every proposal in place, each ready to decide.
+
+    Reachability is the point: a confirm button that renders is not enough — it
+    has to come forward when the queue expands. So each proposal is found in the
+    opened list and its confirm and reject are asserted visible, then the row is
+    photographed to be looked at.
+    """
+    _stub(app, nodes=[_claim("n1"), _claim("n2")])
+    _open_memories(app)
+    _expand_queue(app)
+
+    items = app.page.locator(f"{_QUEUE_LIST} .model-item")
+    expect(items).to_have_count(2)
+    for index in range(2):
+        expect(_confirm(items.nth(index))).to_be_visible()
+        expect(_reject(items.nth(index))).to_be_visible()
+    app.screenshot("review-queue-expanded", _QUEUE_WRAP)
+
+
+def test_the_queue_holds_only_what_is_proposed(app: AppHarness) -> None:
+    """A confirmed claim is not a decision: only proposals reach the queue.
+
+    The tab shows every claim; the queue is the subset still awaiting the owner.
+    Mixing a confirmed and a revalidation claim in with one proposal, the count
+    reads one and the opened list holds exactly the proposed row.
+    """
+    _stub(
+        app,
+        nodes=[
+            _claim("n1", status="proposed"),
+            _claim("n2", status="confirmed"),
+            _claim("n3", status="needs_revalidation"),
+        ],
+    )
+    _open_memories(app)
+
+    expect(app.page.locator(_QUEUE_BUTTON)).to_have_text(
+        _t(app, "window.I18n.plural('reviewQueue', 1)"),
+    )
+    _expand_queue(app)
+    items = app.page.locator(f"{_QUEUE_LIST} .model-item")
+    expect(items).to_have_count(1)
+    expect(items.first).to_have_attribute("data-claim-id", "n1")
+
+
+def test_confirming_asks_the_server_after_a_grace_period(app: AppHarness) -> None:
+    """Confirm does not fire at once: it offers a beat to undo, then tells the server.
+
+    The decision is deferred and undoable — a "Change pending" toast with an undo,
+    and only when it goes uncontested does the confirm reach the server. The toast
+    is photographed, then the request that follows its own timer is the proof the
+    grace period resolves into the real call, at the confirm endpoint for the node.
+    """
+    _stub(app, nodes=[_claim("n1")])
+    app.api["/api/graph/nodes/n1/confirm"] = {"ok": True}
+    _open_memories(app)
+    _expand_queue(app)
+
+    item = app.page.locator(f"{_QUEUE_LIST} .model-item").first
+    with app.page.expect_request(
+        lambda r: r.url.endswith("/api/graph/nodes/n1/confirm") and r.method == "POST",
+    ):
+        _confirm(item).click()
+        toast = app.page.locator(_TOAST)
+        expect(toast).to_contain_text(_t(app, "window.I18n.t('changePending')"))
+        expect(toast.locator(".undo")).to_be_visible()
+        app.screenshot("review-queue-pending", _TOAST)
+        # The block exits into the toast's own five-second timer, which fires the
+        # deferred confirm; expect_request holds until that POST goes out.
+
+
+def test_undoing_a_confirmation_tells_the_server_nothing(app: AppHarness) -> None:
+    """Undo within the grace period cancels the decision outright — no call is made.
+
+    The undo is not a second round trip that reverses the first; it stops the
+    first from ever happening. Tapping confirm then undo must leave the server
+    untouched, so a spy on the confirm endpoint stays empty and the toast retires.
+    """
+    _stub(app, nodes=[_claim("n1")])
+    app.api["/api/graph/nodes/n1/confirm"] = {"ok": True}
+    _open_memories(app)
+    _expand_queue(app)
+
+    hits: list[str] = []
+    app.page.on(
+        "request",
+        lambda request: (
+            hits.append(request.url) if request.url.endswith("/confirm") else None
+        ),
+    )
+
+    item = app.page.locator(f"{_QUEUE_LIST} .model-item").first
+    _confirm(item).click()
+    toast = app.page.locator(_TOAST)
+    expect(toast).to_contain_text(_t(app, "window.I18n.t('changePending')"))
+    toast.locator(".undo").click()
+
+    expect(toast).not_to_have_class(re.compile(r"\bshow\b"))
+    assert not hits, f"undo still reached the server: {hits}"
+
+
+@pytest.mark.fake_clock
+def test_rejecting_asks_the_server_to_reject(app: AppHarness) -> None:
+    """Reject is the mirror of confirm: the same deferred beat, the opposite call.
+
+    A rejected proposal is dropped rather than kept; the queue offers reject beside
+    confirm, and left to resolve it tells the server to reject rather than confirm.
+    """
+    _stub(app, nodes=[_claim("n1")])
+    app.api["/api/graph/nodes/n1/reject"] = {"ok": True}
+    _open_memories(app)
+    _expand_queue(app)
+
+    item = app.page.locator(f"{_QUEUE_LIST} .model-item").first
+    with app.page.expect_request(
+        lambda r: r.url.endswith("/api/graph/nodes/n1/reject") and r.method == "POST",
+    ):
+        _reject(item).click()
+        # Only the grace period elapsing commits a deferred decision, so the
+        # test advances the clock rather than borrowing another toast's arrival.
+        app.fast_forward(6)

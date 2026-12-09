@@ -18,12 +18,13 @@ def test_distill_facts_short_circuit_and_completion_contract(
 ) -> None:
     calls: list[tuple[str, str, dict[str, object]]] = []
 
-    async def fake_complete(
-        system: str, user: str, **kwargs: object
-    ) -> str:
+    async def fake_complete(system: str, user: str, **kwargs: object) -> str:
         calls.append((system, user, kwargs))
-        return "\nNONE\n" + "x" * 201 + "\n" + "\n".join(
-            f"- fact {number}" for number in range(1, 7)
+        return (
+            "\nNONE\n"
+            + "x" * 201
+            + "\n"
+            + "\n".join(f"- fact {number}" for number in range(1, 7))
         )
 
     monkeypatch.setattr(distill_module, "complete", fake_complete)
@@ -61,28 +62,44 @@ def test_entitle_short_circuit_and_unknown_language_fallback(
 ) -> None:
     calls: list[tuple[str, str, dict[str, object]]] = []
 
-    async def fake_complete(
-        system: str, user: str, **kwargs: object
-    ) -> str:
+    async def fake_complete(system: str, user: str, **kwargs: object) -> str:
         calls.append((system, user, kwargs))
         return "Daily stress.\nignored"
 
     monkeypatch.setattr(summarizer_module, "complete", fake_complete)
+
+    def said(text: str) -> dict[str, object]:
+        return {"role": "user", "modality": "voice", "language": "xx", "text": text}
+
     turns: list[dict[str, object]] = [
+        said("Work felt difficult."),
+        # An assistant turn between them: it must not reach the model, and it
+        # must not count toward the substance bar either.
         {
-            "role": "user",
+            "role": "assistant",
             "modality": "voice",
             "language": "xx",
-            "text": "Work felt difficult.",
-        }
+            "text": "Say more?",
+        },
+        said("Every day this week."),
+        said("I keep putting it off."),
     ]
 
     assert asyncio.run(summarizer_module.entitle([])) is None
+    # Below the bar the provisional title already wins, so no call is made.
+    assert asyncio.run(summarizer_module.entitle(turns[:2])) is None
+    assert not calls
+
     assert asyncio.run(summarizer_module.entitle(turns)) == "Daily stress"
     assert len(calls) == 1
     system, user, kwargs = calls[0]
     assert "the user's language" in system
-    assert user == "user (xx, voice): Work felt difficult."
+    assert user == (
+        "user (xx, voice): Work felt difficult.\n"
+        "user (xx, voice): Every day this week.\n"
+        "user (xx, voice): I keep putting it off."
+    )
+    assert "assistant" not in user
     assert kwargs == {
         "max_tokens": 40,
         "operation": InteractionOperation.TITLE,
@@ -160,9 +177,7 @@ def test_openrouter_completion_uses_expected_request_contract(
 
 
 def test_complete_rejects_unknown_provider() -> None:
-    with pytest.raises(
-        ValueError, match="Unknown THERAPY_LLM provider: 'invalid'"
-    ):
+    with pytest.raises(ValueError, match="Unknown THERAPY_LLM provider: 'invalid'"):
         asyncio.run(
             summarizer_module.complete(
                 "system prompt", "user prompt", provider="invalid"
@@ -233,9 +248,7 @@ def test_llm_summarizer_and_factory_delegate_with_configuration(
 ) -> None:
     calls: list[tuple[str, str, dict[str, object]]] = []
 
-    async def fake_complete(
-        system: str, user: str, **kwargs: object
-    ) -> str:
+    async def fake_complete(system: str, user: str, **kwargs: object) -> str:
         calls.append((system, user, kwargs))
         return "session summary"
 
@@ -254,7 +267,9 @@ def test_llm_summarizer_and_factory_delegate_with_configuration(
         }
     ]
 
-    assert isinstance(summarizer_module.make_summarizer(), summarizer_module.LLMSummarizer)
+    assert isinstance(
+        summarizer_module.make_summarizer(), summarizer_module.LLMSummarizer
+    )
     assert asyncio.run(summarizer.summarize(turns)) == "session summary"
     assert calls == [
         (
@@ -264,7 +279,10 @@ def test_llm_summarizer_and_factory_delegate_with_configuration(
                 "provider": "ollama",
                 "model": "local-test",
                 "base_url": "http://ollama.test/v1",
-                "max_tokens": 200,
+                # How long the machine is gone travels with the request, like
+                # everything else about it: a write-up nobody is waiting for
+                # must not outlast the quiet it was started in.
+                "max_tokens": summarizer_module.SUMMARY_MAX_TOKENS,
                 "operation": InteractionOperation.SUMMARY,
             },
         )

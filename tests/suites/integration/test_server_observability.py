@@ -1,4 +1,4 @@
-"""O3.1 server-route instrumentation: readiness model, offer stages, finite
+"""Server-route instrumentation: readiness model, offer stages, finite
 signal outcomes, read-result buckets, audio-serve evidence, crisis config
 event. Broad surfaces carry enums/buckets only — never IDs, paths, or content.
 """
@@ -11,26 +11,12 @@ from typing import cast
 
 import pytest
 
-from tests.type_contracts import HttpTestClient
+from tests.utils.broad_log import capture_broad_log
+from tests.utils.type_contracts import HttpTestClient, MetricCall
 from therapy.memory import MemoryStore
+from therapy.server import app as app_module
 
-type MetricCall = tuple[str, float, dict[str, str]]
 type MetricCalls = list[MetricCall]
-
-
-@pytest.fixture
-def metric_calls(monkeypatch: pytest.MonkeyPatch) -> MetricCalls:
-    from therapy.observability import telemetry
-
-    calls: MetricCalls = []
-
-    def _record_metric(
-        name: str, value: float, attrs: dict[str, str] | None = None
-    ) -> None:
-        calls.append((name, value, attrs or {}))
-
-    monkeypatch.setattr(telemetry, "record_metric", _record_metric)
-    return calls
 
 
 def test_ready_reports_bounded_component_enums(client: HttpTestClient) -> None:
@@ -51,6 +37,39 @@ def test_ready_reports_bounded_component_enums(client: HttpTestClient) -> None:
         assert "/" not in value
 
 
+@pytest.fixture
+def hosting_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Installed before startup, so the warm-up never builds a real gateway."""
+    from therapy.voice.contracts import HostLanes, LaneCounts
+
+    class _Hosting:
+        def host_lanes(self) -> tuple[HostLanes, ...]:
+            return (
+                HostLanes(1, LaneCounts(held=True, attempts=1, departures=2)),
+                HostLanes(2, LaneCounts(held=False, attempts=0, departures=0)),
+            )
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(app_module, "_voice_gateway", _Hosting())
+
+
+# `usefixtures` is set up before the arguments, so the stand-in is in place
+# before `client` starts the app.
+@pytest.mark.usefixtures("hosting_gateway")
+def test_ready_reports_what_each_conversation_host_holds(
+    client: HttpTestClient,
+) -> None:
+    """C2 H7: a carrier waits for every host free with nothing in flight."""
+    payload = client.get("/ready").json()
+
+    assert payload["hosts"] == [
+        {"host": "worker", "index": 1, "lane": "held", "attempts": 1, "departures": 2},
+        {"host": "worker", "index": 2, "lane": "free", "attempts": 0, "departures": 0},
+    ]
+
+
 def test_ready_scheduler_check_follows_heartbeat(
     client: HttpTestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -59,6 +78,7 @@ def test_ready_scheduler_check_follows_heartbeat(
     from therapy.dialogue import outreach
 
     heartbeat = {"value": time.time()}
+
     def _last_tick() -> float:
         return heartbeat["value"]
 
@@ -70,13 +90,18 @@ def test_ready_scheduler_check_follows_heartbeat(
 
 
 def test_rejected_offer_counts_bounded_outcome(
-    client: HttpTestClient, metric_calls: MetricCalls
+    client: HttpTestClient,
+    metric_calls: MetricCalls,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from therapy.server import app as app_module
 
-    app_module.app.dependency_overrides[app_module.get_voice_gateway] = (
-        lambda: object()
-    )
+    # The offer route refuses everything until the startup warm-up finishes
+    # (`_require_prewarm_done`), and this test drives no lifespan warm-up — it
+    # pins the flag so the subject here, the bounded rejection metric, is what
+    # answers. The warming refusal has its own coverage in test_voice_prewarm.
+    monkeypatch.setattr(app_module, "_prewarm_done", True)
+    app_module.app.dependency_overrides[app_module.get_voice_gateway] = lambda: object()
     try:
         response = client.post(
             "/api/offer",
@@ -93,15 +118,38 @@ def test_rejected_offer_counts_bounded_outcome(
     ) in metric_calls
 
 
-def test_resumable_and_ice_config_emit_finite_signal_outcomes(
-    client: HttpTestClient, metric_calls: MetricCalls
+def test_oversize_streamed_candidate_counts_one_rejection(
+    client: HttpTestClient,
+    metric_calls: MetricCalls,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setitem(
+        app_module.app.dependency_overrides, app_module.get_voice_gateway, object
+    )
+    response = client.post(
+        "/api/voice/candidate?pc_id=peer",
+        content=iter((b"x" * (4 * 1024), b"x")),
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 413
+    assert response.json() == {"detail": "Candidate body is too large"}
+    signals = [attrs for name, _, attrs in metric_calls if name == "therapy_voice_signal_total"]
+    assert signals == [{"operation": "ice_candidate", "outcome": "rejected"}]
+
+
+def test_resumable_and_ice_config_emit_finite_signal_outcomes(
+    client: HttpTestClient,
+    metric_calls: MetricCalls,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Warming-gate race (m37 family): the async release can lose to this GET.
+    monkeypatch.setattr(app_module, "_prewarm_done", True)
     assert client.get("/api/resumable").status_code == 200
     assert client.get("/api/ice-config").status_code == 200
 
     signals = [
-        attrs for name, _, attrs in metric_calls
-        if name == "therapy_voice_signal_total"
+        attrs for name, _, attrs in metric_calls if name == "therapy_voice_signal_total"
     ]
     assert {"operation": "resumable", "outcome": "none"} in signals
     assert {"operation": "ice_config", "outcome": "success"} in signals
@@ -153,32 +201,25 @@ def test_turn_audio_records_range_full_and_bytes(
         raise TypeError("server store factory is unavailable")
     store_factory = cast(Callable[[], MemoryStore], store_factory_value)
 
-    def _turn_audio_path(
-        store: MemoryStore, session_id: str, turn_id: int
-    ) -> str:
+    def _turn_audio_path(store: MemoryStore, session_id: str, turn_id: int) -> str:
         del store, session_id, turn_id
         return str(wav)
 
-    monkeypatch.setattr(
-        type(store_factory()), "turn_audio_path", _turn_audio_path
-    )
+    monkeypatch.setattr(type(store_factory()), "turn_audio_path", _turn_audio_path)
 
     assert client.get("/api/sessions/s/turns/1/audio").status_code == 200
-    assert (
-        client.get(
-            "/api/sessions/s/turns/1/audio", headers={"Range": "bytes=0-3"}
-        ).status_code
-        in (200, 206)
-    )
+    assert client.get(
+        "/api/sessions/s/turns/1/audio", headers={"Range": "bytes=0-3"}
+    ).status_code in (200, 206)
 
     outcomes = [
-        attrs["outcome"] for name, _, attrs in metric_calls
+        attrs["outcome"]
+        for name, _, attrs in metric_calls
         if name == "therapy_audio_serve_total"
     ]
     assert outcomes == ["full", "range"]
     byte_values = [
-        value for name, value, _ in metric_calls
-        if name == "therapy_audio_serve_bytes"
+        value for name, value, _ in metric_calls if name == "therapy_audio_serve_bytes"
     ]
     assert byte_values == [104, 104]
 
@@ -186,27 +227,11 @@ def test_turn_audio_records_range_full_and_bytes(
 def test_invalid_crisis_config_emits_fixed_event(
     client: HttpTestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import io
     import json
-    import logging
-
-    from therapy.observability.logging import BroadJsonFormatter
 
     monkeypatch.setenv("THERAPY_CRISIS_CONTACTS", "not-json")
-    stream = io.StringIO()
-    handler = logging.StreamHandler(stream)
-    handler.setFormatter(
-        BroadJsonFormatter(service_version="0.1.0", environment="test")
-    )
-    logger = logging.getLogger("therapy.broad")
-    previous_handlers = logger.handlers
-    logger.handlers = [handler]
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-    try:
+    with capture_broad_log() as stream:
         assert client.get("/api/crisis-resources").status_code == 503
-    finally:
-        logger.handlers = previous_handlers
 
     from therapy.observability.interactions import require_json_object
 

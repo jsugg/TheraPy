@@ -25,4 +25,4 @@ We shipped defects a user notices in seconds: Android recordings with crackles a
 
 ## When a defect reaches the owner
 
-It is a process failure. Add the test that would have caught it and the review check that was missing.
+It is a process failure. Add the test that would have caught it and the review check that was missing, and record both in the ledger.

@@ -1,0 +1,191 @@
+"""The production text turn: one message in, the whole assistant reply out.
+
+This mirrors the voice path's per-turn contract without its streaming machinery:
+persist the user's message, refresh the user model, assemble bounded memory, ask
+the configured responder, persist the reply. A text client and a voice client
+therefore write the same history into the same store and draw on the same memory.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from dataclasses import dataclass
+
+from therapy.dialogue.language_choice import dominant_language, label_language
+from therapy.dialogue.publication import reserve_display
+from therapy.dialogue.responder import Message, TextResponder, make_text_responder
+from therapy.inference.client import warm_timeout_s
+from therapy.knowledge.context import ContextAssembler
+from therapy.knowledge.embeddings import recall_priority
+from therapy.knowledge.user_model import UserModel
+from therapy.memory import MemoryStore
+from therapy.memory.store import (
+    CONNECT_TIMEOUT_S,
+    AnswerMembershipConflict,
+    StaleTranscriptGenerationError,
+    VoiceReplyWriteResult,
+    track_display_delivery,
+)
+from therapy.observability.logging import emit_event
+from therapy.observability.model import WorkloadClass
+from therapy.observability.telemetry import run_in_thread
+from therapy.perception.stt import DEFAULT_LANGUAGE, clamp_language
+from therapy.voice.recovery_policy import (
+    FOREGROUND_REPLY_DEADLINE_S,
+    recognized_reply_observation_s,
+    voice_commit_wait_s,
+)
+
+
+@dataclass(frozen=True)
+class TextTurnResult:
+    """One completed text turn: the session it belongs to and the whole reply."""
+
+    session_id: str
+    reply: str
+    answer_id: int
+    generation: str
+    deferred: bool = False
+    display_token: str | None = None
+    processing_failed: bool = False
+
+
+class _ProviderAttemptFailed(Exception):
+    """A counted HTTP provider attempt ended without usable words."""
+
+
+class TextTurnService:
+    """Run one text turn against the shared store, model and assembled memory."""
+
+    def __init__(
+        self,
+        *,
+        store: MemoryStore | None = None,
+        model: UserModel | None = None,
+        context: ContextAssembler | None = None,
+        responder: TextResponder | None = None,
+    ) -> None:
+        self.model = model or UserModel()
+        self.store = store or MemoryStore(self.model.data_dir)
+        self.context = context or ContextAssembler(self.model, self.store)
+        self.responder = responder or make_text_responder()
+
+    async def turn(
+        self,
+        text: str,
+        language: str | None,
+        *,
+        session_id: str | None = None,
+        receipt_after_response: bool = False,
+        submission_id: str | None = None,
+        http_receipts: bool = False,
+    ) -> TextTurnResult:
+        """Persist the message, assemble memory, answer, and persist the reply."""
+        generation = self.store.transcript_generation()
+        if language is None:
+            fallback = clamp_language(label_language(text, DEFAULT_LANGUAGE), DEFAULT_LANGUAGE)
+            language = dominant_language(text, fallback)
+        active, accepted, text, language = self.store.accept_http_turn(
+            session_id, text, language, submission_id=submission_id, expected_generation=generation,
+        )
+        if accepted.inserted:
+            self.model.add_observation(text, session_id=active, language=language)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + recognized_reply_observation_s()
+        processing_failed = False
+        while True:
+            if self.store.transcript_generation() != generation:
+                raise StaleTranscriptGenerationError("Transcript changed during admission")
+            answer, processing_failed = self.store.resolved_http_reply(active, accepted.turn_id, generation)
+            if answer is not None:
+                break
+            if self.store.owed_reconnect_reply(active, turn_id=accepted.turn_id) is None:
+                raise AnswerMembershipConflict("The HTTP question is no longer eligible")
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise AnswerMembershipConflict("The HTTP question already has an active attempt")
+            attempt = uuid.uuid4().hex
+            provider_budget = min(remaining, FOREGROUND_REPLY_DEADLINE_S)
+            if self.store.admit_reconnect_answer(
+                active, accepted.turn_id, attempt,
+                hold_seconds=min(remaining, provider_budget + voice_commit_wait_s(CONNECT_TIMEOUT_S)),
+                refund_window_seconds=warm_timeout_s(), expected_generation=generation, oldest_first=True,
+            ):
+                try:
+                    answer = await self._answer(
+                        active, accepted.turn_id, text, language, generation, attempt, loop.time() + provider_budget,
+                    )
+                except _ProviderAttemptFailed:
+                    continue
+                break
+            await asyncio.sleep(min(0.05, remaining))
+        state, token = await reserve_display(
+            self.store, active, answer.turn_id, generation, http_receipts=http_receipts,
+        )
+        if state == "reserved":
+            if receipt_after_response:
+                return TextTurnResult(
+                    active, answer.text, answer.turn_id, generation,
+                    display_token=token, processing_failed=processing_failed,
+                )
+            handed_off = self.store.acknowledge_answer_display(active, answer.turn_id, token, generation)
+        else:
+            handed_off = state != "deferred"
+        return TextTurnResult(
+            session_id=active, reply=answer.text if handed_off else "",
+            answer_id=answer.turn_id, generation=generation, deferred=not handed_off,
+            processing_failed=processing_failed,
+        )
+
+    async def _answer(
+        self, session_id: str, turn_id: int, text: str, language: str,
+        generation: str, attempt: str, deadline: float,
+    ) -> VoiceReplyWriteResult:
+        dispatched = False
+        try:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    history = self._history(session_id, before_turn_id=turn_id)
+                    with recall_priority("live_recall"):
+                        context = await run_in_thread(
+                            WorkloadClass.REALTIME, self.context.assemble, text, session_id,
+                            require_stored_session=True,
+                        )
+                    persona = self.store.session_persona(session_id)
+                    dispatched = True
+                    reply = await self.responder.respond(
+                        text, context, history=history, language=language, persona=persona,
+                    )
+                    if not reply.strip():
+                        raise ValueError("Provider returned an empty HTTP reply")
+            except Exception as error:
+                if not dispatched:
+                    raise
+                emit_event(
+                    "text_turn.provider_failed", component="dialogue", operation="answer",
+                    outcome="retry", session_id=session_id, error_type=type(error).__name__,
+                )
+                raise _ProviderAttemptFailed from error
+            with track_display_delivery():
+                return self.store.commit_answer(
+                    session_id, turn_id, "text", language, reply,
+                    reconnect_token=attempt, expected_generation=generation,
+                )
+        finally:
+            # A successful commit consumes the token. A losing or interrupted
+            # attempt can release only its own reservation.
+            with track_display_delivery():
+                self.store.release_reconnect_answer(
+                    session_id, turn_id, attempt, language=language, never_dispatched=not dispatched,
+                )
+
+    def _history(self, session_id: str, *, before_turn_id: int) -> list[Message]:
+        return [
+            {"role": str(turn["role"]), "content": str(turn["text"])}
+            for turn in self.store.resolved_http_history(session_id, before_turn_id)
+            if turn["text"]
+        ]
+
+
+__all__ = ["TextTurnResult", "TextTurnService"]

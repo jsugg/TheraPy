@@ -13,8 +13,9 @@ import pytest
 from fastapi import HTTPException, Request
 
 from therapy.voice.contracts import (
+    OfferOrderingToken,
     SessionTarget,
-    VoiceUnavailable,
+    VoiceWarming,
     WebRTCAnswer,
     WebRTCOffer,
 )
@@ -284,6 +285,13 @@ def test_cheap_routes_are_not_rate_bound(
     assert statuses == {200}
 
 
+@pytest.fixture
+def ready_offers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from therapy.server import app as app_mod
+
+    monkeypatch.setattr(app_mod, "_require_prewarm_done", lambda: None)
+
+
 class _HeldGateway:
     def __init__(self) -> None:
         self.calls: list[SessionTarget] = []
@@ -293,6 +301,7 @@ class _HeldGateway:
         self,
         offer: WebRTCOffer,
         target: SessionTarget,
+        ordering: OfferOrderingToken | None = None,
     ) -> WebRTCAnswer:
         self.calls.append(target)
         await self.gate.wait()
@@ -304,11 +313,13 @@ class _HeldGateway:
         return None
 
 
+@pytest.mark.usefixtures("ready_offers")
 def test_restore_and_erase_refuse_to_apply_while_an_offer_is_connecting(
     client: HttpTestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from therapy.server import app as app_mod
 
+    monkeypatch.setenv("THERAPY_RESTORE_VOICE_WAIT_S", "0")
     gateway = _HeldGateway()
     monkeypatch.setitem(
         app_mod.app.dependency_overrides, app_mod.get_voice_gateway, lambda: gateway
@@ -340,6 +351,7 @@ def test_restore_and_erase_refuse_to_apply_while_an_offer_is_connecting(
     portal.call(scenario)
 
 
+@pytest.mark.usefixtures("ready_offers")
 def test_cancelled_restore_keeps_admission_closed_until_apply_finishes(
     client: HttpTestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -352,15 +364,21 @@ def test_cancelled_restore_keeps_admission_closed_until_apply_finishes(
     )
     archive = _exported_archive(client)
     applying, finish = Event(), Event()
-    backup = vars(DataSovereignty)["_backup_private_files"]
+    stage = vars(DataSovereignty)["_stage_restore_files"]
 
-    def hold_backup(data: DataSovereignty, destination: Path) -> None:
+    def hold_stage(
+        data: DataSovereignty,
+        tables: dict[str, list[dict[str, object]]],
+        files: list[tuple[str, bytes]],
+        staging_root: Path,
+        staged: list[Path],
+    ) -> None:
         applying.set()
         if not finish.wait(5):
             raise TimeoutError("restore apply was never released")
-        backup(data, destination)
+        stage(data, tables, files, staging_root, staged)
 
-    monkeypatch.setattr(DataSovereignty, "_backup_private_files", hold_backup)
+    monkeypatch.setattr(DataSovereignty, "_stage_restore_files", hold_stage)
 
     async def restore() -> Reply:
         return await _call("/api/data/restore", archive, content_type=_RESTORE_MULTIPART)
@@ -395,6 +413,7 @@ def test_cancelled_restore_keeps_admission_closed_until_apply_finishes(
     portal.call(scenario)
 
 
+@pytest.mark.usefixtures("ready_offers")
 def test_past_the_ceiling_a_new_offer_is_refused_and_connecting_ones_are_untouched(
     limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
@@ -413,10 +432,10 @@ def test_past_the_ceiling_a_new_offer_is_refused_and_connecting_ones_are_untouch
                 )
                 for n in (1, 2)
             ]
-            while len(gateway.calls) < 2:
-                await asyncio.sleep(0)
             try:
                 async with asyncio.timeout(5):
+                    while len(gateway.calls) < 2:
+                        await asyncio.sleep(0)
                     refused = await _call(
                         "/api/offer?new_session=1", _OFFER, peer="203.0.113.3"
                     )
@@ -480,18 +499,25 @@ def test_a_failed_turn_gives_its_place_back(
     assert statuses == [404, 404, 404]
 
 
-def test_two_devices_behind_one_address_retrying_through_a_restart_never_meet_the_offer_rate(
-    limits: pytest.MonkeyPatch, request: pytest.FixtureRequest
+@pytest.mark.usefixtures("ready_offers")
+@pytest.mark.parametrize(
+    ("devices", "interval_s"), [(2, 1.0), (3, 3.0)], ids=["two-at-1s", "three-at-3s"]
+)
+def test_devices_sharing_an_address_retry_through_restart_under_the_offer_rate(
+    limits: pytest.MonkeyPatch, request: pytest.FixtureRequest, devices: int, interval_s: float
 ) -> None:
     from therapy.server import app as app_mod
     from therapy.server import limits as limits_mod
 
-    class _UnavailableGateway:
+    class _WarmingGateway:
         async def negotiate(
-            self, offer: WebRTCOffer, target: SessionTarget
+            self,
+            offer: WebRTCOffer,
+            target: SessionTarget,
+            ordering: OfferOrderingToken | None = None,
         ) -> WebRTCAnswer:
-            del offer, target
-            raise VoiceUnavailable("warming")
+            del offer, target, ordering
+            raise VoiceWarming("warming")
 
         async def close(self) -> None:
             return None
@@ -499,18 +525,17 @@ def test_two_devices_behind_one_address_retrying_through_a_restart_never_meet_th
     now = [1000.0]
     limits.setattr(limits_mod, "_clock", lambda: now[0])
     client, _ = request.getfixturevalue("served")
-    app_mod.app.dependency_overrides[app_mod.get_voice_gateway] = _UnavailableGateway
+    app_mod.app.dependency_overrides[app_mod.get_voice_gateway] = _WarmingGateway
     try:
-        statuses: set[int] = set()
         for _ in range(90):
-            for _device in range(2):
-                status, _, _ = _run(client, "/api/offer", _OFFER)
-                statuses.add(status)
-            now[0] += 1.0
+            for _device in range(devices):
+                status, headers, body = _run(client, "/api/offer", _OFFER)
+                assert status == 503
+                assert headers["retry-after"] == "1"
+                assert json.loads(body)["detail"]["reason"] == "warming"
+            now[0] += interval_s
     finally:
         app_mod.app.dependency_overrides.clear()
-
-    assert statuses == {503}
 
 
 @pytest.mark.parametrize(

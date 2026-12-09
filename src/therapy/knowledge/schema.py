@@ -1,4 +1,4 @@
-"""Ordered SQLite migrations for Phase 4 self-knowledge stores (SPEC Appendix A).
+"""Ordered SQLite migrations for Phase 4 self-knowledge stores.
 
 Migrations are centralized here so every process observes one durable component
 version. Existing partial-graph databases are backed up before conversion, then
@@ -15,18 +15,22 @@ import os
 import secrets
 import shutil
 import sqlite3
-import time
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 from uuid import uuid4
 
+from therapy import write_fence
+from therapy.control_format import check_compatibility
+from therapy.database import owner_key_directory
 from therapy.server.data_marker import confined_data_path, confined_sqlite_path
+from therapy.write_fence import FencedConnection
 
 SCHEMA_COMPONENT = "knowledge"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 7
 TOMBSTONE_KEY_FILE = "tombstone.key"
 
 NODE_TYPES: tuple[str, ...] = (
@@ -100,22 +104,24 @@ def normalize_statement(value: str) -> str:
 
 def load_or_create_tombstone_key(data_dir: Path) -> bytes:
     """Load the local tombstone HMAC key, creating it with owner-only mode."""
-    path = confined_data_path(data_dir / TOMBSTONE_KEY_FILE)
+    check_compatibility(data_dir)
+    path = confined_data_path(owner_key_directory(data_dir) / TOMBSTONE_KEY_FILE)
     if path.exists():
         key = path.read_bytes()
         if len(key) != 32:
             raise RuntimeError(f"Invalid tombstone key length in {path}") from None
         return key
     key = secrets.token_bytes(32)
-    try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        key = path.read_bytes()
-        if len(key) != 32:
-            raise RuntimeError(f"Invalid tombstone key length in {path}") from None
-        return key
-    with os.fdopen(descriptor, "wb") as output:
-        output.write(key)
+    with write_fence.durable():
+        try:
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            key = path.read_bytes()
+            if len(key) != 32:
+                raise RuntimeError(f"Invalid tombstone key length in {path}") from None
+            return key
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(key)
     return key
 
 
@@ -291,6 +297,7 @@ def _create_support_tables(connection: sqlite3.Connection) -> None:
             session_id TEXT,
             text TEXT NOT NULL,
             language TEXT,
+            client_turn_id TEXT,
             created_at TEXT NOT NULL,
             processed_at TEXT,
             distillation_run_id TEXT
@@ -410,6 +417,10 @@ def _create_support_tables(connection: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_inbox_session "
         "ON observation_inbox(session_id, processed_at, id)"
     )
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_client_turn "
+        "ON observation_inbox(client_turn_id) WHERE client_turn_id IS NOT NULL"
+    )
 
 
 def _decode_json_list(value: object) -> list[object]:
@@ -451,9 +462,7 @@ def _legacy_row_contains(
     if "quotes" in row.keys():
         for quote in _decode_json_list(row["quotes"]):
             quote_object = _json_object(quote)
-            if quote_object is not None and isinstance(
-                quote_object.get("text"), str
-            ):
+            if quote_object is not None and isinstance(quote_object.get("text"), str):
                 content.append(cast(str, quote_object["text"]))
             elif isinstance(quote, str):
                 content.append(quote)
@@ -951,10 +960,99 @@ def _phase4_research(connection: sqlite3.Connection) -> None:
     connection.execute("DROP TABLE research_docs")
 
 
+def _timezone_provenance(connection: sqlite3.Connection) -> None:
+    """Record who chose the timezone, so detection can never overrule a person.
+
+    The browser reports an IANA zone on every launch and it follows the OS
+    when someone travels, which is exactly what we want *until* the owner has
+    set one deliberately. `timezone_source` latches that choice; `timezone_declined`
+    remembers a zone they were offered and turned down, so a laptop that keeps
+    reporting Madrid does not keep asking about Madrid.
+
+    Existing rows are 'auto': they hold the 'UTC' default nobody chose.
+    """
+    columns = {
+        str(row["name"])
+        for row in connection.execute("PRAGMA table_info(proactivity_settings)")
+    }
+    if "timezone_source" not in columns:
+        connection.execute(
+            "ALTER TABLE proactivity_settings ADD COLUMN timezone_source TEXT "
+            "NOT NULL DEFAULT 'auto' CHECK(timezone_source IN ('auto','user'))"
+        )
+    if "timezone_declined" not in columns:
+        connection.execute(
+            "ALTER TABLE proactivity_settings ADD COLUMN timezone_declined TEXT"
+        )
+
+
+def _outreach_topic_suppression(connection: sqlite3.Connection) -> None:
+    """Let the owner mute a proactive topic without silencing it in session.
+
+    'Not this topic' on an upcoming check-in means 'stop reaching out about
+    this', which is narrower than the therapeutic `never_initiate` boundary
+    that also governs what the companion raises mid-conversation. A dedicated
+    store keeps the two intents from bleeding into each other.
+    """
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS outreach_topic_suppressions (
+            topic TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+
+
+def _outreach_opened_at(connection: sqlite3.Connection) -> None:
+    """Let a delivered contact record when it was first opened.
+
+    The check-ins ledger could say a contact went out but never whether it
+    landed. A nullable column carries a real open signal — a notification tap
+    pinging the server — so the page can show 'opened' where it happened and
+    stay silent where it did not, rather than guessing a 'seen' that would be a
+    lie on the one screen that must not tell one.
+    """
+    columns = {
+        str(row["name"])
+        for row in connection.execute("PRAGMA table_info(proactivity_jobs)")
+    }
+    if "opened_at" not in columns:
+        connection.execute("ALTER TABLE proactivity_jobs ADD COLUMN opened_at TEXT")
+
+
+def _observation_client_turn_id(connection: sqlite3.Connection) -> None:
+    """Make replay repair of a turn's observation idempotent.
+
+    The ALTER treats "someone else just added it" as success rather than
+    reading `PRAGMA table_info` first. `migrate_database` is called from four
+    constructors, so two built together both see version 6 and both apply this
+    step; the loser's deferred read snapshotted the pre-ALTER schema and raised
+    `duplicate column name` out of a request handler. Same race, and the same
+    remedy, as `MemoryStore._add_column` -- which this repo already paid for
+    once, as a cold start serving 500s on `/api/resumable` and `/api/sessions`.
+    """
+    try:
+        connection.execute(
+            "ALTER TABLE observation_inbox ADD COLUMN client_turn_id TEXT"
+        )
+    except sqlite3.OperationalError as exc:
+        if "duplicate column name" not in str(exc).lower():
+            raise
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_client_turn "
+        "ON observation_inbox(client_turn_id) WHERE client_turn_id IS NOT NULL"
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, _phase4_graph),
     Migration(2, _phase4_proactivity),
     Migration(3, _phase4_research),
+    Migration(4, _timezone_provenance),
+    Migration(5, _outreach_topic_suppression),
+    Migration(6, _outreach_opened_at),
+    Migration(7, _observation_client_turn_id),
 )
 
 
@@ -965,24 +1063,42 @@ def backup_if_needed(db_path: Path, connection: sqlite3.Connection) -> Path | No
     with broad_span("schema.backup", component="schema", operation="backup"):
         try:
             if not _table_exists(connection, "nodes"):
-                record_metric(
-                    "therapy_backups_total", 1, {"outcome": "skipped"}
-                )
+                record_metric("therapy_backups_total", 1, {"outcome": "skipped"})
                 return None
             current = connection.execute(
                 "SELECT version FROM schema_migrations WHERE component = ?",
                 (SCHEMA_COMPONENT,),
             ).fetchone()
             if current is not None and int(current[0]) >= SCHEMA_VERSION:
-                record_metric(
-                    "therapy_backups_total", 1, {"outcome": "skipped"}
-                )
+                record_metric("therapy_backups_total", 1, {"outcome": "skipped"})
                 return None
             timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
             destination = db_path.with_name(
                 f"{db_path.name}.pre-phase4-{timestamp}.bak"
             )
-            shutil.copy2(confined_data_path(db_path), confined_data_path(destination))
+            # Erase removes therapy*.db*.bak, including a staging file a crash left.
+            staging = destination.with_name(f"{destination.name}.{uuid4().hex}.partial.bak")
+            confined_data_path(db_path)
+            confined_data_path(staging)
+            confined_data_path(destination)
+            try:
+                os.close(os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+                with closing(sqlite3.connect(staging)) as target:
+                    connection.backup(target)
+                shutil.copymode(db_path, staging)
+                descriptor = os.open(staging, os.O_RDONLY)
+                try:
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+                os.replace(staging, destination)
+                directory = os.open(destination.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            finally:
+                staging.unlink(missing_ok=True)
         except Exception as exc:
             record_metric("therapy_backups_total", 1, {"outcome": "error"})
             emit_event(
@@ -1003,27 +1119,38 @@ def _bounded_schema_version(version: int) -> int:
     return min(max(version, 0), SCHEMA_VERSION + 1)
 
 
-def migrate_database(db_path: Path) -> Path | None:
+def migrate_database(db_path: Path, *, create_backup: bool = True) -> Path | None:
     """Apply ordered knowledge migrations and return backup path when created."""
+    from therapy.observability import clock
     from therapy.observability.logging import emit_event
     from therapy.observability.telemetry import broad_span, record_metric
 
+    check_compatibility(db_path.parent)
     connection: sqlite3.Connection | None = None
     backup_failed = False
     try:
         db_path = confined_sqlite_path(db_path)
-        connection = sqlite3.connect(db_path, timeout=30.0)
+        connection = sqlite3.connect(db_path, timeout=30.0, factory=FencedConnection)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS schema_migrations (
-                component TEXT PRIMARY KEY,
-                version INTEGER NOT NULL,
-                applied_at TEXT NOT NULL
+        # `journal_mode=WAL` is persisted in the DB header, not per connection,
+        # so it is declared once here at migrate time (AC-1 P1-a) instead of on
+        # every read — re-issuing it took a brief exclusive lock and created the
+        # WAL on each open. Durability posture under WAL is also set once; the
+        # per-connection pragmas live in each store's `_connect`.
+        connection.execute("PRAGMA journal_mode=WAL")
+        # Explicit, here and at each step, so DDL commits through the fence (R31).
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    component TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL,
+                    applied_at TEXT NOT NULL
+                )
+                """
             )
-            """
-        )
         row = connection.execute(
             "SELECT version FROM schema_migrations WHERE component = ?",
             (SCHEMA_COMPONENT,),
@@ -1040,14 +1167,14 @@ def migrate_database(db_path: Path) -> Path | None:
                     "schema.to_version", _bounded_schema_version(SCHEMA_VERSION)
                 )
             try:
-                backup = backup_if_needed(db_path, connection)
+                backup = backup_if_needed(db_path, connection) if create_backup else None
             except Exception:
                 backup_failed = True
                 raise
             for migration in MIGRATIONS:
                 if migration.version <= current:
                     continue
-                started = time.monotonic()
+                started = clock.now()
                 previous = current
                 try:
                     with broad_span(
@@ -1065,6 +1192,7 @@ def migrate_database(db_path: Path) -> Path | None:
                                 _bounded_schema_version(migration.version),
                             )
                         with connection:
+                            connection.execute("BEGIN IMMEDIATE")
                             migration.apply(connection)
                             connection.execute(
                                 """
@@ -1079,12 +1207,18 @@ def migrate_database(db_path: Path) -> Path | None:
                                 (SCHEMA_COMPONENT, migration.version, _utc_now()),
                             )
                 except Exception:
-                    elapsed = time.monotonic() - started
-                    record_metric(
-                        "therapy_schema_migration_seconds",
-                        elapsed,
-                        {"outcome": "error"},
-                    )
+                    elapsed = clock.measure(started)
+                    # The step failed either way, and the counts below say so.
+                    # Only how long it ran before failing is lost with the
+                    # reading.
+                    if elapsed is None:
+                        clock.record_clock_refusal()
+                    else:
+                        record_metric(
+                            "therapy_schema_migration_seconds",
+                            elapsed,
+                            {"outcome": "error"},
+                        )
                     record_metric(
                         "therapy_schema_migrations_total",
                         1,
@@ -1096,20 +1230,22 @@ def migrate_database(db_path: Path) -> Path | None:
                         {"outcome": "rolled_back"},
                     )
                     raise
-                record_metric(
-                    "therapy_schema_migration_seconds",
-                    time.monotonic() - started,
-                    {"outcome": "success"},
-                )
+                applied_in = clock.measure(started)
+                if applied_in is None:
+                    clock.record_clock_refusal()
+                else:
+                    record_metric(
+                        "therapy_schema_migration_seconds",
+                        applied_in,
+                        {"outcome": "success"},
+                    )
                 record_metric(
                     "therapy_schema_migrations_total",
                     1,
                     {"outcome": "success"},
                 )
                 current = migration.version
-            record_metric(
-                "therapy_schema_version", current, {"component": "knowledge"}
-            )
+            record_metric("therapy_schema_version", current, {"component": "knowledge"})
             return backup
     except Exception as exc:
         if not backup_failed:

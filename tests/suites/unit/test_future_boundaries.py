@@ -14,7 +14,10 @@ import uvicorn
 from therapy import __version__
 from therapy.observability import logging as observability_logging
 from therapy.observability import telemetry
-from therapy.observability.config import ObservabilityConfig
+from therapy.observability.config import (
+    DEFAULT_PROFILING_SAMPLE_HZ,
+    ObservabilityConfig,
+)
 from therapy.observability.model import CaptureMode
 from therapy.perception.emotion import EmotionFrame
 from therapy.server import __main__ as server_main
@@ -39,11 +42,17 @@ def test_server_main_wires_observability_before_uvicorn(
         environment="test",
         log_level="WARNING",
         client_telemetry_enabled=False,
+        stall_threshold_ms=1000,
+        stall_poll_ms=250,
+        profiling_enabled=False,
+        profiling_endpoint=None,
+        profiling_sample_hz=DEFAULT_PROFILING_SAMPLE_HZ,
     )
     from_env = Mock(return_value=config)
     configure_logging = Mock()
     initialize_telemetry = Mock(return_value=True)
     emit_event = Mock()
+
     def package_version(package: str) -> str:
         return {
             "pipecat-ai": "1.2.3",
@@ -93,6 +102,12 @@ def test_server_main_wires_observability_before_uvicorn(
         component="server",
         operation="bootstrap",
         outcome="success",
+        # The same host and port `uvicorn.run` is given below, spelled the way the
+        # log spells them. Pinned together on purpose: the value of announcing where
+        # a server listens is that it cannot disagree with where the server actually
+        # listened, and the only way it could disagree is if these two calls stopped
+        # reading the same pair. Then this asserts that they have not.
+        listening_on="127.0.0.9:8765",
     )
     run.assert_called_once_with(
         "therapy.server.app:app",

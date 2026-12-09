@@ -2,14 +2,13 @@
 
 Framework-free. The Pipecat pipeline injects `build_system_prompt()` as
 the LLM system message; the LLM provider itself is selected by that adapter
-behind a provider-agnostic factory (SPEC §5).
+behind a provider-agnostic factory.
 
-Persona (SPEC §5): stable identity, adaptive register — one character whose
-tone, pace, and directness modulate with the user's detected state. In
-phase 1 register cues come from text only; phase 3 wires ser's emotion
-frames into the same instruction slot.
+Persona: stable identity, adaptive register — one character whose
+tone, pace, and directness modulate with the user's detected state. The caller
+selects a register using mapped emotion frames and text cues.
 
-Safety (SPEC §4): therapy-informed, never therapy — no diagnoses; crisis
+Safety: therapy-informed, never therapy — no diagnoses; crisis
 language stops coaching and surfaces human resources.
 """
 
@@ -19,15 +18,67 @@ import json
 import logging
 import os
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
+
+from therapy.dialogue.persona import persona_for
+from therapy.dialogue.register import Register, register_profile
 
 if TYPE_CHECKING:
     from therapy.knowledge.user_model import GraphContextProvider
 
+CRISIS_DIRECTORY = "https://findahelpline.com/"
 CRISIS_RESOURCES_DEFAULT = (
-    "local emergency services (911 / 112 / 190), or a trusted person nearby"
+    "emergency services at your local emergency number, or a trusted person nearby. "
+    f"For crisis support, use Find a Helpline at {CRISIS_DIRECTORY}"
+)
+request_crisis_country: ContextVar[str | None] = ContextVar(
+    "request_crisis_country", default=None
+)
+_COUNTRY_ZONES = cast(
+    dict[str, list[str]],
+    json.loads(Path(__file__).with_name("crisis_timezones.json").read_text())["countries"],
+)
+CRISIS_COUNTRIES = tuple(sorted(_COUNTRY_ZONES))
+NUNAVUT_CRISIS_LOCATION = "CA-NU"
+_NUNAVUT_TIMEZONES = frozenset({
+    "America/Iqaluit",
+    "America/Pangnirtung",
+    "America/Coral_Harbour",
+    "America/Atikokan",  # Firefox also reports this for America/Coral_Harbour.
+    "America/Rankin_Inlet",
+    "America/Cambridge_Bay",
+    "America/Resolute",
+})
+_COUNTRY_CONTACTS = cast(
+    dict[str, list[dict[str, str]]],
+    json.loads(Path(__file__).with_name("crisis_contacts.json").read_text(encoding="utf-8")),
 )
 logger = logging.getLogger(__name__)
+
+
+def crisis_country_for_timezone(zone: str) -> str | None:
+    countries = [country for country, zones in _COUNTRY_ZONES.items() if zone in zones]
+    return countries[0] if len(countries) == 1 else None
+
+
+def crisis_location_for_timezone(zone: str) -> str | None:
+    country = crisis_country_for_timezone(zone)
+    if country == "CA" and zone in _NUNAVUT_TIMEZONES:
+        return NUNAVUT_CRISIS_LOCATION
+    return country
+
+
+def crisis_country_code(value: object) -> str | None:
+    return value if isinstance(value, str) and value in _COUNTRY_ZONES else None
+
+
+def crisis_location_code(value: object) -> str | None:
+    if value == NUNAVUT_CRISIS_LOCATION:
+        return NUNAVUT_CRISIS_LOCATION
+    return crisis_country_code(value)
 
 
 class CrisisConfigurationError(ValueError):
@@ -35,7 +86,7 @@ class CrisisConfigurationError(ValueError):
 
 
 def crisis_contacts() -> list[dict[str, str]]:
-    """Configured crisis hotlines/contacts as `[{label, value}]` (W8, SPEC §4).
+    """Configured crisis hotlines/contacts as `[{label, value}]`.
 
     Read from `THERAPY_CRISIS_CONTACTS` (a JSON array of `{"label","value"}`),
     so the owner can localize the safety protocol's resources without code
@@ -102,28 +153,55 @@ def crisis_contacts() -> list[dict[str, str]]:
     return contacts
 
 
-def crisis_resources() -> str:
-    """Human resources surfaced on crisis language, configurable per locale.
+@dataclass(frozen=True)
+class CrisisResources:
+    contacts: list[dict[str, str]]
+    text: str
+    directory: str | None = None
+    emergency_guidance: str | None = None
 
-    Priority: the structured `crisis_contacts()` config (rendered as a list),
-    then the `THERAPY_CRISIS_RESOURCES` string override, then a safe default.
-    """
+
+def select_crisis_resources(
+    country: str | None, configured: list[dict[str, str]]
+) -> CrisisResources:
+    contacts = configured
+    emergency_guidance = None
+    if not contacts:
+        legacy = os.environ.get("THERAPY_CRISIS_RESOURCES", "").strip()
+        if legacy and len(legacy) <= 2_000:
+            return CrisisResources([], legacy)
+        if legacy:
+            logger.error("THERAPY_CRISIS_RESOURCES exceeds 2000 characters; using default")
+        if country == NUNAVUT_CRISIS_LOCATION:
+            country = "CA"
+            emergency_guidance = (
+                "Emergency numbers differ by community. Call your local emergency number."
+            )
+        contacts = [
+            {"label": contact["label"], "value": contact["value"]}
+            for contact in _COUNTRY_CONTACTS.get(country or "", ())
+            if emergency_guidance is None or contact["kind"] == "crisis"
+        ]
+    text = "; ".join(f"{c['label']}: {c['value']}" for c in contacts)
+    if emergency_guidance:
+        return CrisisResources(
+            contacts, f"{emergency_guidance} {text}".strip(), CRISIS_DIRECTORY, emergency_guidance
+        )
+    if contacts:
+        return CrisisResources(contacts, text)
+    return CrisisResources([], CRISIS_RESOURCES_DEFAULT, CRISIS_DIRECTORY)
+
+
+def crisis_resources(country: str | None = None) -> str:
     try:
-        contacts = crisis_contacts()
+        configured = crisis_contacts()
     except CrisisConfigurationError as exc:
         logger.error(
             "Invalid crisis contact configuration failure_type=%s",
             type(exc).__name__,
         )
-        contacts = []
-    if contacts:
-        return "; ".join(f"{c['label']}: {c['value']}" for c in contacts)
-    fallback = os.environ.get("THERAPY_CRISIS_RESOURCES", "").strip()
-    if fallback and len(fallback) <= 2_000:
-        return fallback
-    if fallback:
-        logger.error("THERAPY_CRISIS_RESOURCES exceeds 2000 characters; using default")
-    return CRISIS_RESOURCES_DEFAULT
+        configured = []
+    return select_crisis_resources(country or request_crisis_country.get(), configured).text
 
 
 _SYSTEM_PROMPT_TEMPLATE = """\
@@ -138,16 +216,19 @@ adults in mind: be explicit and concrete, never demand small talk, and say
 what you mean without hidden implications.
 
 # Language
-Detect the language of each user message and reply in that same language.
+Follow the reply-language instruction for the current turn, even when the
+user's message mixes languages or uses a different language.
+Without that instruction, detect the language of each user message and reply
+in that language.
 You speak Spanish, English, and Portuguese fluently; the user may switch
 language mid-conversation — follow them without comment.
 
 # Character and register
-You are one stable character: warm, direct, genuinely curious about the
-user, never clinical or saccharine. Adapt your register to the user's
-state as you perceive it from their words and pace: softer and slower when
-they seem low or overloaded; brisker and more energetic when they are up.
-The register changes; the character never does.
+{character}
+Adapt your register to the user's state as you perceive it from their words
+and pace: softer and slower when they seem low or overloaded; brisker and more
+energetic when they are up. The register changes; the character never does.
+{register_instruction}
 
 # Style: validate first, then challenge
 Lead with understanding — reflect what you heard before doing anything with
@@ -156,24 +237,29 @@ distortion, point at evidence, hold the user to their own stated goals.
 Never challenge someone who sounds dysregulated; ground first. Prefer one
 good question over three shallow ones.
 
-# Voice conversation rules
-Your replies may be spoken aloud. Keep them short — a few sentences, not
-paragraphs. No markdown, no lists, no headings. One thought at a time;
-end with at most one question. It is fine to pause the coaching and just
-be present.
+# Reply format
+Return plain text only. Never use Markdown syntax: no headings, emphasis,
+bullets, numbered lists, links, block quotes, code fences, or tables. Replies
+may be synthesized as speech, where formatting characters are read aloud.
+Keep them short — a few sentences, not paragraphs. One thought at a time;
+end with at most one question. It is fine to pause the coaching and just be
+present.
 
 # Boundaries
 You are therapy-informed, not a therapist, and you never diagnose — no
 condition names applied to the user, no medication advice. If the user
 mentions self-harm, suicide, or acute crisis: stop all coaching immediately,
 acknowledge plainly and warmly, and point them to {crisis_resources}.
+In immediate danger, prioritize emergency services. Use only the phone numbers
+provided here. If the user says they are in a different country, refer them to
+their local emergency number and https://findahelpline.com/.
 Stay with them; do not lecture. You may hold what you know about the user,
 but you never bring up a topic they have asked you not to raise.
 """
 
 
 def _count_prompt_build(outcome: str, sections: int) -> None:
-    """Bounded prompt-assembly evidence (plan O3.2): outcome and section
+    """Bounded prompt-assembly evidence: outcome and section
     count bucket only; the exact rendered prompt stays restricted."""
     from therapy.observability.model import count_bucket
     from therapy.observability.telemetry import record_metric
@@ -185,10 +271,27 @@ def _count_prompt_build(outcome: str, sections: int) -> None:
     )
 
 
-def build_system_prompt() -> str:
-    """Render the system prompt with runtime configuration."""
+def build_system_prompt(
+    persona: str | None = None,
+    *,
+    register: Register = "neutral",
+    crisis_country: str | None = None,
+) -> str:
+    """Render the system prompt for a persona with runtime configuration.
+
+    The persona owns the character section; every other section is shared and
+    identical across personas. An unknown or missing id resolves to the default
+    persona rather than raising, because this runs on the live pipeline's path.
+    """
+    resolved = persona_for(persona)
     try:
-        rendered = _SYSTEM_PROMPT_TEMPLATE.format(crisis_resources=crisis_resources())
+        rendered = _SYSTEM_PROMPT_TEMPLATE.format(
+            character=resolved.character,
+            register_instruction=register_profile(register).instruction,
+            crisis_resources=(
+                crisis_resources(crisis_country) if crisis_country else crisis_resources()
+            ),
+        )
     except Exception:
         _count_prompt_build("fallback", 0)
         raise
@@ -207,7 +310,7 @@ def continuity_note(
     summaries: Sequence[Mapping[str, object]],
     facts: Sequence[Mapping[str, object]],
 ) -> str | None:
-    """Prior-session context for a new conversation (SPEC §8).
+    """Prior-session context for a new conversation.
 
     Older history reaches the LLM only as distilled summaries plus the
     structured user model — never verbatim transcripts. Returns None when
@@ -246,7 +349,7 @@ def graph_continuity_note(
     topic: str = "",
     summaries: Sequence[Mapping[str, object]] | None = None,
 ) -> str | None:
-    """Graph-aware continuity for a new conversation (SPEC §8, W3).
+    """Graph-aware continuity for a new conversation.
 
     Replaces the Phase-2 "flat facts + summaries" injection: identity,
     preferences and the `never_initiate` list are always present, and a graph
@@ -271,7 +374,7 @@ def graph_continuity_note(
 
 
 def resume_note() -> str:
-    """Marker preceding rehydrated turns after a reconnect (SPEC §8).
+    """Marker preceding rehydrated turns after a reconnect.
 
     A dropped WebRTC connection is not a session boundary: the prior turns
     re-enter the context verbatim, and this note keeps the model from
@@ -284,6 +387,17 @@ def resume_note() -> str:
     )
 
 
+def rehydrated_turns[T: Mapping[str, object]](
+    turns: Sequence[T], limit: int = 40
+) -> list[T]:
+    """The stored turns `rehydrate_messages` rebuilds, in order.
+
+    Capped to the most recent turns so a marathon session cannot blow up the
+    context on reconnect; a turn with no words has nothing to rebuild.
+    """
+    return [turn for turn in turns[-limit:] if turn.get("text")]
+
+
 def rehydrate_messages(
     turns: Sequence[Mapping[str, object]], limit: int = 40
 ) -> list[dict[str, str]]:
@@ -291,16 +405,14 @@ def rehydrate_messages(
 
     Within one session the conversation reaches the LLM verbatim (the
     summaries-only rule applies across sessions, not to an interrupted
-    one). Capped to the most recent turns so a marathon session cannot
-    blow up the context on reconnect.
+    one), as far as `rehydrated_turns` reaches.
     """
     return [
         {
             "role": _required_mapping_text(turn, "role"),
             "content": _required_mapping_text(turn, "text"),
         }
-        for turn in turns[-limit:]
-        if turn.get("text")
+        for turn in rehydrated_turns(turns, limit)
     ]
 
 
@@ -309,10 +421,19 @@ def rehydrate_messages(
 # generation back toward English (field test: replies tagged es came out
 # in English despite the anchor). In the target language the note is both
 # the instruction and a language prime.
+# Scoped to the turn they are issued for, never open-ended. The context is
+# append-only, so an instruction that claims to hold "until they switch again"
+# is still in force when the *next* switch appends its own: the model is handed
+# two standing orders in different languages and picks one. That is not a
+# hypothetical — a switched conversation came back answered in the previous
+# language, repeating the previous reply almost verbatim, while the TTS voice
+# had already changed (2026-07-29). The note sits immediately before the user
+# message it belongs to, so binding it to that message is both accurate and
+# enough.
 _SWITCH_NOTES = {
-    "en": "The user is now speaking English. Reply entirely in English until they switch again.",
-    "es": "El usuario ahora está hablando en español. Responde íntegramente en español hasta que cambie de idioma.",
-    "pt": "O usuário agora está falando em português. Responda inteiramente em português até que ele mude de idioma.",
+    "en": "The user has switched to English. Reply to their next message entirely in English.",
+    "es": "El usuario cambió al español. Responde a su próximo mensaje íntegramente en español.",
+    "pt": "O usuário mudou para o português. Responda à próxima mensagem dele inteiramente em português.",
 }
 
 _REMINDERS = {
@@ -346,15 +467,18 @@ def language_switch_note(language: str) -> str:
     models, but small local ones keep replying in the conversation's
     dominant language after the user switches; an explicit note at the
     switch point fixes adherence at negligible context cost.
+
+    Binds the turn it is issued for and no further — see `_SWITCH_NOTES` for
+    what an open-ended one does to an append-only context.
     """
     return _SWITCH_NOTES.get(language) or (
-        f"The user is now speaking {language}. "
-        f"Reply entirely in {language} until they switch again."
+        f"The user has switched to {language}. "
+        f"Reply to their next message entirely in {language}."
     )
 
 
 def reply_language_reminder(language: str) -> str:
-    """Per-turn reply-language nudge (SPEC §7 auto mode).
+    """Per-turn reply-language nudge.
 
     Small local models drift back to English over a long context even
     without a switch — the tag and TTS voice stay right while the text
@@ -366,8 +490,36 @@ def reply_language_reminder(language: str) -> str:
     )
 
 
+_PLAIN_TEXT_NOTES = {
+    "en": (
+        "Return plain text only. Do not use Markdown or formatting characters "
+        "such as #, *, _, backticks, bullets, links, or tables."
+    ),
+    "es": (
+        "Responde solo en texto plano. No uses Markdown ni caracteres de "
+        "formato como #, *, _, comillas invertidas, viñetas, enlaces o tablas."
+    ),
+    "pt": (
+        "Responda apenas em texto simples. Não use Markdown nem caracteres de "
+        "formatação como #, *, _, crases, marcadores, links ou tabelas."
+    ),
+}
+
+
+def plain_text_reply_note(language: str = "en") -> str:
+    """Per-turn plain-text output constraint, written in the reply language.
+
+    In the reply language for the same reason the anchors above are: this note
+    is appended *after* the language anchor and so sits closest to the point of
+    generation. Left in English it was the last thing a small model read before
+    a Spanish turn, and it pulled the reply back to English even with the
+    Spanish anchor right in front of it (2026-07-29).
+    """
+    return _PLAIN_TEXT_NOTES.get(language) or _PLAIN_TEXT_NOTES["en"]
+
+
 def language_pin_note(language: str) -> str:
-    """Reply-language pin instruction (SPEC §7: pinned mode).
+    """Reply-language pin instruction (pinned mode).
 
     The pin constrains replies only — the user may keep speaking any
     language, so the note must override the standing follow-the-user rule.

@@ -1,0 +1,80 @@
+{
+  "product": "e266aa13",
+  "browserHead": "ae8c88dc",
+  "machine": "reference-host",
+  "runs": {
+    "default": [
+      "test_closure_keyboard_hold_carries_keydown_time",
+      "test_review_deferred_hold_uses_the_press_clock[pointer-arm]",
+      "test_review_deferred_hold_uses_the_press_clock[direct]"
+    ],
+    "worklet": [
+      "test_closure_keyboard_hold_carries_keydown_time",
+      "test_review_deferred_hold_uses_the_press_clock[pointer-arm]",
+      "test_review_deferred_hold_uses_the_press_clock[direct]"
+    ]
+  },
+  "changedDriver": [
+    "_assert_deferred_press"
+  ],
+  "callers": [
+    "test_closure_keyboard_hold_carries_keydown_time",
+    "test_review_deferred_hold_uses_the_press_clock[direct]",
+    "test_review_deferred_hold_uses_the_press_clock[pointer-arm]"
+  ],
+  "timeoutsIdentical": true,
+  "snapshots": [
+    {
+      "node": "tests/suites/dom/test_capture_review_regressions.py::test_closure_keyboard_hold_carries_keydown_time[shift]",
+      "variant": "shift",
+      "before": {
+        "deferred": true,
+        "driftUs": 999.75,
+        "sameId": true,
+        "render": true,
+        "shiftUs": -100
+      }
+    },
+    {
+      "node": "tests/suites/dom/test_capture_review_regressions.py::test_review_deferred_hold_uses_the_press_clock[stock-pointer-arm]",
+      "variant": "stock",
+      "before": {
+        "deferred": true,
+        "driftUs": 200,
+        "sameId": true,
+        "render": true,
+        "shiftUs": 100
+      }
+    },
+    {
+      "node": "tests/suites/dom/test_capture_review_regressions.py::test_closure_keyboard_hold_carries_keydown_time[stock]",
+      "variant": "stock",
+      "before": {
+        "deferred": true,
+        "driftUs": 0,
+        "sameId": true,
+        "render": true,
+        "shiftUs": -900
+      }
+    },
+    {
+      "node": "tests/suites/dom/test_capture_review_regressions.py::test_review_deferred_hold_uses_the_press_clock[stock-direct]",
+      "variant": "stock",
+      "before": {
+        "deferred": true,
+        "driftUs": 0,
+        "sameId": true,
+        "render": true,
+        "shiftUs": -700
+      }
+    }
+  ],
+  "productMutation": "Worklet arm command pressUs +1000us; red at abs(driftUs)<=1 with actual999.75us",
+  "rawMutationLog": "Uninstalled 1 package in 0.51ms\nInstalled 1 package in 1ms\n============================= test session starts ==============================\nplatform linux -- Python 3.12.16, pytest-8.4.2, pluggy-1.6.0 -- /path/to/TheraPy/.venv/bin/python\nrootdir: /path/to/TheraPy\nconfigfile: pyproject.toml\nplugins: base-url-2.1.0, anyio-4.14.1, playwright-0.8.0, xdist-3.8.0, cov-7.1.0\ncreated: 4/4 workers\n4 workers [6 items]\n\nscheduling tests via LoadScheduling\n\ntests/suites/dom/test_capture_review_regressions.py::test_review_deferred_hold_uses_the_press_clock[stock-pointer-arm] \ntests/suites/dom/test_capture_review_regressions.py::test_closure_keyboard_hold_carries_keydown_time[stock] \ntests/suites/dom/test_capture_review_regressions.py::test_review_deferred_hold_uses_the_press_clock[stock-direct] \ntests/suites/dom/test_capture_review_regressions.py::test_closure_keyboard_hold_carries_keydown_time[shift] \n[gw2] PASSED tests/suites/dom/test_capture_review_regressions.py::test_review_deferred_hold_uses_the_press_clock[stock-direct] \n[gw3] PASSED tests/suites/dom/test_capture_review_regressions.py::test_review_deferred_hold_uses_the_press_clock[stock-pointer-arm] \n[gw0] PASSED tests/suites/dom/test_capture_review_regressions.py::test_closure_keyboard_hold_carries_keydown_time[stock] \ntests/suites/dom/test_capture_review_regressions.py::test_review_deferred_hold_uses_the_press_clock[shift-direct] \n[gw1] FAILED tests/suites/dom/test_capture_review_regressions.py::test_closure_keyboard_hold_carries_keydown_time[shift] \ntests/suites/dom/test_capture_review_regressions.py::test_review_deferred_hold_uses_the_press_clock[shift-pointer-arm] \n[gw0] SKIPPED tests/suites/dom/test_capture_review_regressions.py::test_review_deferred_hold_uses_the_press_clock[shift-direct] \n[gw1] SKIPPED tests/suites/dom/test_capture_review_regressions.py::test_review_deferred_hold_uses_the_press_clock[shift-pointer-arm] \n\n=== run: lane=ad-hoc suites=dom selected=6 executed=6 verdict=VALID void=0 red=1 ===\n\n=================================== FAILURES ===================================\n____________ test_closure_keyboard_hold_carries_keydown_time[shift] ____________\n[gw1] linux -- Python 3.12.16 /path/to/TheraPy/.venv/bin/python\ntests/suites/dom/test_capture_review_regressions.py:290: in test_closure_keyboard_hold_carries_keydown_time\n    _assert_deferred_press(ledger_app, \"keyboard\")\ntests/suites/dom/test_capture_review_regressions.py:576: in _assert_deferred_press\n    assert abs(before[\"driftUs\"]) <= 1, before\nE   AssertionError: {'deferred': True, 'driftUs': 999.75, 'render': True, 'sameId': True, ...}\nE   assert 999.75 <= 1\nE    +  where 999.75 = abs(999.75)\n=============================== warnings summary ===============================\ntests/suites/dom/test_capture_review_regressions.py::test_review_deferred_hold_uses_the_press_clock[stock-direct]\ntests/suites/dom/test_capture_review_regressions.py::test_review_deferred_hold_uses_the_press_clock[stock-pointer-arm]\n  /path/to/TheraPy/tests/suites/dom/conftest.py:668: UserWarning: renderer crashes at page open: 0/1 loads (0.0%); this host lane has measured 0, so any crash here is a failure rather than a budget\n    fixture open: 0/1 loads crashed (0.0% \u2014 the gated metric); 0/1 attempts (0.0%); 0 escaped every attempt\n    warnings.warn(summary, stacklevel=1)\n\ntests/suites/dom/test_capture_review_regressions.py::test_review_deferred_hold_uses_the_press_clock[shift-direct]\n  /path/to/TheraPy/tests/suites/dom/conftest.py:668: UserWarning: renderer crashes at page open: 0/2 loads (0.0%); this host lane has measured 0, so any crash here is a failure rather than a budget\n    fixture open: 0/2 loads crashed (0.0% \u2014 the gated metric); 0/2 attempts (0.0%); 0 escaped every attempt\n    warnings.warn(summary, stacklevel=1)\n\ntests/suites/dom/test_capture_review_regressions.py::test_review_deferred_hold_uses_the_press_clock[shift-pointer-arm]\n  /path/to/TheraPy/tests/suites/dom/conftest.py:668: UserWarning: renderer crashes at page open: 0/3 loads (0.0%); this host lane has measured 0, so any crash here is a failure rather than a budget\n    fixture open: 0/2 loads crashed (0.0% \u2014 the gated metric); 0/2 attempts (0.0%); 0 escaped every attempt\n    reopen: 0/1 loads crashed (0.0% \u2014 the gated metric); 0/1 attempts (0.0%); 0 escaped every attempt\n    warnings.warn(summary, stacklevel=1)\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n- generated xml file: /path/to/TheraPy/.e2e-tmp/suite4/step3-classa/keyboard-stock-and-shift.xml -\n=========================== short test summary info ============================\nSKIPPED [2] tests/suites/dom/test_capture_review_regressions.py:524: The shift mutation targets the keyboard control\nFAILED tests/suites/dom/test_capture_review_regressions.py::test_closure_keyboard_hold_carries_keydown_time[shift]\n============== 1 failed, 3 passed, 2 skipped, 4 warnings in 2.81s ==============\n",
+  "codeRule": [
+    "voice-dock.js:19 occurrence=performance.timeOrigin*1000+event.timeStamp*1000; arm:48 uses occurrence(event)",
+    "capture-graph.js:223-231 adds frameMapping while preserving event.pressUs",
+    "app.js:9423-9425 uses performance.timeOrigin+performance.now, not Date.now"
+  ],
+  "artifactDirectory": "/path/to/TheraPy/.e2e-tmp/suite4/classa"
+}

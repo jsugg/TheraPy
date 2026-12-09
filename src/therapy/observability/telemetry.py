@@ -1,10 +1,10 @@
-"""Owned OTel bootstrap: the ONLY module importing the OTel SDK (plan §3, §5.5).
+"""Owned OTel bootstrap: the ONLY module importing the OTel SDK.
 
 Safe no-op when `THERAPY_OTEL_ENABLED=0` or the SDK isn't installed —
 journal correlation uses locally generated W3C IDs (`context.py`) and never
 depends on an exporter. Pipecat's `setup_tracing()` is never called; the
 provider installed here is global before the app imports, so Pipecat obtains
-tracers from it (plan §2).
+tracers from it.
 
 Routing is default-deny: a span whose instrumentation scope is not
 explicitly audited is DROPPED and counted, never fanned out to both planes.
@@ -12,30 +12,50 @@ explicitly audited is DROPPED and counted, never fanned out to both planes.
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextvars
+import functools
 import logging
+import os
+import ssl
 import threading
-import time
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
+from therapy.observability import clock
 from therapy.observability.config import ObservabilityConfig
 from therapy.observability.logging import emit_event
 from therapy.observability.model import TelemetryPlane, WorkloadClass
+from therapy.observability.profiling import profiled
 from therapy.observability.routing import classify_scope, scrub_broad_attributes
 
 if TYPE_CHECKING:
     import httpx
+    from opentelemetry.sdk.metrics.view import View
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace import SpanProcessor
-    from opentelemetry.trace import StatusCode
+    from opentelemetry.trace import Link, StatusCode
+    from opentelemetry.util.types import AttributeValue
 
     from therapy.observability.journal import LoadedInteraction
 
 
 class SpanLike(Protocol):
-    """The small span surface exposed to workflow modules."""
+    """The small span surface exposed to workflow modules.
+
+    Deliberately without `add_event`. Every span reachable through this type
+    comes from `broad_span` or `link_root`, both of which use the
+    `therapy.broad` tracer, and `_ScrubbedSpanView` presents `events == ()` for
+    the whole of that plane without exception — it has to, because FastAPI
+    records exception messages and stacktraces as events and none of that may
+    leave this process. So an event added here would be written, dropped, and
+    never seen, which is exactly what happened to the STT segment policy for as
+    long as the method existed. A span still says what it decided; it says it in
+    attributes, which survive the scrub and can be filtered on besides.
+    """
 
     def set_attribute(self, key: str, value: str | bool | int | float) -> None:
         """Set one already-scrubbed finite attribute."""
@@ -93,6 +113,7 @@ class TelemetryState:
     enabled: bool = False
     provider: object | None = None
     meter_provider: object | None = None
+    logger_provider: object | None = None
     instruments: dict[str, object] = field(default_factory=lambda: {})
     dropped_unknown_scopes: int = 0
     dropped_forbidden_keys: int = 0
@@ -132,14 +153,24 @@ def _service_instance_id() -> str:
     return SERVICE_INSTANCE_ID
 
 
-def initialize(config: ObservabilityConfig, *, service_version: str) -> bool:
-    """Install the one owned global TracerProvider. Returns enabled state."""
+def initialize(
+    config: ObservabilityConfig,
+    *,
+    service_version: str,
+    instrument_http: bool = True,
+) -> bool:
+    """Install the one owned global TracerProvider. Returns enabled state.
+
+    `instrument_http=False` is for processes that serve no HTTP: instrumenting
+    FastAPI imports `therapy.server.app`, which a conversation worker never
+    loads (C2 LD17).
+    """
     if not config.otel_enabled:
         return False
     import os
 
     # Stable HTTP semconv: metrics/spans use `http.route` templates instead
-    # of legacy `http.target` concrete paths (plan O2.1 item 2). Pinned by
+    # of legacy `http.target` concrete paths. Pinned by
     # the routing tests; re-audited on every instrumentation upgrade.
     os.environ.setdefault("OTEL_SEMCONV_STABILITY_OPT_IN", "http")
     try:
@@ -207,13 +238,120 @@ def initialize(config: ObservabilityConfig, *, service_version: str) -> bool:
     _state.enabled = True
     _state.provider = provider
     _initialize_metrics(config, resource)
-    _instrument_fastapi()
+    _initialize_logs(config, resource)
+    if instrument_http:
+        _instrument_fastapi()
     _instrument_system_metrics()
     return True
 
 
+def _initialize_logs(config: ObservabilityConfig, resource: Resource) -> None:
+    """OTLP log export for the broad plane.
+
+    `emit_event()` reaches OTLP only by riding the root logger, and the root
+    logger also carries every third-party record. Both of the stdout handler's
+    filters are therefore mandatory here: without `RootPolicyFilter` this
+    exports raw third-party message text to the broad plane — a worse privacy
+    regression than having no logs at all, and one that looks exactly like the
+    feature working. They rewrite the record in place but idempotently, so
+    running them on both handlers is safe.
+
+    `BroadAttributeAllowlist` has no stdout counterpart because it does not
+    need one: `BroadJsonFormatter` names the keys it emits, so `extra=` from a
+    library dies there on its own. Translating a whole record has no such
+    floor, so the allowlist becomes explicit at this sink. Attach it or the
+    handler exports arbitrary library-chosen keys.
+
+    Must run after `configure_stdout_json_logging()`, which assigns
+    `root.handlers` outright; inverting the order drops this handler silently.
+    """
+    if not config.otlp_broad_endpoint:
+        return
+    try:
+        from opentelemetry._logs import set_logger_provider
+        from opentelemetry.exporter.otlp.proto.http._log_exporter import (
+            OTLPLogExporter,
+        )
+        from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+        from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+    except ImportError:
+        emit_event(
+            "telemetry.logs_sdk_unavailable",
+            severity=logging.WARNING,
+            component="telemetry",
+            operation="bootstrap",
+            outcome="rejected",
+        )
+        return
+
+    from therapy.observability.logging import (
+        BroadAttributeAllowlist,
+        RateLimitFilter,
+        RootPolicyFilter,
+    )
+
+    # The SDK's `LoggingHandler` warns that it is deprecated in favour of
+    # `opentelemetry-instrumentation-logging`. Staying put deliberately: that
+    # is a new dependency, and the whole logs API is still `_logs` — private
+    # and unstable — so the warning marks an upgrade to make when the API
+    # stabilises, not a dependency to take on now to quiet a message.
+    provider = LoggerProvider(resource=resource)
+    provider.add_log_record_processor(
+        BatchLogRecordProcessor(
+            OTLPLogExporter(
+                endpoint=f"{config.otlp_broad_endpoint}/v1/logs",
+                timeout=config.otel_export_timeout_secs,
+            ),
+            max_queue_size=2048,
+            max_export_batch_size=256,
+        )
+    )
+    set_logger_provider(provider)
+    _state.logger_provider = provider
+
+    handler = LoggingHandler(level=logging.NOTSET, logger_provider=provider)
+    handler.addFilter(RootPolicyFilter())
+    handler.addFilter(RateLimitFilter())
+    handler.addFilter(BroadAttributeAllowlist())
+    logging.getLogger().addHandler(handler)
+
+
+def histogram_views() -> list[View]:
+    """One view per histogram, carrying the bucket ladder from the manifest.
+
+    Boundaries cannot be set on the instrument -- the OTel metrics API has no
+    parameter for them -- so they are attached to the provider as views matched
+    by instrument name. Without a view the SDK falls back to a default ladder
+    whose first boundary is 5, read in the instrument's own unit, which puts
+    every sub-5-second latency this app records into a single bucket and makes
+    `histogram_quantile` return arithmetic on one bucket edge rather than a
+    measurement.
+
+    Every histogram in the manifest declares boundaries today, so in practice
+    this returns a view for all of them; the `is not None` filter is what makes
+    a future histogram that omits them degrade to the SDK default instead of
+    raising. `test_metrics_manifest.py` is the half that stops such a histogram
+    from being added quietly.
+    """
+    from opentelemetry.sdk.metrics.view import (
+        ExplicitBucketHistogramAggregation,
+        View,
+    )
+
+    from therapy.observability.metrics import INSTRUMENTS, InstrumentKind
+
+    return [
+        View(
+            instrument_name=spec.name,
+            aggregation=ExplicitBucketHistogramAggregation(boundaries=spec.buckets),
+        )
+        for spec in INSTRUMENTS
+        if spec.kind is InstrumentKind.HISTOGRAM and spec.buckets is not None
+    ]
+
+
 def _initialize_metrics(config: ObservabilityConfig, resource: Resource) -> None:
-    """Meter provider + every §8 instrument from the frozen manifest."""
+    """Meter provider + every instrument from the frozen manifest."""
     if not config.otlp_broad_endpoint:
         return
     try:
@@ -232,15 +370,33 @@ def _initialize_metrics(config: ObservabilityConfig, resource: Resource) -> None
         ),
         export_interval_millis=15_000,
     )
-    meter_provider = MeterProvider(resource=resource, metric_readers=[reader])
+    meter_provider = MeterProvider(
+        resource=resource,
+        metric_readers=[reader],
+        views=histogram_views(),
+    )
     metrics_api.set_meter_provider(meter_provider)
     meter = meter_provider.get_meter("therapy.broad")
 
     from therapy.observability.metrics import INSTRUMENTS, InstrumentKind
 
+    def archive_wake_counts(
+        _options: metrics_api.CallbackOptions,
+    ) -> Iterator[metrics_api.Observation]:
+        from therapy.observability.audio_quality import wake_failures
+
+        for reason, count in wake_failures().items():
+            yield metrics_api.Observation(count, {"reason": reason})
+
     built: dict[str, object] = {}
     for spec in INSTRUMENTS:
-        if spec.kind is InstrumentKind.COUNTER:
+        if spec.name == "therapy_archive_audio_wake_failures_total":
+            built[spec.name] = meter.create_observable_counter(
+                "therapy_archive_audio_wake_failures_total",
+                callbacks=[archive_wake_counts],
+                unit=spec.unit,
+            )
+        elif spec.kind is InstrumentKind.COUNTER:
             built[spec.name] = meter.create_counter(spec.name, unit=spec.unit)
         elif spec.kind is InstrumentKind.HISTOGRAM:
             built[spec.name] = meter.create_histogram(spec.name, unit=spec.unit)
@@ -250,11 +406,13 @@ def _initialize_metrics(config: ObservabilityConfig, resource: Resource) -> None
     _state.instruments = built
 
 
-def record_metric(name: str, value: float, attributes: dict[str, str] | None = None) -> None:
+def record_metric(
+    name: str, value: float, attributes: dict[str, str] | None = None
+) -> None:
     """Record on a manifest instrument with bounded-attribute enforcement.
 
     Unknown instrument names and undeclared attribute keys are dropped and
-    counted — arbitrary values never become labels (plan §8).
+    counted — arbitrary values never become labels.
     """
     instrument = _state.instruments.get(name)
     if instrument is None:
@@ -298,36 +456,174 @@ def record_metric(name: str, value: float, attributes: dict[str, str] | None = N
         set_value(value, clean)
 
 
-async def run_in_thread[**P, R](
+#: Threads each workload class may occupy, as a share of the machine.
+#:
+#: The point of the ceilings is what they leave behind: the event loop needs a
+#: core to run on, and aiortc drives ICE and the SCTP association as coroutines
+#: on it, so CPU-bound decode threads oversubscribing the machine show up to a
+#: user as a connection that will not come up. Realtime is capped well under the
+#: core count for that reason and not because four decodes at once is a target.
+#:
+#: Before this existed every class ended at `asyncio.to_thread`, which meant the
+#: loop's single default executor — 20 threads on this container, shared by all
+#: five classes. The classes were recorded as metric dimensions throughout,
+#: which made the partition look real on a dashboard while a burst of speech
+#: recognition could take every thread in the process.
+_EXECUTOR_SHARE: dict[WorkloadClass, tuple[int, int]] = {
+    # (divisor of cpu_count, floor)
+    WorkloadClass.REALTIME: (4, 2),
+    WorkloadClass.BACKGROUND: (4, 2),
+    WorkloadClass.BATCH: (8, 2),
+    WorkloadClass.MAINTENANCE: (8, 2),
+    WorkloadClass.UNKNOWN: (8, 2),
+}
+
+_executors: dict[WorkloadClass, concurrent.futures.ThreadPoolExecutor] = {}
+_executors_lock = threading.Lock()
+_model_load_executor: concurrent.futures.ThreadPoolExecutor | None = None
+
+# AC-1 P2-b: the loop thread and the worker pools compete for the same CPUs.
+# Inside a cgroup the process may be granted far fewer than `os.cpu_count()`
+# reports (the VM's sockets), so sizing the pools off the raw count
+# oversubscribes the box and the loop starves. Gate both fixes behind an env
+# var so a quota-limited host can opt in without changing any other path; off
+# by default to keep behavior identical where the VM count is honest.
+_ENABLE_CGROUP_SIZING = os.environ.get("THERAPY_CGROUP_EXECUTOR_SIZING") == "1"
+
+
+def _usable_cpus() -> int:
+    """CPUs the process actually owns, or `os.cpu_count()` when unknown.
+
+    Reads the cgroup v2 `cpu.max` (``quota period``) and falls back to the v1
+    `cpu.cfs_quota_us`/`cpu.cfs_period_us` pair; either yields a fractional
+    quota that we round down to whole cores. Without a quota (or when reads
+    fail) we trust `os.cpu_count()`. Never returns less than 1.
+    """
+    if not _ENABLE_CGROUP_SIZING:
+        return os.cpu_count() or 1
+    quota: int | None = None
+    period: int = 100_000
+    try:
+        cpu_max = Path("/sys/fs/cgroup/cpu.max").read_text().strip().split()
+        if cpu_max and cpu_max[0] != "max":
+            quota = int(cpu_max[0])
+            if len(cpu_max) > 1:
+                period = int(cpu_max[1])
+    except (OSError, ValueError):
+        quota = None
+    if quota is None or quota <= 0:
+        try:
+            q = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text().strip())
+            p = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text().strip())
+            if q > 0 and p > 0:
+                quota = q
+                period = p
+        except (OSError, ValueError):
+            quota = None
+    if quota is not None and quota > 0:
+        owned = quota // period
+        if owned >= 1:
+            return owned
+    return os.cpu_count() or 1
+
+
+def executor_for(
     workload_class: WorkloadClass,
+) -> concurrent.futures.ThreadPoolExecutor:
+    """The pool this class of work runs in, created once and shared thereafter.
+
+    Separate pools are the whole mechanism: a class can exhaust its own threads
+    and no other class notices. Built lazily so a process that never does batch
+    work never pays for batch threads.
+    """
+    existing = _executors.get(workload_class)
+    if existing is not None:
+        return existing
+    with _executors_lock:
+        # Re-check inside the lock: two coroutines can reach this together on
+        # first use, and handing out two pools for one class would silently
+        # double its ceiling.
+        found = _executors.get(workload_class)
+        if found is not None:
+            return found
+        divisor, floor = _EXECUTOR_SHARE.get(workload_class, (8, 2))
+        cpus = _usable_cpus()
+        # AC-1 P2-b: lower the worker pools' scheduling priority so decode/embed
+        # threads lose CPU to the event-loop thread instead of tying with it.
+        # `os.nice` runs inside the worker thread via the initializer, so only
+        # pool threads are reniced — the loop thread's priority is untouched.
+        initializer = (lambda: os.nice(5)) if _ENABLE_CGROUP_SIZING else None
+        created = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(floor, cpus // divisor),
+            thread_name_prefix=f"therapy-{workload_class.value}",
+            initializer=initializer,
+        )
+        _executors[workload_class] = created
+        return created
+
+
+def _executor_for_model_load() -> concurrent.futures.ThreadPoolExecutor:
+    """Return the serialized worker whose children inherit low CPU priority."""
+    global _model_load_executor
+
+    existing = _model_load_executor
+    if existing is not None:
+        return existing
+    with _executors_lock:
+        found = _model_load_executor
+        if found is not None:
+            return found
+        created = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="therapy-model-load",
+            initializer=functools.partial(os.nice, 5),
+        )
+        _model_load_executor = created
+        return created
+
+
+async def _run_in_executor[**P, R](
+    workload_class: WorkloadClass,
+    executor: concurrent.futures.ThreadPoolExecutor,
+    queued_at: float,
     func: Callable[P, R],
     /,
     *args: P.args,
     **kwargs: P.kwargs,
 ) -> R:
-    """Run blocking work with bounded executor queue/active/completion evidence."""
     import asyncio
 
-    queued_at = time.monotonic()
-
     def invoke() -> R:
-        started_at = time.monotonic()
+        started_at = clock.now()
         dimensions = {"workload_class": workload_class.value}
-        record_metric(
-            "therapy_executor_queue_wait_seconds", started_at - queued_at, dimensions
-        )
+        # Measured from its own reading rather than by subtracting `started_at`:
+        # the wait is published, and only `measure` can tell an unmeasurable
+        # interval from a short one.
+        waited = clock.measure(queued_at)
+        if waited is None:
+            clock.record_clock_refusal()
+        else:
+            record_metric("therapy_executor_queue_wait_seconds", waited, dimensions)
         with _executor_lock:
             active = _executor_active.get(workload_class, 0) + 1
             _executor_active[workload_class] = active
         record_metric("therapy_executor_active", active, dimensions)
         outcome = "success"
         try:
-            return func(*args, **kwargs)
+            # `invoke` already runs on the worker thread, and profile tags are
+            # thread-local, so this is the one place that can attribute a
+            # flamegraph to the class of work burning the wall clock. STT decode
+            # and TTS synthesis arrive here as `realtime`, which is exactly the
+            # interval `therapy_turn_stage_duration_seconds` reports as slow and
+            # cannot explain. Bounded enum value, so the label cardinality is
+            # the same five the executor metrics already carry.
+            with profiled(workload_class=workload_class.value):
+                return func(*args, **kwargs)
         except BaseException:
             outcome = "error"
             raise
         finally:
-            elapsed = time.monotonic() - started_at
+            elapsed = clock.measure(started_at)
             with _executor_lock:
                 remaining = max(0, _executor_active.get(workload_class, 1) - 1)
                 _executor_active[workload_class] = remaining
@@ -337,17 +633,58 @@ async def run_in_thread[**P, R](
                 1,
                 {**dimensions, "outcome": outcome},
             )
-            record_metric(
-                "therapy_executor_task_seconds",
-                elapsed,
-                {**dimensions, "outcome": outcome},
-            )
+            # The task ran and its outcome is counted above; without a
+            # trustworthy interval only its duration is held back.
+            if elapsed is None:
+                clock.record_clock_refusal()
+            else:
+                record_metric(
+                    "therapy_executor_task_seconds",
+                    elapsed,
+                    {**dimensions, "outcome": outcome},
+                )
 
-    return await asyncio.to_thread(invoke)
+    # Deliberately not `asyncio.to_thread`: that always uses the loop's single
+    # default executor, which is the shared pool this partition exists to
+    # replace. Its other job — carrying the caller's context, and with it the
+    # active span — is done here explicitly, because losing it would break trace
+    # correlation across every offloaded call in the app.
+    loop = asyncio.get_running_loop()
+    context = contextvars.copy_context()
+    return await loop.run_in_executor(executor, functools.partial(context.run, invoke))
+
+
+async def run_in_thread[**P, R](
+    workload_class: WorkloadClass,
+    func: Callable[P, R],
+    /,
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> R:
+    """Run blocking work with bounded executor queue/active/completion evidence."""
+    queued_at = clock.now()
+    executor = executor_for(workload_class)
+    return await _run_in_executor(
+        workload_class, executor, queued_at, func, *args, **kwargs
+    )
+
+
+async def run_model_load_in_thread[**P, R](
+    func: Callable[P, R],
+    /,
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> R:
+    """Run a model constructor as serialized, low-priority BACKGROUND work."""
+    queued_at = clock.now()
+    executor = _executor_for_model_load()
+    return await _run_in_executor(
+        WorkloadClass.BACKGROUND, executor, queued_at, func, *args, **kwargs
+    )
 
 
 def _instrument_fastapi() -> None:
-    """Explicit FastAPI/ASGI instrumentation (plan O2.1 item 2).
+    """Explicit FastAPI/ASGI instrumentation.
 
     Route templates only; liveness/readiness/static/metrics excluded; the
     plane router's denylist scrub removes any query/header/address
@@ -361,15 +698,20 @@ def _instrument_fastapi() -> None:
         return
 
     def _server_request_hook(span: SpanLike, scope: dict[str, object]) -> None:
-        # strip concrete-target attributes at the source; the routing scrub
-        # is the second, default-deny line of defense
-        del scope
-        for key in ("url.query", "url.full", "http.target", "client.address",
-                    "client.port", "user_agent.original"):
-            try:
-                span.set_attribute(key, "")
-            except Exception:
-                pass
+        # Deliberately does nothing to the span's attributes.
+        #
+        # This used to `set_attribute(key, "")` on six denylisted keys, to strip
+        # concrete targets at the source ahead of the routing scrub. Setting an
+        # attribute to "" does not remove the key, so the scrub found and dropped
+        # all six on every single request anyway -- and counted them. Together
+        # with the httpx hook below, that was the whole of the 118,953 drops
+        # recorded in a 12h window: a counter measuring its own guard rail.
+        #
+        # The scrub at `_ScrubbedSpanView` is the authoritative removal and runs
+        # unconditionally, so blanking here removed nothing and only manufactured
+        # drop volume that buried the real signal -- a genuine leak reaching the
+        # broad plane would never have been noticed underneath it.
+        del span, scope
 
     FastAPIInstrumentor.instrument_app(
         app,
@@ -380,7 +722,7 @@ def _instrument_fastapi() -> None:
 
 
 def _instrument_system_metrics() -> None:
-    """Process-only allowlist (plan O2.1 item 5); broad host set disabled."""
+    """Process-only allowlist; broad host set disabled."""
     try:
         from opentelemetry.instrumentation.system_metrics import (
             SystemMetricsInstrumentor,
@@ -412,12 +754,38 @@ def _instrument_system_metrics() -> None:
         )
 
 
+_outbound_tls: ssl.SSLContext | None = None
+_outbound_tls_lock = threading.Lock()
+
+
+def outbound_tls_context() -> ssl.SSLContext:
+    """The process's one TLS context, read by every outbound HTTP client.
+
+    httpx parses the whole CA bundle into a fresh context for each client built
+    without one: ~50 ms of CPU on the thread building it, which for an LLM call
+    is its caller's event loop (main stalled 105-114 ms inside a T14 fallback,
+    C2 R27a). A context is safe to share between clients, so each process's
+    startup builds this one beside its loop (main's lifespan, a worker's
+    warm-up); a process that did not builds it once, on first use. It is
+    httpx's own default trust: the same CA bundle and the same verification as
+    a client built without one.
+    """
+    global _outbound_tls
+    if _outbound_tls is None:
+        with _outbound_tls_lock:
+            if _outbound_tls is None:
+                import httpx
+
+                _outbound_tls = httpx.create_ssl_context()
+    return _outbound_tls
+
+
 def instrumented_async_client(
     destination: str, *, timeout: httpx.Timeout | float = 5.0
 ) -> httpx.AsyncClient:
     """An httpx.AsyncClient for ONE audited outbound destination.
 
-    Never global instrumentation (plan O2.1 item 3): each owned wrapper
+    Never global instrumentation: each owned wrapper
     declares its finite destination; spans carry the destination enum and
     the scrubbed standard HTTP client attributes only.
     """
@@ -435,24 +803,32 @@ def instrumented_async_client(
             outcome="rejected",
             rate_limited=True,
         )
-    client = httpx.AsyncClient(timeout=timeout)
+    client = httpx.AsyncClient(timeout=timeout, verify=outbound_tls_context())
 
     async def _owned_request(request: httpx.Request) -> None:
-        request.extensions["therapy.started_at"] = time.monotonic()
+        request.extensions["therapy.started_at"] = clock.now()
 
     async def _owned_response(response: httpx.Response) -> None:
         started = response.request.extensions.pop("therapy.started_at", None)
-        elapsed = (
-            time.monotonic() - started if isinstance(started, float) else 0.0
-        )
+        # Unknown either way, and zero is not the answer to either. The response
+        # arrived and everything else about it is known, so it is still recorded
+        # -- without a duration rather than with a zero one, which would read as
+        # a request that took no time at all.
+        if isinstance(started, float):
+            elapsed = clock.measure(started)
+            if elapsed is None:
+                clock.record_clock_refusal()
+        else:
+            # No start reading was ever taken for this request, so the interval
+            # is unknown for a reason that has nothing to do with the clock --
+            # counting it as a clock refusal would overstate that instrument.
+            elapsed = None
         status_class = (
             f"{response.status_code // 100}xx"
             if 200 <= response.status_code < 600
             else "none"
         )
-        outcome = (
-            "success" if 200 <= response.status_code < 400 else "error"
-        )
+        outcome = "success" if 200 <= response.status_code < 400 else "error"
         _record_outbound_result(
             destination=label.value,
             operation=response.request.method.casefold(),
@@ -474,15 +850,11 @@ def instrumented_async_client(
         def _request_hook(span: SpanLike, request: object) -> None:
             del request
             span.set_attribute("therapy.destination", label.value)
-            for key in ("url.full", "url.query", "http.url"):
-                try:
-                    span.set_attribute(key, "")
-                except Exception:
-                    pass
+            # No blanking of denylisted keys here either -- see the note on the
+            # server hook. Setting them to "" left the keys in place for the
+            # scrub to drop and count, three per outbound request.
 
-        HTTPXClientInstrumentor.instrument_client(
-            client, request_hook=_request_hook
-        )
+        HTTPXClientInstrumentor.instrument_client(client, request_hook=_request_hook)
     except ImportError:
         pass
     return client
@@ -510,7 +882,7 @@ def _record_outbound_result(
     status_class: str,
     tls: bool,
     outcome: str,
-    elapsed: float,
+    elapsed: float | None,
     request_bytes: int | None = None,
     response_bytes: int | None = None,
 ) -> None:
@@ -534,7 +906,8 @@ def _record_outbound_result(
             "tls": str(tls).lower(),
         },
     )
-    record_metric("therapy_outbound_request_seconds", elapsed, dimensions)
+    if elapsed is not None:
+        record_metric("therapy_outbound_request_seconds", elapsed, dimensions)
     for direction, byte_count in (
         ("request", request_bytes),
         ("response", response_bytes),
@@ -571,41 +944,41 @@ def record_outbound_failure(
     from therapy.observability.model import Destination, normalize_enum
 
     label = normalize_enum(destination, Destination, Destination.UNKNOWN)
+    elapsed = clock.measure(started_at)
+    if elapsed is None:
+        # The failure itself is the point of this call and is recorded either
+        # way; what is dropped is only how long the request had been running.
+        clock.record_clock_refusal()
     _record_outbound_result(
         destination=label.value,
         operation=operation,
         status_class="none",
         tls=tls,
         outcome="timeout" if timed_out else "error",
-        elapsed=max(0.0, time.monotonic() - started_at),
+        elapsed=elapsed,
     )
 
 
 def storage_operation(component: str, operation: str):
-    """Finite db.operation instrumentation for owned stores (plan O3.3).
+    """Finite db.operation instrumentation for owned stores.
 
     Records operation count/duration and SQLite busy events; never SQL, DB
     paths, or row content. Safe no-op when telemetry is off.
     """
     import sqlite3 as _sqlite3
-    import time as _time
     from contextlib import contextmanager
 
     @contextmanager
     def _instrumented():
-        started = _time.monotonic()
+        started = clock.now()
         outcome = "success"
         try:
-            with broad_span(
-                "db.operation", component=component, operation=operation
-            ):
+            with broad_span("db.operation", component=component, operation=operation):
                 yield
         except _sqlite3.OperationalError as exc:
             outcome = "error"
             if "locked" in str(exc).lower() or "busy" in str(exc).lower():
-                record_metric(
-                    "therapy_sqlite_busy_total", 1, {"component": component}
-                )
+                record_metric("therapy_sqlite_busy_total", 1, {"component": component})
             raise
         except Exception:
             outcome = "error"
@@ -617,11 +990,17 @@ def storage_operation(component: str, operation: str):
                 "outcome": outcome,
             }
             record_metric("therapy_storage_operations_total", 1, dims)
-            record_metric(
-                "therapy_storage_operation_seconds",
-                _time.monotonic() - started,
-                dims,
-            )
+            # The operation and its outcome are counted above; only its
+            # duration goes when the clock will not stand behind the interval.
+            operated_in = clock.measure(started)
+            if operated_in is None:
+                clock.record_clock_refusal()
+            else:
+                record_metric(
+                    "therapy_storage_operation_seconds",
+                    operated_in,
+                    dims,
+                )
 
     return _instrumented()
 
@@ -655,6 +1034,7 @@ def broad_span(
     name: str, *, component: str, operation: str
 ) -> AbstractContextManager[SpanLike | None]:
     """Owned broad span helper: records status once, scope `therapy.broad`."""
+
     @contextmanager
     def _noop() -> Generator[SpanLike | None, None, None]:
         yield None
@@ -680,7 +1060,8 @@ def link_root(
     parent_span_id: str,
 ) -> AbstractContextManager[SpanLike | None]:
     """A NEW trace root LINKED to its trigger (detached finalizers/batches);
-    never a multi-hour parent span (plan O2.1 item 4, O2.2)."""
+    never a multi-hour parent span."""
+
     @contextmanager
     def _noop() -> Generator[SpanLike | None, None, None]:
         yield None
@@ -709,17 +1090,87 @@ def link_root(
     )
 
 
+@dataclass(frozen=True)
+class CompletedSpan:
+    """One interval that has already ended, waiting to be published under a root."""
+
+    name: str
+    start_time_ns: int
+    end_time_ns: int
+    attributes: Mapping[str, str | int | float | bool]
+
+
+def emit_completed_trace(
+    name: str,
+    *,
+    component: str,
+    operation: str,
+    start_time_ns: int,
+    end_time_ns: int,
+    children: Sequence[CompletedSpan],
+) -> None:
+    """Publish a whole trace at once, after everything in it has already ended.
+
+    The ordinary way to trace an operation is to open a span and hold it until
+    the work is done. Some of this app's operations are spread across tasks
+    that hand a frame on and return, and a span held open across those calls
+    leaks on precisely the run that never finishes — the run anyone would want
+    the trace for. So the caller keeps landmarks while the work happens and
+    hands the finished shape here, where the root and its children are created
+    with explicit timestamps and ended before this returns.
+
+    The root is built on an empty context so it is a genuine root rather than a
+    child of whatever span happens to be active on the calling task, and
+    nothing here is ever made current: this runs on a working task whose
+    ambient context belongs to something else.
+    """
+    if not _state.enabled:
+        return
+    try:
+        from opentelemetry import context as context_api
+        from opentelemetry import trace
+
+        tracer = trace.get_tracer("therapy.broad")
+        root = tracer.start_span(
+            name,
+            context=context_api.Context(),  # detach from any active span
+            start_time=start_time_ns,
+            attributes={"component": component, "operation": operation},
+        )
+        try:
+            under_the_root = trace.set_span_in_context(root)
+            for child in children:
+                span = tracer.start_span(
+                    child.name,
+                    context=under_the_root,
+                    start_time=child.start_time_ns,
+                    attributes=child.attributes,
+                )
+                span.end(end_time=child.end_time_ns)
+        finally:
+            root.end(end_time=end_time_ns)
+    except Exception:
+        # Telemetry describes the operation; it is never allowed to become the
+        # operation's failure. A caller here is on a live turn's path.
+        pass
+
+
 def shutdown(timeout_millis: int = 5000) -> None:
-    """Bounded flush; product shutdown never waits indefinitely (O1.1).
+    """Bounded flush; product shutdown never waits indefinitely.
 
     Provider shutdowns run in a worker thread joined with the given budget —
     a wedged exporter can leak a daemon thread but can never block exit."""
     import concurrent.futures
 
-    owners = [o for o in (_state.provider, _state.meter_provider) if o is not None]
+    owners = [
+        o
+        for o in (_state.provider, _state.meter_provider, _state.logger_provider)
+        if o is not None
+    ]
     _state.enabled = False
     _state.provider = None
     _state.meter_provider = None
+    _state.logger_provider = None
     _state.instruments = {}
     if not owners:
         return
@@ -742,7 +1193,7 @@ def shutdown(timeout_millis: int = 5000) -> None:
 
 
 class PlaneRoutingSpanProcessor:
-    """Default-deny scope router (§5.5).
+    """Default-deny scope router.
 
     - audited `pipecat.*` / `therapy.interactions` scopes -> restricted;
     - allowlisted broad scopes -> broad, after a denylist scrub;
@@ -772,7 +1223,9 @@ class PlaneRoutingSpanProcessor:
     def on_end(self, span: object) -> None:
         readable = span if isinstance(span, _ReadableSpanLike) else None
         scope = readable.instrumentation_scope if readable is not None else None
-        scope_name = scope.name if isinstance(scope, _InstrumentationScopeLike) else None
+        scope_name = (
+            scope.name if isinstance(scope, _InstrumentationScopeLike) else None
+        )
         plane = classify_scope(scope_name)
         if plane is TelemetryPlane.RESTRICTED:
             if self._restricted is not None:
@@ -781,16 +1234,27 @@ class PlaneRoutingSpanProcessor:
         if plane is TelemetryPlane.BROAD:
             if self._broad is not None:
                 if readable is None:
-                    raise TypeError("broad OTel span does not satisfy the read contract")
+                    raise TypeError(
+                        "broad OTel span does not satisfy the read contract"
+                    )
                 attributes = dict(readable.attributes or {})
                 result = scrub_broad_attributes(attributes)
-                if result.dropped_keys:
+                view = _ScrubbedSpanView(readable, result.attributes)
+                dropped_count = (
+                    len(result.dropped_keys) + view.dropped_link_attribute_count
+                )
+                if dropped_count:
                     with _state.lock:
-                        _state.dropped_forbidden_keys += len(result.dropped_keys)
+                        _state.dropped_forbidden_keys += dropped_count
                     record_metric(
-                        "therapy_broad_span_drops_total",
-                        len(result.dropped_keys),
-                        {"reason": "forbidden_attribute"},
+                        "therapy_broad_span_attribute_drops_total",
+                        dropped_count,
+                        # Reaching here means the scope classified BROAD, so
+                        # the name is one of the allowlisted few.
+                        {
+                            "reason": "forbidden_attribute",
+                            "scope": scope_name or "unknown",
+                        },
                     )
                     emit_event(
                         "telemetry.broad_attribute_dropped",
@@ -798,19 +1262,23 @@ class PlaneRoutingSpanProcessor:
                         component="telemetry",
                         operation="routing",
                         outcome="rejected",
-                        count=len(result.dropped_keys),
+                        count=dropped_count,
                         rate_limited=True,
                     )
                 # EVERY broad span goes out as a strict envelope (audit
                 # C-01): denylisted attributes gone, span events (exception
                 # message/stack carriers) dropped, status description
                 # stripped to its code.
-                self._broad.on_end(_ScrubbedSpanView(readable, result.attributes))
+                self._broad.on_end(view)
             return
         with _state.lock:
             _state.dropped_unknown_scopes += 1
         record_metric(
-            "therapy_broad_span_drops_total", 1, {"reason": "unknown_scope"}
+            "therapy_broad_spans_dropped_total",
+            1,
+            # The real name is an arbitrary third-party string and never
+            # becomes a label; `reason` already carries the whole story.
+            {"reason": "unknown_scope", "scope": "unknown"},
         )
         emit_event(
             "telemetry.unknown_scope_dropped",
@@ -950,7 +1418,7 @@ def make_interaction_exporter(
         return None
     if not config.otlp_restricted_endpoint:
         return None
-    # Owner remote-export gate (§4): any destination beyond loopback/compose-
+    # Owner remote-export gate: any destination beyond loopback/compose-
     # internal names requires THERAPY_INTERACTION_REMOTE_EXPORT=1 explicitly.
     from urllib.parse import urlsplit
 
@@ -985,16 +1453,35 @@ class _ScrubbedSpanView:
 
     Presents scrubbed attributes, NO span events (FastAPI records exception
     message/stacktrace as events), and a status stripped of its description
-    (FastAPI sets it to `ExcType: message`). Everything else proxies.
+    (FastAPI sets it to `ExcType: message`). Link contexts survive with
+    scrubbed attributes. Everything else proxies.
     """
 
-    __slots__ = ("_span", "_attributes", "_status")
+    __slots__ = (
+        "_span",
+        "_attributes",
+        "_status",
+        "_links",
+        "dropped_link_attribute_count",
+    )
 
-    def __init__(
-        self, span: _ReadableSpanLike, attributes: dict[str, object]
-    ) -> None:
+    def __init__(self, span: _ReadableSpanLike, attributes: dict[str, object]) -> None:
+        from opentelemetry.trace import Link
+
         self._span = span
         self._attributes = attributes
+        links: list[Link] = []
+        self.dropped_link_attribute_count = 0
+        for link in cast("Sequence[Link]", getattr(span, "links", ())):
+            result = scrub_broad_attributes(dict(link.attributes or {}))
+            self.dropped_link_attribute_count += len(result.dropped_keys)
+            links.append(
+                Link(
+                    link.context,
+                    cast("Mapping[str, AttributeValue]", result.attributes),
+                )
+            )
+        self._links = tuple(links)
         status = span.status
         self._status = status
         if isinstance(status, _StatusLike) and status.description:
@@ -1014,6 +1501,10 @@ class _ScrubbedSpanView:
     @property
     def events(self) -> tuple[()]:
         return ()
+
+    @property
+    def links(self) -> tuple[Link, ...]:
+        return self._links
 
     @property
     def status(self) -> object:

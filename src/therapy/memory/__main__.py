@@ -10,7 +10,9 @@ from pathlib import Path
 from tempfile import mkstemp
 from typing import cast
 
-from therapy.data import DataSovereignty
+from therapy.control_format import check_compatibility
+from therapy.data import DataPartialErase, DataSovereignty
+from therapy.database import database_path
 from therapy.knowledge.research import ResearchKB
 from therapy.server.data_marker import (
     DataVolumeRefused,
@@ -75,6 +77,7 @@ def _print_json(value: object) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     """Run one owner maintenance command and return a process exit code."""
+    check_compatibility()
     args = _parser().parse_args(argv)
     try:
         data_dir = Path(os.environ.get("THERAPY_DATA_DIR", "data"))
@@ -86,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
             if volume is not None:
                 if output is None:
                     raise DataVolumeRefused("Guarded export requires --output inside exports/")
-                volume.sqlite_path(volume.root / "therapy.db")
+                volume.sqlite_path(database_path(volume.root))
                 volume.export_parent(output)
                 payload = DataSovereignty(volume.root).export_json()
                 refuse_live_export_path(data_dir, output)
@@ -114,9 +117,19 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "delete":
             if not args.yes:
-                print("Refusing to delete personal data without --yes.", file=sys.stderr)
+                print(
+                    "Refusing to delete personal data without --yes.", file=sys.stderr
+                )
                 return 2
-            removed_exports = DataSovereignty().delete_all()
+            try:
+                removed_exports = DataSovereignty().delete_all()
+            except DataPartialErase:
+                print(
+                    "The erase is partial: some erased words may still be on disk. "
+                    "Try again.",
+                    file=sys.stderr,
+                )
+                return 1
             print("Deleted all TheraPy owner data and corpus.", file=sys.stderr)
             if removed_exports == "directory":
                 print("Removed exports/.", file=sys.stderr)

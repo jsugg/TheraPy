@@ -1,11 +1,11 @@
-"""Pipecat-only telemetry adapter (plan §3, O1.4).
+"""Pipecat-only telemetry adapter, and the only module allowed to be one.
 
 The ONLY module that converts Pipecat types into owned capture records.
 Pipecat 1.5.0 exposes no documented hook for raw provider wire events
 (SSE/NDJSON) from its LLM services, so the realtime attempt is captured at
 the frame boundary — exact context/messages in, ordered text deltas, and
 the aggregated completion — which O0's ADR records as the supported seam;
-no undocumented internals are patched (plan O1.4 item 2). Wire-level
+no undocumented internals are patched. Wire-level
 `provider_native.ordered_events` for the realtime path therefore contains
 frame-level evidence; the non-realtime path captures true native bodies.
 
@@ -19,16 +19,20 @@ conversation ID that is never the product session ID.
 from __future__ import annotations
 
 import logging
-import time
+import re
 import uuid
-from collections.abc import Sequence
-from typing import Protocol, TypedDict, cast
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Sequence
+from contextvars import ContextVar
+from typing import Any, Protocol, TypedDict, cast
 
+from openai import AsyncStream
+from openai.types.chat import ChatCompletionChunk
 from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     CancelFrame,
     EndFrame,
     ErrorFrame,
+    Frame,
     InterruptionFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
@@ -46,8 +50,12 @@ from pipecat.metrics.metrics import (
     TTFBMetricsData,
     TTSUsageMetricsData,
 )
-from pipecat.observers.base_observer import BaseObserver, FramePushed
+from pipecat.observers.base_observer import BaseObserver, FrameProcessed, FramePushed
+from pipecat.processors.aggregators.llm_context import LLMContext, LLMContextMessage
+from pipecat.processors.frame_processor import FrameDirection
 
+from therapy import llm_defaults
+from therapy.observability import clock
 from therapy.observability.capture import AttemptHandle, capture_service
 from therapy.observability.interactions import (
     InteractionRequest,
@@ -71,6 +79,97 @@ class _ObserverInitializer(Protocol):
     """Typed constructor seam for Pipecat's partially annotated observer."""
 
     def __call__(self, observer: BaseObserver) -> None: ...
+
+
+class _OpenAICompatService(Protocol):
+    """Typed view of pipecat services whose terminal chunk is worth keeping."""
+    async def get_chat_completions(
+        self, context: LLMContext
+    ) -> AsyncStream[ChatCompletionChunk]: ...
+
+
+class WireTerminal(TypedDict):
+    """The provider stream's declared ending, as read off the wire.
+
+    Empty completions at the cap read `finish_reason="length"` here;
+    the frame seam alone cannot tell that from a completed turn.
+    """
+
+    finish_reason: str | None
+    completion_tokens: int | None
+    prompt_tokens: int | None
+
+
+class _WatchedChunkStream:
+    """Delegates a vendor chunk stream while observing terminal fields.
+
+    The vendor loop reads only `delta.content`; the `finish_reason` of the final
+    choice and the terminal `usage` chunk pass through it unseen. This wrapper
+    records them as the chunk stream closes. It deliberately does not subclass
+    the SDK stream: it only needs `__aiter__` + `close`, which the consumer
+    (`BaseOpenAILLMService._process_context`) uses.
+    """
+
+    def __init__(
+        self,
+        inner: AsyncIterable[ChatCompletionChunk],
+        on_terminal: Callable[[WireTerminal], None],
+    ) -> None:
+        self._inner = inner
+        self._on_terminal = on_terminal
+
+    def __aiter__(self) -> AsyncIterator[ChatCompletionChunk]:
+        return self._watch()
+
+    async def close(self) -> None:
+        close = getattr(self._inner, "close", None)
+        if close is not None:
+            await close()
+
+    async def aclose(self) -> None:
+        aclose = getattr(self._inner, "aclose", None)
+        if aclose is not None:
+            await aclose()
+
+    async def _watch(self) -> AsyncIterator[ChatCompletionChunk]:
+        finish_reason: str | None = None
+        completion_tokens: int | None = None
+        prompt_tokens: int | None = None
+        async for chunk in self._inner:
+            if chunk.choices:
+                candidate = chunk.choices[0].finish_reason
+                if candidate is not None:
+                    finish_reason = candidate
+            if chunk.usage is not None:
+                completion_tokens = chunk.usage.completion_tokens
+                prompt_tokens = chunk.usage.prompt_tokens
+            yield chunk
+        self._on_terminal(
+            WireTerminal(
+                finish_reason=finish_reason,
+                completion_tokens=completion_tokens,
+                prompt_tokens=prompt_tokens,
+            )
+        )
+
+
+class WireTerminalCapture:
+    """Mixin: records each generation's wire terminal on the service instance.
+
+    The observation seam reads `wire_terminal` at the LLM end frame, so it has
+    the provider's own account of how the completion ended instead of a
+    hardcoded string. Apply before the pipecat service class in the MRO.
+    """
+
+    wire_terminal: WireTerminal | None = None
+
+    async def get_chat_completions(self, context: LLMContext) -> AsyncStream[ChatCompletionChunk]:
+        stream = await cast("_OpenAICompatService", super()).get_chat_completions(context)
+
+        def _finish(terminal: WireTerminal) -> None:
+            self.wire_terminal = terminal
+
+        return cast(AsyncStream[ChatCompletionChunk], _WatchedChunkStream(stream, _finish))
 
 
 class TaskTelemetry(TypedDict):
@@ -112,11 +211,14 @@ def _context_messages(
     )
     system = ""
     raw = (
-        cast(Sequence[object], raw_value)
-        if isinstance(raw_value, list | tuple)
-        else ()
+        cast(Sequence[object], raw_value) if isinstance(raw_value, list | tuple) else ()
     )
+    is_note = getattr(context, "is_note", None)
     for item in raw:
+        # A request-only note (the voice-tone reading) goes to the model and
+        # into no copy of the request: not the journal, not a span.
+        if callable(is_note) and is_note(item):
+            continue
         item_value = _runtime_value(item)
         entry: dict[str, JsonValue]
         if isinstance(item_value, dict):
@@ -147,12 +249,28 @@ def _message_content(message: dict[str, JsonValue]) -> str:
     return content if isinstance(content, str) else str(content)
 
 
+def _context_turn_ids(frame: LLMContextFrame) -> tuple[str, ...]:
+    """Normalize an owned turn-ID tuple, rejecting the whole tuple if malformed."""
+    raw = _runtime_value(frame.metadata.get("therapy.client_turn_ids", ()))
+    if not isinstance(raw, tuple):
+        return ()
+    turn_ids: list[str] = []
+    for value in cast(tuple[object, ...], raw):
+        if not isinstance(value, str):
+            return ()
+        try:
+            turn_ids.append(str(uuid.UUID(value)))
+        except ValueError:
+            return ()
+    return tuple(turn_ids)
+
+
 class InteractionCaptureObserver(BaseObserver):
     """Owned provider-attempt/stream capture for the realtime reply boundary.
 
-    Journals BEFORE the LLM service processes the context frame (observers
-    are awaited on push), appends ordered deltas, and always reaches an
-    explicit terminal: success, or `incomplete` on interruption/cancel/end.
+    Snapshots processed requests, journals response starts, appends ordered
+    deltas, and reaches an explicit terminal: success, or `incomplete` on
+    interruption/cancel/end. Worker observer notifications may be queued.
     """
 
     def __init__(
@@ -163,78 +281,98 @@ class InteractionCaptureObserver(BaseObserver):
         provider: str,
         requested_model: str,
         language: str = "unknown",
+        pc_id: str | None = None,
     ) -> None:
         _initialize_observer(self)
         self._llm = llm_service
         self._session_id = session_id
+        self._pc_id = pc_id
         self._provider = normalize_enum(provider, Provider, Provider.UNKNOWN)
         self._requested_model = requested_model
         self._language = language
-        self._pending_request: tuple[str, list[dict[str, JsonValue]]] | None = None
+        self._pending_request: (
+            tuple[str, list[dict[str, JsonValue]], tuple[str, ...]] | None
+        ) = None
         self._handle: AttemptHandle | None = None
         self._completion_parts: list[str] = []
 
+    async def on_process_frame(self, data: FrameProcessed) -> None:
+        if (
+            data.processor is not self._llm
+            or data.direction != FrameDirection.DOWNSTREAM
+            or not isinstance(data.frame, LLMContextFrame)
+        ):
+            return
+        self._pending_request = None
+        try:
+            system, messages = _context_messages(data.frame)
+            self._pending_request = (system, messages, _context_turn_ids(data.frame))
+        except Exception as exc:
+            self._handle_capture_error(exc)
+
     async def on_push_frame(self, data: FramePushed) -> None:
-        # A frame traverses many hops, but exactly one hop has the LLM
-        # service as source (its output push) or destination (its input),
-        # so these filters see each logical event once — no dedupe state.
         frame = data.frame
         try:
-            if isinstance(frame, LLMContextFrame) and data.destination is self._llm:
-                self._pending_request = _context_messages(frame)
-            elif (
+            if (
                 isinstance(frame, LLMFullResponseStartFrame)
                 and data.source is self._llm
             ):
                 await self._start_attempt()
-            elif isinstance(frame, LLMTextFrame) and data.source is self._llm:
-                self._completion_parts.append(frame.text)
-                if self._handle is not None:
-                    await self._handle.record_event(
-                        InteractionEventKind.STREAM_DELTA, {"delta": frame.text}
-                    )
             elif (
-                isinstance(frame, LLMFullResponseEndFrame)
+                isinstance(frame, LLMTextFrame)
                 and data.source is self._llm
+                and self._handle is not None
+            ):
+                self._completion_parts.append(frame.text)
+                await self._handle.record_event(
+                    InteractionEventKind.STREAM_DELTA, {"delta": frame.text}
+                )
+            elif (
+                isinstance(frame, LLMFullResponseEndFrame) and data.source is self._llm
             ):
                 await self._finish_success()
-            elif isinstance(frame, InterruptionFrame):
+            elif isinstance(frame, InterruptionFrame) and self._llm in (
+                data.source,
+                data.destination,
+            ):
+                # Only an interruption that passes through the model stops it
+                # (pushed into it, or queued into it and passed on); copies sent
+                # elsewhere, like the user aggregator's upstream one, do not.
                 await self._finish_incomplete("barge_in")
             elif isinstance(frame, CancelFrame | EndFrame):
                 await self._finish_incomplete("pipeline_stopped")
         except Exception as exc:
-            # Runtime mode: capture failure never breaks the voice path
-            # (§5.3) — it degrades visibly. Evaluation mode fails CLOSED:
-            # the capture error propagates and stops the pipeline run.
-            from therapy.observability.capture import (
-                CaptureUnavailable,
-                capture_service,
-            )
-            from therapy.observability.model import CaptureMode
+            self._handle_capture_error(exc)
 
-            service = capture_service()
-            if isinstance(exc, CaptureUnavailable) or (
-                service is not None and service.mode is CaptureMode.EVALUATION
-            ):
-                raise
-            emit_event(
-                "capture_degraded",
-                severity=logging.ERROR,
-                component="llm",
-                operation="reply",
-                outcome="error",
-                error_type=type(exc).__name__,
-                rate_limited=True,
-            )
+    def _handle_capture_error(self, exc: Exception) -> None:
+        """Surface runtime gaps, but propagate capture-unavailable/evaluation errors."""
+        from therapy.observability.capture import CaptureUnavailable
+        from therapy.observability.model import CaptureMode
+
+        service = capture_service()
+        if isinstance(exc, CaptureUnavailable) or (
+            service is not None and service.mode is CaptureMode.EVALUATION
+        ):
+            raise exc
+        emit_event(
+            "capture_degraded",
+            severity=logging.ERROR,
+            component="llm",
+            operation="reply",
+            outcome="error",
+            error_type=type(exc).__name__,
+            rate_limited=True,
+        )
 
     async def _start_attempt(self) -> None:
-        service = capture_service()
-        if service is None or self._handle is not None:
+        if self._handle is not None:
             return
-        system, raw_messages = self._pending_request or ("", [])
-        provider_messages: list[JsonValue] = [
-            message for message in raw_messages
-        ]
+        pending, self._pending_request = self._pending_request, None
+        service = capture_service()
+        if pending is None or service is None:
+            return
+        system, raw_messages, turn_ids = pending
+        provider_messages: list[JsonValue] = [message for message in raw_messages]
         request = InteractionRequest(
             system_instructions=system,
             messages=tuple(
@@ -260,6 +398,8 @@ class InteractionCaptureObserver(BaseObserver):
             language=self._language,
             modality="voice",
             session_id=self._session_id,
+            client_turn_id=turn_ids[0] if len(turn_ids) == 1 else None,
+            pc_id=self._pc_id,
         )
 
     async def _finish_success(self) -> None:
@@ -280,6 +420,7 @@ class InteractionCaptureObserver(BaseObserver):
         )
 
     async def _finish_incomplete(self, reason: str) -> None:
+        self._pending_request = None
         handle, self._handle = self._handle, None
         if handle is None:
             return
@@ -287,7 +428,7 @@ class InteractionCaptureObserver(BaseObserver):
 
 
 class MetricsFrameAdapter(BaseObserver):
-    """Translate Pipecat `MetricsFrame` payloads to owned instruments (O2.3).
+    """Translate Pipecat `MetricsFrame` payloads to owned instruments.
 
     Consumes the signal `PipelineParams(enable_metrics=True)` already emits —
     no parallel Pipecat metric system. Values that owned code already
@@ -296,12 +437,27 @@ class MetricsFrameAdapter(BaseObserver):
     are never used as raw labels.
     """
 
+    # Pipecat names its services `<Vendor><KIND>Service`, and the KIND is the
+    # only part that says which stage a measurement belongs to. Reading it by
+    # substring does not work in either case: "MultilingualWhisperSTTService"
+    # contains "tts" (whispers-tts-ervice) and, capitalised, contains "TTS"
+    # inside "STTService" for the same reason. A containment check therefore
+    # filed every STT measurement under `tts` and left the `stt` hint dead --
+    # which is why `stage="stt"` had no data while `tts` carried STT decode
+    # time, `therapy_tts_realtime_factor` and `therapy_tts_synthesis_seconds`.
+    # The kind is read from the name's structure instead, anchored at the end.
+    # `Service` is optional so a processor named for its kind alone still
+    # classifies; the anchor is what does the work. "MultilingualWhisperSTTService"
+    # does contain "TTS" (at "S-TTS-ervice"), but only "STT" is followed by an
+    # optional "Service" and then the end of the name, so the match is unambiguous.
+    _SERVICE_KIND = re.compile(r"(STT|TTS|LLM)(?:Service)?\d*$")
+    # Fallbacks for processors that are not named `...Service`. These are
+    # vendor names, which cannot collide with a kind token the way the kinds
+    # collide with each other.
     _COMPONENT_HINTS = (
-        ("llm", "llm"),
-        ("tts", "tts"),
-        ("stt", "stt"),
         ("whisper", "stt"),
         ("kokoro", "tts"),
+        ("llm", "llm"),
     )
 
     def __init__(self) -> None:
@@ -311,7 +467,12 @@ class MetricsFrameAdapter(BaseObserver):
         self._tts_started_at: float | None = None
 
     def _component(self, processor: str) -> str:
-        lowered = processor.lower()
+        # Pipecat appends "#N" to tell instances of one class apart.
+        name = processor.split("#", 1)[0]
+        kind = self._SERVICE_KIND.search(name)
+        if kind is not None:
+            return kind.group(1).lower()
+        lowered = name.lower()
         for hint, component in self._COMPONENT_HINTS:
             if hint in lowered:
                 return component
@@ -321,7 +482,7 @@ class MetricsFrameAdapter(BaseObserver):
         frame = data.frame
         source_component = self._component(type(data.source).__name__)
         if isinstance(frame, TTSStartedFrame) and source_component == "tts":
-            self._tts_started_at = time.monotonic()
+            self._tts_started_at = clock.now()
         elif isinstance(frame, TTSStoppedFrame) and source_component == "tts":
             self._tts_started_at = None
         elif isinstance(frame, ErrorFrame):
@@ -332,21 +493,32 @@ class MetricsFrameAdapter(BaseObserver):
             if error_component == "tts":
                 from therapy.observability.telemetry import record_metric
 
-                elapsed = (
-                    time.monotonic() - self._tts_started_at
-                    if self._tts_started_at is not None
-                    else 0.0
-                )
+                if self._tts_started_at is None:
+                    # The error arrived without a started frame ahead of it, so
+                    # there is no interval to report -- not a zero-length one,
+                    # which would drag the synthesis histogram down with a
+                    # request that was never observed starting. Nor is it a
+                    # clock refusal: the clock was never asked.
+                    elapsed = None
+                    refused = False
+                else:
+                    elapsed = clock.measure(self._tts_started_at)
+                    refused = elapsed is None
                 record_metric(
                     "therapy_tts_requests_total",
                     1,
                     {"language_group": "unknown", "outcome": "error"},
                 )
-                record_metric(
-                    "therapy_tts_synthesis_seconds",
-                    elapsed,
-                    {"language_group": "unknown", "outcome": "error"},
-                )
+                # The failed request is counted above whatever the clock did;
+                # only how long it had been synthesising is withheld.
+                if refused:
+                    clock.record_clock_refusal()
+                elif elapsed is not None:
+                    record_metric(
+                        "therapy_tts_synthesis_seconds",
+                        elapsed,
+                        {"language_group": "unknown", "outcome": "error"},
+                    )
                 self._tts_started_at = None
         elif isinstance(frame, TTSAudioRawFrame) and source_component == "tts":
             sample_rate = max(1, int(getattr(frame, "sample_rate", 0) or 0))
@@ -381,7 +553,12 @@ class MetricsFrameAdapter(BaseObserver):
                                 "outcome": "success",
                             },
                         )
-                    elif component == "tts":
+                    elif (
+                        component == "tts"
+                        and processor == data.source.name
+                        # Pipecat's startup seed has a zero value and no model.
+                        and (item.value != 0.0 or item.model is not None)
+                    ):
                         record_metric(
                             "therapy_tts_time_to_first_audio_seconds",
                             item.value,
@@ -415,11 +592,14 @@ class MetricsFrameAdapter(BaseObserver):
                         {"language_group": "unknown"},
                     )
                 elif isinstance(item, ProcessingMetricsData) and component != "unknown":
-                    record_metric(
-                        "therapy_turn_stage_duration_seconds",
-                        item.value,
-                        {"stage": component, "outcome": "success"},
-                    )
+                    # Per-turn stage attribution used to be read off these
+                    # too, by matching a third-party processor's class name to
+                    # a stage. It named only the processors Pipecat happens to
+                    # time, carried no turn identity, and so could not add up
+                    # to a turn's wait — `TurnClock` in the pipeline owns that
+                    # now and is the sole producer of the stage histogram.
+                    # Synthesis time stays here: it is Kokoro's own report of
+                    # its own work, which nothing on our side can measure.
                     if component == "tts":
                         self._tts_processing_seconds += item.value
                         record_metric(
@@ -431,6 +611,14 @@ class MetricsFrameAdapter(BaseObserver):
                 continue  # metric translation must never disturb the pipeline
 
 
+def mark_tts_degraded(reason: str) -> None:
+    """Report the shared synthesizer as degraded on the health surface."""
+    from therapy.observability.health import ComponentState, registry
+    from therapy.observability.model import Component
+
+    registry().set_state(Component.TTS, ComponentState.DEGRADED, reason)
+
+
 def _env_provider() -> str:
     import os
 
@@ -440,10 +628,94 @@ def _env_provider() -> str:
     ).value
 
 
+_PRIVATE_PROVIDER_REQUEST = ContextVar("provider_request_has_private_notes", default=False)
+
+
+class _PrivateProviderLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not _PRIVATE_PROVIDER_REQUEST.get()
+
+
+_PRIVATE_PROVIDER_LOGS = _PrivateProviderLogFilter()
+
+
+def _exclude_request_notes_from_provider_telemetry(llm_service: object) -> None:
+    process = getattr(llm_service, "_process_context", None)
+    untraced = getattr(process, "__wrapped__", None)
+    push_error_frame = getattr(llm_service, "push_error_frame", None)
+    process_frame = getattr(llm_service, "process_frame", None)
+    if not all(map(callable, (process, untraced, push_error_frame, process_frame))):
+        return
+
+    traced_call = cast(Callable[..., Awaitable[object]], process)
+    raw_call = cast(Callable[..., Awaitable[object]], untraced)
+    emit_error = cast(Callable[[ErrorFrame], Awaitable[None]], push_error_frame)
+    handle_frame = cast(Callable[[Frame, FrameDirection], Awaitable[None]], process_frame)
+    for name in ("anthropic._base_client", "openai._base_client", "anthropic._streaming", "openai._streaming"):
+        logging.getLogger(name).addFilter(_PRIVATE_PROVIDER_LOGS)
+
+    def public_messages(context: LLMContext) -> list[LLMContextMessage]:
+        is_note = getattr(context, "is_note", None)
+        messages = context.get_messages()
+        return [item for item in messages if not is_note(item)] if callable(is_note) else messages
+
+    async def request(context: LLMContext, *args: Any, **kwargs: Any) -> object:
+        if len(public_messages(context)) == len(context.get_messages()):
+            return await traced_call(context, *args, **kwargs)
+        token = _PRIVATE_PROVIDER_REQUEST.set(True)
+        try:
+            return await raw_call(llm_service, context, *args, **kwargs)
+        finally:
+            _PRIVATE_PROVIDER_REQUEST.reset(token)
+
+    async def handle(frame: Frame, direction: FrameDirection) -> None:
+        # OpenAI-compatible services report the error in process_frame after
+        # _process_context unwinds. Anthropic reports inside _process_context.
+        if not isinstance(frame, LLMContextFrame):
+            await handle_frame(frame, direction)
+            return
+        context = frame.context
+        token = _PRIVATE_PROVIDER_REQUEST.set(len(public_messages(context)) != len(context.get_messages()))
+        try:
+            await handle_frame(frame, direction)
+        finally:
+            _PRIVATE_PROVIDER_REQUEST.reset(token)
+
+    async def error_frame(error: ErrorFrame) -> None:
+        if _PRIVATE_PROVIDER_REQUEST.get():
+            status = getattr(error.exception, "status_code", None)
+            error.error = (
+                f"LLM provider returned HTTP {status}"
+                if type(status) is int and 400 <= status <= 599
+                else "LLM provider request failed"
+            )
+            error.exception = None
+        await emit_error(error)
+
+    service = cast(Any, llm_service)
+    service._process_context = request
+    service.process_frame = handle
+    service.push_error_frame = error_frame
+
+    adapter_factory = getattr(llm_service, "get_llm_adapter", None)
+    if callable(adapter_factory):
+        adapter: Any = adapter_factory()
+        log_messages = cast(Callable[[LLMContext], object], adapter.get_messages_for_logging)
+
+        def messages_for_logging(context: LLMContext) -> object:
+            public = public_messages(context)
+            if len(public) != len(context.get_messages()):
+                return log_messages(LLMContext(messages=public))
+            return log_messages(context)
+
+        adapter.get_messages_for_logging = messages_for_logging
+
+
 def build_task_telemetry(
     llm_service: object,
     *,
     session_id: str | None,
+    pc_id: str,
 ) -> TaskTelemetry:
     """`PipelineWorker` telemetry kwargs (pinned 1.5.0 parameter surface).
 
@@ -452,7 +724,8 @@ def build_task_telemetry(
     `pipecat`/`pipecat.turn` scopes then route to the restricted exporter
     via the default-deny processor. Pipecat's own `setup_tracing()` is
     never called. The conversation ID is a fresh telemetry ID, never the
-    product session ID.
+    product session ID. `pc_id` labels each reply attempt with the connection
+    it answers.
     """
     import os
 
@@ -461,13 +734,18 @@ def build_task_telemetry(
     observer = InteractionCaptureObserver(
         llm_service,
         session_id=session_id,
+        pc_id=pc_id,
         provider=os.environ.get("THERAPY_LLM", "anthropic"),
         requested_model=os.environ.get("THERAPY_LLM_MODEL")
-        or {"anthropic": "claude-opus-4-8", "openrouter": "openrouter/free"}.get(
+        or {
+            "anthropic": llm_defaults.ANTHROPIC_MODEL,
+            "openrouter": llm_defaults.OPENROUTER_MODEL,
+        }.get(
             os.environ.get("THERAPY_LLM", "anthropic"),
-            "pedrolucas/smollm3:3b-q4_k_m",
+            llm_defaults.OLLAMA_MODEL,
         ),
     )
+    _exclude_request_notes_from_provider_telemetry(llm_service)
     tracing = state().enabled
     return {
         "enable_tracing": tracing,

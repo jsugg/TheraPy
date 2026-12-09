@@ -12,26 +12,10 @@ from typing import cast
 
 import pytest
 
+from tests.utils.type_contracts import MetricCall
 from therapy.knowledge import distill
 from therapy.knowledge.user_model import UserModel
 from therapy.observability.interactions import require_json_object
-
-type MetricCall = tuple[str, float, dict[str, str]]
-
-
-@pytest.fixture
-def metric_calls(monkeypatch: pytest.MonkeyPatch) -> list[MetricCall]:
-    from therapy.observability import telemetry
-
-    calls: list[MetricCall] = []
-
-    def capture(
-        name: str, value: float, attrs: dict[str, str] | None = None
-    ) -> None:
-        calls.append((name, value, attrs or {}))
-
-    monkeypatch.setattr(telemetry, "record_metric", capture)
-    return calls
 
 
 def _run[T](awaitable: Coroutine[object, object, T]) -> T:
@@ -88,9 +72,30 @@ def test_candidate_parser_and_schema_reject_partial_or_authoritative_output() ->
         )
 
 
+def test_candidate_parser_accepts_the_local_model_near_misses() -> None:
+    node = '{"kind":"node","type":"pattern","statement":"Skips lunch when busy.","quotes":["pulo o almoço"]}'
+    edge = (
+        '{"kind":"edge","type":"triggers","src":"A","dst":"B","statement":"A leads to B.",'
+        '"quotes":[],"aliases":[],"never_initiate":false}'
+    )
+    for raw in (f"{node}\n{edge}", f"{node},\n{edge}", f"```json\n{node}\n{edge}\n```"):
+        validated = distill.validate_candidates(distill.parse_candidates(raw))
+        assert [candidate["kind"] for candidate in validated] == ["node", "edge"]
+    verified = distill.verify_quotes(validated[:1], _turns(), "s1")
+    assert verified[0]["quotes"][0]["text"] == "pulo o almoço"
+    with pytest.raises(distill.CandidateValidationError):
+        distill.parse_candidates(f"Here they are: {node}")
+    with pytest.raises(distill.CandidateValidationError):
+        distill.validate_candidates(
+            distill.parse_candidates(
+                edge.replace('"never_initiate":false', '"never_initiate":true')
+            )
+        )
+
+
 def test_candidate_parser_fuzz_has_only_typed_failures_or_bounded_output() -> None:
     rng = random.Random(20260715)
-    alphabet = string.ascii_letters + string.digits + "[]{}:,`\n\" "
+    alphabet = string.ascii_letters + string.digits + '[]{}:,`\n" '
     scalar_values: list[object] = [None, True, False, 0, 1.5, "text", [], {}]
 
     for _ in range(1_000):
@@ -99,9 +104,9 @@ def test_candidate_parser_fuzz_has_only_typed_failures_or_bounded_output() -> No
         else:
             candidates = [
                 {
-                    "".join(rng.choice(string.ascii_lowercase) for _ in range(5)): rng.choice(
-                        scalar_values
-                    )
+                    "".join(
+                        rng.choice(string.ascii_lowercase) for _ in range(5)
+                    ): rng.choice(scalar_values)
                     for _ in range(rng.randrange(0, 8))
                 }
                 for _ in range(rng.randrange(0, distill.MAX_CANDIDATES + 3))
@@ -333,9 +338,89 @@ def test_validation_failure_retries_then_keeps_inbox_unconsumed(
     )
 
 
-def test_unresolved_edge_rolls_back_nodes_evidence_and_inbox(tmp_path: Path) -> None:
+def _dropped(metric_calls: list[MetricCall]) -> dict[tuple[str, str], float]:
+    counts: dict[tuple[str, str], float] = {}
+    for name, value, attrs in metric_calls:
+        if name == "therapy_distillation_dropped_candidates_total":
+            key = (attrs["kind"], attrs["reason"])
+            counts[key] = counts.get(key, 0) + value
+    return counts
+
+
+def test_one_bad_candidate_does_not_sink_three_good_ones(
+    tmp_path: Path,
+    metric_calls: list[MetricCall],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     model = UserModel(tmp_path)
-    inbox_id = model.add_observation("edge observation", session_id="s1")
+    model.add_observation("busy week", session_id="s1")
+    paraphrase = "I skip lunch whenever work is hectic"
+
+    async def extractor(
+        _transcript: str, _observations: list[str]
+    ) -> list[distill.RawCandidate]:
+        return [
+            {
+                "kind": "node",
+                "type": "thread",
+                "statement": "Work becomes busy.",
+                "quotes": ["trabalho fica corrido"],
+            },
+            {
+                "kind": "node",
+                "type": "pattern",
+                "statement": "Skips lunch.",
+                "quotes": ["pulo o almoço"],
+            },
+            {
+                "kind": "node",
+                "type": "pattern",
+                "statement": "Skips lunch when work is hectic.",
+                "quotes": [paraphrase],
+            },
+            {
+                "kind": "edge",
+                "type": "triggers",
+                "src": "Work becomes busy.",
+                "dst": "Skips lunch.",
+                "statement": "Busy work leads to skipped lunch.",
+                "quotes": [],
+            },
+        ]
+
+    with caplog.at_level("INFO", logger="therapy.knowledge.distill"):
+        result = _run(
+            distill.distill_session(
+                model,
+                _turns(),
+                "s1",
+                extractor=extractor,
+                extractor_version="partial-v1",
+            )
+        )
+
+    assert sorted(node["statement"] for node in model.nodes()) == [
+        "Skips lunch.",
+        "Work becomes busy.",
+    ]
+    assert len(result.promoted_edges) == 1
+    assert model.pending_observations("s1") == []
+    assert _dropped(metric_calls) == {("node", "quote_not_verbatim"): 1}
+    assert [
+        attrs["outcome"]
+        for name, _, attrs in metric_calls
+        if name == "therapy_distillation_attempts_total"
+    ] == ["success"]
+    logged = " ".join(record.getMessage() for record in caplog.records)
+    assert "quote_not_verbatim" in logged
+    assert paraphrase not in logged
+    assert "Skips lunch" not in logged
+
+
+def test_an_edge_goes_with_a_dropped_or_missing_endpoint(
+    tmp_path: Path, metric_calls: list[MetricCall]
+) -> None:
+    model = UserModel(tmp_path)
 
     async def extractor(
         _transcript: str, _observations: list[str]
@@ -345,12 +430,114 @@ def test_unresolved_edge_rolls_back_nodes_evidence_and_inbox(tmp_path: Path) -> 
                 "kind": "node",
                 "type": "pattern",
                 "statement": "Skips lunch.",
+                "quotes": ["pulo o almoço"],
+            },
+            {"kind": "node", "type": "bogus", "statement": "Work is busy."},
+            {
+                "kind": "edge",
+                "type": "triggers",
+                "src": "Work is busy.",
+                "dst": "Skips lunch.",
+                "statement": "Busy work leads to skipped lunch.",
+            },
+            {
+                "kind": "edge",
+                "type": "triggers",
+                "src": "Skips lunch.",
+                "dst": None,
+                "statement": "Skipped lunch leads somewhere.",
             },
             {
                 "kind": "edge",
                 "type": "triggers",
                 "src": "Unknown endpoint",
                 "dst": "Skips lunch.",
+                "statement": "Something leads to skipped lunch.",
+            },
+            {
+                "kind": "edge",
+                "type": "trigger",
+                "src": "Skips lunch.",
+                "dst": "Skips lunch.",
+                "statement": "Not a registered edge type.",
+            },
+        ]
+
+    result = _run(
+        distill.distill_session(
+            model, _turns(), "s1", extractor=extractor, extractor_version="edges-v1"
+        )
+    )
+
+    assert [node["statement"] for node in model.nodes()] == ["Skips lunch."]
+    assert result.promoted_edges == []
+    assert model.edges() == []
+    assert _dropped(metric_calls) == {
+        ("node", "unknown_type"): 1,
+        ("edge", "endpoint_dropped"): 1,
+        ("edge", "endpoint_missing"): 1,
+        ("edge", "endpoint_unresolved"): 1,
+        ("edge", "unknown_type"): 1,
+    }
+
+
+def test_an_all_bad_batch_still_retries_and_consumes_nothing(
+    tmp_path: Path, metric_calls: list[MetricCall]
+) -> None:
+    model = UserModel(tmp_path)
+    inbox_id = model.add_observation("keep me", session_id="s1")
+    attempts = 0
+
+    async def invalid(
+        _transcript: str, _observations: list[str]
+    ) -> list[distill.RawCandidate]:
+        nonlocal attempts
+        attempts += 1
+        return [
+            {"kind": "node", "type": "bogus", "statement": "No."},
+            {
+                "kind": "edge",
+                "type": "triggers",
+                "src": "No.",
+                "dst": "Skips lunch.",
+                "statement": "No leads to skipped lunch.",
+            },
+        ]
+
+    with pytest.raises(distill.CandidateValidationError):
+        _run(
+            distill.distill_session(
+                model, _turns(), "s1", extractor=invalid, extractor_version="bad-v1"
+            )
+        )
+
+    assert attempts == distill.MAX_EXTRACTION_ATTEMPTS
+    assert model.nodes() == []
+    assert [row["id"] for row in model.pending_observations("s1")] == [inbox_id]
+    assert [
+        attrs["outcome"]
+        for name, _, attrs in metric_calls
+        if name == "therapy_distillation_attempts_total"
+    ] == ["invalid"] * distill.MAX_EXTRACTION_ATTEMPTS
+    assert _dropped(metric_calls) == {
+        ("node", "unknown_type"): distill.MAX_EXTRACTION_ATTEMPTS,
+        ("edge", "endpoint_dropped"): distill.MAX_EXTRACTION_ATTEMPTS,
+    }
+
+
+def test_unresolved_edge_rolls_back_nodes_evidence_and_inbox(tmp_path: Path) -> None:
+    model = UserModel(tmp_path)
+    inbox_id = model.add_observation("edge observation", session_id="s1")
+
+    async def extractor(
+        _transcript: str, _observations: list[str]
+    ) -> list[distill.RawCandidate]:
+        return [
+            {
+                "kind": "edge",
+                "type": "triggers",
+                "src": "Unknown endpoint",
+                "dst": "Another unknown endpoint",
                 "statement": "Pressure triggers skipped lunch.",
             },
         ]
@@ -443,7 +630,9 @@ def test_judgment_is_separate_and_negative_snapshot_is_not_reasked(
     model = UserModel(tmp_path)
     node_id: int | None = None
     for session_id in ("s1", "s1", "s2"):
-        node_id = model.upsert_node("pattern", "Checks email early.", session_id=session_id)
+        node_id = model.upsert_node(
+            "pattern", "Checks email early.", session_id=session_id
+        )
     assert node_id is not None
     judgments = 0
 
@@ -559,8 +748,7 @@ def test_distillation_candidate_dispositions_are_bounded_and_content_free(
         "deferred",
     }
     assert all(
-        attrs["disposition"]
-        in {"candidate", "promoted", "proposed", "deferred"}
+        attrs["disposition"] in {"candidate", "promoted", "proposed", "deferred"}
         for attrs in dispositions
     )
     assert "private mail" not in json.dumps(metric_calls).casefold()

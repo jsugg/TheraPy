@@ -1,4 +1,4 @@
-"""Snapshot Pipecat's installed tracing/metrics surface (plan O0.1 item 4).
+"""Snapshot Pipecat's installed tracing/metrics surface.
 
 Runs inside the therapy container (the only environment with Pipecat
 installed) and prints a sanitized JSON snapshot of:
@@ -11,7 +11,7 @@ installed) and prints a sanitized JSON snapshot of:
 - the `PipelineWorker`/`PipelineParams` telemetry-relevant signature.
 
 The output is committed as
-`tests/fixtures/observability/pipecat/snapshot-<version>.json` and diffed by
+`tests/data/observability/pipecat/snapshot-<version>.json` and diffed by
 tests so an upgrade that changes emitted telemetry fails loudly instead of
 silently leaking new content attributes.
 

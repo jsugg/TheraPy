@@ -1,6 +1,6 @@
-"""Component health snapshots and the readiness model (plan §3, O3.1).
+"""Component health snapshots and the readiness model.
 
-Framework-free registry. `/ready` (O3.1) renders `snapshot()` as enums only
+Framework-free registry. `/ready` renders `snapshot()` as enums only
 — no paths, no errors, no IDs. Liveness (`/health`) never consults this.
 """
 

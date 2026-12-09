@@ -1,0 +1,88 @@
+# Build context for the therapy image. The Dockerfile does `COPY . .`, so
+# everything not excluded here is both shipped in the image and re-uploaded to
+# the daemon on every build. Before this file the context was 6.0 GB, of which
+# 5.9 GB was scratch state.
+#
+# Load-bearing exclusion, not tidying: the host `.venv` is a macOS x86_64
+# environment and `COPY . .` used to land it directly on top of the Linux
+# `/app/.venv` that the preceding `uv sync` had just built, leaving the next
+# `uv sync` to repair the damage. Keep `.venv` excluded.
+#
+# What the build genuinely needs, and why nothing below may exclude it:
+#   pyproject.toml, uv.lock  - resolution
+#   README.md                - `readme = "README.md"`; hatchling errors without it
+#   LICENSE                  - `license-files = ["LICENSE"]`, same
+#   src/                     - `packages = ["src/therapy"]`
+#   tests/, scripts/         - pyright `include`; scripts/watchdog.py is the CMD
+#   typings/                 - pyright `stubPath`
+#   deploy/                  - asserted against by the observability tests
+
+# --- Python build/run droppings ---
+**/__pycache__/
+**/*.py[cod]
+**/*.egg-info/
+**/.pytest_cache/
+**/.ruff_cache/
+**/.mypy_cache/
+**/.pyright_cache/
+.venv/
+**/.ipynb_checkpoints/
+
+# --- Coverage ---
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# --- Secrets. compose reads `.env` from the HOST via env_file at container
+# start, so excluding it here removes it from the image without affecting the
+# runtime. `.env.example` stays: it is documentation and is asserted against.
+.env
+.env.*
+!.env.example
+
+# --- Scratch, working state and evidence. None of it runs in the container.
+.local/
+.e2e-tmp/
+.serena/
+handoff/
+.agents/
+.claude/
+.githooks/
+
+# --- Personal data. Never in an image.
+data/
+*.db
+*.sqlite3
+data-backup-*.tgz
+
+# --- VCS and CI metadata. `version` is static in pyproject, so no build step
+# reads git history.
+.git/
+.gitignore
+.gitattributes
+.github/
+
+# --- Audio/video is deliberately NOT excluded, at any level. The voice lane
+# needs real recordings (tests/data/audio), and more are expected as the test
+# framework grows. Revisit only with a specific path in hand.
+
+# --- OS / editor cruft ---
+**/.DS_Store
+**/._*
+**/.Spotlight-V100
+**/.Trashes
+**/Thumbs.db
+**/desktop.ini
+.idea/
+.vscode/
+*.swp
+*~
+
+# --- Logs and archives that accumulate at the root. Root-scoped deliberately:
+# Docker's `*` does not cross `/` the way git's does, so these match only the
+# context root and a nested fixture log or archive under tests/ survives.
+/*.log
+/*.tgz
+/*.tar.gz
+/*.zip

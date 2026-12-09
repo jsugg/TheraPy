@@ -30,11 +30,8 @@ early software, built and maintained by one person.
 </p>
 
 <p align="center">
-  <img src="docs/images/hero.webp" width="560" alt="Development preview of TheraPy on two phones. Left: a conversation with Luna, who reflects back that an unanswered email takes energy all day and asks what happens when you think about opening it. Right: Alder, warm and grounded, ready to talk">
+  <img src="docs/images/hero.webp" width="560" alt="TheraPy on two phones. Left: a conversation with Luna, who reflects back that an unanswered email takes energy all day and asks what happens when you think about opening it. Right: Alder, warm and grounded, ready to talk">
 </p>
-
-The image shows a development preview. This version offers Rowan and Luna;
-the interface and companion choices differ from the preview.
 
 ## How it talks with you
 
@@ -44,13 +41,13 @@ the interface and companion choices differ from the preview.
   you first.
 - **It keeps things plain.** It aims for short replies, one question at a
   time, no hidden meanings and no pressure to make small talk.
-- **You pick an avatar.** Choose Rowan or Luna. This changes the portrait
-  and colors; both use the same conversation policy, voices and memory.
+- **You pick who you talk to.** Luna is calm and reflective; Alder is warm
+  and grounded. Each has its own voice, and both share one memory of you.
 - **It doesn't chase you.** No streaks, no guilt nudges. It only reaches out
   if you ask it to.
 - **It can point you to help.** If you mention self-harm or acute crisis,
-  it's designed to stop coaching and show crisis contacts: yours, if you add
-  them during setup, or emergency services.
+  it's designed to stop coaching and show crisis contacts for your country
+  (chosen from your device's timezone, or any you set yourself).
 
 The aim: after a month of regular use, you know at least one true thing about
 yourself that you hadn't noticed before.
@@ -83,15 +80,11 @@ TheraPy is built for one person, running it on a computer they control.
 
 > [!WARNING]
 > **No login.** Anyone who can reach TheraPy can read and listen to everything
-> in it. Docker publishes port 8000 on all host interfaces, so other devices
-> may be able to reach it. Before starting, restrict access to your own
-> devices, or change the app's port mapping in `compose.yaml` to
-> `127.0.0.1:8000:8000` for local access and Tailscale Serve. The optional
-> voice relay publishes port 3478 over UDP and TCP. It uses the public
-> fallback password `therapy-local` unless you set `THERAPY_TURN_PASSWORD`
-> in `.env`; `make up` does not generate one. Never forward ports 8000 or
-> 3478 on your router. See [deployment guidance](docs/deploy.md) for proxy
-> configuration and relay access.
+> in it. The app itself only answers on this computer (port 8000 on
+> `127.0.0.1`). The two voice relays it starts (ports 3478 and 3479) can be
+> reached from other networks, for your phone; `make up` gives them a private
+> password in `.env` the first time it runs. Never forward ports 8000, 3478 or
+> 3479 on your router.
 
 You need:
 
@@ -99,7 +92,8 @@ You need:
   [Docker](https://docs.docker.com/get-docker/) with Compose. On macOS,
   `xcode-select --install` provides `git` and `make`. Windows hasn't been
   tested.
-- A microphone. The browser asks for it even if you only type.
+- A microphone, if you want to talk out loud. Typing works without one, and
+  the browser only asks for microphone access the first time you use voice.
 - About 5 GB of free RAM and 10 GB of disk space.
 - One of:
   - an [Anthropic API key](https://console.anthropic.com/) (paid per use,
@@ -137,48 +131,50 @@ You need:
    - **Ollama:** follow [Keep everything on your
      computer](#keep-everything-on-your-computer), then come back to step 3.
 
-3. Recommended: in `.env`, add the crisis contacts TheraPy shows if you're in
-   crisis. This example adds the US crisis line, 988; use your own:
+3. Optional: by default, TheraPy picks crisis contacts for your country from
+   your device's timezone (no location permission or external lookup), with a
+   fallback to your local emergency number and
+   [findahelpline.com](https://findahelpline.com) if your country isn't in its
+   built-in list. You can change the country later in the app under
+   **More → Crisis resources**.
+
+   To replace those automatic contacts with your own (for example, if your
+   country isn't listed or you want specific local numbers), add them to
+   `.env`:
 
    ```dotenv
    THERAPY_CRISIS_CONTACTS=[{"label":"Crisis line","value":"988"}]
    ```
 
    Add more contacts inside the brackets, separated by commas, up to 20, all on
-   one line. Each contact must contain only `label` and `value`, with non-empty
-   strings of at most 100 and 300 characters respectively. Without valid
-   contacts, the crisis response uses `THERAPY_CRISIS_RESOURCES` if set,
-   otherwise it points to local emergency services, listing 911 / 112 / 190,
-   or a trusted person. It does not choose a number for your location.
-   You'll check the configuration in step 5.
+   one line. Setting this turns off the automatic country-specific contacts.
 
-4. With Docker running, start the app in the background:
+4. With Docker running, start TheraPy in the background:
 
    ```sh
    make up
    ```
 
-   The first start downloads speech and search models and can take several
-   minutes. Run `make status`. It's ready when `therapy` shows
+   The first start downloads about 1 GB of speech and search models and takes
+   a few minutes. Run `make status`. It's ready when `therapy` shows
    `healthy`, and the first reply can take a little longer while models finish
    loading. If it doesn't get there, open **If it doesn't start, or replies
    fail** below.
 
-5. If you added crisis contacts in step 3, open
-   <http://localhost:8000/api/crisis-resources>. It's a short JSON page, and
-   the labels you entered should appear in `contacts`. Malformed settings
-   return HTTP 503 with an error in `detail`; an empty `contacts` list means
-   no structured contacts were loaded. Fix `.env` and run `make up` again
-   after changes. The crisis response retains its fallback even if this
-   configuration check returns an error.
+5. Open <http://localhost:8000>. Type or talk to start; telling it how today
+   went is enough. The browser asks for microphone access the first time you
+   use voice (pressing Talk or turning on hands-free); typing alone never
+   asks. Only what you say aloud is kept as audio, on your computer (see
+   [Your data](#your-data)).
 
-   Then open <http://localhost:8000>. Allow microphone access when the browser
-   asks; TheraPy needs it to connect, even if you only type. Type or talk to
-   start; telling it how today went is enough. Only what you say aloud is kept
-   as audio, on your computer (see [Your data](#your-data)).
+   To check the crisis contacts TheraPy picked for you — or pick another
+   country — open **More → Crisis resources** in the app. If you set custom
+   contacts in `.env` and don't see them there, open
+   <http://localhost:8000/api/crisis-resources> to check for a formatting
+   error, fix `.env` and run `make up` again.
 
-For the phone relay, follow [On your phone](#on-your-phone). For unattended
-operation and reverse proxies, see [deployment guidance](docs/deploy.md).
+For unattended operation and reverse proxies, see
+[deployment guidance](docs/deploy.md).
 
 To stop TheraPy, run `make down`; your data stays. To update it, run
 `git pull`, then `make up`. Other settings are described in
@@ -188,8 +184,9 @@ To stop TheraPy, run `make down`; your data stays. To update it, run
 <summary>If it doesn't start, or replies fail</summary>
 
 - `make logs` shows what the server is doing and why it failed.
-- If replies fail, check `make logs` for provider errors. With Anthropic or
-  OpenRouter, check the API key in `.env` and that the account has credit. With Ollama, check that it's running and the model
+- If every reply is "I lost my words for a moment", TheraPy couldn't get a
+  reply. With Anthropic or OpenRouter, check the API key in `.env` and that
+  the account has credit. With Ollama, check that it's running and the model
   is downloaded. Then run `make up` again.
 - If port 8000 is taken, stop whatever is using it and run `make up` again.
 
@@ -197,7 +194,7 @@ To stop TheraPy, run `make down`; your data stays. To update it, run
 
 ### Keep everything on your computer
 
-With [Ollama](https://ollama.com/), replies are generated on
+With [Ollama](https://ollama.com/) 0.33.2 or later, replies are generated on
 your computer and no conversation text leaves it. Start Ollama (the macOS
 app, or the `ollama` service that the Linux installer sets up), then download
 TheraPy's default local model, `pedrolucas/smollm3:3b-q4_k_m`, a small one
@@ -252,24 +249,6 @@ Phones only allow the microphone and app installs over HTTPS.
 Tailscale gives your computer an HTTPS address that only devices on your
 Tailscale network can reach.
 
-Before connecting from the phone, set a private relay password in `.env`,
-for example the output of `openssl rand -hex 32`:
-
-```dotenv
-THERAPY_TURN_PASSWORD=<your-generated-password>
-```
-
-Keep the default relay username `therapy`, which the Compose service uses.
-Apply the password to the app and start the single TURN relay:
-
-```sh
-make up
-docker compose up -d turn
-```
-
-`make up` starts only the app. Allow the phone to reach port 3478 over UDP
-and TCP through Tailscale, and restrict that port to your own devices.
-
 1. On the computer, run `tailscale up`. In the Tailscale admin console's
    [DNS page](https://console.tailscale.com/admin/dns), turn on MagicDNS and
    HTTPS certificates.
@@ -282,21 +261,20 @@ and TCP through Tailscale, and restrict that port to your own devices.
    ```
 
    `tailscale serve status` shows the address, ending in `.ts.net:8001`.
-   Set `THERAPY_TRUSTED_PROXIES` to the actual app-facing proxy IP as
-   described in [Reverse-proxy deployments](docs/deploy.md#reverse-proxy-deployments),
-   then run `make up` to apply the setting.
-3. On the phone, open that address in Chrome, allow microphone access, and
-   type or talk to start. To add TheraPy to your home screen, open Chrome's menu (⋮) and choose
+3. On the phone, open that address in Chrome and type or talk to start (allow
+   microphone access when Chrome asks the first time you use voice). To add
+   TheraPy to your home screen, open Chrome's menu (⋮) and choose
    **Install app**.
 
 <details>
 <summary>If the phone setup doesn't work</summary>
 
 - **The phone can't connect, or voice doesn't work:** the phone reaches
-  TheraPy through the relay on port 3478 over UDP and TCP. Check that
-  `docker compose ps` shows `turn` running, that the app and relay use the
-  same password, and that the computer's firewall lets the phone reach that
-  port over Tailscale. See the [relay check](docs/deploy.md#phone-voice-relay).
+  TheraPy through the relays on ports 3478 and 3479 (UDP and TCP), which
+  `make up` starts. Check that `docker compose ps` shows `turn` and `turn2`
+  running (direct `docker compose` commands need `make up` to have run once),
+  and that the
+  computer's firewall lets the phone reach those ports over Tailscale.
 - **Chrome doesn't offer to install:** after you uninstall the app, Chrome
   stops prompting for a while; use **Install app** in its menu. If the menu
   doesn't have it either, use TheraPy in a Chrome tab; it works the same.
