@@ -260,6 +260,9 @@ HTTP_ROUTE_MANIFEST: tuple[RoutePolicy, ...] = (
     RoutePolicy("POST", "/api/sessions/{session_id}/finalize", "finalize_session"),
     RoutePolicy("POST", "/api/sessions/{session_id}/voice-retry", "retry_voice_intake"),
     RoutePolicy(
+        "POST", "/api/sessions/{session_id}/voice-turns/{turn_id}", "deliver_voice_turn"
+    ),
+    RoutePolicy(
         "DELETE", "/api/sessions/{session_id}", "delete_session", mutation_audit=True
     ),
     RoutePolicy("GET", "/api/graph", "graph"),
