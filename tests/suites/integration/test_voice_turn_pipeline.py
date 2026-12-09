@@ -11851,7 +11851,20 @@ def _recorded_user_transcripts() -> list[object]:
     ]
 
 
+@pytest.fixture
+def own_embedding_workers(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Recall workers the real pipeline starts end with the test that started them."""
+    from therapy.knowledge import embeddings
+
+    workers: dict[Path, embeddings._EmbeddingWorker] = {}  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(embeddings, "_workers", workers)
+    yield
+    for worker in workers.values():
+        worker.close()
+
+
 @pytest.mark.usefixtures("fixed_session_artifacts")
+@pytest.mark.usefixtures("own_embedding_workers")
 def test_a_spoken_turn_becomes_the_words_that_were_spoken(
     monkeypatch: pytest.MonkeyPatch, data_dir: Path
 ) -> None:
