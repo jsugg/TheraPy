@@ -1172,9 +1172,11 @@ def test_utterances_sent_together_are_presented_before_the_reply_that_raced_them
         "assistant",
         "assistant",
     ]
-    assert transcript == sorted(
-        causal, key=lambda turn: SENT_ORDER.index(str(turn["text"]))
-    )
+    assert [turn["presentation_seq"] for turn in transcript] == [1, 2, 3, 4]
+    assert [
+        {key: value for key, value in turn.items() if key != "presentation_seq"}
+        for turn in transcript
+    ] == sorted(causal, key=lambda turn: SENT_ORDER.index(str(turn["text"])))
 
 
 def test_a_retried_utterance_keeps_its_place_in_the_conversation(
