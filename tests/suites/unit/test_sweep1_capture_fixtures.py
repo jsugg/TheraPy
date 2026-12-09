@@ -130,7 +130,9 @@ Object.assign(globalThis, {
     addEventListener: (name, callback) => handlers.set(name, callback),
   },
 });
-Object.defineProperty(globalThis, "navigator", {value: {mediaDevices: {}}});
+Object.defineProperty(globalThis, "navigator", {
+  value: {mediaDevices: {}, userAgent: "Mozilla/5.0 Chrome/138.0.0.0"},
+});
 eval(fs.readFileSync(0, "utf8"));
 (async () => {
   const pending = Symbol("still waiting");

@@ -48,6 +48,7 @@ globalThis.RTCPeerConnection = class {};
 globalThis.MutationObserver = class { observe() {} };
 globalThis.PointerEvent = class {};
 globalThis.requestAnimationFrame = () => {};
+globalThis.startVoiceInput = async () => {};
 Object.defineProperty(globalThis, "navigator", {value: {mediaDevices: {}}});
 const events = [];
 globalThis.Worker = class extends EventTarget {
@@ -346,6 +347,7 @@ globalThis.telemetry = { flush: () => {} };
 globalThis.pendingDurableAudioTurns = new Map();
 globalThis.ensureUnsentAudioTurnDraftBubbles = () => {};
 globalThis.hiddenPageDisconnect = null;
+globalThis.conversationInterruptedByHide = false;
 globalThis.prepareStandbyCaptureGraph = () => Promise.resolve();
 globalThis.peerConnectionId = null;
 globalThis.connectionAttempt = null;

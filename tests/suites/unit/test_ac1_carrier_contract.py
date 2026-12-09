@@ -346,7 +346,7 @@ def test_a_press_before_the_microphone_stays_a_late_source_draft() -> None:
     exercise = _function_source("_exercise_press_before_the_microphone")
 
     assert "_exercise_press_before_the_microphone(" in node
-    assert "__ac1Start({ pressAfterAttach: false })" in exercise
+    assert "__ac1Start({pressAfterAttach: false, delayMs})" in exercise
     assert "press_at < attached_at" in exercise
     assert "__ac1ReleaseOffers()" in exercise
     assert '("draft", "late_source")' in exercise

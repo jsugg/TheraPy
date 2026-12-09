@@ -181,7 +181,7 @@ def test_turn_healthchecks_allocate_with_the_relay_password(repo_root: Path) -> 
     for name in relays:
         assert "THERAPY_TURN_PASSWORD" in str(services[name]["healthcheck"]["test"])
         assert services[name].get("environment", {}).get("THERAPY_TURN_PASSWORD") == (
-            "${THERAPY_TURN_PASSWORD:-therapy-local}"
+            "${THERAPY_TURN_PASSWORD:?set THERAPY_TURN_PASSWORD (run make up once)}"
         ), name
 
 

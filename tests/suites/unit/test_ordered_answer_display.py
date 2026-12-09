@@ -140,7 +140,9 @@ def test_new_peer_can_replay_a_delivered_answer_once(
         assert resumed.sent == []
         await resumed.send(voiced, replay=True)
         await resumed.send(voiced, replay=True)
-        assert resumed.sent == [{**voiced, "owner_generation": resumed.generation}]
+        assert resumed.sent == [
+            {**voiced, "owner_generation": resumed.generation, "presentation_seq": 2}
+        ]
 
     asyncio.run(scenario())
 
