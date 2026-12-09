@@ -143,6 +143,8 @@ class DialogueContext(LLMContext):
                 break
             if _is_dialogue(item):
                 previous_dialogue = index
+        else:
+            messages.append(message)
         self._rows[row] = message
         return True
 
