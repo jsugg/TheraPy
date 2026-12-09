@@ -122,6 +122,30 @@ class DialogueContext(LLMContext):
                 return True
         return False
 
+    def install_words_before(
+        self, anchor: int, row: int, role: str, words: str
+    ) -> bool:
+        """Install a row ahead of `anchor` and the notes leading to it, by position."""
+        target = self._rows.get(anchor)
+        if target is None:
+            return self.install_words(row, role, words)
+        if row in self._rows:
+            return False
+        message = cast(LLMContextMessage, {"role": role, "content": words})
+        messages = self.get_messages()
+        previous_dialogue: int | None = None
+        for index, item in enumerate(messages):
+            if item is target:
+                messages.insert(
+                    index if previous_dialogue is None else previous_dialogue + 1,
+                    message,
+                )
+                break
+            if _is_dialogue(item):
+                previous_dialogue = index
+        self._rows[row] = message
+        return True
+
     def install(self, row: int, message: LLMContextMessage) -> bool:
         """Insert a durable message in session order, leaving existing notes in place."""
         if row in self._rows:

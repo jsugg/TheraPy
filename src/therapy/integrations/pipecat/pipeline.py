@@ -6375,6 +6375,8 @@ class UserTurnAssembler(FrameProcessor):
         #: One boundary at a time: an interruption cuts a boundary's frame off while
         #: its shielded work runs on, and the next boundary waits for it.
         self._boundaries = asyncio.Lock()
+        #: This boundary's drained turns already answered by their deadline note.
+        self._answered_by_their_notes: set[str] = set()
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
@@ -6391,6 +6393,10 @@ class UserTurnAssembler(FrameProcessor):
                 await self._flush([], None)
             self._buffer.clear()
         await self.push_frame(frame, direction)
+
+    def answered_by_their_notes(self, turn_ids: Iterable[str]) -> None:
+        """Record drained turns of the current boundary that their deadline note answered."""
+        self._answered_by_their_notes.update(turn_ids)
 
     async def _request_at_the_boundary(
         self, frame: LLMContextFrame, direction: FrameDirection
@@ -6413,6 +6419,7 @@ class UserTurnAssembler(FrameProcessor):
             shared = frame.context
             projected = DialogueContext(shared)
             committed: list[tuple[str | None, str | None, PersistedVoiceTurn]] = []
+            self._answered_by_their_notes.clear()
             generation = await self._flush(
                 drained, _reply_generation(frame), typed_row,
                 recovery=frame.recording if isinstance(frame, _RejectedTurnContextFrame) else None,
@@ -6420,13 +6427,24 @@ class UserTurnAssembler(FrameProcessor):
                 committed=committed,
             )
             through = typed_row
-            for _, _, turn in committed:
+            for client_turn_id, _, turn in committed:
                 assert turn.text is not None
                 if isinstance(shared, DialogueContext):
                     shared.install_words(turn.id, "user", turn.text)
                 else:
                     shared.add_message({"role": "user", "content": turn.text})
-                projected.install_words(turn.id, "user", turn.text)
+                if (
+                    typed_row is not None
+                    and turn.id > typed_row
+                    and client_turn_id in self._answered_by_their_notes
+                ):
+                    # Recognized after the typed turn was stored but already answered
+                    # by its note: the typed turn stays the one this request answers.
+                    projected.install_words_before(
+                        typed_row, turn.id, "user", turn.text
+                    )
+                else:
+                    projected.install_words(turn.id, "user", turn.text)
                 through = turn.id if through is None else max(through, turn.id)
             if generation is _NoRequest.WITHDRAWN or (speech and through is None):
                 return
@@ -15109,6 +15127,7 @@ async def run_bot(
                 if noted
                 else frozenset[str]()
             )
+            user_turn_assembler.answered_by_their_notes(answered)
             claims = [
                 (turn_id, claim)
                 for turn_id in client_turn_ids
