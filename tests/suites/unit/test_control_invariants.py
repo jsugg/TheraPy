@@ -19,6 +19,7 @@ from tests.suites.unit.test_restore_recovery_contract import (
     isolated_operations as isolated_operations,
 )
 from tests.suites.unit.test_restore_recovery_contract import served as served
+from tests.utils.historical_source import historical_text
 from therapy import data_operations as m
 from therapy.voice.workers.boot_record import DataDirOwnership
 
@@ -674,12 +675,11 @@ def test_a5_checking_record_cannot_extend_to_31_seconds(store: m.DataOperations,
 
 @pytest.mark.parametrize("pin", ["c9c6350e", "d283ae69"])
 def test_b_unshipped_formats_are_refused_without_reenrollment(tmp_path: Path, ownership: DataDirOwnership, monkeypatch: pytest.MonkeyPatch, pin: str) -> None:
-    import subprocess
     import sys
     from types import ModuleType
     namespace=ModuleType("isolated_unshipped_prototype")
     monkeypatch.setitem(sys.modules,namespace.__name__,namespace)
-    source=subprocess.check_output(["git","show",f"{pin}:src/therapy/data_operations.py"],text=True)
+    source=historical_text(f"{pin}:src/therapy/data_operations.py")
     exec(compile(source,f"{pin}:data_operations.py","exec"),namespace.__dict__)
     old=namespace.DataOperations(tmp_path)
     state=old.initialize(ownership,boot_id=BOOT)

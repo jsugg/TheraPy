@@ -11,7 +11,6 @@ import shutil
 import signal
 import sqlite3
 import stat
-import subprocess
 from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager
 from dataclasses import replace
@@ -25,6 +24,7 @@ from uuid import UUID, uuid4, uuid5
 
 import pytest
 
+from tests.utils.historical_source import historical_text
 from therapy import control_format
 from therapy import data_operations as ops
 from therapy.data import DataSovereignty
@@ -621,7 +621,7 @@ def test_publication_busy_refusal_keeps_source_and_candidate_inactive(tmp_path: 
 
 
 def legacy_publish(root: Path, pin: str) -> bytes:
-    source = subprocess.check_output(["git", "show", f"{pin}:src/therapy/data.py"], text=True)
+    source = historical_text(f"{pin}:src/therapy/data.py")
     tree = ast.parse(source)
     model = next(item for item in tree.body if isinstance(item, ast.ClassDef) and item.name == "_EraseIntent")
     store = next(item for item in tree.body if isinstance(item, ast.ClassDef) and item.name == "DataSovereignty")

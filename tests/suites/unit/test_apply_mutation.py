@@ -26,6 +26,7 @@ from tests.suites.e2e import (
     test_the_gap_between_the_answer_and_a_connected_peer_is_accounted_for as ac17,
 )
 from tests.utils.evidence_clock import ClockOffset
+from tests.utils.historical_source import historical_source
 
 REPO = Path(__file__).resolve().parents[3]
 TOOL = REPO / "tests/scripts/apply_mutation.py"
@@ -65,10 +66,7 @@ def run(repo: Path, state: Path, *args: str) -> subprocess.CompletedProcess[str]
 
 
 def pinned_bytes(file: str, base: str) -> bytes:
-    return subprocess.check_output(
-        ["git", "show", f"{base}:{file}"],
-        cwd=REPO,
-    )
+    return historical_source(f"{base}:{file}")
 
 
 def copy_target(repo: Path, mutation: tool.Mutation) -> tuple[Path, bytes]:

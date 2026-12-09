@@ -1,0 +1,1384 @@
+"""One-command export, validated restore, and complete Phase 4 data erasure."""
+
+from __future__ import annotations
+
+import base64
+import errno
+import json
+import logging
+import os
+import shutil
+import sqlite3
+import time
+import wave
+from collections.abc import Generator, Mapping
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime
+from io import BytesIO
+from pathlib import Path
+from typing import Final, Literal, cast
+from uuid import uuid4
+
+from therapy import database, erase_fence, erase_record
+from therapy.database import (
+    LEGACY_DATABASE_NAME,
+    open_database_path,
+    owner_key_directory,
+)
+from therapy.dialogue.outreach import ProactivityService
+from therapy.knowledge import outreach_quotes
+from therapy.knowledge.research import ResearchKB
+from therapy.knowledge.schema import SCHEMA_VERSION, migrate_database
+from therapy.knowledge.user_model import UserModel
+from therapy.memory import MemoryStore
+from therapy.memory.held_turn_dumps import (
+    DUMP_DIR_ENV,
+    remove_unattributed_held_turn_dumps,
+)
+
+EXPORT_FORMAT: Final = "therapy-owner-data"
+EXPORT_VERSION: Final = 4
+MAX_RESTORE_BYTES: Final = 512 * 1024 * 1024
+_ERASE_CHECKPOINT_TRIES: Final = 5
+_ERASE_CHECKPOINT_WAIT_MS: Final = 1000
+
+
+class DataPartialErase(RuntimeError):
+    """The recorded erase needs another cleanup attempt."""
+
+    cleanup: dict[str, str | None] | None = None
+
+@dataclass(frozen=True)
+class _EraseIntent:
+    scope: Literal["all", "session", "node", "edge", "restore"]
+    session_id: str | None = None
+    remove_derived: bool = False
+    client_turn_ids: tuple[str, ...] = ()
+    claim_id: int | None = None
+    journal: str | None = None
+    dump_directory: str | None = None
+    journal_since: str | None = None
+    operation_id: str = field(default_factory=lambda: uuid4().hex)
+    database_done: bool = False
+    journal_done: bool = False
+    media_paths: tuple[str, ...] = ()
+    error_path: str | None = None
+    error_reason: str | None = None
+
+
+_V1_TABLES: Final[tuple[str, ...]] = (
+    "sessions",
+    "turns",
+    "nodes",
+    "edges",
+    "claim_evidence",
+    "lifecycle_events",
+    "node_aliases",
+    "observation_inbox",
+    "distillation_runs",
+    "boundaries",
+    "tombstones",
+    "privacy_purge_events",
+    "pending_insights",
+    "insight_history",
+    "semantic_embeddings",
+    "proactivity_settings",
+    "proactivity_jobs",
+    "push_subscriptions",
+    "in_app_messages",
+    "digests",
+    "research_documents",
+    "research_blocks",
+    "research_index",
+)
+_OUTBOX_ARCHIVE_TABLES: Final = (*_V1_TABLES, "answer_display_outbox")
+_V2_TABLES: Final = (*_OUTBOX_ARCHIVE_TABLES, "voice_intake", "voice_reply_publication")
+_V3_TABLES: Final = (*_V2_TABLES, "outreach_topic_suppressions")
+TABLES: Final = (*_V3_TABLES, "outreach_quotes")
+#: Protective settings: a restore adds the archive's rows to the current ones
+#: and never clears them, so it cannot silently un-mute a topic. Archives older
+#: than version 3 do not carry them.
+_MERGED_ON_RESTORE: Final = frozenset({"outreach_topic_suppressions"})
+
+#: Derived columns and fences, rather than records of the owner's data: never
+#: exported, so an older build still takes a newer snapshot, and refused on
+#: restore, except for the discarded format-v1 membership field below. A default lease is
+#: safe there: restore runs frozen with no live or finalizing session (LD13,
+#: LD19), so no finalizer holds a lease read from a replaced row, and the next
+#: commit mints one past it (`lease_clock` is not owner data and survives).
+_INTERNAL_COLUMNS: Final[Mapping[str, frozenset[str]]] = {
+    "answer_display_outbox": frozenset({"token", "publisher_owner", "publisher_expires"}),
+    "voice_intake": frozenset({"claim_token", "claim_expires_at", "recovery_fenced_headless_token"}),
+    "sessions": frozenset({"lease_g", "resume_eligible"}),
+    "turns": frozenset({"reconnect_attempt_token", "reconnect_attempt_expires"}),
+}
+_PRIVATE_FILES: Final = {"tombstone.key", "vapid-private.pem"}
+_PRIVATE_PREFIXES: Final = ("audio/", "research/sources/")
+
+type SovereigntyOperation = Literal["export", "restore", "delete"]
+type SovereigntyOutcome = Literal["success", "error", "timeout", "rejected"]
+type SnapshotRejectionCategory = Literal["format", "schema", "table", "file"]
+
+EXPORT_STAGES: Final = frozenset({"tables", "files", "json"})
+RESTORE_STAGES: Final = frozenset(
+    {
+        "validate",
+        "stage_files",
+        "database_clear",
+        "activate",
+        "refresh_keys",
+        "cleanup_staged_files",
+        *(f"table_{table}" for table in TABLES),
+    }
+)
+DELETE_STAGES: Final = frozenset(
+    {
+        "proactivity",
+        "research",
+        "model",
+        "sessions_audio",
+        "private_files_backups",
+        "wal_checkpoint",
+        "vacuum",
+    }
+)
+SOVEREIGNTY_STAGES: Final[dict[SovereigntyOperation, frozenset[str]]] = {
+    "export": EXPORT_STAGES,
+    "restore": RESTORE_STAGES,
+    "delete": DELETE_STAGES,
+}
+
+
+class _SnapshotRejection(ValueError):
+    """Validated owner-snapshot rejection with a finite broad category."""
+
+    def __init__(self, category: SnapshotRejectionCategory, message: str) -> None:
+        super().__init__(message)
+        self.category = category
+
+
+@contextmanager
+def _sovereignty_stage(
+    operation: SovereigntyOperation, stage: str
+) -> Generator[object | None, None, None]:
+    """Trace and count one registered sovereignty stage without content labels."""
+    if stage not in SOVEREIGNTY_STAGES[operation]:
+        raise ValueError("unregistered sovereignty stage")
+
+    from therapy.observability.logging import emit_event
+    from therapy.observability.telemetry import broad_span, record_metric
+
+    outcome: SovereigntyOutcome = "success"
+    with broad_span(
+        f"sovereignty.{operation}.{stage}",
+        component="sovereignty",
+        operation=operation,
+    ) as span:
+        try:
+            yield span
+        except _SnapshotRejection as exc:
+            outcome = "rejected"
+            setter = getattr(span, "set_attribute", None)
+            if callable(setter):
+                setter("rejection.category", exc.category)
+            emit_event(
+                "sovereignty.restore_rejected",
+                severity=logging.WARNING,
+                component="sovereignty",
+                operation="restore",
+                outcome=exc.category,
+            )
+            raise
+        except TimeoutError:
+            outcome = "timeout"
+            raise
+        except Exception:
+            outcome = "error"
+            raise
+        finally:
+            record_metric(
+                "therapy_sovereignty_stages_total",
+                1,
+                {"operation": operation, "stage": stage, "outcome": outcome},
+            )
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="microseconds")
+
+
+def _encode(value: object) -> object:
+    if isinstance(value, bytes):
+        return {"$base64": base64.b64encode(value).decode("ascii")}
+    if value is None or isinstance(value, (str, int, float)):
+        return value
+    raise TypeError(f"Unsupported SQLite value: {type(value).__name__}")
+
+
+def _decode(value: object) -> object:
+    if isinstance(value, dict):
+        raw_value = cast(dict[object, object], value)
+        if set(raw_value) != {"$base64"}:
+            raise ValueError("snapshot row contains unsupported value")
+        payload = raw_value["$base64"]
+        if not isinstance(payload, str):
+            raise ValueError("invalid base64 database value")
+        try:
+            return base64.b64decode(payload, validate=True)
+        except ValueError as exc:
+            raise ValueError("invalid base64 database value") from exc
+    if (
+        value is None
+        or isinstance(value, (str, int, float))
+        and not isinstance(value, bool)
+    ):
+        return value
+    raise ValueError("snapshot row contains unsupported value")
+
+
+def _allowed_file(relative: str) -> bool:
+    return relative in _PRIVATE_FILES or relative.startswith(_PRIVATE_PREFIXES)
+
+
+def _media_references(
+    tables: Mapping[str, list[dict[str, object]]],
+) -> Generator[tuple[str, dict[str, object]], None, None]:
+    for table, column, prefix in (
+        ("turns", "audio_path", "audio/"),
+        ("research_documents", "artifact_path", "research/sources/"),
+    ):
+        for row in tables[table]:
+            relative = row.get(column)
+            if relative is None:
+                continue
+            if (
+                not isinstance(relative, str)
+                or not relative.startswith(prefix)
+                or ".." in Path(relative).parts
+                or (
+                    column == "audio_path"
+                    and (
+                        len(Path(relative).parts) < 3
+                        or Path(relative).parts[1] != row.get("session_id")
+                    )
+                )
+            ):
+                raise _SnapshotRejection("file", "snapshot contains an invalid media reference")
+            yield relative, row
+
+
+def _validate_owner_keys(payloads: Mapping[str, bytes]) -> None:
+    tombstone = payloads.get("tombstone.key")
+    if tombstone is not None and len(tombstone) != 32:
+        raise _SnapshotRejection("file", "snapshot contains an invalid tombstone key")
+    vapid = payloads.get("vapid-private.pem")
+    if vapid is not None:
+        from cryptography.exceptions import UnsupportedAlgorithm
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        try:
+            private = serialization.load_pem_private_key(vapid, password=None)
+        except (TypeError, UnsupportedAlgorithm, ValueError) as exc:
+            raise _SnapshotRejection("file", "snapshot contains an invalid VAPID key") from exc
+        if not isinstance(private, ec.EllipticCurvePrivateKey) or not isinstance(private.curve, ec.SECP256R1):
+            raise _SnapshotRejection("file", "snapshot contains an invalid VAPID key")
+
+
+def _validate_wav(payload: bytes) -> None:
+    try:
+        with wave.open(BytesIO(payload), "rb") as audio:
+            frame_bytes = audio.getsampwidth() * audio.getnchannels()
+            remaining = audio.getnframes()
+            while remaining:
+                count = min(remaining, 65_536)
+                if len(audio.readframes(count)) != count * frame_bytes:
+                    raise wave.Error("truncated audio frames")
+                remaining -= count
+    except (EOFError, wave.Error) as exc:
+        raise _SnapshotRejection("file", "snapshot contains an invalid WAV") from exc
+
+
+def _write_restore_file(destination: Path, payload: bytes, staged: list[Path]) -> None:
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    staged.append(destination)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _sqlite_row(row: sqlite3.Row) -> dict[str, object]:
+    """Convert one SQLite row after validating its runtime key contract."""
+    raw = cast(dict[object, object], dict(row))
+    if not all(isinstance(key, str) for key in raw):
+        raise TypeError("SQLite row contains a non-string column name")
+    return cast(dict[str, object], raw)
+
+
+def _normalize_v1_reconnect_history(turns: list[dict[str, object]]) -> None:
+    """Reconstruct compatibility settlements only for archives predating the flag."""
+    flag = "reconnect_history_settled"
+    marked = [row for row in turns if flag in row]
+    if marked:
+        if len(marked) != len(turns) or any(
+            type(row[flag]) is not int or row[flag] not in (0, 1) for row in marked
+        ):
+            raise _SnapshotRejection("table", "snapshot has invalid reconnect settlement flags")
+        return
+
+    last_reply: dict[str, int] = {}
+    answered: set[int] = set()
+    for row in turns:
+        if row.get("role") != "assistant":
+            continue
+        session, turn_id = row.get("session_id"), row.get("id")
+        if isinstance(session, str) and type(turn_id) is int:
+            previous = last_reply.get(session)
+            if previous is None or turn_id > previous:
+                last_reply[session] = turn_id
+        answer_target = row.get("answers_turn_id")
+        if type(answer_target) is int:
+            answered.add(answer_target)
+
+    for row in turns:
+        session, turn_id = row.get("session_id"), row.get("id")
+        if (
+            row.get("role") == "user"
+            and isinstance(session, str)
+            and type(turn_id) is int
+            and session in last_reply
+            and turn_id < last_reply[session]
+            and turn_id not in answered
+            and row.get("covered_by_reply") is None
+            and row.get("reconnect_failure_turn") is None
+        ):
+            row[flag] = 1
+
+
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _safe_session_id(value: object) -> bool:
+    return (
+        isinstance(value, str) and value not in ("", ".", "..")
+        and Path(value).name == value
+    )
+
+
+class DataSovereignty:
+    """Coordinate every personal store without leaking framework concerns inward."""
+
+    def __init__(
+        self,
+        data_dir: Path | None = None,
+        *,
+        store: MemoryStore | None = None,
+        model: UserModel | None = None,
+        research: ResearchKB | None = None,
+        proactivity: ProactivityService | None = None,
+        recover: bool = True,
+    ) -> None:
+        self.data_dir = Path(
+            data_dir or os.getenv("THERAPY_DATA_DIR", str(Path("./data")))
+        )
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        existing = database.database_path(self.data_dir).exists() or (self.data_dir / LEGACY_DATABASE_NAME).exists()
+        self.db_path = open_database_path(self.data_dir)
+        migrate_database(self.db_path)
+        self.store = store or MemoryStore(self.data_dir)
+        self.model = model or UserModel(self.data_dir)
+        self.research = research or ResearchKB(self.data_dir)
+        self.proactivity = proactivity or ProactivityService(
+            self.data_dir, model=self.model
+        )
+        self._prepare_existing_installation(existing)
+        if recover:
+            self.recover_pending_erase()
+            self.recover_orphan_recordings()
+
+    def recover_orphan_recordings(self) -> bool:
+        cleanup = _EraseIntent("restore", database_done=True, journal_done=True)
+        self._write_erase_intent(cleanup)
+        try:
+            self._finish_erase(cleanup)
+        except (DataPartialErase, erase_fence.DataOperationBusy):
+            return False
+        return True
+
+    def _prepare_existing_installation(self, existing: bool) -> None:
+        marker = erase_record.read(self.data_dir).get("erase_upgrade")
+        if isinstance(marker, dict) and marker.get("version") == 1 and marker.get("status") == "complete":
+            return
+        with erase_fence.hold(self.data_dir, exclusive=True, recovery=True):
+            marker = erase_record.read(self.data_dir).get("erase_upgrade")
+            if isinstance(marker, dict) and marker.get("version") == 1 and marker.get("status") == "complete":
+                return
+            if not existing and marker is None:
+                with erase_record.edit(self.data_dir) as state:
+                    state["erase_upgrade"] = {"version": 1, "status": "complete", "counts": {}}
+                return
+            with erase_record.edit(self.data_dir) as state:
+                state["erase_upgrade"] = {"version": 1, "status": "pending"}
+            counts = self._initial_cleanup()
+            with erase_record.edit(self.data_dir) as state:
+                state["erase_upgrade"] = {"version": 1, "status": "complete", "counts": counts}
+            from therapy.observability.logging import emit_event
+
+            for operation, count in counts.items():
+                emit_event("data.initial_cleanup", component="sovereignty", operation=operation,
+                           outcome="success", count=count)
+
+    def _initial_cleanup(self) -> dict[str, int]:
+        from therapy.observability.journal import JournalStore
+
+        counts = {}
+        with self._connect() as connection, connection:
+            for table, index in (("turns", "turn_search"), ("sessions", "session_search")):
+                connection.execute(f"INSERT INTO {index}({index}) VALUES('rebuild')")
+                counts[f"{table}_indexed"] = int(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+        known = {*erase_record.journals(self.data_dir), self.data_dir / "interaction-journal.sqlite3"}
+        journals = {*known, Path(self._journal_for_erase())}
+        counts["journal_payloads_cleared"] = 0
+        for path in sorted(journals):
+            if not path.is_file():
+                continue
+            if not JournalStore.is_journal(path):
+                if path in known:
+                    raise OSError(errno.EINVAL, "known journal format is not recognized", str(path))
+                continue
+            with closing(JournalStore(path, data_dir=self.data_dir)) as journal:
+                counts["journal_payloads_cleared"] += sum(
+                    not loaded["interaction"]["payload_erased"]
+                    for key in journal.iter_interaction_ids() if (loaded := journal.load(key)) is not None
+                )
+                if not journal.erase_interactions(None, preserve_rows=True):
+                    raise DataPartialErase("initial journal checkpoint is pending")
+        with self._connect() as connection:
+            kept = tuple(str(row[0]) for row in connection.execute(
+                "SELECT t.client_turn_id FROM turns t JOIN sessions s ON s.id=t.session_id "
+                "UNION SELECT i.client_turn_id FROM voice_intake i JOIN sessions s ON s.id=i.session_id"
+            ) if row[0])
+        directories = {self.data_dir.resolve()}
+        if configured := self._dump_directory_for_erase():
+            directories.add(Path(configured))
+        counts["diagnostics_removed"] = sum(
+            remove_unattributed_held_turn_dumps(kept, directory=directory) for directory in directories
+        )
+        self._vacuum()
+        self._checkpoint_wal()
+        return counts
+
+    @contextmanager
+    def _connect(self) -> Generator[sqlite3.Connection, None, None]:
+        connection = database.connect(self.db_path, timeout=30.0)
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("PRAGMA busy_timeout=30000")
+            yield connection
+        finally:
+            connection.close()
+
+    @erase_fence.exclusive
+    def export_snapshot(self) -> dict[str, object]:
+        """Return complete inspectable personal rows and owner-owned source/audio files."""
+        with _sovereignty_stage("export", "tables"):
+            with self._connect() as connection:
+                connection.execute("BEGIN")
+                tables = {
+                    table: [
+                        {
+                            key: _encode(value)
+                            for key, value in _sqlite_row(row).items()
+                            if key not in _INTERNAL_COLUMNS.get(table, frozenset())
+                        }
+                        for row in connection.execute(f"SELECT * FROM {table}")
+                    ]
+                    for table in TABLES
+                }
+                key_root = owner_key_directory(self.data_dir, connection)
+                files = self._export_files(tables, key_root)
+        return {
+            "format": EXPORT_FORMAT,
+            "version": EXPORT_VERSION,
+            "knowledge_schema_version": SCHEMA_VERSION,
+            "exported_at": _utc_now(),
+            "tables": tables,
+            "files": files,
+        }
+
+    def _export_files(
+        self, tables: Mapping[str, list[dict[str, object]]], key_root: Path
+    ) -> list[dict[str, object]]:
+        files: list[dict[str, object]] = []
+        with _sovereignty_stage("export", "files"):
+            paths = {
+                relative: self.data_dir / relative
+                for relative, _ in _media_references(tables)
+            }
+            paths.update({name: key_root / name for name in _PRIVATE_FILES})
+            for relative, path in sorted(paths.items()):
+                if relative in _PRIVATE_FILES and not path.exists():
+                    continue
+                if path.resolve() != self.data_dir.resolve() / path.relative_to(self.data_dir):
+                    raise _SnapshotRejection("file", "owner media resolves through a symbolic link")
+                payload = path.read_bytes()
+                files.append(
+                    {
+                        "path": relative,
+                        "size": len(payload),
+                        "content_base64": base64.b64encode(payload).decode("ascii"),
+                    }
+                )
+        return files
+
+    def export_json(self) -> bytes:
+        """Encode a deterministic UTF-8 owner snapshot."""
+        with _sovereignty_stage("export", "json"):
+            return json.dumps(
+                self.export_snapshot(),
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+
+    def _validate_snapshot(
+        self, snapshot: Mapping[str, object]
+    ) -> tuple[dict[str, list[dict[str, object]]], list[tuple[str, bytes]]]:
+        with _sovereignty_stage("restore", "validate"):
+            version = snapshot.get("version")
+            if (
+                snapshot.get("format") != EXPORT_FORMAT
+                or type(version) is not int
+                or version not in (1, 2, 3, EXPORT_VERSION)
+            ):
+                raise _SnapshotRejection(
+                    "format", "unsupported TheraPy export format/version"
+                )
+            if snapshot.get("knowledge_schema_version") != SCHEMA_VERSION:
+                raise _SnapshotRejection(
+                    "schema", "unsupported knowledge schema version"
+                )
+            raw_tables = snapshot.get("tables")
+            if not isinstance(raw_tables, dict):
+                raise _SnapshotRejection(
+                    "table", "snapshot does not contain the complete table set"
+                )
+            raw_table_mapping = cast(dict[object, object], raw_tables)
+            archived_names = set(raw_table_mapping)
+            archive_tables = {
+                1: (set(_V1_TABLES),),
+                2: (set(_OUTBOX_ARCHIVE_TABLES), set(_V2_TABLES)),
+                3: (set(_V3_TABLES),),
+            }.get(version, (set(TABLES),))
+            if archived_names not in archive_tables:
+                raise _SnapshotRejection(
+                    "table", "snapshot does not contain the complete table set"
+                )
+            table_mapping = cast(dict[str, object], raw_table_mapping)
+            with self._connect() as connection:
+                columns = {
+                    table: {
+                        str(_sqlite_row(row)["name"])
+                        for row in connection.execute(f"PRAGMA table_info({table})")
+                    }
+                    - _INTERNAL_COLUMNS.get(table, frozenset())
+                    for table in TABLES
+                }
+            tables: dict[str, list[dict[str, object]]] = {}
+            for table in TABLES:
+                if table not in table_mapping and (
+                    table in _MERGED_ON_RESTORE or table == "outreach_quotes"
+                ):
+                    continue
+                raw_rows = table_mapping.get(table, [])
+                if not isinstance(raw_rows, list):
+                    raise _SnapshotRejection(
+                        "table", f"snapshot table {table} must be a list"
+                    )
+                rows: list[dict[str, object]] = []
+                for raw_row in cast(list[object], raw_rows):
+                    if not isinstance(raw_row, dict):
+                        raise _SnapshotRejection(
+                            "table", f"snapshot table {table} has invalid columns"
+                        )
+                    raw_row_mapping = cast(dict[object, object], raw_row)
+                    if table == "sessions":
+                        membership = raw_row_mapping.get("resume_eligible")
+                        if type(membership) is int and membership in (0, 1):
+                            # A v1 exporter on an upgraded DB can include this; restore rederives it.
+                            raw_row_mapping = {
+                                key: value for key, value in raw_row_mapping.items()
+                                if key != "resume_eligible"
+                            }
+                    if not all(
+                        isinstance(key, str) and key in columns[table]
+                        for key in raw_row_mapping
+                    ):
+                        raise _SnapshotRejection(
+                            "table", f"snapshot table {table} has invalid columns"
+                        )
+                    row_mapping = cast(dict[str, object], raw_row_mapping)
+                    if table == "outreach_topic_suppressions":
+                        topic = row_mapping.get("topic")
+                        created_at = row_mapping.get("created_at")
+                        try:
+                            timestamp = (
+                                datetime.fromisoformat(created_at)
+                                if isinstance(created_at, str)
+                                else None
+                            )
+                        except ValueError:
+                            timestamp = None
+                        if (
+                            set(row_mapping) != {"topic", "created_at"}
+                            or not isinstance(topic, str)
+                            or not topic.strip()
+                            or topic != topic.strip()
+                            or timestamp is None
+                            or timestamp.utcoffset() is None
+                        ):
+                            raise _SnapshotRejection(
+                                "table", "snapshot contains an invalid muted topic row"
+                            )
+                    try:
+                        rows.append(
+                            {key: _decode(value) for key, value in row_mapping.items()}
+                        )
+                    except ValueError as exc:
+                        raise _SnapshotRejection(
+                            "table", "snapshot table contains an invalid value"
+                        ) from exc
+                tables[table] = rows
+            self._validate_outreach_quotes(tables)
+            _normalize_v1_reconnect_history(tables["turns"])
+            for intake in tables["voice_intake"]:
+                if intake.get("state") == "transcribing":
+                    intake["state"] = "pending_transcription"
+                    intake["recovery_phase"] = "placement"
+            raw_files = snapshot.get("files")
+            if not isinstance(raw_files, list):
+                raise _SnapshotRejection("file", "snapshot files must be a list")
+            files: list[tuple[str, bytes]] = []
+            total = 0
+            seen: set[str] = set()
+            for item in cast(list[object], raw_files):
+                if not isinstance(item, dict):
+                    raise _SnapshotRejection(
+                        "file", "snapshot file entry must be an object"
+                    )
+                raw_item = cast(dict[object, object], item)
+                if not all(isinstance(key, str) for key in raw_item):
+                    raise _SnapshotRejection(
+                        "file", "snapshot file entry has invalid fields"
+                    )
+                file_item = cast(dict[str, object], raw_item)
+                relative = file_item.get("path")
+                encoded = file_item.get("content_base64")
+                if (
+                    not isinstance(relative, str)
+                    or relative in seen
+                    or not _allowed_file(relative)
+                    or Path(relative).is_absolute()
+                    or ".." in Path(relative).parts
+                    or not isinstance(encoded, str)
+                ):
+                    raise _SnapshotRejection(
+                        "file", "snapshot contains unsafe file path"
+                    )
+                try:
+                    payload = base64.b64decode(encoded, validate=True)
+                except ValueError as exc:
+                    raise _SnapshotRejection(
+                        "file", "snapshot file is not valid base64"
+                    ) from exc
+                if file_item.get("size") != len(payload):
+                    raise _SnapshotRejection(
+                        "file", "snapshot file size does not match payload"
+                    )
+                total += len(payload)
+                if total > MAX_RESTORE_BYTES:
+                    raise _SnapshotRejection(
+                        "file", "snapshot files exceed restore size limit"
+                    )
+                seen.add(relative)
+                files.append((relative, payload))
+            return tables, files
+
+    @staticmethod
+    def _validate_outreach_quotes(tables: Mapping[str, list[dict[str, object]]]) -> None:
+        rows = tables.get("outreach_quotes")
+        if not rows:
+            return
+        claims = {
+            kind: {row.get("id") for row in tables[table] if type(row.get("id")) is int}
+            for kind, table in (("node", "nodes"), ("edge", "edges"))
+        }
+        parents = {
+            "message_id": {
+                row.get("id") for row in tables["in_app_messages"]
+                if row.get("channel") == "greeting" and isinstance(row.get("id"), str)
+            },
+            "digest_id": {
+                row.get("id") for row in tables["digests"] if isinstance(row.get("id"), str)
+            },
+        }
+        seen: set[tuple[str, str, int]] = set()
+        for row in rows:
+            message = row.get("message_id")
+            digest = row.get("digest_id")
+            field, parent = ("message_id", message) if digest is None else ("digest_id", digest)
+            kind = row.get("claim_kind")
+            claim = row.get("claim_id")
+            position = row.get("position")
+            if (
+                set(row) != {"id", "message_id", "digest_id", "claim_kind", "claim_id", "position", "statement"}
+                or type(row.get("id")) is not int
+                or (message is None) == (digest is None)
+                or not isinstance(parent, str) or parent not in parents[field]
+                or not isinstance(kind, str) or kind not in claims
+                or type(claim) is not int or claim not in claims[kind]
+                or type(position) is not int or position < 0
+                or not isinstance(row.get("statement"), str)
+                or (field, parent, position) in seen
+            ):
+                raise _SnapshotRejection("table", "snapshot contains invalid outreach quote identity")
+            seen.add((field, parent, position))
+
+        legacy: set[object] = set()
+        for digest in tables["digests"]:
+            items = sorted(
+                (row for row in rows if row["digest_id"] == digest["id"]),
+                key=lambda row: cast(int, row["position"]),
+            )
+            if not items:
+                continue
+            complete = (
+                [row["position"] for row in items] == list(range(len(items)))
+                and outreach_quotes.render_digest(str(row["statement"]) for row in items) == digest["content"]
+            )
+            if not complete:
+                legacy.add(digest["id"])
+        rows[:] = [row for row in rows if row["digest_id"] not in legacy]
+
+    def restore_snapshot(self, snapshot: Mapping[str, object]) -> dict[str, int | str]:
+        """Activate the archive, then settle its recorded file retirement."""
+        with erase_fence.hold(self.data_dir, exclusive=True):
+            restored, cleanup = self._restore_snapshot_locked(snapshot)
+        self._finish_erase(cleanup)
+        return restored
+
+    def _restore_snapshot_locked(
+        self, snapshot: Mapping[str, object],
+    ) -> tuple[dict[str, int | str], _EraseIntent]:
+        tables, files = self._validate_snapshot(snapshot)
+        token = uuid4().hex
+        cleanup = _EraseIntent("restore", database_done=True, journal_done=True)
+        self._write_erase_intent(cleanup)
+        staged: list[Path] = []
+        staging_root = self.data_dir / ".owner-keys" / token
+        activation_started = False
+        primary_error: BaseException | None = None
+        try:
+            with _sovereignty_stage("restore", "stage_files"):
+                self._stage_restore_files(tables, files, staging_root, staged)
+            with self._connect() as connection, connection:
+                connection.execute("PRAGMA synchronous=FULL")
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute("PRAGMA defer_foreign_keys=ON")
+                with _sovereignty_stage("restore", "database_clear"):
+                    for table in reversed(TABLES):
+                        if table in tables and table not in _MERGED_ON_RESTORE:
+                            connection.execute(f"DELETE FROM {table}")
+                self._insert_snapshot_rows(connection, tables)
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS owner_restore_generation "
+                    "(id INTEGER PRIMARY KEY CHECK(id = 1), token TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "INSERT INTO owner_restore_generation (id, token) VALUES (1, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET token = excluded.token",
+                    (token,),
+                )
+                with _sovereignty_stage("restore", "activate"):
+                    # If SQLite reports an I/O error during commit, leave the
+                    # staged files available for either recovery outcome.
+                    activation_started = True
+                    connection.commit()
+            with _sovereignty_stage("restore", "refresh_keys"):
+                self._refresh_keys()
+            restored: dict[str, int | str] = {
+                "rows_restored": sum(len(rows) for rows in tables.values()),
+                "files_restored": len(staged),
+            }
+            if snapshot["version"] == 1:
+                restored["archive_notice"] = "Version 1 archives omit accepted recordings and their bindings."
+            return restored, cleanup
+        except BaseException as exc:
+            primary_error = exc
+            if not activation_started:
+                from therapy.observability.telemetry import record_metric
+
+                for outcome in ("attempted", "succeeded"):
+                    record_metric("therapy_sovereignty_rollbacks_total", 1, {"outcome": outcome})
+            raise
+        finally:
+            if not activation_started:
+                try:
+                    with _sovereignty_stage("restore", "cleanup_staged_files"):
+                        for path in staged:
+                            path.unlink(missing_ok=True)
+                        if staging_root.exists():
+                            shutil.rmtree(staging_root)
+                except Exception as cleanup:
+                    if primary_error is None:
+                        raise
+                    primary_error.add_note(f"Restore staging cleanup failed: {type(cleanup).__name__}")
+
+    def _referenced_media(self) -> set[str]:
+        with self._connect() as connection:
+            return {
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT audio_path FROM turns WHERE audio_path IS NOT NULL "
+                    "UNION SELECT artifact_path FROM research_documents WHERE artifact_path IS NOT NULL"
+                )
+                if _allowed_file(str(row[0]))
+            }
+
+    def _stage_restore_files(
+        self,
+        tables: Mapping[str, list[dict[str, object]]],
+        files: list[tuple[str, bytes]],
+        key_root: Path,
+        staged: list[Path],
+    ) -> None:
+        payloads = dict(files)
+        references = list(_media_references(tables))
+        if any(relative not in payloads for relative, _ in references):
+            raise _SnapshotRejection("file", "snapshot omits referenced media")
+        _validate_owner_keys(payloads)
+        for relative in {path for path, _ in references if path.startswith("audio/")}:
+            _validate_wav(payloads[relative])
+        key_root.mkdir(mode=0o700, parents=True)
+        staged_paths: dict[str, Path] = {}
+        for relative, row in references:
+            destination = staged_paths.get(relative)
+            if destination is None:
+                root = (
+                    Path("audio") / str(row["session_id"])
+                    if relative.startswith("audio/")
+                    else Path("research/sources")
+                )
+                if root.is_absolute() or ".." in root.parts or root.parts[0] not in {"audio", "research"}:
+                    raise _SnapshotRejection("file", "snapshot contains invalid media ownership")
+                destination = self.data_dir / root / f".restore-{key_root.name}" / (
+                    uuid4().hex + Path(relative).suffix
+                )
+                if destination.resolve() != self.data_dir.resolve() / destination.relative_to(self.data_dir):
+                    raise _SnapshotRejection("file", "restore media resolves through a symbolic link")
+                _write_restore_file(destination, payloads[relative], staged)
+                staged_paths[relative] = destination
+            column = "audio_path" if relative.startswith("audio/") else "artifact_path"
+            row[column] = destination.relative_to(self.data_dir).as_posix()
+        for name in _PRIVATE_FILES:
+            payload = payloads.get(name)
+            if payload is not None:
+                _write_restore_file(key_root / name, payload, staged)
+        directories = {key_root, key_root.parent, self.data_dir}
+        for path in staged:
+            for ancestor in path.parents:
+                directories.add(ancestor)
+                if ancestor == self.data_dir:
+                    break
+        for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+            descriptor = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+
+    @staticmethod
+    def _insert_snapshot_rows(
+        connection: sqlite3.Connection, tables: Mapping[str, list[dict[str, object]]]
+    ) -> None:
+        for table in TABLES:
+            with _sovereignty_stage("restore", f"table_{table}"):
+                try:
+                    for row in tables.get(table, ()):
+                        if not row:
+                            continue
+                        names = tuple(row)
+                        placeholders = ",".join("?" for _ in names)
+                        merge = " ON CONFLICT DO NOTHING" if table in _MERGED_ON_RESTORE else ""
+                        connection.execute(
+                            f"INSERT INTO {table} ({','.join(names)}) "
+                            f"VALUES ({placeholders}){merge}",
+                            tuple(row[name] for name in names),
+                        )
+                except sqlite3.IntegrityError as exc:
+                    raise _SnapshotRejection(
+                        "table", "snapshot table rows violate database constraints"
+                    ) from exc
+        invalid_ownership = connection.execute(
+            """
+            WITH ownership(question_id, reply_id) AS (
+                SELECT answers_turn_id, id FROM turns WHERE answers_turn_id IS NOT NULL
+                UNION ALL SELECT id, covered_by_reply FROM turns WHERE covered_by_reply IS NOT NULL
+                UNION ALL SELECT id, reconnect_failure_turn FROM turns
+                    WHERE reconnect_failure_turn IS NOT NULL
+            )
+            SELECT 1
+            FROM ownership
+            JOIN turns AS question ON question.id = ownership.question_id
+            JOIN turns AS reply ON reply.id = ownership.reply_id
+            WHERE question.role != 'user' OR reply.role != 'assistant'
+               OR question.session_id != reply.session_id
+               OR question.reconnect_history_settled != 0
+            UNION ALL
+            SELECT 1 FROM ownership GROUP BY question_id HAVING COUNT(*) > 1
+            LIMIT 1
+            """
+        ).fetchone()
+        if invalid_ownership is not None:
+            raise _SnapshotRejection("table", "snapshot contains invalid answer ownership")
+        bad_outbox = connection.execute(
+            """SELECT 1 FROM answer_display_outbox AS event
+            JOIN turns AS answer ON answer.id = event.answer_id
+            WHERE answer.role != 'assistant' OR answer.session_id != event.session_id
+            LIMIT 1"""
+        ).fetchone()
+        if bad_outbox is not None:
+            raise _SnapshotRejection("table", "snapshot outbox has an invalid answer")
+        for table in ("voice_intake", "voice_reply_publication"):
+            invalid_link = connection.execute(
+                f"""
+                SELECT 1 FROM {table} AS binding
+                JOIN turns AS answer ON answer.id = binding.assistant_turn_id
+                WHERE answer.role != 'assistant' OR answer.session_id != binding.session_id
+                LIMIT 1
+                """
+            ).fetchone()
+            if invalid_link is not None:
+                raise _SnapshotRejection("table", "snapshot voice binding has an invalid answer")
+        if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise _SnapshotRejection("table", "snapshot table rows violate database constraints")
+
+    def _remove_private_files(self) -> None:
+        shutil.rmtree(self.data_dir / "audio", ignore_errors=True)
+        shutil.rmtree(self.data_dir / "research", ignore_errors=True)
+        for filename in _PRIVATE_FILES:
+            (self.data_dir / filename).unlink(missing_ok=True)
+
+    def _refresh_keys(self) -> None:
+        self.model.reload_tombstone_key()
+        # Drop thread-local views cached before the restore transaction.
+        self.model.invalidate_connections()
+        self.store.invalidate_connections()
+
+    def _delete_private_files_and_backups(self) -> None:
+        """Remove non-database private artifacts and migration backups."""
+        self._remove_private_files()
+        try:
+            shutil.rmtree(self.data_dir / ".owner-keys")
+        except FileNotFoundError:
+            pass
+        with self._connect() as connection, connection:
+            connection.execute("DROP TABLE IF EXISTS owner_restore_generation")
+        self._retire_database_copies()
+
+    def _checkpoint_wal(self) -> None:
+        with self._connect() as connection:
+            self._checkpoint_database(connection)
+
+    @staticmethod
+    def _checkpoint_database(connection: sqlite3.Connection) -> None:
+        connection.execute(f"PRAGMA busy_timeout={_ERASE_CHECKPOINT_WAIT_MS}")
+        for attempt in range(_ERASE_CHECKPOINT_TRIES):
+            busy, _, _ = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if not busy:
+                return
+            time.sleep(0.05 * (attempt + 1))
+        raise DataPartialErase("the WAL checkpoint did not finish")
+
+    def _vacuum(self) -> None:
+        """Rewrite the product database after destructive erasure."""
+        with self._connect() as connection:
+            try:
+                connection.execute("VACUUM")
+            except sqlite3.OperationalError as exc:
+                raise DataPartialErase("the database could not be rewritten") from exc
+
+    def _publish_erase_intents(self, intents: list[_EraseIntent]) -> None:
+        path = erase_fence.pending_path(self.data_dir)
+        if not intents:
+            path.unlink(missing_ok=True)
+            _fsync_directory(path.parent)
+            return
+        temporary = path.with_suffix(".tmp")
+        temporary.unlink(missing_ok=True)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                json.dump({"operations": [asdict(item) for item in intents]}, output)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, path)
+            _fsync_directory(path.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _write_erase_intent(self, intent: _EraseIntent) -> None:
+        with erase_record.edit(self.data_dir):
+            intents = self._read_erase_intents()
+            intents.append(intent)
+            self._publish_erase_intents(intents)
+
+    def _update_erase_intent(self, intent: _EraseIntent | None, operation_id: str) -> None:
+        with erase_record.edit(self.data_dir):
+            intents = [
+                intent if item.operation_id == operation_id else item
+                for item in self._read_erase_intents()
+                if item.operation_id != operation_id or intent is not None
+            ]
+            self._publish_erase_intents(intents)
+
+    def _read_erase_intents(self) -> list[_EraseIntent]:
+        try:
+            raw = json.loads(erase_fence.pending_path(self.data_dir).read_text())
+        except FileNotFoundError:
+            return []
+        if not isinstance(raw, dict):
+            raise ValueError("invalid pending erase")
+        rows = raw.get("operations", [raw])
+        if not isinstance(rows, list):
+            raise ValueError("invalid pending erase")
+        result = []
+        for row in rows:
+            if not isinstance(row, dict) or row.get("scope") not in ("all", "session", "node", "edge", "restore"):
+                raise ValueError("invalid pending erase")
+            item = dict(row)
+            item.setdefault("operation_id", "legacy")
+            for name in ("client_turn_ids", "media_paths"):
+                values = item.get(name, ())
+                if not isinstance(values, (list, tuple)) or not all(isinstance(value, str) for value in values):
+                    raise ValueError("invalid pending erase")
+                item[name] = tuple(values)
+            result.append(_EraseIntent(**item))
+        return result
+
+    def _read_erase_intent(self) -> _EraseIntent | None:
+        return next(iter(self._read_erase_intents()), None)
+
+    def _journal_for_erase(self) -> str:
+        configured = os.environ.get("THERAPY_INTERACTION_JOURNAL", "").strip()
+        path = Path(configured) if configured else self.data_dir / "interaction-journal.sqlite3"
+        resolved = path.expanduser().resolve()
+        protected = {self.db_path.resolve(), (self.data_dir / LEGACY_DATABASE_NAME).resolve()}
+        if resolved in protected:
+            raise ValueError("the journal cannot be the product database")
+        return str(resolved)
+
+    @staticmethod
+    def _dump_directory_for_erase() -> str | None:
+        configured = os.environ.get(DUMP_DIR_ENV)
+        return str(Path(configured).resolve()) if configured else None
+
+    def _journal_first_message(self, session_id: str) -> str | None:
+        with self._connect() as connection:
+            first = connection.execute(
+                """
+                SELECT MIN(written) FROM (
+                    SELECT ts AS written FROM turns WHERE session_id = ?
+                    UNION ALL
+                    SELECT created_at AS written FROM voice_intake WHERE session_id = ?
+                )
+                """,
+                (session_id, session_id),
+            ).fetchone()[0]
+        return None if first is None else str(first)
+
+    def _erase_journal(self, intent: _EraseIntent) -> None:
+        from therapy.observability.journal import JournalError, JournalStore
+
+        if intent.journal is None or (intent.scope == "session" and intent.journal_since is None):
+            return
+        known = set(erase_record.journals(self.data_dir))
+        paths = {*known, Path(intent.journal)}
+        for path in sorted(paths):
+            if not path.is_file():
+                continue
+            if not JournalStore.is_journal(path):
+                if path in known or path == self.data_dir / "interaction-journal.sqlite3":
+                    raise OSError(errno.EINVAL, "known journal format is not recognized", str(path))
+                continue
+            try:
+                with closing(JournalStore(path, busy_timeout_ms=1000)) as journal:
+                    if not journal.erase_interactions(
+                        intent.session_id, since=intent.journal_since,
+                        preserve_rows=intent.scope != "all",
+                    ):
+                        raise OSError(errno.EBUSY, "the journal checkpoint did not finish", str(path))
+            except JournalError as exc:
+                raise OSError(errno.EIO, f"the journal could not be cleared: {exc}", str(path)) from exc
+
+    def _erase_session_in(self, connection: sqlite3.Connection, intent: _EraseIntent) -> dict[str, int]:
+        session_id = intent.session_id
+        assert session_id is not None
+        with connection:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            result = self.model.delete_session_evidence(
+                session_id, remove_derived=intent.remove_derived, _connection=connection
+            )
+            self.store.delete_session_rows(connection, session_id)
+        return result
+
+    def _database_copies(self) -> list[Path]:
+        return database.migration_copies(self.data_dir)
+
+    def _retire_database_copies(self) -> None:
+        copies = self._database_copies()
+        if not copies:
+            return
+        with self._connect() as connection:
+            if [row[0] for row in connection.execute("PRAGMA integrity_check")] != ["ok"]:
+                raise DataPartialErase("the product database did not pass its integrity check")
+        for path in copies:
+            for suffix in ("-wal", "-shm", "-journal", ""):
+                path.with_name(path.name + suffix).unlink(missing_ok=True)
+        _fsync_directory(self.data_dir)
+
+    def _finish_erase(self, intent: _EraseIntent) -> dict[str, int]:
+        provenance: dict[str, int] = {}
+        try:
+            if not intent.database_done:
+                with erase_fence.hold(self.data_dir, exclusive=True, recovery=True):
+                    if intent.scope == "all":
+                        self._delete_all_stores()
+                    elif intent.scope == "session":
+                        with self._connect() as connection:
+                            provenance = self._erase_session_in(connection, intent)
+                    elif intent.scope == "node":
+                        self.model._delete_node(intent.claim_id)
+                    else:
+                        self.model._delete_edge(intent.claim_id)
+                    intent = replace(intent, database_done=True)
+                    self._update_erase_intent(intent, intent.operation_id)
+            if not intent.journal_done:
+                self._erase_journal(intent)
+                intent = replace(intent, journal_done=True)
+                self._update_erase_intent(intent, intent.operation_id)
+            if intent.scope == "restore":
+                self._reconcile_recordings()
+            if intent.scope in ("session", "all"):
+                self._remove_unreferenced_files(intent.media_paths)
+            if intent.scope in ("all", "session"):
+                with self._connect() as connection:
+                    kept = tuple(str(row[0]) for row in connection.execute(
+                        "SELECT client_turn_id FROM turns UNION SELECT client_turn_id FROM voice_intake"
+                    ) if row[0])
+                directories = {self.data_dir.resolve()}
+                if intent.dump_directory:
+                    directories.add(Path(intent.dump_directory))
+                for directory in directories:
+                    remove_unattributed_held_turn_dumps(kept, directory=directory)
+            if intent.scope == "all":
+                self._vacuum()
+            self._checkpoint_wal()
+            if intent.scope != "restore":
+                self._retire_database_copies()
+            self._update_erase_intent(None, intent.operation_id)
+            return provenance
+        except (OSError, sqlite3.Error, DataPartialErase, erase_fence.DataOperationBusy) as exc:
+            path = str(getattr(exc, "filename", None) or self.db_path)
+            if not Path(path).is_absolute():
+                match = next((item for item in intent.media_paths if Path(item).name == Path(path).name), None)
+                path = str(self.data_dir / match) if match else str(self.data_dir / path)
+            intent = replace(intent, error_path=path, error_reason=f"{type(exc).__name__}: {exc}")
+            self._update_erase_intent(intent, intent.operation_id)
+            error = DataPartialErase("recorded erase still needs cleanup")
+            error.cleanup = {"path": path, "reason": intent.error_reason}
+            raise error from exc
+
+    def _reconcile_recordings(self) -> None:
+        # Snapshot while publishers are fenced. Fresh publications use immutable
+        # names, so candidates cannot become a later publication's files.
+        with erase_fence.hold(self.data_dir, exclusive=True, recovery=True):
+            protected = self._referenced_media()
+            protected.update(
+                path for item in self._read_erase_intents() if item.scope != "restore"
+                for path in item.media_paths
+            )
+            obsolete = tuple(
+                str(path.relative_to(self.data_dir))
+                for path in (self.data_dir / "audio").rglob("*.wav")
+                if str(path.relative_to(self.data_dir)) not in protected
+            )
+            key_root = owner_key_directory(self.data_dir)
+            obsolete_keys = [path for path in (self.data_dir / ".owner-keys").glob("*")
+                             if path.is_dir() and path != key_root
+                             and path.resolve() == self.data_dir.resolve() / path.relative_to(self.data_dir)]
+            if key_root != self.data_dir:
+                obsolete_keys.append(self.data_dir)
+        self._remove_unreferenced_files(obsolete)
+        for directory in obsolete_keys:
+            for name in _PRIVATE_FILES:
+                (directory / name).unlink(missing_ok=True)
+            _fsync_directory(directory)
+            if directory != self.data_dir:
+                try:
+                    directory.rmdir()
+                    _fsync_directory(directory.parent)
+                except OSError as error:
+                    if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                        raise
+
+    def _remove_unreferenced_files(self, paths: tuple[str, ...]) -> None:
+        kept = self._referenced_media()
+        key_root = owner_key_directory(self.data_dir)
+        for relative in paths:
+            path = self.data_dir / relative
+            if relative not in kept and path.parent != key_root:
+                path.unlink(missing_ok=True)
+                if path.parent.exists():
+                    _fsync_directory(path.parent)
+                parent = path.parent
+                while parent != self.data_dir:
+                    try:
+                        parent.rmdir()
+                    except FileNotFoundError:
+                        pass
+                    except OSError as error:
+                        if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                            break
+                        raise
+                    if parent.parent.exists():
+                        _fsync_directory(parent.parent)
+                    parent = parent.parent
+
+    def recover_pending_erase(self) -> bool:
+        """Retry each recorded operation without replaying its committed SQL."""
+        complete = True
+        for intent in self._read_erase_intents():
+            try:
+                self._finish_erase(intent)
+            except (erase_fence.DataOperationBusy, DataPartialErase):
+                complete = False
+        return complete
+
+    def delete_session(
+        self, session_id: str, *, remove_derived: bool,
+    ) -> dict[str, int] | None:
+        if not _safe_session_id(session_id):
+            return None
+        with erase_fence.hold(self.data_dir, exclusive=True):
+            if not self.store.has_session(session_id):
+                return None
+            intent = _EraseIntent(
+                "session", session_id, remove_derived,
+                tuple(self.store.session_client_turn_ids(session_id)),
+                journal=self._journal_for_erase(),
+                dump_directory=self._dump_directory_for_erase(),
+                journal_since=self._journal_first_message(session_id),
+            )
+            intent = replace(intent, media_paths=tuple(self._referenced_media()))
+            self._write_erase_intent(intent)
+        return self._finish_erase(intent)
+
+    def delete_claim(self, kind: Literal["node", "edge"], claim_id: int) -> bool:
+        with erase_fence.hold(self.data_dir, exclusive=True):
+            with self._connect() as db:
+                query = (
+                    "SELECT first_seen FROM nodes WHERE id = ?" if kind == "node" else
+                    "SELECT src.first_seen, dst.first_seen FROM edges AS edge "
+                    "JOIN nodes AS src ON src.id = edge.src "
+                    "JOIN nodes AS dst ON dst.id = edge.dst WHERE edge.id = ?"
+                )
+                row = db.execute(query, (claim_id,)).fetchone()
+                if row is None:
+                    return False
+                try:
+                    created = [datetime.fromisoformat(str(value)) for value in row]
+                    since = min(
+                        at.replace(tzinfo=at.tzinfo or UTC).astimezone(UTC) for at in created
+                    ).isoformat(timespec="microseconds")
+                except (ValueError, OverflowError):
+                    since = None
+            intent = _EraseIntent(
+                kind, claim_id=claim_id, journal=self._journal_for_erase(), journal_since=since,
+            )
+            self._write_erase_intent(intent)
+        self._finish_erase(intent)
+        return True
+
+    def delete_all(self) -> None:
+        """Append a full erase without losing older cleanup obligations."""
+        with erase_fence.hold(self.data_dir, exclusive=True):
+            key_root = owner_key_directory(self.data_dir)
+            files = set(self._referenced_media())
+            files.update(str((key_root / name).relative_to(self.data_dir)) for name in _PRIVATE_FILES)
+            intent = _EraseIntent(
+                "all", journal=self._journal_for_erase()
+                if os.environ.get("THERAPY_ERASE_ALL_JOURNAL", "1") == "1" else None,
+                dump_directory=self._dump_directory_for_erase(), media_paths=tuple(sorted(files)),
+            )
+            self._write_erase_intent(intent)
+        self._finish_erase(intent)
+        if not self.recover_pending_erase():
+            raise DataPartialErase("older recorded cleanup is still pending")
+
+    def _delete_all_stores(self) -> None:
+        from therapy.observability.logging import emit_event
+
+        stages = (
+            ("proactivity", lambda: self.proactivity.delete_all(remove_files=False)),
+            ("research", lambda: self.research.delete_all(remove_files=False)),
+            ("model", lambda: self.model.delete_all(remove_files=False)),
+            ("sessions_audio", lambda: self.store.delete_all(remove_files=False)),
+        )
+        succeeded = 0
+        for stage, action in stages:
+            try:
+                with _sovereignty_stage("delete", stage):
+                    action()
+            except Exception as exc:
+                if succeeded:
+                    emit_event(
+                        "sovereignty.delete_partial",
+                        severity=logging.CRITICAL,
+                        component="sovereignty",
+                        operation="delete",
+                        outcome="partial",
+                        error_type=type(exc).__name__,
+                    )
+                raise
+            succeeded += 1
+        generation = uuid4().hex
+        key_root = self.data_dir / ".owner-keys" / generation
+        key_root.mkdir(mode=0o700, parents=True)
+        _fsync_directory(key_root)
+        _fsync_directory(key_root.parent)
+        with self._connect() as connection, connection:
+            connection.execute("CREATE TABLE IF NOT EXISTS owner_restore_generation "
+                               "(id INTEGER PRIMARY KEY CHECK(id=1), token TEXT NOT NULL)")
+            connection.execute("INSERT OR REPLACE INTO owner_restore_generation VALUES(1, ?)", (generation,))
+        self._refresh_keys()
+
+
+
+__all__ = [
+    "DataPartialErase",
+    "DataSovereignty",
+    "EXPORT_FORMAT",
+    "EXPORT_VERSION",
+    "MAX_RESTORE_BYTES",
+]

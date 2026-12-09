@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import pytest
 
+from tests.utils.historical_source import historical_text
 from therapy import data_operations as operations
 from therapy.voice.workers.boot_record import DataDirOwnership, ownership_lock
 
@@ -699,13 +700,12 @@ def test_damaged_owner_layout_cannot_get_a_new_identity(tmp_path: Path, ownershi
 def test_import_accepts_the_actual_legacy_publishers(tmp_path: Path, ownership: DataDirOwnership, pin: str, count: int) -> None:
     import ast
     import dataclasses
-    import subprocess
     from types import SimpleNamespace
     from typing import Literal
 
     from therapy.data import DataSovereignty
     from therapy.data_operations import DataOperations
-    source = subprocess.check_output(["git", "show", f"{pin}:src/therapy/data.py"], text=True)
+    source = historical_text(f"{pin}:src/therapy/data.py")
     tree = ast.parse(source)
     intent_class = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "_EraseIntent")
     data_class = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "DataSovereignty")

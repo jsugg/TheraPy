@@ -14,6 +14,7 @@ from tests.suites.unit.test_data_operations import (
     verify_model_store,
     verify_model_workers,
 )
+from tests.utils.historical_source import historical_text
 from therapy import data_operations as operations
 from therapy.voice.workers.boot_record import DataDirOwnership
 
@@ -259,10 +260,9 @@ def test_frozen_intent_contradiction_is_closed_before_owner_sql(control: operati
 
 
 def test_old_isolated_format_requires_explicit_reconciliation(tmp_path: Path, ownership: DataDirOwnership) -> None:
-    import subprocess
     import sys
     from types import ModuleType
-    source = subprocess.check_output(["git","show","c9c6350e:src/therapy/data_operations.py"],text=True)
+    source = historical_text("c9c6350e:src/therapy/data_operations.py")
     old = ModuleType("old_isolated_control")
     sys.modules[old.__name__] = old
     try:

@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0B0F0E">
+  <title>TheraPy</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <link rel="stylesheet" href="/ui/tokens.css">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="preload" href="/ui/fonts/inter-latin.woff2" as="font"
+        type="font/woff2" crossorigin>
+</head>
+<body>
+  <!-- Inlined so currentColor resolves against each labelled button. -->
+  <svg width="0" height="0" aria-hidden="true" focusable="false"
+       style="position:absolute">
+    <symbol id="i-threads" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round">
+      <circle cx="5" cy="7" r="1.3"/><line x1="9" y1="7" x2="19" y2="7"/>
+      <circle cx="5" cy="12" r="1.3"/><line x1="9" y1="12" x2="16" y2="12"/>
+      <circle cx="5" cy="17" r="1.3"/><line x1="9" y1="17" x2="18" y2="17"/>
+    </symbol>
+    <symbol id="i-more" viewBox="0 0 24 24" fill="currentColor">
+      <circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/>
+      <circle cx="19" cy="12" r="1.6"/>
+    </symbol>
+    <symbol id="i-mute" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 9v6h4l5 4V5L8 9H4z"/><line x1="17" y1="9" x2="21" y2="15"/>
+      <line x1="21" y1="9" x2="17" y2="15"/>
+    </symbol>
+    <symbol id="i-speaker" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16 9a4 4 0 010 6"/>
+      <path d="M18.5 7a7 7 0 010 10"/>
+    </symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="6 9 12 15 18 9"/>
+    </symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="9" y="3" width="6" height="11" rx="3"/>
+      <path d="M6 11a6 6 0 0012 0"/><line x1="12" y1="17" x2="12" y2="21"/>
+    </symbol>
+    <symbol id="i-aa" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3 17l4-10 4 10"/><line x1="4.2" y1="13.5" x2="9.8" y2="13.5"/>
+      <path d="M15 17l3-7 3 7"/><line x1="15.8" y1="14.5" x2="20.2" y2="14.5"/>
+    </symbol>
+    <symbol id="i-loop" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M17 8a4 4 0 010 8c-2.5 0-4-2-5-4s-2.5-4-5-4a4 4 0 000 8c2.5 0
+               4-2 5-4s2.5-4 5-4z"/>
+    </symbol>
+    <symbol id="i-send" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 12l16-8-6 16-2.5-6.5L4 12z"/>
+    </symbol>
+    <symbol id="i-play" viewBox="0 0 24 24" fill="currentColor">
+      <path d="M8 5v14l11-7z"/>
+    </symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24" fill="currentColor">
+      <rect x="7" y="5" width="3.5" height="14" rx="1"/>
+      <rect x="13.5" y="5" width="3.5" height="14" rx="1"/>
+    </symbol>
+    <symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.7" stroke-linecap="round">
+      <line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/>
+    </symbol>
+    <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round">
+      <circle cx="11" cy="11" r="6"/><line x1="15.5" y1="15.5" x2="20" y2="20"/>
+    </symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.8" stroke-linecap="round">
+      <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
+    </symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5 7h14M10 7V5h4v2M6 7l1 12h10l1-12"/>
+    </symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="4" y="5" width="16" height="4" rx="1"/>
+      <path d="M5 9v9a1 1 0 001 1h12a1 1 0 001-1V9"/>
+      <line x1="10" y1="13" x2="14" y2="13"/>
+    </symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <line x1="12" y1="14" x2="12" y2="21"/>
+      <path d="M9 3h6l-1 7 3 2v2H7v-2l3-2z"/>
+    </symbol>
+    <symbol id="i-back" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="14 6 8 12 14 18"/>
+    </symbol>
+    <symbol id="i-end" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="8"/><rect x="9" y="9" width="6" height="6" rx="1"/>
+    </symbol>
+    <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="5 12 10 17 19 7"/>
+    </symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 20h4L19 9a2.1 2.1 0 00-3-3L5 17z"/>
+    </symbol>
+  </svg>
+
+  <div class="app-shell">
+    <header class="app-header" data-i18n-aria="companionHeader">
+      <button id="history" class="icon-button" type="button"
+              data-i18n-aria="conversations" data-i18n-title="conversations">
+        <svg class="icon" aria-hidden="true"><use href="#i-threads"/></svg>
+      </button>
+      <button id="avatar-pick" class="persona-chip" type="button"
+              aria-haspopup="dialog" data-i18n-aria="chooseCompanion">
+        <span id="avatar-chip-frame" class="avatar-chip-frame" data-presence="offline">
+          <span class="breath-ring" aria-hidden="true"></span>
+          <img id="avatar-chip" src="/avatars/luna/portrait-sm.webp" alt="" width="48" height="48">
+        </span>
+        <span id="avatar-name">Luna</span>
+        <svg class="icon persona-chev" aria-hidden="true"><use href="#i-chev"/></svg>
+      </button>
+      <button id="speaker" class="icon-button toggle" type="button"
+              aria-label="Voice replies" aria-pressed="true" title="Voice replies"
+              data-i18n-aria="voiceReplies" data-i18n-title="voiceReplies">
+        <svg class="icon" aria-hidden="true"><use href="#i-speaker"/></svg>
+      </button>
+      <button id="more" class="icon-button" type="button" aria-haspopup="dialog"
+              data-i18n-aria="more">
+        <svg class="icon" aria-hidden="true"><use href="#i-more"/></svg>
+      </button>
+      <div id="presence" class="presence-pill sr-only" data-presence="offline"
+           aria-live="polite" aria-atomic="true">
+        <span id="presence-dot" aria-hidden="true"></span>
+        <span id="presence-label" data-i18n="presenceReady">Ready</span>
+      </div>
+      <span id="status" class="sr-only" data-state="idle">idle</span>
+    </header>
+
+    <section class="companion-portrait" data-i18n-aria="companionPresence">
+      <div id="avatar-frame" class="avatar-frame" data-presence="offline"
+           role="button" tabindex="0" data-i18n-aria="openFocusMode">
+        <span class="breath-ring" aria-hidden="true"></span>
+        <img id="avatar" src="/avatars/luna/portrait.webp"
+             srcset="/avatars/luna/portrait-sm.webp 96w, /avatars/luna/portrait.webp 512w"
+             sizes="(max-width: 520px) 56vw, 220px"
+             alt="Companion portrait" width="220" height="220" decoding="async">
+      </div>
+      <p id="avatar-tagline" data-i18n="lunaStyle">Calm, reflective</p>
+    </section>
+    <div id="network-banner" class="network-banner" role="status" hidden>
+      <span id="network-banner-text"></span>
+      <button id="transport-retry" class="banner-action" type="button"
+              data-i18n="tryAgainNow" hidden>Try again</button>
+      <button id="transport-permission-help" class="banner-action" type="button"
+              data-i18n="whereToAllow" hidden>Where to allow it</button>
+      <button id="transport-text-only" class="banner-action" type="button"
+              data-i18n="keepTyping" hidden>Keep typing</button>
+    </div>
+    <div class="turn-banner" role="status">
+      <span id="turn-status"></span>
+      <button id="turn-retry" class="banner-action" type="button"
+              data-i18n="sayItAgain" hidden>Say it again</button>
+    </div>
+
+    <div class="content-shell">
+      <section id="model-workspace" class="workspace" data-i18n-aria="memory" hidden>
+        <header class="workspace-header">
+          <button id="model-close" class="icon-button" type="button" data-i18n-aria="closeMemory">
+            <svg class="icon" aria-hidden="true"><use href="#i-back"/></svg>
+          </button>
+          <h2 data-i18n="memory">Memory</h2>
+        </header>
+        <p id="model-subtitle" class="memory-stat" aria-live="polite"></p>
+        <p id="memory-note" class="memory-note" hidden>
+          <span data-i18n="sharedMemorySubtitle">Luna and Alder share one memory.</span>
+          <button id="memory-note-dismiss" class="icon-button" type="button" data-i18n-aria="dismiss">
+            <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+          </button>
+        </p>
+
+        <nav id="memory-tabs" class="memory-tabs" role="tablist" data-i18n-aria="memorySections">
+          <button id="memory-tab-memories" type="button" role="tab" aria-selected="true"
+                  aria-controls="memory-panel-memories" data-memory-tab="memories" data-i18n="memories">Memories</button>
+          <button id="memory-tab-outreach" type="button" role="tab" aria-selected="false"
+                  aria-controls="memory-panel-outreach" data-memory-tab="outreach" data-i18n="reachingOut">Check-ins</button>
+          <button id="memory-tab-data" type="button" role="tab" aria-selected="false"
+                  aria-controls="memory-panel-data" data-memory-tab="data" data-i18n="yourData">Your data</button>
+        </nav>
+
+        <section id="memory-panel-memories" class="memory-panel" role="tabpanel"
+                 aria-labelledby="memory-tab-memories" data-memory-panel="memories">
+          <section class="constellation-card" aria-labelledby="graph-heading">
+            <h3 id="graph-heading" class="sr-only" data-i18n="sharedMemoryConstellation">Shared memory constellation</h3>
+            <svg id="model-graph" class="model-graph" viewBox="0 0 720 300"
+                 role="img" data-i18n-aria="sharedMemoryConstellation"></svg>
+            <p id="graph-hint" class="graph-hint" data-i18n="tapStarToFilter">Tap a star to filter</p>
+          </section>
+
+          <!-- The page's highest-value action: expands in place to confirm or
+               reject, instead of sending you off to re-filter the list. -->
+          <div id="review-queue-wrap" class="review-queue-wrap" hidden>
+            <button id="review-queue" class="review-queue" type="button"
+                    aria-expanded="false" aria-controls="review-queue-list"></button>
+            <div id="review-queue-list" class="review-queue-list" hidden></div>
+          </div>
+
+          <form id="graph-filters" class="filter-row" data-i18n-aria="memoryFilters">
+            <select id="graph-type" class="sr-only" aria-hidden="true" tabindex="-1"><option value="">All</option></select>
+            <select id="graph-status" class="sr-only" aria-hidden="true" tabindex="-1"><option value="">All</option></select>
+            <div id="graph-type-active" class="active-filter" hidden></div>
+            <div id="graph-status-chips" class="filter-chips" role="group" data-i18n-aria="status"></div>
+          </form>
+
+          <div id="model-list" class="model-columns">
+            <section><h3 data-i18n="claims">Claims</h3><div id="model-nodes"></div></section>
+            <section><h3 data-i18n="relationships">Relationships</h3><div id="model-edges"></div></section>
+          </div>
+
+          <section class="workspace-card" aria-labelledby="insights-heading">
+            <h3 id="insights-heading" data-i18n="pendingReflections">Pending reflections</h3>
+            <div id="pending-insights"></div>
+          </section>
+
+        </section>
+
+        <section id="memory-panel-outreach" class="memory-panel" role="tabpanel"
+                 aria-labelledby="memory-tab-outreach" data-memory-panel="outreach" hidden>
+          <p id="check-ins-intro" class="panel-intro" data-i18n="checkInsIntro">Sometimes the companion reaches out first. You decide when, and how often.</p>
+          <section class="workspace-card" aria-labelledby="proactivity-heading">
+            <h3 id="proactivity-heading" data-i18n="proactiveReflections">Proactive reflections</h3>
+            <p data-i18n="proactivityPrivacy">Every channel is off until you opt in. Times use your saved timezone.</p>
+            <div id="proactivity-channels"></div>
+            <button id="push-subscribe" type="button" data-i18n="enablePush">Enable this browser for encrypted push</button>
+            <p id="push-consequence" class="consequence" data-i18n="pushOffConsequence">Push is off, so check-ins wait until you open the app.</p>
+            <div id="in-app-outreach" aria-live="polite"></div>
+            <div id="digest-list"></div>
+          </section>
+          <section class="workspace-card" aria-labelledby="upcoming-check-in-heading">
+            <h3 id="upcoming-check-in-heading" data-i18n="upcomingCheckIn">Coming up</h3>
+            <div id="upcoming-check-in" aria-live="polite"></div>
+          </section>
+          <section class="workspace-card" aria-labelledby="past-check-ins-heading">
+            <h3 id="past-check-ins-heading" data-i18n="pastCheckIns">What's been sent</h3>
+            <div id="past-check-ins"></div>
+          </section>
+        </section>
+
+        <section id="memory-panel-data" class="memory-panel" role="tabpanel"
+                 aria-labelledby="memory-tab-data" data-memory-panel="data" hidden>
+          <section class="workspace-card" id="stored-summary" aria-labelledby="stored-heading">
+            <h3 id="stored-heading" data-i18n="whatsStored">What's stored</h3>
+            <p data-i18n="whatsStoredDesc">A plain count of what's kept here. Open any of them to see it.</p>
+            <div id="stored-counts" class="stored-counts"></div>
+          </section>
+
+          <section class="workspace-card" aria-labelledby="research-heading">
+            <h3 id="research-heading" data-i18n="researchCorpus">Research corpus</h3>
+            <form id="research-upload" class="filter-row">
+              <label><span data-i18n="localSource">Local source</span> <input id="research-file" type="file"
+                accept=".pdf,.png,.jpg,.jpeg,.webp,.html,.htm,.md,.txt" required></label>
+              <button type="submit" data-i18n="importLocally">Import locally</button>
+            </form>
+            <div id="research-documents"></div>
+          </section>
+
+          <section class="workspace-card" aria-labelledby="boundaries-heading">
+            <h3 id="boundaries-heading" data-i18n="limitsTitle">Limits</h3>
+            <p data-i18n="limitsDesc">Rules the companion keeps. Add a topic to never store, or one to never raise first.</p>
+            <form id="boundary-form" class="filter-row">
+              <label><span data-i18n="rule">Rule</span>
+                <select id="boundary-kind">
+                  <option value="never_store" data-i18n="boundaryKindNeverStore">Never store a topic</option>
+                  <option value="never_initiate" data-i18n="boundaryKindNeverInitiate">Never raise a topic first</option>
+                </select></label>
+              <label><span data-i18n="topicOrPhrase">Topic or phrase</span> <input id="boundary-value" maxlength="500" required></label>
+              <button type="submit" data-i18n="addBoundary">Add boundary</button>
+            </form>
+            <div id="boundary-list"></div>
+          </section>
+
+          <section class="workspace-card" aria-labelledby="export-heading">
+            <h3 id="export-heading" data-i18n="exportTitle">Export</h3>
+            <p data-i18n="exportDesc">Downloads everything above as one JSON file you can keep or move to another device.</p>
+            <button id="data-export" type="button" data-i18n="exportEverything">Export everything</button>
+          </section>
+
+          <section class="workspace-card" aria-labelledby="import-heading">
+            <h3 id="import-heading" data-i18n="importTitle">Import</h3>
+            <p data-i18n="importDesc">Loads a previous export, replacing what's here now — it swaps your data, it does not merge.</p>
+            <label><span data-i18n="restoreCompleteExport">Restore a complete export</span>
+              <input id="data-restore-file" type="file" accept="application/json,.json">
+            </label>
+            <button id="data-restore" type="button" data-i18n="restoreEverything">Restore everything</button>
+          </section>
+
+          <section class="workspace-card danger-zone" id="delete-card" aria-labelledby="data-heading">
+            <h3 id="data-heading" data-i18n="deleteTitle">Delete</h3>
+            <p data-i18n="deleteDesc">Erases it all — everything learned, every conversation, every limit and note. Nothing is exported first, and it cannot be undone.</p>
+            <button id="data-delete" class="danger-outline" type="button" data-i18n="deleteEverything">Delete everything</button>
+          </section>
+        </section>
+      </section>
+
+      <!-- Which conversation this is. Outside the transcript's live region, or
+           opening one would announce its name as if it had just been said. -->
+      <h2 id="session-title" class="session-heading" hidden></h2>
+      <main id="chat" aria-live="polite" data-i18n-aria="conversation"></main>
+      <!-- `aria-busy` on the transcript silences its own live region while the
+           skeletons are up, so the one polite load message goes out here. -->
+      <p id="transcript-status" class="sr-only" role="status" aria-live="polite"></p>
+    </div>
+
+    <footer id="composer" class="composer dock" aria-label="Message composer"
+            data-i18n-aria="messageComposer">
+      <button id="connect" class="sr-only" type="button" hidden data-i18n="startConversationLabel">Start conversation</button>
+      <div id="recording-cue" class="recording-cue" aria-hidden="true" hidden>
+        <span class="rec-dot"></span>
+      </div>
+      <div id="controls" class="dock-row">
+        <button id="text-toggle" class="aux" type="button" data-i18n-aria="typeMessage">
+          <svg class="icon" aria-hidden="true"><use href="#i-aa"/></svg>
+        </button>
+        <div id="textfield" class="textfield">
+          <input id="text" type="text" autocomplete="off" enterkeyhint="send"
+                 data-i18n-placeholder="typeMessage" data-i18n-aria="messageText">
+          <button id="send" class="send-button" type="button" data-i18n-aria="send">
+            <svg class="icon" aria-hidden="true"><use href="#i-send"/></svg>
+          </button>
+        </div>
+        <button id="mic" class="halo" type="button" aria-pressed="false"
+                data-i18n-aria="talk">
+          <span class="halo-level" aria-hidden="true"></span>
+          <svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg>
+        </button>
+        <button id="hands-free" class="aux" type="button" aria-pressed="false"
+                data-i18n-aria="handsFree">
+          <svg class="icon" aria-hidden="true"><use href="#i-loop"/></svg>
+        </button>
+      </div>
+      <select id="lang" hidden aria-hidden="true" tabindex="-1">
+        <option value="" data-i18n="automatic">Auto</option><option value="es">ES</option>
+        <option value="en">EN</option><option value="pt">PT</option>
+      </select>
+    </footer>
+  </div>
+
+  <div id="sessions-scrim" class="sessions-scrim" hidden></div>
+  <aside id="sessions-panel" class="sessions-panel" aria-hidden="true"
+         aria-labelledby="sessions-title" tabindex="-1" hidden>
+    <header class="sessions-head">
+      <h2 id="sessions-title" data-i18n="conversations">Conversations</h2>
+      <button id="sessions-close" class="icon-button" type="button" data-i18n-aria="close">
+        <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </header>
+    <label class="sessions-search">
+      <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+      <input id="session-search" type="search" enterkeyhint="search" autocomplete="off"
+             autocorrect="off" spellcheck="false"
+             data-i18n-placeholder="searchConversations"
+             data-i18n-aria="searchConversations">
+      <span id="session-count" class="sessions-count" role="status" aria-live="polite" hidden></span>
+      <button id="session-search-clear" class="sessions-search-clear" type="button"
+              data-i18n-aria="clearSearch" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </label>
+    <button id="session-new" class="sessions-new" type="button">
+      <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>
+      <span data-i18n="newConversation">New conversation</span>
+    </button>
+    <div id="session-list" class="sessions-list"></div>
+  </aside>
+
+  <section id="focus-mode" class="focus-mode" hidden aria-hidden="true"
+           role="dialog" aria-modal="true" data-i18n-aria="focusMode"
+           aria-describedby="focus-hint">
+    <button id="focus-exit" type="button" data-i18n-aria="exitFocusMode">
+      <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+    </button>
+    <div class="focus-mode__content">
+      <div id="focus-avatar-frame" data-presence="offline">
+        <img id="focus-avatar" src="/avatars/luna/portrait.webp"
+             alt="Companion portrait" decoding="async">
+      </div>
+      <p id="focus-presence" aria-live="polite" aria-atomic="true" data-i18n="presenceReady">Ready</p>
+      <p id="focus-hint" data-i18n="focusHint">Just speak to talk — tap close to leave focus</p>
+    </div>
+  </section>
+
+  <audio id="bot-audio" autoplay playsinline></audio>
+  <dialog id="model-detail" aria-labelledby="model-detail-title">
+    <form method="dialog">
+      <button class="dialog-close icon-button" data-i18n-aria="close">
+        <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </form>
+    <h2 id="model-detail-title" data-i18n="claimDetail">Claim detail</h2>
+    <div id="model-detail-body"></div>
+  </dialog>
+  <script src="/capture-v62/i18n.js"></script>
+  <script src="/ui/transport.js"></script>
+  <script src="/ui/reconnect.js"></script>
+  <script src="/capture-v62/turn.js"></script>
+  <script src="/ui/dates.js"></script>
+  <script src="/ui/sheet.js"></script>
+  <script src="/ui/toast.js"></script>
+  <script src="/ui/sessions.js"></script>
+  <script src="/ui/memory.js"></script>
+  <script src="/ui/constellation.js"></script>
+  <script src="/ui/voice-wave.js"></script>
+  <script src="/ui/cues.js"></script>
+  <script src="/companion.js"></script>
+  <script src="/ui/answer-ownership.js"></script>
+  <script type="module" src="/capture-v62/bootstrap.js"></script>
+</body>
+</html>

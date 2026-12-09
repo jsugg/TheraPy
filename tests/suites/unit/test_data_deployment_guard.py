@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
@@ -10,6 +9,8 @@ from typing import Any
 
 import pytest
 import yaml
+
+from tests.utils.historical_source import historical_text
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -38,7 +39,7 @@ def deployment_launch(
 
 @pytest.mark.parametrize("pin", ["78277fb4", "1f13d05b", "339cd791"])
 def test_deployment_refuses_the_actual_unguarded_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin: str) -> None:
-    source = subprocess.check_output(["git", "show", f"{pin}:src/therapy/server/__main__.py"], text=True)
+    source = historical_text(f"{pin}:src/therapy/server/__main__.py")
     target: Any = ModuleType("selected_rollback")
     exec(compile(source, f"{pin}:server-launcher", "exec"), target.__dict__)
     reached: list[str] = []

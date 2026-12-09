@@ -22,6 +22,7 @@ from unittest.mock import Mock
 import pytest
 
 from tests.utils import disk_bytes
+from tests.utils.historical_source import historical_source
 from therapy.data import DataSovereignty
 from therapy.memory.store import resume_window_secs
 
@@ -64,11 +65,10 @@ def _session_rows(snapshot: dict[str, object]) -> list[dict[str, object]]:
 @pytest.fixture
 def old_owner_data(monkeypatch: pytest.MonkeyPatch) -> Callable[[Path], DataSovereignty]:
     """Run the pinned former exporter/restorer and its SQLite store, not a facsimile."""
-    root = Path(__file__).resolve().parents[3]
 
     def load(name: str, path: str) -> ModuleType:
         source_ref = f"{_LEGACY_EXPORT_REF}:{path}"
-        source = subprocess.check_output(["git", "-C", str(root), "show", source_ref])
+        source = historical_source(source_ref)
         module = ModuleType(name)
         monkeypatch.setitem(sys.modules, name, module)
         exec(compile(source, source_ref, "exec"), vars(module))
