@@ -11869,8 +11869,13 @@ def test_a_spoken_turn_becomes_the_words_that_were_spoken(
     the model is hundreds of megabytes and the decode is seconds — and it is
     the only test that can fail for the reason the app is actually broken.
     """
+    from huggingface_hub import constants as hub_constants
+
     del data_dir
     monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+    # The model comes from the image's cache; faster-whisper would otherwise
+    # ask huggingface.co for the latest revision first.
+    monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", True)
     monkeypatch.setattr(pipeline, "make_llm_service", pipeline.DeterministicTestLLM)
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
     turn_id = "a-sentence-said-out-loud"
