@@ -4,7 +4,8 @@ produced is answered, once, however long the model takes with the first.
 Production mode: the real recogniser path against a supervised stand-in service.
 The stand-in model holds its first answer until the second message has begun and
 `late_s` more, either before it says it has begun or, as the hosted providers do,
-after.
+after. A first reply not yet recorded when the second message begins is held back,
+and one reply answers both (owner decision 2026-12-10).
 """
 
 from __future__ import annotations
@@ -63,6 +64,7 @@ pytestmark = [
 _ANSWERED_AFTER_THE_LATE_REPLY_WITHIN_S = 20.0
 _WATCHED_FOR_S = 120.0
 _FIRST_ANSWER = "A long day, then. What made it long?"
+_OPENING_WORDS = "Hello. "
 _SECOND_ANSWER = "Tired too. Where do you feel it most?"
 
 
@@ -87,7 +89,7 @@ def _sent_to_the_page() -> list[object]:
 
 @pytest.mark.parametrize(
     "framing",
-    ["late-to-begin", "begun-then-late", "blank-then-late"],
+    ["late-to-begin", "begun-then-late", "blank-then-late", "worded-then-late"],
     ids=lambda framing: framing,
 )
 @pytest.mark.parametrize("late_s", [0.0, 0.15, 0.6, 2.0, 5.0])
@@ -98,13 +100,17 @@ def test_a_message_accepted_while_the_first_reply_is_late_is_answered_once(
     framing: str,
 ) -> None:
     """`blank-then-late`: a whitespace-only chunk first, which is no word.
+    `worded-then-late`: a first word streamed before the hold, as a hosted model
+    streams its opening while the owner starts speaking again.
 
     Observation window: from the first message sent until both are answered or
     `_WATCHED_FOR_S`; then the store, the wire and the model's requests are read once.
     Reddening values: the first answered with the deadline's apology and the second
-    about 90 s after it was sent, as at 339cd791; any answer missing, repeated, out of
-    order or not the model's own; a third request. With `late_s` 0 the first answer is
-    released at once and the second sent once it is on the wire: the control."""
+    about 90 s after it was sent, as at 339cd791; with `late_s` above 0, anything but
+    one stored reply, the model's answer to a request holding both messages, bound
+    to both recordings and shown once; a third request. With `late_s` 0 the first
+    answer is released at once and the second sent once it is on the wire: the
+    control, two replies in order."""
     del data_dir
     # Unique per case: a turn delivered by an earlier case in this process reads as
     # one already answered, and its barge-in never happens.
@@ -127,7 +133,13 @@ def test_a_message_accepted_while_the_first_reply_is_late_is_answered_once(
         "late-to-begin": [],
         "begun-then-late": ["start"],
         "blank-then-late": ["start", "\n "],
+        "worded-then-late": ["start", _OPENING_WORDS],
     }[framing]
+    first_answer = (
+        f"{_OPENING_WORDS}{_FIRST_ANSWER}"
+        if framing == "worded-then-late"
+        else _FIRST_ANSWER
+    )
 
     class Provider(pipeline.DeterministicTestLLM):
         async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
@@ -148,6 +160,8 @@ def test_a_message_accepted_while_the_first_reply_is_late_is_answered_once(
                 await self.push_frame(LLMFullResponseStartFrame())
             if first and framing == "blank-then-late":
                 await self.push_frame(LLMTextFrame(text="\n "))
+            if first and framing == "worded-then-late":
+                await self.push_frame(LLMTextFrame(text=_OPENING_WORDS))
             if first and late_s:
                 await second_begun.wait()
                 await asyncio.sleep(late_s)
@@ -170,7 +184,7 @@ def test_a_message_accepted_while_the_first_reply_is_late_is_answered_once(
             elif isinstance(frame, LLMTextFrame):
                 at_the_relay.append(frame.text)
 
-    def voice(_settings: object) -> FrameProcessor:
+    def voice(_settings: object, **_: object) -> FrameProcessor:
         return pipeline._DeterministicTestTTS()  # pyright: ignore[reportPrivateUsage]
 
     monkeypatch.setattr(pipeline, "make_llm_service", Provider)
@@ -201,6 +215,7 @@ def test_a_message_accepted_while_the_first_reply_is_late_is_answered_once(
     monkeypatch.setattr(pipeline, "emit_event", record)
     accepted_at: dict[str, float] = {}
     answered_at: dict[str, float] = {}
+    second_begun_at: list[float] = []
     release = log.with_suffix(".release-first")
 
     async def watch_store() -> None:
@@ -223,6 +238,7 @@ def test_a_message_accepted_while_the_first_reply_is_late_is_answered_once(
             payload = cast("Mapping[str, object]", message)
             if payload.get("turn_id") == SECOND and payload.get("phase") == "begin":
                 note("SECOND begin handled")
+                second_begun_at.append(time.monotonic())
                 second_begun.set()
 
         watcher = asyncio.create_task(watch_store())
@@ -288,36 +304,50 @@ def test_a_message_accepted_while_the_first_reply_is_late_is_answered_once(
     assert first_intake is not None
     assert second_intake is not None
     assert first_intake.session_id == second_intake.session_id
+    turns = store.session_turns(first_intake.session_id)
     replies = [
-        (turn["id"], str(turn["text"]))
-        for turn in store.session_turns(first_intake.session_id)
-        if turn["role"] == "assistant"
+        (turn["id"], str(turn["text"])) for turn in turns if turn["role"] == "assistant"
     ]
-    assert replies == [
-        (first_intake.assistant_turn_id, _FIRST_ANSWER),
-        (second_intake.assistant_turn_id, _SECOND_ANSWER),
-    ], f"stored replies, in commit order: {replies}"
-    wired = [
-        (payload.get("id"), payload.get("text"))
-        for payload in (
-            cast("Mapping[str, object]", message)
-            for message in _sent_to_the_page()
-            if _is_assistant_transcript(message)
-        )
+    assert pipeline.reply_deadline_note() not in [text for _, text in replies], replies
+    shown = [
+        cast("Mapping[str, object]", message)
+        for message in _sent_to_the_page()
+        if _is_assistant_transcript(message)
     ]
+    wired = [(payload.get("id"), payload.get("text")) for payload in shown]
     assert wired == replies, f"replies on the wire: {wired}"
     assert len(requests) == 2, f"model requests: {requests}"
     assert requests == [
         [FIRST_CLOSE_TEXT],
         [FIRST_CLOSE_TEXT, SECOND_CLOSE_TEXT],
     ], requests
-    if late_s:
-        order = [
-            line.split(maxsplit=1)[1]
-            for line in timeline
-            if "SECOND begin handled" in line or "MODEL first answer released" in line
-        ]
-        assert order == ["SECOND begin handled", "MODEL first answer released"], order
+    if not late_s:
+        assert replies == [
+            (first_intake.assistant_turn_id, first_answer),
+            (second_intake.assistant_turn_id, _SECOND_ANSWER),
+        ], f"stored replies, in commit order: {replies}"
+    else:
+        assert replies == [(second_intake.assistant_turn_id, _SECOND_ANSWER)], (
+            f"stored replies, in commit order: {replies}"
+        )
+        assert first_intake.assistant_turn_id == second_intake.assistant_turn_id, (
+            first_intake,
+            second_intake,
+        )
+        assert [payload.get("reply_to_voice_turn_ids") for payload in shown] == [
+            [FIRST, SECOND]
+        ], shown
+        with sqlite3.connect(store.db_path) as connection:
+            covered = connection.execute(
+                "SELECT covered_by_reply FROM turns WHERE client_turn_id = ?"
+                " AND role = 'user'",
+                (FIRST,),
+            ).fetchall()
+        assert covered == [(second_intake.assistant_turn_id,)], covered
+        assert second_begun_at
+        assert second_begun_at[0] < min(answered_at.values()), (
+            "the second began only after a reply was stored"
+        )
     waited = answered_at[SECOND] - accepted_at[SECOND]
     assert waited < late_s + _ANSWERED_AFTER_THE_LATE_REPLY_WITHIN_S, (
         f"the second waited {waited:.1f} s"
@@ -394,7 +424,7 @@ def test_a_voice_message_begun_while_a_typed_reply_has_no_word_yet_is_answered_o
             ):
                 at_the_relay.append("start")
 
-    def voice(_settings: object) -> FrameProcessor:
+    def voice(_settings: object, **_: object) -> FrameProcessor:
         return pipeline._DeterministicTestTTS()  # pyright: ignore[reportPrivateUsage]
 
     monkeypatch.setattr(pipeline, "make_llm_service", Provider)
@@ -607,7 +637,7 @@ def test_a_message_sent_while_another_reply_has_no_word_yet_is_not_owed_after(
             ):
                 at_the_relay.append("start")
 
-    def voice(_settings: object) -> FrameProcessor:
+    def voice(_settings: object, **_: object) -> FrameProcessor:
         return pipeline._DeterministicTestTTS()  # pyright: ignore[reportPrivateUsage]
 
     monkeypatch.setattr(pipeline, "make_llm_service", Provider)
@@ -792,7 +822,7 @@ def test_a_typed_message_answered_elsewhere_before_the_voice_reply_covering_it(
             ):
                 at_the_relay.append("start")
 
-    def voice(_settings: object) -> FrameProcessor:
+    def voice(_settings: object, **_: object) -> FrameProcessor:
         return pipeline._DeterministicTestTTS()  # pyright: ignore[reportPrivateUsage]
 
     monkeypatch.setattr(pipeline, "make_llm_service", Provider)
@@ -996,7 +1026,7 @@ def test_a_return_courtesy_replaced_before_its_first_word_never_answers_it_twice
             ):
                 at_the_relay.append("start")
 
-    def voice(_settings: object) -> FrameProcessor:
+    def voice(_settings: object, **_: object) -> FrameProcessor:
         return pipeline._DeterministicTestTTS()  # pyright: ignore[reportPrivateUsage]
 
     monkeypatch.setattr(pipeline, "make_llm_service", Provider)
@@ -1224,7 +1254,7 @@ def test_each_message_of_a_chain_sent_while_the_reply_has_no_word_is_answered_on
             ):
                 starts.append(len(requests))
 
-    def voice(_settings: object) -> FrameProcessor:
+    def voice(_settings: object, **_: object) -> FrameProcessor:
         return pipeline._DeterministicTestTTS()  # pyright: ignore[reportPrivateUsage]
 
     monkeypatch.setattr(pipeline, "make_llm_service", Provider)

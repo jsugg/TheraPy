@@ -3,6 +3,7 @@
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal, cast
 
 from therapy.voice.fence import DEFAULT_ACCOUNT_ID
@@ -332,8 +333,12 @@ class SessionTarget:
     account_id: str = DEFAULT_ACCOUNT_ID
     sign_in: str | None = None
     crisis_country: str | None = None
+    # The account's own data root; None is the owner's.
+    data_dir: Path | None = None
 
     def __post_init__(self) -> None:
+        if self.account_id != DEFAULT_ACCOUNT_ID and self.data_dir is None:
+            raise ValueError("an invited account's voice needs its own data root")
         session_id = _runtime_value(self.session_id)
         new_session = _runtime_value(self.new_session)
         persona = _runtime_value(self.persona)

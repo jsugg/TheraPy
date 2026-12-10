@@ -398,7 +398,7 @@ class RetryPublication:
                     scenario.audio_observed += 1
                     scenario._pulse()
 
-        def bind_voice(_settings: object) -> Voice:
+        def bind_voice(_settings: object, **_: object) -> Voice:
             return Voice()
 
         monkeypatch.setattr(pipeline, "MultilingualWhisperSTTService", Speech)

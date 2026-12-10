@@ -35,7 +35,7 @@ export class CaptureSession {
 
   input(event) {
     const {id, type} = event;
-    if (["meter-policy", "frame-mapping", "render-enable-receipt", "native-block", "native-end"].includes(type)) {
+    if (["meter-policy", "turn-check-result", "frame-mapping", "render-enable-receipt", "native-block", "native-end"].includes(type)) {
       this.#post(event);
       return;
     }

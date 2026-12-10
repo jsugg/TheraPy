@@ -170,6 +170,8 @@ def main() -> int:
         if recycle:
             os.killpg(0, signal.SIGKILL)
         fcntl.flock(start_lock, fcntl.LOCK_UN)
+    # The owner's pipe can close before the parent-death signal runs.
+    os.killpg(0, signal.SIGKILL)
     return 0
 
 

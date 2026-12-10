@@ -280,7 +280,8 @@ def test_readiness_waits_for_late_track_attachment(
     app: AppHarness,
     wait_until: WaitUntil,
 ) -> None:
-    """Hands-free readiness waits for its required RTP attachment to settle."""
+    """Hands-free readiness waits for its required RTP attachment to settle. With a capture
+    ledger hands-free requires none: the connection is ready with the sender trackless."""
     _hold_microphones(app)
     _start(app, {"newSession": True})
     wait_until(lambda: app.microphone_requests == 1, 3.0)
@@ -304,6 +305,18 @@ def test_readiness_waits_for_late_track_attachment(
     )
     app.open_channel()
     _release(app, 0)
+    if app.page.evaluate("() => Boolean(captureGraph?.ledger)"):
+        app.page.wait_for_function(
+            """() => window.__connectionOutcomes[0].state === 'resolved'
+                && document.getElementById('status')?.dataset?.state === 'listening'
+                && captureSource?.track === micTrack && micInputPolicyReady()""",
+            timeout=12_000,
+        )
+        assert app.page.evaluate("() => window.__finishLateAttachment") is None, (
+            "hands-free asked to put the microphone on the live sender"
+        )
+        assert _peer_shape(app)["senderTrack"] is None
+        return
     app.page.wait_for_function(
         "() => typeof window.__finishLateAttachment === 'function'",
         timeout=12_000,
@@ -584,7 +597,8 @@ def test_named_hold_released_before_blocked_activation_is_not_replayed(
     app: AppHarness,
     wait_until: WaitUntil,
 ) -> None:
-    """A named hold released behind sender readiness stays not-recorded."""
+    """A named hold released behind sender readiness stays not-recorded. With a capture ledger,
+    hands-free puts nothing on the sender, so there is no such readiness to block on."""
     _hold_microphones(app)
     _start(app, {"newSession": True})
     wait_until(lambda: app.microphone_requests == 1, 3.0)
@@ -617,6 +631,15 @@ def test_named_hold_released_before_blocked_activation_is_not_replayed(
     )
     app.open_channel()
     _release(app, 0)
+    if app.page.evaluate("() => Boolean(captureGraph?.ledger)"):
+        app.page.wait_for_function(
+            "() => window.__connectionOutcomes[0].state === 'resolved' && micInputPolicyReady()",
+            timeout=12_000,
+        )
+        assert app.page.evaluate("() => window.__blockedActivationReplacements") == [], (
+            "hands-free asked to put the microphone on the live sender"
+        )
+        return
     app.page.wait_for_function(
         """() => window.__blockedActivationReplacements.length === 1
             && window.__blockedActivationReplacements[0].kind === 'audio'

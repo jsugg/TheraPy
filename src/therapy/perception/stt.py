@@ -20,6 +20,32 @@ def whisper_model() -> str:
     return os.environ.get("THERAPY_WHISPER_MODEL", "small")
 
 
+def local_stt_backend() -> str:
+    """Which local recogniser decodes speech: ``whisper`` (default) or ``parakeet``."""
+    backend = os.environ.get("THERAPY_STT_LOCAL", "whisper").strip().lower()
+    if backend not in ("whisper", "parakeet"):
+        raise ValueError(
+            f"THERAPY_STT_LOCAL must be whisper or parakeet, not {backend!r}"
+        )
+    return backend
+
+
+def parakeet_quantization() -> str:
+    """Parakeet weights: ``fp32`` (default) or ``int8``.
+
+    int8 dropped whole sentences of field speech that fp32 kept
+    (voice-stream-v2/evidence/parakeet-tdt-benchmark.md).
+    """
+    quantization = (
+        os.environ.get("THERAPY_PARAKEET_QUANTIZATION", "fp32").strip().lower()
+    )
+    if quantization not in ("int8", "fp32"):
+        raise ValueError(
+            f"THERAPY_PARAKEET_QUANTIZATION must be int8 or fp32, not {quantization!r}"
+        )
+    return quantization
+
+
 def whisper_cpu_threads() -> int:
     """How many cores a Whisper decode may use (env-overridable; 4).
 

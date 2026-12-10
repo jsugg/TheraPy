@@ -9,6 +9,7 @@ from collections.abc import Set as AbstractSet
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, Protocol, cast
 from uuid import uuid4
 from weakref import WeakKeyDictionary
@@ -667,6 +668,8 @@ class _RunBot(Protocol):
         session_personas: Mapping[str, str | None] | None = ...,
         recovering: bool = ...,
         crisis_country: str | None = ...,
+        account_id: str = ...,
+        data_dir: Path | None = ...,
     ) -> None: ...
 
 
@@ -837,6 +840,8 @@ async def _default_pipeline_runner(
         if target.crisis_country is not None
         else run_bot
     )
+    if target.account_id != DEFAULT_ACCOUNT_ID:
+        runner = partial(runner, account_id=target.account_id, data_dir=target.data_dir)
     await runner(
         cast("SmallWebRTCConnection", connection),
         new_session=target.new_session,
@@ -853,7 +858,12 @@ async def _default_recovery_runner(
 ) -> None:
     """C3 Part 5: the session's own pipeline, with no peer, for its accepted work."""
     run_bot = await asyncio.to_thread(_load_run_bot)
-    await run_bot(
+    runner = (
+        run_bot
+        if target.account_id == DEFAULT_ACCOUNT_ID
+        else partial(run_bot, account_id=target.account_id, data_dir=target.data_dir)
+    )
+    await runner(
         cast("SmallWebRTCConnection", connection),
         resume_session_id=target.session_id,
         resume_session_resolved=True,
@@ -1561,6 +1571,7 @@ class PipecatVoiceGateway:
         pending_turn_ids: tuple[str, ...] = (),
         wait_for_departure: bool = True,
         page: PageRef | None = None,
+        account_id: str = DEFAULT_ACCOUNT_ID,
     ) -> bool:
         """Stop the matching peer; session finalization remains asynchronous.
 
@@ -1578,6 +1589,7 @@ class PipecatVoiceGateway:
         ignores `page` (C2 LD2); a plain hang-up from another page than the peer's
         own ends nothing (C2 §7 item 2).
         """
+        del account_id  # main resolved the peer under the caller's account
         from therapy.observability.logging import emit_event
 
         pending_retirement: asyncio.Task[None] | None = None
@@ -1663,7 +1675,12 @@ class PipecatVoiceGateway:
         return True
 
     async def recover(
-        self, job_id: str, session_id: str, account_id: str = DEFAULT_ACCOUNT_ID
+        self,
+        job_id: str,
+        session_id: str,
+        account_id: str = DEFAULT_ACCOUNT_ID,
+        *,
+        data_dir: Path | None = None,
     ) -> None:
         """C3 Part 5: finish one session's accepted work with nobody attending it.
 
@@ -1686,7 +1703,10 @@ class PipecatVoiceGateway:
             raise VoiceUnavailable("This gateway cannot take a recovery job")
         connection = HeadlessEndpoint(job_id)
         target = SessionTarget(
-            session_id=session_id, new_session=False, account_id=account_id
+            session_id=session_id,
+            new_session=False,
+            account_id=account_id,
+            data_dir=data_dir,
         )
         promotion = self._authority.promotion_for(job_id)
         fence = _PipelineFence(active=not self._fenced_off)
@@ -2259,7 +2279,11 @@ class PipecatVoiceGateway:
             del self._pending_retirements[peer_id]
 
     async def add_ice_candidate(
-        self, peer_id: str, candidate: WebRTCIceCandidate
+        self,
+        peer_id: str,
+        candidate: WebRTCIceCandidate,
+        *,
+        account_id: str = DEFAULT_ACCOUNT_ID,
     ) -> bool:
         """Attach one trickled candidate to the matching peer.
 
@@ -2275,6 +2299,7 @@ class PipecatVoiceGateway:
         mid-utterance under deferred preemption. Such a candidate is stale and
         is reported as not-applied rather than faulting.
         """
+        del account_id  # main resolved the peer under the caller's account
         if not peer_id:
             raise ValueError("peer_id must not be empty")
         parsed = _parsed_candidate(candidate)

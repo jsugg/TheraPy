@@ -26,20 +26,34 @@ from therapy.voice import peer_admission
 pytestmark = pytest.mark.integration
 
 
+PCM = base64.b64encode(b"\x01\x00" * 1600).decode()
+MESSAGES: tuple[dict[str, object], ...] = (
+    {"type": "client_ready"},
+    {"type": "user_text", "text": "Hoy me siento cansado."},
+    {"type": "audio_turn", "phase": "begin", "seq": 0, "rate": 16000, "turn_id": "t-locked"},
+    {"type": "audio_turn", "phase": "chunk", "seq": 1, "pcm": PCM},
+    {"type": "audio_turn", "phase": "end", "seq": 2, "turn_id": "t-locked"},
+    {"type": "retry_reply", "user_turn_id": 1, "failed_turn_id": 2},
+)
+HELD_TURN = MESSAGES[2:5]
+
+
 def _drive(
-    monkeypatch: pytest.MonkeyPatch, admits: bool
+    monkeypatch: pytest.MonkeyPatch,
+    admits: bool | list[bool],
+    messages: tuple[dict[str, object], ...] = MESSAGES,
 ) -> tuple[list[str], list[tuple[str, dict[str, str]]], list[str], list[str]]:
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _FakeTransport)
     asked: list[str] = []
+    pending = [admits] if isinstance(admits, bool) else list(admits)
 
     def admission(pc_id: str) -> bool:
         asked.append(pc_id)
-        return admits
+        return pending.pop(0) if len(pending) > 1 else pending[0]
 
     restore = peer_admission.install(admission)
     real_runner = WorkerRunner
-    pcm = base64.b64encode(b"\x01\x00" * 1600).decode()
 
     class _DrivingRunner:
         def __init__(self, *, handle_sigint: bool) -> None:
@@ -56,14 +70,7 @@ def _drive(
             assert worker is not None
             assert transport is not None
             handler = cast(_AppMessageHandler, transport.handlers["on_app_message"])
-            for message in (
-                {"type": "client_ready"},
-                {"type": "user_text", "text": "Hoy me siento cansado."},
-                {"type": "audio_turn", "phase": "begin", "seq": 0, "rate": 16000, "turn_id": "t-locked"},
-                {"type": "audio_turn", "phase": "chunk", "seq": 1, "pcm": pcm},
-                {"type": "audio_turn", "phase": "end", "seq": 2, "turn_id": "t-locked"},
-                {"type": "retry_reply", "user_turn_id": 1, "failed_turn_id": 2},
-            ):
+            for message in messages:
                 await handler(transport, message, "test-client")
             await worker.queue_frames([EndFrame()])
             await self._runner.run()
@@ -78,7 +85,7 @@ def _drive(
 
     monkeypatch.setattr(pipeline.MemoryStore, "add_turn", add_turn)
     store_calls: list[str] = []
-    for name in ("session_voice_intakes", "retry_reconnect_failure"):
+    for name in ("session_voice_intakes", "retry_reconnect_failure", "voice_intake"):
         real = getattr(pipeline.MemoryStore, name)
 
         def spy(*args: object, _real: object = real, _name: str = name, **kwargs: object) -> object:
@@ -128,3 +135,26 @@ def test_an_unlocked_peer_takes_the_same_messages(
     assert ("therapy_turn_unanswered_total", {"reason": "locked"}) not in metrics
 
 
+
+
+def test_a_held_turn_begun_before_the_lock_is_refused_at_its_end(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    del data_dir
+    persisted, metrics, store_calls, asked = _drive(monkeypatch, [True, False], HELD_TURN)
+
+    assert "voice_intake" not in store_calls
+    assert [turn for turn in persisted if turn.startswith("user:")] == []
+    assert ("therapy_turn_unanswered_total", {"reason": "locked"}) in metrics
+    assert asked == ["test-pc", "test-pc"]
+
+
+def test_a_held_turn_still_admitted_at_its_end_is_taken(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    del data_dir
+    _, metrics, store_calls, asked = _drive(monkeypatch, [True, True], HELD_TURN)
+
+    assert asked == ["test-pc", "test-pc"]
+    assert "voice_intake" in store_calls
+    assert ("therapy_turn_unanswered_total", {"reason": "locked"}) not in metrics

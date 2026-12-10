@@ -123,6 +123,7 @@ def test_a_quoted_java_environment_assignment_is_one_argument(
 @pytest.mark.parametrize("probe", ["gui", "nongui"])
 def test_unavailable_native_identity_never_uses_a_firefox_argv_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lookup: str, probe: str,
+    wait_until: Callable[..., None],
 ) -> None:
     sleep = shutil.which("sleep")
     assert sleep is not None
@@ -132,6 +133,7 @@ def test_unavailable_native_identity_never_uses_a_firefox_argv_zero(
     child = subprocess.Popen([str(disguised), "30"])
     try:
         process = psutil.Process(child.pid)
+        wait_until(lambda: bool(process.cmdline()))
         native = process._proc
         native_type = type(native)
         native_exe = cast("Callable[[object], str]", native_type.exe)

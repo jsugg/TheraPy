@@ -153,9 +153,11 @@ class TextTurnService:
                             require_stored_session=True,
                         )
                     persona = self.store.session_persona(session_id)
+                    style = self.store.get_conversation_style()
                     dispatched = True
                     reply = await self.responder.respond(
                         text, context, history=history, language=language, persona=persona,
+                        style=style,
                     )
                     if not reply.strip():
                         raise ValueError("Provider returned an empty HTTP reply")

@@ -27,6 +27,11 @@ from therapy.database import (
     owner_key_directory,
 )
 from therapy.dialogue.outreach import ProactivityService
+from therapy.dialogue.styles import (
+    CONVERSATION_STYLES,
+    ConversationStyle,
+    resolve_conversation_style,
+)
 from therapy.knowledge.research import ResearchKB
 from therapy.knowledge.schema import SCHEMA_VERSION, migrate_database
 from therapy.knowledge.user_model import UserModel
@@ -453,6 +458,18 @@ def _normalize_v1_reconnect_history(turns: list[dict[str, object]]) -> None:
             row[flag] = 1
 
 
+def _archived_conversation_style(
+    snapshot: Mapping[str, object],
+) -> ConversationStyle | None:
+    """The archive's style, or None for anything absent or malformed: an
+    unreadable preference must never cost the owner the rest of the archive."""
+    preferences = snapshot.get("preferences")
+    if not isinstance(preferences, dict):
+        return None
+    value = cast(dict[object, object], preferences).get("conversation_style")
+    return resolve_conversation_style(value) if value in CONVERSATION_STYLES else None
+
+
 class DataSovereignty:
     """Coordinate every personal store without leaking framework concerns inward."""
 
@@ -520,6 +537,14 @@ class DataSovereignty:
                 # archive without any opens in a TheraPy that has never had them.
                 if readings:
                     tables[EMOTION_READINGS] = readings
+                style = (
+                    connection.execute(
+                        "SELECT value FROM account_preferences "
+                        "WHERE key = 'conversation_style'"
+                    ).fetchone()
+                    if _table_exists(connection, "account_preferences")
+                    else None
+                )
                 key_root = owner_key_directory(self.data_dir, connection)
                 files = self._export_files(tables, key_root)
         snapshot: dict[str, object] = {
@@ -530,6 +555,11 @@ class DataSovereignty:
             "tables": tables,
             "files": files,
         }
+        # Only once chosen, so an account that never picked one exports as before.
+        if style is not None:
+            snapshot["preferences"] = {
+                "conversation_style": resolve_conversation_style(style["value"])
+            }
         from therapy.accounts.scope import auth_required
 
         if auth_required():
@@ -582,6 +612,7 @@ class DataSovereignty:
         dict[str, list[dict[str, object]]],
         dict[str, bytes],
         list[tuple[str, dict[str, object]]],
+        ConversationStyle | None,
     ]:
         from therapy.accounts.scope import auth_required
 
@@ -748,19 +779,20 @@ class DataSovereignty:
                 path for path, _ in references if path.startswith("audio/")
             }:
                 _validate_wav(files[relative])
-            return tables, files, references
+            return tables, files, references, _archived_conversation_style(snapshot)
 
     def prepare_restore(
         self, snapshot: Mapping[str, object]
     ) -> Callable[[], dict[str, int | str]]:
         """Validate an archive and return the operation that applies it."""
-        tables, files, references = self._validate_snapshot(snapshot)
+        tables, files, references, conversation_style = self._validate_snapshot(snapshot)
         return partial(
             self._apply_restore,
             tables,
             files,
             references,
             legacy=snapshot["version"] == 1,
+            conversation_style=conversation_style,
         )
 
     def restore_snapshot(self, snapshot: Mapping[str, object]) -> dict[str, int | str]:
@@ -774,6 +806,7 @@ class DataSovereignty:
         references: list[tuple[str, dict[str, object]]],
         *,
         legacy: bool,
+        conversation_style: ConversationStyle | None = None,
     ) -> dict[str, int | str]:
         self._check_restore_private_paths()
         token = uuid4().hex
@@ -806,6 +839,19 @@ class DataSovereignty:
                     "ON CONFLICT(id) DO UPDATE SET token = excluded.token",
                     (token,),
                 )
+                # On this connection, never through MemoryStore: a staged
+                # database may not have the table, and the restore is one commit.
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS account_preferences "
+                    "(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                )
+                connection.execute("DELETE FROM account_preferences")
+                if conversation_style is not None:
+                    connection.execute(
+                        "INSERT INTO account_preferences (key, value, updated_at) "
+                        "VALUES ('conversation_style', ?, ?)",
+                        (conversation_style, _utc_now()),
+                    )
                 needs_checkpoint = had_reading_table or EMOTION_READINGS in tables
                 if _table_exists(connection, PENDING_SER_DELETES):
                     connection.execute(f"DELETE FROM {PENDING_SER_DELETES}")

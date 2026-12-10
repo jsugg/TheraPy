@@ -133,6 +133,21 @@ def test_hands_free_attachment_failure_reports_microphone_error(app: AppHarness,
         window.__repairVoiceRoute = () => { rejectFirst = false; };
     }""")
     app.page.locator("#hands-free").click()
+    if app.page.evaluate("() => Boolean(captureGraph?.ledger)"):
+        # A capture ledger records hands-free itself: the live sender is never asked for the mic.
+        app.page.wait_for_function(
+            "() => voiceMicrophoneRequest === null && captureSource?.track === micTrack && micInputPolicyReady()"
+        )
+        _type_and_see_reply(app, "chat stays up with hands-free on")
+        observed = app.page.evaluate("""() => ({
+            handsFree: document.getElementById("hands-free").getAttribute("aria-pressed"),
+            rejected: window.__rejectedVoiceRoute ?? false,
+            cause: document.getElementById("network-banner").dataset.cause ?? null,
+            senderTrack: window.__rtc.latest().getSenders()[0].track?.readyState ?? null,
+        })""")
+        assert observed == {"handsFree": "true", "rejected": False, "cause": None, "senderTrack": None}
+        assert app.peer_id() == peer
+        return
     app.page.wait_for_function("() => voiceMicrophoneRequest === null && window.__rejectedVoiceRoute")
     _type_and_see_reply(app, "chat stays up after voice failure")
     observed = app.page.evaluate("""() => ({

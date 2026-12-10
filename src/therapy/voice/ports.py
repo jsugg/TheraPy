@@ -14,6 +14,7 @@ from therapy.voice.contracts import (
     WebRTCIceCandidate,
     WebRTCOffer,
 )
+from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 
 
 class VoiceGateway(Protocol):
@@ -27,7 +28,11 @@ class VoiceGateway(Protocol):
     ) -> WebRTCAnswer: ...
 
     async def add_ice_candidate(
-        self, peer_id: str, candidate: WebRTCIceCandidate
+        self,
+        peer_id: str,
+        candidate: WebRTCIceCandidate,
+        *,
+        account_id: str = DEFAULT_ACCOUNT_ID,
     ) -> bool: ...
 
     async def disconnect(
@@ -38,6 +43,7 @@ class VoiceGateway(Protocol):
         pending_turn_ids: tuple[str, ...] = (),
         wait_for_departure: bool = True,
         page: PageRef | None = None,
+        account_id: str = DEFAULT_ACCOUNT_ID,
     ) -> bool: ...
 
     async def close(self) -> None: ...
@@ -68,7 +74,9 @@ class ReportsReach(Protocol):
 class ReportsSessions(Protocol):
     """A gateway that knows which sessions are held with no row yet (C2 G3)."""
 
-    def ephemeral_session(self, session_id: str) -> EphemeralSession | None: ...
+    def ephemeral_session(
+        self, session_id: str, *, account_id: str = DEFAULT_ACCOUNT_ID
+    ) -> EphemeralSession | None: ...
 
 
 @runtime_checkable
@@ -79,6 +87,20 @@ class ForgetsSessions(Protocol):
     """
 
     def forget_sessions(self, session_ids: Iterable[str] | None = None) -> None: ...
+
+
+@runtime_checkable
+class EvictsAccounts(Protocol):
+    """A gateway that can end every call of one account at once. On its event loop."""
+
+    def disconnect_account(self, account_id: str) -> int: ...
+
+
+@runtime_checkable
+class ReenablesAccounts(Protocol):
+    """A gateway that resumes session closing when an account is switched back on."""
+
+    def enable_account(self, account_id: str) -> None: ...
 
 
 @runtime_checkable

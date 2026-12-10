@@ -34,6 +34,7 @@ from collections.abc import (
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Final, cast
 
@@ -476,6 +477,13 @@ def said(
     return bodies
 
 
+def _account_root(data_dir: Path, account: str | None) -> Path | None:
+    """The rig's accounts, each in a root of its own under the owner's."""
+    if account is None or account == DEFAULT_ACCOUNT_ID:
+        return None
+    return data_dir / "accounts" / account
+
+
 @dataclass(eq=False, slots=True)
 class Rig:
     """The dispatcher, its workers, and what main would have pushed."""
@@ -547,6 +555,7 @@ class Rig:
                 persona=persona,
                 materialization_capability=capability,
                 account_id=account or DEFAULT_ACCOUNT_ID,
+                data_dir=_account_root(self.store.data_dir, account),
             ),
             OfferOrderingToken(page, sequence, shows_ack=shows_ack),
         )
@@ -681,10 +690,19 @@ async def hosted_workers(
     dispatcher = WorkerDispatcher(
         worker_count=count,
         leases=LeaseClock(store.next_boot_epoch()),
-        ledger=PushLedger(recorded, show_within_s=show_within_s),
+        ledger=PushLedger(
+            recorded,
+            show_within_s=show_within_s,
+            notify_member=lambda _account, session_id: recorded(session_id),
+        ),
         resume_grace_s=grace_s,
         release_claims=release,
         owes_work=store.voice_recovery_placement,
+        member_release_claims=lambda _account, pc_id: release(pc_id),
+        member_owes_work=lambda _account, session: store.voice_recovery_placement(
+            session
+        ),
+        member_finalizer=lambda _account: home,
         owing_sessions=store.sessions_owing_voice_work,
         observe_work=store.voice_recovery_placements,
         close_attempts=close_attempts,
@@ -723,6 +741,8 @@ async def hosted_workers(
                         recovery_runner or _recovery(store, recoveries, index),
                     ),
                     stores=stores,
+                    data_dir_of=partial(_account_root, data_dir),
+                    account_stores=lambda _root: stores(),
                 )
                 with _standing_in_for(index):
                     host.install()

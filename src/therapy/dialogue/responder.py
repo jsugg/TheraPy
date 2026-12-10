@@ -20,6 +20,7 @@ from therapy.dialogue.policy import (
     plain_text_reply_note,
     reply_language_reminder,
 )
+from therapy.dialogue.styles import DEFAULT_CONVERSATION_STYLE, ConversationStyle
 from therapy.knowledge.context import TurnContext
 from therapy.llm_compat import post_ollama_completion
 from therapy.memory.summarizer import LOCAL_REPLY_MAX_TOKENS
@@ -44,21 +45,27 @@ class TextResponder(Protocol):
         history: list[Message],
         language: str,
         persona: str | None = None,
+        style: ConversationStyle = DEFAULT_CONVERSATION_STYLE,
     ) -> str: ...
 
 
 def system_text(
-    context: TurnContext, persona: str | None = None, *, language: str | None = None
+    context: TurnContext,
+    persona: str | None = None,
+    *,
+    language: str | None = None,
+    style: ConversationStyle = DEFAULT_CONVERSATION_STYLE,
 ) -> str:
     """The persona plus this turn's assembled memory, as one system instruction.
 
     The voice path sends these as two system messages; the request/response
     providers take a single system string, so they are joined here. `persona`
     is the conversation's character, resolved from the session by the caller, so
-    a typed turn is answered by the same character a spoken one would be.
+    a typed turn is answered by the same character a spoken one would be;
+    `style` is the account's conversation style, read the same way.
     """
     note = context.get("note")
-    prompt = build_system_prompt(persona)
+    prompt = build_system_prompt(persona, style=style)
     if note:
         prompt = f"{prompt}\n\n{note}"
     if language is not None:
@@ -90,6 +97,7 @@ class _DeterministicResponder:
         history: list[Message],
         language: str,
         persona: str | None = None,
+        style: ConversationStyle = DEFAULT_CONVERSATION_STYLE,
     ) -> str:
         resolution = context.get("resolution")
         if resolution is not None:
@@ -118,6 +126,7 @@ class _AnthropicResponder:
         history: list[Message],
         language: str,
         persona: str | None = None,
+        style: ConversationStyle = DEFAULT_CONVERSATION_STYLE,
     ) -> str:
         from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 
@@ -129,7 +138,7 @@ class _AnthropicResponder:
         ) as client:
             message = await client.messages.create(
                 model=self._model,
-                system=system_text(context, persona, language=language),
+                system=system_text(context, persona, language=language, style=style),
                 messages=cast("list[MessageParam]", _conversation(history, text)),
                 max_tokens=1_024,
             )
@@ -168,11 +177,15 @@ class _OpenAICompatibleResponder:
         history: list[Message],
         language: str,
         persona: str | None = None,
+        style: ConversationStyle = DEFAULT_CONVERSATION_STYLE,
     ) -> str:
         import httpx
 
         messages: list[Message] = [
-            {"role": "system", "content": system_text(context, persona, language=language)},
+            {
+                "role": "system",
+                "content": system_text(context, persona, language=language, style=style),
+            },
             *_conversation(history, text),
         ]
         payload: dict[str, object] = {"model": self._model, "messages": messages}

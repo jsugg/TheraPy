@@ -59,6 +59,7 @@
       this.ordered = options.ordered !== false;
       this.readyState = "connecting";
       this.sent = [];
+      this.bufferedAmount = 0;
       for (const type of ["open", "message", "close"]) {
         let handler = null;
         const listener = (event) => handler?.call(this, event);
@@ -80,6 +81,7 @@
     send(payload) {
       if (this.readyState !== "open") throw new Error("channel is not open");
       this.sent.push(payload);
+      this.server?.carry(payload);
     }
 
     close() {
@@ -349,6 +351,73 @@
     channel.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) }));
   }
 
+  /* The server's side of `audio_turn`, behind a send buffer that drains at `bytesPerSecond`, as
+   * the owner's phone's data channel did (21-32 KB/s). A message reaches the server once its bytes
+   * have drained. An `end` with audio is accepted durably, a second copy as the duplicate it is;
+   * an empty `end` is answered rejected/empty (pipeline.py, phase `end`). `trains` counts the
+   * copies of each turn's audio the server received. */
+  function serveAudioTurns({ bytesPerSecond = Infinity } = {}) {
+    const channel = channelOf();
+    if (!channel) throw new Error("no data channel has been created yet");
+    const server = { trains: {}, received: [], open: new Map() };
+    const queue = [];
+    let head = 0;
+    const answer = (message) => setTimeout(() => {
+      if (channel.readyState === "open") {
+        channel.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) }));
+      }
+    }, 0);
+    const arrive = (payload) => {
+      const message = JSON.parse(payload);
+      if (message.type !== "audio_turn") return;
+      const { turn_id: id, phase } = message;
+      server.received.push({ id, phase, at: performance.now() });
+      if (phase === "begin") server.open.set(id, { session: message.session_id, samples: 0 });
+      const turn = server.open.get(id);
+      if (phase === "chunk" && turn) turn.samples += atob(message.pcm).length / 2;
+      if (phase !== "end") return;
+      server.open.delete(id);
+      if (!turn?.samples) {
+        answer({ type: "audio_turn_ack", turn_id: id, status: "rejected", reason: "empty" });
+        return;
+      }
+      server.trains[id] = [...(server.trains[id] || []), turn.samples];
+      answer({ type: "audio_turn_ack", turn_id: id, session_id: turn.session,
+        status: "accepted", acceptance: "durable_audio" });
+    };
+    let last = performance.now();
+    const drain = setInterval(() => {
+      const now = performance.now();
+      let budget = (now - last) * bytesPerSecond / 1000;
+      last = now;
+      while (queue.length && budget > 0) {
+        const left = queue[0].length - head;
+        if (budget < left) {
+          head += budget;
+          channel.bufferedAmount -= budget;
+          break;
+        }
+        budget -= left;
+        channel.bufferedAmount -= left;
+        head = 0;
+        arrive(queue.shift());
+      }
+      if (!queue.length) channel.bufferedAmount = 0;
+      if (channel.readyState === "closed") clearInterval(drain);
+    }, 20);
+    channel.server = {
+      carry(payload) {
+        if (bytesPerSecond === Infinity) {
+          arrive(payload);
+          return;
+        }
+        queue.push(payload);
+        channel.bufferedAmount += payload.length;
+      },
+    };
+    return server;
+  }
+
   /* Arm the next peer's ICE gathering timeline (see the class comment). Times
    * are milliseconds on the page clock, so a fake-clock test steps them. Call
    * before the action that builds the peer.
@@ -404,6 +473,10 @@
     openChannel,
     closeChannel,
     deliver,
+    serveAudioTurns(options) {
+      window.__audioServer = serveAudioTurns(options);
+      return true;
+    },
     planGathering,
     planStats,
     latest: () => peers[peers.length - 1] || null,

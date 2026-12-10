@@ -21,7 +21,12 @@ import pytest
 
 from tests.suites.dom.capture_clock_diagnostics import capture_clock_observation
 from tests.suites.dom.harness import AppHarness
-from tests.suites.dom.ramp_microphone import go_live, open_ramp_microphone, play
+from tests.suites.dom.ramp_microphone import (
+    go_live,
+    open_ramp_microphone,
+    play,
+    speak_in_band,
+)
 
 pytestmark = pytest.mark.dom
 
@@ -101,6 +106,7 @@ def test_a_hands_free_turn_signals_its_start_and_end(app: AppHarness) -> None:
 
         # The source becomes quiet when the ramp ends. Both the onset and the
         # following silence traverse the worker's native detector.
+        speak_in_band(app)
         play(app, 8000, 6000)
         app.page.wait_for_function(
             "() => window.Turn.state === 'capturing'", timeout=4000

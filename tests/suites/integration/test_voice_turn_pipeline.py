@@ -8300,6 +8300,11 @@ def test_fresh_missing_audio_retries_canonical_text_until_audio_exists(
 
     async def deliver(handler: _AppMessageHandler, transport: object) -> None:
         await _deliver_audio_turn(handler, transport, turn_id)
+        # The later turn follows the stored reply: sent before it, it would be the
+        # same thought, and one reply would answer both (owner decision 2026-12-10).
+        await _until(
+            lambda: len(_all_stored_assistant_turn_texts()) == 1, "the first reply stored", 5.0
+        )
         await _deliver_audio_turn(handler, transport, later_turn_id)
         deadline = asyncio.get_running_loop().time() + 3.0
         saw_later_before_recovery = False
@@ -10329,7 +10334,7 @@ def exercise_whole_turn_backend(
         monkeypatch.setattr(pipeline._ForegroundReplyDeadline, "process_frame", observe_dispatch)  # pyright: ignore[reportPrivateUsage]
         monkeypatch.setattr(MemoryStore, "session_turns", fail_historical_read)
 
-    def voice(_settings: KokoroTTSSettings) -> FrameProcessor:
+    def voice(_settings: KokoroTTSSettings, **_: object) -> FrameProcessor:
         return pipeline._DeterministicTestTTS()  # pyright: ignore[reportPrivateUsage]
 
     monkeypatch.setattr(pipeline, "MultilingualWhisperSTTService", Segmented)
@@ -10794,7 +10799,7 @@ def exercise_exhausted_decode_against_silence_backstop(
     monkeypatch.setattr(pipeline, "_TURN_NO_PROGRESS_S", quiet_s)
     monkeypatch.setattr(pipeline, "_TURN_INTAKE_GRACE_S", 0.0)
 
-    def voice(_settings: KokoroTTSSettings) -> FrameProcessor:
+    def voice(_settings: KokoroTTSSettings, **_: object) -> FrameProcessor:
         return pipeline._DeterministicTestTTS()  # pyright: ignore[reportPrivateUsage]
 
     monkeypatch.setattr(pipeline, "_bind_connection_voice", voice)
@@ -10844,7 +10849,9 @@ def exercise_exhausted_decode_against_silence_backstop(
     async def transcribe(
         self: InferenceClient, pcm: bytes, *, no_speech: float, priority: str,
         language: str | None = None, ended_ms_ago: float | None = None,
+        turn_id: str | None = None,
     ) -> pipeline.DecodedUtterance:
+        assert turn_id is not None
         held = await asyncio.to_thread(store.voice_intake, turn_id, include_pcm=False)
         if held is not None and held.claim_token is not None:
             entered_claims.append(held.claim_token)
@@ -10853,7 +10860,7 @@ def exercise_exhausted_decode_against_silence_backstop(
             if kind == "decode":
                 return await real_transcribe(
                     self, pcm, no_speech=no_speech, priority=priority, language=language,
-                    ended_ms_ago=ended_ms_ago,
+                    ended_ms_ago=ended_ms_ago, turn_id=turn_id,
                 )
         raise InferenceUnavailable(kind)
 
@@ -13068,6 +13075,10 @@ def _real_recogniser(
 #: One second of a tap on a phone that heard nothing: peak 1, field 2026-12-08.
 _A_TAP_WITH_NO_SIGNAL = b"\x01\x00\xff\xff" * 8_000
 
+#: 2.1 s of a tap peaking at 26, field 2026-12-09 turn edc59531: 29.9 s in
+#: Whisper for nothing, past the phone's 25 s budget.
+_A_TAP_AT_THE_FIELD_PEAK = b"\x1a\x00\xe6\xff" * 8_400
+
 
 async def _await_outcomes(minimum: int, *, within_s: float) -> float:
     """Seconds until `minimum` outcomes arrived, or `within_s` if they never did."""
@@ -13080,8 +13091,11 @@ async def _await_outcomes(minimum: int, *, within_s: float) -> float:
 
 
 @pytest.mark.usefixtures("fixed_session_artifacts")
+@pytest.mark.parametrize(
+    "tap", [_A_TAP_WITH_NO_SIGNAL, _A_TAP_AT_THE_FIELD_PEAK], ids=["peak_1", "peak_26"]
+)
 def test_a_tap_with_no_signal_is_settled_quiet_at_once(
-    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, tap: bytes
 ) -> None:
     """A tap the recogniser skipped for having no signal is settled in well under 2 s.
 
@@ -13094,7 +13108,7 @@ def test_a_tap_with_no_signal_is_settled_quiet_at_once(
 
     async def deliver(handler: _AppMessageHandler, transport: object) -> None:
         await _deliver_audio_turn(
-            handler, transport, "tap-with-no-signal", audio=_A_TAP_WITH_NO_SIGNAL
+            handler, transport, "tap-with-no-signal", audio=tap
         )
         settled_after.append(await _await_outcomes(1, within_s=6.0))
 
@@ -14148,8 +14162,9 @@ class _HeldTextResponder:
         history: list[Message],
         language: str,
         persona: str | None = None,
+        style: str = "standard",
     ) -> str:
-        del text, context, history, language, persona
+        del text, context, history, language, persona, style
         self.called.set()
         assert await asyncio.to_thread(self.release.wait, 5.0), "never released"
         return self.reply
@@ -14987,6 +15002,15 @@ async def _barge_in(
     )
 
 
+async def _an_interruption_at_the_source() -> None:
+    """An interruption down the whole pipeline while a reply is not yet recorded, as the
+    live microphone's own detection still makes one. A held turn's opening no longer
+    does: the reply waits for the owner instead (owner decision 2026-12-10)."""
+    transport = _RecordingTransport.current
+    assert transport is not None
+    await transport.input_processor.queue_frame(InterruptionFrame())
+
+
 def _seam_outcome(log: io.StringIO, seam: str, outcome: str) -> bool:
     return bool(_logged(log, "test_seam", operation=seam, outcome=outcome))
 
@@ -15512,9 +15536,9 @@ def test_a_boundary_cut_off_while_it_is_drained_still_gets_its_request(
 ) -> None:
     """A boundary that drained a turn owes that turn its request, whatever cuts in. B's
     model is writing its reply to a typed T when B takes up and recognizes a recording
-    U; U's boundary is held after its drain (`hold_after_recognition`) when the owner
-    starts speaking over the pipeline, and the interruption goes all the way through
-    while the boundary is held. Once the boundary is let go, U is asked of the model
+    U; U's boundary is held after its drain (`hold_after_recognition`) when an
+    interruption comes down the pipeline and goes all the way through while the
+    boundary is held. Once the boundary is let go, U is asked of the model
     and answered, once.
 
     Observation window: from B's start until U's intake reads `completed`, each wait
@@ -15556,7 +15580,7 @@ def test_a_boundary_cut_off_while_it_is_drained_still_gets_its_request(
     monkeypatch.setattr(pipeline, "DeterministicTestLLM", _TypedReplyStillWriting)
     written = _words_at_the_relay(monkeypatch)
     session_id = MemoryStore().create_session()
-    turn_u, turn_v = str(uuid.uuid4()), str(uuid.uuid4())
+    turn_u = str(uuid.uuid4())
     seam = "hold_after_recognition"
     within_s = 10.0
 
@@ -15579,10 +15603,10 @@ def test_a_boundary_cut_off_while_it_is_drained_still_gets_its_request(
                 within_s,
             )
             before = _interruptions_through()
-            await _barge_in(handler, transport, turn_v)
+            await _an_interruption_at_the_source()
             await _until(
                 lambda: _interruptions_through() > before,
-                "the barge-in's interruption all the way through",
+                "the interruption all the way through",
                 within_s,
             )
         finally:
@@ -16156,9 +16180,8 @@ def test_a_boundary_cut_off_while_it_persists_keeps_its_turns_past_the_next_boun
     """Sol #2 (review-8fed85f): a boundary's turns are that boundary's alone, and the
     boundaries an interruption leaves running take their turns one after the other. B's
     model is still writing its reply to a typed T0 when B takes up a recording U; U's
-    boundary is storing U (its observation held here) when the owner starts speaking
-    over the pipeline, which cuts the boundary's frame off while its shielded work runs
-    on. The owner then types T2, whose request reaches the assembler as a second, empty
+    boundary is storing U (its observation held here) when an interruption comes down
+    the pipeline, which cuts the boundary's frame off while its shielded work runs on. The owner then types T2, whose request reaches the assembler as a second, empty
     boundary while U's still persists. U's boundary still registers U and U is answered,
     once.
 
@@ -16206,7 +16229,7 @@ def test_a_boundary_cut_off_while_it_persists_keeps_its_turns_past_the_next_boun
 
     monkeypatch.setattr(pipeline, "UserTurnAssembler", _SecondBoundaryLetsTheFirstOn)
     session_id = MemoryStore().create_session()
-    turn_u, turn_v = str(uuid.uuid4()), str(uuid.uuid4())
+    turn_u = str(uuid.uuid4())
     within_s = 10.0
 
     async def deliver(handler: _AppMessageHandler, transport: object) -> None:
@@ -16221,10 +16244,10 @@ def test_a_boundary_cut_off_while_it_persists_keeps_its_turns_past_the_next_boun
             await _deliver_audio_turn(handler, transport, turn_u)
             await _until(storing.is_set, "U's boundary storing U", within_s)
             before = _interruptions_at_the_context()
-            await _barge_in(handler, transport, turn_v)
+            await _an_interruption_at_the_source()
             await _until(
                 lambda: _interruptions_at_the_context() > before,
-                "the barge-in's interruption all the way through",
+                "the interruption all the way through",
                 within_s,
             )
             await handler(transport, {"type": "user_text", "text": later}, "c")
@@ -17192,8 +17215,8 @@ def test_a_typed_request_flushed_before_the_assembler_leaves_nothing_in_the_ledg
     """Sol #6 / Fable P3-4 (review-8fed85f): a typed request flushed upstream of the
     assembler, where it is still ordinary, leaves no obligation behind it. B's model is
     still writing its reply to a typed T0 when the owner types T1; T1's words are held
-    on their way to the assembler, its request queued behind them, when the owner
-    starts speaking over the reply, and the barge-in flushes T1's request. At B's next
+    on their way to the assembler, its request queued behind them, when an interruption
+    comes down the pipeline and flushes T1's request. At B's next
     pass, the ledger holds nothing for T1.
 
     Observation window: from the barge-in's interruption settled at the context until
@@ -17240,7 +17263,6 @@ def test_a_typed_request_flushed_before_the_assembler_leaves_nothing_in_the_ledg
 
     monkeypatch.setattr(MemoryStore, "renew_voice_intake_claims", renew_counted)
     session_id = MemoryStore().create_session()
-    turn_v = str(uuid.uuid4())
     within_s = 10.0
     still_open: list[int] = []
 
@@ -17259,10 +17281,10 @@ def test_a_typed_request_flushed_before_the_assembler_leaves_nothing_in_the_ledg
             within_s,
         )
         before = _interruptions_at_the_context()
-        await _barge_in(handler, transport, turn_v)
+        await _an_interruption_at_the_source()
         await _until(
             lambda: _interruptions_at_the_context() > before,
-            "the barge-in's interruption all the way through",
+            "the interruption all the way through",
             within_s,
         )
         passes = len(renewals)
@@ -27202,3 +27224,140 @@ def test_the_next_live_turn_uses_the_changed_crisis_country(
     second_prompt = "\n".join(second.said("system"))
     assert ": 988" in second_prompt
     assert "CVV crisis support: 188" not in second_prompt
+
+
+@pytest.mark.parametrize("posted", [True, False])
+def test_a_turn_logs_when_its_begin_first_chunk_and_end_arrive_and_a_posted_close_is_not_unanswered(
+    monkeypatch: pytest.MonkeyPatch,
+    data_dir: Path,
+    metric_calls: list[MetricCall],
+    caplog: pytest.LogCaptureFixture,
+    posted: bool,
+) -> None:
+    """Field, 2026-12-09: the server logged no arrival times, so how slowly the phone's channel
+    carried a turn had to be inferred. Each turn's `begin`, first chunk and `end` are logged with
+    their PCM bytes. A turn whose audio went over HTTP closes its channel opening with an empty
+    `end` marked `posted`: answered rejected/empty, but not counted as a turn that went unanswered.
+    """
+    del data_dir
+    refused, posted_turn = "8d6f2c0a-1b1e-4c55-9a43-2f0e5d8c7a01", "8d6f2c0a-1b1e-4c55-9a43-2f0e5d8c7a02"
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
+    pcm = base64.b64encode(b"\x10\x27\xf0\xd8" * 800).decode("ascii")
+    end: dict[str, object] = {"phase": "end", "seq": 1, "rate": 16_000}
+    if posted:
+        end["posted"] = True
+
+    async def deliver(handler: _AppMessageHandler, transport: object) -> None:
+        for turn_id, messages in (
+            (refused, (
+                {"phase": "begin", "seq": 0, "rate": 48_000},
+                {"phase": "chunk", "seq": 1, "rate": 48_000, "pcm": pcm},
+                {"phase": "end", "seq": 2, "rate": 48_000},
+            )),
+            (posted_turn, ({"phase": "begin", "seq": 0, "rate": 16_000}, end)),
+        ):
+            for message in messages:
+                await handler(
+                    transport,
+                    {"type": "audio_turn", "turn_id": turn_id, **message},
+                    "test-client",
+                )
+        for _ in range(200):
+            if len(_recorded_acks()) >= 2:
+                break
+            await asyncio.sleep(0.01)
+
+    with caplog.at_level(logging.INFO), finalizing_runner(5.0) as scenario_runner:
+        _run_bot_with_delivery(monkeypatch, deliver, runner=scenario_runner)
+
+    arrivals = [
+        (
+            getattr(record, "turn_id", None),
+            getattr(record, "operation", None),
+            getattr(record, "held_bytes", None),
+        )
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "voice.audio_turn_arrived"
+    ]
+    assert arrivals == [
+        (refused, "begin", 0),
+        (refused, "first_chunk", 3200),
+        (refused, "end", 0),
+        (posted_turn, "begin", 0),
+        (posted_turn, "posted_end" if posted else "end", 0),
+    ]
+    reasons = [
+        call[2].get("reason")
+        for call in metric_calls
+        if call[0] == "therapy_turn_unanswered_total"
+    ]
+    assert reasons == (["unsupported_rate"] if posted else ["unsupported_rate", "empty"])
+
+
+def test_a_posted_turn_is_answered_once_and_its_empty_close_mid_answer_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    data_dir: Path,
+    broad_log: io.StringIO,
+    metric_calls: list[MetricCall],
+) -> None:
+    """L0 on a real pipeline. The page opens a turn on its channel (`begin`), sends the audio
+    over POST, which stores it as the route does and wakes the session's owner, and closes the
+    opening with an empty `end` marked `posted` once the POST is accepted. That close lands while
+    the turn is being answered.
+
+    Observation window: from the wake to the turn answered, bounded by `within_s`. Reddening
+    value: the turn answered twice or not at all, the close answered other than rejected/empty, or
+    the close counted as a turn that went unanswered."""
+    del data_dir
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    words = "This one went over the other road."
+    _simulate_stt_on_release(monkeypatch, words)
+    peers = _HandOffPeers()
+    peers.install(monkeypatch)
+    dispatched = _record_dispatches(monkeypatch)
+    session_id = MemoryStore().create_session()
+    turn = str(uuid.uuid4())
+    within_s = 10.0
+
+    async def until(condition: Callable[[], bool], what: str) -> None:
+        await _until(condition, what, within_s)
+
+    async def scenario() -> list[object]:
+        gateway = peers.gateway()
+        target = SessionTarget(session_id=session_id, new_session=False)
+        try:
+            peer = await gateway.negotiate(WebRTCOffer(sdp="posting-page", type="offer"), target)
+            await _promoted(gateway)
+            handler, transport = await peers.app_handler(peer.pc_id)
+            opening = {"type": "audio_turn", "turn_id": turn, "rate": 16_000}
+            await handler(
+                transport,
+                {**opening, "phase": "begin", "seq": 0, "session_id": session_id, "live": True},
+                "test-client",
+            )
+            MemoryStore().accept_voice_intake(session_id, turn, b"\x10\x27\xf0\xd8" * 8000, 16_000)
+            gateway.wake_intake(peer.pc_id)
+            await until(lambda: any(d.boundary == (turn,) for d in dispatched), "its reply dispatched")
+            await handler(transport, {**opening, "phase": "end", "seq": 1, "posted": True}, "test-client")
+            await until(lambda: _roles(session_id).count("assistant") == 1, "it answered")
+            await asyncio.sleep(0.5)
+            return list(peers.transports[peer.pc_id].output_processor.messages)
+        finally:
+            await gateway.close()
+
+    with finalizing_runner(5.0) as scenario_runner:
+        try:
+            messages = scenario_runner.run(scenario())
+        except AssertionError as exc:
+            raise AssertionError(f"{exc}; trail={_event_trail(broad_log)}") from exc
+
+    acks = [m for m in messages if _is_audio_turn_ack(m)]
+    turns = MemoryStore().session_turns(session_id)
+    print(f"[posted turn] acks={acks} roles={[t['role'] for t in turns]}")
+    assert [t["text"] for t in turns if t["role"] == "user"] == [words]
+    assert [t["role"] for t in turns].count("assistant") == 1
+    assert [dict(cast("Mapping[str, object]", a)) for a in acks] == [
+        {"type": "audio_turn_ack", "turn_id": turn, "status": "rejected", "reason": "empty"}
+    ], acks
+    assert not [c for c in metric_calls if c[0] == "therapy_turn_unanswered_total"]

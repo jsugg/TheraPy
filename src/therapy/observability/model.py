@@ -243,10 +243,12 @@ class RoutePolicy:
 HTTP_ROUTE_MANIFEST: tuple[RoutePolicy, ...] = (
     RoutePolicy("GET", "/health", "health", broad_traced=False),
     RoutePolicy("GET", "/ready", "ready", broad_traced=False),
+    RoutePolicy("GET", "/api/version", "app_version"),
     RoutePolicy("POST", "/api/offer", "offer"),
     RoutePolicy("POST", "/api/turn", "text_turn"),
     RoutePolicy("POST", "/api/turn/displayed", "text_turn_displayed"),
     RoutePolicy("POST", "/api/voice/candidate", "add_voice_candidate"),
+    RoutePolicy("POST", "/api/voice/turn-complete", "voice_turn_complete"),
     RoutePolicy("POST", "/api/voice/disconnect", "disconnect_voice"),
     RoutePolicy("GET", "/api/ice-config", "ice_config"),
     RoutePolicy("GET", "/api/resumable", "resumable"),
@@ -254,6 +256,9 @@ HTTP_ROUTE_MANIFEST: tuple[RoutePolicy, ...] = (
     RoutePolicy("GET", "/api/sessions/{session_id}", "session_detail"),
     RoutePolicy(
         "GET", "/api/sessions/{session_id}/turns/{turn_id}/audio", "turn_audio"
+    ),
+    RoutePolicy(
+        "GET", "/api/sessions/{session_id}/turns/merged-audio", "merged_turn_audio"
     ),
     RoutePolicy("PATCH", "/api/sessions/{session_id}", "rename_session"),
     RoutePolicy("POST", "/api/sessions/{session_id}/pin", "pin_session"),
@@ -352,6 +357,10 @@ HTTP_ROUTE_MANIFEST: tuple[RoutePolicy, ...] = (
     ),
     RoutePolicy("GET", "/api/crisis-resources", "crisis_resources_config"),
     RoutePolicy("PUT", "/api/crisis-resources", "set_crisis_country"),
+    RoutePolicy("GET", "/api/preferences", "preferences"),
+    RoutePolicy(
+        "PUT", "/api/preferences/conversation-style", "set_conversation_style"
+    ),
     RoutePolicy("GET", "/", "index", broad_traced=False),
 )
 

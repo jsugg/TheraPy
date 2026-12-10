@@ -1180,7 +1180,7 @@ def test_cancel_does_not_repeat_preview_while_attachment_is_publishing(
                 ]
             )
             await asyncio.wait_for(client.message_sent.wait(), timeout=1.0)
-            assert client.messages == [_expected_archived_transcript(has_audio=False)]
+            assert client.messages == [{**_expected_archived_transcript(has_audio=False), "audio_pending": True}]
             client.message_sent.clear()
 
             await worker.queue_frame(TTSStoppedFrame(context_id="context-7"))
@@ -1215,7 +1215,7 @@ def test_cancel_does_not_repeat_preview_while_attachment_is_publishing(
                 for message in client.messages
                 if message.get("type") == "transcript_audio"
             ]
-            assert replies == [_expected_archived_transcript(has_audio=False)]
+            assert replies == [{**_expected_archived_transcript(has_audio=False), "audio_pending": True}]
             assert len(attachments) == 1
             assert attachments[0].get("has_audio") is True
             assert completed == [True]
@@ -1956,6 +1956,35 @@ def test_a_spoken_reply_sends_one_transcript_and_one_audio_attachment(
     assert attachments[0].get("role") == "assistant"
     assert attachments[0]["has_audio"] is True
     assert "audio_pending" not in attachments[0]
+def test_words_sent_ahead_of_a_voice_still_being_made_say_it_is_coming(
+    monkeypatch: pytest.MonkeyPatch, metric_calls: list[MetricCall]
+) -> None:
+    """The page asks for a reply's voice by name only while that voice is owed.
+
+    Words released by the hold while their synthesis is open carry
+    `audio_pending`; the voice then lands as an attachment the page may never
+    receive, and the page's later reads of the conversation must name the reply
+    to see it. Words released with no synthesis open (skipped TTS) carry none.
+    """
+    archiver, _, pushed, _ = _recording_archiver(monkeypatch, text_hold_s=0.01)
+
+    async def words_before_voice() -> None:
+        await _start_synthesis(archiver, "reply-1")
+        await archiver.process_frame(_tts_audio(b"\x01\x02"), DOWN)
+        await archiver.process_frame(_assistant_transcript(), DOWN)
+        await _until_published(pushed)
+
+    asyncio.run(words_before_voice())
+
+    [preview] = [
+        frame.message for frame in _of_type(pushed, OutputTransportMessageUrgentFrame)
+    ]
+    assert preview.get("type") == "transcript"
+    assert preview.get("audio_pending") is True
+    assert "_synthesis_id" not in preview
+    assert "_audio_claim" not in preview
+
+
 def test_a_timely_archive_cancels_the_text_hold_in_the_same_loop(
     monkeypatch: pytest.MonkeyPatch, metric_calls: list[MetricCall]
 ) -> None:
@@ -4800,7 +4829,7 @@ def test_slow_scheduler_decode_preserves_playback_until_live_barge_in(
                     _tts_audio(reply_pcm, context_id="u1"),
                     lease.acquire_for_replay(provenance="scheduler"),
                     pipeline._HeldTurnAudioFrame(  # pyright: ignore[reportPrivateUsage]
-                        audio=b"\x11\x00" * 800,
+                        audio=b"\x11\x01" * 800,
                         sample_rate=16_000,
                         num_channels=1,
                         client_turn_id="scheduled-turn",
@@ -4840,7 +4869,7 @@ def test_slow_scheduler_decode_preserves_playback_until_live_barge_in(
                     BotStartedSpeakingFrame(),
                     lease.acquire_for_replay(),
                     pipeline._HeldTurnAudioFrame(  # pyright: ignore[reportPrivateUsage]
-                        audio=b"\x21\x00" * 800,
+                        audio=b"\x21\x01" * 800,
                         sample_rate=16_000,
                         num_channels=1,
                         client_turn_id="fresh-named-turn",

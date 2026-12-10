@@ -12,7 +12,9 @@ from tests.suites.dom.device_repress_input import observe_device_source
 from tests.suites.dom.harness import CAPTURE_KINDS, AppHarness
 from tests.suites.dom.ramp_microphone import (
     assert_whole_ramp,
+    decode_speech_band,
     play,
+    speak_in_band,
     wait_for_phase,
     wire_turn_order,
     wire_turns,
@@ -143,7 +145,8 @@ def test_v62_refused_utterance_stays_off_the_receiver_when_a_slot_frees(
     initial = len(wire_turn_order(app))
     p.locator("#hands-free").click()
     p.wait_for_function(
-        "() => audioPeers.sender.track?.enabled && audioPeers.remote.connectionState === 'connected'"
+        """() => !pushToTalk && micTrack?.enabled && micInputPolicyReady()
+            && audioPeers.sender.track === null && audioPeers.remote.connectionState === 'connected'"""
     )
     p.evaluate(_OBSERVE_RECEIVER)
     p.evaluate("""() => {
@@ -173,12 +176,16 @@ def test_v62_refused_utterance_stays_off_the_receiver_when_a_slot_frees(
     assert result["refusals"] == 1
     assert len(wire_turn_order(app)) == initial
 
-    p.wait_for_function("() => audioPeers.sender.track?.enabled", timeout=4000)
+    p.wait_for_function(
+        "() => !handsFreeRefusalHeld() && micInputPolicyReady() && audioPeers.sender.track === null",
+        timeout=4000,
+    )
+    speak_in_band(app)
     play(app, 3200, 7500)
     wait_for_phase(app, "begin", initial + 1)
     wait_for_phase(app, "end", initial + 1)
     assert len(wire_turn_order(app)) == initial + 1
-    pcm = wire_turns(app)[wire_turn_order(app)[-1]]
+    pcm = decode_speech_band(wire_turns(app)[wire_turn_order(app)[-1]])
     if kind == "mstp":
         assert_whole_ramp(pcm, 7500, 3200)
     else:
@@ -203,7 +210,8 @@ def test_device_rate_refusal_keeps_the_next_auto_utterance_whole(
     initial = len(wire_turn_order(app))
     p.locator("#hands-free").click()
     p.wait_for_function(
-        "() => audioPeers.sender.track?.enabled && audioPeers.remote.connectionState === 'connected'"
+        """() => !pushToTalk && micTrack?.enabled && micInputPolicyReady()
+            && audioPeers.sender.track === null && audioPeers.remote.connectionState === 'connected'"""
     )
     p.evaluate(_OBSERVE_RECEIVER)
     p.evaluate("""() => {
@@ -242,7 +250,10 @@ def test_device_rate_refusal_keeps_the_next_auto_utterance_whole(
     assert result["refusals"] == 1
     assert len(wire_turn_order(app)) == initial
 
-    p.wait_for_function("() => audioPeers.sender.track?.enabled", timeout=4000)
+    p.wait_for_function(
+        "() => !handsFreeRefusalHeld() && micInputPolicyReady() && audioPeers.sender.track === null",
+        timeout=4000,
+    )
     play(app, 3200, 7500)
     schedule = p.evaluate("() => __rampMic.input.scheduledRamp")
     wait_for_phase(app, "begin", initial + 1)
@@ -264,14 +275,25 @@ def test_device_rate_refusal_keeps_the_next_auto_utterance_whole(
                  for i in range(length)]
     expected_raw = [-((schedule["base"] + frame - schedule["first"]) % 64 + 1) * 256
                     if schedule["first"] <= frame < schedule["end"] else 0 for frame in positions]
+    # The detector's 50 ms windows over its 180 Hz high-passed copy: a turn opens at the first
+    # window at the idle threshold and ends 1.2 s after the last one at three quarters of it.
     width = round(device_rate / 20)
-    levels = [math.sqrt(sum((v / 32768) ** 2 for v in expected_raw[i:i + width]) / width)
-              for i in range(0, len(expected_raw) - width + 1, width)]
-    voiced = [i for i, level in enumerate(levels) if level >= 0.045]
+    alpha = 1 / (1 + 2 * math.pi * 180 / device_rate)
+    speech: list[float] = []
+    x0, y0 = 0.0, 0.0
+    for v in expected_raw:
+        y0 = alpha * (y0 + v / 32768 - x0)
+        x0 = v / 32768
+        speech.append(y0)
+    levels = [math.sqrt(sum(y * y for y in speech[i:i + width]) / width)
+              for i in range(0, len(speech) - width + 1, width)]
+    voiced = [i for i, level in enumerate(levels) if level >= 0.055]
+    heard = [i for i, level in enumerate(levels) if level >= 0.055 * 0.75]
     assert voiced
+    assert voiced[:3] == list(range(voiced[0], voiced[0] + 3))
     onset = (voiced[0] + 1) * width
     first = onset - round(0.4 * device_rate)
-    end = (voiced[-1] + 1) * width + round(1.2 * device_rate)
+    end = (heard[-1] + 1) * width + round(1.2 * device_rate)
     assert 0 <= first < end <= len(expected_raw)
     assert positions[first:end] == list(range(positions[first], positions[end - 1] + 1))
     assert positions[first] <= schedule["first"] < schedule["end"] <= positions[end - 1] + 1

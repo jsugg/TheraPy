@@ -638,8 +638,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.pytest_context:
             # The original pytest command does not set a service role flag.
             return execute_guest(args.identity, pytest_context=True)
-        os.environ["THERAPY_INFERENCE_PROCESS"] = "1"
-        return execute_guest(args.identity)
+        role = "THERAPY_INFERENCE_PROCESS"
+        previous = os.environ.get(role)
+        os.environ[role] = "1"
+        try:
+            return execute_guest(args.identity)
+        finally:
+            if previous is None:
+                os.environ.pop(role, None)
+            else:
+                os.environ[role] = previous
     timeout_s = (
         args.timeout_s
         if args.timeout_s is not None

@@ -55,8 +55,11 @@
   let lastRun = null;
   let deferred = null;
 
+  // The account gate's lock screen holds the page as surely as the OS does:
+  // the server refuses every attempt with 423 until the owner unlocks.
   function hidden() {
-    return document.visibilityState === "hidden";
+    return document.visibilityState === "hidden"
+      || document.documentElement.classList.contains("therapy-covered");
   }
 
   function nextDelay() {
@@ -174,6 +177,8 @@
     else resume();
   });
   window.addEventListener("pageshow", resume);
+  document.addEventListener("therapy:covered", pause);
+  document.addEventListener("therapy:uncovered", resume);
 
   /* Real progress happened: the server accepted this recovery's offer and the
    * two ends are negotiating. That is no longer a recovery that keeps failing,

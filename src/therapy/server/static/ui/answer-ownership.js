@@ -7,6 +7,161 @@ let durableTranscript = null;
 let authoritativeTranscript = null;
 const pendingAssistantAttachments = new Map();
 
+// Stored messages on screen by identity, kept current from the transcript's own
+// mutations, so a merge looks a turn up instead of walking every message.
+const messagesByTurn = new Map();
+const keyOfMessage = new WeakMap();
+let messageIndexObserver = null;
+
+// A voice message merged from several recordings is found by each of their turns.
+function refreshIndexedMessage(element) {
+  for (const previous of keyOfMessage.get(element) || []) {
+    const held = messagesByTurn.get(previous);
+    held?.delete(element);
+    if (held?.size === 0) messagesByTurn.delete(previous);
+  }
+  keyOfMessage.delete(element);
+  if (element.parentNode !== chat || !element.classList.contains("msg")) return;
+  const { sessionId, turnId, mergedTurnIds } = element.dataset;
+  if (sessionId === undefined || turnId === undefined) return;
+  const keys = [...new Set([turnId, ...(mergedTurnIds || "").split(" ").filter(Boolean)])]
+    .map((id) => `${sessionId}\n${id}`);
+  for (const key of keys) {
+    if (!messagesByTurn.has(key)) messagesByTurn.set(key, new Set());
+    messagesByTurn.get(key).add(element);
+  }
+  keyOfMessage.set(element, keys);
+}
+
+function applyMessageMutations(records) {
+  for (const record of records) {
+    if (record.type === "attributes") {
+      if (record.target instanceof Element) refreshIndexedMessage(record.target);
+      continue;
+    }
+    if (record.target !== chat) continue;
+    for (const node of record.removedNodes) if (node instanceof Element) refreshIndexedMessage(node);
+    for (const node of record.addedNodes) if (node instanceof Element) refreshIndexedMessage(node);
+  }
+}
+
+function messageForTurn(sessionId, turnId) {
+  if (!messageIndexObserver) {
+    messageIndexObserver = new MutationObserver(applyMessageMutations);
+    messageIndexObserver.observe(chat, {
+      childList: true, subtree: true, attributes: true,
+      attributeFilter: ["data-turn-id", "data-session-id", "data-merged-turn-ids"],
+    });
+    for (const element of chat.children) refreshIndexedMessage(element);
+  }
+  applyMessageMutations(messageIndexObserver.takeRecords());
+  const held = messagesByTurn.get(`${sessionId}\n${turnId}`);
+  return held ? held.values().next().value : null;
+}
+
+// Where this page's last read of a conversation ended, the rows it returned that are
+// not on screen yet, and the utterances it last saw in progress. The cursor moves when
+// a read arrives, whatever its caller then draws, so a per-turn read asks the server
+// for what changed since and, by name, for everything that may still change.
+let conversationReads = null;
+// Replies whose words arrived ahead of a voice still being made, by turn id: an old
+// row gains its audio without a new row, so only a read that names it can see the
+// change. A reply can stay voiceless for good (a call cut short), so one is awaited for
+// the recovery horizon from its words at most.
+const repliesAwaitingVoice = new Map();
+const REPLY_VOICE_HORIZON_MS = typeof DURABLE_VOICE_RECOVERY_HORIZON_MS === "number"
+  ? DURABLE_VOICE_RECOVERY_HORIZON_MS : 120000;
+// Try again rows a read names, newest first: one a later read can retire.
+const NAMED_RETRY_REPLIES_MAX = 16;
+
+function noteReplyVoice(turn) {
+  if (turn?.role !== "assistant" || !Number.isSafeInteger(turn.id) || typeof turn.session_id !== "string") return;
+  if (turn.has_audio) repliesAwaitingVoice.delete(turn.id);
+  else if (turn.audio_pending === true && !repliesAwaitingVoice.has(turn.id)) {
+    repliesAwaitingVoice.set(turn.id, { sessionId: turn.session_id, since: Date.now() });
+  }
+}
+
+function noteConversationRead(sessionId, detail) {
+  if (!detail?.delta || conversationReads?.sessionId !== sessionId) {
+    conversationReads = { sessionId, cursor: null, undrawn: new Set(), inProgress: new Set() };
+  }
+  conversationReads.cursor = typeof detail?.cursor === "string" ? detail.cursor : null;
+  for (const turn of detail?.turns || []) {
+    if (Number.isSafeInteger(turn?.id)) conversationReads.undrawn.add(turn.id);
+    if (turn?.has_audio) repliesAwaitingVoice.delete(turn.id);
+  }
+  for (const intake of detail?.voice_intakes || []) {
+    if (intake?.status === "processing" && typeof intake.turn_id === "string") {
+      conversationReads.inProgress.add(intake.turn_id);
+    }
+  }
+}
+
+function forgetConversationReads() {
+  conversationReads = null;
+}
+
+async function readConversationChanges(sessionId, { turns = [], intakes = [], ...init } = {}) {
+  const reads = conversationReads?.sessionId === sessionId ? conversationReads : null;
+  const query = new URLSearchParams();
+  const unsettled = [];
+  if (reads?.cursor) {
+    for (const id of reads.undrawn) {
+      if (messageForTurn(sessionId, id)) reads.undrawn.delete(id);
+    }
+    query.set("after", reads.cursor);
+    const turnIds = turns.filter((id) => /^\d+$/.test(String(id))).map(Number);
+    for (const [id, awaited] of repliesAwaitingVoice) {
+      if (awaited.sessionId !== sessionId) continue;
+      if (messageForTurn(sessionId, id)?.dataset.audioUrl
+          || Date.now() - awaited.since > REPLY_VOICE_HORIZON_MS) repliesAwaitingVoice.delete(id);
+      else unsettled.push(id);
+    }
+    // A failed reply's Try again goes once its question is answered another way.
+    const retries = [...chat.querySelectorAll("[data-retry-reply]")].slice(-NAMED_RETRY_REPLIES_MAX);
+    for (const button of retries) unsettled.push(Number(button.dataset.retryReply));
+    for (const id of new Set([...reads.undrawn, ...unsettled, ...turnIds])) query.append("turn", String(id));
+    for (const id of new Set([...reads.inProgress, ...intakes])) query.append("intake", id);
+  }
+  const path = `/api/sessions/${encodeURIComponent(sessionId)}`;
+  const detail = await api(reads?.cursor ? `${path}?${query}` : path, init);
+  noteConversationRead(sessionId, detail);
+  if (openSessionId === sessionId) {
+    if (unsettled.length) settleDrawnRows(detail.turns, new Set(unsettled));
+    // Outcomes of utterances this read named on its own account, which its caller
+    // may not apply; those the caller named are the caller's to apply.
+    const ownNames = reads ? [...reads.inProgress].filter((id) => !intakes.includes(id)) : [];
+    const outcomes = (detail.voice_intakes || []).filter(
+      (intake) => ownNames.includes(intake?.turn_id) && intake.status !== "processing",
+    );
+    if (outcomes.length) reconcileDurableVoiceIntakeHistory(outcomes);
+  }
+  return detail;
+}
+
+// Rows named because they may have changed on screen are settled here, whatever the
+// caller keeps of the read: their voice arrived, or their Try again was answered.
+function settleDrawnRows(turns, named) {
+  for (const turn of turns || []) {
+    if (!named.has(turn?.id)) continue;
+    const drawn = messageForTurn(turn.session_id, turn.id);
+    if (drawn) settleDrawnRow(drawn, turn);
+  }
+}
+
+// A stored row brings what a live bubble for it lacked: its place, its voice, and
+// whether its Try again still stands.
+function settleDrawnRow(drawn, turn) {
+  if (Number.isSafeInteger(turn.presentation_seq) && drawn.dataset.presentationSeq === undefined) {
+    drawn.dataset.presentationSeq = String(turn.presentation_seq);
+  }
+  if (turn.role === "assistant" && !Number.isSafeInteger(turn.retry_user_turn_id)) {
+    drawn.querySelector("[data-retry-reply]")?.remove();
+  }
+  upgradePersistedMessage(turn.role, turn.text, turn);
+}
+
 // A voice turn's progress: its words, and the dots that stand in for them while Debug notices are off.
 function setVoiceStatus(element, key) {
   const text = document.createElement("span");
@@ -255,7 +410,9 @@ function showVoiceRecovery(intake) {
       }
       if (!ownsView()) return;
       if (needsReconciliation) {
-        const detail = await api(sessionPath, { signal: controller.signal, cache: "no-store" });
+        const detail = await readConversationChanges(sessionId, {
+          signal: controller.signal, cache: "no-store", intakes: [turnId],
+        });
         if (!ownsView() || !Array.isArray(detail.voice_intakes)) return;
         const inProgress = detail.voice_intakes.some((item) => item?.status === "processing");
         reconcileCanonicalVoiceTurns((detail.turns || []).filter(
@@ -319,15 +476,14 @@ function reconcileCanonicalVoiceTurns(turns) {
       pendingDurableAudioTurns.delete(clientTurnId);
       continue;
     }
-    if (upgradePersistedMessage(turn.role, turn.text, turn)) continue;
     // An identity-free replay cannot prove it is new; the live/history merge
     // already rendered it, so appending would duplicate every legacy payload.
-    if (turn.id == null || !turn.session_id) continue;
-    const duplicate = [...chat.querySelectorAll(".msg")].some(
-      (message) => message.dataset.turnId === String(turn.id)
-        && message.dataset.sessionId === String(turn.session_id),
-    );
-    if (duplicate) continue;
+    if (turn?.id == null || !turn.session_id) continue;
+    const drawn = messageForTurn(turn.session_id, turn.id);
+    if (drawn) {
+      settleDrawnRow(drawn, turn);
+      continue;
+    }
     addMessage(turn.role, turn.text, turn.language, turn);
   }
 }
@@ -389,12 +545,17 @@ function settleDurableAudioTranscript(turnId, sessionId) {
   return true;
 }
 
+// Every utterance's place in its conversation, from every read: a delta read
+// carries only some of them, and a bubble is placed against all of them.
+const voiceIntakeOrdinals = new Map();
+
 function reconcileDurableVoiceIntakeHistory(intakes) {
-  const ordinals = new Map(
-    intakes
-      .filter((intake) => typeof intake?.turn_id === "string")
-      .map((intake) => [intake.turn_id, Number(intake.ordinal)]),
-  );
+  for (const intake of intakes) {
+    if (typeof intake?.turn_id !== "string") continue;
+    voiceIntakeOrdinals.set(intake.turn_id, Number(intake.ordinal));
+    if (intake.status !== "processing") conversationReads?.inProgress.delete(intake.turn_id);
+  }
+  const ordinals = voiceIntakeOrdinals;
   for (const intake of intakes) {
     if (!observeVoiceIntakeRevision(intake)) continue;
     const turnId = intake.turn_id;
@@ -538,7 +699,9 @@ function reconcileDurableVoiceIntakeHistory(intakes) {
 async function readLanding(landing, askedOn, viewGeneration) {
   let detail;
   try {
-    detail = await api(`/api/sessions/${encodeURIComponent(landing.sessionId)}`, { cache: "no-store" });
+    detail = await readConversationChanges(landing.sessionId, {
+      cache: "no-store", turns: landing.assistantTurnIds, intakes: [...landing.clientTurnIds],
+    });
   } catch (error) {
     noteLanding(landing, "unreadable");
     console.warn("[landing] could not read the conversation it landed in", error);
@@ -672,6 +835,7 @@ function handleDurableAssistantMessage(msg, dataChannel) {
       && Number.isSafeInteger(msg.failed_turn_id)) {
     chat.querySelector(`[data-retry-reply="${msg.failed_turn_id}"]`)?.remove();
   }
+  if (msg.type === "transcript" || msg.type === "transcript_audio") noteReplyVoice(msg);
   // The durable audio for a reply whose words already arrived.
   if ((msg.type === "transcript" || msg.type === "transcript_audio")
       && msg.text && msg.role === "assistant" && msg.owner_generation
@@ -683,6 +847,7 @@ function handleDurableAssistantMessage(msg, dataChannel) {
 }
 
 function rememberReadTranscript(sessionId, detail) {
+  noteConversationRead(sessionId, detail);
   activeTranscriptGeneration = detail.owner_generation || null;
   if (activeTranscriptGeneration) persistTranscript({
     sessionId, generation: activeTranscriptGeneration, rows: detail.turns || [],
@@ -692,6 +857,8 @@ function rememberReadTranscript(sessionId, detail) {
 function renderSessionFrame(msg) {
   if (activeTranscriptGeneration && msg.owner_generation !== activeTranscriptGeneration) return false;
   activeTranscriptGeneration = msg.owner_generation || null;
+  // Drawn from a history window, not a read: the next per-turn read is a full one.
+  if (!historyLoaded) forgetConversationReads();
   if (activeTranscriptGeneration && msg.session_id && !savedTranscript(msg.session_id)) {
     persistTranscript({ sessionId: msg.session_id,
       generation: activeTranscriptGeneration, rows: msg.turns || [] });
@@ -720,10 +887,12 @@ function renderOfferTranscript(answer, transcript) {
   if (authoritativeTranscript?.sessionId !== answer.session_id
       || authoritativeTranscript?.generation !== activeTranscriptGeneration) authoritativeTranscript = null;
   if (transcript) {
+    noteConversationRead(answer.session_id, transcript);
     replaceAuthoritativeTranscript(answer.session_id, transcript.turns || [],
       activeTranscriptGeneration, answer.persona, transcript.voice_intakes || [],
       transcript.publication_watermark);
   } else {
+    if (!historyLoaded) forgetConversationReads();
     if (answer.session_id && activeTranscriptGeneration && !savedTranscript(answer.session_id)) {
       persistTranscript({ sessionId: answer.session_id,
         generation: activeTranscriptGeneration, rows: answer.turns || [] });

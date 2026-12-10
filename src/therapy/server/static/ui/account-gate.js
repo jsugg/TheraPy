@@ -47,6 +47,10 @@
     "[data-therapy-gate] button:hover:not(:disabled){background:var(--ink-100,#141b19)}" +
     "[data-therapy-gate] button.is-primary:hover:not(:disabled){background:var(--accent,#7fb8ae);filter:brightness(1.08)}" +
     "[data-therapy-gate] button.is-quiet:hover:not(:disabled){background:transparent;color:var(--text-hi,#e8edeb)}" +
+    "[data-therapy-gate] :is(button,a,[role=button],summary,label,input,select,textarea){-webkit-tap-highlight-color:transparent}" +
+    "[data-therapy-gate] :is(button,[role=button]){touch-action:manipulation;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;transition:transform 90ms ease,filter 90ms ease}" +
+    "[data-therapy-gate] button:active:not(:disabled),[data-therapy-gate] button.is-primary:active:not(:disabled){transform:scale(.975);filter:brightness(.93)}" +
+    "@media (prefers-reduced-motion:reduce){[data-therapy-gate] button:active:not(:disabled),[data-therapy-gate] button.is-primary:active:not(:disabled){transform:none}}" +
     "[data-therapy-gate] :focus-visible{outline:2px solid var(--accent-glow,#b6e0d8);outline-offset:2px}" +
     "[data-therapy-gate] a{display:block;width:fit-content;min-height:44px;padding:.65rem .5rem;" +
     "color:var(--text-mid,#a7b4b1);text-underline-offset:.2em}" +
@@ -54,6 +58,12 @@
     "#therapy-lock-message:empty{display:none}" +
     "[data-therapy-gate]>:has(+ #therapy-lock-message:empty){margin-bottom:auto}";
   (document.head || document.documentElement).append(coverStyle);
+  // A tap must not leave a ring on a button the sheet focused for itself.
+  const focusFirst = (root) => {
+    const first = root.querySelector("button, input, a[href]");
+    if (first === document.activeElement) first.blur();
+    first?.focus({ focusVisible: first instanceof HTMLInputElement });
+  };
   const setCovered = (covered) => {
     const classes = document.documentElement.classList;
     if (classes.contains(COVERED) === covered) return;
@@ -249,7 +259,7 @@
       sheet.id = id;
       sheet.setAttribute("aria-labelledby", id + "-title");
       sheet.replaceChildren(...content);
-      if (!keepCrisis) sheet.querySelector("button, input, a[href]")?.focus();
+      if (!keepCrisis) focusFirst(sheet);
       return sheet;
     }
     closeSheet();
@@ -269,12 +279,12 @@
     if (required) {
       sheet.addEventListener("cancel", (event) => event.preventDefault());
       sheet.showModal();
-      sheet.querySelector("button, input, a[href]")?.focus();
+      focusFirst(sheet);
       if (keepCrisis) openLockedCrisis(crisis);
     } else {
       // Everything behind is inert, so focus has to come in here, and Escape
       // closes it like any other dismissible dialog.
-      sheet.querySelector("button, input, a[href]")?.focus();
+      focusFirst(sheet);
       sheet.addEventListener("keydown", (event) => {
         if (event.key !== "Escape") return;
         event.preventDefault();
@@ -378,6 +388,8 @@
 
   async function unlocked() {
     state = Object.assign({}, state, { locked: false });
+    usedSince = false;
+    lastUseReport = Date.now();
     const next = afterUnlock;
     afterUnlock = null;
     closeSheet();
@@ -521,11 +533,19 @@
   const pageFetch = window.fetch.bind(window);
   window.fetch = async function (input, init) {
     const response = await pageFetch(input, init);
-    if (response.status === 401) {
+    if (response.status === 401 || response.status === 423) {
       const url = new URL(input instanceof Request ? input.url : String(input), location.href);
-      // The gate's own /api/auth calls handle their 401 themselves.
+      // The gate's own /api/auth calls handle their 401 and 423 themselves.
       const app = url.pathname.startsWith("/api/") && !url.pathname.startsWith("/api/auth/");
-      if (url.origin === location.origin && app) signIn();
+      if (url.origin === location.origin && app) {
+        if (response.status === 401) signIn();
+        // The server locked on its own clock before a heartbeat told this tab.
+        else if (state && !state.locked) {
+          lockEpoch += 1;
+          state = Object.assign({}, state, { locked: true });
+          showLock();
+        }
+      }
     }
     return response;
   };
@@ -720,6 +740,12 @@
     }
     if (!body || body.mode !== "required" || !body.signed_in) return showUnreachable();
     gate.signedIn = true;
+    gate.owner = body.owner === true;
+    if (gate.owner) {
+      const tools = document.createElement("script");
+      tools.src = "/ui/owner-accounts.js";
+      document.head.append(tools);
+    }
     apply(body);
     if (!body.locked && !hasLock()) await showOffer();
   }
@@ -729,6 +755,7 @@
     const response = await api("POST", "/api/auth/sign-out");
     if (!response.ok) throw new Error(`Sign-out failed (${response.status})`);
     gate.signedIn = false;
+    gate.owner = false;
     stopHeartbeat();
     state = null;
     try { localStorage.removeItem(OFFER_LATER_KEY); } catch (_) { /* no storage */ }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import os
 import time
 import uuid
@@ -511,6 +512,45 @@ class InferenceClient:
         with contextlib.suppress(InferenceUnavailable):
             await self._send({"type": "cancel", "id": request_id})
 
+    async def forget_turn(self, turn_id: str) -> None:
+        """Have the service drop everything it decoded of a live turn of the caller's conversation."""
+        await self._send({"type": "forget_turn", **owner_fields(), "turn_id": turn_id})
+
+    async def remember_transcript(
+        self, turn_id: str, *, sha256: str, samples: int, first_loud: int, text: str, language: str | None,
+    ) -> None:
+        """Keep a live turn's Scribe transcript for the caller's conversation (`live_scribe`)."""
+        await self._send({
+            "type": "remember_transcript", **owner_fields(), "turn_id": turn_id,
+            "sha256": sha256, "samples": samples, "first_loud": first_loud, "text": text, "language": language,
+        })
+
+    async def recall_transcript(self, audio_int16: bytes, *, turn_id: str) -> tuple[str, str | None] | None:
+        """The Scribe transcript kept for this turn if `audio_int16` is the audio it was made of."""
+        request_id = uuid.uuid4().hex
+        future: asyncio.Future[Frame] = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = future
+        try:
+            async with asyncio.timeout(self._deadline_s):
+                await self._send(
+                    {"type": "recall_transcript", "id": request_id, **owner_fields(), "turn_id": turn_id},
+                    audio_int16,
+                )
+                frame = await future
+        except TimeoutError as exc:
+            self._pending.pop(request_id, None)
+            raise InferenceUnavailable("deadline") from exc
+        except BaseException:
+            self._pending.pop(request_id, None)
+            future.cancel()
+            raise
+        if frame.header["type"] != "recalled_transcript":
+            raise InferenceUnavailable(str(frame.header.get("kind") or frame.header["type"]))
+        text = frame.header["text"]
+        if text is None:
+            return None
+        return cast(str, text), cast(str | None, frame.header["language"])
+
     async def _send_expedite(self, request_id: str, shown_ms_ago: float) -> None:
         with contextlib.suppress(InferenceUnavailable):
             await self._send(
@@ -525,11 +565,16 @@ class InferenceClient:
         priority: str,
         language: str | None = None,
         ended_ms_ago: float | None = None,
+        turn_id: str | None = None,
+        turn_piece: tuple[int, int] | None = None,
     ) -> DecodedUtterance:
         """Transcribe mono 16 kHz int16 PCM within admission and decode budgets.
 
         The request names the caller's conversation (`session_owner`) and, given
         ``ended_ms_ago``, how long ago its speaker stopped: when it is due (D2).
+        With ``turn_id`` the service reuses what it already decoded of that turn
+        while it was spoken; with ``turn_piece`` too, this is one of those pieces,
+        at that [first, end) span of the turn's samples.
         """
         request_id = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
@@ -548,6 +593,15 @@ class InferenceClient:
                         "deadline_s": self._deadline_s,
                         "report_decode_progress": True,
                         **({"language": language} if language is not None else {}),
+                        **({"turn_id": turn_id} if turn_id is not None else {}),
+                        **(
+                            {
+                                "turn_piece": list(turn_piece),
+                                "sha256": hashlib.sha256(audio_int16).hexdigest(),
+                            }
+                            if turn_piece is not None
+                            else {}
+                        ),
                         **(
                             {"ended_ms_ago": _schedule_ms(ended_ms_ago / 1000.0)}
                             if ended_ms_ago is not None

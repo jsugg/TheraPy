@@ -129,14 +129,16 @@ def _arm_sender_stability_ledger(app: AppHarness) -> None:
         """() => {
           const route = micSenderRoute;
           const track = micTrack;
+          // A capture ledger records hands-free speech itself: its sender stays trackless.
+          const expectedSenderTrack = captureGraph?.ledger ? null : track;
           if (
             !route
             || track === null
             || track.kind !== "audio"
             || track.readyState !== "live"
             || track.enabled !== true
-            || route.sender.track !== track
-            || route.desiredTrack !== track
+            || route.sender.track !== expectedSenderTrack
+            || route.desiredTrack !== expectedSenderTrack
             || route.appliedRevision !== route.revision
           ) {
             throw new Error("hands-free sender was not strictly settled");
@@ -189,6 +191,7 @@ def _arm_sender_stability_ledger(app: AppHarness) -> None:
           const routeTrace = [];
           const ledger = {
             expectedTrack: track,
+            expectedSenderIsNull: expectedSenderTrack === null,
             expectedRoute: route,
             expectedSender: sender,
             startedAt: performance.now(),
@@ -275,8 +278,8 @@ def _arm_sender_stability_ledger(app: AppHarness) -> None:
             micTrackEnabled: micTrack?.enabled ?? null,
             routeSame: micSenderRoute === route,
             senderSame: micSenderRoute?.sender === sender,
-            senderTrackSame: sender.track === track,
-            desiredTrackSame: route.desiredTrack === track,
+            senderTrackSame: sender.track === expectedSenderTrack,
+            desiredTrackSame: route.desiredTrack === expectedSenderTrack,
             revisionUnchanged: route.revision === ledger.startRevision,
             pending: route.appliedRevision !== route.revision,
             captureStreamMode: captureGraph?.ledger
@@ -568,6 +571,7 @@ def _sender_stability_report(app: AppHarness) -> dict[str, Any]:
           window.__recordHandsFreeSenderStabilitySample?.();
           return {
             startedAt: ledger.startedAt,
+            expectedSenderIsNull: ledger.expectedSenderIsNull,
             samples: ledger.samples,
             replacements: ledger.replacements,
             routeTrace: ledger.routeTrace,
@@ -581,7 +585,7 @@ def _sender_stability_report(app: AppHarness) -> dict[str, Any]:
     return cast("dict[str, Any]", mapping)
 
 
-def assert_silent_hands_free_stays_attached(
+def assert_silent_hands_free_sender_is_stable(
     app: AppHarness,
     *,
     failure: str,
@@ -643,21 +647,24 @@ def assert_silent_hands_free_stays_attached(
         )
     ]
     replacements = cast("list[dict[str, Any]]", report["replacements"])
-    null_replacements = [
+    expected_null = report["expectedSenderIsNull"] is True
+    unexpected_replacements = [
         replacement
         for replacement in replacements
-        if replacement["requestedTrackIsNull"] is True
-        or replacement["appliedTrackIsNull"] is True
+        if replacement["requestedTrackIsNull"] is not expected_null
+        or replacement["appliedTrackIsNull"] is not expected_null
     ]
     violations = {
         "invalidSamples": invalid_samples,
-        "nullReplacements": null_replacements,
+        "unexpectedReplacements": unexpected_replacements,
         "replacements": replacements,
         "routeTrace": report["routeTrace"],
         "vadTurns": report["vadTurns"],
     }
     assert not invalid_samples, f"{failure}: {json.dumps(violations, sort_keys=True)}"
-    assert not null_replacements, f"{failure}: {json.dumps(violations, sort_keys=True)}"
+    assert not unexpected_replacements, (
+        f"{failure}: {json.dumps(violations, sort_keys=True)}"
+    )
     assert not replacements, f"{failure}: {json.dumps(violations, sort_keys=True)}"
     assert not report["routeTrace"], (
         f"{failure}: {json.dumps(violations, sort_keys=True)}"

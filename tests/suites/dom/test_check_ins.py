@@ -24,6 +24,7 @@ job. Those are flagged in the spec, not faked in a test.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from datetime import datetime
 
@@ -308,6 +309,45 @@ def test_push_button_and_caption_agree_when_no_subscription_exists(
     app.screenshot("push-off-button-and-caption-agree")
 
 
+def test_turn_off_deletes_the_subscription_and_says_push_is_off(
+    app: AppHarness,
+) -> None:
+    """With push on, Turn off removes the server's row for this endpoint (filed
+    under the SHA-256 of the endpoint), unsubscribes the browser, and repaints off."""
+    endpoint = "https://example.test/x"
+    subscription_id = hashlib.sha256(endpoint.encode()).hexdigest()
+    stub_check_ins(app)
+    app.api[f"/api/push/subscriptions/{subscription_id}"] = {"deleted": subscription_id}
+    app.page.evaluate(
+        """(endpoint) => {
+            window.__subscribed = true;
+            const subscription = { endpoint, unsubscribe: async () => {
+                window.__subscribed = false; return true; } };
+            navigator.serviceWorker.getRegistration = async () => ({
+                pushManager: { getSubscription: async () => (window.__subscribed ? subscription : null) },
+            });
+        }""",
+        endpoint,
+    )
+    open_check_ins(app)
+    turn_off = app.page.locator("#push-unsubscribe")
+    expect(turn_off).to_be_visible()
+
+    with app.page.expect_request(
+        lambda request: (
+            request.method == "DELETE"
+            and request.url.endswith(f"/api/push/subscriptions/{subscription_id}")
+        )
+    ):
+        turn_off.click()
+
+    expect(turn_off).to_be_hidden()
+    assert app.page.evaluate("() => window.__subscribed") is False
+    labels = _push_labels(app)
+    assert labels["buttonOff"], labels
+    assert labels["captionOff"], labels
+
+
 def test_past_check_ins_are_grouped_by_recency_and_name_what_was_sent(
     app: AppHarness,
 ) -> None:
@@ -424,10 +464,20 @@ def test_cadence_is_one_three_state_control_not_a_checkbox_and_a_dropdown(
     assert app.page.locator(f"{settings} input[type='checkbox']").count() == 0, (
         "the enabled checkbox the chips replace is still on the form"
     )
-    assert app.page.locator(f"{settings} select").count() == 1, (
-        "the frequency dropdown is gone but the day dropdown stays; found neither "
-        "one select nor the other"
+    # Updated for the timezone select: the form now holds exactly two selects,
+    # the day and the timezone, and neither offers a frequency.
+    selects = app.page.eval_on_selector_all(
+        f"{settings} select",
+        "els => els.map((el) => [...el.options].map((o) => o.value))",
     )
+    assert len(selects) == 2, (
+        "the frequency dropdown is gone; only the day and timezone selects stay, "
+        f"found {len(selects)}"
+    )
+    for values in selects:
+        assert not {"daily", "weekly"} & set(values), (
+            "a frequency dropdown is back beside the cadence chips"
+        )
     app.screenshot("check-ins-cadence-chips", _CHANNEL_CARD)
 
 
@@ -451,11 +501,10 @@ def test_a_chosen_cadence_persists_as_enabled_and_frequency(
     app.api["/api/proactivity/check_in"] = {"ok": True}
     open_check_ins(app)
 
-    app.page.locator(f"{_CADENCE_CHIPS}[data-cadence='{cadence}']").click()
+    # Updated for autosave: the chip tap itself sends the save; there is no
+    # Save channel button to press.
     with app.page.expect_request("**/api/proactivity/check_in") as captured:
-        app.page.locator(
-            f"{OUTREACH_PANEL} .channel-settings button[type='submit']"
-        ).click()
+        app.page.locator(f"{_CADENCE_CHIPS}[data-cadence='{cadence}']").click()
 
     body = captured.value.post_data_json
     assert body is not None, "the save sent no JSON body"

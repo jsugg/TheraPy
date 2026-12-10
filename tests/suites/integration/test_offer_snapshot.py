@@ -6,7 +6,7 @@ import json
 import sqlite3
 import sys
 import threading
-from collections.abc import AsyncGenerator, Callable, Generator, Iterator
+from collections.abc import AsyncGenerator, Callable, Collection, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, contextmanager
 from datetime import UTC, datetime, timedelta
@@ -251,8 +251,11 @@ def test_a_long_resume_limits_both_store_reads_before_a_second_offer(
                 release.wait()
             return rows
 
-        def intakes(db: MemoryStore, session: str, **limits: int) -> list[RowDict]:
-            rows = actual_intakes(db, session, **limits)
+        def intakes(
+            db: MemoryStore, session: str, *, limit: int | None = None,
+            after: int | None = None, naming: Collection[str] = (),
+        ) -> list[RowDict]:
+            rows = actual_intakes(db, session, limit=limit, after=after, naming=naming)
             sizes.append(("intakes", session, len(rows)))
             return rows
 
@@ -519,7 +522,10 @@ def test_materializing_explicit_session_is_rechecked_outside_the_old_view(
             materialized = writer.ensure_session(session, persona="alder")
         return present
 
-    def ephemeral(self: _Gateway, session_id: str) -> EphemeralSession | None:
+    def ephemeral(
+        self: _Gateway, session_id: str, *, account_id: str
+    ) -> EphemeralSession | None:
+        del account_id
         return EphemeralSession("luna") if session_id == session else None
 
     async def exercise() -> None:

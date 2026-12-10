@@ -53,6 +53,7 @@ dependencies = [
 # Phase-gated dependencies — added when their phase lands (internal specification §9):
 [project.optional-dependencies]
 emotion = ["ser[medium-onnx] @ git+https://github.com/jsugg/ser.git@c754d6d31548feacdf8446869b2858904cb7dd72"]  # v1.5.1
+parakeet = ["onnx-asr[hub]>=0.12.0"]
 
 [tool.hatch.metadata]
 allow-direct-references = true
@@ -116,7 +117,7 @@ override-dependencies = [
 testpaths = ["tests/suites"]
 addopts = [
     "-m",
-    "not e2e and not topology and not ac1_native_campaign",
+    "not e2e and not topology and not ac1_native_campaign and not stt_parity",
     "-ra",
     "--strict-markers",
 ]
@@ -155,7 +156,9 @@ markers = [
     "fake_clock: dom test drives page time itself, so waits cost no wall clock",
     "ac1_native_rtc: DOM diagnostic may retain the native RTCPeerConnection before the lane installs its fake",
     "ac1_native_campaign: repeated native-RTC evidence campaign excluded from the default DOM lane",
+    "neural_vad: dom test that serves the hands-free Silero VAD; every other dom test gets a 404 for it and runs on the energy detector it falls back to",
     "realtime_audio: dom test asserting sample-exact audio across Chromium's real-time MediaStream path; runs serially after the parallel host lane",
+    "stt_parity: streaming STT against real Whisper (accuracy bar, red until live reading matches the whole-turn decode; latency; trims); loads Whisper and reads wall clock, so run by `make test-stt-parity` under the exclusive lock and by no default lane",
     "real_device: dom test whose stimulus this host cannot produce; collected by `make test-real-device`, run by no server lane, kept on the owner's real-device checklist",
     "t1: real Chrome on host (subscribe/VAPID/FCM/SW latency)",
     "t2: Android emulator (OS notification, backgrounding, tap-to-open)",

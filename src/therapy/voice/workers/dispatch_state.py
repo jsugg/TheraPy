@@ -456,6 +456,10 @@ class DispatchState:
             if slot.account == account and slot.session == session
         )
 
+    def account_slots(self, account: AccountId) -> tuple[Slot, ...]:
+        """Every non-terminal slot of an account, oldest first."""
+        return tuple(slot for slot in self._slots.values() if slot.account == account)
+
     def slots_on(
         self, worker: WorkerIndex, incarnation: Incarnation
     ) -> tuple[Slot, ...]:

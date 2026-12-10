@@ -40,6 +40,7 @@ from therapy.memory import MemoryStore
 from therapy.memory.lease import LeaseClock
 from therapy.voice import attention, lifecycle_seams, live
 from therapy.voice.contracts import SessionTarget
+from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 from therapy.voice.lifecycle_seams import SeamKey
 from therapy.voice.workers.dispatch_state import Retire
 
@@ -679,7 +680,7 @@ def test_mains_control_stream_takes_a_real_host_from_its_offer_to_its_commit(
     lease_g = LeaseClock(store.next_boot_epoch()).mint()
     handler = FakeRequestHandler(peer_cls=FakePeerEmits)
     pipelines: dict[str, asyncio.Task[None]] = {}
-    account = "owner"
+    account = DEFAULT_ACCOUNT_ID
 
     async def scenario() -> tuple[str, str, str, str, bool, int]:
         events: asyncio.Queue[Frame] = asyncio.Queue()

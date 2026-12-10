@@ -339,7 +339,7 @@ def test_canary_proof_is_bound_to_exact_native_recipient(tmp_path: Path) -> None
     backup.confirm_canary(canary, response.strip().decode(), proof)
     backup.require_recipient_proof(recipient, proof)
     saved = json.loads(proof.read_text())
-    saved["recipient"] = recipient[:-1] + "q"
+    saved["recipient"] = recipient[:-1] + ("p" if recipient.endswith("q") else "q")
     proof.write_text(json.dumps(saved))
     with pytest.raises(backup.BackupError, match="recipient|proof"):
         backup.require_recipient_proof(recipient, proof)

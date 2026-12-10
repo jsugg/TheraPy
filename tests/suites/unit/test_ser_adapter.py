@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import signal
 import struct
 import subprocess
@@ -85,6 +86,16 @@ def test_pcm16_becomes_float32_divided_by_32768() -> None:
     assert samples.tolist() == [-1.0, 0.0, 0.5, float(np.float32(32767 / 32768))]
 
 
+def _scored(top: str, **scores: float) -> dict[str, object]:
+    """An ok record with these probabilities; the labels not named share the rest."""
+    record = ser_record("ok", top_label=top, confidence=scores[top])
+    rest = (1.0 - sum(scores.values())) / (len(LABELS) - len(scores))
+    labels = {label: scores.get(label, rest) for label in LABELS}
+    record["labels"] = labels
+    record["frames"] = [{"start_s": 0.0, "end_s": 1.0, "labels": labels}]
+    return record
+
+
 def test_the_ok_line_hedges_and_never_states_an_emotion_as_fact() -> None:
     line = context_line(
         Reading("ok", ser_record("ok", top_label="sad", confidence=0.61))
@@ -92,18 +103,56 @@ def test_the_ok_line_hedges_and_never_states_an_emotion_as_fact() -> None:
     assert line == (
         "Voice-tone estimate for the user's next message, made automatically from "
         "the sound of their voice; it is weak and often wrong, and not a fact about "
-        "how the person feels: their voice may sound sad. Do not tell them what they "
-        "feel and do not act on this alone; use it only alongside what they say."
+        "how the person feels: their voice may sound sad (about 60%). Do not tell them "
+        "what they feel and do not act on this alone; use it only alongside what they say."
     )
 
 
-def test_the_ok_line_carries_no_number_that_reads_as_precision() -> None:
-    line = context_line(
-        Reading("ok", ser_record("ok", top_label="sad", confidence=0.61))
+def test_the_ok_line_gives_the_top_labels_with_their_probabilities() -> None:
+    record = _scored("sad", sad=0.44, neutral=0.29, calm=0.12)
+    assert context_line(Reading("ok", record)) == (
+        "Voice-tone estimate for the user's next message, made automatically from "
+        "the sound of their voice; it is weak and often wrong, and not a fact about "
+        "how the person feels: their voice may sound sad (about 45%), neutral (30%) or "
+        "calm (10%). The top two are close, so this reading is ambiguous. Do not tell "
+        "them what they feel and do not act on this alone; use it only alongside what "
+        "they say."
     )
-    assert "weak" in line
-    assert "do not act on this alone" in line
-    assert not any(character.isdigit() for character in line)
+
+
+@pytest.mark.parametrize(
+    ("second", "ambiguous"), [(0.31, True), (0.29, False), (0.499, True)]
+)
+def test_top_two_within_a_fifth_are_called_ambiguous(
+    second: float, ambiguous: bool
+) -> None:
+    line = context_line(Reading("ok", _scored("sad", sad=0.5, neutral=second)))
+    assert "neutral (" in line
+    assert ("so this reading is ambiguous" in line) is ambiguous
+
+
+def test_a_near_tie_is_described_as_ambiguous_whichever_label_won() -> None:
+    line = context_line(Reading("ok", _scored("angry", angry=0.36, fearful=0.35)))
+    assert "may sound angry (about 35%) or fearful (35%)." in line
+    assert "The top two are close, so this reading is ambiguous." in line
+
+
+def test_at_most_three_labels_from_a_tenth_up_are_named() -> None:
+    four = context_line(
+        Reading("ok", _scored("happy", happy=0.4, calm=0.2, neutral=0.15, surprised=0.14))
+    )
+    assert "may sound happy (about 40%), calm (20%) or neutral (15%)." in four
+    assert "surprised" not in four
+    below = context_line(Reading("ok", _scored("happy", happy=0.82, calm=0.099)))
+    assert "may sound happy (about 80%)." in below
+    assert "calm" not in below
+    at = context_line(Reading("ok", _scored("happy", happy=0.8, calm=0.1)))
+    assert "may sound happy (about 80%) or calm (10%)." in at
+
+
+def test_the_ok_line_rounds_probabilities_to_five_points() -> None:
+    line = context_line(Reading("ok", _scored("sad", sad=0.437, neutral=0.263, calm=0.124)))
+    assert re.findall(r"\d+", line) == ["45", "25", "10"]
 
 
 @pytest.mark.parametrize("label", LABELS)
@@ -780,21 +829,22 @@ def test_analysers_sharing_a_cache_load_one_at_a_time(tmp_path: Path) -> None:
             analyser.close()
 
 
-def _children_of_this_process() -> int:
-    count = 0
+def _children_of_this_process() -> set[int]:
+    children: set[int] = set()
     for stat in Path("/proc").glob("[0-9]*/stat"):
         try:
             fields = stat.read_text().rsplit(")", 1)[1].split()
         except OSError:
             continue
         if int(fields[1]) == os.getpid() and fields[0] != "Z":
-            count += 1
-    return count
+            children.add(int(stat.parent.name))
+    return children
 
 
 def test_an_analyser_slower_than_its_start_deadline_leaves_replies_alone(
     tmp_path: Path,
 ) -> None:
+    existing_children = _children_of_this_process()
     analyser = _child(
         tmp_path,
         [],
@@ -816,7 +866,7 @@ def test_an_analyser_slower_than_its_start_deadline_leaves_replies_alone(
             status = readings.at_boundary(f"turn-{turn}", turn).status
             slowest = max(slowest, time.monotonic() - began)
             outcomes.add(status)
-            most_children = max(most_children, _children_of_this_process())
+            most_children = max(most_children, len(_children_of_this_process() - existing_children))
             time.sleep(0.05)
         assert outcomes == {"starting", "unavailable"}
         assert slowest < 0.05
@@ -1151,11 +1201,14 @@ def test_close_ends_the_nested_worker(tmp_path: Path) -> None:
         _reap([worker])
 
 
+@pytest.mark.parametrize("block_death_signal", [False, True], ids=["signal", "stdin-eof"])
 def test_the_child_and_its_nested_worker_end_when_their_owner_dies(
-    tmp_path: Path,
+    tmp_path: Path, block_death_signal: bool,
 ) -> None:
     owner_script = f"""
-import json, os, sys, time
+import os, signal, sys, time
+if {block_death_signal!r}:
+    signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM])
 sys.path.insert(0, {str(Path(__file__).resolve().parents[3] / "src")!r})
 from therapy.perception.ser_adapter import SubprocessAnalyser
 env = dict(os.environ, PYTHONPATH={str(FAKE_SER)!r},
@@ -1175,11 +1228,13 @@ time.sleep(600)
     try:
         assert owner.stdout is not None
         child = int(owner.stdout.readline())
-        pids = [child, *_workers(tmp_path)]
+        (worker,) = _workers(tmp_path)
+        pids = [child, worker]
         assert all(map(_running, pids))
         owner.kill()
         owner.wait(5)
-        assert all(_gone_within(pid, 3) for pid in pids)
+        assert _gone_within(child, 3), "the analyser survived its owner"
+        assert _gone_within(worker, 3), "the nested worker survived its owner"
     finally:
         owner.kill()
         owner.wait(5)

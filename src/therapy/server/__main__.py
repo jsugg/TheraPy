@@ -76,6 +76,7 @@ def main() -> int:
     import uvicorn
 
     from therapy.observability.telemetry import shutdown as shutdown_telemetry
+    from therapy.voice.stream_ingest import WS_MAX_SIZE
 
     try:
         uvicorn.run(
@@ -84,6 +85,7 @@ def main() -> int:
             port=port,
             proxy_headers=False,
             access_log=False,
+            ws_max_size=WS_MAX_SIZE,
             log_config=None,
         )
     finally:

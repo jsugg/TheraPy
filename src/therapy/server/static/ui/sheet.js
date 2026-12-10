@@ -95,10 +95,39 @@
     document.addEventListener("keydown", handleKeydown);
     elements.scrim.classList.add("show");
     elements.sheet.classList.add("show");
+    snapAboveCancel();
     if (crisis) showAboveCrisis();
     const field = elements.sheet.querySelector("[data-sheet-input]");
     if (field && entry.draft !== undefined) field.value = entry.draft;
     (focusableElements()[entry.focusIndex] || field || firstOption())?.focus();
+  }
+
+  // A long sheet is cut by its pinned Cancel. The sheet ends a little shorter
+  // where needed so every row above the cut shows whole and the next one only
+  // peeks, the way a native list says it scrolls.
+  function snapAboveCancel() {
+    const sheet = elements.sheet;
+    sheet.style.maxHeight = "";
+    sheet.classList.toggle("scrolls", sheet.scrollHeight > sheet.clientHeight);
+    const cancel = sheet.querySelector(".opt.ghost");
+    if (!cancel || !sheet.classList.contains("scrolls")) return;
+    const edge = cancel.getBoundingClientRect().top;
+    // A group's first row carries its heading with it.
+    const lead = (row) => {
+      const label = row.parentElement.firstElementChild === row
+        ? row.parentElement.previousElementSibling : null;
+      return label?.classList.contains("opt-group-label") ? label : null;
+    };
+    const cut = [...sheet.querySelectorAll(".opt:not(.ghost)")]
+      .find((row) => row.getBoundingClientRect().bottom > edge + 0.5);
+    // On a screen too short for even one row, keep the cut rather than hide it.
+    if (!cut || cut === sheet.querySelector(".opt:not(.ghost)")) return;
+    // A row's ground can peek; a heading's letters cannot, so a heading goes under whole.
+    const label = lead(cut);
+    const peek = label ? 0 : 10;
+    const top = (label || cut).getBoundingClientRect().top;
+    // Shortening the sheet moves its rows down against Cancel by the same amount.
+    if (top < edge - peek) sheet.style.maxHeight = `${sheet.offsetHeight - (edge - peek - top)}px`;
   }
 
   function showAboveCrisis() {
@@ -157,7 +186,7 @@
       if (typeof option.id !== "string" || typeof option.label !== "string") {
         throw new TypeError("Invalid sheet option identity");
       }
-      for (const key of ["description", "tone", "avatar"]) {
+      for (const key of ["description", "tone", "avatar", "group", "badge"]) {
         if (Object.hasOwn(option, key) && typeof option[key] !== "string") {
           throw new TypeError(`Invalid sheet option ${key}`);
         }
@@ -224,8 +253,32 @@
     }
 
     const radioOptions = config.options.some((option) => Object.hasOwn(option, "selected"));
+    // Options that name a group share one rounded block, headed by the group's
+    // name when it has one; the rest stand alone as before.
+    let group = null;
     for (const option of config.options) {
-      elements.sheet.appendChild(buildOption(option, radioOptions));
+      const button = buildOption(option, radioOptions);
+      if (!Object.hasOwn(option, "group")) {
+        elements.sheet.appendChild(button);
+        group = null;
+        continue;
+      }
+      if (!group || group.dataset.group !== option.group) {
+        group = document.createElement("div");
+        group.className = "opt-group";
+        group.dataset.group = option.group;
+        group.setAttribute("role", "group");
+        if (option.group) {
+          const label = document.createElement("p");
+          label.className = "opt-group-label";
+          label.textContent = option.group;
+          label.setAttribute("aria-hidden", "true");
+          group.setAttribute("aria-label", option.group);
+          elements.sheet.appendChild(label);
+        }
+        elements.sheet.appendChild(group);
+      }
+      group.appendChild(button);
     }
 
     const cancel = document.createElement("button");
@@ -278,6 +331,10 @@
       const value = document.createElement("span");
       value.className = "ov";
       value.textContent = option.value;
+      if (Object.hasOwn(option, "badge")) {
+        value.classList.add("badge");
+        value.dataset.badge = option.badge;
+      }
       button.appendChild(value);
     }
 

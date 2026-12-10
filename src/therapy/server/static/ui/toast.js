@@ -28,9 +28,16 @@
   const state = {
     current: null,
     queue: [],
+    actionsInFlight: 0,
   };
 
-  window.Toast = Object.freeze({ show, dismiss, reportFailure });
+  window.Toast = Object.freeze({ show, dismiss, reportFailure, hasPendingAction });
+
+  function hasPendingAction() {
+    const pending = (entry) => entry && entry.noticeKey !== "app-update"
+      && (entry.onExpire || entry.onUndo);
+    return state.actionsInFlight > 0 || Boolean(pending(state.current)) || state.queue.some(pending);
+  }
 
   // A destructive action commits when its undo window runs out, so the ONLY
   // thing allowed to commit it is that window actually elapsing while the undo
@@ -278,8 +285,8 @@
     // an entry has to retire its affordance.
     elements.undo.hidden = true;
 
-    if (outcome === TIMEOUT) safeCall(entry.onExpire, entry.onError);
-    if (outcome === UNDO) safeCall(entry.onUndo, entry.onError);
+    if (outcome === TIMEOUT) safeCall(entry.onExpire, entry);
+    if (outcome === UNDO) safeCall(entry.onUndo, entry);
 
     // A microtask rather than a direct call: `safeCall` may synchronously show
     // another toast, and that entry must reach the queue before the next one is
@@ -287,16 +294,21 @@
     queueMicrotask(drain);
   }
 
-  function safeCall(fn, onError) {
+  function safeCall(fn, { onError, noticeKey }) {
     if (typeof fn !== "function") return;
+    const tracked = noticeKey !== "app-update";
+    if (tracked) state.actionsInFlight += 1;
+    const done = () => { if (tracked) state.actionsInFlight -= 1; };
     try {
       const result = fn();
       if (result && typeof result.then === "function") {
-        result.catch((error) => safeReport(onError, error));
+        void Promise.resolve(result).catch((error) => safeReport(onError, error)).finally(done);
+        return;
       }
     } catch (error) {
       safeReport(onError, error);
     }
+    done();
   }
 
   // A handler that throws while reporting a failure would replace the original

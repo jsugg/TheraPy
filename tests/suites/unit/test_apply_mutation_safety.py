@@ -17,7 +17,7 @@ from tests.suites.unit.test_apply_mutation import REPO, copy_target, run
 
 
 def git(repo: Path, *args: str) -> None:
-    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.name=TheraPy Tests", "-c", "user.email=tests@example.test", *args], cwd=repo, check=True, capture_output=True)
 
 
 def snapshot(state: Path) -> dict[str, bytes]:

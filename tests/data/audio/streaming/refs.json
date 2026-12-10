@@ -1,0 +1,38 @@
+{
+ "en-1089-134691-0009.wav": {
+  "text": "ANGRY WITH HIMSELF HE TRIED TO HIDE HIS FACE FROM THEIR EYES BY GAZING DOWN SIDEWAYS INTO THE SHALLOW SWIRLING WATER UNDER THE BRIDGE BUT HE STILL SAW A REFLECTION THEREIN OF THEIR TOP HEAVY SILK HATS AND HUMBLE TAPE LIKE COLLARS AND LOOSELY HANGING CLERICAL CLOTHES BROTHER HICKEY",
+  "language": "en",
+  "source": "LibriSpeech test-clean 1089-134691-0009",
+  "licence": "CC BY 4.0, LibriSpeech (Panayotov et al., openslr.org/12), FLAC converted to 16 kHz PCM16"
+ },
+ "en-2094-142345-0038.wav": {
+  "text": "I CAN NO MORE HELP SPENDING MY LIFE IN TRYING TO DO WHAT I CAN FOR THE SOULS OF OTHERS THAN YOU COULD HELP RUNNING IF YOU HEARD LITTLE TOTTY CRYING AT THE OTHER END OF THE HOUSE THE VOICE WOULD GO TO YOUR HEART YOU WOULD THINK THE DEAR CHILD WAS IN TROUBLE OR IN DANGER AND YOU COULDN'T REST WITHOUT RUNNING TO HELP HER AND COMFORT HER",
+  "language": "en",
+  "source": "LibriSpeech test-clean 2094-142345-0038",
+  "licence": "CC BY 4.0, LibriSpeech (Panayotov et al., openslr.org/12), FLAC converted to 16 kHz PCM16"
+ },
+ "es-11266_10604_000078.wav": {
+  "text": "y a la serpiente de metal erguida quien quiera la miraba de las otras de carne y morideras libre quedaba al dolor de metal que siempre dura dolor que nunca pasa mira cuando te muerdan los dolores que comen y que matan",
+  "language": "sp",
+  "source": "facebook/multilingual_librispeech spanish test 11266_10604_000078",
+  "licence": "CC BY 4.0, Multilingual LibriSpeech (Pratap et al., facebook/multilingual_librispeech), Opus decoded to 16 kHz PCM16"
+ },
+ "es-3468_1378_000067.wav": {
+  "text": "asilde hola y llevadle que yo haré que duerma allí sin aire esta noche par dios dijo el mozo así me haga vuestra merced dormir en la cárcel como hacerme rey pues por qué no te haré yo dormir en la cárcel respondió sancho no tengo yo poder para prenderte y soltarte cada y cuando que quisiere",
+  "language": "sp",
+  "source": "facebook/multilingual_librispeech spanish test 3468_1378_000067",
+  "licence": "CC BY 4.0, Multilingual LibriSpeech (Pratap et al., facebook/multilingual_librispeech), Opus decoded to 16 kHz PCM16"
+ },
+ "es-3503_2162_000015.wav": {
+  "text": "y por la noche comió carne y bebió vino con príamo que se fue a acostar por primera vez porque tenía los ojos pesados pero mercurio le dijo que no debía dormir entre los enemigos y se lo llevó otra vez a troya sin que los vieran los griegos",
+  "language": "sp",
+  "source": "facebook/multilingual_librispeech spanish test 3503_2162_000015",
+  "licence": "CC BY 4.0, Multilingual LibriSpeech (Pratap et al., facebook/multilingual_librispeech), Opus decoded to 16 kHz PCM16"
+ },
+ "pt-12670_13511_000002.wav": {
+  "text": "deveras saber porque é a ti a quem compete a vingança ele pretendeu por todos os meios desposar hernanda tua irmã lembras-te era rico e teu pai desejava com todas as veras da alma este enlace a infeliz menina resistiu sempre até que se viu obrigada a professar em um mosteiro a",
+  "language": "po",
+  "source": "facebook/multilingual_librispeech portuguese test 12670_13511_000002",
+  "licence": "CC BY 4.0, Multilingual LibriSpeech (Pratap et al., facebook/multilingual_librispeech), Opus decoded to 16 kHz PCM16"
+ }
+}

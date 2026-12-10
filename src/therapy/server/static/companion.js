@@ -116,6 +116,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     addPlayButton,
     playMessage,
     stopPlayback,
+    isPlaying: () => liveSpeakingNow()
+      || Boolean(state.playbackAudio && !state.playbackAudio.paused && !state.playbackAudio.ended),
   };
 
   defineCallback("onHoldStart");

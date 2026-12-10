@@ -182,6 +182,10 @@ class AccountDisabled(Exception):
     """The owner switched this account off."""
 
 
+class ErasePending(Exception):
+    """The account is being erased, so it stays off."""
+
+
 class LegacyRootTaken(Exception):
     """The owner's existing data is already bound to an account."""
 
@@ -390,6 +394,18 @@ class Catalog:
             ).fetchone()
         return None if bound is not None else self.directory / account_id
 
+    def active_account_root(self, account_id: str) -> Path | None:
+        """``account_root`` for an account neither disabled nor marked for erase."""
+        with self._connect() as connection:
+            active = connection.execute(
+                "SELECT 1 FROM accounts WHERE id = ?"
+                " AND disabled_at IS NULL AND erase_pending_at IS NULL",
+                (account_id,),
+            ).fetchone()
+        if active is None:
+            raise KeyError(account_id)
+        return self.account_root(account_id)
+
     def member_accounts(self) -> list[tuple[str, Path]]:
         """Every invited account and its data root; the owner's is the legacy root."""
         with self._connect() as connection:
@@ -460,6 +476,28 @@ class Catalog:
             connection.execute(
                 "UPDATE accounts SET disabled_at = ? WHERE id = ?",
                 (self._now(), account_id),
+            )
+        return True
+
+    def enable_account(self, account_id: str) -> bool:
+        """Switch an invited account the owner disabled back on.
+
+        Returns ``False`` when it was already on. An account with an erase
+        pending stays off.
+        """
+        with self._write() as connection:
+            row = connection.execute(
+                "SELECT disabled_at, erase_pending_at FROM accounts WHERE id = ?",
+                (account_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(account_id)
+            if row[1] is not None:
+                raise ErasePending
+            if row[0] is None:
+                return False
+            connection.execute(
+                "UPDATE accounts SET disabled_at = NULL WHERE id = ?", (account_id,)
             )
         return True
 
@@ -617,8 +655,11 @@ class Catalog:
         """Return the account of a verified provider identity.
 
         A known ``issuer + subject`` signs in to its account and leaves any
-        invitation unused. An unknown one needs a pending invitation, which
-        creates its account. An email address never links two identities.
+        invitation unused. An unknown one whose ``email``, which the provider
+        must have verified, is a password account's address joins that account
+        if it has no provider identity yet, and also leaves any invitation
+        unused. Otherwise it needs a pending invitation, which creates its
+        account.
         """
         now = self._now()
         with self._write() as connection:
@@ -637,6 +678,11 @@ class Catalog:
                     (now, issuer, subject),
                 )
                 return str(known[0])
+            linked = self._link_password_account(
+                connection, issuer, subject, email, now
+            )
+            if linked is not None:
+                return linked
             invitation_id, owner = self._pending_invitation(connection, invitation)
             account_id = new_account_id()
             connection.execute(
@@ -649,6 +695,40 @@ class Catalog:
                 (account_id, issuer, subject, email, now, now),
             )
             self._admit(connection, account_id, invitation_id, owner=owner, now=now)
+        return account_id
+
+    def _link_password_account(
+        self,
+        connection: sqlite3.Connection,
+        issuer: str,
+        subject: str,
+        email: str | None,
+        now: float,
+    ) -> str | None:
+        address = (email or "").strip().lower()
+        if not address:
+            return None
+        row = connection.execute(
+            "SELECT p.account_id, a.disabled_at, a.erase_pending_at"
+            " FROM password_credentials p JOIN accounts a ON a.id = p.account_id"
+            " WHERE lower(p.email) = ?"
+            " AND NOT EXISTS (SELECT 1 FROM sign_in_methods m"
+            " WHERE m.account_id = p.account_id)",
+            (address,),
+        ).fetchone()
+        if row is None:
+            return None
+        if row[2] is not None:
+            raise ErasePending
+        if row[1] is not None:
+            raise AccountDisabled
+        account_id = str(row[0])
+        connection.execute(
+            "INSERT INTO sign_in_methods"
+            " (account_id, provider_issuer, provider_subject, email, created_at, last_used_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (account_id, issuer, subject, email, now, now),
+        )
         return account_id
 
     def _pending_invitation(
@@ -1080,7 +1160,8 @@ class Catalog:
             ).fetchone()
             away_at = None if row is None else row[0]
             if visible and away_at is not None and lock.protected:
-                if now - away_at >= (self._lock_after or lock_after_seconds()):
+                away_since = max(away_at, lock.unlocked_at or away_at)
+                if now - away_since >= (self._lock_after or lock_after_seconds()):
                     connection.execute(
                         "UPDATE sign_in_sessions SET unlocked_at = NULL WHERE id = ?",
                         (session_id,),
@@ -1190,6 +1271,10 @@ class Catalog:
             "UPDATE sign_in_sessions SET unlocked_at = ?, active_at = ?, away_at = NULL,"
             " pin_failures = 0, pin_wait_until = NULL WHERE id = ?",
             (now, now, session_id),
+        )
+        connection.execute(
+            "UPDATE sign_in_tabs SET away_at = ? WHERE session_id = ? AND away_at IS NOT NULL",
+            (now, session_id),
         )
 
     def new_challenge(self, session_id: str, purpose: str) -> str:

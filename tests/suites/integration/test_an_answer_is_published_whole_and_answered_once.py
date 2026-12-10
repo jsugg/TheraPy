@@ -503,8 +503,9 @@ class _AnsweredMeanwhile:
         history: list[Message],
         language: str,
         persona: str | None = None,
+        style: str = "standard",
     ) -> str:
-        del text, context, history, persona
+        del text, context, history, persona, style
         self._store.commit_answer(
             self._session_id,
             _user_turn_id(self._store, self._session_id),
@@ -864,14 +865,13 @@ def test_a_handover_to_a_claim_that_no_longer_answers_takes_nothing(
                 (time.time() - 1.0, second),
             )
     else:
-        store.commit_voice_reply(
-            session_id,
-            [second],
-            {second: second_claim},
-            "voice",
-            "en",
-            "An answer to the second alone.",
-        )
+        # Seeded: the store refuses this answer while T is unanswered ahead of U.
+        answer = store.add_turn(session_id, "assistant", "voice", "en", "An answer to the second alone.")
+        with sqlite3.connect(store.db_path) as connection:
+            connection.execute(
+                "UPDATE voice_intake SET assistant_turn_id = ? WHERE client_turn_id = ?",
+                (answer, second),
+            )
 
     with pytest.raises(ValueError, match="holds no recognized intake"):
         store.hand_over_voice_intake_claims({first: first_claim}, to_claim=second_claim)

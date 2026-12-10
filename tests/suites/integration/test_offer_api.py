@@ -21,6 +21,7 @@ from therapy.voice.contracts import (
     WebRTCAnswer,
     WebRTCOffer,
 )
+from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 
 
 @pytest.fixture(autouse=True)
@@ -53,7 +54,10 @@ class FakeVoiceGateway:
     closed: bool = False
     ephemeral: dict[str, EphemeralSession] = field(default_factory=lambda: {})
 
-    def ephemeral_session(self, session_id: str) -> EphemeralSession | None:
+    def ephemeral_session(
+        self, session_id: str, *, account_id: str = DEFAULT_ACCOUNT_ID
+    ) -> EphemeralSession | None:
+        del account_id
         return self.ephemeral.get(session_id)
 
     async def negotiate(
@@ -78,7 +82,9 @@ class FakeVoiceGateway:
         pending_turn_ids: tuple[str, ...] = (),
         wait_for_departure: bool = True,
         page: PageRef | None = None,
+        account_id: str = DEFAULT_ACCOUNT_ID,
     ) -> bool:
+        del account_id
         self.disconnected.append(peer_id)
         self.owner_left.append(owner_left)
         self.pending_turn_ids.append(pending_turn_ids)

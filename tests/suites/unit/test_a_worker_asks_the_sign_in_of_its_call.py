@@ -19,6 +19,7 @@ import pytest
 from therapy.accounts.catalog import Catalog, catalog_for
 from therapy.voice import peer_admission
 from therapy.voice.contracts import SessionTarget, WebRTCAnswer
+from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 from therapy.voice.workers.host import (
     WorkerHost,
     _Slot,  # pyright: ignore[reportPrivateUsage]
@@ -87,7 +88,7 @@ async def _host_a_call(body: dict[str, object]) -> tuple[WorkerHost, str]:
     )
     host._refill_certificates = lambda: None  # type: ignore[method-assign]
     host.install()
-    reply = await host._negotiated(_Slot(id="s1", account="owner", v=0), body)  # pyright: ignore[reportPrivateUsage]
+    reply = await host._negotiated(_Slot(id="s1", account=DEFAULT_ACCOUNT_ID, v=0), body)  # pyright: ignore[reportPrivateUsage]
     return host, cast(str, reply.body["pc_id"])
 
 

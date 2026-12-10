@@ -115,6 +115,7 @@ def test_server_main_wires_observability_before_uvicorn(
         port=8765,
         proxy_headers=False,
         access_log=False,
+        ws_max_size=64 * 1024,
         log_config=None,
     )
 

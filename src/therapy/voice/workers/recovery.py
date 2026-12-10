@@ -47,6 +47,7 @@ from therapy.memory.store import PushEligibleReply, RecoveryPlacement
 from therapy.observability.logging import emit_event
 from therapy.observability.model import WorkloadClass
 from therapy.observability.telemetry import run_in_thread
+from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 from therapy.voice.workers.dispatch_state import (
     AccountId,
     PcId,
@@ -58,6 +59,9 @@ from therapy.voice.workers.dispatch_state import (
 #: One session's recovery in main's own log; never what was said.
 RECOVERY_EVENT: Final = "voice.recovery"
 type ReleaseClaims = Callable[[str], tuple[str, ...]]
+#: The same two, in an invited account's own store; blocking.
+type MemberReleaseClaims = Callable[[AccountId, str], tuple[str, ...]]
+type MemberOwesWork = Callable[[AccountId, str], Collection[str] | RecoveryPlacement]
 #: A refused release, or a refused read of what is owed, is tried again this soon,
 #: then twice as late each time, up to the cap. A live conversation woken to claim
 #: the work is read after again on the same schedule.
@@ -141,6 +145,7 @@ class RecoveryWorkers(Protocol):
 class _Release:
     """One ended claimant whose claims are still owed back to the store."""
 
+    account: AccountId
     claimant: PcId
     worker_died: bool
     pause_s: float = _RETRY_FIRST_S
@@ -184,9 +189,13 @@ class SessionRecoveries:
         workers: RecoveryWorkers,
         changed: Callable[[], None],
         report: Callable[[str, Exception], None],
+        member_release_claims: MemberReleaseClaims | None = None,
+        member_owes_work: MemberOwesWork | None = None,
     ) -> None:
         self._release_claims = release_claims
         self._owes_work = owes_work
+        self._member_release_claims = member_release_claims
+        self._member_owes_work = member_owes_work
         self._workers = workers
         self._changed = changed
         self._report = report
@@ -222,7 +231,7 @@ class SessionRecoveries:
         if claimant is not None:
             if recovery is not None:
                 recovery.owed.add(claimant)
-            self._owe_release(claimant, died=died)
+            self._owe_release(account, claimant, died=died)
         if recovery is not None:
             self._heard(recovery)
 
@@ -366,10 +375,10 @@ class SessionRecoveries:
         recovery.heard += 1
         self._place(recovery)
 
-    def _owe_release(self, claimant: PcId, *, died: bool) -> None:
+    def _owe_release(self, account: AccountId, claimant: PcId, *, died: bool) -> None:
         if claimant in self._releases:
             return
-        release = _Release(claimant, worker_died=died)
+        release = _Release(account, claimant, worker_died=died)
         self._releases[claimant] = release
         self._start_release(release)
 
@@ -382,7 +391,7 @@ class SessionRecoveries:
     async def _release(self, release: _Release) -> None:
         try:
             affected = await run_in_thread(
-                WorkloadClass.REALTIME, self._release_claims, release.claimant
+                WorkloadClass.REALTIME, self._released, release.account, release.claimant
             )
         except Exception as exc:
             self._report("release_claims", exc)
@@ -423,6 +432,23 @@ class SessionRecoveries:
                 recovery.owed.discard(release.claimant)
                 self._heard(recovery)
 
+    def _released(self, account: AccountId, claimant: PcId) -> tuple[str, ...]:
+        """In the claimant's account's store; never the owner's for anyone else."""
+        if account == DEFAULT_ACCOUNT_ID:
+            return self._release_claims(claimant)
+        if self._member_release_claims is None:
+            return ()
+        return self._member_release_claims(account, claimant)
+
+    def _owed(
+        self, account: AccountId, session: SessionId
+    ) -> Collection[str] | RecoveryPlacement:
+        if account == DEFAULT_ACCOUNT_ID:
+            return self._owes_work(session)
+        if self._member_owes_work is None:
+            return ()
+        return self._member_owes_work(account, session)
+
     def _place(self, recovery: _Recovery) -> None:
         """Who takes the session's work up now: its running job, else its live
         conversation, woken and read after, else whoever the store's answer says."""
@@ -456,7 +482,7 @@ class SessionRecoveries:
         live = self._workers.live_conversation(recovery.account, recovery.session)
         try:
             found = await run_in_thread(
-                WorkloadClass.REALTIME, self._owes_work, recovery.session
+                WorkloadClass.REALTIME, self._owed, recovery.account, recovery.session
             )
         except Exception as exc:
             self._report("owes_work", exc)

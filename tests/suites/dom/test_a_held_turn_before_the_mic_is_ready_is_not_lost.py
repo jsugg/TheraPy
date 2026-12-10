@@ -113,8 +113,8 @@ def test_a_hold_released_before_the_worklet_loads_surfaces_not_vanishes(
             && micTrack.kind === "audio"
             && micTrack.readyState === "live"
             && micTrack.enabled === true
-            && micSenderRoute.sender.track === micTrack
-            && micSenderRoute.desiredTrack === micTrack
+            && micSenderRoute.sender.track === (captureGraph?.ledger ? null : micTrack)
+            && micSenderRoute.desiredTrack === (captureGraph?.ledger ? null : micTrack)
             && micSenderRoute.appliedRevision === micSenderRoute.revision""",
         timeout=3_000,
     )

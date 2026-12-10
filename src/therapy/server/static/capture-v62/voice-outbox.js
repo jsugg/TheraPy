@@ -36,6 +36,10 @@ export class VoiceOutbox {
     this.pump();
   }
 
+  hasPending() {
+    return this.#busy.size > 0 || this.#waits.size > 0;
+  }
+
   // Now, rather than at the next backoff: the connection may be back.
   retryNow() {
     for (const wait of this.#waits.values()) clearTimeout(wait.timer);

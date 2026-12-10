@@ -2631,7 +2631,7 @@ def test_the_conversations_drawer_finishes_sliding_out(app: AppHarness) -> None:
 
 
 @pytest.mark.parametrize("width", [320, 360])
-def test_a_channels_save_spans_its_form_on_a_phone(app: AppHarness, width: int) -> None:
+def test_a_channels_topic_spans_its_form_on_a_phone(app: AppHarness, width: int) -> None:
     from tests.suites.dom.test_check_ins import (
         _channel,  # pyright: ignore[reportPrivateUsage]
         open_check_ins,
@@ -2643,13 +2643,13 @@ def test_a_channels_save_spans_its_form_on_a_phone(app: AppHarness, width: int) 
     open_check_ins(app)
     found = app.page.eval_on_selector(
         "[data-memory-panel='outreach'] .channel-settings",
-        """(form) => { const b = form.querySelector(':scope > button[type="submit"]');
+        """(form) => { const b = form.querySelector(':scope > label:last-of-type');
           const cs = getComputedStyle(form);
           return [b.getBoundingClientRect().width,
                   form.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)]; }""",
     )
     assert abs(found[0] - found[1]) <= 1, (
-        f"Save fills {found[0]}px of a {found[1]}px form"
+        f"the topic fills {found[0]}px of a {found[1]}px form"
     )
 
 

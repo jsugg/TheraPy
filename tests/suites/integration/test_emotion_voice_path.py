@@ -13,12 +13,13 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from httpx import Client as HttpTestClient
 from loguru import logger as vendor_logger
 from pipecat.frames.frames import Frame, LLMContextFrame
 from pipecat.processors.frame_processor import FrameDirection
 
 from tests.suites.integration import test_voice_turn_pipeline as voice
-from tests.utils.fake_ser import FakeAnalyser
+from tests.utils.fake_ser import FakeAnalyser, ser_record
 from therapy.integrations.pipecat import pipeline
 from therapy.memory import MemoryStore
 from therapy.memory.store import EmotionAnchor, RowDict
@@ -122,6 +123,7 @@ def _voice_turn(
         monkeypatch.setattr(MemoryStore, "session_turns_with_emotion_anchors", redact)
     seen: list[list[dict[str, object]]] = []
     locked: list[sqlite3.Connection] = []
+    writer_released = asyncio.Event()
     if pin_writer:
         boundary = EmotionReadings.at_boundary
 
@@ -148,6 +150,7 @@ def _voice_turn(
                     connection = locked.pop()
                     assert connection.in_transaction
                     connection.close()
+                    writer_released.set()
             await super().process_frame(frame, direction)
 
     monkeypatch.setattr(pipeline, "DeterministicTestLLM", Capture)
@@ -161,7 +164,11 @@ def _voice_turn(
                 ack = voice._recorded_acks()[0]  # pyright: ignore[reportPrivateUsage]
                 session.append(ack["session_id"])  # type: ignore[index]
                 stt.set()
-            assert await voice._await_assistant_turns(session[0], number)  # pyright: ignore[reportPrivateUsage]
+            async with asyncio.timeout(5):
+                if pin_writer:
+                    # The reply poll initializes a store, which starts a write transaction.
+                    await writer_released.wait()
+                assert await voice._await_assistant_turns(session[0], number)  # pyright: ignore[reportPrivateUsage]
         readings = pipeline._emotion_readings[str(data_dir)]  # pyright: ignore[reportPrivateUsage]
         assert await asyncio.to_thread(readings.wait_idle, 5)
 
@@ -262,6 +269,62 @@ def test_the_tone_note_reaches_the_model_and_no_observability_copy(
 
     logs = "\n".join([*vendor_lines, caplog.text])
     assert _note_words_in(logs) == []
+
+
+def test_no_tone_label_or_probability_reaches_anything_the_user_sees(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, client: HttpTestClient,
+) -> None:
+    """The reading goes to the model only: not to the client, not to the transcript the UI reads."""
+    record = ser_record("ok", top_label="disgust", confidence=0.95)
+
+    class Disgust(FakeAnalyser):
+        def analyze(
+            self, pcm16: bytes, sample_rate_hz: int, *, language: str | None = None,
+        ) -> dict[str, object]:
+            return record
+
+    seen, session = _voice_turn(monkeypatch, data_dir, Disgust())
+    assert [m for m in seen[0] if "may sound disgusted (about 95%)" in str(m.get("content"))]
+
+    transport = voice._RecordingTransport.current  # pyright: ignore[reportPrivateUsage]
+    assert transport is not None
+    pages = [client.get("/api/sessions"), client.get(f"/api/sessions/{session}")]
+    assert [page.status_code for page in pages] == [200, 200]
+    assert WORDS in pages[1].text
+    shown = "\n".join(
+        [json.dumps(transport.output_processor.messages, default=str), *(p.text for p in pages)]
+    ).lower()
+    for words in (
+        *NOTE_WORDS, r"disgust", r"\b95\b", r"0\.95", r"top_label", r"label_set",
+        r"ser\.utterance", r"emotion(?!-voice-)",
+    ):
+        assert not re.search(words, shown), words
+
+
+#: Modules that turn a reading into words for the user, so nothing may serve them yet:
+#: the SER ML Lead's rule is no tone label shown to users until the model is fixed.
+_LABELS_FOR_USERS = ("therapy.dialogue.rehearsal", "therapy.session.emotion_timeline")
+
+
+def test_nothing_the_app_runs_imports_a_module_that_shows_the_user_a_tone_label() -> None:
+    import ast
+
+    import therapy
+
+    root = Path(therapy.__file__).parent
+    importers: list[str] = []
+    for path in root.rglob("*.py"):
+        module = "therapy." + ".".join(path.relative_to(root).with_suffix("").parts)
+        if module in _LABELS_FOR_USERS:
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            names = (
+                [alias.name for alias in node.names] if isinstance(node, ast.Import)
+                else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+            )
+            if any(name.startswith(_LABELS_FOR_USERS) for name in names):
+                importers.append(module)
+    assert importers == []
 
 
 @pytest.mark.parametrize(
@@ -385,7 +448,7 @@ def test_a_ready_note_cannot_follow_replacement_audio_or_words(
     analyser = FakeAnalyser()
     seen, session = _voice_turn(
         monkeypatch, data_dir, analyser,
-        decoded_pcm=b"\x10\x00" * 1600 if reason == "other_pcm" else PCM,
+        decoded_pcm=b"\x20\x03\xe0\xfc" * 800 if reason == "other_pcm" else PCM,
         redact_before_reconcile="[redacted]" if reason == "redacted" else None,
     )
     assert [any(_note_words_in(str(message)) for message in request) for request in seen] == [False]

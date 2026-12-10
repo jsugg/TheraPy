@@ -297,8 +297,18 @@ def load_ui(dom_browser: Browser) -> Generator[Callable[..., Page]]:
         page.close()
 
 
+#: The hands-free VAD's runtime and model. Synthetic tones open hands-free turns in most dom tests,
+#: and Silero rightly hears no speech in them, so those tests get the fallback the product takes
+#: when the VAD cannot load: the energy detector. `neural_vad` tests get the real files.
+VAD_ASSETS = "vendor/vad/"
+
+
+def _serves_vad(request: pytest.FixtureRequest) -> bool:
+    return cast(MarkerRequest, request).node.get_closest_marker("neural_vad") is not None
+
+
 @pytest.fixture
-def static_page(dom_browser: Browser) -> Generator[Page]:
+def static_page(dom_browser: Browser, request: pytest.FixtureRequest) -> Generator[Page]:
     """A blank page on the lane's origin that serves `static/`, without the client.
 
     For the ES modules (`mic-capture-*.js`): they need an origin to `import` from
@@ -306,8 +316,13 @@ def static_page(dom_browser: Browser) -> Generator[Page]:
     fail the test at teardown, as in `load_ui`.
     """
 
+    serves_vad = _serves_vad(request)
+
     def serve(route: Route) -> None:
         path = route.request.url.split("localhost", 1)[-1].split("?", 1)[0].lstrip("/")
+        if path.startswith(VAD_ASSETS) and not serves_vad:
+            route.fulfill(status=404, content_type="text/plain", body="the dom lane withholds the VAD")
+            return
         target = STATIC / path
         if path and target.is_file() and STATIC in target.resolve().parents:
             route.fulfill(
@@ -404,6 +419,7 @@ def app(
     # candidate that the non-trickle description used to fold into the offer SDP.
     candidate_bodies: list[str] = []
     offers = count(1)
+    serves_vad = _serves_vad(request)
 
     def handle(route: Route) -> None:
         url = route.request.url.split("localhost", 1)[-1]
@@ -468,6 +484,9 @@ def app(
                 content_type="application/json",
                 body=json.dumps({"detail": "Session not found"}),
             )
+            return
+        if path.startswith(VAD_ASSETS) and not serves_vad:
+            route.fulfill(status=404, content_type="text/plain", body="the dom lane withholds the VAD")
             return
         target = STATIC / (path or "index.html")
         if target.is_file() and STATIC in target.resolve().parents:

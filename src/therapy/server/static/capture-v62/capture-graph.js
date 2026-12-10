@@ -210,6 +210,10 @@ export class CaptureGraph {
 
   releaseCard(id) { this.#session.releaseCard(id); }
 
+  answerTurnCheck(result) {
+    if (!this.#closed) this.#session.input(result);
+  }
+
   input(event, {latchedTap = false, pressFrameUs = event.pressUs} = {}) {
     if (this.#closed || (this.#inputFrozen && !["cancel", "bind-session", "interrupt"].includes(event.type))) return;
     if (this.#holdColdPress(event, latchedTap)) return;

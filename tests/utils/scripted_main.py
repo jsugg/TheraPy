@@ -16,6 +16,7 @@ from typing import Final, cast
 
 from therapy.inference.protocol import Frame
 from therapy.voice.contracts import OfferOrderingToken
+from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 from therapy.voice.workers.dispatch_state import (
     AccountId,
     Cancel,
@@ -35,7 +36,7 @@ from therapy.voice.workers.dispatch_state import (
 )
 from therapy.voice.workers.protocol import ControlEnvelope, encode_frame, read_frame
 
-ACCOUNT: Final = "owner"
+ACCOUNT: Final = DEFAULT_ACCOUNT_ID
 _WORKER: Final = WorkerIndex(1)
 _DEADLINE_MS: Final = 10_000
 

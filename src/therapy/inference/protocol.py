@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -14,6 +15,8 @@ from typing import Final, Literal, TypeGuard, cast
 MAX_HEADER_BYTES: Final = 64 * 1024
 MAX_PAYLOAD_BYTES: Final = 32 * 1024 * 1024
 MAX_ID_CHARS: Final = 128
+#: A turn id as the server accepts one (`stream_wire`), so naming a turn never fails a decode.
+MAX_TURN_ID_CHARS: Final = 256
 MAX_TEXT_CHARS: Final = 2 * 1024 * 1024
 MAX_SYNTHESIS_TEXT_CHARS: Final = 8_000
 MAX_LANGUAGE_CHARS: Final = 32
@@ -135,11 +138,15 @@ def _validate_transcribe(header: Mapping[str, object], payload: bytes) -> None:
             "sample_rate",
             "deadline_s",
         },
-        frozenset({"session_id", "language", "ended_ms_ago", "report_decode_progress"}),
+        frozenset({
+            "session_id", "language", "ended_ms_ago", "report_decode_progress",
+            "turn_id", "turn_piece", "sha256",
+        }),
     )
     _require_id(header)
     _require_owner(header)
     _require_schedule_ms(header, "ended_ms_ago")
+    _require_turn_piece(header, payload)
     if "report_decode_progress" in header and not isinstance(
         header["report_decode_progress"], bool
     ):
@@ -161,6 +168,34 @@ def _validate_transcribe(header: Mapping[str, object], payload: bytes) -> None:
         raise _fail("deadline_s must be positive and bounded")
     if not payload or len(payload) % 2:
         raise _fail("transcribe payload must contain int16 samples")
+
+
+def _require_turn_id(header: Mapping[str, object]) -> None:
+    turn_id = header["turn_id"]
+    if not isinstance(turn_id, str) or not 0 < len(turn_id) <= MAX_TURN_ID_CHARS:
+        raise _fail("turn_id must be a non-empty bounded string")
+
+
+def _require_turn_piece(header: Mapping[str, object], payload: bytes) -> None:
+    """A live turn's piece names its turn, its samples on the turn's timeline and their digest."""
+    if "turn_id" in header:
+        _require_turn_id(header)
+    if "turn_piece" not in header and "sha256" not in header:
+        return
+    piece = header.get("turn_piece")
+    digest = header.get("sha256")
+    if (
+        "turn_id" not in header
+        or not isinstance(piece, list)
+        or len(cast(list[object], piece)) != 2
+        or not all(isinstance(x, int) and not isinstance(x, bool) for x in cast(list[object], piece))
+    ):
+        raise _fail("turn_piece must name a turn and a [first, end) sample span")
+    first, end = cast(list[int], piece)
+    if not 0 <= first < end or end - first != len(payload) // 2:
+        raise _fail("turn_piece must span exactly the payload's samples")
+    if not isinstance(digest, str) or len(digest) != 64 or digest != hashlib.sha256(payload).hexdigest():
+        raise _fail("sha256 must be the payload's digest")
 
 
 def _validate_synthesize(header: Mapping[str, object], payload: bytes) -> None:
@@ -330,6 +365,60 @@ def _validate_transcript(header: Mapping[str, object], payload: bytes) -> None:
             raise _fail(f"{field} must be finite")
 
 
+def _require_transcript_language(header: Mapping[str, object]) -> None:
+    language = header["language"]
+    if language is not None and (
+        not isinstance(language, str) or not 0 < len(language) <= MAX_LANGUAGE_CHARS
+    ):
+        raise _fail("language must be null or a bounded string")
+
+
+def _validate_remember_transcript(header: Mapping[str, object], payload: bytes) -> None:
+    """A live turn's Scribe transcript, under the digest of exactly the audio Scribe heard."""
+    _require_exact_keys(
+        header,
+        {"type", "account_id", "turn_id", "sha256", "samples", "first_loud", "text", "language"},
+        frozenset({"session_id"}),
+    )
+    _require_owner(header)
+    _require_turn_id(header)
+    if payload:
+        raise _fail("remember_transcript does not carry a binary payload")
+    digest = header["sha256"]
+    if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise _fail("sha256 must be a hex digest")
+    samples = header["samples"]
+    if isinstance(samples, bool) or not isinstance(samples, int) or samples <= 0:
+        raise _fail("samples must be a positive integer")
+    first_loud = header["first_loud"]
+    if isinstance(first_loud, bool) or not isinstance(first_loud, int) or not 0 <= first_loud < samples:
+        raise _fail("first_loud must be a sample of the audio heard")
+    text = header["text"]
+    if not isinstance(text, str) or len(text) > MAX_TEXT_CHARS:
+        raise _fail("text must be a bounded string")
+    _require_transcript_language(header)
+
+
+def _validate_recall_transcript(header: Mapping[str, object], payload: bytes) -> None:
+    _require_exact_keys(header, {"type", "id", "account_id", "turn_id"}, frozenset({"session_id"}))
+    _require_id(header)
+    _require_owner(header)
+    _require_turn_id(header)
+    if not payload or len(payload) % 2:
+        raise _fail("recall_transcript payload must contain int16 samples")
+
+
+def _validate_recalled_transcript(header: Mapping[str, object], payload: bytes) -> None:
+    _require_exact_keys(header, {"type", "id", "text", "language"})
+    _require_id(header)
+    if payload:
+        raise _fail("recalled_transcript does not carry a binary payload")
+    text = header["text"]
+    if text is not None and (not isinstance(text, str) or len(text) > MAX_TEXT_CHARS):
+        raise _fail("text must be null or a bounded string")
+    _require_transcript_language(header)
+
+
 def _validate_hello(header: Mapping[str, object], payload: bytes) -> None:
     if payload:
         raise _fail("hello does not carry a binary payload")
@@ -497,6 +586,22 @@ def validate_message(header: Mapping[str, object], payload: bytes) -> None:
         return
     if message_type == "expedite":
         _validate_expedite(header, payload)
+        return
+    if message_type == "forget_turn":
+        _require_exact_keys(header, {"type", "account_id", "turn_id"}, frozenset({"session_id"}))
+        _require_owner(header)
+        _require_turn_id(header)
+        if payload:
+            raise _fail("forget_turn does not carry a binary payload")
+        return
+    if message_type == "remember_transcript":
+        _validate_remember_transcript(header, payload)
+        return
+    if message_type == "recall_transcript":
+        _validate_recall_transcript(header, payload)
+        return
+    if message_type == "recalled_transcript":
+        _validate_recalled_transcript(header, payload)
         return
     if message_type == "cancel":
         _require_exact_keys(header, {"type", "id"})

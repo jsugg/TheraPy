@@ -7,6 +7,8 @@ const MAX_UNRESOLVED = 16;
 const MAX_SAMPLES = CAPTURE_RATE * 600;
 const MAX_AUTO_REPLAYS = 8;
 const REPLAY_AGE_MS = 24 * 60 * 60 * 1000;
+// A channel whose send buffer has not shrunk for this long is stalled, not slow.
+const DRAIN_STALL_MS = 10_000;
 
 function validIntent(intent) {
   return typeof intent?.id === "string" && typeof intent.owner === "string"
@@ -23,6 +25,8 @@ function samePayload(a, b) {
 
 function frame(row, phase, seq, pcm = null) {
   const message = {type: "audio_turn", phase, turn_id: row.id, rate: CAPTURE_RATE, seq};
+  // The empty close of a turn whose audio went over HTTP: not a turn that came to nothing.
+  if (phase === "end" && seq === 1 && row.posted) message.posted = true;
   if (phase === "begin" && row.session) message.session_id = row.session;
   // Whether the recording is still going on as its begin goes out: a finished one does not
   // interrupt the reply the server is speaking.
@@ -53,10 +57,17 @@ export class OrderedDispatch {
   #ordinal = 0;
   #onState;
   #onBackpressure;
+  #post;
+  #now;
+  #queued = 0;
 
-  constructor({onState = () => {}, onBackpressure = () => {}} = {}) {
+  // `post(turn)` sends a released turn's audio over HTTP, abortable by `turn.signal`, and resolves
+  // true once the server holds it.
+  constructor({onState = () => {}, onBackpressure = () => {}, post = null, now = () => performance.now()} = {}) {
     this.#onState = onState;
     this.#onBackpressure = onBackpressure;
+    this.#post = post;
+    this.#now = now;
   }
 
   fenceAutomatic() { this.#automatic = false; }
@@ -203,7 +214,9 @@ export class OrderedDispatch {
       this.#slot = null;
       this.#expiredClosures.clear();
       for (const row of this.#rows.values()) {
-        if (!row.legacy && row.attempts.size && !row.intent?.manualOnly
+        // A post in flight is not waited on: the new channel carries the turn now.
+        const posting = this.#abortPost(row) && !row.failed;
+        if (!row.legacy && (row.attempts.size || posting) && !row.intent?.manualOnly
           && (this.#automatic || row.intent?.explicit)) row.replay = true;
       }
     }
@@ -222,16 +235,35 @@ export class OrderedDispatch {
     const pinned = {...intent, ordinal: row.ordinal, pcm: intent.pcm.slice()};
     row.finished = true;
     if (!this.#slot && !this.#open(row)) return false;
+    if (this.#post && this.#peer.posts) return this.#postPcm(this.#slot, pinned);
     if (!this.#startPcm(this.#slot, pinned)) return false;
     this.pump();
     return true;
+  }
+
+  // The server on this peer takes released audio over HTTP.
+  allowPosts(lease) {
+    if (this.#peer?.lease === lease) this.#peer = {...this.#peer, posts: true};
+  }
+
+  // The page is going away, where a post may not finish: what is still posting goes on the channel
+  // now, while it is open. The server stores a turn once however many copies reach it.
+  stopPosting() {
+    if (this.#peer) this.#peer = {...this.#peer, posts: false};
+    for (const row of this.#rows.values()) {
+      if (row.posting && !row.failed && !row.attempts.size) row.replay = true;
+    }
+    this.pump();
   }
 
   retry(id, manual = false) {
     const row = this.#rows.get(id);
     if (!row?.intent || (!manual && (row.intent.manualOnly || row.failed))
       || (!this.#automatic && !row.intent.explicit && !manual)
-      || this.#slot?.row === row && this.#slot.phase === "pcm") return false;
+      || this.#slot?.row === row && this.#slot.phase === "pcm"
+      || !manual && (row.posting || this.draining(id))) return false;
+    // Send again while the post hangs: the channel carries it instead.
+    this.#abortPost(row);
     if (manual && row.failed) {
       row.failed = false;
       this.#onState({type: "publication-retrying", id, session: row.session, memoryOnly: row.intent.memoryOnly});
@@ -265,6 +297,8 @@ export class OrderedDispatch {
     row.failed = true;
     row.replay = false;
     row.manualRequested = false;
+    // A post still in flight keeps no hold on the channel past its turn's deadline.
+    if (row.posting) this.closeOpening(id);
     const slot = this.#slot;
     if (slot?.phase === "awaiting-empty" && slot.waitedFor === id) {
       this.#expiredClosures.set(slot.row.id, slot.lease);
@@ -279,6 +313,7 @@ export class OrderedDispatch {
     const row = this.#rows.get(id);
     if (!row || row.session !== session) return false;
     if (this.#slot?.row === row && this.#slot.phase === "pcm") return false;
+    this.#abortPost(row);
     this.#settle(row, "omitted");
     return true;
   }
@@ -338,6 +373,20 @@ export class OrderedDispatch {
     return true;
   }
 
+  // Its `end` is still in the open channel's send buffer and that buffer is still shrinking: no
+  // answer is owed yet.
+  draining(id) {
+    const peer = this.#peer;
+    const attempt = this.#rows.get(id)?.attempts.get(peer?.lease);
+    if (!attempt?.ended || peer.channel.readyState !== "open") return false;
+    const buffered = peer.channel.bufferedAmount || 0;
+    if (buffered <= this.#queued - attempt.queued) return false;
+    const now = this.#now();
+    if (attempt.buffered === undefined || buffered < attempt.buffered) attempt.progressAt = now;
+    attempt.buffered = buffered;
+    return now - attempt.progressAt < DRAIN_STALL_MS;
+  }
+
   pendingEndIds(lease) {
     return this.#ordered().filter(row => row.attempts.get(lease)?.ended).map(row => row.id);
   }
@@ -394,7 +443,9 @@ export class OrderedDispatch {
       return false;
     }
     try {
-      peer.channel.send(JSON.stringify(message));
+      const text = JSON.stringify(message);
+      peer.channel.send(text);
+      this.#queued += text.length;
       return true;
     } catch {
       return false;
@@ -416,15 +467,55 @@ export class OrderedDispatch {
     slot.offset = end;
     slot.seq = 2;
     slot.phase = "pcm";
-    slot.row.intent ??= pinned;
-    slot.row.replay = false;
-    slot.row.manualRequested = false;
     if (!slot.row.attempts.has(slot.lease)) slot.row.attempts.set(slot.lease, {ended: false});
-    if (!slot.row.attempted) {
-      slot.row.attempted = true;
+    this.#attempt(slot.row, pinned);
+    return true;
+  }
+
+  #attempt(row, pinned) {
+    row.intent ??= pinned;
+    row.replay = false;
+    row.manualRequested = false;
+    if (!row.attempted) {
+      row.attempted = true;
       this.#onState({type: "attempted", id: pinned.id, session: pinned.session,
         ordinal: pinned.ordinal, revision: pinned.revision, digest: pinned.digest, memoryOnly: pinned.memoryOnly});
     }
+  }
+
+  // The audio goes over HTTP, so a slow channel cannot hold the turn up. The opening stays open
+  // until the server holds the turn and is then closed empty; anything but acceptance sends the
+  // audio on that opening instead, as a server without the route always got it.
+  #postPcm(slot, pinned) {
+    const {row} = slot;
+    this.#attempt(row, pinned);
+    row.posting = true;
+    this.#onState({type: "completed-end", id: row.id, session: row.session, lease: slot.lease, posted: true});
+    const {id, session, pcm} = row.intent;
+    const abort = new AbortController();
+    row.postAbort = abort;
+    let posted;
+    try {
+      posted = Promise.resolve(this.#post({id, session, pcm, signal: abort.signal}));
+    } catch {
+      posted = Promise.resolve(false);
+    }
+    posted.catch(() => false).then(accepted => {
+      if (row.postAbort !== abort) return;
+      row.postAbort = null;
+      row.posting = false;
+      if (this.#rows.get(id) !== row) return;
+      if (accepted === true) {
+        // Only a close after acceptance says the audio went over HTTP.
+        row.posted = true;
+        this.#settle(row);
+      }
+      else {
+        if (row.failed) this.closeOpening(id);
+        else if (!row.attempts.size) row.replay = true;
+        this.pump();
+      }
+    });
     return true;
   }
 
@@ -438,10 +529,19 @@ export class OrderedDispatch {
       slot.seq++;
     } else {
       if (!this.#send(frame(row, "end", seq), lease)) return false;
-      row.attempts.get(lease).ended = true;
+      Object.assign(row.attempts.get(lease), {ended: true, queued: this.#queued, buffered: undefined});
       this.#slot = null;
       this.#onState({type: "completed-end", id: row.id, session: row.session, lease});
     }
+    return true;
+  }
+
+  // True when a post was in flight; its answer is ignored from now on.
+  #abortPost(row) {
+    if (!row.posting) return false;
+    row.postAbort?.abort();
+    row.postAbort = null;
+    row.posting = false;
     return true;
   }
 

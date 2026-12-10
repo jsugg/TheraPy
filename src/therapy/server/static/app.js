@@ -7478,6 +7478,15 @@ async function openMoreSheet() {
       description: I18n.t("recordingSoundDesc"),
     },
   ];
+  if (window.AppUpdate?.isAvailable()) {
+    options.unshift({
+      id: "update",
+      label: I18n.t("updateReady"),
+      value: I18n.t("refreshApp"),
+      badge: "accent",
+      group: "",
+    });
+  }
   if (peerConnectionId || resumableSessionId) {
     options.push({
       id: "end",
@@ -7490,6 +7499,7 @@ async function openMoreSheet() {
     options,
     cancelLabel: I18n.t("cancel"),
   });
+  if (choice === "update") await window.AppUpdate?.applyManualRefresh();
   if (choice === "memory") setWorkspaceVisible(true);
   if (choice === "language") await openLanguageSheet();
   if (choice === "interface") await openInterfaceLanguageSheet();
@@ -8289,23 +8299,60 @@ function renderUpcoming(jobs) {
 // async check resolves and a browser without push stays off. The `data-i18n` key
 // moves with the text so a later language switch re-applies the *current* state
 // rather than the markup's default.
-// Whether this browser can be offered push at all, and if not, which of the two
-// reasons applies. They are kept apart because only one of them is actionable:
-// a browser without the Push API — iOS and iPadOS before 16.4, a Safari tab
-// outside an installed app — gives the owner nothing to change, while a
-// permission they refused has a setting behind it. One shared "unavailable"
-// sends the first group hunting a screen that will not help and never tells the
-// second group they have one.
+// Whether this browser can be offered push at all, and if not, why. The reasons
+// are kept apart because each has a different remedy: a browser without the
+// Push API (iOS and iPadOS before 16.4, desktop browsers that lack it) gives the
+// owner nothing to change, an iPhone or iPad browser tab gets push once TheraPy
+// is added to the Home Screen, and a refused permission has a setting behind it.
+// One shared "unavailable" sends each group to the wrong remedy.
 function pushAvailability() {
-  if (!("serviceWorker" in navigator) || !("PushManager" in window)) return "unsupported";
-  if (typeof Notification === "undefined") return "unsupported";
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) || typeof Notification === "undefined") {
+    return isAppleMobile() && !isHomeScreenApp() ? "home-screen" : "unsupported";
+  }
   if (Notification.permission === "denied") return "blocked";
   return "available";
 }
 
+// iPadOS Safari reports a Mac user agent; only its touch points give it away.
+function isAppleMobile() {
+  return /iPhone|iPad|iPod/i.test(navigator.userAgent)
+    || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+
+// Chrome on iOS keeps Share in its address bar, not behind Safari's ⋯. Its
+// desktop-mode UA on iPad is a Mac one that still carries CriOS.
+function isAppleMobileChrome() {
+  return isAppleMobile() && /CriOS/i.test(navigator.userAgent);
+}
+
+// Apple offers Web Push only to a web app opened from the Home Screen.
+function isHomeScreenApp() {
+  return navigator.standalone === true || Boolean(window.matchMedia?.("(display-mode: standalone)").matches);
+}
+
+const PUSH_STATE_KEYS = {
+  on: "pushStateOn", off: "pushStateOff", blocked: "pushStateBlocked", unsupported: "pushStateUnavailable",
+  "home-screen": "pushStateHomeScreen",
+};
+
+const PUSH_UNAVAILABLE_KEYS = {
+  blocked: ["pushBlocked", "pushBlockedConsequence"],
+  unsupported: ["pushUnavailable", "pushUnsupportedConsequence"],
+  "home-screen": ["pushAddToHomeScreen", "pushHomeScreenConsequence"],
+};
+
 async function renderPushState() {
   const button = $("push-subscribe");
   const caption = $("push-consequence");
+  const mark = (state) => {
+    const panel = $("push-panel");
+    const pill = $("push-state");
+    if (panel) panel.dataset.state = state;
+    if (pill) {
+      pill.dataset.i18n = PUSH_STATE_KEYS[state];
+      pill.textContent = I18n.t(PUSH_STATE_KEYS[state]);
+    }
+  };
   const paint = (buttonKey, captionKey, offerable) => {
     if (button) {
       button.dataset.i18n = buttonKey;
@@ -8321,18 +8368,21 @@ async function renderPushState() {
   };
   const availability = pushAvailability();
   if (availability !== "available") {
-    paint(
-      availability === "blocked" ? "pushBlocked" : "pushUnavailable",
-      availability === "blocked" ? "pushBlockedConsequence" : "pushUnsupportedConsequence",
-      false,
-    );
+    const [buttonKey, captionKey] = PUSH_UNAVAILABLE_KEYS[availability];
+    const chrome = availability === "home-screen" && isAppleMobileChrome();
+    paint(buttonKey, chrome ? "pushHomeScreenChromeConsequence" : captionKey, false);
+    mark(availability);
     return;
   }
   paint("enablePush", "pushOffConsequence", true);
+  mark("off");
   try {
     const registration = await navigator.serviceWorker.getRegistration();
     const subscription = registration ? await registration.pushManager.getSubscription() : null;
-    if (subscription) paint("pushEnabled", "pushOnConsequence", true);
+    if (subscription) {
+      paint("pushEnabled", "pushOnConsequence", true);
+      mark("on");
+    }
   } catch { /* no subscription reachable: the off state stands */ }
 }
 
@@ -8366,6 +8416,8 @@ function cadenceValue(root, channel) {
     : { enabled: true, frequency: chosen };
 }
 
+let settingsSavesInFlight = 0;
+
 function renderProactivity(channels) {
   const root = $("proactivity-channels"); root.replaceChildren();
   for (const channel of channels) {
@@ -8392,16 +8444,21 @@ function renderProactivity(channels) {
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       const { enabled, frequency } = cadenceValue(cadence, channel);
-      await api(`/api/proactivity/${channel.channel}`, {
-        method: "PUT", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          enabled, timezone: timezone.value,
-          quiet_start: quietStart.value, quiet_end: quietEnd.value,
-          schedule_time: schedule.value, schedule_day: Number(day.value),
-          frequency, topic: topic.value || null,
-        }),
-      });
-      await loadProactivity();
+      settingsSavesInFlight += 1;
+      try {
+        await api(`/api/proactivity/${channel.channel}`, {
+          method: "PUT", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            enabled, timezone: timezone.value,
+            quiet_start: quietStart.value, quiet_end: quietEnd.value,
+            schedule_time: schedule.value, schedule_day: Number(day.value),
+            frequency, topic: topic.value || null,
+          }),
+        });
+        await loadProactivity();
+      } finally {
+        settingsSavesInFlight -= 1;
+      }
     });
     root.appendChild(form);
   }
@@ -9433,12 +9490,67 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
-if ("serviceWorker" in navigator) {
-  // Registration failure means no SW lifecycle events will ever arrive, so
-  // the page itself must record the outcome.
-  navigator.serviceWorker.register("/sw.js").then(
-    () => telemetry.enqueue({ name: "sw_lifecycle", outcome: "success" }),
-    () => telemetry.enqueue({ name: "sw_lifecycle", outcome: "error" }),
+function hasRefreshNetwork() {
+  return navigator.onLine !== false && Transport.state !== "offline"
+    && Transport.cause !== "server_unreachable";
+}
+
+function isSafeToRefresh() {
+  const root = document.documentElement.classList;
+  const focused = document.activeElement;
+  const { CAPTURING, CAPTURED, SENDING, RECEIVED, TRANSCRIBING, ANSWERING } = Turn.STATES;
+  return !root.contains("therapy-covered")
+    && (!window.TherapyAccountGate || window.TherapyAccountGate.settled === true)
+    && !document.querySelector("[data-therapy-gate]")
+    && !peerConnectionId && !connectionAttempt && !disconnectAttempt && !hiddenPageDisconnect
+    && ![CAPTURING, CAPTURED, SENDING, RECEIVED, TRANSCRIBING, ANSWERING].includes(Turn.state)
+    && !captureActive && !bufferedTurnMode && !captureArmRequested
+    && !captureRequested && stoppingTurns.length === 0
+    && queuedMessages.length === 0 && pendingTypedEchoes.length === 0
+    && audioTurnOutbox.size === 0 && pendingDurableAudioTurns.size === 0
+    && unsentAudioTurnDrafts.size === 0 && landingsAwaitingView.size === 0
+    && audioTurnOutboxHydrationState !== "pending"
+    && settingsSavesInFlight === 0
+    && $("text")?.value.trim() === ""
+    && !document.querySelector(".session-card[data-renaming]")
+    && !["INPUT", "TEXTAREA", "SELECT"].includes(focused?.tagName) && !focused?.isContentEditable
+    && !window.Toast?.hasPendingAction?.();
+}
+
+function isSafeToAutoRefresh() {
+  const root = document.documentElement.classList;
+  return hasRefreshNetwork() && isSafeToRefresh()
+    && !window.Reconnect?.recovering
+    && pushToTalk === true && micTrack === null && !voiceInputRequested
+    && !window.Companion?.isPlaying?.() && (botAudio.paused || botAudio.ended)
+    && !window.Sheet?.isOpen?.() && !root.contains("sheet-open")
+    && !document.querySelector("dialog[open], dialog:modal")
+    && !root.contains("focus-active") && !root.contains("sessions-open") && !root.contains("memory-open")
+    && workspaceLoadsInFlight === 0
+    && !$("composer")?.classList.contains("typing")
+    && !$("session-search")?.value.trim()
+    && !freshConversationWanted
+    && (openSessionId === null || openSessionId === resumableSessionId);
+}
+
+function reportWorkerRegistration(outcome) {
+  telemetry.enqueue({ name: "sw_lifecycle", outcome });
+}
+
+if (window.AppUpdate) {
+  window.AppUpdate.start({
+    isSafeToAutoRefresh,
+    isSafeToRefresh,
+    isEmptyHome: () => openSessionId === null && !freshConversationWanted,
+    getConnectionAttempt: () => connectionAttempt,
+    hasNetwork: hasRefreshNetwork,
+    reportRegistration: reportWorkerRegistration,
+    flushTelemetry: () => telemetry.flush(),
+  });
+} else {
+  navigator.serviceWorker?.register?.("/sw.js").then(
+    () => reportWorkerRegistration("success"),
+    () => reportWorkerRegistration("error"),
   );
 }
 

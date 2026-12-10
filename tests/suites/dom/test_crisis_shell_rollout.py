@@ -1,3 +1,4 @@
+import re
 from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -28,6 +29,7 @@ HELPER = "/ui/crisis-resources.js"
 class Origin:
     root: Path
     url: str = ""
+    navigation_status: int = 200
     offline: bool = False
     hold_helper: bool = False
     entered: Event = field(default_factory=Event)
@@ -59,6 +61,9 @@ def rollout_origin() -> Iterator[Origin]:
             path = urlsplit(self.path).path
             if origin.offline:
                 self.close_connection = True
+                return
+            if path == "/" and origin.navigation_status != 200:
+                self.reply(origin.navigation_status, "text/plain", b"deploy in progress")
                 return
             if path.startswith("/api/"):
                 self.reply(200, "application/json", dumps(DEFAULT_API.get(path, {})).encode())
@@ -131,28 +136,41 @@ def test_live_service_worker_rollout_preserves_offline_crisis_guidance(
         origin.root = STATIC
         origin.offline = False
         context.set_offline(False)
+        version = re.search(r'^const CACHE = "([^"]+)";', (STATIC / "sw.js").read_text(), flags=re.M)
+        assert version is not None
+        shell_cache = version[1]
         page.reload(wait_until="domcontentloaded")
         wait_for_client(page)
         deadline = monotonic() + 12
-        while page.evaluate("caches.keys()") != ["therapy-shell-v71"]:
-            assert monotonic() < deadline, "v71 activation did not remove the live cache"
+        while page.evaluate("caches.keys()") != [shell_cache]:
+            assert monotonic() < deadline, f"{shell_cache} activation did not remove the live cache"
             page.wait_for_timeout(40)
         print("Updated cache keys:", page.evaluate("caches.keys()"))
         keys = page.evaluate(
-            """async () => (await (await caches.open('therapy-shell-v71')).keys())
-                .map(request => new URL(request.url).pathname)"""
+            """async version => (await (await caches.open(version)).keys())
+                .map(request => new URL(request.url).pathname)""",
+            shell_cache,
         )
-        assert {"/", "/app.js", "/capture-v62/app.js", HELPER} <= set(keys)
-        print("v71 precache paths:", sorted(keys))
+        assert {"/", "/app.js", "/capture-v62/app.js", "/ui/account-gate.js", "/ui/app-update.js", HELPER} <= set(keys)
+        print(f"{shell_cache} precache paths:", sorted(keys))
+
+        origin.navigation_status = 503
+        deployment_reload = page.reload(wait_until="domcontentloaded")
+        assert deployment_reload is not None
+        assert deployment_reload.from_service_worker
+        assert deployment_reload.status == 200
+        wait_for_client(page)
+        origin.navigation_status = 200
 
         _offline_reload(page, origin)
         page.wait_for_function("typeof window.CrisisResources === 'object'")
         open_crisis_from_menu(page)
         expect_inline_crisis_guidance(page)
-        print("v71 offline from service worker: generic guidance with cached helper")
+        print(f"{shell_cache} offline from service worker: generic guidance with cached helper")
 
         assert page.evaluate(
-            "async () => (await caches.open('therapy-shell-v71')).delete('/ui/crisis-resources.js')"
+            "async version => (await caches.open(version)).delete('/ui/crisis-resources.js')",
+            shell_cache,
         )
         _offline_reload(page, origin)
         open_crisis_from_menu(page)
@@ -169,4 +187,4 @@ def test_live_service_worker_rollout_preserves_offline_crisis_guidance(
         open_crisis_from_menu(page)
         expect_inline_crisis_guidance(page)
         assert page.evaluate("typeof window.CrisisResources") == "undefined"
-        print("v71 controls open generic guidance while the uncached helper request is pending")
+        print(f"{shell_cache} controls open generic guidance while the uncached helper request is pending")

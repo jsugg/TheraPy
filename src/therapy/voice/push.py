@@ -56,6 +56,7 @@ from typing import Final, Literal, Protocol
 from therapy.observability.logging import emit_event
 from therapy.observability.model import WorkloadClass
 from therapy.observability.telemetry import run_in_thread
+from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 
 #: An answer that landed this recently (seconds) is still "the owner left while
 #: it landed": the client hide signal that would normally drive the
@@ -100,6 +101,8 @@ ATTEMPT_EVENT: Final = "voice.answer_push_attempt"
 
 #: Sends the answer push for a conversation; returns how many devices took it.
 type AnswerNotifier = Callable[[str], int]
+#: The push for an invited account's answer, to that account's own devices.
+type MemberNotifier = Callable[[str, str], int]
 #: Awaited once an attempt is marked, before its send: the latest landing it covers.
 type BeforeSend = Callable[[Landing], Awaitable[None]]
 #: Show an unseen landing to the current owner, returning the recipient's slot if sent.
@@ -139,6 +142,7 @@ class Landing:
     turn_ids: tuple[str, ...] = ()
     minted_id: str | None = None
     provisional: bool = False
+    account_id: str = DEFAULT_ACCOUNT_ID
 
     @property
     def landing_id(self) -> str:
@@ -328,9 +332,13 @@ class PushLedger:
         schedule: Schedule = _call_later,
         show_within_s: float = T_SHOW_S,
         before_send: BeforeSend | None = None,
+        notify_member: MemberNotifier | None = None,
     ) -> None:
-        """`before_send` is the lifecycle carriers' barrier (C3 R4 §2); None outside."""
+        """`before_send` is the lifecycle carriers' barrier (C3 R4 §2); None outside.
+        `notify` reaches the owner's devices alone; an invited account's answer goes
+        to `notify_member`, and without it is not pushed."""
         self._notify = notify
+        self._notify_member = notify_member
         self._clock = clock
         self._schedule = schedule
         self._show_within_s = show_within_s
@@ -338,7 +346,8 @@ class PushLedger:
         self._slots: OrderedDict[str, _Slot] = OrderedDict()
         self._records: OrderedDict[str, _Record] = OrderedDict()
         #: Bounded coverage keeps terminal decisions even after slot pruning.
-        self._canonical: OrderedDict[int, _Record] = OrderedDict()
+        #: Keyed by account too: stored turn ids are each account's database's own.
+        self._canonical: OrderedDict[tuple[str, int], _Record] = OrderedDict()
         #: The wire id of each repeat that landed nothing, by the landing covering it.
         self._covered_by: OrderedDict[str, str] = OrderedDict()
 
@@ -428,19 +437,23 @@ class PushLedger:
             and (not record.landing.provisional or landing.provisional)
         ):
             return False
+        account = landing.account_id
         unseen = tuple(
-            turn for turn in landing.assistant_turn_ids if turn not in self._canonical
+            turn
+            for turn in landing.assistant_turn_ids
+            if (account, turn) not in self._canonical
         )
         if landing.assistant_turn_ids and not unseen:
             show = False
             if record is not None:
                 self._forget(record)
                 for canonical in dict.fromkeys(
-                    self._canonical[turn] for turn in landing.assistant_turn_ids
+                    self._canonical[account, turn] for turn in landing.assistant_turn_ids
                 ):
                     show |= self._bind_scanned(canonical, record, landing, attendance)
             self._cover(
-                landing.landing_id, self._canonical[landing.assistant_turn_ids[0]].landing_id
+                landing.landing_id,
+                self._canonical[account, landing.assistant_turn_ids[0]].landing_id,
             )
             return show
         if unseen != landing.assistant_turn_ids:
@@ -453,8 +466,8 @@ class PushLedger:
                 show_returning_owner=show_returning_owner,
             )
         for turn in unseen:
-            self._canonical[turn] = record
-            self._canonical.move_to_end(turn)
+            self._canonical[account, turn] = record
+            self._canonical.move_to_end((account, turn))
         while len(self._canonical) > _CANONICAL_TURNS_KEPT:
             self._canonical.popitem(last=False)
         if record.landing.provisional and not landing.provisional:
@@ -600,10 +613,10 @@ class PushLedger:
         ]
         for record in waiting:
             record.owed = True
-        for session_id in dict.fromkeys(
-            record.landing.session_id for record in waiting
+        for account, session_id in dict.fromkeys(
+            (record.landing.account_id, record.landing.session_id) for record in waiting
         ):
-            self._attempt(session_id)
+            self._attempt(account, session_id)
         # Let same-tick `call_soon` attempts register before collecting their tasks.
         await asyncio.sleep(0)
         attempts = {task for state in self._slots.values() for task in state.attempts}
@@ -653,10 +666,12 @@ class PushLedger:
                 self._hold(record)
             return
         loop = asyncio.get_running_loop()
-        for session_id in dict.fromkeys(
-            record.landing.session_id for record in owed if not record.landing.provisional
+        for account, session_id in dict.fromkeys(
+            (record.landing.account_id, record.landing.session_id)
+            for record in owed
+            if not record.landing.provisional
         ):
-            loop.call_soon(self._attempt, session_id)
+            loop.call_soon(self._attempt, account, session_id)
 
     def _hold(self, record: _Record) -> None:
         if (
@@ -668,7 +683,7 @@ class PushLedger:
         delay = record.landed_at + HELD_PUSH_DEADLINE_S - self._clock()
         if delay <= 0:
             asyncio.get_running_loop().call_soon(
-                self._attempt, record.landing.session_id
+                self._attempt, record.landing.account_id, record.landing.session_id
             )
             return
         landing_id = record.landing_id
@@ -683,8 +698,10 @@ class PushLedger:
             for record in self._records_of(state)
             if record.held_timer is not None
         ]
-        for session_id in dict.fromkeys(record.landing.session_id for record in held):
-            self._attempt(session_id)
+        for account, session_id in dict.fromkeys(
+            (record.landing.account_id, record.landing.session_id) for record in held
+        ):
+            self._attempt(account, session_id)
 
     def _show_expired(self, landing_id: str) -> None:
         record = self._records.get(landing_id)
@@ -701,14 +718,15 @@ class PushLedger:
             return
         record.held_timer = None
         if record.owed and not record.pushed and not record.acked:
-            self._attempt(record.landing.session_id)
+            self._attempt(record.landing.account_id, record.landing.session_id)
 
-    def _attempt(self, session_id: str) -> None:
+    def _attempt(self, account_id: str, session_id: str) -> None:
         """One attempt for every landing of the session owed one now (R30 B)."""
         covered = [
             record
             for record in self._records.values()
-            if record.landing.session_id == session_id
+            if record.landing.account_id == account_id
+            and record.landing.session_id == session_id
             and not record.landing.provisional
             and record.owed
             and not record.pushed
@@ -872,7 +890,11 @@ class PushLedger:
         )
 
     async def _notify_when_unseen(
-        self, session_id: str, covered: tuple[_Record, ...], ack_changed: asyncio.Event
+        self,
+        account_id: str,
+        session_id: str,
+        covered: tuple[_Record, ...],
+        ack_changed: asyncio.Event,
     ) -> int | None:
         loop = asyncio.get_running_loop()
         show_until: float | None = None
@@ -913,7 +935,7 @@ class PushLedger:
                     can_notify = decision.result()
                 except concurrent.futures.CancelledError:
                     return None
-                return self._notify(session_id) if can_notify else None
+                return self._deliver(account_id, session_id) if can_notify else None
 
             try:
                 return await run_in_thread(
@@ -935,6 +957,14 @@ class PushLedger:
         except TimeoutError:
             return await send_in_background()
         return None
+
+    def _deliver(self, account_id: str, session_id: str) -> int | None:
+        """The owner's answer to his devices, an invited account's to its own."""
+        if account_id == DEFAULT_ACCOUNT_ID:
+            return self._notify(session_id)
+        if self._notify_member is None:
+            return None
+        return self._notify_member(account_id, session_id)
 
     async def _send(
         self, latest: Landing, covered: tuple[_Record, ...], ack_changed: asyncio.Event
@@ -965,7 +995,9 @@ class PushLedger:
 
         started_at = time.monotonic()
         try:
-            sent = await self._notify_when_unseen(latest.session_id, covered, ack_changed)
+            sent = await self._notify_when_unseen(
+                latest.account_id, latest.session_id, covered, ack_changed
+            )
         except Exception as exc:
             emit_event(
                 "voice.answer_push",

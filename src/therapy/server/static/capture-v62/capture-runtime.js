@@ -2,6 +2,26 @@ import {CaptureGraph} from "./capture-graph.js";
 import {OrderedDispatch} from "./ordered-dispatch.js";
 import {pcmDigest} from "./capture-pcm.js";
 
+export const SMART_TURN_TIMEOUT_MS = 350;
+
+// A hands-free pause's Smart Turn answer. Anything but a timely "extend" ends the turn.
+export async function turnDecision(checkTurn, pcm, timeoutMs = SMART_TURN_TIMEOUT_MS) {
+  const request = new AbortController();
+  let timer;
+  try {
+    const decision = await Promise.race([
+      Promise.resolve().then(() => checkTurn(pcm, request.signal)),
+      new Promise(resolve => { timer = setTimeout(resolve, timeoutMs); }),
+    ]);
+    return decision === "extend" ? "extend" : "commit";
+  } catch {
+    return "commit";
+  } finally {
+    clearTimeout(timer);
+    request.abort();
+  }
+}
+
 // One page runtime shares ordering and storage across active and parked graphs.
 export class CaptureRuntime {
   #store;
@@ -19,16 +39,21 @@ export class CaptureRuntime {
   #unsubscribe;
   #checkpointWrites = new Map();
   #joined = false;
+  #meterPolicy = null;
+  #checkTurn;
   #closed = false;
 
-  constructor({store, legacy, route, onEffect, resolutionBudgetMs = 25_000}) {
+  constructor({store, legacy, route, onEffect, resolutionBudgetMs = 25_000, post = null, checkTurn = null}) {
     this.#store = store;
+    this.#checkTurn = checkTurn;
+    if (checkTurn) this.#meterPolicy = {smartTurn: true};
     this.#route = route;
     this.#onEffect = onEffect;
     this.#resolutionBudgetMs = resolutionBudgetMs;
     this.#dispatch = new OrderedDispatch({
       onState: state => this.#wireState(state),
       onBackpressure: () => this.#retryAfterBackpressure(),
+      post,
     });
     this.#unsubscribe = store.subscribe(() => {
       for (const id of this.#cardGraphs.keys()) {
@@ -159,7 +184,14 @@ export class CaptureRuntime {
       },
     });
     this.#graphs.add(graph);
+    if (this.#meterPolicy) graph.input({type: "meter-policy", ...this.#meterPolicy});
     return graph;
+  }
+
+  // Graphs made later start from the policy already sent.
+  meterPolicy(policy) {
+    this.#meterPolicy = {...this.#meterPolicy, ...policy};
+    for (const graph of this.#graphs) graph.input({type: "meter-policy", ...policy});
   }
 
   setPeer(peer) {
@@ -209,6 +241,12 @@ export class CaptureRuntime {
   closeOpening(id) { return this.#dispatch.closeOpening(id); }
 
   retry(id, manual) { return this.#dispatch.retry(id, manual); }
+
+  draining(id) { return this.#dispatch.draining(id); }
+
+  allowPosts(lease) { this.#dispatch.allowPosts(lease); }
+
+  stopPosting() { this.#dispatch.stopPosting(); }
 
   expire(id) {
     if (this.#dispatch.expire(id)) this.pump();
@@ -315,8 +353,14 @@ export class CaptureRuntime {
         this.#omit([effect.id]);
         break;
       case "sealed": this.#jobs.delete(effect.id); break;
+      case "turn-check": void this.#answerTurnCheck(graph, effect); break;
     }
     this.#onEffect(effect);
+  }
+
+  async #answerTurnCheck(graph, {id, checkId, pcm}) {
+    const decision = this.#checkTurn ? await turnDecision(this.#checkTurn, pcm) : "commit";
+    graph.answerTurnCheck({type: "turn-check-result", id, checkId, decision});
   }
 
   #releaseCard(id) {

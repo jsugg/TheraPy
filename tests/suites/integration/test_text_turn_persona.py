@@ -84,6 +84,7 @@ class _CapturingResponder:
         history: list[Message],
         language: str,
         persona: str | None = None,
+        style: str = "standard",
     ) -> str:
         self.persona = persona
         return "noted"

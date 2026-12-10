@@ -11,6 +11,7 @@ from therapy.accounts.catalog import (
     RECENT_UNLOCK_SECONDS,
     AccountDisabled,
     Catalog,
+    ErasePending,
     InvitationUnusable,
     LegacyRootTaken,
     NotInvited,
@@ -18,6 +19,7 @@ from therapy.accounts.catalog import (
     member_accounts,
     root_account,
 )
+from therapy.accounts.unlock import PasswordHash
 
 ISSUER = "https://issuer.test"
 
@@ -313,6 +315,35 @@ def test_the_owners_account_cannot_be_disabled(catalog: Catalog) -> None:
         catalog.disable_account(owner)
     with pytest.raises(KeyError):
         catalog.disable_account("acct_unknown")
+
+
+def test_enabling_a_disabled_account_lets_it_sign_in_again(
+    catalog: Catalog,
+) -> None:
+    member = _member(catalog)
+    assert catalog.disable_account(member)
+
+    assert catalog.enable_account(member) is True
+
+    assert (
+        catalog.sign_in_with_provider(ISSUER, "member", None, invitation=None) == member
+    )
+    assert member in [account_id for account_id, _ in catalog.member_accounts()]
+    [listed] = [row for row in catalog.accounts() if row.id == member]
+    assert listed.disabled is False
+    assert catalog.enable_account(member) is False
+
+
+def test_an_account_with_a_pending_erase_cannot_be_enabled(catalog: Catalog) -> None:
+    member = _member(catalog)
+    assert catalog.suspend_account(member)
+
+    with pytest.raises(ErasePending):
+        catalog.enable_account(member)
+    with pytest.raises(AccountDisabled):
+        catalog.sign_in_with_provider(ISSUER, "member", None, invitation=None)
+    with pytest.raises(KeyError):
+        catalog.enable_account("acct_unknown")
 
 
 def test_binding_the_owner_voids_his_other_unused_owner_links(
@@ -705,3 +736,126 @@ def test_an_interrupted_erase_never_switches_on_what_the_owner_switched_off(
     assert row.erase_interrupted
     with pytest.raises(AccountDisabled):
         catalog.sign_in_with_provider(ISSUER, "guest", None, invitation=None)
+
+
+_PASSWORD = PasswordHash(b"salt", b"digest", 2, 1, 1)
+
+
+def _password_member(catalog: Catalog, email: str = "alice@example.com") -> str:
+    token, _ = catalog.create_invitation(ttl_seconds=3600)
+    return catalog.register_with_password(email, _PASSWORD, invitation=token)
+
+
+def _methods(catalog: Catalog) -> list[tuple[str, str, str | None]]:
+    with closing(sqlite3.connect(catalog.path)) as connection:
+        return connection.execute(
+            "SELECT account_id, provider_subject, email FROM sign_in_methods"
+        ).fetchall()
+
+
+def test_google_with_a_password_accounts_verified_email_signs_in_to_that_account(
+    catalog: Catalog,
+) -> None:
+    account = _password_member(catalog)
+
+    signed_in = catalog.sign_in_with_provider(
+        ISSUER, "g-alice", "alice@example.com", invitation=None
+    )
+
+    assert signed_in == account
+    assert _methods(catalog) == [(account, "g-alice", "alice@example.com")]
+    assert (
+        catalog.sign_in_with_provider(ISSUER, "g-alice", None, invitation=None)
+        == account
+    )
+
+
+def test_google_matches_a_password_accounts_email_whatever_its_case(
+    catalog: Catalog,
+) -> None:
+    account = _password_member(catalog, "Alice@Example.com")
+
+    assert (
+        catalog.sign_in_with_provider(
+            ISSUER, "g-alice", " ALICE@example.COM ", invitation=None
+        )
+        == account
+    )
+
+
+def test_google_without_a_verified_email_never_links_a_password_account(
+    catalog: Catalog,
+) -> None:
+    _password_member(catalog)
+
+    with pytest.raises(NotInvited):
+        catalog.sign_in_with_provider(ISSUER, "g-alice", None, invitation=None)
+    with pytest.raises(NotInvited):
+        catalog.sign_in_with_provider(ISSUER, "g-alice", "  ", invitation=None)
+    assert _methods(catalog) == []
+
+
+def test_google_never_links_a_disabled_password_account(catalog: Catalog) -> None:
+    account = _password_member(catalog)
+    catalog.disable_account(account)
+
+    with pytest.raises(AccountDisabled):
+        catalog.sign_in_with_provider(
+            ISSUER, "g-alice", "alice@example.com", invitation=None
+        )
+    assert _methods(catalog) == []
+
+
+def test_google_never_links_a_password_account_being_erased(
+    catalog: Catalog,
+) -> None:
+    account = _password_member(catalog)
+    assert catalog.suspend_account(account)
+
+    with pytest.raises(ErasePending):
+        catalog.sign_in_with_provider(
+            ISSUER, "g-alice", "alice@example.com", invitation=None
+        )
+    assert _methods(catalog) == []
+
+
+def test_google_never_adds_a_second_google_identity_to_an_account(
+    catalog: Catalog,
+) -> None:
+    account = _password_member(catalog)
+    catalog.sign_in_with_provider(
+        ISSUER, "g-alice", "alice@example.com", invitation=None
+    )
+
+    with pytest.raises(NotInvited):
+        catalog.sign_in_with_provider(
+            ISSUER, "g-other", "alice@example.com", invitation=None
+        )
+    assert _methods(catalog) == [(account, "g-alice", "alice@example.com")]
+
+
+def test_linking_a_password_account_leaves_the_invitation_unused(
+    catalog: Catalog,
+) -> None:
+    account = _password_member(catalog)
+    token, _ = catalog.create_invitation(ttl_seconds=3600)
+
+    assert (
+        catalog.sign_in_with_provider(
+            ISSUER, "g-alice", "alice@example.com", invitation=token
+        )
+        == account
+    )
+    assert catalog.inspect_invitation(token) == "pending"
+
+
+def test_a_verified_email_without_a_password_account_still_needs_an_invitation(
+    catalog: Catalog,
+) -> None:
+    _password_member(catalog)
+
+    with pytest.raises(NotInvited):
+        catalog.sign_in_with_provider(
+            ISSUER, "g-bob", "bob@example.com", invitation=None
+        )
+    assert _methods(catalog) == []

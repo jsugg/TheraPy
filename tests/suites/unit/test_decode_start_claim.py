@@ -85,7 +85,7 @@ def test_decode_start_receipts_follow_the_handed_over_claim(
     monkeypatch.setenv("THERAPY_INFERENCE_SOCKET", str(data_dir / "unopened-inference"))
     monkeypatch.setenv("THERAPY_INFERENCE_DEADLINE_S", str(WEDGED_NOTICE_S))
     monkeypatch.setattr(pipeline, "make_llm_service", pipeline.DeterministicTestLLM)
-    def voice(_settings: object) -> _TTS:
+    def voice(_settings: object, **_: object) -> _TTS:
         return _TTS()
 
     monkeypatch.setattr(pipeline, "_bind_connection_voice", voice)
@@ -372,6 +372,9 @@ def test_decode_start_receipts_follow_the_handed_over_claim(
                     [(before, after)] = source_cut
                     assert after == before, "stale A extended B's exact local deadline"
                 if cut == "stale":
+                    # Keep the raw lease live across the clock jump without advancing the receipt.
+                    assert main.renew_voice_intake_claims((token,)) == 1
+                    assert checkpoint("recording") == initial
                     held = main.voice_intake("recording")
                     assert held is not None
                     assert held.claim_expires_at is not None

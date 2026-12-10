@@ -81,6 +81,16 @@ _PHRASES: dict[str, dict[str, str]] = {
     }
 }
 
+#: The line names every label from this probability up, at most three. In medium
+#: readings of 473 clips that differ only by resampler or PCM16 quantisation
+#: (voice-stream-v2 L5a), the label that won instead had at least 0.10 in the
+#: reading shown 99.5% of the time, and was in its top three 99.2%.
+_NAMED_FLOOR = 0.10
+_NAMED_MAX = 3
+#: Top two closer than this are ambiguous: on those clips such a reading's top
+#: label flipped 27% of the time, against 4.5% for a wider gap.
+_AMBIGUOUS_GAP = 0.20
+
 #: SER's promise across thread settings: every score within this of the other...
 SCORE_TOLERANCE = 1e-6
 #: ...and the same top label whenever the winner leads by more than this.
@@ -161,7 +171,7 @@ def context_line(reading: Reading) -> str:
 
 
 def _phrase(record: object) -> str | None:
-    """TheraPy's words for a usable ok record, or None for anything else."""
+    """TheraPy's words and rounded probabilities for a usable ok record, or None."""
     if not isinstance(record, Mapping):
         return None
     fields = cast(Mapping[str, object], record)
@@ -184,7 +194,16 @@ def _phrase(record: object) -> str | None:
         cast(float, fields["confidence"]), highest, rel_tol=0.0, abs_tol=SCORE_TOLERANCE
     ):
         return None
-    return phrases[label]
+    ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0] != label))
+    named = [ranked[0], *(item for item in ranked[1:_NAMED_MAX] if item[1] >= _NAMED_FLOOR)]
+    words = [
+        f"{phrases[name]} ({'about ' if rank == 0 else ''}{5 * int(score * 20 + 0.5)}%)"
+        for rank, (name, score) in enumerate(named)
+    ]
+    phrase = words[0] if len(words) == 1 else f"{', '.join(words[:-1])} or {words[-1]}"
+    if ranked[0][1] - ranked[1][1] < _AMBIGUOUS_GAP:
+        phrase += ". The top two are close, so this reading is ambiguous"
+    return phrase
 
 
 def _probability(value: object) -> bool:

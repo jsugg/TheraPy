@@ -2035,8 +2035,9 @@ class _DelegatedRecognition:
         priority: str,
         language: str | None = None,
         ended_ms_ago: float | None = None,
+        turn_id: str | None = None,
     ) -> DecodedUtterance:
-        del audio_int16, no_speech, language
+        del audio_int16, no_speech, language, turn_id
         self.priorities.append(priority)
         self.ended_ms_ago.append(ended_ms_ago)
         return self._decodes.pop(0)

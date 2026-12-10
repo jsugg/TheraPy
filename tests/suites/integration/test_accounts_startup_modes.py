@@ -37,7 +37,9 @@ with TestClient(app_mod.app) as client:
     }
     files = {
         path: [client.request(method, path).status_code for method in ("GET", "HEAD")]
-        for path in ("/signin.html", "/ui/signin.js", "/ui/account-gate.js")
+        for path in (
+            "/signin.html", "/ui/signin.js", "/ui/account-gate.js", "/ui/owner-accounts.js"
+        )
     }
 index = schema["paths"]["/"]["get"]
 print(json.dumps({
@@ -99,6 +101,7 @@ def test_off_at_start_the_app_has_no_account_route_and_the_old_page(
         "/signin.html": [404, 404],
         "/ui/signin.js": [404, 404],
         "/ui/account-gate.js": [404, 404],
+        "/ui/owner-accounts.js": [404, 404],
     }
     assert not (tmp_path / "accounts").exists()
 
@@ -121,6 +124,7 @@ def test_required_at_start_the_app_has_the_account_routes_and_the_gate(
         "/signin.html": [200, 200],
         "/ui/signin.js": [200, 200],
         "/ui/account-gate.js": [200, 200],
+        "/ui/owner-accounts.js": [200, 200],
     }
 
 

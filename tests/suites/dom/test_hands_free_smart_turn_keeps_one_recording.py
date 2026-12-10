@@ -1,0 +1,188 @@
+"""One thought with a thinking pause stays one hands-free recording when Smart Turn says it goes on.
+
+Speech, 1.8 s of silence and more speech are played into the shipped capture-v62 page. The
+server's `/api/voice/turn-complete` answers each pause; with "extend" then "commit" the owner
+sends one voice message holding both halves sample for sample. When the check answers 500 or
+not at all, the page fails open within its 350 ms bound and the pause ends the turn as before.
+Both detectors run: Silero (`neural_vad`) and the energy detector it falls back to.
+"""
+
+from __future__ import annotations
+
+import json
+import wave
+from pathlib import Path
+from typing import TypedDict, cast
+
+import pytest
+from playwright.sync_api import Route
+
+from tests.suites.dom.harness import AppHarness
+from tests.suites.dom.ramp_microphone import (
+    go_live,
+    open_ramp_microphone,
+    wire_turn_order,
+    wire_turns,
+)
+
+pytestmark = [pytest.mark.dom, pytest.mark.realtime_audio]
+
+_AUDIO = Path(__file__).resolve().parents[2] / "data/audio"
+_RATE = 16_000
+_PAUSE_MS = 1_800
+
+_PLAYER = """
+window.__playPcm = pcm => {
+  const mic = window.__rampMic;
+  return mic.context.resume().then(() => new Promise(resolve => {
+    const buffer = mic.context.createBuffer(1, pcm.length, 16000);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) data[i] = pcm[i] < 0 ? pcm[i] / 32768 : (pcm[i] + 0.5) / 32767;
+    const source = mic.context.createBufferSource();
+    source.buffer = buffer;
+    source.connect(mic.destination);
+    source.onended = () => resolve(true);
+    source.start();
+  }));
+};
+window.__edges = [];
+window.__checks = [];
+const applied = window.applyGraphEffect;
+window.applyGraphEffect = (graph, effect) => {
+  if (graph === captureGraph && (effect.type === "detector" || effect.name === "capture.vad")) {
+    __edges.push({type: effect.type, edge: effect.edge, state: effect.state, at: performance.now()});
+  }
+  return applied(graph, effect);
+};
+const fetched = window.fetch;
+window.fetch = (url, options) => {
+  if (String(url).includes("/api/voice/turn-complete")) {
+    __checks.push({at: performance.now(), bytes: options?.body?.byteLength,
+      type: options?.headers?.["Content-Type"]});
+  }
+  return fetched(url, options);
+};
+"""
+
+
+def _spoken(name: str) -> list[int]:
+    with wave.open(str(_AUDIO / name)) as clip:
+        assert clip.getframerate() == _RATE
+        frames = clip.readframes(clip.getnframes())
+    pcm = [int.from_bytes(frames[i : i + 2], "little", signed=True) for i in range(0, len(frames), 2)]
+    loud = [i for i, v in enumerate(pcm) if abs(v) > 0.01 * 32768]
+    return pcm[loud[0] : loud[-1] + 1]
+
+
+#: What the owner says: a sentence, a 1.8 s thinking pause, and its continuation.
+_SAID = _spoken("one_sentence_16k.wav") + [0] * (_RATE * _PAUSE_MS // 1000) + _spoken("dia-largo.wav")
+_FIRST = len(_spoken("one_sentence_16k.wav"))
+
+
+class _Check(TypedDict):
+    at: float
+    bytes: int
+    type: str
+
+
+class _Edge(TypedDict):
+    type: str
+    edge: str | None
+    state: str | None
+    at: float
+
+
+class _Seen(TypedDict):
+    edges: list[_Edge]
+    checks: list[_Check]
+
+
+def _answer(answers: list[str | int | None], held: list[Route]):
+    def answer(route: Route) -> None:
+        outcome = answers.pop(0) if answers else "commit"
+        if outcome is None:
+            held.append(route)
+        elif isinstance(outcome, int):
+            route.fulfill(status=outcome, content_type="application/json", body='{"detail": "down"}')
+        else:
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"decision": outcome, "probability": 0.9 if outcome == "commit" else 0.1}),
+            )
+
+    return answer
+
+
+def _speak(app: AppHarness, answers: list[str | int | None], vad: str) -> tuple[dict[str, list[int]], _Seen]:
+    held: list[Route] = []
+    app.page.route("**/api/voice/turn-complete", _answer(answers, held))
+    open_ramp_microphone(app)
+    go_live(app)
+    p = app.page
+    p.evaluate(_PLAYER)
+    p.click("#hands-free")
+    p.wait_for_function("() => __edges.some(e => e.state !== undefined)", timeout=30_000)
+    assert p.evaluate("() => __edges.filter(e => e.state).map(e => e.state)") == [vad]
+    p.evaluate("pcm => __playPcm(pcm)", _SAID + [0] * (_RATE * 3))
+    p.wait_for_function("() => Turn.state !== 'capturing'", timeout=10_000)
+    # The server accepts each message, which lets the page send the next one.
+    turns: dict[str, list[int]] = {}
+    acked: set[str] = set()
+    for _ in range(40):
+        turns = wire_turns(app)
+        ended = {m["turn_id"] for m in app.sent_on_every_peer() if m.get("type") == "audio_turn" and m.get("phase") == "end"}
+        for turn in wire_turn_order(app):
+            if turn in ended and turn not in acked:
+                acked.add(turn)
+                app.receive({"type": "audio_turn_ack", "turn_id": turn, "status": "accepted",
+                             "acceptance": "durable_audio", "session_id": "test-session"})
+        if sum(len(pcm) for pcm in turns.values()) >= len(_SAID) - _RATE * _PAUSE_MS // 1000 and acked >= set(turns):
+            break
+        p.wait_for_timeout(250)
+    for route in held:
+        try:
+            route.abort()
+        except Exception:  # noqa: BLE001 - the page already gave up on it
+            pass
+    return turns, cast("_Seen", p.evaluate("() => ({edges: __edges, checks: __checks})"))
+
+
+def _at(pcm: list[int], part: list[int]) -> int | None:
+    return next((i for i in range(len(pcm) - len(part) + 1) if pcm[i : i + len(part)] == part), None)
+
+
+_DETECTORS = [pytest.param("ready", marks=pytest.mark.neural_vad, id="silero"), pytest.param("failed", id="energy")]
+
+
+@pytest.mark.parametrize("vad", _DETECTORS)
+def test_extend_then_commit_sends_the_whole_thought_as_one_message(app: AppHarness, vad: str) -> None:
+    turns, seen = _speak(app, ["extend", "commit"], vad)
+
+    assert len(turns) == 1, {turn: len(pcm) for turn, pcm in turns.items()}
+    (pcm,) = turns.values()
+    assert _at(pcm, _SAID) is not None, "the message lost, changed or padded samples of what was said"
+    assert len(seen["checks"]) == 2, seen
+    for check in seen["checks"]:
+        assert check["type"] == "application/octet-stream"
+        assert 0 < check["bytes"] <= 8 * _RATE * 2
+        assert check["bytes"] % 2 == 0
+
+
+@pytest.mark.parametrize("vad", _DETECTORS)
+@pytest.mark.parametrize("failure", [500, None], ids=["server-error", "no-answer"])
+def test_a_check_that_fails_ends_the_turn_at_the_pause_within_its_bound(
+    app: AppHarness, vad: str, failure: int | None
+) -> None:
+    turns, seen = _speak(app, [failure, "commit"], vad)
+
+    first_check = seen["checks"][0]["at"]
+    first_endpoint = next(e["at"] for e in seen["edges"] if e["edge"] == "endpoint")
+    waited = first_endpoint - first_check
+    assert 0 <= waited <= 350 + 150, f"the turn ended {waited:.0f} ms after the check was sent"
+    if failure is None:
+        assert waited >= 300, f"a check nobody answered was given up after {waited:.0f} ms"
+    assert len(turns) == 2, {turn: len(pcm) for turn, pcm in turns.items()}
+    first, second = turns.values()
+    assert _at(first, _SAID[:_FIRST]) is not None, "the first half lost or changed samples"
+    assert _at(second, _SAID[-len(_spoken("dia-largo.wav")) :]) is not None, "the second half lost samples"

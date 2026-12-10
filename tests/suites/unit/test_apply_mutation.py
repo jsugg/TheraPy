@@ -84,7 +84,7 @@ def copy_wave1b_target(repo: Path, mutation: tool.Mutation) -> tuple[Path, bytes
     target.write_bytes(original)
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
     subprocess.run(["git", "add", mutation.file], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "fixture"], cwd=repo, check=True)
+    subprocess.run(["git", "-c", "user.name=TheraPy Tests", "-c", "user.email=tests@example.test", "commit", "-qm", "fixture"], cwd=repo, check=True)
     return target, original
 
 
@@ -710,7 +710,7 @@ def test_restore_preserves_non_normalized_bytes_and_mode(
     target.chmod(0o640)
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     subprocess.run(["git", "add", mutation.file], cwd=tmp_path, check=True)
-    subprocess.run(["git", "commit", "-qm", "fixture"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "-c", "user.name=TheraPy Tests", "-c", "user.email=tests@example.test", "commit", "-qm", "fixture"], cwd=tmp_path, check=True)
     state = tmp_path / "state"
     assert run(tmp_path, state, "apply", mutation.key).returncode == 0
     assert run(tmp_path, state, "restore", "--any").returncode == 0

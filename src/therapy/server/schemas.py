@@ -12,6 +12,8 @@ from pydantic import (
     model_validator,
 )
 
+from therapy.dialogue.styles import ConversationStyle
+
 
 class APIRequest(BaseModel):
     """Forbid accidental or model-invented request fields."""
@@ -161,6 +163,10 @@ class ProactivityChannelPatch(APIRequest):
     schedule_day: int = Field(default=6, ge=0, le=6)
     frequency: Literal["daily", "weekly"] = "weekly"
     topic: str | None = Field(default=None, max_length=500)
+
+
+class ConversationStylePut(APIRequest):
+    style: ConversationStyle
 
 
 class CrisisCountryPatch(APIRequest):

@@ -5,7 +5,7 @@ against it — constructing the Kokoro session at startup so no connection has t
 build one — rather than the whole surface, which nothing here uses.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 class SessionOptions:
     # The two thread pools the pipeline caps. ONNXRuntime exposes many more
@@ -23,3 +23,6 @@ class InferenceSession:
         providers: Sequence[str] | None = ...,
         sess_options: SessionOptions | None = ...,
     ) -> None: ...
+    # Smart Turn's hands-free check scores on the shared session directly.
+    def run(self, output_names: Sequence[str] | None, input_feed: Mapping[str, object]) -> list[object]: ...
+    def get_session_options(self) -> SessionOptions: ...

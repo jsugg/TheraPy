@@ -172,6 +172,18 @@ def test_custom_companion_prompt_is_retained_during_and_after_practice() -> None
     assert session.build_prompt() == companion_prompt
 
 
+def test_rehearsal_keeps_the_selected_conversation_style() -> None:
+    from therapy.dialogue import rehearsal
+    from therapy.dialogue.policy import build_system_prompt
+
+    session = rehearsal.RehearsalSession(style="short_clear")
+    prompt = build_system_prompt(style="short_clear")
+    session.start("interview")
+    assert session.build_prompt().startswith(prompt + "\n\n")
+    session.end()
+    assert session.build_prompt() == prompt
+
+
 def test_deescalation_preempts_evaluation_even_for_empty_text() -> None:
     from therapy.dialogue import rehearsal
 

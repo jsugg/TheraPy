@@ -29,6 +29,7 @@ def test_finished_bot_releases_its_session_objects(
     monkeypatch: pytest.MonkeyPatch, data_dir: Path, generation: int, exit_mode: str, keep_transport: bool,
 ) -> None:
     references: dict[str, weakref.ReferenceType[object]] = {}
+    closing_sessions: list[str] = []
     assembler_init = pipeline.ContextAssembler.__init__
     display_init = pipeline._OrderedAnswerDisplay.__init__  # pyright: ignore[reportPrivateUsage]
 
@@ -58,8 +59,11 @@ def test_finished_bot_releases_its_session_objects(
             if keep_transport:
                 transports.append(self)
 
-    def no_finalization(*args: object) -> None:
-        pass
+    def no_finalization(
+        session_id: str, owner: object, _parent: object, *, data_dir: Path | None = None,
+    ) -> None:
+        closing_sessions.append(session_id)
+        pipeline.live.release(session_id, owner)
 
     class Runner:
         def __init__(self, *, handle_sigint: bool) -> None:
@@ -119,6 +123,7 @@ def test_finished_bot_releases_its_session_objects(
         gc.collect(generation)
         assert set(references) == ({"assembler", "display"} if exit_mode == "build-failed" else {"assembler", "display", "commit"})
         assert {name for name, reference in references.items() if reference() is not None} == set()
+        assert all(not pipeline.live.is_active(session_id) for session_id in closing_sessions)
         for transport in transports:
             handlers = transport._event_handlers  # pyright: ignore[reportPrivateUsage]
             assert handlers["on_app_message"].handlers == [unrelated]

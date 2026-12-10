@@ -30,8 +30,10 @@ class _Transport(HeadlessTransport):
         super().__init__()
 
 
-def _no_finalization(*args: object) -> None:
-    pass
+def _no_finalization(
+    session_id: str, owner: object, _parent: object, *, data_dir: Path | None = None,
+) -> None:
+    pipeline.live.release(session_id, owner)
 
 
 async def _checkpoint() -> None:

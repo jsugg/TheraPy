@@ -72,6 +72,19 @@ def word_language_counts(text: str) -> dict[str, int]:
     return counts
 
 
+def utterance_language(text: str) -> tuple[str | None, float]:
+    """The es/en/pt language of a transcript as a whole, and its confidence.
+
+    The stand-in for Whisper's per-utterance language ID when the recogniser
+    has none (Parakeet): one label per utterance, as Whisper gives.
+    """
+    confidences = _detector_instance().compute_language_confidence_values(text)
+    if not confidences or confidences[0].value <= 0.0:
+        return None, 0.0
+    best = confidences[0]
+    return _LINGUA_TO_CODE.get(best.language), best.value
+
+
 def dominant_language(text: str, current: str) -> str:
     """Dominant language; ties, shared acknowledgements and uncertainty keep `current`."""
     words = re.findall(r"[^\W\d_]+", text.casefold())
@@ -80,16 +93,28 @@ def dominant_language(text: str, current: str) -> str:
     counts = word_language_counts(text)
     if not counts:
         return current
-    best = max(counts.values())
-    winners = [code for code, count in counts.items() if count == best]
-    if len(winners) == 1:
-        if len(counts) == 1:
-            confidences = _detector_instance().compute_language_confidence_values(text)
-            if not confidences or (len(words) == 1 and confidences[0].value < 0.70):
-                return current
-            return _LINGUA_TO_CODE.get(confidences[0].language, current)
-        return winners[0]
-    return current
+    # The segmenter only splits reliably between lexically distinct languages.
+    # Between es and pt it cuts monolingual speech at shared cognates ("Não,
+    # acho que vai-- ela vai instalar" came back as Spanish inside a pt 0.94
+    # utterance), so their sections count as one bloc against English and the
+    # whole utterance decides which of the two it is.
+    english = counts.get("en", 0)
+    iberian = counts.get("es", 0) + counts.get("pt", 0)
+    if english and iberian:
+        if english == iberian:
+            return current
+        if english > iberian:
+            return "en"
+    confidences = _detector_instance().compute_language_confidence_values(text)
+    if not confidences or (len(words) == 1 and confidences[0].value < 0.70):
+        return current
+    if english and iberian:
+        return next(
+            code
+            for code in (_LINGUA_TO_CODE[c.language] for c in confidences)
+            if code != "en"
+        )
+    return _LINGUA_TO_CODE.get(confidences[0].language, current)
 
 
 class ReplyLanguage:

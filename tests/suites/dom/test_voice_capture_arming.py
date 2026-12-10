@@ -30,7 +30,7 @@ from tests.suites.dom.ramp_microphone import (
     wire_turns,
 )
 from tests.suites.dom.sender_stability import (
-    assert_silent_hands_free_stays_attached,
+    assert_silent_hands_free_sender_is_stable,
     observe_native_microphone_clones,
     restore_hands_free_vad,
     silence_hands_free_vad,
@@ -221,13 +221,13 @@ def _restore_hands_free_vad(app: AppHarness) -> None:
     restore_hands_free_vad(app)
 
 
-def _assert_silent_hands_free_stays_attached(
+def _assert_silent_hands_free_sender_is_stable(
     app: AppHarness,
     *,
     failure: str,
 ) -> None:
     """Observe settled hands-free listening without permitting a VAD turn."""
-    assert_silent_hands_free_stays_attached(app, failure=failure)
+    assert_silent_hands_free_sender_is_stable(app, failure=failure)
 
 
 def _install_sender_delay(app: AppHarness) -> None:
@@ -1124,7 +1124,8 @@ def test_ended_conversation_releases_pending_flush_sender_ownership(
 def test_obsolete_sender_failure_does_not_abort_current_arm_routing(
     app: AppHarness,
 ) -> None:
-    """A failed hands-free attachment yields to the newer push arm."""
+    """A failed hands-free attachment yields to the newer push arm. A capture ledger requests no
+    hands-free attachment at all, and the push arm after it routes as usual."""
     _live(app)
     app.page.wait_for_function(
         """() => micTrack !== null
@@ -1136,6 +1137,25 @@ def test_obsolete_sender_failure_does_not_abort_current_arm_routing(
     armed = False
     try:
         app.page.evaluate("() => Companion.onMicMode('open')")
+        if app.page.evaluate("() => Boolean(captureGraph?.ledger)"):
+            app.page.wait_for_function(
+                "() => !pushToTalk && micTrack.enabled === true && micInputPolicyReady()",
+                timeout=3_000,
+            )
+            assert _sender_state(app)["requestedKinds"] == [], "hands-free requested the live sender"
+            app.page.evaluate("() => Companion.onMicMode('push')")
+            _arm(app)
+            armed = True
+            app.page.wait_for_function(
+                """() => nativeRows.get(nativeGesture)?.promoted === false
+                    && micTrack?.enabled === true
+                    && micSenderRoute.sender.track === null
+                    && micSenderRoute.desiredTrack === null
+                    && micSenderRoute.appliedRevision === micSenderRoute.revision""",
+                timeout=3_000,
+            )
+            assert "audio" not in cast("list[object]", _sender_state(app)["replacementKinds"])
+            return
         app.page.wait_for_function(
             """() => window.__armPendingReplacements.length === 1
                 && window.__armPendingReplacements[0].kind === 'audio'""",
@@ -1213,22 +1233,33 @@ def test_obsolete_sender_failure_during_startup_does_not_abort_connection(
         app.drive("connected")
         _release_genuine_microphone(app)
         microphone_released = True
-        app.page.wait_for_function(
-            """() => micTrack !== null
-                && window.__armPendingReplacements.length === 1
-                && window.__armPendingReplacements[0].kind === 'audio'""",
-            timeout=12_000,
-        )
+        ledger = app.page.evaluate("() => Boolean(captureGraph?.ledger)")
+        if ledger:
+            app.page.wait_for_function(
+                "() => micTrack !== null && captureSource?.track === micTrack && micInputPolicyReady()",
+                timeout=12_000,
+            )
+            assert _sender_state(app)["requestedKinds"] == [], "hands-free requested the live sender"
+        else:
+            app.page.wait_for_function(
+                """() => micTrack !== null
+                    && window.__armPendingReplacements.length === 1
+                    && window.__armPendingReplacements[0].kind === 'audio'""",
+                timeout=12_000,
+            )
 
         app.page.evaluate("() => Companion.onMicMode('push')")
         _arm(app)
         armed = True
-        app.page.wait_for_function(
-            """() => micSenderRoute.revision >= 2
-                && micSenderRoute.desiredTrack === null""",
-            timeout=3_000,
-        )
-        _fail_sender_replacement(app, 0)
+        if ledger:
+            assert "audio" not in cast("list[object]", _sender_state(app)["replacementKinds"])
+        else:
+            app.page.wait_for_function(
+                """() => micSenderRoute.revision >= 2
+                    && micSenderRoute.desiredTrack === null""",
+                timeout=3_000,
+            )
+            _fail_sender_replacement(app, 0)
         app.page.wait_for_function(
             "() => window.__armConnectionOutcome.state !== 'pending'",
             timeout=3_000,
@@ -1357,10 +1388,11 @@ def test_late_genuine_microphone_is_suppressed_while_arm_owns_capture(
         _restore_genuine_microphone(app)
 
 
-def test_hands_free_keeps_live_sender_attached_and_push_restores_disabled_policy(
+def test_hands_free_keeps_its_sender_policy_and_push_restores_disabled_policy(
     app: AppHarness,
 ) -> None:
-    """Hands-free is the deliberate attached+enabled exception to arm privacy."""
+    """Hands-free keeps the microphone enabled; a capture ledger records it, so its sender stays
+    trackless, and only without one is the sender attached."""
     _live(app)
     app.page.wait_for_function(
         """() => micTrack !== null
@@ -1388,8 +1420,8 @@ def test_hands_free_keeps_live_sender_attached_and_push_restores_disabled_policy
                 && micTrack.readyState === 'live'
                 && micTrack.enabled === true
                 && (captureGraph?.ledger ? captureSource && !nativeGesture : captureStreamMode === 'pre-roll')
-                && micSenderRoute.sender.track === micTrack
-                && micSenderRoute.desiredTrack === micTrack
+                && micSenderRoute.sender.track === (captureGraph?.ledger ? null : micTrack)
+                && micSenderRoute.desiredTrack === (captureGraph?.ledger ? null : micTrack)
                 && micSenderRoute.appliedRevision === micSenderRoute.revision""",
             timeout=3_000,
         )
@@ -1402,9 +1434,15 @@ def test_hands_free_keeps_live_sender_attached_and_push_restores_disabled_policy
         assert isinstance(raw_replacements, list)
         new_replacements = cast("list[object]", raw_replacements)
         _print_sender_state("hands-free-open", opened)
-        assert opened["senderTrackSame"] is True, "hands-free detached the live sender"
         assert opened["localTrackEnabled"] is True, "hands-free left the track disabled"
-        assert None not in new_replacements, "hands-free requested a null sender track"
+        if app.page.evaluate("() => Boolean(captureGraph?.ledger)"):
+            assert opened["senderTrackNull"] is True, "hands-free put the microphone on the live sender"
+            assert [kind for kind in new_replacements if kind is not None] == [], (
+                "hands-free requested the microphone on the live sender"
+            )
+        else:
+            assert opened["senderTrackSame"] is True, "hands-free detached the live sender"
+            assert None not in new_replacements, "hands-free requested a null sender track"
 
         app.page.evaluate("() => Companion.onMicMode('push')")
         opened_mode = False
@@ -1434,7 +1472,7 @@ def test_hands_free_keeps_live_sender_attached_and_push_restores_disabled_policy
 def test_hands_free_switch_during_push_stop_tail_releases_push_ownership(
     app: AppHarness,
 ) -> None:
-    """A real mode switch during the stop tail restores hands-free RTP."""
+    """A real mode switch during the stop tail restores the hands-free sender policy."""
     open_ramp_microphone(app)
     _live(app)
     _silence_hands_free_vad(app)
@@ -1477,13 +1515,13 @@ def test_hands_free_switch_during_push_stop_tail_releases_push_ownership(
                 && micTrack.kind === 'audio'
                 && micTrack.readyState === 'live'
                 && micTrack.enabled === true
-                && micSenderRoute.sender.track === micTrack
-                && micSenderRoute.desiredTrack === micTrack
+                && micSenderRoute.sender.track === (captureGraph?.ledger ? null : micTrack)
+                && micSenderRoute.desiredTrack === (captureGraph?.ledger ? null : micTrack)
                 && micSenderRoute.appliedRevision === micSenderRoute.revision
                 && window.__silentHandsFreeVadTurnOpened === false""",
             failure="hands-free switch during push stop tail did not settle",
         )
-        _assert_silent_hands_free_stays_attached(
+        _assert_silent_hands_free_sender_is_stable(
             app,
             failure=(
                 "hands-free switch during push stop tail detached while "
@@ -1528,13 +1566,13 @@ def test_hands_free_switch_during_pending_push_disarms_ownership(
                 && micTrack.kind === 'audio'
                 && micTrack.readyState === 'live'
                 && micTrack.enabled === true
-                && micSenderRoute.sender.track === micTrack
-                && micSenderRoute.desiredTrack === micTrack
+                && micSenderRoute.sender.track === (captureGraph?.ledger ? null : micTrack)
+                && micSenderRoute.desiredTrack === (captureGraph?.ledger ? null : micTrack)
                 && micSenderRoute.appliedRevision === micSenderRoute.revision
                 && window.__silentHandsFreeVadTurnOpened === false""",
             failure="hands-free switch during pending push did not settle",
         )
-        _assert_silent_hands_free_stays_attached(
+        _assert_silent_hands_free_sender_is_stable(
             app,
             failure=(
                 "hands-free switch during pending push detached while "

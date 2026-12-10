@@ -164,3 +164,25 @@ def test_an_invited_accounts_recording_wakes_that_account(
         session = uuid4().hex
         assert _post(signed_in, session, "turn", b"\x01\x00" * 32) == 202
     assert woken == [(session, member)]
+
+
+def test_a_live_upload_takes_only_a_conversation_already_stored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The live page posts with `existing=1`. A new conversation's first turn is stored by its
+    pipeline, with its persona and lease, so the route refuses it and the page uses its channel."""
+    store = MemoryStore(tmp_path)
+    api = _api(store, monkeypatch)
+    pcm = b"\x01\x00" * 32
+    unstored = uuid4().hex
+    assert _post(api, f"{unstored}", "first?existing=1", pcm) == 404
+    assert store.voice_intake("first") is None
+    assert not store.has_session(unstored)
+
+    stored = uuid4().hex
+    store.ensure_session(stored)
+    assert _post(api, stored, "next?existing=1", pcm) == 202
+    intake = store.voice_intake("next")
+    assert intake is not None
+    assert intake.session_id == stored
+    assert intake.pcm == pcm

@@ -30,6 +30,7 @@ def _private_key() -> rsa.RSAPrivateKey:
 class _Grant:
     subject: str
     email: str | None
+    email_verified: bool
     nonce: str
     challenge: str
     redirect_uri: str
@@ -54,7 +55,12 @@ class FakeIdentityProvider:
         return httpx.MockTransport(self._handle)
 
     def authorize(
-        self, location: str, *, subject: str, email: str | None = None
+        self,
+        location: str,
+        *,
+        subject: str,
+        email: str | None = None,
+        email_verified: bool = True,
     ) -> str:
         """Play the user consenting at the provider; return the redirect back."""
         query = {
@@ -69,6 +75,7 @@ class FakeIdentityProvider:
         self._grants[code] = _Grant(
             subject=subject,
             email=email,
+            email_verified=email_verified,
             nonce=query["nonce"],
             challenge=query["code_challenge"],
             redirect_uri=query["redirect_uri"],
@@ -130,7 +137,7 @@ class FakeIdentityProvider:
             "exp": now + self.lifetime_seconds,
         }
         if grant.email is not None:
-            claims |= {"email": grant.email, "email_verified": True}
+            claims |= {"email": grant.email, "email_verified": grant.email_verified}
         key = _private_key() if self.sign_with_foreign_key else self.key
         token = jwt.encode(claims, key, algorithm="RS256", headers={"kid": "k1"})
         return httpx.Response(200, json={"id_token": token, "token_type": "Bearer"})

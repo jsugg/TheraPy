@@ -6,10 +6,11 @@ is what keeps the client and server from drifting apart.
 """
 
 from collections.abc import Mapping, Sequence
-from typing import Literal, NotRequired, TypedDict, cast
+from typing import Final, Literal, NotRequired, TypedDict, cast
 
 from therapy.dialogue.persona import persona_for
 from therapy.dialogue.register import AvatarRegisterState, Register, register_profile
+from therapy.voice import stream_ingest
 
 type PresenceState = Literal["listening", "thinking", "speaking"]
 type TurnState = Literal["received", "transcribing", "answering", "failed"]
@@ -57,7 +58,12 @@ class SessionTurnMessage(TypedDict):
     audio_duration_ms: NotRequired[int]
     client_turn_id: NotRequired[str]
     retry_user_turn_id: NotRequired[int]
+    covered_by_reply: NotRequired[int]
     presentation_seq: NotRequired[int]
+
+
+#: Released voice audio may come over POST /api/sessions/{id}/voice-turns/{turn_id}.
+VOICE_TURN_UPLOAD: Final = "voice_turn_upload_v1"
 
 
 class SessionStateMessage(TypedDict):
@@ -71,6 +77,7 @@ class SessionStateMessage(TypedDict):
     voice_intakes: list[dict[str, object]]
     owner_generation: NotRequired[str]
     publication_watermark: NotRequired[int]
+    capabilities: list[str]
 
 
 # Presence states the *server* can actually witness (phase C). The pipeline
@@ -170,6 +177,9 @@ def _session_turn_message(turn: Mapping[str, object]) -> SessionTurnMessage:
     retry_user_turn_id = turn.get("retry_user_turn_id")
     if type(retry_user_turn_id) is int and retry_user_turn_id > 0:
         message["retry_user_turn_id"] = retry_user_turn_id
+    covered_by_reply = turn.get("covered_by_reply")
+    if type(covered_by_reply) is int and covered_by_reply > 0:
+        message["covered_by_reply"] = covered_by_reply
     position = turn.get("presentation_seq")
     if type(position) is int:
         message["presentation_seq"] = position
@@ -209,6 +219,7 @@ def session_state_message(
             _session_turn_message(turn) for turn in turns[-limit:] if turn.get("text")
         ],
         "voice_intakes": [dict(intake) for intake in voice_intakes[-limit:]],
+        "capabilities": [*stream_ingest.advertised(), VOICE_TURN_UPLOAD],
     }
     if owner_generation is not None:
         state["owner_generation"] = owner_generation

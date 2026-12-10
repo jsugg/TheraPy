@@ -4,6 +4,7 @@ import pytest
 
 from tests.utils.type_contracts import HttpTestClient
 from therapy.dialogue.responder import Message, system_text
+from therapy.dialogue.styles import ConversationStyle
 from therapy.knowledge.context import TurnContext
 from therapy.server import app as app_module
 
@@ -12,6 +13,11 @@ from therapy.server import app as app_module
 def clear_deployment_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("THERAPY_CRISIS_CONTACTS", raising=False)
     monkeypatch.delenv("THERAPY_CRISIS_RESOURCES", raising=False)
+
+
+@pytest.fixture
+def test_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
 
 
 def test_crisis_country_follows_detection_even_with_a_manual_check_in_clock(
@@ -103,6 +109,7 @@ def test_unrecognized_timezone_clears_the_previously_detected_country(
     assert client.get("/api/crisis-resources").json()["contacts"] == []
 
 
+@pytest.mark.usefixtures("test_mode")
 def test_the_text_provider_uses_the_country_of_this_request(
     client: HttpTestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -117,11 +124,11 @@ def test_the_text_provider_uses_the_country_of_this_request(
             history: list[Message],
             language: str,
             persona: str | None = None,
+            style: ConversationStyle = "standard",
         ) -> str:
-            prompts.append(system_text(context, persona, language=language))
+            prompts.append(system_text(context, persona, language=language, style=style))
             return "I am here with you."
 
-    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     service = app_module._text_turn_service()  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setattr(service, "responder", RecordingResponder())
     assert (
@@ -190,6 +197,7 @@ def test_timezone_returns_the_same_crisis_snapshot_as_get_even_on_clear(client: 
         assert report.json()["crisis"] == client.get("/api/crisis-resources").json()
 
 
+@pytest.mark.usefixtures("test_mode")
 def test_text_turn_header_wins_over_the_cookie_and_is_catalog_validated(
     client: HttpTestClient, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -198,12 +206,11 @@ def test_text_turn_header_wins_over_the_cookie_and_is_catalog_validated(
     class RecordingResponder:
         async def respond(
             self, text: str, context: TurnContext, *, history: list[Message],
-            language: str, persona: str | None = None,
+            language: str, persona: str | None = None, style: ConversationStyle = "standard",
         ) -> str:
-            prompts.append(system_text(context, persona, language=language))
+            prompts.append(system_text(context, persona, language=language, style=style))
             return "I am here with you."
 
-    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(app_module._text_turn_service(), "responder", RecordingResponder())  # pyright: ignore[reportPrivateUsage]
     assert client.post("/api/timezone", json={"timezone": "America/Manaus"}).status_code == 200
     for country, expected in (

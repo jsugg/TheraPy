@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import threading
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from functools import cache
 from typing import Annotated, Final
@@ -23,6 +24,7 @@ from therapy.accounts.catalog import (
     TRANSACTION_SECONDS,
     AccountDisabled,
     EmailTaken,
+    ErasePending,
     InvitationUnusable,
     LegacyRootTaken,
     NotInvited,
@@ -441,7 +443,7 @@ def google_callback(
         return _failed("sign_in_failed")
     except NotInvited:
         return _failed("not_invited")
-    except AccountDisabled:
+    except (AccountDisabled, ErasePending):
         return _failed("account_disabled")
     except InvitationUnusable as exc:
         return _failed(f"invitation_{exc.state}")
@@ -748,15 +750,47 @@ def list_accounts(request: Request) -> dict[str, object]:
     }
 
 
+_on_disable: list[Callable[[str], Awaitable[None]]] = []
+_on_enable: list[Callable[[str], None]] = []
+
+
+def on_disable(evict: Callable[[str], Awaitable[None]]) -> Callable[[], None]:
+    """Run ``evict`` with each account switched off; returns what removes it."""
+    _on_disable.append(evict)
+    return lambda: _on_disable.remove(evict)
+
+
+def on_enable(resume: Callable[[str], None]) -> Callable[[], None]:
+    """Run ``resume`` with each account switched back on; returns what removes it."""
+    _on_enable.append(resume)
+    return lambda: _on_enable.remove(resume)
+
+
 @router.post("/accounts/{account_id}/disable")
-def disable_account(account_id: str) -> dict[str, str]:
-    """Switch an invited account off: every session it has ends now."""
+async def disable_account(account_id: str) -> dict[str, str]:
+    """Switch an invited account off: every session and call it has ends now."""
     try:
-        catalog_for().disable_account(account_id)
+        await anyio.to_thread.run_sync(catalog_for().disable_account, account_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="Account not found") from None
     except ValueError:
         raise HTTPException(
             status_code=409, detail="The owner's account cannot be disabled"
         ) from None
+    for evict in tuple(_on_disable):
+        await evict(account_id)
     return {"disabled": account_id}
+
+
+@router.post("/accounts/{account_id}/enable")
+async def enable_account(account_id: str) -> dict[str, str]:
+    """Switch an invited account the owner disabled back on."""
+    try:
+        await anyio.to_thread.run_sync(catalog_for().enable_account, account_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Account not found") from None
+    except ErasePending:
+        raise HTTPException(status_code=409, detail="erase_pending") from None
+    for resume in tuple(_on_enable):
+        resume(account_id)
+    return {"enabled": account_id}

@@ -59,6 +59,10 @@ class DialogueContext(LLMContext):
         ]
         super().set_messages([message for message in messages if id(message) not in orphaned])
 
+    def notes(self) -> tuple[tuple[int, LLMContextMessage], ...]:
+        """The notes placed by `note_before`, each with the row it belongs to."""
+        return tuple(self._notes)
+
     def is_note(self, message: object) -> bool:
         """Whether this message is a request-only note, never to be recorded."""
         return any(note is message for _, note in self._notes)
@@ -91,6 +95,28 @@ class DialogueContext(LLMContext):
 
     def holds(self, row: int) -> bool:
         return row in self._rows
+
+    def replace_words(self, row: int, words: str) -> bool:
+        """Say a row differently in this request only; it keeps its place and notes."""
+        message = self._rows.get(row)
+        messages = self.get_messages()
+        for index, item in enumerate(messages):
+            if item is message:
+                replaced = cast(LLMContextMessage, {**cast(dict[str, object], message), "content": words})
+                messages[index] = replaced
+                self._rows[row] = replaced
+                return True
+        return False
+
+    def next_row(self, after: int, role: str) -> int | None:
+        """The first row after `after` in session order that `role` spoke, if held."""
+        return min(
+            (
+                row for row, message in self._rows.items()
+                if row > after and isinstance(message, dict) and message.get("role") == role
+            ),
+            default=None,
+        )
 
     def matches_words(self, row: int, role: str, words: str) -> bool:
         message = self._rows.get(row)

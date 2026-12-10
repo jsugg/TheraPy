@@ -7,6 +7,7 @@ from tests.suites.dom.harness import AppHarness
 from tests.suites.dom.test_crisis_geo_display import dom_browser as dom_browser
 from tests.utils.type_contracts import HttpTestClient
 from therapy.dialogue.responder import Message, system_text
+from therapy.dialogue.styles import ConversationStyle
 from therapy.knowledge.context import TurnContext
 from therapy.server import app as server
 
@@ -31,9 +32,9 @@ def test_a_superseded_cookie_changes_neither_prompt(
     class Recorder:
         async def respond(
             self, text: str, context: TurnContext, *, history: list[Message],
-            language: str, persona: str | None = None,
+            language: str, persona: str | None = None, style: ConversationStyle = "standard",
         ) -> str:
-            prompts.append(system_text(context, persona, language=language))
+            prompts.append(system_text(context, persona, language=language, style=style))
             return "I am here with you."
 
     monkeypatch.setattr(server._text_turn_service(), "responder", Recorder())  # pyright: ignore[reportPrivateUsage]

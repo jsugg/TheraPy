@@ -2,16 +2,21 @@
 
 import asyncio
 import copy
+import json
 import threading
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import cast
 
 import pytest
 from pipecat.frames.frames import Frame, LLMContextFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 
+from tests.suites.unit.test_reply_context_tools import (
+    _requests as _provider_requests,  # pyright: ignore[reportPrivateUsage]
+)
 from tests.utils.fake_ser import FakeAnalyser, ser_record
 from therapy.integrations.pipecat import pipeline as pipeline_module
 from therapy.integrations.pipecat.pipeline import (
@@ -232,6 +237,40 @@ def test_a_medium_model_reading_reaches_the_reply_from_its_calibrated_floor(
         assert stored.rows == [(17, record)]
     finally:
         readings.close()
+
+
+def test_the_probability_line_reaches_the_anthropic_and_ollama_requests_verbatim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = ser_record(
+        top_label="sad", confidence=0.44,
+        model_sha256="f0a01d2dcfbc297a3360f75e3a2290a8cde269c525e940160260f910d2b46b5f",
+    )
+    labels = {label: 0.03 for label in cast(dict[str, float], record["labels"])}
+    labels.update(sad=0.44, neutral=0.29, calm=0.12)
+    record["labels"] = labels
+    record["frames"] = [{"start_s": 0.0, "end_s": 1.0, "labels": labels}]
+    line = context_line(Reading("ok", record))
+    assert "sad (about 45%), neutral (30%) or calm (10%)" in line
+    assert "ambiguous" in line
+
+    class Returns(FakeAnalyser):
+        def analyze(
+            self, pcm16: bytes, sample_rate_hz: int, *, language: str | None = None,
+        ) -> dict[str, object]:
+            return record
+
+    readings = EmotionReadings(Returns(), _Stored())
+    try:
+        readings.start(RECORDING, ONE_SECOND)
+        assert readings.wait_idle(5)
+        messages = _messages(_request(monkeypatch, readings))
+    finally:
+        readings.close()
+    assert {"role": "system", "content": line} in messages
+    ollama, anthropic = _provider_requests(monkeypatch)(LLMContext(messages=messages))  # type: ignore[arg-type]
+    for request in (ollama, anthropic):
+        assert json.dumps(line)[1:-1] in json.dumps(request, default=str)
 
 
 @pytest.mark.parametrize("reason", ["floor", "malformed", "unconfigured"])

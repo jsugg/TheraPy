@@ -14,7 +14,14 @@ import sys
 import tempfile
 import threading
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Collection,
+    Generator,
+    Sequence,
+)
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -38,12 +45,15 @@ if TYPE_CHECKING:
     from therapy.knowledge.insight import InsightService
     from therapy.knowledge.research import ResearchKB
     from therapy.knowledge.user_model import UserModel
+    from therapy.memory.store import RecoveryPlacement
     from therapy.observability.gc_pauses import HeapFreeze
     from therapy.voice.protocol import SessionStateMessage
     from therapy.voice.push import Landing
     from therapy.voice.workers.boot_record import DataDirOwnership
+    from therapy.voice.workers.finalization import FinalizerHome
     from therapy.voice.workers.supervisor import WorkerPoolHealth, WorkerPoolSupervisor
 
+import anyio.from_thread
 from fastapi import (
     Body,
     Depends,
@@ -54,6 +64,7 @@ from fastapi import (
     Query,
     Request,
     UploadFile,
+    WebSocket,
 )
 from fastapi.responses import (
     FileResponse,
@@ -75,7 +86,12 @@ from starlette.types import Scope
 from therapy import __version__
 from therapy.accounts.catalog import Catalog, catalog_for, member_accounts
 from therapy.accounts.middleware import SESSION_COOKIE, AccountMiddleware
-from therapy.accounts.routes import accounts_on
+from therapy.accounts.routes import (
+    accounts_on,
+    on_disable,
+    on_enable,
+    sign_in_with_password,
+)
 from therapy.accounts.routes import router as accounts_router
 from therapy.accounts.scope import (
     acting_for,
@@ -84,6 +100,7 @@ from therapy.accounts.scope import (
     current_data_dir,
     forget_root,
     per_account,
+    voice_data_dir,
 )
 from therapy.dialogue.policy import (
     CRISIS_COUNTRIES,
@@ -96,6 +113,7 @@ from therapy.dialogue.policy import (
     request_crisis_country,
     select_crisis_resources,
 )
+from therapy.dialogue.styles import CONVERSATION_STYLES, ConversationStyle
 from therapy.memory import MemoryStore
 from therapy.memory.search import Snippet, normalize_query
 from therapy.memory.store import (
@@ -128,6 +146,7 @@ from therapy.server.schemas import (
     BoundaryRequest,
     ClientTelemetryBatch,
     ClientTelemetryEvent,
+    ConversationStylePut,
     CrisisCountryPatch,
     DeleteAllRequest,
     GraphEdgePatch,
@@ -143,7 +162,9 @@ from therapy.server.schemas import (
     TurnDisplayReceipt,
     TurnRequest,
 )
-from therapy.voice import peer_admission
+from therapy.speech import scribe
+from therapy.speech.providers import provider_from_environment
+from therapy.voice import live_scribe, peer_admission, stream_ingest, streaming_stt
 from therapy.voice.contracts import (
     MAX_OFFER_CLIENT_ID_CHARS,
     OFFER_CLIENT_ID_PATTERN,
@@ -162,7 +183,9 @@ from therapy.voice.contracts import (
 from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 from therapy.voice.offer_timing import OFFER_TRACE_HEADER, offer_trace, stamp_offer
 from therapy.voice.ports import (
+    EvictsAccounts,
     ForgetsSessions,
+    ReenablesAccounts,
     ReportsHosts,
     ReportsLanes,
     ReportsReach,
@@ -178,6 +201,9 @@ MAX_OFFER_BODY_BYTES = 256 * 1024
 #: still nothing like the offer's — this endpoint takes one candidate at a time.
 MAX_CANDIDATE_BODY_BYTES = 4 * 1024
 MAX_CLIENT_TELEMETRY_BYTES = 16 * 1024
+_TURN_CHECK_PATH = "/api/voice/turn-complete"
+#: A hands-free pause's Smart Turn check: at most the model's 8 s of 16 kHz PCM16.
+_TURN_CHECK_MAX_BYTES = 8 * 16_000 * 2
 #: Any other `/api` body. The widest schema-valid one (a research block
 #: correction) is under a quarter of this.
 MAX_API_BODY_BYTES = 1024 * 1024
@@ -575,7 +601,11 @@ def _build_the_voice_gateway() -> None:
 
     started = clock.now()
     # Main sends every answer push (C2 LD17); conversations only report landings.
-    ledger = PushLedger(_notify_answer_ready, before_send=_hold_before_push_send)
+    ledger = PushLedger(
+        _notify_answer_ready,
+        before_send=_hold_before_push_send,
+        notify_member=_notify_member_answer_ready,
+    )
     install_answer_ledger(ledger)
     store = _store()
     _voice_gateway = WorkerDispatcher(
@@ -591,10 +621,13 @@ def _build_the_voice_gateway() -> None:
         close_attempts=_close_a_dead_workers_attempts,
         finalizer=FinalizesHere(
             store,
-            _model,
-            is_hosted=_session_is_hosted,
+            _owners_model,
+            is_hosted=partial(_account_hosts, DEFAULT_ACCOUNT_ID),
             test_mode=os.environ.get("THERAPY_TEST_MODE") == "1",
         ),
+        member_release_claims=_member_release_claims,
+        member_owes_work=_member_owes_work,
+        member_finalizer=_member_finalizer,
     )
     built_in = clock.measure(started)
     if built_in is None:
@@ -606,6 +639,66 @@ def _build_the_voice_gateway() -> None:
         outcome="success",
         duration_ms=None if built_in is None else round(built_in * 1000, 1),
     )
+
+
+def _owners_model() -> "UserModel":
+    """The owner's user model, whichever account the caller's context holds."""
+    with acting_for(DEFAULT_ACCOUNT_ID, None):
+        return _model()
+
+
+@contextmanager
+def _acting_for_voice(account_id: str) -> Generator[None]:
+    """An invited account's own services, as voice knows it; never the owner's."""
+    with acting_for(account_id, voice_data_dir(account_id)):
+        yield
+
+
+def _member_release_claims(account_id: str, claimant: str) -> tuple[str, ...]:
+    try:
+        with _acting_for_voice(account_id):
+            return _store().release_voice_intake_claims_with_ids(claimant)
+    except KeyError:
+        return ()
+
+
+def _member_owes_work(
+    account_id: str, session_id: str
+) -> "Collection[str] | RecoveryPlacement":
+    try:
+        with _acting_for_voice(account_id):
+            return _store().voice_recovery_placement(session_id)
+    except KeyError:
+        return ()
+
+
+def _member_finalizer(account_id: str) -> "FinalizerHome":
+    from therapy.memory.finalizer import FinalizesHere
+
+    with _acting_for_voice(account_id):
+        store, model = _store(), _model()
+    return FinalizesHere(
+        store,
+        lambda: model,
+        is_hosted=partial(_account_hosts, account_id),
+        test_mode=os.environ.get("THERAPY_TEST_MODE") == "1",
+    )
+
+
+def _account_hosts(account_id: str, session_id: str) -> bool:
+    gateway = _voice_gateway
+    return isinstance(gateway, ReportsSlots) and gateway.hosts_session(
+        account_id, session_id
+    )
+
+
+def _notify_member_answer_ready(account_id: str, session_id: str) -> int:
+    """An invited account's answer push, to that account's own devices."""
+    try:
+        with _acting_for_voice(account_id):
+            return proactivity_service().notify_answer_ready(session_id)
+    except KeyError:
+        return 0
 
 
 async def _hold_before_push_send(landing: "Landing") -> None:
@@ -1021,6 +1114,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     reader = OfferSnapshotReader()
     try:
         _expensive_limits = limits.load(os.environ)
+        provider_from_environment()
+        scribe.configured()
         await reader.start()
         app.state.offer_snapshot_reader = reader
         async with _serving(app):
@@ -1106,6 +1201,8 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
     worker_task: asyncio.Task[None] | None = None
     scheduler: ProactivityScheduler | None = None
     scheduler_task: asyncio.Task[None] | None = None
+    detach_streaming_stt: Callable[[], None] | None = None
+    detach_live_scribe: Callable[[], None] | None = None
     catch_up_task: asyncio.Task[list[str]] | None = None
     erase_recovery_task: asyncio.Task[None] | None = None
     collection_suspended = False
@@ -1256,6 +1353,11 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
                 _finish_interrupted_erases(), name="therapy-erase-recovery"
             )
 
+        # Live turns are decoded while spoken only with THERAPY_STREAMING_STT=1 and the
+        # inference service, whose socket is named above.
+        detach_streaming_stt = streaming_stt.attach(voice_stream_hub)
+        # Live turns go to Scribe while spoken only with THERAPY_STT=elevenlabs and the service.
+        detach_live_scribe = live_scribe.attach(voice_stream_hub)
         emit_event(
             "app.ready", component="server", operation="lifecycle", outcome="success"
         )
@@ -1349,6 +1451,10 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
             worker_task.cancel()
             with suppress(asyncio.CancelledError):
                 await worker_task
+        if detach_streaming_stt is not None:
+            detach_streaming_stt()
+        if detach_live_scribe is not None:
+            detach_live_scribe()
         supervisor, _inference_supervisor = _inference_supervisor, None
         if supervisor is not None:
             await supervisor.stop()
@@ -1661,6 +1767,8 @@ def _api_body_limit(path: str) -> int:
         return MAX_CLIENT_TELEMETRY_BYTES
     if path == "/api/voice/candidate":
         return MAX_CANDIDATE_BODY_BYTES
+    if path == _TURN_CHECK_PATH:
+        return _TURN_CHECK_MAX_BYTES
     if _VOICE_TURN_PATH.fullmatch(path):
         return _OUTBOX_MAX_BYTES
     if path == _RESTORE_UPLOAD_PATH:
@@ -1674,6 +1782,7 @@ def _api_body_limit(path: str) -> int:
 
 _BODY_LIMIT_DETAILS = {
     "/api/voice/candidate": "Candidate body is too large",
+    _TURN_CHECK_PATH: "More than 8 s of audio",
     _OFFER_PATH: "Offer body is too large",
     _CLIENT_TELEMETRY_PATH: "telemetry batch too large",
     _RESTORE_UPLOAD_PATH: "Restore snapshot is too large",
@@ -1929,8 +2038,9 @@ class _EveryAccountsOutreach:
 
 
 def _notify_answer_ready(session_id: str) -> int:
-    """Send the answer push the voice push ledger decided on."""
-    return proactivity_service().notify_answer_ready(session_id)
+    """Send the owner's answer push the voice push ledger decided on."""
+    with acting_for(DEFAULT_ACCOUNT_ID, None):
+        return proactivity_service().notify_answer_ready(session_id)
 
 
 @per_account
@@ -2168,6 +2278,16 @@ def _ready_route(response: Response) -> dict[str, object]:
 
 app.add_api_route("/health", _health_route, methods=["GET"], name="health")
 app.add_api_route("/ready", _ready_route, methods=["GET"], name="ready")
+
+
+@app.get("/api/version")
+def app_version(response: Response) -> dict[str, str]:
+    worker = (STATIC_DIR / "sw.js").read_text(encoding="utf-8")
+    match = re.search(r'^const CACHE = "([^"]+)";$', worker, re.M)
+    if match is None:
+        raise HTTPException(status_code=503, detail="Shell version unavailable")
+    response.headers["Cache-Control"] = "no-store"
+    return {"shell": match[1]}
 
 
 def ready() -> dict[str, object]:
@@ -2606,7 +2726,7 @@ async def offer(
                 raise HTTPException(status_code=503, detail="Offer reader unavailable")
             # Capture the loop-owned capability before giving the reader its view.
             ephemeral = (
-                gateway.ephemeral_session(explicit)
+                gateway.ephemeral_session(explicit, account_id=_gateway_account())
                 if explicit and isinstance(gateway, ReportsSessions)
                 else None
             )
@@ -2654,6 +2774,8 @@ async def offer(
                         ),
                         sign_in=None if signed_in is None else signed_in.session_id,
                         crisis_country=_request_crisis_country(request),
+                        account_id=_gateway_account(),
+                        data_dir=None if signed_in is None else signed_in.data_dir,
                     ),
                     ordering=ordering,
                 )
@@ -2674,7 +2796,7 @@ async def offer(
             record_metric("therapy_offers_total", 1, {"outcome": "unavailable"})
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         if signed_in is not None:
-            _bind_peer(answer.pc_id, signed_in.session_id)
+            _bind_peer(answer.pc_id, signed_in.session_id, _gateway_account())
         record_metric(
             "therapy_offers_total", 1, {"outcome": "resumed" if resumed else "fresh"}
         )
@@ -2722,34 +2844,51 @@ async def offer(
 
 
 _PEER_SIGN_INS_KEPT = 256
-_peer_sign_ins: dict[str, str] = {}
+#: Each offered peer's sign-in and the account it was offered for.
+_peer_sign_ins: dict[str, tuple[str, str]] = {}
+
+
+def _peer_sign_in(pc_id: str) -> str | None:
+    bound = _peer_sign_ins.get(pc_id)
+    return None if bound is None else bound[0]
 
 
 def _peer_admits(pc_id: str) -> bool:
     """Whether the sign-in that offered this call is still signed in and unlocked."""
-    session_id = _peer_sign_ins.get(pc_id)
+    session_id = _peer_sign_in(pc_id)
     return session_id is not None and not catalog_for().session_locked(session_id)
 
 
 def _peer_uses(pc_id: str) -> None:
-    session_id = _peer_sign_ins.get(pc_id)
+    session_id = _peer_sign_in(pc_id)
     if session_id is not None:
         catalog_for().note_use(session_id)
 
 
-def _bind_peer(pc_id: str, session_id: str) -> None:
-    """Remember which sign-in offered a peer, so only it may end that peer locked."""
+def _bind_peer(pc_id: str, session_id: str, account_id: str) -> None:
+    """Remember which sign-in offered a peer, so only it may end that peer locked,
+    and for which account, so no other account reaches it."""
     _peer_sign_ins.pop(pc_id, None)
-    _peer_sign_ins[pc_id] = session_id
+    _peer_sign_ins[pc_id] = (session_id, account_id)
     while len(_peer_sign_ins) > _PEER_SIGN_INS_KEPT:
         del _peer_sign_ins[next(iter(_peer_sign_ins))]
+
+
+def _refuse_another_accounts_peer(pc_id: str | None) -> None:
+    """Another account's call is no call of the caller's. Past the peers kept here,
+    the gateway reads only the caller's account's routes."""
+    if current_account.get() is None:
+        return
+    bound = None if pc_id is None else _peer_sign_ins.get(pc_id)
+    if bound is not None and bound[1] != _gateway_account():
+        raise HTTPException(status_code=404, detail="Peer not found")
 
 
 def _refuse_unless_own_peer(pc_id: str | None, seq: int | None) -> None:
     signed_in = current_account.get()
     if signed_in is None or not signed_in.locked:
         return
-    if pc_id is None or seq is not None or _peer_sign_ins.get(pc_id) != signed_in.session_id:
+    if pc_id is None or seq is not None or _peer_sign_in(pc_id) != signed_in.session_id:
         raise HTTPException(status_code=423, detail="locked")
 
 
@@ -2799,8 +2938,11 @@ async def add_voice_candidate(
     except InvalidCandidate as exc:
         raise reject(422, str(exc), "rejected") from exc
 
+    _refuse_another_accounts_peer(pc_id)
     try:
-        attached = await gateway.add_ice_candidate(pc_id, candidate)
+        attached = await gateway.add_ice_candidate(
+            pc_id, candidate, account_id=_gateway_account()
+        )
     except InvalidCandidate as exc:
         raise reject(422, str(exc), "rejected") from exc
     except VoiceUnavailable as exc:
@@ -2814,6 +2956,35 @@ async def add_voice_candidate(
         },
     )
     return {"attached": attached}
+
+
+@app.post(_TURN_CHECK_PATH)
+async def voice_turn_complete(request: Request) -> dict[str, str | float]:
+    """Whether a hands-free pause ends the owner's thought, by Smart Turn v3.2.
+
+    The body is the open turn's last 8 s at most, as 16 kHz mono 16-bit PCM.
+    The page asks at each pause and ends the turn on anything but a timely
+    `"extend"`, so a refusal or an error here never holds a recording open.
+    """
+    from therapy.integrations.pipecat import pipeline
+    from therapy.observability.model import WorkloadClass
+    from therapy.observability.telemetry import run_in_thread
+
+    content_type = request.headers.get("content-type", "").split(";", 1)[0]
+    if content_type.strip().lower() != "application/octet-stream":
+        raise HTTPException(status_code=415, detail="Expected application/octet-stream")
+    pcm = await request.body()
+    if len(pcm) > _TURN_CHECK_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="More than 8 s of audio")
+    if not pcm or len(pcm) % 2:
+        raise HTTPException(status_code=400, detail="Expected 16-bit PCM")
+    try:
+        complete, probability = await run_in_thread(
+            WorkloadClass.REALTIME, pipeline.predict_turn_completion, pcm
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Turn check unavailable") from exc
+    return {"decision": "commit" if complete else "extend", "probability": probability}
 
 
 @app.post("/api/voice/disconnect")
@@ -2859,6 +3030,7 @@ async def disconnect_voice(
             status_code=422,
             detail="an owner-left names its page with client_id and seq together",
         )
+    _refuse_another_accounts_peer(pc_id)
     _refuse_unless_own_peer(pc_id, seq)
     page = None if client_id is None else PageRef(client_id=client_id, sequence=seq)
     pending_turn_ids = tuple(pending_turn or ())
@@ -2874,6 +3046,7 @@ async def disconnect_voice(
             pending_turn_ids=pending_turn_ids,
             wait_for_departure=False,
             page=page,
+            account_id=_gateway_account(),
         )
     except VoiceUnavailable as exc:
         record_metric(
@@ -3045,6 +3218,8 @@ def _client_turns(turns: Sequence[RowDict]) -> list[dict[str, object]]:
             row["client_turn_id"] = turn["client_turn_id"]
         if turn.get("retry_user_turn_id"):
             row["retry_user_turn_id"] = turn["retry_user_turn_id"]
+        if turn.get("covered_by_reply"):
+            row["covered_by_reply"] = turn["covered_by_reply"]
         if type(position := turn.get("presentation_seq")) is int:
             row["presentation_seq"] = position
         row["has_audio"] = bool(turn.get("audio_path"))
@@ -3055,10 +3230,44 @@ def _client_turns(turns: Sequence[RowDict]) -> list[dict[str, object]]:
     return shaped
 
 
+_SQLITE_INTEGER_MAX: Final = 2**63 - 1
+#: Rows a delta read may name; a page holding more unsettled than this reads it all.
+_SESSION_DELTA_NAMED_MAX: Final = 64
+
+
+def _session_cursor(cursor: str | None) -> tuple[str, int, int] | None:
+    """`<generation>.<turn id>.<intake ordinal>`, as an earlier read returned it."""
+    parts = (cursor or "").split(".")
+    if len(parts) != 3 or not all(part.isascii() and part.isdecimal() for part in parts[1:]):
+        return None
+    turn, ordinal = int(parts[1]), int(parts[2])
+    # Beyond SQLite's INTEGER no row can carry it.
+    if turn > _SQLITE_INTEGER_MAX or ordinal > _SQLITE_INTEGER_MAX:
+        return None
+    return parts[0], turn, ordinal
+
+
 @app.get("/api/sessions/{session_id}")
-def session_detail(session_id: str) -> dict[str, object]:
-    """Return the session, ordered turns and durable intakes from one WAL view."""
+def session_detail(
+    session_id: str,
+    after: str | None = None,
+    turn: Annotated[list[int] | None, Query()] = None,
+    intake: Annotated[list[str] | None, Query()] = None,
+) -> dict[str, object]:
+    """Return the session, ordered turns and durable intakes from one WAL view.
+
+    Every read returns a `cursor`. A read naming it as `after` gets a delta: the
+    turns and intakes stored since, the intakes still in progress or retryable, the turns and
+    intakes it names, and the replies of the intakes returned. Turn ids and intake
+    ordinals only grow and their rows go only with the session, so a cursor whose
+    rows this session no longer holds, or from another generation, gets the full read.
+    """
     store = _store()
+    named_turns = turn or []
+    named_intakes = intake or []
+    since = _session_cursor(after)
+    if len(named_turns) > _SESSION_DELTA_NAMED_MAX or len(named_intakes) > _SESSION_DELTA_NAMED_MAX:
+        since = None
     # One keyed read; fetching every session to filter in Python paid the full
     # list query on every transcript view.
     with store.read_snapshot():
@@ -3068,19 +3277,37 @@ def session_detail(session_id: str) -> dict[str, object]:
         session = store.session(session_id)
         if session is None:
             raise HTTPException(status_code=404, detail="Session not found")
-        stored_turns = store.session_transcript(session_id)
         generation = store.transcript_generation()
+        if since is not None and (
+            since[0] != generation or not store.holds_conversation_marks(session_id, since[1], since[2])
+        ):
+            since = None
+        if since is None:
+            stored_turns = store.session_transcript(session_id)
+            intakes = store.session_voice_intakes(session_id)
+        else:
+            intakes = store.session_voice_intakes(session_id, after=since[2], naming=named_intakes)
+            replies = [
+                cast(int, item["assistant_turn_id"]) for item in intakes if "assistant_turn_id" in item
+            ]
+            stored_turns = store.session_transcript(
+                session_id, after=since[1], naming=[*named_turns, *replies],
+            )
+        last_turn, last_intake = store.conversation_marks(session_id)
         watermark = store.publication_watermark(session_id)
-        intakes = store.session_voice_intakes(session_id)
     turns = _client_turns(stored_turns)
     _read_rows("session_detail", len(turns))
-    return {
+    detail: dict[str, object] = {
         "session": session,
         "turns": turns,
         "voice_intakes": intakes,
         "owner_generation": generation,
         "publication_watermark": watermark,
+        "cursor": f"{generation}.{last_turn}.{last_intake}",
     }
+    if since is not None:
+        detail["delta"] = True
+    return detail
 
 
 @app.post("/api/sessions/{session_id}/voice-retry", status_code=202)
@@ -3090,12 +3317,23 @@ def retry_voice_intake(
     revision: Annotated[int, Body(strict=True, ge=1, le=2**63 - 1)],
 ) -> dict[str, str]:
     """Requeue the exact terminal revision of the recording already on this server."""
+    from therapy.voice.workers.dispatch_state import AccountId, SessionId
+    from therapy.voice.workers.dispatcher import WorkerDispatcher
+
     _require_no_destructive_operation()
     result = _store().retry_failed_voice_intake(session_id, turn_id, revision=revision)
     if result == "missing":
         raise HTTPException(status_code=404, detail="Recording not found")
     if result == "conflict":
         raise HTTPException(status_code=409, detail="Recording is no longer retryable")
+    # Only the owner's store is swept for owed work; an invited account's is told.
+    gateway = _voice_gateway
+    if isinstance(gateway, WorkerDispatcher):
+        anyio.from_thread.run_sync(
+            gateway.wake_intake_owner,
+            SessionId(session_id),
+            AccountId(_gateway_account()),
+        )
     return {"status": "processing"}
 
 
@@ -3104,12 +3342,17 @@ _OUTBOX_MAX_BYTES = _OUTBOX_RATE * 2 * 600
 
 
 @app.post("/api/sessions/{session_id}/voice-turns/{turn_id}", status_code=202)
-async def deliver_voice_turn(session_id: str, turn_id: str, request: Request) -> dict[str, str]:
+async def deliver_voice_turn(
+    session_id: str, turn_id: str, request: Request, existing: bool = False
+) -> dict[str, str]:
     """Accept a released voice message the page could not hand over on its channel.
 
     The body is the recording as 16 kHz mono 16-bit PCM. It is accepted exactly as
     a channel's `audio_turn` is: one row per `turn_id`, the same audio again is a
     duplicate, and the conversation's owner, or a recovery job, answers it.
+
+    `existing` is the live page's upload: it takes only a conversation already stored,
+    since the first turn of a new one is stored by its pipeline with its persona.
     """
     from therapy.memory.store import SessionDeletedError, VoiceIntakeCapacityError
     from therapy.voice.workers.dispatch_state import AccountId, SessionId
@@ -3118,6 +3361,8 @@ async def deliver_voice_turn(session_id: str, turn_id: str, request: Request) ->
     _require_no_destructive_operation()
     if not 1 <= len(turn_id) <= 256:
         raise HTTPException(status_code=422, detail="Invalid turn id")
+    if existing and not await asyncio.to_thread(_store().has_session, session_id):
+        raise HTTPException(status_code=404, detail="Conversation not stored yet")
     pcm = await request.body()
     if not pcm or len(pcm) % 2 or len(pcm) > _OUTBOX_MAX_BYTES:
         raise HTTPException(status_code=422, detail="Invalid recording")
@@ -3140,7 +3385,72 @@ async def deliver_voice_turn(session_id: str, turn_id: str, request: Request) ->
         gateway.wake_intake_owner(
             SessionId(intake.session_id), AccountId(_gateway_account())
         )
+    voice_stream_hub.discard(session_id, turn_id, account_id=_gateway_account())
     return {"status": "accepted", "session_id": intake.session_id}
+
+
+def _wake_stream_intake_owner(session_id: str) -> None:
+    from therapy.voice.workers.dispatch_state import AccountId, SessionId
+    from therapy.voice.workers.dispatcher import WorkerDispatcher
+
+    gateway = _voice_gateway
+    if isinstance(gateway, WorkerDispatcher):
+        gateway.wake_intake_owner(SessionId(session_id), AccountId(_gateway_account()))
+
+
+voice_stream_hub = stream_ingest.IngestHub(
+    stream_ingest.StoreAcceptor(
+        lambda: _store(), _wake_stream_intake_owner, lambda: _destructive_freeze.held
+    )
+)
+
+
+class _StarletteVoiceSocket:
+    def __init__(self, websocket: WebSocket) -> None:
+        self._websocket = websocket
+
+    async def receive(self) -> str | bytes | None:
+        message = await self._websocket.receive()
+        if message["type"] == "websocket.disconnect":
+            return None
+        data = message.get("bytes")
+        return data if isinstance(data, bytes) else cast(str, message.get("text") or "")
+
+    async def send_text(self, text: str) -> None:
+        await self._websocket.send_text(text)
+
+    async def close(self, code: int) -> None:
+        await self._websocket.close(code)
+
+
+@app.websocket("/api/voice/stream")
+async def voice_stream(websocket: WebSocket) -> None:
+    """Upstream voice turns as PCM frames (docs/voice-stream-v2.md)."""
+    from therapy.accounts.middleware import admit_websocket
+
+    signed_in, refusal = await admit_websocket(websocket.scope)
+    if refusal is not None or not stream_ingest.enabled():
+        await websocket.close(code=1008)
+        return
+    sign_in = None if signed_in is None else signed_in.session_id
+    hub = voice_stream_hub
+    if not hub.hold_socket(sign_in):
+        await websocket.close(code=1008)
+        return
+
+    def admits() -> bool:
+        return signed_in is None or not catalog_for().session_locked(signed_in.session_id)
+
+    token = current_account.set(signed_in) if signed_in is not None else None
+    try:
+        await websocket.accept()
+        await hub.serve(
+            _StarletteVoiceSocket(websocket), admits=admits, account_id=_gateway_account()
+        )
+    finally:
+        hub.release_socket(sign_in)
+        if token is not None:
+            current_account.reset(token)
 
 
 @app.get("/api/sessions/{session_id}/turns/{turn_id}/audio")
@@ -3166,6 +3476,52 @@ def turn_audio(session_id: str, turn_id: int, request: Request) -> FileResponse:
     except OSError:
         pass
     return FileResponse(confined_data_path(Path(path)), media_type="audio/wav")
+
+
+#: Recordings one merged voice message may join; floor-hold coalescing caps a reply at five.
+_MERGED_AUDIO_TURNS_MAX: Final = 10
+
+
+@app.get("/api/sessions/{session_id}/turns/merged-audio")
+def merged_turn_audio(session_id: str, ids: str, request: Request) -> Response:
+    """Serve several user recordings of a session as one WAV, end to end.
+
+    The transcript shows the voice messages one reply answered as one message, and
+    this is its audio. `ids` names the user turns, comma-separated, in playing
+    order. Byte ranges are answered as `turn_audio` answers them.
+    """
+    parts = ids.split(",")
+    if not 1 <= len(parts) <= _MERGED_AUDIO_TURNS_MAX or not all(
+        part.isascii() and part.isdecimal() for part in parts
+    ):
+        raise HTTPException(status_code=400, detail="ids must name 1 to 10 turns")
+    turn_ids = [int(part) for part in parts]
+    if len(set(turn_ids)) != len(turn_ids) or max(turn_ids) > _SQLITE_INTEGER_MAX:
+        raise HTTPException(status_code=400, detail="ids must name distinct turns")
+    try:
+        body = _store().merged_user_turn_audio(session_id, turn_ids)
+    except ValueError as failure:
+        raise HTTPException(status_code=422, detail="Unsupported audio archive") from failure
+    if body is None:
+        raise HTTPException(status_code=404, detail="No audio for these turns")
+    headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, max-age=3600"}
+    size = len(body)
+    requested = re.fullmatch(r"bytes=(\d*)-(\d*)", request.headers.get("range", "").strip())
+    if requested is None or requested.groups() == ("", ""):
+        return Response(body, media_type="audio/wav", headers=headers)
+    first, last = requested.groups()
+    if first:
+        start, end = int(first), min(int(last), size - 1) if last else size - 1
+    else:
+        start, end = max(size - int(last), 0), size - 1
+    if start >= size or start > end or not (first or int(last)):
+        return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{size}"})
+    return Response(
+        body[start : end + 1],
+        status_code=206,
+        media_type="audio/wav",
+        headers={**headers, "Content-Range": f"bytes {start}-{end}/{size}"},
+    )
 
 
 @app.patch("/api/sessions/{session_id}")
@@ -3211,8 +3567,8 @@ async def finalize_session(session_id: str, response: Response) -> dict[str, str
 def _gateway_account() -> str:
     """The account the voice gateway knows the caller's sessions under.
 
-    Voice runs only for the owner's data, as ``DEFAULT_ACCOUNT_ID``; an invited
-    account's sessions are never hosted until voice learns accounts.
+    The owner's as ``DEFAULT_ACCOUNT_ID``, an invited account's as its own id;
+    workers open that account's data root alone (`voice_data_dir`).
     """
     account = current_account.get()
     if account is None or account.is_owner:
@@ -5278,6 +5634,21 @@ def _crisis_resources_response(request: Request, override: str | None) -> JSONRe
     )
 
 
+def _preferences(style: ConversationStyle) -> dict[str, object]:
+    return {"conversation_style": style, "styles": list(CONVERSATION_STYLES)}
+
+
+@app.get("/api/preferences")
+def preferences() -> dict[str, object]:
+    return _preferences(_store().get_conversation_style())
+
+
+@app.put("/api/preferences/conversation-style")
+def set_conversation_style(body: ConversationStylePut) -> dict[str, object]:
+    """The only writer of the style; a live call learns of it over its channel."""
+    return _preferences(_store().set_conversation_style(body.style))
+
+
 @app.get("/api/crisis-resources")
 def crisis_resources_config(request: Request) -> JSONResponse:
     override = crisis_country_code(request.cookies.get(_CRISIS_COUNTRY_OVERRIDE))
@@ -5302,7 +5673,9 @@ def set_crisis_country(body: CrisisCountryPatch, request: Request) -> JSONRespon
 _SHELL_CACHE_CONTROL = {"Cache-Control": "no-cache"}
 
 #: Files only accounts use; with accounts off they answer as the base did.
-_ACCOUNT_FILES = frozenset({"signin.html", "ui/signin.js", "ui/account-gate.js"})
+_ACCOUNT_FILES = frozenset(
+    {"signin.html", "ui/signin.js", "ui/account-gate.js", "ui/owner-accounts.js"}
+)
 _account_files_served = False
 
 
@@ -5345,6 +5718,21 @@ def _gated_index() -> HTMLResponse:
 app.mount("/", _RevalidatedStaticFiles(directory=STATIC_DIR), name="static")
 
 
+async def _evict_account(account_id: str) -> None:
+    """A disabled account keeps no call, no worker lane and no open voice stream."""
+    gateway = _voice_gateway
+    if isinstance(gateway, EvictsAccounts):
+        gateway.disconnect_account(account_id)
+    await voice_stream_hub.close_account(account_id)
+
+
+def _reenable_account(account_id: str) -> None:
+    """Resume session closing when an account is switched back on."""
+    gateway = _voice_gateway
+    if isinstance(gateway, ReenablesAccounts):
+        gateway.enable_account(account_id)
+
+
 def install_accounts() -> Callable[[], None]:
     """Add the account routes and the gated page; returns what puts the app back.
 
@@ -5380,8 +5768,12 @@ def install_accounts() -> Callable[[], None]:
             routes.append(route)
     app.router.routes[:] = routes
     app.openapi_schema = None
+    # Resolve the included routes before concurrent requests use the router.
+    app.url_path_for(sign_in_with_password.__name__)
     restore_admission = peer_admission.install(_peer_admits)
     restore_use = peer_admission.install_use(_peer_uses)
+    restore_eviction = on_disable(_evict_account)
+    restore_reenable = on_enable(_reenable_account)
 
     def restore() -> None:
         global _account_files_served
@@ -5390,6 +5782,8 @@ def install_accounts() -> Callable[[], None]:
         app.openapi_schema = None
         restore_admission()
         restore_use()
+        restore_eviction()
+        restore_reenable()
 
     return restore
 

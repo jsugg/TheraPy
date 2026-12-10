@@ -2,10 +2,14 @@
  * conversation (WebRTC, /api/*) is never cached. Shell fetches carry a
  * timeout: a hung server (wedged Docker VM) must degrade to the cached
  * shell in seconds, not spin forever. */
-const CACHE = "therapy-shell-v83";
+const CACHE = "therapy-shell-v99";
+// Immutable hands-free VAD runtime and model (/vendor/vad/) keep their own cache
+// bucket so shell updates do not force phones to re-download ~16 MB.
+const VENDOR_CACHE = "therapy-vendor-vad-v1";
 const SHELL = [
   "/", "/ui/tokens.css", "/styles.css", "/ui/i18n.js", "/ui/dates.js",
-  "/ui/sheet.js", "/ui/toast.js", "/ui/sessions.js", "/ui/memory.js",
+  "/ui/sheet.js", "/ui/toast.js", "/ui/app-update.js",
+  "/ui/sessions.js", "/ui/memory.js",
   "/ui/transport.js", "/ui/reconnect.js", "/ui/turn.js", "/ui/cues.js",
   "/ui/constellation.js",
   "/ui/voice-dock.js", "/ui/voice-wave.js",
@@ -24,6 +28,7 @@ const SHELL = [
   "/capture-v62/ordered-dispatch.js", "/capture-v62/pcm-transfer.js", "/capture-v62/capture-pcm.js",
   "/capture-v62/recovery-store.js", "/capture-v62/voice-outbox.js", "/capture-v62/voice-dock.js",
   "/capture-v62/worklet-dock.js", "/capture-v62/render-worklet.js", "/capture-v62/render-batcher.js",
+  "/capture-v62/silero-vad.js",
   "/ui/fonts/inter-latin.woff2", "/ui/fonts/inter-latin-ext.woff2",
   "/ui/fonts/newsreader-latin.woff2", "/ui/fonts/newsreader-latin-ext.woff2",
   "/icon.svg", "/icon-192.png", "/icon-512.png", "/icon-maskable-192.png", "/icon-maskable-512.png",
@@ -33,7 +38,12 @@ const SHELL = [
   "/avatars/index.json", "/avatars/luna/manifest.json",
   "/avatars/luna/portrait.webp", "/avatars/luna/portrait-sm.webp",
 ];
+// Served only when accounts are enabled; precached when present (200) and skipped on 404.
+const OPTIONAL_SHELL = ["/ui/account-gate.js"];
 const FETCH_TIMEOUT_MS = 8000;
+// The hands-free VAD runtime and model (/vendor/vad/, about 16 MB) load on first use and are
+// cached as they pass; on a slow phone link they need far longer than the shell does.
+const VENDOR_FETCH_TIMEOUT_MS = 120000;
 const SHELL_FETCH_REPORT_MS = 30000;
 const SHELL_FETCH_REPORT_CAP = 10000;
 let shellFetchCounts = { success: 0, error: 0 };
@@ -105,7 +115,13 @@ self.addEventListener("install", (e) => {
   // a stale worker in charge while the new one sits "waiting" — a controlling
   // worker that never updates is a known way to lose Chrome's install option.
   waitUntilWithTelemetry(e, (async () => {
-    await caches.open(CACHE).then((c) => c.addAll(SHELL));
+    const cache = await caches.open(CACHE);
+    await cache.addAll(SHELL);
+    if (typeof fetch === "function") {
+      await Promise.all(OPTIONAL_SHELL.map((url) =>
+        fetch(url).then((res) => (res.ok ? cache.put(url, res) : undefined)).catch(() => {}),
+      ));
+    }
     await self.skipWaiting();
     await postTelemetry({ name: "sw_lifecycle", outcome: "installed" })
       .catch(() => {});
@@ -116,27 +132,64 @@ self.addEventListener("activate", (e) => {
   waitUntilWithTelemetry(e, (async () => {
     await Promise.all([
       caches.keys().then((keys) =>
-        Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
+        Promise.all(
+          keys.filter((k) => k !== CACHE && k !== VENDOR_CACHE).map((k) => caches.delete(k)),
+        )
       ),
       // Control already-open pages immediately (no reload needed), so the
       // page is service-worker-controlled on first visit.
       self.clients.claim(),
     ]);
+    await self.clients.matchAll({ type: "window", includeUncontrolled: true })
+      .then((clients) => {
+        for (const client of clients) client.postMessage({ type: "sw_activated", version: CACHE });
+      })
+      .catch(() => {});
     await postTelemetry({ name: "sw_lifecycle", outcome: "activated" })
       .catch(() => {});
   })());
 });
 
+self.addEventListener("message", (event) => {
+  if (event.data?.type === "sw_version") event.ports?.[0]?.postMessage({ version: CACHE });
+});
+
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
-  if (e.request.method !== "GET" || url.pathname.startsWith("/api/")) return;
+  if (e.request.method !== "GET" || url.pathname.startsWith("/api/")
+      || url.pathname === "/health" || url.pathname === "/ready") return;
+  if (url.pathname.startsWith("/vendor/vad/")) {
+    e.respondWith((async () => {
+      const cache = await caches.open(VENDOR_CACHE);
+      const cached = await cache.match(e.request);
+      if (cached) return cached;
+      try {
+        const res = await fetch(e.request, {
+          signal: AbortSignal.timeout(VENDOR_FETCH_TIMEOUT_MS),
+        });
+        if (res.ok) await cache.put(e.request, res.clone());
+        return res;
+      } catch {
+        return new Response("TheraPy VAD asset unavailable right now.", {
+          status: 503,
+          headers: { "Content-Type": "text/plain" },
+        });
+      }
+    })());
+    return;
+  }
   e.respondWith(
-    fetch(e.request, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
+    fetch(e.request, {
+      signal: AbortSignal.timeout(url.pathname.startsWith("/vendor/") ? VENDOR_FETCH_TIMEOUT_MS : FETCH_TIMEOUT_MS),
+    })
       .then(async (res) => {
         if (!res.ok) {
           // A resolved 4xx/5xx is NOT shell success: never cache it, never
           // clear fallback state, count it as an error.
           countShellFetch("error");
+          if (e.request.mode === "navigate" && res.status >= 500) {
+            return (await caches.match("/")) ?? res;
+          }
           return res;
         }
         countShellFetch("success");

@@ -75,6 +75,8 @@ LANES: dict[str, tuple[str, bool]] = {
     "dom": ("test-dom", False),
     # Collected and counted, executed by no lane on this host (owner's real-device checklist).
     "real_device": ("test-real-device", False),
+    # Streaming STT against real Whisper; its accuracy bar is red until live reading matches.
+    "stt_parity": ("test-stt-parity", False),
     "e2e": ("test-e2e", True),
     "topology": ("test-topology", False),
 }

@@ -258,6 +258,8 @@ FIRST_CLOSE_PCM = b"first close message " * 400
 SECOND_CLOSE_PCM = b"second, said close behind " * 320
 FIRST_CLOSE_TEXT = "I had a long day"
 SECOND_CLOSE_TEXT = "and I am tired"
+THIRD_CLOSE_PCM = b"a third, after a pause " * 300
+THIRD_CLOSE_TEXT = "and work keeps piling up"
 
 
 class CloseMessagesDecoder:
@@ -266,16 +268,18 @@ class CloseMessagesDecoder:
         which, text = (
             ("first", FIRST_CLOSE_TEXT) if pcm.endswith(FIRST_CLOSE_PCM)
             else ("second", SECOND_CLOSE_TEXT) if pcm.endswith(SECOND_CLOSE_PCM)
+            else ("third", THIRD_CLOSE_TEXT) if pcm.endswith(THIRD_CLOSE_PCM)
             else ("other", "")
         )
         with log.open("a", encoding="utf-8") as stream:
             stream.write(f"start {which}\n")
-        if which == "first":
-            release = log.with_suffix(".release-first")
+        # The second is held only when a test asks for it (`.hold-second`).
+        if which == "first" or (which == "second" and log.with_suffix(".hold-second").exists()):
+            release = log.with_suffix(f".release-{which}")
             deadline = time.monotonic() + 30.0
             while not release.exists():
                 if time.monotonic() >= deadline:
-                    raise TimeoutError("the first close message was never released")
+                    raise TimeoutError(f"the {which} close message was never released")
                 time.sleep(0.01)
         with log.open("a", encoding="utf-8") as stream:
             stream.write(f"done {which}\n")
@@ -287,3 +291,35 @@ class CloseMessagesDecoder:
 
 def create_close_messages_decoder() -> CloseMessagesDecoder:
     return CloseMessagesDecoder()
+
+
+HEARD_ANY_VOICE = "I wanted to tell you about my week"
+HEARD_LIVE = "and one more thing"
+
+
+class AnyVoiceDecoder:
+    """Words for any segment that is not digital silence, logged by length.
+
+    While `<log>.slow-live` exists, the next decode takes that file's seconds and
+    is heard as `HEARD_LIVE`; the file is consumed.
+    """
+
+    def __call__(self, pcm: bytes, no_speech: float, language: str | None) -> DecodedUtterance:
+        log = Path(os.environ["THERAPY_INFERENCE_FIXTURE_LOG_PATH"])
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write(f"{len(pcm)}\n")
+        text = HEARD_ANY_VOICE if any(pcm) else ""
+        slow = log.with_suffix(".slow-live")
+        if slow.exists():
+            delay = float(slow.read_text() or "0")
+            slow.unlink()
+            time.sleep(delay)
+            text = HEARD_LIVE
+        return DecodedUtterance(
+            text, language or "en", 0.99, 1, int(not text), not text,
+            no_speech_threshold=no_speech,
+        )
+
+
+def create_any_voice_decoder() -> AnyVoiceDecoder:
+    return AnyVoiceDecoder()

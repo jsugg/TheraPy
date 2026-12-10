@@ -239,7 +239,10 @@ def test_frames_a_dead_worker_wrote_before_it_died_change_nothing_in_main(
                     ) from None
                 await until(
                     lambda: (
-                        rig.dispatcher.ephemeral_session(living_session) is not None
+                        rig.dispatcher.ephemeral_session(
+                            living_session, account_id=ACCOUNT_B
+                        )
+                        is not None
                         and living.session_id in rig.pushed
                         and _admissions_asked(broad_log, survivor.incarnation) > 0
                     ),
@@ -252,7 +255,7 @@ def test_frames_a_dead_worker_wrote_before_it_died_change_nothing_in_main(
                         dead_session
                     ),
                     "living_session_bound": rig.dispatcher.ephemeral_session(
-                        living_session
+                        living_session, account_id=ACCOUNT_B
                     ),
                     "pushed": list(rig.pushed),
                     "dying_session": dying.session_id,

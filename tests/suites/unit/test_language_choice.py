@@ -223,3 +223,103 @@ def test_preload_builds_both_detectors_with_models_in_memory() -> None:
     assert label_language("Ich möchte wissen, was du darüber denkst.", "pt") == "de"
     assert label_language("Hoje foi um dia bem longo no trabalho.", "en") == "pt"
     assert dominant_language("Hoy fue un día muy largo.", "en") == "es"
+
+
+# --- es/pt cognates: a segmenter split never outvotes the whole utterance ---
+# Field defect 2026-12-10: in a Portuguese session the owner said the first
+# sentence below; lingua's segmenter tagged its opening "Não, acho que vai--
+# ela vai instalar" as Spanish (7 words vs 5), the reply language flipped and
+# Alder answered in Spanish, though the utterance as a whole scores pt 0.94.
+
+PORTUGUESE_WITH_SPANISH_COGNATES = [
+    "Não, acho que vai-- ela vai instalar daqui a pouco, já, já.",
+    "Agora só tá faltandooo instalar aaa PWA.",
+    "MyPhone. Más pelo navegador está funcionando direitinho.",
+    "Eu acho que vou instalar isso agora no celular.",
+    "Mas o problema é que ela não quer conversar.",
+    "Tá, mas pelo navegador está funcionando.",
+    "Ela vai instalar o programa no computador hoje.",
+    "Acho que vai dar tudo certo, mas ela está preocupada.",
+    "Ééé, não sei, talvez mais tarde.",
+    "Pois, acho que tens razão, vou falar com ela.",
+    "A minha mãe está no hospital desde ontem.",
+]
+
+SPANISH_WITH_PORTUGUESE_COGNATES = [
+    "Perfecto, entonces queda pendiente para cuando ella lo haga.",
+    "Creo que voy a instalar esto en el teléfono ahora.",
+    "No, para mí está funcionando bien.",
+    "Che, la verdad que no sé qué hacer con esto.",
+    "Ella va a instalar la aplicación más tarde.",
+    "Vos sabés que mañana tengo una reunión importante.",
+    "Mi madre está en el hospital desde ayer.",
+    "Pues nada, que mañana lo hablamos tranquilamente, vale?",
+    "Ehh, no sé, tal vez más tarde.",
+    "No, ella va a instalar más tarde, cuando llegue a casa.",
+]
+
+
+@pytest.mark.parametrize("text", PORTUGUESE_WITH_SPANISH_COGNATES)
+@pytest.mark.parametrize("current", ["pt", "es", "en"])
+def test_portuguese_with_spanish_cognates_is_portuguese(text: str, current: str) -> None:
+    assert dominant_language(text, current) == "pt"
+
+
+@pytest.mark.parametrize("text", PORTUGUESE_WITH_SPANISH_COGNATES)
+def test_portuguese_with_spanish_cognates_keeps_a_portuguese_session(text: str) -> None:
+    choice = ReplyLanguage(initial="pt", established=True)
+    assert choice.note_phrase(text) == "pt"
+
+
+@pytest.mark.parametrize("text", SPANISH_WITH_PORTUGUESE_COGNATES)
+@pytest.mark.parametrize("current", ["pt", "es", "en"])
+def test_spanish_with_portuguese_cognates_is_spanish(text: str, current: str) -> None:
+    assert dominant_language(text, current) == "es"
+
+
+@pytest.mark.parametrize("text", SPANISH_WITH_PORTUGUESE_COGNATES)
+def test_spanish_with_portuguese_cognates_switches_a_portuguese_session(text: str) -> None:
+    choice = ReplyLanguage(initial="pt", established=True)
+    assert choice.note_phrase(text) == "es"
+
+
+_FULL_SENTENCES = {
+    "pt": "Não, acho que vai-- ela vai instalar daqui a pouco, já, já.",
+    "es": "Che, la verdad que no sé qué hacer con esto.",
+    "en": "I think I'll install it on my phone later today.",
+}
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [("pt", "es"), ("es", "pt"), ("pt", "en"), ("en", "pt"), ("en", "es"), ("es", "en")],
+)
+def test_a_deliberate_switch_lands_on_the_first_full_sentence(before: str, after: str) -> None:
+    choice = ReplyLanguage(initial=before, established=True)
+    assert choice.note_phrase(_FULL_SENTENCES[before]) == before
+    assert choice.note_phrase(_FULL_SENTENCES[after]) == after
+    assert choice.note_phrase(_FULL_SENTENCES[before]) == before
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Não sei, acho que ela vai instalar the app later tonight", "pt"),
+        ("Yeah, so basically eu acho que ela vai instalar daqui a pouco", "pt"),
+        ("I mean, não, acho que vai-- ela vai instalar daqui a pouco, já, já.", "pt"),
+        ("I told her, mira, no sé qué hacer con esto, honestly", "es"),
+        ("Honestly I don't know, acho que vai dar certo", "pt"),
+        ("I think it's fine, honestly, I just need to sleep a bit more, pero bueno", "en"),
+        ("My sister says she will install it soon, acho que vai dar certo", "en"),
+    ],
+)
+@pytest.mark.parametrize("current", ["en", "es", "pt"])
+def test_code_switched_english_still_counts_against_the_spanish_or_portuguese_words(
+    text: str, expected: str, current: str,
+) -> None:
+    assert dominant_language(text, current) == expected
+
+
+@pytest.mark.parametrize("current", ["en", "es", "pt"])
+def test_an_even_english_and_portuguese_mix_keeps_current(current: str) -> None:
+    assert dominant_language("Hoje eu estou bem cansado, but I guess it's fine", current) == current

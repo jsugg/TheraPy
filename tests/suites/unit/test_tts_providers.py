@@ -1,0 +1,529 @@
+# pyright: reportPrivateUsage=false
+"""`THERAPY_TTS` picks the speech provider; an external one never silences a reply.
+
+Kokoro stays the default and the local fallback. ElevenLabs streams 24 kHz
+16-bit mono PCM, the same audio Kokoro produces, so the live voice needs no new
+conversion. Its API key reaches the request header and nowhere else: not an
+exception, not a log record.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import logging
+from collections.abc import AsyncIterator, Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import numpy as np
+import pytest
+from pipecat.frames.frames import Frame, TTSAudioRawFrame
+from pipecat.services.kokoro.tts import KokoroTTSSettings
+from pipecat.transcriptions.language import Language
+
+from tests.utils.pipecat_frames_harness import (
+    _SERVICE_DONE,
+    _delegated_voice,
+    _DelegatedSynthesis,
+    _service_audio,
+)
+from therapy.inference.client import SynthesisStream
+from therapy.integrations.pipecat import pipeline
+from therapy.speech import providers
+from therapy.speech.providers import (
+    ElevenLabsProvider,
+    KokoroProvider,
+    SpeechProviderError,
+    provider_from_environment,
+)
+from therapy.speech.tts import voice_for
+
+_KEY = "sk-test-secret-0123456789"
+_LUNA = "EXAVITQu4vr4xnSDxMaL"
+_ALDER = "pNInz6obpgDQGcFmaJgB"
+
+_ENVIRONMENT = (
+    "THERAPY_TTS",
+    "THERAPY_ELEVENLABS_API_KEY_FILE",
+    "ELEVENLABS_API_KEY",
+    "THERAPY_ELEVENLABS_MODEL",
+    "THERAPY_ELEVENLABS_VOICE_LUNA",
+    "THERAPY_ELEVENLABS_VOICE_ALDER",
+)
+
+
+@pytest.fixture(autouse=True)
+def clean_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _ENVIRONMENT:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _elevenlabs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("THERAPY_TTS", "elevenlabs")
+    monkeypatch.setenv("ELEVENLABS_API_KEY", _KEY)
+
+
+class _Recorder:
+    """A mocked ElevenLabs endpoint: records each request, answers from a script."""
+
+    def __init__(self, answer: Callable[[httpx.Request], httpx.Response]) -> None:
+        self.requests: list[httpx.Request] = []
+        self._answer = answer
+        self.transport = httpx.MockTransport(self._handle)
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return self._answer(request)
+
+
+def _pcm(*chunks: bytes) -> Callable[[httpx.Request], httpx.Response]:
+    async def body() -> AsyncIterator[bytes]:
+        for chunk in chunks:
+            yield chunk
+
+    return lambda _request: httpx.Response(200, content=body())
+
+
+def _sync_pcm(*chunks: bytes) -> Callable[[httpx.Request], httpx.Response]:
+    def body() -> Iterator[bytes]:
+        yield from chunks
+
+    return lambda _request: httpx.Response(200, content=body())
+
+
+def _provider(recorder: _Recorder, **overrides: Any) -> ElevenLabsProvider:
+    settings: dict[str, Any] = {
+        "api_key": _KEY,
+        "transport": recorder.transport,
+        "sync_transport": recorder.transport,
+    }
+    settings.update(overrides)
+    return ElevenLabsProvider(**settings)
+
+
+async def _collect(
+    provider: ElevenLabsProvider, text: str, **kwargs: str
+) -> list[bytes]:
+    try:
+        return [chunk async for chunk in provider.synthesize_stream(text, **kwargs)]
+    finally:
+        await provider.aclose()
+
+
+# --- selection -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", [None, "", "kokoro", " Kokoro "])
+def test_the_default_provider_is_local_kokoro(
+    monkeypatch: pytest.MonkeyPatch, value: str | None
+) -> None:
+    if value is not None:
+        monkeypatch.setenv("THERAPY_TTS", value)
+
+    provider = provider_from_environment()
+
+    assert isinstance(provider, KokoroProvider)
+    assert provider.name == "kokoro"
+    assert provider.sample_rate == 24_000
+    assert provider.available
+    for persona in (None, "luna", "alder"):
+        for language in ("en", "es", "pt"):
+            assert provider.voice_for(language, persona) == voice_for(language, persona)
+    assert provider.voice_for("en-us", None) == "af_heart"
+    assert provider.voice_for("pt-br", "alder") == "pm_alex"
+
+
+def test_an_unknown_provider_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("THERAPY_TTS", "polly")
+
+    with pytest.raises(ValueError, match="THERAPY_TTS"):
+        provider_from_environment()
+
+
+def test_elevenlabs_without_a_key_fails_fast(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("THERAPY_TTS", "elevenlabs")
+
+    with pytest.raises(ValueError, match="THERAPY_ELEVENLABS_API_KEY_FILE"):
+        provider_from_environment()
+
+
+def test_elevenlabs_with_an_empty_key_file_fails_fast(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    key_file = tmp_path / "elevenlabs.key"
+    key_file.write_text("  \n", encoding="utf-8")
+    monkeypatch.setenv("THERAPY_TTS", "elevenlabs")
+    monkeypatch.setenv("THERAPY_ELEVENLABS_API_KEY_FILE", str(key_file))
+    monkeypatch.setenv("ELEVENLABS_API_KEY", _KEY)
+
+    with pytest.raises(ValueError, match="THERAPY_ELEVENLABS_API_KEY_FILE"):
+        provider_from_environment()
+
+
+def test_an_unreadable_key_file_fails_fast(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("THERAPY_TTS", "elevenlabs")
+    monkeypatch.setenv("THERAPY_ELEVENLABS_API_KEY_FILE", str(tmp_path / "missing"))
+
+    with pytest.raises(ValueError, match="THERAPY_ELEVENLABS_API_KEY_FILE"):
+        provider_from_environment()
+
+
+def test_elevenlabs_reads_its_key_from_the_file_first(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    key_file = tmp_path / "elevenlabs.key"
+    key_file.write_text(f"  {_KEY}\n", encoding="utf-8")
+    key_file.chmod(0o600)
+    monkeypatch.setenv("THERAPY_TTS", "elevenlabs")
+    monkeypatch.setenv("THERAPY_ELEVENLABS_API_KEY_FILE", str(key_file))
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "sk-from-the-environment")
+
+    provider = provider_from_environment()
+
+    assert isinstance(provider, ElevenLabsProvider)
+    assert provider._api_key == _KEY
+    assert _KEY not in repr(provider)
+
+
+def test_elevenlabs_falls_back_to_the_key_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _elevenlabs(monkeypatch)
+
+    provider = provider_from_environment()
+
+    assert isinstance(provider, ElevenLabsProvider)
+    assert provider.name == "elevenlabs"
+    assert provider.sample_rate == 24_000
+    assert provider._api_key == _KEY
+
+
+# --- voices ----------------------------------------------------------------
+
+
+def test_each_persona_has_its_own_elevenlabs_voice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _elevenlabs(monkeypatch)
+    provider = provider_from_environment()
+
+    for language in ("en", "es", "pt", "en-us", "pt-br"):
+        assert provider.voice_for(language, None) == _LUNA
+        assert provider.voice_for(language, "luna") == _LUNA
+        assert provider.voice_for(language, "alder") == _ALDER
+    assert provider.voice_for("en", "rowan") == _ALDER
+    assert provider.voice_for("en", "nobody") == _LUNA
+
+
+def test_persona_voices_follow_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _elevenlabs(monkeypatch)
+    monkeypatch.setenv("THERAPY_ELEVENLABS_VOICE_LUNA", "luna-voice")
+    monkeypatch.setenv("THERAPY_ELEVENLABS_VOICE_ALDER", "alder-voice")
+    provider = provider_from_environment()
+
+    assert provider.voice_for("es", "luna") == "luna-voice"
+    assert provider.voice_for("es", "alder") == "alder-voice"
+
+
+def test_a_persona_can_have_its_own_brazilian_portuguese_voice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _elevenlabs(monkeypatch)
+    monkeypatch.setenv("THERAPY_ELEVENLABS_VOICE_LUNA_PT", "luna-pt-br")
+    monkeypatch.setenv("THERAPY_ELEVENLABS_VOICE_ALDER", "alder-voice")
+    provider = provider_from_environment()
+
+    assert provider.voice_for("pt-br", "luna") == "luna-pt-br"
+    assert provider.voice_for("pt", None) == "luna-pt-br"
+    assert provider.voice_for("es", "luna") == _LUNA
+    assert provider.voice_for("en-us", "luna") == _LUNA
+    assert provider.voice_for("pt-br", "alder") == "alder-voice"
+
+
+# --- request ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("language", "code"), [("en-us", "en"), ("es", "es"), ("pt-br", "pt")]
+)
+def test_the_stream_request_carries_key_model_and_language(
+    monkeypatch: pytest.MonkeyPatch, language: str, code: str
+) -> None:
+    _elevenlabs(monkeypatch)
+    recorder = _Recorder(_pcm(b"\x01\x00\x02\x00"))
+    configured = provider_from_environment()
+    assert isinstance(configured, ElevenLabsProvider)
+    provider = _provider(
+        recorder,
+        model=configured._model,
+        voices=configured._voices,
+    )
+
+    chunks = asyncio.run(
+        _collect(
+            provider,
+            "Hello there.",
+            voice=provider.voice_for(language, "alder"),
+            language=language,
+        )
+    )
+
+    assert chunks == [b"\x01\x00\x02\x00"]
+    [request] = recorder.requests
+    assert request.method == "POST"
+    assert request.url.scheme == "https"
+    assert request.url.host == "api.elevenlabs.io"
+    assert request.url.path == f"/v1/text-to-speech/{_ALDER}/stream"
+    assert request.url.params["output_format"] == "pcm_24000"
+    assert request.headers["xi-api-key"] == _KEY
+    body = json.loads(request.content)
+    assert body["text"] == "Hello there."
+    assert body["model_id"] == "eleven_flash_v2_5"
+    assert body["language_code"] == code
+    assert set(body["voice_settings"]) >= {"stability", "similarity_boost"}
+
+
+def test_the_model_follows_the_environment_and_drops_an_unsupported_language(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _elevenlabs(monkeypatch)
+    monkeypatch.setenv("THERAPY_ELEVENLABS_MODEL", "eleven_multilingual_v2")
+    configured = provider_from_environment()
+    assert isinstance(configured, ElevenLabsProvider)
+    recorder = _Recorder(_pcm(b"\x00\x00"))
+    provider = _provider(recorder, model=configured._model)
+
+    asyncio.run(_collect(provider, "Hola.", voice=_LUNA, language="es"))
+
+    body = json.loads(recorder.requests[0].content)
+    assert body["model_id"] == "eleven_multilingual_v2"
+    assert "language_code" not in body
+
+
+def test_every_streamed_chunk_holds_whole_samples() -> None:
+    recorder = _Recorder(
+        _pcm(b"\x01", b"\x02\x03\x04", b"\x05", b"\x06\x07\x08", b"\x09")
+    )
+    provider = _provider(recorder)
+
+    chunks = asyncio.run(_collect(provider, "Hello.", voice=_LUNA, language="en"))
+
+    assert all(len(chunk) % 2 == 0 and chunk for chunk in chunks), chunks
+    assert b"".join(chunks) == bytes(range(1, 9))
+
+
+def test_batch_synthesis_returns_whole_samples() -> None:
+    recorder = _Recorder(_sync_pcm(b"\x01", b"\x02\x03", b"\x04\x05"))
+    provider = _provider(recorder)
+
+    pcm = provider.synthesize("Hello.", voice=_LUNA, language="en")
+
+    assert pcm == b"\x01\x02\x03\x04"
+    assert recorder.requests[0].url.params["output_format"] == "pcm_24000"
+
+
+# --- failures ----------------------------------------------------------------
+
+
+def _refuse(status: int) -> Callable[[httpx.Request], httpx.Response]:
+    return lambda _request: httpx.Response(
+        status, json={"detail": {"status": "quota_exceeded"}}
+    )
+
+
+def _raise(
+    failure: type[httpx.TransportError],
+) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        raise failure("simulated", request=request)
+
+    return answer
+
+
+def _assert_no_key(failure: BaseException, log: str) -> None:
+    for text in (str(failure), repr(failure), log):
+        assert _KEY not in text
+    assert failure.__cause__ is None
+    assert failure.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "status", "reason"),
+    [
+        (_refuse(401), 401, "HTTP 401"),
+        (_refuse(429), 429, "HTTP 429"),
+        (_refuse(500), 500, "HTTP 500"),
+        (_raise(httpx.ReadTimeout), None, "ReadTimeout"),
+        (_raise(httpx.ConnectError), None, "ConnectError"),
+    ],
+)
+def test_a_failed_request_names_only_its_status(
+    answer: Callable[[httpx.Request], httpx.Response],
+    status: int | None,
+    reason: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider = _provider(_Recorder(answer))
+
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(SpeechProviderError) as raised:
+            asyncio.run(_collect(provider, "Hello.", voice=_LUNA, language="en"))
+
+    assert raised.value.status == status
+    assert raised.value.reason == reason
+    _assert_no_key(raised.value, caplog.text)
+    assert not provider.available
+
+
+def test_a_failed_provider_rests_before_it_is_tried_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [1_000.0]
+    monkeypatch.setattr(providers.time, "monotonic", lambda: now[0])
+    recorder = _Recorder(_refuse(503))
+    provider = _provider(recorder)
+
+    with pytest.raises(SpeechProviderError):
+        asyncio.run(_collect(provider, "Hello.", voice=_LUNA, language="en"))
+    assert not provider.available
+    now[0] += providers.ELEVENLABS_COOLDOWN_S + 1
+
+    assert provider.available
+
+
+# --- the live voice ----------------------------------------------------------
+
+
+class _AnsweringSynthesis(_DelegatedSynthesis):
+    """The local Kokoro fallback: answers every request with one short batch."""
+
+    def synthesize(self, text: str, **kwargs: Any) -> SynthesisStream:
+        stream = super().synthesize(text, **kwargs)
+        loop = asyncio.get_running_loop()
+        samples = np.asarray([0.25, -0.25], dtype=np.float32)
+        loop.call_soon(stream.deliver, _service_audio(0, samples))
+        loop.call_soon(stream.deliver, _SERVICE_DONE)
+        return stream
+
+
+def _live_voice(
+    monkeypatch: pytest.MonkeyPatch,
+    recorder: _Recorder,
+    *,
+    persona: str | None = None,
+) -> tuple[pipeline._SharedVoiceKokoroTTSService, _AnsweringSynthesis]:
+    _elevenlabs(monkeypatch)
+    synthesis = _AnsweringSynthesis()
+    _delegated_voice(monkeypatch, synthesis)
+    voice = pipeline._bind_connection_voice(
+        KokoroTTSSettings(voice="af_heart", language=Language.EN), persona=persona
+    )
+    vars(voice)["_sample_rate"] = 16_000
+
+    async def discard(context_id: str, frame: object) -> None:
+        del context_id, frame
+
+    monkeypatch.setattr(voice, "append_to_audio_context", discard)
+    speech = voice._speech
+    assert isinstance(speech, ElevenLabsProvider)
+    speech._transport = recorder.transport
+    return voice, synthesis
+
+
+def _speak(
+    voice: pipeline._SharedVoiceKokoroTTSService, *texts: str
+) -> list[list[Frame | None]]:
+    async def run() -> list[list[Frame | None]]:
+        try:
+            return [
+                [frame async for frame in voice.run_tts(text, f"context-{index}")]
+                for index, text in enumerate(texts)
+            ]
+        finally:
+            await voice._speech.aclose() if voice._speech is not None else None
+
+    return asyncio.run(run())
+
+
+def _audio(frames: list[Frame | None]) -> list[bytes]:
+    return [frame.audio for frame in frames if isinstance(frame, TTSAudioRawFrame)]
+
+
+def test_the_live_voice_speaks_through_elevenlabs_in_the_persona_voice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder = _Recorder(_pcm(b"\x10\x00", b"\x20\x00\x30"))
+    voice, synthesis = _live_voice(monkeypatch, recorder, persona="alder")
+
+    [frames] = _speak(voice, "Hello there.")
+
+    assert _audio(frames) == [b"resampled:\x10\x00", b"resampled:\x20\x00"]
+    assert synthesis.requests == []
+    [request] = recorder.requests
+    assert request.url.path == f"/v1/text-to-speech/{_ALDER}/stream"
+    assert json.loads(request.content)["language_code"] == "en"
+
+
+@pytest.mark.parametrize(
+    "answer", [_refuse(429), _refuse(500), _raise(httpx.ReadTimeout)]
+)
+def test_a_failing_provider_falls_back_to_local_kokoro(
+    monkeypatch: pytest.MonkeyPatch,
+    broad_log: io.StringIO,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    answer: Callable[[httpx.Request], httpx.Response],
+) -> None:
+    recorder = _Recorder(answer)
+    voice, synthesis = _live_voice(monkeypatch, recorder, persona="alder")
+
+    with caplog.at_level(logging.DEBUG):
+        first, second = _speak(voice, "Hello there.", "Still here.")
+
+    assert len(recorder.requests) == 1, "a resting provider was called again"
+    assert [request["text"] for request in synthesis.requests] == [
+        "Hello there.",
+        "Still here.",
+    ]
+    assert {request["voice"] for request in synthesis.requests} == {"af_heart"}
+    assert _audio(first)
+    assert _audio(second)
+    log = broad_log.getvalue() + caplog.text + "".join(capsys.readouterr())
+    assert "tts.provider_fallback" in log
+    assert _KEY not in log
+
+
+def test_a_reply_cut_off_mid_stream_is_not_repeated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def body() -> AsyncIterator[bytes]:
+        yield b"\x10\x00"
+        raise httpx.ReadError("dropped")
+
+    recorder = _Recorder(lambda _request: httpx.Response(200, content=body()))
+    voice, synthesis = _live_voice(monkeypatch, recorder)
+
+    [frames] = _speak(voice, "Hello there.")
+
+    assert _audio(frames) == [b"resampled:\x10\x00"]
+    assert synthesis.requests == []
+
+
+def test_the_default_live_voice_speaks_through_local_kokoro_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    synthesis = _AnsweringSynthesis()
+    voice = _delegated_voice(monkeypatch, synthesis)
+
+    [frames] = _speak(voice, "Hello there.")
+
+    assert voice._speech is None
+    assert [request["voice"] for request in synthesis.requests] == ["af_heart"]
+    assert _audio(frames)

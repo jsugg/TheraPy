@@ -2,6 +2,8 @@
 const HOLD_MS = 200;
 const CANCEL_DISTANCE_PX = 48;
 const ENDPOINT_TIMINGS = Object.freeze({quick: 700, normal: 1200, patient: 2500});
+// The longest pause a hands-free turn is held open after Smart Turn says the thought goes on.
+const ENDPOINT_CAPS = Object.freeze({quick: 1800, normal: 3200, patient: 5000});
 
 export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
   clearHoldTimer = clearTimeout, handsFree = false, held = null}) {
@@ -169,7 +171,7 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
   function setEndpoint(value) {
     if (!Object.hasOwn(ENDPOINT_TIMINGS, value)) return false;
     endpoint = value;
-    input({type: "meter-policy", endpointMs: ENDPOINT_TIMINGS[endpoint]});
+    input({type: "meter-policy", endpointMs: ENDPOINT_TIMINGS[endpoint], endpointCapMs: ENDPOINT_CAPS[endpoint], handsFree});
     try { localStorage.setItem("voiceEndpoint", value); } catch { /* Unavailable. */ }
     return true;
   }
@@ -181,7 +183,7 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
       clearContact();
       endGesture("cancel", nowUs());
     }
-    input({type: "meter-policy", endpointMs: ENDPOINT_TIMINGS[endpoint]});
+    input({type: "meter-policy", endpointMs: ENDPOINT_TIMINGS[endpoint], endpointCapMs: ENDPOINT_CAPS[endpoint], handsFree});
     render();
   }
 
@@ -232,7 +234,7 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
     }, 0);
   });
 
-  if (handsFree) input({type: "meter-policy", endpointMs: ENDPOINT_TIMINGS[endpoint]});
+  if (handsFree) input({type: "meter-policy", endpointMs: ENDPOINT_TIMINGS[endpoint], endpointCapMs: ENDPOINT_CAPS[endpoint], handsFree});
   if (contact && !gesture.mode && Number.isFinite(held.deliveredUs)) {
     scheduleHold(contact, held.id, Math.max(0, HOLD_MS - (nowUs() - held.deliveredUs) / 1000));
   }

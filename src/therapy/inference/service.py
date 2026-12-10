@@ -42,6 +42,7 @@ from therapy.inference.stall_fault import (
     hold_the_loop,
     stall_faults_enabled,
 )
+from therapy.inference.streamed_turns import StreamedTurns
 from therapy.observability.gc_pauses import (
     install_gc_pause_observer,
     thread_gc_ms,
@@ -429,6 +430,9 @@ class _DecodeJob(_Job):
     no_speech: float
     language: str | None
     payload: bytes
+    #: The live turn this decode is of, and its span when it is one of its pieces.
+    turn_id: str | None = None
+    turn_piece: tuple[int, int] | None = None
     attempt_s: float | None = None
     # A committed terminal result retains the request ID, but never its model slot.
     delivery: asyncio.Task[None] | None = None
@@ -506,6 +510,13 @@ def _load_factory(path: str) -> object:
     if not callable(factory):
         raise TypeError("inference factory is not callable")
     return cast(Callable[[], object], factory)()
+
+
+def _turn_piece(value: object) -> tuple[int, int] | None:
+    if not isinstance(value, list):
+        return None
+    first, end = cast(list[int], value)
+    return first, end
 
 
 def _stand_in_factory(variable: str) -> str | None:
@@ -771,6 +782,7 @@ class InferenceService:
         #: Slow batches executing now, by request, until their cancel reaches them.
         self._held_batches: dict[str, SynthesisStall] = {}
         self._sequence = 0
+        self._streamed_turns = StreamedTurns()
         self._dispatcher: asyncio.Task[None] | None = None
         self._loader_task: asyncio.Task[None] | None = None
 
@@ -912,6 +924,8 @@ class InferenceService:
             no_speech=float(cast(int | float, frame.header["no_speech"])),
             language=cast(str | None, frame.header.get("language")),
             payload=frame.payload,
+            turn_id=cast(str | None, frame.header.get("turn_id")),
+            turn_piece=_turn_piece(frame.header.get("turn_piece")),
             enqueued_at=now,
             deadline_at=now + admission_s + (attempt_s or 0.0),
             attempt_s=attempt_s,
@@ -1686,7 +1700,11 @@ class InferenceService:
             if job.cancelled:
                 return None
             return monitor.run(
-                lambda: decoder(job.payload, job.no_speech, job.language),
+                lambda: self._streamed_turns.decode(
+                    decoder, job.payload, job.no_speech, job.language,
+                    turn_id=None if job.turn_id is None else (job.account_id, job.session_id, job.turn_id),
+                    turn_piece=job.turn_piece,
+                ),
                 post_entry,
             )
 
@@ -1941,6 +1959,39 @@ class InferenceService:
                     self._expedite(frame, connection)
                 elif message_type == "cancel":
                     await self._cancel(cast(str, frame.header["id"]), connection)
+                elif message_type == "remember_transcript":
+                    self._streamed_turns.remember_transcript(
+                        (
+                            cast(str, frame.header["account_id"]),
+                            cast(str | None, frame.header.get("session_id")),
+                            cast(str, frame.header["turn_id"]),
+                        ),
+                        sha256=cast(str, frame.header["sha256"]),
+                        samples=cast(int, frame.header["samples"]),
+                        first_loud=cast(int, frame.header["first_loud"]),
+                        text=cast(str, frame.header["text"]),
+                        language=cast(str | None, frame.header["language"]),
+                    )
+                elif message_type == "recall_transcript":
+                    recalled = self._streamed_turns.recall_transcript(
+                        (
+                            cast(str, frame.header["account_id"]),
+                            cast(str | None, frame.header.get("session_id")),
+                            cast(str, frame.header["turn_id"]),
+                        ),
+                        frame.payload,
+                    )
+                    await connection.send({
+                        "type": "recalled_transcript", "id": frame.header["id"],
+                        "text": None if recalled is None else recalled[0],
+                        "language": None if recalled is None else recalled[1],
+                    })
+                elif message_type == "forget_turn":
+                    self._streamed_turns.forget((
+                        cast(str, frame.header["account_id"]),
+                        cast(str | None, frame.header.get("session_id")),
+                        cast(str, frame.header["turn_id"]),
+                    ))
                 elif message_type == "stall_fault":
                     await self._stall_fault(frame, connection)
                 elif message_type == "synthesis_stall":

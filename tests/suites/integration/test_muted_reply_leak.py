@@ -765,7 +765,7 @@ def test_an_unheard_turn_after_a_muted_reply_adds_nothing(
 
 
 @pytest.mark.usefixtures("fixed_session_artifacts")
-def test_an_actual_recording_interruption_clears_the_prior_muted_text(
+def test_a_recording_holds_an_unfinished_muted_reply_without_revoicing_it(
     monkeypatch: pytest.MonkeyPatch, data_dir: Path
 ) -> None:
     conversation = Conversation(monkeypatch, [MUTED, "hold", AUDIBLE])
@@ -798,13 +798,11 @@ def test_an_actual_recording_interruption_clears_the_prior_muted_text(
             },
             "c",
         )
-        await scenario._until(
-            lambda: conversation.interruptions > 0, "recording interrupted voice", 5
-        )
+        assert len(conversation.ends) == 1
         await conversation.toggle(handler, transport, True)
         await scenario._until(
             lambda: conversation.configured_skip_tts is False,
-            "provider unmuted after interruption",
+            "provider unmuted while the recording holds the floor",
             5,
         )
         await conversation.ask(
@@ -813,7 +811,7 @@ def test_an_actual_recording_interruption_clears_the_prior_muted_text(
 
     with finalizing_runner(5) as runner:
         conversation.run(deliver, runner)
-    assert conversation.interruptions > 0
+    assert conversation.interruptions == 0
     conversation.check([MUTED, AUDIBLE], ["text", "voice"], [AUDIBLE])
 
 

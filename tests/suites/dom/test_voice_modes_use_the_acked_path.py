@@ -574,9 +574,9 @@ def test_buffered_voice_detaches_only_the_sender(
                 && micTrack.readyState === "live"
                 && micTrack.enabled === true
                 && window.__rtc.latest().getSenders()[0]?.track
-                  === window.__expectedVoiceModeMicTrack
+                  === (captureGraph?.ledger ? null : window.__expectedVoiceModeMicTrack)
                 && micSenderRoute.desiredTrack
-                  === window.__expectedVoiceModeMicTrack
+                  === (captureGraph?.ledger ? null : window.__expectedVoiceModeMicTrack)
                 && micSenderRoute.appliedRevision === micSenderRoute.revision""",
             timeout=3_000,
         )
@@ -612,9 +612,9 @@ def test_buffered_voice_detaches_only_the_sender(
                 && micTrack.readyState === "live"
                 && micTrack.enabled === true
                 && window.__rtc.latest().getSenders()[0]?.track
-                  === window.__expectedVoiceModeMicTrack
+                  === (captureGraph?.ledger ? null : window.__expectedVoiceModeMicTrack)
                 && micSenderRoute.desiredTrack
-                  === window.__expectedVoiceModeMicTrack
+                  === (captureGraph?.ledger ? null : window.__expectedVoiceModeMicTrack)
                 && micSenderRoute.appliedRevision === micSenderRoute.revision""",
             timeout=3_000,
         )
@@ -715,6 +715,7 @@ def test_capture_unavailable_only_keeps_hands_free_live(
         observe_native_microphone_clones(app)
     _live(app)
     _wait_for_client_ready(app)
+    ledger = app.page.evaluate("() => Boolean(captureGraph?.ledger)")
     if mode == "hands-free":
         silence_hands_free_vad(app)
         wait_for_silent_native_read(app)
@@ -727,9 +728,9 @@ def test_capture_unavailable_only_keeps_hands_free_live(
                 && micTrack.readyState === "live"
                 && micTrack.enabled === true
                 && window.__rtc.latest().getSenders()[0]?.track
-                  === window.__expectedVoiceModeMicTrack
+                  === (captureGraph?.ledger ? null : window.__expectedVoiceModeMicTrack)
                 && micSenderRoute.desiredTrack
-                  === window.__expectedVoiceModeMicTrack
+                  === (captureGraph?.ledger ? null : window.__expectedVoiceModeMicTrack)
                 && micSenderRoute.appliedRevision === micSenderRoute.revision""",
             timeout=3_000,
         )
@@ -819,6 +820,19 @@ def test_capture_unavailable_only_keeps_hands_free_live(
         "hands-free sent the hold-only endpoint suppression message"
     )
     _end_turn(app)
+    if not ledger:
+        return
+    assert app.page.evaluate("() => captureGraph === null && Boolean(captureStandbyGraph?.ledger)")
+    # The next press activates the prepared graph: hands-free is its again, off the live sender.
+    app.page.evaluate("() => activatePreparedCaptureGraph()")
+    app.page.wait_for_function(
+        """() => Boolean(captureGraph?.ledger)
+            && window.__rtc.latest().getSenders()[0]?.track === null
+            && micSenderRoute.desiredTrack === null
+            && micSenderRoute.appliedRevision === micSenderRoute.revision
+            && micTrack?.enabled === true""",
+        timeout=3_000,
+    )
 
 
 def test_rejected_gesture_cannot_suppress_the_next_real_release(
@@ -980,7 +994,7 @@ def _assert_a_detected_onset_is_seeded_by_the_lookback(
       const windowFrames=Math.round(rate/20),ahead=Math.round(context.currentTime*rate)+512;
       const first=origin+Math.ceil((ahead-origin+32)/windowFrames)*windowFrames-(partial?32:0);
       const samples=rate,buffer=context.createBuffer(1,samples,rate),values=buffer.getChannelData(0);
-      for(let i=0;i<samples;i++) values[i]=-(rate===16000?4001+i:((i%period)+1)*step)/32768;
+      for(let i=0;i<samples;i++) values[i]=-((i%period)+1)*step/32768;
       const source=context.createBufferSource();source.buffer=buffer;source.connect(node);source.start(first/rate);
       return {first,end:first+samples,rate,source:attach.source,worker:attach.worker,sourceEpoch:attach.sourceEpoch,origin};
     }""", {"partial":partial_window,"period":DEVICE_RAMP_PERIOD,"step":DEVICE_RAMP_STEP})
@@ -1001,8 +1015,7 @@ def _assert_a_detected_onset_is_seeded_by_the_lookback(
         present.extend([block["channel"] is not None]*block["length"])
         actual.extend(int(max(-1,min(1,sample))*(32768 if sample<0 else 32767))
                       for sample in (block["channel"] or [0]*block["length"]))
-    expected_raw=[-(4001+frame-schedule["first"] if rate==16000 else
-                    ((frame-schedule["first"])%DEVICE_RAMP_PERIOD+1)*DEVICE_RAMP_STEP)
+    expected_raw=[-((frame-schedule["first"])%DEVICE_RAMP_PERIOD+1)*DEVICE_RAMP_STEP
                   if schedule["first"]<=frame<schedule["end"] else 0 for frame in positions]
     assert actual==expected_raw, "the fixture input differs from its independent schedule"
     width=round(_DETECTOR_WINDOW_SAMPLES*rate/16000)

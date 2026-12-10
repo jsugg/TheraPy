@@ -9,6 +9,7 @@ from tests.utils.hosted_session import NoFinalizer
 from therapy.memory.lease import LeaseClock
 from therapy.observability.model import WorkloadClass
 from therapy.voice import push
+from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 from therapy.voice.push import Landing, PushLedger
 from therapy.voice.workers.dispatch_state import (
     AccountId,
@@ -24,7 +25,7 @@ from therapy.voice.workers.dispatch_state import (
 )
 from therapy.voice.workers.dispatcher import WorkerDispatcher
 
-_ACCOUNT = AccountId("owner")
+_ACCOUNT = AccountId(DEFAULT_ACCOUNT_ID)
 _SESSION = SessionId("conversation")
 
 

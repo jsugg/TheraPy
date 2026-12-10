@@ -649,6 +649,93 @@ def test_a_recording_with_no_signal_is_not_decoded_into_words(
     )
 
 
+def _clip_peaking_at(peak: int, seconds: float = 2.1) -> bytes:
+    """A 16 kHz PCM16 clip of low hum whose loudest sample is exactly `peak`."""
+    count = int(16_000 * seconds)
+    wave = np.sin(np.linspace(0.0, 2 * np.pi * 50 * seconds, count))
+    clip = np.round(wave * peak).astype(np.int16)
+    assert int(np.abs(clip.astype(np.int32)).max()) == peak
+    return clip.tobytes()
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["in_process", "inference_service"])
+@pytest.mark.parametrize(
+    ("peak", "decoded"),
+    [(0, False), (26, False), (149, False), (150, True), (16_844, True)],
+)
+def test_only_a_clip_loud_enough_to_hold_speech_reaches_whisper(
+    monkeypatch: pytest.MonkeyPatch, remote: bool, peak: int, decoded: bool,
+) -> None:
+    """Field 2026-12-09, turn edc59531: 2.1 s peaking at 26 spent 29.9 s in the
+    inference service's transcribe and came back empty, past the phone's 25 s
+    budget. A clip below the silent-clip peak is settled as heard-out empty
+    without a decode; whispered speech from 150 up is still decoded.
+
+    Observation window: one `run_stt` per clip; reddens on any dispatch below 150
+    or none from 150 up."""
+    from therapy.inference import client as inference_client_module
+
+    dispatched: list[int] = []
+
+    class _CountingWhisper(_FakeWhisper):
+        def transcribe(
+            self,
+            audio: NDArray[np.float32],
+            *,
+            language: str | None,
+            condition_on_previous_text: bool,
+            beam_size: int,
+            best_of: int,
+        ) -> tuple[list[_Segment], _TranscriptionInfo]:
+            dispatched.append(peak)
+            return super().transcribe(
+                audio,
+                language=language,
+                condition_on_previous_text=condition_on_previous_text,
+                beam_size=beam_size,
+                best_of=best_of,
+            )
+
+    class _CountingService:
+        async def transcribe(self, _audio: bytes, **_options: object) -> DecodedUtterance:
+            dispatched.append(peak)
+            return DecodedUtterance("", None, 0.0, 0, 0, False)
+
+    _install(monkeypatch, _CountingWhisper([], _TranscriptionInfo("en", 0.95)))
+    monkeypatch.setattr(pipeline, "_uses_inference_service", lambda: remote)
+    monkeypatch.setattr(inference_client_module, "inference_client", _CountingService)
+    events: list[tuple[str, dict[str, object]]] = []
+    def record_event(name: str, **fields: object) -> None:
+        events.append((name, fields))
+
+    monkeypatch.setattr(pipeline, "emit_event", record_event)
+    service = MultilingualWhisperSTTService()
+
+    async def collect() -> list[str]:
+        return [str(frame.text) async for frame in service.run_stt(_clip_peaking_at(peak))]
+
+    started = time.monotonic()
+    assert asyncio.run(collect()) == []
+    assert bool(dispatched) == decoded, (
+        f"peak {peak}: whisper {'was not' if decoded else 'was'} asked to decode"
+    )
+    skipped = [fields for name, fields in events if name == "voice.decode_skipped"]
+    if decoded:
+        assert skipped == []
+    else:
+        assert time.monotonic() - started < 1.0
+        assert skipped == [
+            {
+                "component": "voice",
+                "operation": "recogniser",
+                "outcome": "silent_clip",
+                "count": 33_600,
+                "peak_abs": peak,
+                "turn_id": None,
+            }
+        ]
+
+
 def test_an_in_process_decode_is_bounded_by_the_configured_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

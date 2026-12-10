@@ -103,7 +103,10 @@ def test_typing_and_receiving_a_reply_with_microphone_permission_denied(app: App
     _observe_voice_ready(app, "hands-free", "click")
     app.page.locator("#hands-free").click()
     app.page.wait_for_function(
-        "() => window.__rtc.latest().getSenders()[0].track?.readyState === 'live'",
+        """() => micTrack?.readyState === 'live' && (captureGraph?.ledger
+            ? captureSource?.track === micTrack && micInputPolicyReady()
+              && window.__rtc.latest().getSenders()[0].track === null
+            : window.__rtc.latest().getSenders()[0].track?.readyState === 'live')""",
         timeout=8_000,
     )
     assert app.microphone_requests == 2
@@ -325,7 +328,9 @@ def test_hands_free_owns_only_audio_delivered_after_the_microphone_starts(app: A
     app.page.evaluate("() => window.__grantMicrophone()")
     expect(app.page.get_by_text("Starting microphone…", exact=True)).to_be_hidden()
     app.page.wait_for_function(
-        """() => window.__rtc.latest().getSenders()[0].track?.readyState === 'live'
+        """() => micTrack?.readyState === 'live'
+            && captureSource?.track === micTrack && micInputPolicyReady()
+            && window.__rtc.latest().getSenders()[0].track === null
             && performance.getEntriesByName("capture.backend").some(
                 entry => entry.detail.outcome === "success")""",
         timeout=8_000,
@@ -362,10 +367,17 @@ def test_voice_uses_only_the_capture_setup_it_needs(app: AppHarness, mode: str) 
     app.page.wait_for_function("() => window.__captureSetupEntered", timeout=8_000)
 
     if mode == "hands-free":
-        app.page.wait_for_function(
-            "() => window.__rtc.latest().getSenders()[0].track?.readyState === 'live'",
-            timeout=3_000,
-        )
+        app.page.wait_for_function("() => micTrack?.readyState === 'live'", timeout=3_000)
+        if app.page.evaluate("() => Boolean(captureGraph?.ledger)"):
+            app.page.wait_for_timeout(300)
+            assert app.page.evaluate("() => window.__rtc.latest().getSenders()[0].track") is None, (
+                "hands-free put the microphone on the live sender while its capture set up"
+            )
+        else:
+            app.page.wait_for_function(
+                "() => window.__rtc.latest().getSenders()[0].track?.readyState === 'live'",
+                timeout=3_000,
+            )
         assert app.page.evaluate("() => !window.__captureSetupFinished")
     else:
         expect(app.page.get_by_text("Starting microphone…", exact=True)).to_be_visible()
@@ -374,6 +386,12 @@ def test_voice_uses_only_the_capture_setup_it_needs(app: AppHarness, mode: str) 
 
     app.page.evaluate("() => window.__finishCaptureSetup()")
     app.page.wait_for_function("() => window.__captureSetupFinished", timeout=8_000)
+    if mode == "hands-free" and app.page.evaluate("() => Boolean(captureGraph?.ledger)"):
+        app.page.wait_for_function(
+            """() => captureSource?.track === micTrack && micInputPolicyReady()
+                && window.__rtc.latest().getSenders()[0].track === null""",
+            timeout=3_000,
+        )
     if mode == "hold":
         app.page.wait_for_function("() => window.Turn.state === 'capturing'", timeout=8_000)
         app.page.mouse.up()

@@ -263,9 +263,9 @@ def test_inflight_http_reply_cannot_settle_a_reused_row_after_restore(
         class PausedResponder:
             async def respond(
                 self, text: str, context: TurnContext, *, history: list[dict[str, str]],
-                language: str, persona: str | None,
+                language: str, persona: str | None, style: str = "standard",
             ) -> str:
-                del context, history, language, persona
+                del context, history, language, persona, style
                 entered.set()
                 await release.wait()
                 return f"Answer to {text}"
@@ -344,9 +344,9 @@ def test_overlapping_http_questions_enter_provider_in_acceptance_order(
         class Responder:
             async def respond(
                 self, text: str, context: TurnContext, *, history: list[dict[str, str]],
-                language: str, persona: str | None,
+                language: str, persona: str | None, style: str = "standard",
             ) -> str:
-                del context, language, persona
+                del context, language, persona, style
                 prompts.append((text, history))
                 if text == "Older question":
                     older_entered.set()
@@ -423,9 +423,9 @@ def test_http_exhaustion_settles_failed_head_and_allows_next_question(
         class Responder:
             async def respond(
                 self, text: str, context: TurnContext, *, history: list[dict[str, str]],
-                language: str, persona: str | None,
+                language: str, persona: str | None, style: str = "standard",
             ) -> str:
-                del context, history, language, persona
+                del context, history, language, persona, style
                 calls.append(text)
                 if text == "Failed HTTP head":
                     raise TimeoutError("injected provider timeout")

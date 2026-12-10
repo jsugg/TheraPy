@@ -528,3 +528,76 @@ def test_a_call_learns_its_sign_in_locked_by_lapse_without_keeping_it_unlocked(
     assert catalog.session_locked("no-such-sign-in") is True
     catalog.revoke_session(token)
     assert catalog.session_locked(signed_in.session_id) is True
+
+
+def _unlock(catalog: Catalog, session: str, method: str) -> None:
+    if method == "pin":
+        assert catalog.unlock_with_pin(session, "2468").state == "unlocked"
+    else:
+        catalog.unlock_with_passkey(session, b"cred", 1)
+
+
+def _protected(catalog: Catalog, method: str) -> tuple[str, str]:
+    token, signed_in = _signed_in(catalog)
+    if method == "pin":
+        catalog.set_pin(signed_in.session_id, "2468")
+    else:
+        catalog.add_passkey(signed_in.session_id, b"cred", b"key", -7, 0)
+    return token, signed_in.session_id
+
+
+@pytest.mark.parametrize("method", ["pin", "passkey"])
+def test_the_first_tap_after_unlocking_a_tab_that_was_away_keeps_it_unlocked(
+    catalog: Catalog, clock: Clock, method: str
+) -> None:
+    token, session = _protected(catalog, method)
+    catalog.presence(session, visible=False, tab="t")
+    clock.now += LOCK_AFTER + 50
+    assert catalog.presence(session, visible=True, tab="t") is False
+    _unlock(catalog, session, method)
+
+    clock.now += 30
+
+    assert catalog.presence(session, visible=True, tab="t", active=True) is True
+    assert not _resolve(catalog, token).locked
+
+
+@pytest.mark.parametrize("method", ["pin", "passkey"])
+def test_going_away_again_after_an_unlock_still_locks(
+    catalog: Catalog, clock: Clock, method: str
+) -> None:
+    token, session = _protected(catalog, method)
+    catalog.presence(session, visible=False, tab="t")
+    clock.now += LOCK_AFTER + 50
+    _unlock(catalog, session, method)
+    clock.now += 30
+    assert catalog.presence(session, visible=True, tab="t", active=True) is True
+
+    catalog.presence(session, visible=False, tab="t")
+    clock.now += LOCK_AFTER + 20
+
+    assert catalog.presence(session, visible=True, tab="t") is False
+    assert _resolve(catalog, token).locked
+
+
+def test_another_tab_away_since_before_an_unlock_is_timed_from_the_unlock(
+    catalog: Catalog, clock: Clock
+) -> None:
+    token, session = _protected(catalog, "pin")
+    catalog.presence(session, visible=False, tab="b")
+    catalog.presence(session, visible=False, tab="a")
+    clock.now += LOCK_AFTER + 50
+    _unlock(catalog, session, "pin")
+
+    clock.now += 30
+    assert catalog.presence(session, visible=True, tab="a", active=True) is True
+    assert catalog.presence(session, visible=True, tab="b", active=True) is True
+    assert not _resolve(catalog, token).locked
+
+    catalog.presence(session, visible=False, tab="b")
+    _unlock(catalog, session, "pin")
+    for _ in range(LOCK_AFTER // 60):
+        clock.now += 60
+        assert catalog.presence(session, visible=True, tab="a", active=True) is True
+    assert catalog.presence(session, visible=True, tab="b") is False
+    assert _resolve(catalog, token).locked

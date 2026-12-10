@@ -22,9 +22,9 @@ const {port1,port2}=new MessageChannel();
 core.receive({type:'attach',source:1,epoch:'e',timeKind:'render',rate,port:port1,
   frameEpoch:'f',sourceEpoch:'s',tailUs:100000,atUs:0});
 let sequence=0;
-for(let first=0;first<85*width;first+=128){
+for(let first=0;first<87*width;first+=128){
   const pcm=Int16Array.from({length:128},(_,i)=>
-    first+i>=59*width && first+i<60*width ? -8192:0);
+    first+i>=59*width && first+i<62*width ? Math.round(8192*Math.sin(2*Math.PI*440*(first+i)/rate)):0);
   port1.onmessage({data:{type:'render-batch',protocolVersion:4,sequence:++sequence,
     pcm,samples:128,filled:1,frames:Float64Array.of(origin+first),
     lengths:Uint32Array.of(128),present:Uint8Array.of(1),frameEpoch:'f',sourceEpoch:'s'}});
@@ -55,6 +55,6 @@ def test_quiet_endpoint_uses_the_first_complete_sample_window(rate: int, origin:
     if rate == 48000:
         assert onset["nativeUs"] == 3029333.3333333335, observed
     assert endpoint["edge"] == "endpoint", observed
-    assert endpoint["sample"] == 84 * observed["width"], observed
+    assert endpoint["sample"] == 86 * observed["width"], observed
     if rate == 48000:
-        assert endpoint["nativeUs"] == 4229333.333333333, observed
+        assert endpoint["nativeUs"] == 4329333.333333334, observed

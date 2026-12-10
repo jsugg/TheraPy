@@ -106,7 +106,11 @@ from therapy.voice.workers.dispatch_state import (
     WakeIntake,
     WorkerIndex,
 )
-from therapy.voice.workers.finalization import FinalizerHome, SessionClosings
+from therapy.voice.workers.finalization import (
+    FinalizerHome,
+    MemberFinalizer,
+    SessionClosings,
+)
 from therapy.voice.workers.protocol import (
     CATALOGUE,
     MAX_RECOVERY_EPOCHS,
@@ -117,6 +121,8 @@ from therapy.voice.workers.protocol import (
 from therapy.voice.workers.recovery import (
     SWEEP_EVERY_S,
     EligiblePublications,
+    MemberOwesWork,
+    MemberReleaseClaims,
     ObserveWork,
     OwedWorkSweep,
     OwesWork,
@@ -303,11 +309,16 @@ class WorkerDispatcher:
         sweep_every_s: float | None = None,
         eligible_publications: EligiblePublications | None = None,
         observe_work: ObserveWork | None = None,
+        member_release_claims: MemberReleaseClaims | None = None,
+        member_owes_work: MemberOwesWork | None = None,
+        member_finalizer: MemberFinalizer | None = None,
     ) -> None:
         """`attach_within_s` bounds R24's retries; past the pool's supervisor if None.
         `sweep_every_s` is the recovery sweep's cadence; `SWEEP_EVERY_S` if None, and
         the bound of the publication sweep's, which reads `eligible_publications`
-        (C3 R4 §1); main finds no answer itself without it."""
+        (C3 R4 §1); main finds no answer itself without it. The `member_*` callbacks
+        reach an invited account's own store; without them its work stays there for
+        that account's next boot catch-up, and the owner's store is never asked."""
         self._worker_count = worker_count
         self._leases = leases
         self._ledger = ledger
@@ -326,6 +337,7 @@ class WorkerDispatcher:
             home=finalizer,
             workers=self,
             report=self._report,
+            member_home=member_finalizer,
         )
         self._arbiter = MainArbiter(
             bounds=attention.arbitration_bounds()
@@ -340,6 +352,8 @@ class WorkerDispatcher:
             workers=self,
             changed=self._publish,
             report=self._report,
+            member_release_claims=member_release_claims,
+            member_owes_work=member_owes_work,
         )
         # Main owns unfinished work from this boot and its predecessors.
         self._sweep = OwedWorkSweep(
@@ -681,12 +695,17 @@ class WorkerDispatcher:
             in_flight.answered.exception()
 
     async def add_ice_candidate(
-        self, peer_id: str, candidate: WebRTCIceCandidate
+        self,
+        peer_id: str,
+        candidate: WebRTCIceCandidate,
+        *,
+        account_id: str = DEFAULT_ACCOUNT_ID,
     ) -> bool:
-        """One trickled candidate, to wherever its peer's route leads (§4)."""
+        """One trickled candidate, to wherever its peer's route in the caller's
+        account leads (§4)."""
         if not peer_id:
             raise ValueError("peer_id must not be empty")
-        account = AccountId(DEFAULT_ACCOUNT_ID)
+        account = AccountId(account_id)
         route = self._state.route(account, PcId(peer_id))
         slot = None if route is None else self._state.slot(route.slot)
         worker = None if route is None else self._workers.get(route.worker)
@@ -739,15 +758,16 @@ class WorkerDispatcher:
         pending_turn_ids: tuple[str, ...] = (),
         wait_for_departure: bool = True,
         page: PageRef | None = None,
+        account_id: str = DEFAULT_ACCOUNT_ID,
     ) -> bool:
         """End the caller's peer, or every conversation of the page that left (§5.2).
 
         A plain hang-up names its peer, and `page` is its cross-check: a page cannot
-        end a peer another page offered. A departure is never waited for: nobody who
-        asks here can see one.
+        end a peer another page offered. Only the caller's account's routes are
+        read. A departure is never waited for: nobody who asks here can see one.
         """
         del wait_for_departure
-        account = AccountId(DEFAULT_ACCOUNT_ID)
+        account = AccountId(account_id)
         if owner_left:
             return await self._owner_left(account, peer_id, pending_turn_ids, page)
         route = None if not peer_id else self._state.route(account, PcId(peer_id))
@@ -780,6 +800,25 @@ class WorkerDispatcher:
             return False
         self._publish()
         return True
+
+    def disconnect_account(self, account_id: str) -> int:
+        """End every conversation and attempt of an account switched off; how many."""
+        self._closings.account_off(AccountId(account_id))
+        ended = 0
+        for slot in self._state.account_slots(AccountId(account_id)):
+            if slot.state in _COMMITTED:
+                self._perform(self._state.retire(slot.id, "disconnect"))
+            elif slot.state in _ATTEMPTS:
+                self._perform(self._state.cancel_attempt(slot.id))
+            else:
+                continue
+            ended += 1
+        self._publish()
+        return ended
+
+    def enable_account(self, account_id: str) -> None:
+        """Resume session closing for an account switched back on."""
+        self._closings.account_on(AccountId(account_id))
 
     async def _owner_left(
         self,
@@ -912,10 +951,17 @@ class WorkerDispatcher:
             departures=sum(lane.departures for lane in lanes),
         )
 
-    def ephemeral_session(self, session_id: str) -> EphemeralSession | None:
+    def ephemeral_session(
+        self, session_id: str, *, account_id: str = DEFAULT_ACCOUNT_ID
+    ) -> EphemeralSession | None:
         """The session-bound table's answer, in place of `live.snapshot` (G3)."""
         bound = self._bound.get(SessionId(session_id))
-        if bound is None or bound.persisted or self._past_grace(bound):
+        if (
+            bound is None
+            or bound.account != account_id
+            or bound.persisted
+            or self._past_grace(bound)
+        ):
             return None
         return EphemeralSession(bound.persona)
 
@@ -2022,6 +2068,7 @@ class WorkerDispatcher:
         self, account: AccountId, landing: Landing, *, age_s: float = 0.0
     ) -> None:
         """Who attends the session decides, and each page that acks is shown it."""
+        landing = replace(landing, account_id=account)
         attending = self._state.attending(account, SessionId(landing.session_id))
         showing = tuple(slot for slot in attending if slot.shows_ack)
         attendance = Attendance(

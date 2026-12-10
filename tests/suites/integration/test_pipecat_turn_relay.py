@@ -283,6 +283,40 @@ def test_turnrelay_unsupported_language_keeps_tag_without_steering_reply(
     assert not _of_type(
         pushed, TTSUpdateSettingsFrame
     )  # no re-voice to unsupported lang
+def test_turnrelay_portuguese_with_spanish_cognates_keeps_the_portuguese_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Field defect 2026-12-10: this Portuguese sentence switched the reply to
+    # Spanish ("— switched to Spanish —", answered in Spanish).
+    reply_language = ReplyLanguage(initial="pt", established=True)
+    relay = TurnRelay(ReplyModality(), reply_language)
+    relay.note_language("pt")
+    pushed = _capture(monkeypatch, relay)
+    asyncio.run(
+        relay.process_frame(
+            _transcription(
+                "Não, acho que vai-- ela vai instalar daqui a pouco, já, já.", Language.PT
+            ),
+            DOWN,
+        )
+    )
+    assert reply_language.language == "pt"
+    assert not _of_type(pushed, TTSUpdateSettingsFrame)
+    assert language_switch_note("es") not in _system_notes(pushed)
+
+    pushed.clear()
+    asyncio.run(
+        relay.process_frame(
+            _transcription("Che, la verdad que no sé qué hacer con esto.", Language.ES), DOWN
+        )
+    )
+    assert reply_language.language == "es"
+    assert language_switch_note("es") in _system_notes(pushed)
+    revoices = _of_type(pushed, TTSUpdateSettingsFrame)
+    assert revoices
+    assert _voice(revoices[0]) == persona_for(None).voices["es"]
+
+
 def test_turnrelay_pinned_reply_language_emits_pin_note(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -8,7 +8,9 @@ browser, PKCE, nonce, audience, issuer, signature, expiry) is exercised.
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 from typing import cast
 from urllib.parse import parse_qs, urlsplit
@@ -25,6 +27,7 @@ from therapy.accounts import oidc
 from therapy.accounts.catalog import Catalog, catalog_for
 from therapy.accounts.middleware import SESSION_COOKIE
 from therapy.accounts.routes import router as accounts_router
+from therapy.accounts.unlock import PasswordHash
 from therapy.memory import MemoryStore
 from therapy.server import app as app_mod
 
@@ -69,6 +72,8 @@ def _sign_in(
     invite: str | None = None,
     return_to: str | None = None,
     callback_browser: httpx.Client | None = None,
+    email: str | None = None,
+    email_verified: bool = True,
 ) -> httpx.Response:
     params = {
         key: value
@@ -78,7 +83,10 @@ def _sign_in(
     started = browser.post("/api/auth/google/start", data=params)
     assert started.status_code == 302, started.text
     back = provider.authorize(
-        started.headers["location"], subject=subject, email=f"{subject}@x.test"
+        started.headers["location"],
+        subject=subject,
+        email=email or f"{subject}@x.test",
+        email_verified=email_verified,
     )
     return (callback_browser or browser).get(back)
 
@@ -155,6 +163,85 @@ def test_an_uninvited_identity_is_turned_away(
         or SESSION_COOKIE not in landed.headers["set-cookie"]
     )
     assert browser.get("/api/auth/me").status_code == 401
+
+
+def _password_member(catalog: Catalog, email: str = "alice@example.com") -> str:
+    invite, _ = catalog.create_invitation(ttl_seconds=3600)
+    return catalog.register_with_password(
+        email, PasswordHash(b"salt", b"digest", 2, 1, 1), invitation=invite
+    )
+
+
+def _google_methods(catalog: Catalog) -> list[tuple[str, str]]:
+    with closing(sqlite3.connect(catalog.path)) as connection:
+        return connection.execute(
+            "SELECT account_id, provider_subject FROM sign_in_methods"
+        ).fetchall()
+
+
+@pytest.mark.parametrize("google_email", ["alice@example.com", "Alice@Example.com"])
+def test_google_with_a_password_members_verified_email_opens_their_account(
+    provider: FakeIdentityProvider, catalog: Catalog, google_email: str
+) -> None:
+    account = _password_member(catalog)
+    root = catalog.account_root(account)
+    assert root is not None
+    session = MemoryStore(root).create_session()
+    browser = _browser()
+
+    landed = _sign_in(browser, provider, subject="g-alice", email=google_email)
+
+    assert landed.status_code == 302, landed.text
+    assert landed.headers["location"] == "/"
+    assert browser.get("/api/auth/me").json()["account_id"] == account
+    [listed] = browser.get("/api/sessions").json()["sessions"]
+    assert listed["id"] == session
+    assert _google_methods(catalog) == [(account, "g-alice")]
+
+
+def test_google_with_an_unverified_email_never_opens_a_password_account(
+    provider: FakeIdentityProvider, catalog: Catalog
+) -> None:
+    _password_member(catalog)
+    browser = _browser()
+
+    landed = _sign_in(
+        browser,
+        provider,
+        subject="g-alice",
+        email="alice@example.com",
+        email_verified=False,
+    )
+
+    assert _fragment(landed) == {"error": "not_invited"}
+    assert browser.get("/api/auth/me").status_code == 401
+    assert _google_methods(catalog) == []
+
+
+@pytest.mark.parametrize("switch_off", ["disable_account", "suspend_account"])
+def test_google_never_opens_a_switched_off_password_account(
+    provider: FakeIdentityProvider, catalog: Catalog, switch_off: str
+) -> None:
+    account = _password_member(catalog)
+    getattr(catalog, switch_off)(account)
+    browser = _browser()
+
+    landed = _sign_in(browser, provider, subject="g-alice", email="alice@example.com")
+
+    assert _fragment(landed) == {"error": "account_disabled"}
+    assert browser.get("/api/auth/me").status_code == 401
+    assert _google_methods(catalog) == []
+
+
+def test_a_verified_email_nobody_registered_is_still_turned_away(
+    provider: FakeIdentityProvider, catalog: Catalog
+) -> None:
+    _password_member(catalog)
+
+    landed = _sign_in(_browser(), provider, subject="g-bob", email="bob@example.com")
+
+    assert _fragment(landed) == {"error": "not_invited"}
+    assert _google_methods(catalog) == []
 
 
 def test_a_revoked_invitation_is_turned_away(
@@ -344,6 +431,41 @@ def test_the_owner_switches_a_member_off_everywhere_at_once(
     refused = owner.post(f"/api/auth/accounts/{owner_row['id']}/disable")
     assert refused.status_code == 409
     assert owner.post("/api/auth/accounts/acct_unknown/disable").status_code == 404
+
+
+def test_the_owner_switches_a_disabled_member_back_on(
+    provider: FakeIdentityProvider, catalog: Catalog
+) -> None:
+    owner_invite, _ = catalog.create_invitation(ttl_seconds=3600, owner=True)
+    owner = _browser()
+    _sign_in(owner, provider, subject="owner", invite=owner_invite)
+    member_invite, _ = catalog.create_invitation(ttl_seconds=3600)
+    _sign_in(_browser(), provider, subject="friend", invite=member_invite)
+    [member] = [
+        row
+        for row in owner.get("/api/auth/accounts").json()["accounts"]
+        if not row["owner"]
+    ]
+    assert owner.post(f"/api/auth/accounts/{member['id']}/disable").status_code == 200
+
+    enabled = owner.post(f"/api/auth/accounts/{member['id']}/enable")
+
+    assert enabled.status_code == 200, enabled.text
+    assert enabled.json() == {"enabled": member["id"]}
+    [listed] = [
+        row
+        for row in owner.get("/api/auth/accounts").json()["accounts"]
+        if row["id"] == member["id"]
+    ]
+    assert listed["disabled"] is False
+    phone = _browser()
+    _sign_in(phone, provider, subject="friend")
+    assert phone.get("/api/sessions").status_code == 200
+    assert owner.post("/api/auth/accounts/acct_unknown/enable").status_code == 404
+    assert catalog.suspend_account(member["id"])
+    pending = owner.post(f"/api/auth/accounts/{member['id']}/enable")
+    assert pending.status_code == 409
+    assert pending.json() == {"detail": "erase_pending"}
 
 
 def test_an_invitation_never_travels_in_a_url(

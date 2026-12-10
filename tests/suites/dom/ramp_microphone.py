@@ -3,7 +3,10 @@
 The microphone is a 16 kHz WebAudio source playing index ramps
 (-(base + 1), -(base + 2), ...), which survive capture exactly, so every turn's
 wire PCM says which samples it kept. Each request for the microphone gets its
-own track, as a device would. A ledger records the capture worker's commands
+own track, as a device would. In speech-band mode (`speak_in_band`) each index
+keeps its magnitude and takes the sign of a 500 Hz square carrier, so the
+hands-free detector's 180 Hz high-pass hears voice while every sample still
+names its index (`decode_speech_band`). A ledger records the capture worker's commands
 and messages and the clones `app.js` makes. The worker route adds a busy loop
 on a test-only message, so a test can stall the shipped worker's thread.
 """
@@ -25,8 +28,12 @@ RATE: Final = 16_000
 MARGIN_SAMPLES: Final = 1_600
 FRAME_SAMPLES: Final = 160
 
+#: Speech-band mode flips the ramp's sign every this many indices: a 500 Hz carrier at 16 kHz.
+SPEECH_BAND_HALF_PERIOD: Final = 16
+
 RAMP_MICROPHONE: Final = """(() => {
   const RATE = 16000;
+  const SPEECH_BAND_HALF_PERIOD = SPEECH_BAND_HALF_PERIOD_VALUE;
   const context = new AudioContext({ sampleRate: RATE });
   const destination = context.createMediaStreamDestination();
   // Keeps the destination producing frames between ramps, as a device does.
@@ -36,7 +43,10 @@ RAMP_MICROPHONE: Final = """(() => {
   keepAlive.connect(silent).connect(destination);
   keepAlive.start();
   const nativeClone = MediaStreamTrack.prototype.clone;
-  const mic = { context, destination, requests: 0 };
+  const mic = { context, destination, requests: 0, speechBand: false };
+  // The float for ramp index k that the capture quantizer (x * 0x8000 or x * 0x7fff) maps back to it.
+  mic.sample = (k) => !mic.speechBand ? -k / 32768
+    : Math.floor(k / SPEECH_BAND_HALF_PERIOD) % 2 ? (k + 0.5) / 32767 : -k / 32768;
   window.__rampMic = mic;
   navigator.mediaDevices.getUserMedia = async () => {
     mic.requests += 1;
@@ -47,7 +57,7 @@ RAMP_MICROPHONE: Final = """(() => {
   mic.play = (samples, base) => context.resume().then(() => new Promise((resolve) => {
     const buffer = context.createBuffer(1, samples, RATE);
     const data = buffer.getChannelData(0);
-    for (let i = 0; i < samples; i += 1) data[i] = -(base + 1 + i) / 32768;
+    for (let i = 0; i < samples; i += 1) data[i] = mic.speechBand ? mic.sample(base + 1 + i) : -(base + 1 + i) / 32768;
     const source = context.createBufferSource();
     source.buffer = buffer;
     source.connect(destination);
@@ -116,7 +126,7 @@ RAMP_MICROPHONE: Final = """(() => {
   window.addEventListener("therapy:capture-run", (event) => {
     window.__captureRuns.push(event.detail);
   });
-})();"""
+})();""".replace("SPEECH_BAND_HALF_PERIOD_VALUE", str(SPEECH_BAND_HALF_PERIOD))
 
 
 #: After RAMP_MICROPHONE: the ramp also plays inside each 16 kHz context the page opens on a
@@ -159,7 +169,7 @@ RAMP_IN_THE_CAPTURE_CONTEXT: Final = """(() => {
     const {context} = input;
     const buffer = context.createBuffer(1, samples, RATE);
     const data = buffer.getChannelData(0);
-    for (let i = 0; i < samples; i += 1) data[i] = -(base + 1 + i) / 32768;
+    for (let i = 0; i < samples; i += 1) data[i] = mic.speechBand ? mic.sample(base + 1 + i) : -(base + 1 + i) / 32768;
     const source = context.createBufferSource();
     source.buffer = buffer;
     source.connect(input.node);
@@ -220,6 +230,21 @@ def open_ramp_microphone(app: AppHarness, kind: str = "mstp", *, in_capture_cont
     if in_capture_context:
         app.page.add_init_script(RAMP_IN_THE_CAPTURE_CONTEXT)
     app.reopen()
+
+
+def speak_in_band(app: AppHarness) -> None:
+    """Later ramps play in speech-band mode, which a hands-free onset needs."""
+    app.page.evaluate("() => { window.__rampMic.speechBand = true; }")
+
+
+def speech_band_sample(index: int) -> int:
+    return index if (index // SPEECH_BAND_HALF_PERIOD) % 2 else -index
+
+
+def decode_speech_band(samples: list[int]) -> list[int]:
+    """Speech-band PCM as the plain ramp it encodes; a sample off its carrier decodes positive,
+    which is never a ramp sample."""
+    return [-abs(sample) if sample == speech_band_sample(abs(sample)) else abs(sample) for sample in samples]
 
 
 def go_live(app: AppHarness, kind: str = "mstp") -> None:

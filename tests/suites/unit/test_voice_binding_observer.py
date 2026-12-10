@@ -452,6 +452,7 @@ def test_guest_main_sets_inference_process_flag_before_the_guest_can_import_mode
         == 0
     )
     assert seen == [("fake-token", "1")]
+    assert "THERAPY_INFERENCE_PROCESS" not in os.environ
 
 
 def test_readable_but_unsafe_guest_lineage_is_rejected_before_any_model_import(

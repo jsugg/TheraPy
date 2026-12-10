@@ -28,11 +28,12 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import count
+from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
 from therapy import write_fence
 from therapy.accounts.catalog import catalog_for
-from therapy.accounts.scope import auth_required
+from therapy.accounts.scope import auth_required, voice_data_dir
 from therapy.inference.protocol import ProtocolError
 from therapy.memory.store import place_fenced_voice_work
 from therapy.observability.logging import emit_event
@@ -54,6 +55,7 @@ from therapy.voice.contracts import (
     WebRTCIceCandidate,
     WebRTCOffer,
 )
+from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 from therapy.voice.lifecycle_seams import (
     SEAM_DEADLINES_S,
     Attempt,
@@ -106,6 +108,7 @@ _FOREGROUND_SEAMS: Final = frozenset({"floor", "turn"})
 
 type _Header = Mapping[str, object]
 type GatewayFactory = Callable[[PromotionAuthority], Awaitable["PipecatVoiceGateway"]]
+type AccountStores = Callable[[Path], Awaitable[tuple["MemoryStore", "UserModel"]]]
 
 
 async def _pipecat_gateway(authority: PromotionAuthority) -> PipecatVoiceGateway:
@@ -118,14 +121,16 @@ async def _pipecat_gateway(authority: PromotionAuthority) -> PipecatVoiceGateway
     )
 
 
-async def _pipeline_stores() -> tuple[MemoryStore, UserModel]:
+async def _pipeline_stores(
+    data_dir: Path | None = None,
+) -> tuple[MemoryStore, UserModel]:
     """What this process's pipelines write through: a `finalize_start` writes there too.
 
     Both open the database on first use, so off the loop.
     """
     from therapy.integrations.pipecat import pipeline
 
-    return await asyncio.to_thread(pipeline.finalizer_stores)
+    return await asyncio.to_thread(pipeline.finalizer_stores, data_dir)
 
 
 def _body(header: _Header) -> Mapping[str, object]:
@@ -236,10 +241,14 @@ class WorkerHost:
         *,
         gateway: GatewayFactory = _pipecat_gateway,
         stores: FinalizerStores = _pipeline_stores,
+        data_dir_of: Callable[[str], Path | None] = voice_data_dir,
+        account_stores: AccountStores = _pipeline_stores,
     ) -> None:
         self._executor = executor
         self._gateway_factory = gateway
         self._stores = stores
+        self._data_dir_of = data_dir_of
+        self._account_stores_at = account_stores
         self._gateway: PipecatVoiceGateway | None = None
         self._gateway_built = asyncio.Lock()
         self._slots: dict[str, _Slot] = {}
@@ -666,8 +675,14 @@ class WorkerHost:
         try:
             gateway = await self._the_gateway()
             session_id = cast(str, slot.session_id)
+            data_dir = await self._data_dir(slot.account)
+            recover = (
+                gateway.recover
+                if data_dir is None
+                else partial(gateway.recover, data_dir=data_dir)
+            )
             with place_fenced_voice_work(session_id, epochs):
-                await gateway.recover(cast(str, slot.pc_id), session_id, slot.account)
+                await recover(cast(str, slot.pc_id), session_id, slot.account)
         except Exception as exc:
             self._report_failure("recover", exc)
             self._conversation_over(slot)
@@ -736,16 +751,39 @@ class WorkerHost:
         body = _body(header)
         session_id = cast(str, body["session_id"])
         account, slot_id = cast(str, header["account_id"]), cast(str, body["slot"])
+        stores = self._stores
+        if account != DEFAULT_ACCOUNT_ID:
+            stores = partial(self._account_stores, account)
         # Its model calls are asked for as that slot's, which main keeps them under.
         with foreground.arbitrating(self._mirror.for_slot(SlotRef(slot_id, account))):
             finalizer.finalize_on_mains_word(
                 session_id,
                 lease_g=cast(int, body["lease_g"]),
-                stores=self._stores,
+                stores=stores,
                 test_mode=os.environ.get("THERAPY_TEST_MODE") == "1",
                 done=partial(self._finalize_done, account, slot_id, session_id),
             )
         return Admission(reply=Reply("accepted", {"slot": slot_id}))
+
+    async def _account_stores(self, account: str) -> tuple[MemoryStore, UserModel]:
+        """An invited account's stores, never the owner's."""
+        return await self._account_stores_at(await self._member_root(account))
+
+    async def _data_dir(self, account: str) -> Path | None:
+        """The account's own data root; None is the owner's."""
+        if account == DEFAULT_ACCOUNT_ID:
+            return None
+        return await self._member_root(account)
+
+    async def _member_root(self, account: str) -> Path:
+        """An invited account's root; one this process cannot place is refused."""
+        try:
+            root = await asyncio.to_thread(self._data_dir_of, account)
+        except KeyError:
+            root = None
+        if root is None:
+            raise VoiceUnavailable("the slot's account has no data root here")
+        return root
 
     def _finalize_revoke(self, header: _Header) -> Admission:
         """R6: a commit took the session; whoever else ran it stops here."""
@@ -1081,6 +1119,7 @@ class WorkerHost:
         client_id, sequence = page["client_id"], page["seq"]
         slot.client_id = cast("str | None", client_id)
         slot.sign_in = cast("str | None", target.get("sign_in"))
+        data_dir = await self._data_dir(slot.account)
         gateway = await self._the_gateway()
         answer = await gateway.negotiate(
             WebRTCOffer(sdp=cast(str, offer["sdp"]), type="offer"),
@@ -1095,6 +1134,7 @@ class WorkerHost:
                 account_id=slot.account,
                 sign_in=slot.sign_in,
                 crisis_country=cast("str | None", target.get("crisis_country")),
+                data_dir=data_dir,
             ),
             None
             if client_id is None or sequence is None

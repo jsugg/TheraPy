@@ -12,6 +12,7 @@ from tests.suites.integration.test_offer_api import FakeVoiceGateway
 from tests.suites.integration.test_offer_api import gateway_client as gateway_client
 from tests.utils.type_contracts import HttpTestClient
 from therapy.dialogue.responder import Message, system_text
+from therapy.dialogue.styles import ConversationStyle
 from therapy.knowledge.context import TurnContext
 from therapy.server import app as server
 from therapy.voice.contracts import VoiceWarming
@@ -31,9 +32,9 @@ def crisis_prompts(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     class Recorder:
         async def respond(
             self, text: str, context: TurnContext, *, history: list[Message],
-            language: str, persona: str | None = None,
+            language: str, persona: str | None = None, style: ConversationStyle = "standard",
         ) -> str:
-            prompts.append(system_text(context, persona, language=language))
+            prompts.append(system_text(context, persona, language=language, style=style))
             return "I am here with you."
 
     monkeypatch.setattr(server._text_turn_service(), "responder", Recorder())  # pyright: ignore[reportPrivateUsage]

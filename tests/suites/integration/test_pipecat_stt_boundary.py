@@ -35,7 +35,7 @@ def test_run_stt_buffers_a_rejected_fragments_audio_for_recovery(
     monkeypatch.setattr(MultilingualWhisperSTTService, "_load", fake_load)
     buffer = UserTurnBuffer()
     service = MultilingualWhisperSTTService(turn_buffer=buffer)
-    audio = np.full(1_600, 40, dtype=np.int16).tobytes()
+    audio = np.full(1_600, 400, dtype=np.int16).tobytes()
 
     async def collect() -> list[TranscriptionFrame]:
         return [frame async for frame in service.run_stt(audio)]

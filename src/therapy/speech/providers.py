@@ -1,0 +1,388 @@
+"""Speech providers behind one adapter: local Kokoro by default, or ElevenLabs.
+
+`THERAPY_TTS` selects the provider (`kokoro`, the default, or `elevenlabs`).
+Every provider returns 24 kHz mono 16-bit signed little-endian PCM, so the live
+voice consumes any of them the same way.
+
+ElevenLabs is an overlay on Kokoro, never a replacement: the live voice keeps
+Kokoro loaded and speaks a sentence through it whenever ElevenLabs fails before
+any audio arrived. A failed provider then rests for `ELEVENLABS_COOLDOWN_S` so
+every later sentence goes straight to Kokoro instead of waiting on the same
+failure. Selecting `elevenlabs` with no usable API key refuses to start.
+
+The API key is sent in the `xi-api-key` header and nowhere else: failures carry
+only an HTTP status or an exception class name, and are raised outside the
+`except` block so no httpx request (and its headers) hangs off them.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from collections.abc import AsyncGenerator, Callable, Mapping
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, Protocol
+
+import httpx
+import numpy as np
+from numpy.typing import NDArray
+
+from therapy.dialogue.persona import persona_for
+from therapy.speech import tts
+
+if TYPE_CHECKING:
+    import ssl
+
+PCM_SAMPLE_RATE: Final = tts.KOKORO_SAMPLE_RATE
+
+ELEVENLABS_URL: Final = "https://api.elevenlabs.io"
+ELEVENLABS_MODEL: Final = "eleven_flash_v2_5"
+#: Premade voices: Sarah (soft, calm) for Luna and Adam (deep, steady) for Alder.
+ELEVENLABS_VOICES: Final[Mapping[str, str]] = {
+    "luna": "EXAVITQu4vr4xnSDxMaL",
+    "alder": "pNInz6obpgDQGcFmaJgB",
+}
+ELEVENLABS_COOLDOWN_S: Final = 60.0
+_ELEVENLABS_TIMEOUT: Final = httpx.Timeout(20.0, connect=5.0)
+#: Models that refuse `language_code`; the rest are told the turn's language.
+_NO_LANGUAGE_CODE: Final = frozenset(
+    {"eleven_multilingual_v2", "eleven_multilingual_v1", "eleven_monolingual_v1"}
+)
+_VOICE_SETTINGS: Final = {
+    "stability": 0.5,
+    "similarity_boost": 0.75,
+    "style": 0.0,
+    "use_speaker_boost": True,
+}
+
+
+class SpeechProviderError(Exception):
+    """An external provider failed; `reason` is a status or class, never a secret."""
+
+    def __init__(self, provider: str, reason: str, status: int | None = None) -> None:
+        super().__init__(f"{provider} speech failed: {reason}")
+        self.provider = provider
+        self.reason = reason
+        self.status = status
+
+
+class SpeechProvider(Protocol):
+    """Text in, 24 kHz mono int16 little-endian PCM out.
+
+    `language` is the voice's language code (`en-us`, `es`, `pt-br`, or a bare
+    `en`/`es`/`pt`); each provider reads what it needs from it.
+    """
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def sample_rate(self) -> int: ...
+
+    @property
+    def available(self) -> bool:
+        """Whether a request is worth making now (False while resting)."""
+        ...
+
+    def voice_for(self, language: str, persona: str | None = None) -> str: ...
+
+    def synthesize(self, text: str, *, voice: str, language: str) -> bytes: ...
+
+    def synthesize_stream(
+        self, text: str, *, voice: str, language: str
+    ) -> AsyncGenerator[bytes, None]: ...
+
+    async def aclose(self) -> None: ...
+
+
+def _primary_language(language: str) -> str:
+    return language.split("-", 1)[0].strip().lower()
+
+
+class _BatchSynthesizer(Protocol):
+    def bind(self, voice: str, /) -> object: ...
+
+    def prepare(self, voice: object, text: str, language: str, /) -> list[object]: ...
+
+    def synthesize(self, batch: object, /) -> tuple[NDArray[np.float32], int]: ...
+
+
+def _load_kokoro() -> _BatchSynthesizer:
+    from therapy.integrations.pipecat.pipeline import load_tts_synthesizer
+
+    return load_tts_synthesizer()
+
+
+class KokoroProvider:
+    """The local Kokoro voices, loaded on first synthesis."""
+
+    def __init__(self, load: Callable[[], _BatchSynthesizer] = _load_kokoro) -> None:
+        self._load = load
+        self._synthesizer: _BatchSynthesizer | None = None
+
+    @property
+    def name(self) -> str:
+        return "kokoro"
+
+    @property
+    def sample_rate(self) -> int:
+        return PCM_SAMPLE_RATE
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    def voice_for(self, language: str, persona: str | None = None) -> str:
+        return tts.voice_for(_primary_language(language), persona)
+
+    def _batches(self, text: str, voice: str, language: str) -> list[object]:
+        if self._synthesizer is None:
+            self._synthesizer = self._load()
+        return self._synthesizer.prepare(self._synthesizer.bind(voice), text, language)
+
+    def _pcm(self, batch: object) -> bytes:
+        assert self._synthesizer is not None
+        samples, rate = self._synthesizer.synthesize(batch)
+        if rate != PCM_SAMPLE_RATE:
+            raise ValueError(f"Kokoro produced {rate} Hz audio")
+        return (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+
+    def synthesize(self, text: str, *, voice: str, language: str) -> bytes:
+        return b"".join(
+            self._pcm(batch) for batch in self._batches(text, voice, language)
+        )
+
+    async def synthesize_stream(
+        self, text: str, *, voice: str, language: str
+    ) -> AsyncGenerator[bytes, None]:
+        batches = await asyncio.to_thread(self._batches, text, voice, language)
+        for batch in batches:
+            yield await asyncio.to_thread(self._pcm, batch)
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _WholeSamples:
+    """Re-chunk a byte stream so every chunk holds whole int16 samples."""
+
+    def __init__(self) -> None:
+        self._carry = b""
+
+    def feed(self, chunk: bytes) -> bytes:
+        data = self._carry + chunk
+        whole = len(data) - len(data) % 2
+        self._carry = data[whole:]
+        return data[:whole]
+
+
+class ElevenLabsProvider:
+    """ElevenLabs streaming text-to-speech as raw 24 kHz PCM."""
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        model: str = ELEVENLABS_MODEL,
+        voices: Mapping[str, str] = ELEVENLABS_VOICES,
+        base_url: str = ELEVENLABS_URL,
+        transport: httpx.AsyncBaseTransport | None = None,
+        sync_transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self._api_key = api_key
+        self._model = model
+        self._voices = dict(voices)
+        self._base_url = base_url
+        self._transport = transport
+        self._sync_transport = sync_transport
+        self._client: httpx.AsyncClient | None = None
+        self._resting_until = 0.0
+
+    def __repr__(self) -> str:
+        return f"ElevenLabsProvider(model={self._model!r})"
+
+    @property
+    def name(self) -> str:
+        return "elevenlabs"
+
+    @property
+    def sample_rate(self) -> int:
+        return PCM_SAMPLE_RATE
+
+    @property
+    def available(self) -> bool:
+        return time.monotonic() >= self._resting_until
+
+    def voice_for(self, language: str, persona: str | None = None) -> str:
+        """The persona's voice for this language, else its voice for every one."""
+        resolved = persona_for(persona).id
+        return (
+            self._voices.get(f"{resolved}_{_primary_language(language)}")
+            or self._voices.get(resolved)
+            or ELEVENLABS_VOICES[resolved]
+        )
+
+    def _body(self, text: str, language: str) -> dict[str, object]:
+        body: dict[str, object] = {
+            "text": text,
+            "model_id": self._model,
+            "voice_settings": _VOICE_SETTINGS,
+        }
+        if self._model not in _NO_LANGUAGE_CODE:
+            body["language_code"] = _primary_language(language)
+        return body
+
+    def _stream_args(self, voice: str) -> tuple[str, dict[str, str], dict[str, str]]:
+        return (
+            f"/v1/text-to-speech/{voice}/stream",
+            {"output_format": f"pcm_{PCM_SAMPLE_RATE}"},
+            {"xi-api-key": self._api_key},
+        )
+
+    def _verify(self) -> ssl.SSLContext | bool:
+        if self._transport is None and self._sync_transport is None:
+            return _tls()
+        return True
+
+    def _failed(self, reason: str, status: int | None = None) -> SpeechProviderError:
+        self._resting_until = time.monotonic() + ELEVENLABS_COOLDOWN_S
+        return SpeechProviderError(self.name, reason, status)
+
+    def _refusal(self, response: httpx.Response) -> SpeechProviderError | None:
+        if response.is_success:
+            return None
+        return self._failed(f"HTTP {response.status_code}", response.status_code)
+
+    async def synthesize_stream(
+        self, text: str, *, voice: str, language: str
+    ) -> AsyncGenerator[bytes, None]:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                base_url=self._base_url,
+                timeout=_ELEVENLABS_TIMEOUT,
+                verify=self._verify(),
+                transport=self._transport,
+            )
+        failure: SpeechProviderError | None = None
+        samples = _WholeSamples()
+        url, params, headers = self._stream_args(voice)
+        try:
+            async with self._client.stream(
+                "POST",
+                url,
+                params=params,
+                headers=headers,
+                json=self._body(text, language),
+            ) as response:
+                failure = self._refusal(response)
+                if failure is None:
+                    async for chunk in response.aiter_bytes():
+                        if pcm := samples.feed(chunk):
+                            yield pcm
+        except httpx.HTTPError as exc:
+            failure = self._failed(type(exc).__name__)
+        if failure is not None:
+            raise failure
+
+    def synthesize(self, text: str, *, voice: str, language: str) -> bytes:
+        failure: SpeechProviderError | None = None
+        samples = _WholeSamples()
+        pcm = b""
+        url, params, headers = self._stream_args(voice)
+        try:
+            with (
+                httpx.Client(
+                    base_url=self._base_url,
+                    timeout=_ELEVENLABS_TIMEOUT,
+                    verify=self._verify(),
+                    transport=self._sync_transport,
+                ) as client,
+                client.stream(
+                    "POST",
+                    url,
+                    params=params,
+                    headers=headers,
+                    json=self._body(text, language),
+                ) as response,
+            ):
+                failure = self._refusal(response)
+                if failure is None:
+                    pcm = b"".join(
+                        samples.feed(chunk) for chunk in response.iter_bytes()
+                    )
+        except httpx.HTTPError as exc:
+            failure = self._failed(type(exc).__name__)
+        if failure is not None:
+            raise failure
+        return pcm
+
+    async def aclose(self) -> None:
+        client, self._client = self._client, None
+        if client is not None:
+            await client.aclose()
+
+
+def _tls() -> ssl.SSLContext:
+    from therapy.observability.telemetry import outbound_tls_context
+
+    return outbound_tls_context()
+
+
+def _elevenlabs_key(environ: Mapping[str, str]) -> str:
+    key_file = environ.get("THERAPY_ELEVENLABS_API_KEY_FILE", "").strip()
+    if key_file:
+        try:
+            key = Path(key_file).read_text(encoding="utf-8").strip()
+        except OSError:
+            raise ValueError("THERAPY_ELEVENLABS_API_KEY_FILE cannot be read") from None
+        if not key:
+            raise ValueError("THERAPY_ELEVENLABS_API_KEY_FILE is empty")
+        return key
+    key = environ.get("ELEVENLABS_API_KEY", "").strip()
+    if not key:
+        raise ValueError(
+            "THERAPY_TTS=elevenlabs needs THERAPY_ELEVENLABS_API_KEY_FILE "
+            "or ELEVENLABS_API_KEY"
+        )
+    return key
+
+
+def _elevenlabs_voices(environ: Mapping[str, str]) -> dict[str, str]:
+    """Voices keyed `luna` (every language) and `luna_pt` (one language)."""
+    keys = [
+        key
+        for persona in ELEVENLABS_VOICES
+        for key in (
+            persona,
+            *(f"{persona}_{language}" for language in tts.VOICE_BY_LANGUAGE),
+        )
+    ]
+    voices = {
+        key: environ.get(f"THERAPY_ELEVENLABS_VOICE_{key.upper()}", "").strip()
+        for key in keys
+    }
+    return {key: voice for key, voice in voices.items() if voice}
+
+
+_PROVIDERS: Final = ("kokoro", "elevenlabs")
+
+
+def provider_from_environment(
+    environ: Mapping[str, str] | None = None,
+) -> SpeechProvider:
+    """The provider `THERAPY_TTS` names; raises ValueError on a bad configuration."""
+    environ = os.environ if environ is None else environ
+    name = environ.get("THERAPY_TTS", "").strip().lower() or "kokoro"
+    if name == "kokoro":
+        return KokoroProvider()
+    if name == "elevenlabs":
+        return ElevenLabsProvider(
+            _elevenlabs_key(environ),
+            model=environ.get("THERAPY_ELEVENLABS_MODEL", "").strip()
+            or ELEVENLABS_MODEL,
+            voices=_elevenlabs_voices(environ),
+        )
+    raise ValueError(
+        f"THERAPY_TTS must be one of {', '.join(_PROVIDERS)}, not {name!r}"
+    )

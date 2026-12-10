@@ -11,6 +11,11 @@ from therapy.memory import MemoryStore
 from therapy.memory.finalizer import reconnect_grace_secs, register_session_finalizer
 
 
+@pytest.fixture
+def test_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+
+
 @pytest.mark.parametrize("raw", ["invalid", "nan", "-1", "31"])
 def test_reconnect_grace_rejects_invalid_environment_values(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, raw: str
@@ -47,12 +52,11 @@ def test_background_finalizer_failure_logs_traceback(
     assert record.exc_info is not None
 
 
+@pytest.mark.usefixtures("test_mode")
 def test_finalize_session_runs_full_background_finalizer(
     data_dir: Path,
     client: HttpTestClient,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     store = MemoryStore(data_dir)
     session_id = store.create_session()
     store.add_turn(session_id, "user", "text", "en", "I felt steady today.")
@@ -92,12 +96,11 @@ def test_finalize_session_rejects_unknown_or_live_session(
         assert response.json() == {"detail": "Session is live — disconnect first"}
 
 
+@pytest.mark.usefixtures("test_mode")
 def test_finalize_discards_draft_without_user_turns(
     data_dir: Path,
     client: HttpTestClient,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     store = MemoryStore(data_dir)
     session_id = store.create_session()
     store.add_turn(session_id, "assistant", "text", "en", "Welcome.")

@@ -919,6 +919,7 @@ def test_marked_launches_still_delegate_to_uvicorn_run(
                 "port": int(os.environ.get("THERAPY_PORT", "8000")),
                 "proxy_headers": False,
                 "access_log": False,
+                "ws_max_size": 64 * 1024,
                 "log_config": None,
             },
         )

@@ -10,7 +10,8 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
-from therapy.accounts.catalog import SignedIn
+from therapy.accounts.catalog import SignedIn, catalog_for
+from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 
 current_account: ContextVar[SignedIn | None] = ContextVar(
     "current_account", default=None
@@ -36,6 +37,21 @@ def current_data_dir() -> Path | None:
     """
     account = current_account.get()
     return None if account is None else account.data_dir
+
+
+def voice_data_dir(account_id: str) -> Path | None:
+    """The data root voice work for ``account_id`` reads and writes; ``None`` is the owner's.
+
+    Voice knows the owner only as ``DEFAULT_ACCOUNT_ID``: any other id that the
+    catalog does not place in a root of its own, or that is disabled or marked
+    for erase, raises ``KeyError``.
+    """
+    if account_id == DEFAULT_ACCOUNT_ID:
+        return None
+    root = catalog_for().active_account_root(account_id)
+    if root is None:
+        raise KeyError(account_id)
+    return root
 
 
 @contextmanager

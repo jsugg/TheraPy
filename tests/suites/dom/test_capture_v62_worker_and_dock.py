@@ -55,6 +55,9 @@ const sendPointer = (type, id, at) => {
 const setFrame = stamp => {for (const callback of pendingFrames.splice(0)) callback(stamp);};
 let stream;
 session.attach(1, new ReadableStream({start(controller) {stream = controller;}}), () => discardedFrames);
+// 440 Hz at -12 dBFS, as PCM16 and as the floats the capture quantizer maps back to it.
+const TONE_PCM = i => Math.round(8192 * Math.sin(2 * Math.PI * 440 * i / 16000));
+const TONE = i => TONE_PCM(i) < 0 ? TONE_PCM(i) / 0x8000 : (TONE_PCM(i) + 0.5) / 0x7fff;
 const read = (first, end, rate = 16000, marker = i => (-i - 1) / 32768, jitterUs = 0) => {
   stream.enqueue(new AudioData({format:'f32-planar', sampleRate:rate, numberOfFrames:end-first,
     numberOfChannels:1, timestamp:Math.round(first*1e6/rate) + jitterUs,
@@ -233,21 +236,24 @@ def test_hands_free_uses_native_onset_and_silence_even_if_reads_overtake_policy(
         static_page,
         """
       document.querySelector('#hands-free').click();
-      read(0,6400,16000,()=>0);read(6400,7200,16000,()=>-0.25);
-      read(7200,28000,16000,()=>0);
+      read(0,6400,16000,()=>0);read(6400,8800,16000,TONE);
+      read(8800,28000,16000,()=>0);
       await wait(() => effects.some(effect => effect.edge === 'endpoint'));
       const before = sent.length;
       setFrame(1800);policy(true);
       await wait(() => effects.some(effect => effect.type === 'sealed'));
       const [proposal] = sent;
+      const said = i => i >= 6400 && i < 8800 ? TONE_PCM(i) : 0;
       return {before, edges:effects.filter(e=>e.type==='detector').map(e=>[e.edge,e.nativeUs]),
-        selected:[proposal.first,proposal.end], voiced:proposal.pcm.filter(s=>s===-8192).length};
+        selected:[proposal.first,proposal.end],
+        voiced:proposal.pcm.length === proposal.end - proposal.first
+          && proposal.pcm.every((s, j) => s === said(proposal.first + j))};
     """,
     ) == {
         "before": 0,
-        "edges": [["onset", 450000], ["endpoint", 1650000]],
-        "selected": [800, 26400],
-        "voiced": 800,
+        "edges": [["onset", 450000], ["endpoint", 1750000]],
+        "selected": [800, 28000],
+        "voiced": True,
     }
 
 
@@ -259,7 +265,7 @@ def test_b4_indexed_onset_cannot_replace_a_pending_manual_press(
         """
       document.querySelector('#hands-free').click();
       sendKey('keydown','Enter',90);
-      read(0,1600,16000,()=>0);read(1600,2400,16000,()=>-0.25);
+      read(0,1600,16000,()=>0);read(1600,4000,16000,TONE);
       await wait(() => effects.some(effect => effect.edge === 'onset'));
       holds.shift()();
       return journaled.filter(e=>['arm','promote'].includes(e.type)).map(e=>[e.type,e.mode]);

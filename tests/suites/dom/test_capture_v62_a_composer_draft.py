@@ -31,8 +31,10 @@ from tests.suites.dom.ledger_diag import (
 from tests.suites.dom.ramp_microphone import (
     RAMP_MICROPHONE,
     RATE,
+    decode_speech_band,
     ledger_reasons,
     observe_ledger_reasons,
+    speak_in_band,
     wire_turns,
 )
 from tests.suites.dom.render_relay import (
@@ -121,7 +123,7 @@ _CLICK_WITH_MARKER = """() => {
     mic.source.stop();
     const marker = mic.context.createBuffer(1, 4_800, 16_000);
     const data = marker.getChannelData(0);
-    for (let i = 0; i < data.length; i += 1) data[i] = -(MARKER_BASE + i + 1) / 32768;
+    for (let i = 0; i < data.length; i += 1) data[i] = mic.sample(MARKER_BASE + i + 1);
     const after = mic.context.createBufferSource();
     after.buffer = marker;
     after.connect(mic.destination);
@@ -159,7 +161,7 @@ _IN_CONTEXT_RAMP = """(() => {
     mic.play = (samples, base) => context.resume().then(() => new Promise((resolve) => {
       const buffer = context.createBuffer(1, samples, context.sampleRate);
       const data = buffer.getChannelData(0);
-      for (let i = 0; i < samples; i += 1) data[i] = -(base + 1 + i) / 32768;
+      for (let i = 0; i < samples; i += 1) data[i] = mic.sample(base + 1 + i);
       const source = context.createBufferSource();
       source.buffer = buffer;
       source.connect(input);
@@ -616,6 +618,7 @@ def test_a_composer_draft_during_a_hands_free_turn_is_cut_there(
     app = hands_free_app
     observe_ledger_reasons(app)
     app.page.locator("#hands-free").click()
+    speak_in_band(app)
     app.page.evaluate("() => { void window.__rampMic.play(16_000, 0); }")
     app.page.wait_for_function(_HELD, timeout=8_000)
     turn_id = _gesture(app)
@@ -629,7 +632,7 @@ def test_a_composer_draft_during_a_hands_free_turn_is_cut_there(
     draft = _one_draft(app)
     through = opened_at - (_RENDER_BATCH if _kind(app) == "worklet" else 0)
     evidence = {
-        **_boundary(cast("list[int]", draft["pcm"]), opened_at, through),
+        **_boundary(decode_speech_band(cast("list[int]", draft["pcm"])), opened_at, through),
         "disposition": draft["disposition"],
         "reason": draft["reason"],
     }
@@ -668,7 +671,7 @@ def test_a_composer_draft_during_a_hands_free_turn_is_cut_there(
     sent = wire_turns(app)
     assert len(sent) == 1, (list(sent), [d["id"] for d in _drafts(app)], ledger_reasons(app))
     [next_pcm] = sent.values()
-    next_ramp = [-sample for sample in next_pcm if sample < 0]
+    next_ramp = [-sample for sample in decode_speech_band(next_pcm) if sample < 0]
     assert next_ramp, "the next turn carried none of what was said"
     assert next_ramp[0] > 16_000, "the next turn reached back into the drafted one"
     assert len(_drafts(app)) == 1

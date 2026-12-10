@@ -47,6 +47,11 @@ def test_real_provider_keeps_notes_out_of_logs_errors_and_spans(
 ) -> None:
     monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
     monkeypatch.setenv("no_proxy", "localhost,127.0.0.1")
+    # Exercise provider logs even if an earlier test initialized the quiet runtime.
+    core = vars(logger)["_core"]
+    monkeypatch.setattr(core, "activation_list", core.activation_list.copy())
+    monkeypatch.setattr(core, "enabled", core.enabled.copy())
+    logger.enable("pipecat")
     caplog.set_level(logging.DEBUG)
     marker = "PRIVATE_TONE_ERROR_37"
     provider = TracerProvider()

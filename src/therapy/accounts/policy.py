@@ -1,10 +1,9 @@
 """Which requests need an account, and which only the owner's.
 
 Every ``/api`` route needs a signed-in account unless it is listed here as
-public. Routes still bound to the owner's data root alone (the voice paths,
-testing hooks, the API docs and account management) answer only the owner
-until a later slice moves them. Downloading, restoring or erasing data, and
-removing an account, also need a sign-in or unlock from the last ten minutes.
+public. Testing hooks, the API docs and account management answer only the
+owner. Downloading, restoring or erasing data, and removing an account, also
+need a sign-in or unlock from the last ten minutes.
 """
 
 from __future__ import annotations
@@ -18,6 +17,7 @@ PUBLIC_ROUTES: Final[tuple[tuple[str, str], ...]] = (
     ("GET", "/health"),
     ("GET", "/ready"),
     ("GET", "/"),
+    ("GET", "/api/version"),
     ("GET", "/api/crisis-resources"),
     ("GET", "/api/push/public-key"),
     ("POST", "/api/telemetry/client"),
@@ -35,17 +35,13 @@ PUBLIC_ROUTES: Final[tuple[tuple[str, str], ...]] = (
 )
 
 OWNER_ROUTES: Final[tuple[tuple[str, str], ...]] = (
-    ("POST", "/api/offer"),
-    ("POST", "/api/voice/candidate"),
-    ("POST", "/api/voice/disconnect"),
-    ("GET", "/api/ice-config"),
-    ("POST", "/api/sessions/{session_id}/voice-retry"),
     ("*", "/api/testing/{rest:path}"),
     ("GET", "/api/auth/invitations"),
     ("POST", "/api/auth/invitations"),
     ("DELETE", "/api/auth/invitations/{invitation_id}"),
     ("GET", "/api/auth/accounts"),
     ("POST", "/api/auth/accounts/{account_id}/disable"),
+    ("POST", "/api/auth/accounts/{account_id}/enable"),
     ("DELETE", "/api/auth/accounts/{account_id}"),
     ("GET", "/openapi.json"),
     ("GET", "/docs"),

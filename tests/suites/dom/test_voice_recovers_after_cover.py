@@ -170,4 +170,6 @@ def test_cover_switches_pending_hands_free_off(app: AppHarness, grant: str) -> N
     }
     hands_free.click()
     page.wait_for_function("""() => !pushToTalk && review.requests === 2
-        && micTrack?.readyState === 'live' && micSenderRoute?.sender?.track === micTrack""")
+        && micTrack?.readyState === 'live' && micTrack.enabled
+        && micSenderRoute?.sender?.track === (captureGraph?.ledger ? null : micTrack)
+        && micInputPolicyReady()""")

@@ -153,7 +153,12 @@ def test_with_accounts_on_every_route_outside_the_account_router_is_in_a_manifes
         ("POST", "/api/sessions/abc/finalize", "account"),
         ("POST", "/api/turn", "account"),
         ("POST", "/api/turn/displayed", "account"),
-        ("POST", "/api/sessions/abc/voice-retry", "owner"),
+        ("POST", "/api/sessions/abc/voice-retry", "account"),
+        ("POST", "/api/offer", "account"),
+        ("POST", "/api/voice/candidate", "account"),
+        ("POST", "/api/voice/disconnect", "account"),
+        ("GET", "/api/ice-config", "account"),
+        ("GET", "/api/auth/invitations", "owner"),
         ("POST", "/api/testing/agent/turn", "owner"),
         ("GET", "/api/data/export", "account"),
         ("DELETE", "/api/data", "account"),
@@ -236,6 +241,18 @@ def test_an_invited_account_cannot_reach_owner_only_routes(
     response = accounts.member.request(method, path)
 
     assert response.status_code == 403, (method, path, response.text)
+    assert response.json() == {"detail": "not_available_for_account"}
+
+
+def test_an_invited_account_cannot_switch_accounts_back_on(
+    accounts: Accounts,
+) -> None:
+    listed = accounts.owner.get("/api/auth/accounts").json()["accounts"]
+    [member] = [row for row in listed if not row["owner"]]
+
+    response = accounts.member.post(f"/api/auth/accounts/{member['id']}/enable")
+
+    assert response.status_code == 403, response.text
     assert response.json() == {"detail": "not_available_for_account"}
 
 

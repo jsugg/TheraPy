@@ -32,6 +32,7 @@ from therapy.memory.lease import SessionStanding
 from therapy.observability.logging import emit_event
 from therapy.observability.model import WorkloadClass
 from therapy.observability.telemetry import run_in_thread
+from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 from therapy.voice.workers.dispatch_state import (
     AccountId,
     Incarnation,
@@ -63,6 +64,10 @@ class FinalizerHome(Protocol):
     def cancel(self, session_id: str) -> bool:
         """Stop this process's finalization of the session, if it has one."""
         ...
+
+
+#: An invited account's `FinalizerHome`, over its own store; blocking.
+type MemberFinalizer = Callable[[AccountId], FinalizerHome]
 
 
 class ClosingWorkers(Protocol):
@@ -111,9 +116,11 @@ class SessionClosings:
         home: FinalizerHome,
         workers: ClosingWorkers,
         report: Callable[[str, Exception], None],
+        member_home: MemberFinalizer | None = None,
     ) -> None:
         self._grace_s = grace_s
         self._home = home
+        self._member_home = member_home
         self._workers = workers
         self._report = report
         self._closings: dict[_Key, _Closing] = {}
@@ -121,6 +128,8 @@ class SessionClosings:
         self._owed: dict[_Key, SlotAddress | None] = {}
         self._reads: set[asyncio.Task[None]] = set()
         self._closed = False
+        #: Accounts switched off: none of their sessions is closed here again.
+        self._off: set[AccountId] = set()
 
     def holds(self, account: AccountId, session: SessionId) -> bool:
         """§6.5's "finalizing": an armed timer or a granted `finalize_start`."""
@@ -162,6 +171,7 @@ class SessionClosings:
 
     def committed(self, account: AccountId, session: SessionId) -> None:
         """T5b: the session is a conversation's again, and its end asks (LD16)."""
+        self._off.discard(account)
         self._home.cancel(session)
         self._owed.pop((account, session), None)
         closing = self._closings.get((account, session))
@@ -218,6 +228,22 @@ class SessionClosings:
                 closing.requester = None
                 self._rearm_unless_held(closing)
 
+    def account_off(self, account: AccountId) -> None:
+        """Drop what is armed or owed for an account switched off, and refuse its asks.
+
+        A closing already under way ends as it would; its account's root refuses it.
+        """
+        self._off.add(account)
+        for key in [key for key in self._owed if key[0] == account]:
+            del self._owed[key]
+        for closing in tuple(self._closings.values()):
+            if closing.account == account and not closing.started:
+                self._forget(closing)
+
+    def account_on(self, account: AccountId) -> None:
+        """Allow session closings again for an account switched back on."""
+        self._off.discard(account)
+
     def close(self) -> None:
         """Shutdown: what is owed stays owed, and the next boot's catch-up finds it."""
         self._closed = True
@@ -242,7 +268,7 @@ class SessionClosings:
     def _ask_unless_held(
         self, account: AccountId, session: SessionId, requester: SlotAddress | None
     ) -> None:
-        if self._closed:
+        if self._closed or account in self._off:
             return
         if self._held_by_another(account, session, requester):
             self._owed[(account, session)] = requester
@@ -253,7 +279,7 @@ class SessionClosings:
         self, account: AccountId, session: SessionId, requester: SlotAddress | None
     ) -> None:
         """Arm a fresh grace, or leave what is running a note that it was not the end."""
-        if self._closed:
+        if self._closed or account in self._off:
             return
         self._owed.pop((account, session), None)
         closing = self._closings.get((account, session))
@@ -304,15 +330,21 @@ class SessionClosings:
         nothing (C1b), unless an ask came during the read: that read may predate it.
         """
         try:
-            standing = await run_in_thread(
-                WorkloadClass.BACKGROUND, self._home.session_standing, closing.session
-            )
+            read = await run_in_thread(WorkloadClass.BACKGROUND, self._standing, closing)
         except Exception as exc:
             # The row still reads open, so the next boot's catch-up finds it.
             self._report("session_standing", exc)
             self._forget(closing)
             return
+        if read is None:
+            # No store of this account here: its next boot's catch-up closes it.
+            self._forget(closing)
+            return
+        home, standing = read
         if self._closings.get((closing.account, closing.session)) is not closing:
+            return
+        if closing.account in self._off:
+            self._forget(closing)
             return
         if (
             self._workers.session_slots(closing.account, closing.session)
@@ -337,10 +369,23 @@ class SessionClosings:
             return
         self._note("started_here", closing)
         try:
-            self._home.start(closing.session, lambda: self._ended_here(closing))
+            home.start(closing.session, lambda: self._ended_here(closing))
         except Exception as exc:
             self._report("finalize_here", exc)
             self._forget(closing)
+
+    def _standing(
+        self, closing: _Closing
+    ) -> tuple[FinalizerHome, SessionStanding] | None:
+        """The closing's own account's home and its row there; never the owner's for
+        anyone else."""
+        if closing.account == DEFAULT_ACCOUNT_ID:
+            home = self._home
+        elif self._member_home is None:
+            return None
+        else:
+            home = self._member_home(closing.account)
+        return home, home.session_standing(closing.session)
 
     def _ended_here(self, closing: _Closing) -> None:
         self._forget(closing)

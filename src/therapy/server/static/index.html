@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0B0F0E">
+  <meta name="therapy-shell-version" content="therapy-shell-v99">
   <title>TheraPy</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -245,12 +246,6 @@
           <h2 data-i18n="memory">Memory</h2>
         </header>
         <p id="model-subtitle" class="memory-stat" aria-live="polite"></p>
-        <p id="memory-note" class="memory-note" hidden>
-          <span data-i18n="sharedMemorySubtitle">Luna and Alder share one memory.</span>
-          <button id="memory-note-dismiss" class="icon-button" type="button" data-i18n-aria="dismiss">
-            <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
-          </button>
-        </p>
 
         <nav id="memory-tabs" class="memory-tabs" role="tablist" data-i18n-aria="memorySections">
           <button id="memory-tab-memories" type="button" role="tab" aria-selected="true"
@@ -263,6 +258,12 @@
 
         <section id="memory-panel-memories" class="memory-panel" role="tabpanel"
                  aria-labelledby="memory-tab-memories" data-memory-panel="memories">
+          <p id="memory-note" class="memory-note" hidden>
+            <span data-i18n="sharedMemorySubtitle">Luna and Alder share one memory.</span>
+            <button id="memory-note-dismiss" class="icon-button" type="button" data-i18n-aria="dismiss">
+              <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+            </button>
+          </p>
           <section class="constellation-card" aria-labelledby="graph-heading">
             <h3 id="graph-heading" class="sr-only" data-i18n="sharedMemoryConstellation">Shared memory constellation</h3>
             <svg id="model-graph" class="model-graph" viewBox="0 0 720 300"
@@ -302,10 +303,20 @@
           <p id="check-ins-intro" class="panel-intro" data-i18n="checkInsIntro">Sometimes the companion reaches out first. You decide when, and how often.</p>
           <section class="workspace-card" aria-labelledby="proactivity-heading">
             <h3 id="proactivity-heading" data-i18n="proactiveReflections">Proactive reflections</h3>
-            <p data-i18n="proactivityPrivacy">Every channel is off until you opt in. Times use your saved timezone.</p>
+            <p data-i18n="proactivityPrivacy">Each channel stays off until you turn it on. Times use your saved timezone.</p>
+            <div id="push-panel" class="push-panel" data-state="off">
+              <div class="push-head">
+                <h4 data-i18n="pushTitle">Push notifications</h4>
+                <span id="push-state" class="state-pill" data-i18n="pushStateOff">Off</span>
+              </div>
+              <p id="push-consequence" class="consequence" data-i18n="pushOffConsequence">Push is off, so check-ins wait until you open the app.</p>
+              <div class="push-actions">
+                <button id="push-subscribe" type="button" data-i18n="enablePush">Turn on push notifications</button>
+                <button id="push-unsubscribe" type="button" data-i18n="pushTurnOff" hidden>Turn off</button>
+                <button id="push-recheck" type="button" data-i18n="pushCheckAgain" hidden>Check again</button>
+              </div>
+            </div>
             <div id="proactivity-channels"></div>
-            <button id="push-subscribe" type="button" data-i18n="enablePush">Enable this browser for encrypted push</button>
-            <p id="push-consequence" class="consequence" data-i18n="pushOffConsequence">Push is off, so check-ins wait until you open the app.</p>
             <div id="in-app-outreach" aria-live="polite"></div>
             <div id="digest-list"></div>
           </section>
@@ -332,7 +343,7 @@
             <form id="research-upload" class="filter-row">
               <label><span data-i18n="localSource">Local source</span> <input id="research-file" type="file"
                 accept=".pdf,.png,.jpg,.jpeg,.webp,.html,.htm,.md,.txt" required></label>
-              <button type="submit" data-i18n="importLocally">Import locally</button>
+              <button type="submit" data-i18n="importLocally" disabled>Import locally</button>
             </form>
             <div id="research-documents"></div>
           </section>
@@ -346,7 +357,7 @@
                   <option value="never_store" data-i18n="boundaryKindNeverStore">Never store a topic</option>
                   <option value="never_initiate" data-i18n="boundaryKindNeverInitiate">Never raise a topic first</option>
                 </select></label>
-              <label><span data-i18n="topicOrPhrase">Topic or phrase</span> <input id="boundary-value" maxlength="500" required></label>
+              <label><span data-i18n="topicOrPhrase">Topic or phrase</span> <input id="boundary-value" maxlength="500" required data-i18n-placeholder="boundaryExample" placeholder="For example: work"></label>
               <button type="submit" data-i18n="addBoundary">Add boundary</button>
             </form>
             <div id="boundary-list"></div>
@@ -508,6 +519,7 @@
   <script src="/ui/dates.js"></script>
   <script src="/ui/sheet.js"></script>
   <script src="/ui/toast.js"></script>
+  <script src="/ui/app-update.js"></script>
   <script src="/ui/sessions.js"></script>
   <script src="/ui/memory.js"></script>
   <script src="/ui/constellation.js"></script>

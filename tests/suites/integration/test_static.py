@@ -183,7 +183,8 @@ def test_memory_surface_uses_tabs_live_filters_and_bounded_constellation(
         assert asset in service_worker
 
 
-def test_every_locale_defines_every_string(static_dir: Path) -> None:
+@pytest.mark.parametrize("table_path", ["ui/i18n.js", "capture-v62/i18n.js"])
+def test_every_locale_defines_every_string(static_dir: Path, table_path: str) -> None:
     """No locale may be missing a key the others have.
 
     `t()` falls back to English on a miss, so a forgotten translation ships as
@@ -191,7 +192,7 @@ def test_every_locale_defines_every_string(static_dir: Path) -> None:
     it never raises and no reviewer sees it unless they read that screen in
     that language. This is the only thing that catches it.
     """
-    source = (static_dir / "ui/i18n.js").read_text(encoding="utf-8")
+    source = (static_dir / table_path).read_text(encoding="utf-8")
     # Bounded to the table itself: the last locale otherwise runs to EOF and
     # swallows `locale:` and `once:` out of the code below it.
     table = re.search(
@@ -206,6 +207,8 @@ def test_every_locale_defines_every_string(static_dir: Path) -> None:
         for index in range(0, len(blocks), 2)
     }
     assert set(locales) == {"en", "es", "pt"}, sorted(locales)
+    for keys in locales.values():
+        assert {"updateReady", "refreshApp", "updateBusyNotice"} <= keys
     assert all(len(keys) > 100 for keys in locales.values()), {
         locale: len(keys) for locale, keys in locales.items()
     }
@@ -615,3 +618,67 @@ def test_the_app_shell_is_revalidated_so_an_update_reaches_the_owner(
     assert "no-cache" in response.headers.get("cache-control", ""), (
         f"{path} may be served from a stale copy after an update"
     )
+
+
+_VAD_ASSETS = {
+    "/vendor/vad/ort.wasm.min.mjs": "text/javascript",
+    "/vendor/vad/ort-wasm-simd-threaded.mjs": "text/javascript",
+    "/vendor/vad/ort-wasm-simd-threaded.wasm": "application/wasm",
+    "/vendor/vad/silero_vad_v6.onnx": None,
+}
+
+
+def _directives(policy: str) -> dict[str, list[str]]:
+    parts = (directive.split() for directive in policy.split(";"))
+    return {words[0].lower(): words[1:] for words in parts if words}
+
+
+@pytest.mark.parametrize("path", sorted(_VAD_ASSETS))
+def test_the_hands_free_vad_loads_from_this_origin(
+    client: HttpTestClient, static_dir: Path, path: str
+) -> None:
+    """The capture worker imports the runtime, compiles its WASM and fetches the model.
+
+    A dedicated worker takes its policy from its own script's response, and the page-thread
+    fallback from the page's, so neither may forbid same-origin scripts, WASM or fetches.
+    """
+    response = client.get(path)
+
+    assert response.status_code == 200
+    assert response.content == (static_dir / path.lstrip("/")).read_bytes()
+    content_type = _VAD_ASSETS[path]
+    if content_type:
+        assert response.headers["content-type"].startswith(content_type)
+    for document in ("/", "/capture-v62/mic-capture-worker.js"):
+        policy = _directives(client.get(document).headers.get("content-security-policy", ""))
+        scripts = policy.get("script-src", policy.get("default-src"))
+        if scripts is not None:
+            assert "'self'" in scripts, (document, scripts)
+            assert "'wasm-unsafe-eval'" in scripts, (document, scripts)
+        fetches = policy.get("connect-src", policy.get("default-src"))
+        if fetches is not None:
+            assert "'self'" in fetches, (document, fetches)
+
+
+def test_the_hands_free_vad_is_not_in_the_install(static_dir: Path) -> None:
+    # Push-to-talk never needs it: the shell precaches only its 2 kB loader, and the service
+    # worker keeps the 16 MB runtime and model once hands-free has fetched them.
+    shell = _shell_urls(static_dir)
+    assert "/capture-v62/silero-vad.js" in shell
+    assert not [url for url in shell if url.startswith("/vendor/")]
+
+
+def test_versioned_shell_precaches_its_update_and_account_ui(static_dir: Path) -> None:
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+    worker = (static_dir / "sw.js").read_text(encoding="utf-8")
+    version = re.search(r'^const CACHE = "([^"]+)";$', worker, re.M)
+    pin = re.search(r'<meta name="therapy-shell-version" content="([^"]+)">', html)
+    assert version is not None
+    assert pin is not None
+    assert pin[1] == version[1]
+    assert html.index("/ui/toast.js") < html.index("/ui/app-update.js")
+    assert html.index("/ui/app-update.js") < html.index("/capture-v62/bootstrap.js")
+    shell = worker.split("const SHELL = [", 1)[1].split("];", 1)[0]
+    optional = worker.split("const OPTIONAL_SHELL = [", 1)[1].split("];", 1)[0]
+    assert '"/ui/app-update.js"' in shell
+    assert '"/ui/account-gate.js"' in optional

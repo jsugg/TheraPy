@@ -474,7 +474,10 @@ button.confirm:hover { border-color: var(--positive); }
 @keyframes constellation-drift { to { transform: rotate(360deg); } }
 .danger-zone { border-color: #b74d4d; }
 .channel-settings { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .65rem; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); padding: 1rem 0; }
-.channel-settings h4 { grid-column: 1 / -1; text-transform: capitalize; }
+.channel-head { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .25rem .75rem; min-width: 0; }
+.autosave-status { min-width: 0; font-size: .8rem; color: var(--muted); opacity: 0; transition: opacity .3s ease; }
+.autosave-status[data-state="saved"] { opacity: 1; }
+.autosave-status[data-state="error"] { opacity: 1; color: var(--danger); }
 /* min-width: 0 lets each field shrink to its grid cell; native inputs and
    selects otherwise keep an intrinsic min width and overflow the card on a
    phone. width: 100% then fills the cell they can now fit inside. */
@@ -486,7 +489,7 @@ button.confirm:hover { border-color: var(--positive); }
 .channel-settings .cadence-field legend { padding: 0; margin-bottom: .25rem; }
 /* Timezone takes its own row so quiet hours and the delivery time each read as a pair. */
 .channel-settings > label:first-of-type { grid-column: 1 / -1; }
-.channel-settings > label:last-of-type { grid-column: span 3; }
+.channel-settings > label:last-of-type { grid-column: 1 / -1; }
 .channel-settings .cadence-field .filter-chips { flex-wrap: wrap; overflow-x: visible; mask-image: none; }
 .channel-settings button { align-self: end; min-width: 0; }
 .outreach-message { background: var(--accent-soft); border-left: .25rem solid var(--accent); padding: .75rem; }
@@ -556,8 +559,6 @@ button.confirm:hover { border-color: var(--positive); }
   /* A select shows only its chosen line, so it takes the row rather than cut it. */
   .filter-row > label:has(> select) { flex-basis: 100%; }
   .channel-settings { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .channel-settings > label:last-of-type,
-  .channel-settings > button[type="submit"] { grid-column: 1 / -1; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1354,7 +1355,7 @@ button {
   cursor: pointer;
   touch-action: manipulation;
   transition: transform var(--dur) var(--ease), border-color var(--dur) var(--ease),
-    box-shadow var(--dur) var(--ease), opacity var(--dur) var(--ease);
+    box-shadow var(--dur) var(--ease), opacity var(--dur) var(--ease), filter 90ms ease;
 }
 
 /* Element-level weight only: a component's own hover and rings always win. */
@@ -1363,7 +1364,22 @@ button:where(:hover:not(:disabled)) {
   box-shadow: 0 6px 16px rgb(34 39 31 / 0.08);
 }
 
-button:where(:active:not(:disabled)) { transform: translateY(1px) scale(0.99); }
+button:where(:active:not(:disabled)) { transform: scale(0.975); filter: brightness(0.93); }
+
+:where(button, a, [role="button"], summary, label, input, select, textarea) {
+  -webkit-tap-highlight-color: transparent;
+}
+
+:where(button, [role="button"], summary) {
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button:where(:active:not(:disabled)) { transform: none; }
+}
 
 :focus-visible {
   outline: 2px solid var(--accent-glow);
@@ -2377,9 +2393,12 @@ html.sheet-open { overflow: hidden; }
   text-align: left;
   box-shadow: var(--edge-1);
 }
-.sheet .opt:hover { background: var(--ink-300); }
-/* The lighter ground needs the brighter description, as a chosen row does. */
-.sheet .opt:hover .od { color: var(--text-mid); }
+/* Pointer only: on a touch screen a hover left behind looks like a second choice. */
+@media (hover: hover) {
+  .sheet .opt:hover { background: var(--ink-300); }
+  /* The lighter ground needs the brighter description, as a chosen row does. */
+  .sheet .opt:hover .od { color: var(--text-mid); }
+}
 .sheet .opt .ot { font-weight: 500; }
 .sheet .opt .ov {
   grid-row: 1;
@@ -2515,6 +2534,7 @@ html.sheet-open { overflow: hidden; }
 /* The toast's text span shares the chat bubble's class name; undo the bubble. */
 .toast .msg {
   flex: 1;
+  min-width: 0;
   max-width: none;
   padding: 0;
   border: 0;
@@ -2524,6 +2544,8 @@ html.sheet-open { overflow: hidden; }
   white-space: normal;
 }
 .toast .undo {
+  flex-shrink: 0;
+  white-space: nowrap;
   min-width: auto;
   min-height: 2.75rem;
   border: 0;
@@ -2867,3 +2889,416 @@ html.focus-active {
 @keyframes launch-exhale { to { opacity: 0; transform: translateY(-6px) scale(1.04); } }
 @keyframes launch-arrive { from { opacity: .25; letter-spacing: .12em; } }
 @keyframes launch-fade { to { opacity: 0; } }
+
+/* The owner's invites and accounts (ui/owner-accounts.js): a bottom sheet on a
+   phone, centred with room to spare. */
+.owner-accounts {
+  -webkit-tap-highlight-color: transparent;
+  width: 100%;
+  max-width: 32rem;
+  max-height: min(88dvh, 48rem);
+  margin: auto auto 0;
+  padding: 0.875rem max(1.125rem, var(--safe-r)) calc(1.125rem + var(--safe-b))
+    max(1.125rem, var(--safe-l));
+  overflow: hidden auto;
+  border: 0;
+  border-radius: 1.375rem 1.375rem 0 0;
+  background: var(--ink-100);
+  color: var(--text-hi);
+  box-shadow: 0 -0.75rem 2.5rem rgb(0 0 0 / 0.55);
+}
+.owner-accounts::backdrop { background: rgb(0 0 0 / 0.55); }
+@media (min-width: 40rem) {
+  .owner-accounts { margin: auto; border-radius: 1.375rem; box-shadow: var(--edge-2), var(--shadow); }
+}
+.owner-head { display: flex; align-items: center; gap: 0.75rem; }
+.owner-head h2 { flex: 1 1 auto; min-width: 0; margin: 0; font: 500 var(--t-title)/1.2 var(--font-display); }
+.owner-close { flex: none; border-color: transparent; background: transparent; color: var(--text-mid); }
+.owner-sub,
+.owner-note,
+.owner-empty { margin: 0.25rem 0 0.875rem; color: var(--text-mid); font-size: var(--t-meta); }
+.owner-accounts h3 { margin: 1.25rem 0 0.5rem; color: var(--text-mid); font-size: var(--t-meta); font-weight: 600; }
+.owner-create { min-height: 3rem; }
+.owner-invite { display: grid; gap: 0.5rem; margin-top: 0.75rem; }
+.owner-invite[hidden] { display: none; }
+.owner-invite .owner-note { margin: 0; }
+.owner-invite-url {
+  width: 100%;
+  min-width: 0;
+  min-height: 2.75rem;
+  padding: 0.62rem 0.95rem;
+  border: 0;
+  border-radius: 0.75rem;
+  background: var(--ink-200);
+  color: var(--text-hi);
+  font: inherit;
+  font-size: max(16px, 1rem);
+  text-overflow: ellipsis;
+  box-shadow: inset 0 0 0 1px var(--field-edge);
+}
+.owner-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.owner-actions .owner-action { flex: 1 1 8rem; }
+.owner-message { margin: 0.5rem 0 0; color: var(--warn); font-size: var(--t-meta); }
+.owner-message:empty { display: none; }
+.owner-list { display: grid; gap: 0.5rem; margin: 0; padding: 0; list-style: none; }
+.owner-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  padding: 0.625rem 0.625rem 0.625rem 0.9375rem;
+  border-radius: 0.875rem;
+  background: var(--ink-200);
+  box-shadow: var(--edge-1);
+}
+.owner-text { display: grid; flex: 1 1 8rem; min-width: 0; gap: 0.125rem; }
+.owner-label { overflow-wrap: anywhere; }
+.owner-meta { color: var(--text-mid); font-size: var(--t-meta); overflow-wrap: anywhere; }
+.owner-row[data-status="accountDisabled"] .owner-status,
+.owner-row[data-status="accountErasing"] .owner-status { color: var(--warn); }
+.owner-action { flex: none; max-width: 100%; background: var(--ink-100); color: var(--text-hi); }
+.owner-accounts button:disabled { opacity: 0.6; cursor: progress; }
+
+/* Push leads the check-ins card: its state in a pill, its one action under it. */
+.push-panel {
+  display: grid;
+  gap: .5rem;
+  margin: 1rem 0 .25rem;
+  padding: .875rem;
+  border-radius: .875rem;
+  background: var(--ink-200);
+  box-shadow: var(--edge-1);
+}
+.push-head { display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-width: 0; }
+.push-head h4 { margin: 0; font-size: 1rem; font-weight: 600; }
+.push-panel .consequence { margin: 0; color: var(--text-mid); }
+.state-pill {
+  flex: 0 0 auto;
+  padding: .2rem .625rem;
+  border-radius: 999px;
+  background: var(--ink-300);
+  color: var(--text-mid);
+  font-size: var(--t-micro);
+  font-weight: 600;
+  letter-spacing: .02em;
+}
+.push-panel[data-state="on"] .state-pill { background: color-mix(in srgb, var(--positive) 22%, var(--ink-200)); color: var(--text-hi); }
+.push-panel[data-state="blocked"] .state-pill { background: color-mix(in srgb, var(--warn) 20%, var(--ink-200)); color: var(--text-hi); }
+.workspace-card .push-panel #push-subscribe {
+  width: 100%;
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.workspace-card .push-panel[data-state="on"] #push-subscribe {
+  border-color: var(--ink-400);
+  background: transparent;
+  color: var(--text-mid);
+  font-weight: 500;
+}
+.workspace-card .push-panel #push-subscribe:disabled {
+  border-color: var(--ink-400);
+  background: transparent;
+  color: var(--text-mid);
+}
+
+/* The chosen cadence fills; Off stays neutral, and an Off channel folds its schedule. */
+.channel-settings .cadence-field .filter-chip[aria-pressed="true"]:not([data-cadence="off"]) {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.channel-off-hint { grid-column: 1 / -1; margin: 0; color: var(--text-low); font-size: var(--t-meta); }
+.channel-settings:not([data-cadence="off"]) .channel-off-hint,
+.channel-settings[data-cadence="off"] > label { display: none; }
+.channel-settings[data-cadence="off"] h4 { color: var(--text-mid); }
+
+/* Times keep their AM/PM: a slimmer picker icon, and none on a narrow phone,
+   where tapping the field opens the picker anyway. */
+.channel-settings input[type="time"] { padding-inline: .7rem .5rem; }
+.channel-settings input[type="time"]::-webkit-calendar-picker-indicator { margin-inline-start: .25rem; padding: 0; }
+@media (max-width: 380px) {
+  .workspace-card { padding: .875rem; }
+  .channel-settings { gap: .5rem; }
+  .channel-settings input[type="time"] { padding-inline: .6rem .35rem; }
+  .channel-settings input[type="time"]::-webkit-calendar-picker-indicator { display: none; }
+  .channel-settings select { padding-inline: .6rem 1.875rem; background-position: right .5rem center; }
+}
+
+/* A menu's related rows share one block, divided by hairlines, under a quiet heading. */
+.sheet .opt-group-label {
+  margin: 1rem .25rem .375rem;
+  color: var(--text-low);
+  font-size: var(--t-micro);
+  font-weight: 600;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+.sheet .opt-group {
+  margin-bottom: .5rem;
+  border-radius: .875rem;
+  overflow: hidden;
+  box-shadow: var(--edge-1);
+}
+.sheet .opt-group .opt {
+  min-height: 3rem;
+  margin: 0;
+  padding-block: .6875rem;
+  border-radius: 0;
+  box-shadow: none;
+}
+.sheet .opt-group .opt + .opt { border-top: 1px solid var(--ink-300); }
+@media (min-width: 60rem) {
+  .sheet .opt-group-label { margin: .625rem .25rem .25rem; }
+  .sheet .opt-group { margin-bottom: .375rem; }
+  .sheet .opt-group .opt { padding-block: .5rem; }
+}
+
+/* A value that is also a call to act reads as a badge, not as grey text. */
+.sheet .opt .ov.badge {
+  padding: .1875rem .625rem;
+  border-radius: 999px;
+  background: var(--ink-300);
+  color: var(--text-hi);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.sheet .opt .ov.badge[data-badge="accent"] { background: var(--accent); color: var(--accent-ink); }
+.sheet .opt .ov.badge[data-badge="positive"] { background: var(--positive); color: var(--positive-ink); }
+.sheet .opt .ov.badge[data-badge="warn"] { background: color-mix(in srgb, var(--warn) 22%, var(--ink-200)); }
+/* With the value on the title's line, a description takes the row's full width. */
+.sheet .opt:not(:has(.check)) .od { grid-column: 1 / -1; }
+
+.channel-title { display: flex; align-items: center; gap: .5rem; min-width: 0; }
+.channel-settings:not([data-cadence="off"]) .channel-state { background: color-mix(in srgb, var(--accent) 22%, var(--ink-200)); color: var(--text-hi); }
+.channel-settings .cadence-field .filter-chip[data-cadence="off"][aria-pressed="true"] {
+  border-color: var(--ink-400);
+  background: var(--ink-400);
+  color: var(--text-hi);
+  font-weight: 600;
+}
+.channel-settings select:disabled { opacity: .45; cursor: not-allowed; }
+.sheet { max-height: min(92dvh, 52rem); }
+
+/* The chosen cadence also carries a check, so Off chosen never reads as Off unchosen. */
+.channel-settings .cadence-field .filter-chip[aria-pressed="true"] {
+  display: inline-flex;
+  align-items: center;
+  gap: .375rem;
+}
+.channel-settings .cadence-field .filter-chip[aria-pressed="true"]::before {
+  content: "";
+  width: .875rem;
+  height: .875rem;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+.channel-settings .cadence-field .filter-chip[data-cadence="off"][aria-pressed="true"] { border-color: var(--text-mid); }
+
+/* Rows that open something end in a chevron; the value sits before it, brighter. */
+.sheet .opt-group .opt { position: relative; padding-inline-end: 2.25rem; }
+.sheet .opt-group .opt::after {
+  content: "";
+  position: absolute;
+  top: .875rem;
+  right: .875rem;
+  width: 1rem;
+  height: 1rem;
+  background: var(--text-low);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 6 6 6-6 6'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+.sheet .opt-group .opt:is([data-id="end"], [data-id="sign-out"], [data-id="update"])::after { display: none; }
+.sheet .opt-group .opt .ov:not(.badge) { color: var(--text-hi); }
+
+.push-head h4 { flex: 1 1 auto; min-width: 0; }
+.push-head .state-pill { padding-inline: .5rem; }
+@media (max-width: 380px) {
+  .push-panel { padding: .75rem; }
+  .workspace-card .push-panel #push-subscribe { padding-inline: .75rem; font-size: .9375rem; }
+}
+@media (min-width: 60rem) {
+  .sheet .opt-group .opt::after { top: .6875rem; }
+}
+
+/* Cancel's fade says "more below" only when there is more below. */
+.sheet:not(.scrolls) .opt.ghost { box-shadow: none; }
+
+/* On is a filled, checked pill; with push on or blocked the button steps back
+   to a status line, leaving the filled button for the one state that needs it. */
+.push-panel[data-state="on"] .state-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: .25rem;
+  background: var(--positive);
+  color: var(--positive-ink);
+}
+.push-panel[data-state="on"] .state-pill::before {
+  content: "";
+  width: .75rem;
+  height: .75rem;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+.workspace-card .push-panel:is([data-state="on"], [data-state="blocked"], [data-state="unsupported"], [data-state="home-screen"]) #push-subscribe {
+  width: auto;
+  justify-self: start;
+  padding-inline: 0;
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-mid);
+  font-size: var(--t-meta);
+  font-weight: 500;
+  text-align: start;
+}
+.channel-settings[data-cadence="off"] h4 { color: var(--text-low); }
+
+[data-memory-panel="memories"][data-empty="true"] :is(#graph-filters, #model-list) { display: none; }
+[data-memory-panel="memories"][data-empty="true"] .graph-hint {
+  max-width: 22rem;
+  margin-inline: auto;
+  color: var(--text-mid);
+  font-size: var(--t-body);
+  text-align: center;
+}
+
+.push-actions { display: flex; align-items: center; justify-content: space-between; gap: .75rem; min-width: 0; }
+.push-actions #push-subscribe { flex: 1 1 auto; min-width: 0; }
+.workspace-card .push-panel #push-unsubscribe {
+  flex: none;
+  border-color: var(--ink-400);
+  background: transparent;
+  color: var(--text-hi);
+  font-size: var(--t-meta);
+  font-weight: 600;
+}
+.channel-settings:not([data-cadence="off"]) .channel-state { background: var(--accent); color: var(--accent-ink); }
+
+/* A daily channel has no day; the field says so instead of showing a stale one. */
+.channel-settings .day-field { position: relative; }
+.channel-settings[data-cadence="daily"] .day-field select { visibility: hidden; }
+.channel-settings[data-cadence="daily"] .day-field::after {
+  content: attr(data-daily);
+  position: absolute;
+  inset: auto 0 0;
+  display: flex;
+  align-items: center;
+  min-height: 2.75rem;
+  padding-inline: .8rem;
+  border: 1px dashed var(--ink-400);
+  border-radius: .75rem;
+  color: var(--text-mid);
+  font-size: max(16px, 1rem);
+}
+@media (max-width: 380px) {
+  .channel-settings[data-cadence="daily"] .day-field::after { padding-inline: .6rem; }
+}
+
+/* Blocked has one way forward: check again once it is allowed. */
+.push-panel:is([data-state="blocked"], [data-state="unsupported"]) #push-subscribe { display: none; }
+.workspace-card .push-panel #push-recheck {
+  border-color: var(--ink-400);
+  background: transparent;
+  color: var(--text-hi);
+  font-weight: 600;
+}
+
+/* A scrolling sheet ends on a hairline above Cancel, not a fade. */
+.sheet.scrolls .opt.ghost { box-shadow: 0 -1px 0 var(--ink-300), 0 -.625rem .625rem -.25rem var(--ink-100); }
+
+
+/* The picker shows the chosen file's name in the app's type, not the browser's "No file chosen". */
+.workspace input[type="file"] { color: transparent; }
+.workspace label:has(> input[type="file"])::after {
+  content: attr(data-file);
+  color: var(--text-mid);
+  font-size: var(--t-meta);
+  overflow-wrap: anywhere;
+}
+/* A step that waits on a file reads as waiting, not as a live outlined button. */
+.workspace-card button:disabled:not(.filter-chip) { border-color: transparent; background: var(--ink-100); }
+
+.stored-count { display: inline-flex; align-items: center; gap: .375rem; }
+.stored-count::after {
+  content: "";
+  width: .875rem;
+  height: .875rem;
+  background: var(--text-low);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 6 6 6-6 6'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+/* Solid means an action (Turn on); a tinted outline with a mark means a state. */
+.sheet .opt .ov.badge[data-badge="positive"],
+.push-panel[data-state="on"] .state-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: .25rem;
+  box-shadow: inset 0 0 0 1px var(--positive);
+  background: color-mix(in srgb, var(--positive) 16%, var(--ink-200));
+  color: var(--text-hi);
+}
+.sheet .opt .ov.badge[data-badge="positive"]::before {
+  content: "";
+  width: .75rem;
+  height: .75rem;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+.sheet .opt .ov.badge[data-badge="warn"],
+.push-panel[data-state="blocked"] .state-pill { box-shadow: inset 0 0 0 1px var(--warn); }
+.push-panel .state-pill { padding: .25rem .625rem; font-size: var(--t-meta); }
+.push-panel[data-state="off"] .state-pill { box-shadow: inset 0 0 0 1px var(--ink-400); background: transparent; color: var(--text-mid); }
+
+/* Every day reads as a plain answer, not an empty field. */
+.channel-settings[data-cadence="daily"] .day-field::after { border: 0; padding-inline: 0; color: var(--text-mid); }
+.channel-settings:not([data-cadence="off"]) .channel-state {
+  box-shadow: inset 0 0 0 1px var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--ink-200));
+  color: var(--text-hi);
+}
+
+/* An active channel's cadence is filled; Off is a quiet word, not a second pill. */
+.channel-settings:not([data-cadence="off"]) .channel-state { box-shadow: none; background: var(--accent); color: var(--accent-ink); }
+.channel-settings[data-cadence="off"] .channel-state { padding-inline: 0; background: transparent; color: var(--text-low); font-weight: 500; }
+.channel-settings .cadence-field .filter-chip[data-cadence="off"][aria-pressed="true"] { border-color: transparent; background: var(--ink-400); }
+
+/* Every day sits in a read-only field the size of the time beside it. */
+.channel-settings[data-cadence="daily"] .day-field::after {
+  padding-inline: .8rem;
+  border: 1px solid var(--ink-300);
+  background: var(--ink-100);
+  color: var(--text-mid);
+}
+@media (max-width: 380px) {
+  .channel-settings[data-cadence="daily"] .day-field::after { padding-inline: .6rem; }
+  .push-head { flex-direction: column; align-items: flex-start; gap: .375rem; }
+}
+
+/* Off is a filled neutral pill with a dot, as readable as On and Blocked. */
+.push-panel[data-state="off"] .state-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: .375rem;
+  box-shadow: none;
+  background: var(--ink-300);
+  color: var(--text-hi);
+}
+.push-panel[data-state="off"] .state-pill::before {
+  content: "";
+  width: .4375rem;
+  height: .4375rem;
+  border-radius: 50%;
+  background: var(--text-low);
+}
+
+/* Off on an iPhone tab, with a way to on: tinted like a step to take, not an error. */
+.push-panel[data-state="home-screen"] .state-pill {
+  box-shadow: inset 0 0 0 1px var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--ink-200));
+  color: var(--text-hi);
+}
+
+/* An active channel says its cadence once, in the chosen chip; only Off is named beside the title. */
+.channel-settings:not([data-cadence="off"]) .channel-state { display: none; }

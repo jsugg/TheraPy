@@ -72,8 +72,8 @@ def test_route_manifest_is_well_formed() -> None:
     # A tripwire, not a specification: adding a route is fine, adding one
     # *without* classifying it is not (test_route_policy pins that). Bump it
     # deliberately so a route can never appear by accident.
-    # + session pin + check-in mark-opened/mute/skip + trickle-ICE candidate + voice retry + text display receipt
-    assert len(routes) == 65
+    # + session pin + check-in mark-opened/mute/skip + trickle-ICE candidate + voice retry + text display receipt + Smart Turn check + merged user audio
+    assert len(routes) == 70
     names = [route.name for route in routes]
     assert len(set(names)) == len(names), "duplicate route names"
     pairs = [(route.method, route.path) for route in routes]

@@ -21,7 +21,7 @@ from tests.suites.dom.ramp_microphone import (
     open_ramp_microphone,
 )
 from tests.suites.dom.sender_stability import (
-    assert_silent_hands_free_stays_attached,
+    assert_silent_hands_free_sender_is_stable,
     observe_native_microphone_clones,
     restore_hands_free_vad,
     silence_hands_free_vad,
@@ -270,16 +270,16 @@ def _cancel_then_certify_hands_free(app: AppHarness) -> None:
                 && micTrack.kind === 'audio'
                 && micTrack.readyState === 'live'
                 && micTrack.enabled === true
-                && micSenderRoute.sender.track === micTrack
-                && micSenderRoute.desiredTrack === micTrack
+                && micSenderRoute.sender.track === (captureGraph?.ledger ? null : micTrack)
+                && micSenderRoute.desiredTrack === (captureGraph?.ledger ? null : micTrack)
                 && micSenderRoute.appliedRevision === micSenderRoute.revision
-                && (window.__senderReplacementLedger || []).some(
+                && (captureGraph?.ledger || (window.__senderReplacementLedger || []).some(
                   (entry) => entry.trackKind === 'audio'
                     && entry.pushToTalk === false
-                )""",
+                ))""",
             timeout=8_000,
         )
-        assert_silent_hands_free_stays_attached(
+        assert_silent_hands_free_sender_is_stable(
             app,
             failure="silent hands-free listening detached during the observation window",
         )
@@ -298,7 +298,10 @@ def _cancel_then_certify_hands_free(app: AppHarness) -> None:
         for entry in _replacement_evidence(app)
         if entry["trackKind"] == "audio" and entry["pushToTalk"] is False
     ]
-    assert legal_attachments, "the sender observer missed a legal hands-free attach"
+    if app.page.evaluate("() => Boolean(captureGraph?.ledger)"):
+        assert not legal_attachments, f"hands-free put the microphone on the live sender: {legal_attachments}"
+    else:
+        assert legal_attachments, "the sender observer missed a legal hands-free attach"
 
 
 @pytest.mark.parametrize(
@@ -307,18 +310,18 @@ def _cancel_then_certify_hands_free(app: AppHarness) -> None:
         (
             """() => {
               const sender = micSenderRoute.sender;
-              const expectedTrack = micTrack;
-              sender.replaceTrack(null);
-              sender.replaceTrack(expectedTrack);
+              const settled = sender.track;
+              sender.replaceTrack(settled ? null : micTrack);
+              sender.replaceTrack(settled);
             }""",
             "sender",
         ),
         (
             """() => {
               const sender = micSenderRoute.sender;
-              const expectedTrack = micTrack;
-              RTCRtpSender.prototype.replaceTrack.call(sender, null);
-              RTCRtpSender.prototype.replaceTrack.call(sender, expectedTrack);
+              const settled = sender.track;
+              RTCRtpSender.prototype.replaceTrack.call(sender, settled ? null : micTrack);
+              RTCRtpSender.prototype.replaceTrack.call(sender, settled);
             }""",
             "prototype",
         ),
@@ -330,7 +333,7 @@ def test_sender_stability_rejects_same_task_detach_reattach(
     controlled_stimulus: str,
     expected_path: str,
 ) -> None:
-    """Both replaceTrack invocation paths expose a transient detach."""
+    """Both replaceTrack invocation paths expose a transient change of the settled sender."""
     app.start_conversation()
     app.open_channel()
     app.drive("connected")
@@ -344,8 +347,8 @@ def test_sender_stability_rejects_same_task_detach_reattach(
                 && micTrack.kind === 'audio'
                 && micTrack.readyState === 'live'
                 && micTrack.enabled === true
-                && micSenderRoute.sender.track === micTrack
-                && micSenderRoute.desiredTrack === micTrack
+                && micSenderRoute.sender.track === (captureGraph?.ledger ? null : micTrack)
+                && micSenderRoute.desiredTrack === (captureGraph?.ledger ? null : micTrack)
                 && micSenderRoute.appliedRevision === micSenderRoute.revision""",
             timeout=8_000,
         )
@@ -358,9 +361,9 @@ def test_sender_stability_rejects_same_task_detach_reattach(
         )
         with pytest.raises(
             AssertionError,
-            match='"requestedTrackIsNull": true',
+            match=r'"unexpectedReplacements": \[\{',
         ) as caught:
-            assert_silent_hands_free_stays_attached(
+            assert_silent_hands_free_sender_is_stable(
                 app,
                 failure="same-task sender detach escaped the stability ledger",
                 controlled_stimulus=controlled_stimulus,
@@ -400,13 +403,13 @@ def test_sender_stability_rejects_a_route_queue_during_observation(
                 && micTrack.kind === 'audio'
                 && micTrack.readyState === 'live'
                 && micTrack.enabled === true
-                && micSenderRoute.sender.track === micTrack
-                && micSenderRoute.desiredTrack === micTrack
+                && micSenderRoute.sender.track === (captureGraph?.ledger ? null : micTrack)
+                && micSenderRoute.desiredTrack === (captureGraph?.ledger ? null : micTrack)
                 && micSenderRoute.appliedRevision === micSenderRoute.revision""",
             timeout=8_000,
         )
         with pytest.raises(AssertionError, match="queueMicSenderTrack"):
-            assert_silent_hands_free_stays_attached(
+            assert_silent_hands_free_sender_is_stable(
                 app,
                 failure="sender route queue escaped the test-side observer",
                 controlled_stimulus=(
@@ -435,8 +438,8 @@ def test_sender_stability_rejects_preroll_restart_between_samples(
                 && micTrack.kind === 'audio'
                 && micTrack.readyState === 'live'
                 && micTrack.enabled === true
-                && micSenderRoute.sender.track === micTrack
-                && micSenderRoute.desiredTrack === micTrack
+                && micSenderRoute.sender.track === (captureGraph?.ledger ? null : micTrack)
+                && micSenderRoute.desiredTrack === (captureGraph?.ledger ? null : micTrack)
                 && micSenderRoute.appliedRevision === micSenderRoute.revision""",
             timeout=8_000,
         )
@@ -445,7 +448,7 @@ def test_sender_stability_rejects_preroll_restart_between_samples(
             AssertionError,
             match="capture-source-detach" if ledger else "capture-stop-requested",
         ):
-            assert_silent_hands_free_stays_attached(
+            assert_silent_hands_free_sender_is_stable(
                 app,
                 failure="pre-roll restart escaped the transition ledger",
                 controlled_stimulus="""() => {
@@ -523,9 +526,9 @@ def test_hands_free_attach_waits_for_overlapping_push_capture_to_finish(
     app.page.evaluate("() => Companion.onMicMode('open')")
     app.page.wait_for_function(
         """() => pushToTalk === false
-            && micSenderRoute.desiredTrack === micTrack
+            && micSenderRoute.desiredTrack === (captureGraph?.ledger ? null : micTrack)
             && micSenderRoute.sender.track === null
-            && micSenderRoute.appliedRevision !== micSenderRoute.revision""",
+            && (captureGraph?.ledger || micSenderRoute.appliedRevision !== micSenderRoute.revision)""",
         timeout=3_000,
     )
     app.page.evaluate("() => Companion.onMicMode('push')")
@@ -580,8 +583,8 @@ def test_hands_free_attach_waits_for_overlapping_push_capture_to_finish(
             """() => pushCaptureOwned === false
                 && captureActive === false
                 && bufferedTurnMode === null
-                && micSenderRoute.sender.track === micTrack
-                && micSenderRoute.desiredTrack === micTrack
+                && micSenderRoute.sender.track === (captureGraph?.ledger ? null : micTrack)
+                && micSenderRoute.desiredTrack === (captureGraph?.ledger ? null : micTrack)
                 && micSenderRoute.appliedRevision === micSenderRoute.revision""",
             timeout=3_000,
         )
@@ -593,6 +596,9 @@ def test_hands_free_attach_waits_for_overlapping_push_capture_to_finish(
 
     evidence = _replacement_evidence(app)
     non_null = [entry for entry in evidence if entry["trackKind"] is not None]
+    if app.page.evaluate("() => Boolean(captureGraph?.ledger)"):
+        assert not non_null, f"hands-free put the microphone on the live sender: {non_null}"
+        return
     assert non_null, "the deferred hands-free attachment was never applied"
     assert all(
         not entry["pushCaptureOwned"]

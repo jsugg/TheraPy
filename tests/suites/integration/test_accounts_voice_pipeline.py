@@ -1,0 +1,134 @@
+"""A spoken turn of an invited account is stored, recalled and read in its own root alone.
+
+The conversation runs through the real `run_bot` in test mode with the account and
+data root a worker hands it. The owner's root is seeded with a mark that must never
+reach the invited account's stored turns, nor the model it talks to; the owner's own
+call, run the same way, does recall it, so the check can see a leak when there is one.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Callable
+from functools import partial
+from pathlib import Path
+
+import pytest
+from pipecat.frames.frames import Frame, LLMContextFrame
+from pipecat.processors.frame_processor import FrameDirection
+
+from tests.suites.integration.test_accounts_locked_speech import (
+    _spoken_call,  # pyright: ignore[reportPrivateUsage]
+)
+from tests.utils.untouched_root import root_state
+from therapy.database import database_path
+from therapy.integrations.pipecat import pipeline
+from therapy.knowledge.user_model import UserModel
+from therapy.memory import MemoryStore
+from therapy.voice.fence import DEFAULT_ACCOUNT_ID, session_owner
+
+pytestmark = pytest.mark.integration
+
+OWNER_MARK = "Owner-only secret Zanzibar"
+MEMBER_SAYS = "Hola, soy la invitada."
+
+
+def _seed_owner(root: Path) -> None:
+    store = MemoryStore(root)
+    session = store.create_session()
+    store.add_turn(session, "user", "voice", "en", f"{OWNER_MARK} said aloud")
+    store.add_turn(session, "assistant", "text", "en", f"{OWNER_MARK} reply")
+    model = UserModel(root)
+    assert model.add_user_statement("pattern", f"{OWNER_MARK} pattern.") is not None
+
+
+def _rows(root: Path) -> list[tuple[str, str, str]]:
+    database = database_path(root)
+    if not database.exists():
+        return []
+    with sqlite3.connect(database) as connection:
+        return [
+            (str(session), str(role), str(text))
+            for session, role, text in connection.execute(
+                "SELECT session_id, role, text FROM turns ORDER BY id"
+            )
+        ]
+
+
+def _call_as(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    account_id: str,
+    data_dir: Path | None,
+    said: str,
+) -> tuple[list[str], list[str], list[Path | None]]:
+    """What the model was given, whose conversation the pipeline said it served, and
+    the roots its voice-tone readings were asked for."""
+    contexts: list[str] = []
+    owners: list[str] = []
+    readings_for: list[Path | None] = []
+    real_process = pipeline.DeterministicTestLLM.process_frame
+    real_readings = pipeline._emotion_readings_for  # pyright: ignore[reportPrivateUsage]
+
+    def readings(root: Path | None) -> object:
+        readings_for.append(root)
+        return real_readings(root)
+
+    monkeypatch.setattr(pipeline, "_emotion_readings_for", readings)
+
+    async def heard(
+        llm: pipeline.DeterministicTestLLM, frame: Frame, direction: FrameDirection
+    ) -> None:
+        if isinstance(frame, LLMContextFrame):
+            contexts.append(repr(frame.context.get_messages()))
+            owners.append(session_owner().account_id)
+        await real_process(llm, frame, direction)
+
+    monkeypatch.setattr(pipeline.DeterministicTestLLM, "process_frame", heard)
+    real_run_bot: Callable[..., object] = pipeline.run_bot
+    kwargs: dict[str, object] = {}
+    if account_id != DEFAULT_ACCOUNT_ID:
+        kwargs = {"account_id": account_id, "data_dir": data_dir}
+    monkeypatch.setattr(pipeline, "run_bot", partial(real_run_bot, **kwargs))
+    _spoken_call(monkeypatch, [True], said=said)
+    return contexts, owners, readings_for
+
+
+def test_an_invited_accounts_spoken_turn_is_stored_in_its_own_root_alone(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, tmp_path: Path
+) -> None:
+    _seed_owner(data_dir)
+    owner_before = root_state(data_dir)
+    member_root = tmp_path / "accounts" / "member"
+
+    contexts, owners, readings_for = _call_as(
+        monkeypatch, account_id="member", data_dir=member_root, said=MEMBER_SAYS
+    )
+
+    member_rows = _rows(member_root)
+    assert ("user", MEMBER_SAYS) in [(role, text) for _s, role, text in member_rows]
+    assert any(role == "assistant" for _s, role, _t in member_rows)
+    assert not any(OWNER_MARK in text for _s, _r, text in member_rows)
+    assert root_state(data_dir) == owner_before
+    assert contexts, "the model was never asked"
+    assert not any(OWNER_MARK in context for context in contexts)
+    assert set(owners) == {"member"}
+    assert readings_for == [member_root]
+
+
+def test_the_owners_spoken_turn_still_recalls_his_own_memory(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, tmp_path: Path
+) -> None:
+    _seed_owner(data_dir)
+    member_root = tmp_path / "accounts" / "member"
+    member_root.mkdir(parents=True)
+
+    contexts, owners, readings_for = _call_as(
+        monkeypatch, account_id=DEFAULT_ACCOUNT_ID, data_dir=None, said="I am back."
+    )
+
+    assert any(OWNER_MARK in context for context in contexts)
+    assert ("user", "I am back.") in [(role, text) for _s, role, text in _rows(data_dir)]
+    assert _rows(member_root) == []
+    assert set(owners) == {DEFAULT_ACCOUNT_ID}
+    assert readings_for == [None]

@@ -1353,12 +1353,17 @@ INSTRUMENTS: tuple[InstrumentSpec, ...] = (
                 "text",
                 "voice_reply",
                 "reply_language",
+                "conversation_style",
                 "audio_turn",
                 "answer_shown",
+                "turn_hold",
+                "user_speaking",
                 "unknown",
                 "invalid",
             ),
-            "outcome": ("accepted", "rejected", "queued", "duplicate"),
+            "outcome": (
+                "accepted", "rejected", "queued", "duplicate", "released", "expired",
+            ),
         },
     ),
     InstrumentSpec(

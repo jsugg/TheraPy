@@ -1,0 +1,412 @@
+// Hands-free Smart Turn endpointing in the capture core: a pause asks whether the thought is
+// complete, the recording stays open while it is asked, and the cut is always the pause's own.
+import assert from 'node:assert/strict';
+import test, {after} from 'node:test';
+import {readFileSync} from 'node:fs';
+import {MessageChannel} from 'node:worker_threads';
+import {createCaptureCore} from '../../../src/therapy/server/static/capture-v62/capture-core.js';
+import {turnDecision, SMART_TURN_TIMEOUT_MS} from '../../../src/therapy/server/static/capture-v62/capture-runtime.js';
+import {loadSileroVad, VAD_FRAME} from '../../../src/therapy/server/static/capture-v62/silero-vad.js';
+import {PcmResampler, floatToPcm16} from '../../../src/therapy/server/static/capture-v61/mic-capture-pcm.js';
+import {normalizePcm} from '../../../src/therapy/server/static/capture-v62/capture-pcm.js';
+
+const STATIC = new URL('../../../src/therapy/server/static/', import.meta.url);
+const AUDIO = new URL('../../data/audio/', import.meta.url);
+const silero = loadSileroVad({model: readFileSync(new URL('vendor/vad/silero_vad_v6.onnx', STATIC))});
+const rigs = [];
+after(() => { for (const r of rigs) r.close(); });
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const POLICIES = {quick: [700, 1800], normal: [1200, 3200], patient: [2500, 5000]};
+
+// One render source fed sample-exact PCM16, with the page's part played the way voice-dock.js
+// and capture-runtime.js play it: an onset arms a hands-free turn, an endpoint releases it, and
+// each turn-check is answered by `answer(check, index)` after `lag` batches. `smartTurn: false`
+// is a page with no checker wired.
+function rig(rate, {loadVad = () => silero, smartTurn = true, endpoint = 'normal', answer = () => 'commit', lag = 2,
+  gesture = 'hands-free', handsFree = true} = {}) {
+  const effects = [], input = [], checks = [], queued = [];
+  let receiving = null;
+  let runner = null, revision = 0, open = null, turns = 0, seenOnsets = 0, seenEndpoints = 0;
+  const core = createCaptureCore({host: 'test', loadVad: () => {
+    const loading = loadVad();
+    Promise.resolve(loading).then(value => { runner = value; }, () => {});
+    return loading;
+  }, post(message, transfer) {
+    if (message.type === 'effect' || message.type === 'effect-start') {
+      const effect = {...message.effect, atSample: input.length, atMs: performance.now()};
+      effects.push(effect);
+      if (message.type === 'effect-start') receiving = effect.received = [];
+      if (message.effect.type === 'turn-check') {
+        assert.ok(message.effect.pcm instanceof ArrayBuffer, 'turn-check PCM is not an ArrayBuffer');
+        assert.ok(transfer?.includes(message.effect.pcm), 'turn-check PCM is not transferred');
+        const check = {...message.effect, atSample: input.length, atMs: performance.now()};
+        checks.push(check);
+        const decision = answer(check, checks.length - 1);
+        if (decision !== null) queued.push({check, decision, due: lag});
+      }
+    }
+    if (message.type === 'pcm') {
+      receiving.push(...message.pcm);
+      core.receive({type: 'pcm-accepted', id: message.id});
+    }
+  }});
+  const {port1, port2} = new MessageChannel();
+  core.receive({type: 'attach', source: 1, epoch: 'e', timeKind: 'render', rate, port: port1,
+    frameEpoch: 'f', sourceEpoch: 's', tailUs: 100000, atUs: 0});
+  const [endpointMs, endpointCapMs] = POLICIES[endpoint];
+  core.receive({type: 'meter-policy', handsFree, endpointMs, endpointCapMs, ...(smartTurn ? {smartTurn: true} : {})});
+  const send = event => core.receive({...event, revision: ++revision});
+  let seenPublications = 0;
+  const page = () => {
+    // The page takes each publication as the dispatcher does, which ends its turn's proposals.
+    const publications = effects.filter(e => e.type === 'publication');
+    for (; seenPublications < publications.length; seenPublications++) {
+      const publication = publications[seenPublications];
+      if (publication.revision !== revision) continue;
+      publication.published = true;
+      core.receive({type: 'published', id: publication.id, revision});
+    }
+    for (const item of queued) if (item.due-- === 0) {
+      core.receive({type: 'turn-check-result', id: item.check.id, checkId: item.check.checkId, decision: item.decision});
+    }
+    queued.splice(0, queued.length, ...queued.filter(item => item.due >= 0));
+    const onsets = r.detector('onset'), endpoints = r.detector('endpoint');
+    for (; seenOnsets < onsets.length; seenOnsets++) {
+      if (gesture !== 'hands-free' || open) continue;
+      const onset = onsets[seenOnsets];
+      open = `T${++turns}`;
+      send({type: 'arm', id: open, mode: 'auto', owner: 'o', session: 's', nativeUs: onset.nativeUs, source: 1,
+        deliveredUs: onset.nativeUs, pressSample: onset.sample});
+      send({type: 'promote', id: open, mode: 'hands-free'});
+      send({type: 'policy', id: open, granted: true});
+    }
+    for (; seenEndpoints < endpoints.length; seenEndpoints++) {
+      if (!open) continue;
+      const endpoint = endpoints[seenEndpoints];
+      send({type: 'release', id: open, nativeUs: endpoint.nativeUs, source: 1, releaseSample: endpoint.sample});
+      open = null;
+    }
+  };
+  let sequence = 0, closed = false;
+  const pending = [];
+  const r = {
+    rate, effects, input, checks, core,
+    get at() { return input.length + pending.length; },
+    async ready() {
+      for (let i = 0; i < 200 && !r.vadState(); i++) await sleep(5);
+      return r.vadState();
+    },
+    vadState() { return effects.findLast(e => e.type === 'diagnostic' && e.name === 'capture.vad')?.state; },
+    // A push-to-talk tap: the owner's press opens the turn before any word, and an endpoint ends it.
+    tap() {
+      open = `T${++turns}`;
+      send({type: 'arm', id: open, mode: 'manual', owner: 'o', session: 's', pressSample: input.length,
+        nativeUs: 0, source: 1, deliveredUs: 0});
+      send({type: 'promote', id: open, mode: 'tap'});
+      send({type: 'policy', id: open, granted: true});
+    },
+    async feed(pcm, {realTime = false} = {}) {
+      for (const value of pcm) pending.push(value);
+      while (pending.length >= 128) {
+        const batch = Int16Array.from(pending.splice(0, 128));
+        const first = input.length;
+        input.push(...batch);
+        port1.onmessage({data: {type: 'render-batch', protocolVersion: 4, sequence: ++sequence, pcm: batch,
+          samples: 128, filled: 1, frames: Float64Array.of(first), lengths: Uint32Array.of(128),
+          present: Uint8Array.of(1), frameEpoch: 'f', sourceEpoch: 's'}});
+        await runner?.idle?.();
+        await settle();
+        page();
+        if (realTime) await sleep(128 * 1000 / rate);
+      }
+      await runner?.idle?.();
+      await settle();
+      page();
+    },
+    detector(edge) { return effects.filter(e => e.type === 'detector' && e.edge === edge); },
+    // Every turn sealed, with the samples it published.
+    async finish() {
+      if (open) {
+        send({type: 'release', id: open, atUs: 1e12, source: 1, releaseSample: input.length});
+        open = null;
+      }
+      await r.feed(new Int16Array(Math.round(rate * 0.3)));
+      core.receive({type: 'input-barrier', atUs: 1e12});
+      await settle();
+      page();
+      r.close();
+      return effects.filter(e => e.type === 'publication' && e.published)
+        .map(publication => ({...publication, pcm: publication.received}));
+    },
+    faults() { return effects.filter(e => e.type === 'fault'); },
+    close() {
+      if (closed) return;
+      closed = true;
+      core.receive({type: 'detach', source: 1});
+      port2.close();
+    },
+  };
+  rigs.push(r);
+  return r;
+}
+
+function wav(name) {
+  const bytes = readFileSync(new URL(name, AUDIO));
+  let at = 12, data = null;
+  while (at < bytes.length) {
+    const id = bytes.toString('ascii', at, at + 4), size = bytes.readUInt32LE(at + 4);
+    if (id === 'fmt ') assert.equal(bytes.readUInt32LE(at + 12), 16000);
+    if (id === 'data') data = new Int16Array(bytes.buffer.slice(bytes.byteOffset + at + 8, bytes.byteOffset + at + 8 + size));
+    at += 8 + size + (size & 1);
+  }
+  return data;
+}
+
+const silence = (rate, ms) => new Int16Array(Math.round(rate * ms / 1000));
+const at = (pcm, rate) => rate === 16000 ? pcm : new PcmResampler(16000, rate).push(pcm);
+const tone = (rate, ms) => floatToPcm16(Float32Array.from({length: Math.round(rate * ms / 1000)},
+  (_, i) => 0.18 * Math.SQRT2 * Math.sin(2 * Math.PI * 440 * i / rate)));
+const audibleRange = (pcm, offset) => {
+  const loud = v => Math.abs(v) > 0.01 * 32768;
+  let last = pcm.length - 1;
+  while (last >= 0 && !loud(pcm[last])) last--;
+  return [offset + pcm.findIndex(loud), offset + last + 1];
+};
+
+// A runner whose stream scores frame k as probs[k], so every edge lands on a known frame.
+function scripted(probs) {
+  let queue = Promise.resolve();
+  return () => Promise.resolve({
+    stream() {
+      let k = 0;
+      return {run() {
+        const index = k++;
+        const result = queue.then(() => probs[index] ?? 0);
+        queue = result;
+        return result;
+      }};
+    },
+    idle: () => queue,
+  });
+}
+const run = (value, count) => Array(count).fill(value);
+
+// The published turns must be the input itself, at the capture rate: no sample changed,
+// dropped, repeated or added.
+function assertLossless(r, turn) {
+  const expected = normalizePcm(Int16Array.from(r.input.slice(turn.first, turn.end)), r.rate);
+  assert.equal(turn.pcm.length, expected.length, 'a turn published another length than it spans');
+  const differs = turn.pcm.findIndex((value, i) => value !== expected[i]);
+  assert.equal(differs, -1, `published PCM differs from the input at sample ${differs} of the turn`);
+}
+
+for (const rate of [16000, 48000]) {
+  test(`${rate} Hz: "extend" keeps one thought with a 1.8 s pause in one recording, sample for sample`, async () => {
+    const speech1 = at(wav('one_sentence_16k.wav'), rate), speech2 = at(wav('dia-largo.wav'), rate);
+    const play = async r => {
+      assert.equal(await r.ready(), 'ready');
+      await r.feed(silence(rate, 500));
+      const first = audibleRange(speech1, r.at);
+      await r.feed(speech1);
+      await r.feed(silence(rate, 1800));
+      const second = audibleRange(speech2, r.at);
+      await r.feed(speech2);
+      await r.feed(silence(rate, 2500));
+      return [first, second];
+    };
+
+    // Without Smart Turn the static timer cuts the thought in two at the pause.
+    const unchecked = rig(rate, {smartTurn: false});
+    await play(unchecked);
+    assert.equal((await unchecked.finish()).length, 2, 'the fixture does not reproduce the split');
+
+    const r = rig(rate, {answer: (check, index) => index === 0 ? 'extend' : 'commit'});
+    const [[start], [, end]] = await play(r);
+    const turns = await r.finish();
+    assert.deepEqual(r.faults(), []);
+    assert.equal(r.checks.length, 2, JSON.stringify(r.checks.map(c => c.atSample)));
+    assert.equal(turns.length, 1, `one thought became ${turns.length} recordings`);
+    const [turn] = turns;
+    assert.ok(turn.first <= start, `the turn starts at ${turn.first}, after its first syllable at ${start}`);
+    assert.ok(turn.end >= end, `the turn ends at ${turn.end}, before its last syllable at ${end}`);
+    assertLossless(r, turn);
+    // The check hears the open turn at 16 kHz, up to the pause, at most 8 s of it.
+    for (const check of r.checks) {
+      assert.equal(check.pcm.byteLength % 2, 0);
+      assert.ok(check.pcm.byteLength > 0 && check.pcm.byteLength <= 8 * 16000 * 2, `${check.pcm.byteLength} bytes`);
+      assert.equal(check.id, 'T1');
+    }
+    const heard = new Int16Array(r.checks[0].pcm);
+    const expected = rate === 16000 ? Int16Array.from(r.input.slice(0, r.checks[0].atSample))
+      : new PcmResampler(rate, 16000).push(Int16Array.from(r.input.slice(0, r.checks[0].atSample)));
+    const tail = Math.min(heard.length, expected.length) - 400;
+    const offset = expected.length - heard.length;
+    let energy = 0, error = 0;
+    for (let i = 0; i < tail; i++) {
+      energy += expected[offset + i] ** 2;
+      error += (heard[i] - expected[offset + i]) ** 2;
+    }
+    assert.ok(energy > 0 && error / energy < 1e-3, `the check heard other audio than the turn (${error / energy})`);
+  });
+}
+
+test('the energy detector, when the VAD cannot load, keeps the thought in one recording the same way', async () => {
+  const play = async r => {
+    assert.equal(await r.ready(), 'failed');
+    await r.feed(silence(16000, 500));
+    await r.feed(tone(16000, 600));
+    await r.feed(silence(16000, 1800));
+    await r.feed(tone(16000, 600));
+    await r.feed(silence(16000, 2500));
+  };
+  const failing = () => Promise.reject(new Error('wasm blocked'));
+  const unchecked = rig(16000, {loadVad: failing, smartTurn: false});
+  await play(unchecked);
+  assert.equal((await unchecked.finish()).length, 2);
+  const r = rig(16000, {loadVad: failing, answer: (check, index) => index === 0 ? 'extend' : 'commit'});
+  await play(r);
+  const turns = await r.finish();
+  assert.equal(r.checks.length, 2);
+  assert.equal(turns.length, 1);
+  assertLossless(r, turns[0]);
+});
+
+// Scripted: an onset at frame 1, voice through frame 5, then quiet.
+const VOICED = [0, ...run(0.9, 5)];
+const LAST_VOICE = VOICED.length * VAD_FRAME;
+const frames = ms => Math.ceil(ms * 16 / VAD_FRAME) * VAD_FRAME;
+
+async function scriptedTurn(options, {quietMs = 7000, realTime = false} = {}) {
+  const r = rig(16000, {loadVad: scripted([...VOICED, ...run(0, 1000)]), ...options});
+  assert.equal(await r.ready(), 'ready');
+  await r.feed(tone(16000, VOICED.length * 32));
+  await r.feed(silence(16000, quietMs), {realTime});
+  return r;
+}
+
+for (const [name, [endpointMs]] of Object.entries(POLICIES)) {
+  test(`${name}: "commit" seals at the pause's own sample, with no silence past it`, async () => {
+    const reference = await scriptedTurn({endpoint: name, smartTurn: false});
+    const [unchecked] = reference.detector('endpoint');
+    assert.equal(unchecked.sample, LAST_VOICE + frames(endpointMs));
+    // The answer comes 40 batches (320 ms) of audio after the pause.
+    const r = await scriptedTurn({endpoint: name, answer: () => 'commit', lag: 40});
+    const endpoints = r.detector('endpoint');
+    assert.equal(endpoints.length, 1);
+    assert.equal(r.checks.length, 1);
+    assert.equal(r.checks[0].atSample - (r.checks[0].atSample % 128), unchecked.atSample - (unchecked.atSample % 128));
+    assert.ok(endpoints[0].atSample >= r.checks[0].atSample + 40 * 128, 'the turn ended before the answer');
+    assert.equal(endpoints[0].sample, unchecked.sample, 'the cut moved off the pause');
+    assert.equal(endpoints[0].nativeUs, unchecked.nativeUs);
+    const [turn] = await r.finish();
+    assert.equal(turn.end, unchecked.sample);
+    assertLossless(r, turn);
+  });
+
+  test(`${name}: "extend" with nothing more said seals at the cap, cut at the pause`, async () => {
+    const [, capMs] = POLICIES[name];
+    const reference = await scriptedTurn({endpoint: name, smartTurn: false});
+    const [unchecked] = reference.detector('endpoint');
+    const r = await scriptedTurn({endpoint: name, answer: () => 'extend'});
+    const endpoints = r.detector('endpoint');
+    assert.equal(endpoints.length, 1, 'the extended turn never ended');
+    assert.equal(r.checks.length, 1, 'the cap asked again');
+    assert.equal(endpoints[0].sample, unchecked.sample, 'the cut moved off the pause');
+    const capSample = LAST_VOICE + frames(capMs);
+    assert.ok(endpoints[0].atSample >= capSample && endpoints[0].atSample < capSample + 2 * VAD_FRAME,
+      `ended with ${endpoints[0].atSample} samples read, the cap is at ${capSample}`);
+    const [turn] = await r.finish();
+    assert.equal(turn.end, unchecked.sample);
+  });
+}
+
+test('a check the page never answers fails open to the pause within its bound', async () => {
+  const reference = await scriptedTurn({smartTurn: false});
+  const [unchecked] = reference.detector('endpoint');
+  const r = await scriptedTurn({answer: () => null}, {quietMs: 2400, realTime: true});
+  assert.equal(r.checks.length, 1);
+  const endpoints = r.detector('endpoint');
+  assert.equal(endpoints.length, 1, 'a hung check held the recording open');
+  const waited = endpoints[0].atMs - r.checks[0].atMs;
+  assert.ok(waited >= SMART_TURN_TIMEOUT_MS && waited <= SMART_TURN_TIMEOUT_MS + 200, `failed open after ${waited} ms`);
+  assert.equal(endpoints[0].sample, unchecked.sample);
+});
+
+test('the page turns timeout, error, offline and any odd answer into "commit", and only "extend" into extend', async () => {
+  const hung = () => new Promise(() => {});
+  const started = performance.now();
+  assert.equal(await turnDecision(hung, new ArrayBuffer(2)), 'commit');
+  const waited = performance.now() - started;
+  assert.ok(waited >= SMART_TURN_TIMEOUT_MS - 5 && waited < SMART_TURN_TIMEOUT_MS + 100, `${waited} ms`);
+  let aborted = false;
+  await turnDecision((pcm, signal) => new Promise(() => { signal.addEventListener('abort', () => { aborted = true; }); }),
+    new ArrayBuffer(2));
+  assert.ok(aborted, 'the hung request was never aborted');
+  assert.equal(await turnDecision(() => Promise.reject(new TypeError('offline')), new ArrayBuffer(2)), 'commit');
+  assert.equal(await turnDecision(() => { throw new Error('sync'); }, new ArrayBuffer(2)), 'commit');
+  for (const odd of [undefined, null, 'EXTEND', {decision: 'extend'}, 'maybe']) {
+    assert.equal(await turnDecision(() => Promise.resolve(odd), new ArrayBuffer(2)), 'commit', String(odd));
+  }
+  assert.equal(await turnDecision(() => Promise.resolve('extend'), new ArrayBuffer(2)), 'extend');
+  assert.equal(await turnDecision(() => Promise.resolve('commit'), new ArrayBuffer(2)), 'commit');
+});
+
+test('a stale "commit" for a pause the owner spoke through never cuts the resumed speech', async () => {
+  // Voice, a pause long enough to ask, voice again before the answer, then a pause that ends it.
+  const probs = [...VOICED, ...run(0, 45), ...run(0.9, 30), ...run(0, 200)];
+  const r = rig(16000, {loadVad: scripted(probs), lag: 60, answer: () => 'commit'});
+  assert.equal(await r.ready(), 'ready');
+  await r.feed(tone(16000, probs.length * 32));
+  const endpoints = r.detector('endpoint');
+  assert.equal(r.checks.length, 2);
+  assert.notEqual(r.checks[0].checkId, r.checks[1].checkId);
+  assert.equal(endpoints.length, 1, JSON.stringify(endpoints.map(e => e.sample)));
+  const resumedEnd = (VOICED.length + 45 + 30) * VAD_FRAME;
+  assert.equal(endpoints[0].sample, resumedEnd + frames(1200), 'the turn was cut at the first pause');
+  const turns = await r.finish();
+  assert.equal(turns.length, 1);
+  assertLossless(r, turns[0]);
+});
+
+test('each pause of one monologue asks again, up to eight, then the static timer ends it', async () => {
+  const pause = [...run(0, 45), ...run(0.9, 10)];
+  const probs = [...VOICED, ...Array(12).fill(pause).flat(), ...run(0, 200)];
+  const r = rig(16000, {loadVad: scripted(probs), answer: () => 'extend'});
+  assert.equal(await r.ready(), 'ready');
+  await r.feed(tone(16000, (VOICED.length + 8 * pause.length + 45) * 32));
+  assert.equal(r.detector('onset').length, 1);
+  assert.equal(r.checks.length, 8);
+  assert.equal(new Set(r.checks.map(c => c.checkId)).size, 8);
+  assert.ok(r.checks.every(c => c.id === 'T1'));
+  const ninthPause = (VOICED.length + 8 * pause.length) * VAD_FRAME;
+  assert.deepEqual(r.detector('endpoint').map(e => e.sample), [ninthPause + frames(1200)]);
+});
+
+test('push-to-talk taps never ask, in either listening mode, and end exactly where they did', async () => {
+  for (const handsFree of [false, true]) {
+    const reference = rig(16000, {loadVad: scripted([...VOICED, ...run(0, 1000)]), gesture: 'tap', smartTurn: false, handsFree});
+    const r = rig(16000, {loadVad: scripted([...VOICED, ...run(0, 1000)]), gesture: 'tap', handsFree});
+    for (const each of [reference, r]) {
+      if (handsFree) assert.equal(await each.ready(), 'ready');
+      each.tap();
+      await each.feed(tone(16000, VOICED.length * 32));
+      await each.feed(silence(16000, 4000));
+    }
+    assert.deepEqual(r.checks, [], `hands-free ${handsFree}: a tap asked Smart Turn`);
+    assert.deepEqual(r.detector('endpoint').map(e => e.sample), reference.detector('endpoint').map(e => e.sample));
+  }
+});
+
+test('a turn the microphone stops feeding during a check still ends, at the pause', async () => {
+  const reference = await scriptedTurn({smartTurn: false});
+  const [unchecked] = reference.detector('endpoint');
+  const r = rig(16000, {loadVad: scripted([...VOICED, ...run(0, 1000)]), answer: () => 'extend'});
+  assert.equal(await r.ready(), 'ready');
+  await r.feed(tone(16000, VOICED.length * 32));
+  await r.feed(silence(16000, 1300));
+  assert.equal(r.checks.length, 1);
+  await sleep(1200 + 150 + 200);
+  assert.deepEqual(r.detector('endpoint').map(e => e.sample), [unchecked.sample]);
+});

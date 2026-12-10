@@ -91,13 +91,47 @@ function relayClock(offsetUs, attachedUs, canCalibratePage = false) {
   };
 }
 
-export function createCaptureCore({post, host}) {
+const loadSileroVad = () => import("./silero-vad.js").then(module => module.loadSileroVad());
+
+export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
   const STOP_DEADLINE_MS = 11_000;
   const STOP_IDLE_MS = 2_000;
   const METER_STALE_MS = 150;
   const CHECKPOINT_INTERVAL_MS = 2000;
   const FIRST_CHECKPOINT_DELAY_MS = 100;
-  const VOICE_THRESHOLD = 0.045;
+  // Hands-free onset runs on a 180 Hz high-passed copy, never on the recorded PCM. A turn opens
+  // only after sustained voiced windows, louder and longer while a reply plays from the speaker.
+  const SPEECH_HPF_HZ = 180;
+  const NOISE_FLOOR_START = 0.01;
+  const NOISE_FLOOR_MAX = 0.08;
+  const IDLE_THRESHOLD_MIN = 0.055;
+  const BARGE_IN_THRESHOLD_MIN = 0.11;
+  const VOICED_MAX_ZCR = 0.38;
+  const ACTIVE_MAX_ZCR = 0.42;
+  const IDLE_ONSET_WINDOWS = 3;
+  const BARGE_IN_ONSET_WINDOWS = 7;
+  const MAX_DIP_WINDOWS = 1;
+  const DUCK_WINDOWS = 2;
+  // In hands-free, Silero VAD decides instead once its model is running: 32 ms frames of a 16 kHz
+  // copy. Until then, and whenever it cannot keep up or fails, the energy detector above decides.
+  const VAD_RATE = 16000;
+  const VAD_FRAME = 512;
+  const VAD_IDLE_PROB = 0.55;
+  const VAD_BARGE_IN_PROB = 0.8;
+  const VAD_BARGE_IN_RMS = 0.06;
+  const VAD_ACTIVE_PROB = 0.4;
+  const VAD_IDLE_ONSET_FRAMES = 5;
+  const VAD_BARGE_IN_ONSET_FRAMES = 10;
+  const VAD_MAX_PENDING = 8;
+  // A hands-free pause asks the page's Smart Turn check whether the thought is complete before
+  // the turn ends. The check hears a 16 kHz copy of at most 8 s; the cut stays at the pause.
+  const TURN_CHECK_RATE = 16000;
+  const TURN_CHECK_SAMPLES = 8 * TURN_CHECK_RATE;
+  // Keep 600 ms before confirmed onset (covers 320 ms barge-in onset + pre-roll) without uploading
+  // seconds of pre-speech room silence on short turns.
+  const TURN_CHECK_PREROLL_SAMPLES = Math.round(0.6 * TURN_CHECK_RATE);
+  const TURN_CHECK_FALLBACK_MS = 350 + 50;
+  const TURN_CHECK_LIMIT = 8;
   const ledger = new TurnLedger();
   const readers = new Map();
   const nativeFrames = new Map();
@@ -112,6 +146,16 @@ export function createCaptureCore({post, host}) {
   const transfers = [];
   let transferId = 0;
   let endpointUs = 1_200_000;
+  let endpointCapUs = 3_200_000;
+  let smartTurn = false;
+  let turnCheckId = 0;
+  const handsFreeIds = new Set();
+  const turnChecks = new Map();
+  let replyPlaying = false;
+  let handsFree = false;
+  let vadRunner = null;
+  let vadLoading = false;
+  let vadFailed = false;
   let checkpointsEnabled = false;
 
   const nowUs = () => (performance.timeOrigin + performance.now()) * 1000;
@@ -196,6 +240,7 @@ export function createCaptureCore({post, host}) {
           clearTimeout(checkpoints.get(id));
           checkpoints.delete(id);
           armedIds.delete(id);
+          handsFreeIds.delete(id);
         }
       }
       postEffect(effect);
@@ -254,6 +299,11 @@ export function createCaptureCore({post, host}) {
     }
   }
 
+  function handsFreeTurn(source) {
+    for (const id of handsFreeIds) if (ledger.sourceForTurn(id) === source) return id;
+    return null;
+  }
+
   function sendLevel(source, level, readThroughUs) {
     const display = displayLevels.get(source);
     if (!display) return;
@@ -265,51 +315,290 @@ export function createCaptureCore({post, host}) {
     postEffect({type: "level", source, level, readThroughUs});
   }
 
+  function startVad() {
+    if (vadRunner || vadLoading || vadFailed) return;
+    const failed = () => {
+      vadFailed = true;
+      postEffect({type: "diagnostic", name: "capture.vad", state: "failed"});
+    };
+    let loading;
+    try {
+      loading = loadVad();
+    } catch {
+      failed();
+      return;
+    }
+    vadLoading = true;
+    Promise.resolve(loading).then(runner => {
+      vadLoading = false;
+      vadRunner = runner;
+      postEffect({type: "diagnostic", name: "capture.vad", state: "ready"});
+    }, () => {
+      vadLoading = false;
+      failed();
+    });
+  }
+
   // A render source's edges also carry their sample index: its hands-free turns are cut by index.
   function meterSource(source, render = false) {
     let levelSquares = 0;
     let levelSamples = 0;
+    let speechSquares = 0;
+    let crossings = 0;
+    let previousX = 0;
+    let previousY = 0;
+    let previousSign = 0;
+    let noiseFloor = NOISE_FLOOR_START;
+    let candidate = null;
     let lastVoiceUs = null;
     let idle = null;
-    const edge = (name, nativeUs, back) => {
+    let neural = null;
+    let neuralFailed = false;
+    let heard = null;
+    let hold = null;
+    let checks = 0;
+    const sampleAt = back => render ? ledger.sourceSampleCount(source) - back : undefined;
+    const edge = (name, nativeUs, sample) => {
       const effect = {type: "detector", source, edge: name, nativeUs};
-      if (render) effect.sample = ledger.sourceSampleCount(source) - back;
+      if (render) effect.sample = sample;
       postEffect(effect);
     };
-    const endpoint = (nativeUs, back = 0) => {
+    const duck = active => postEffect({type: "detector", source, edge: "barge-candidate", active});
+    const endCandidate = () => {
+      if (candidate?.ducked) duck(false);
+      candidate = null;
+    };
+    const dropHold = () => {
+      if (!hold) return;
+      clearTimeout(hold.timer);
+      turnChecks.delete(hold.checkId);
+      hold = null;
+    };
+    const endpoint = (nativeUs, sample) => {
       lastVoiceUs = null;
-      edge("endpoint", nativeUs, back);
+      dropHold();
+      checks = 0;
+      if (heard) heard.floor = heard.total;
+      edge("endpoint", nativeUs, sample);
+    };
+    const quietFor = (nativeUs, rate, spanUs = endpointUs) => Math.round(nativeUs * rate / 1_000_000)
+      - Math.round(lastVoiceUs * rate / 1_000_000) >= Math.ceil(spanUs * rate / 1_000_000);
+    // The check's read-only 16 kHz copy of this source; the recorded PCM never passes through here.
+    const keepTurnAudio = (channel, rate) => {
+      if (!handsFree || !smartTurn) {
+        heard = null;
+        return;
+      }
+      if (heard?.rate !== rate) {
+        heard = {rate, resampler: rate === TURN_CHECK_RATE ? null : new PcmResampler(rate, TURN_CHECK_RATE),
+          ring: new Int16Array(TURN_CHECK_SAMPLES), total: 0, floor: 0};
+      }
+      const pcm = Int16Array.from(channel, x => Math.max(-32768, Math.min(32767, Math.round(x * 32768))));
+      for (const value of heard.resampler ? heard.resampler.push(pcm) : pcm) {
+        heard.ring[heard.total++ % TURN_CHECK_SAMPLES] = value;
+      }
+    };
+    const turnAudio = () => {
+      const count = Math.min(heard.total - heard.floor, TURN_CHECK_SAMPLES);
+      const pcm = new Int16Array(count);
+      for (let i = 0; i < count; i++) pcm[i] = heard.ring[(heard.total - count + i) % TURN_CHECK_SAMPLES];
+      return pcm.buffer;
+    };
+    // A pause in an open hands-free turn: the recording stays open while the page asks, and
+    // whatever ends it (commit, the page's silence, the cap) cuts at this pause.
+    const pause = (nativeUs, sample) => {
+      const id = heard && checks < TURN_CHECK_LIMIT ? handsFreeTurn(source) : null;
+      if (id === null) {
+        endpoint(nativeUs, sample);
+        return;
+      }
+      checks++;
+      const check = {checkId: ++turnCheckId, nativeUs, sample, timer: null};
+      const settle = decision => {
+        clearTimeout(check.timer);
+        turnChecks.delete(check.checkId);
+        if (decision !== "extend") endpoint(check.nativeUs, check.sample);
+      };
+      hold = check;
+      turnChecks.set(check.checkId, settle);
+      check.timer = setTimeout(() => settle("commit"), TURN_CHECK_FALLBACK_MS);
+      const pcm = turnAudio();
+      post({type: "effect", effect: {type: "turn-check", id, checkId: check.checkId, source, pcm}}, [pcm]);
+    };
+    // One window or frame of an open turn. Voice drops any check of the pause it ends.
+    const openTurn = (voice, nativeUs, sample, rate) => {
+      if (voice) {
+        lastVoiceUs = nativeUs;
+        dropHold();
+      } else if (hold) {
+        if (quietFor(nativeUs, rate, Math.max(endpointUs, endpointCapUs))) endpoint(hold.nativeUs, hold.sample);
+      } else if (quietFor(nativeUs, rate)) pause(nativeUs, sample);
+    };
+    // One voiced window or frame of a candidate turn; it opens once enough of them hold.
+    const advanceCandidate = (voiced, nativeUs, sample, onsetCount, duckReady) => {
+      if (!candidate) {
+        if (!voiced) return;
+        // The opening syllable is in the first voiced window: the turn starts there, not at confirmation.
+        candidate = {startUs: nativeUs, startSample: sample, voiced: 0, dips: 0, ducked: false};
+      }
+      if (voiced) candidate.voiced++;
+      else if (++candidate.dips > MAX_DIP_WINDOWS) {
+        endCandidate();
+        return;
+      }
+      if (candidate.voiced >= onsetCount) {
+        if (heard) heard.floor = Math.max(heard.floor, heard.total - TURN_CHECK_PREROLL_SAMPLES);
+        edge("onset", candidate.startUs, candidate.startSample);
+        endCandidate();
+        lastVoiceUs = nativeUs;
+      } else if (replyPlaying && !candidate.ducked && candidate.voiced >= DUCK_WINDOWS && duckReady) {
+        candidate.ducked = true;
+        duck(true);
+      }
+    };
+    const detect = (speechLevel, zcr, nativeUs, back, rate) => {
+      const idleThreshold = Math.max(IDLE_THRESHOLD_MIN, noiseFloor * 3);
+      const bargeInThreshold = Math.max(BARGE_IN_THRESHOLD_MIN, noiseFloor * 4.5);
+      const activeThreshold = replyPlaying ? bargeInThreshold : idleThreshold;
+      const voiced = speechLevel >= activeThreshold && zcr <= VOICED_MAX_ZCR;
+      if (lastVoiceUs === null && !candidate && !voiced) {
+        if (speechLevel < noiseFloor) noiseFloor += 0.15 * (speechLevel - noiseFloor);
+        else if (!replyPlaying && speechLevel < activeThreshold) {
+          noiseFloor = Math.min(NOISE_FLOOR_MAX, noiseFloor + 0.02 * (speechLevel - noiseFloor));
+        }
+      }
+      if (neural?.deciding) return;
+      if (lastVoiceUs !== null) {
+        openTurn(speechLevel >= idleThreshold * 0.75 && zcr <= ACTIVE_MAX_ZCR, nativeUs, sampleAt(back), rate);
+        return;
+      }
+      advanceCandidate(voiced, nativeUs, sampleAt(back), replyPlaying ? BARGE_IN_ONSET_WINDOWS : IDLE_ONSET_WINDOWS, true);
+    };
+    const detectSpeech = (prob, speechLevel, nativeUs, sample, rate) => {
+      // The energy detector hands over between candidates, never inside one.
+      if (!neural.deciding) {
+        if (candidate) return;
+        neural.deciding = true;
+      }
+      if (lastVoiceUs !== null) {
+        openTurn(prob >= VAD_ACTIVE_PROB, nativeUs, sample, rate);
+        return;
+      }
+      const voiced = replyPlaying ? prob >= VAD_BARGE_IN_PROB && speechLevel >= VAD_BARGE_IN_RMS : prob >= VAD_IDLE_PROB;
+      advanceCandidate(voiced, nativeUs, sample, replyPlaying ? VAD_BARGE_IN_ONSET_FRAMES : VAD_IDLE_ONSET_FRAMES,
+        voiced);
+    };
+    const stopNeural = reason => {
+      if (neural?.deciding) endCandidate();
+      neural = null;
+      if (reason) {
+        neuralFailed = true;
+        postEffect({type: "diagnostic", name: "capture.vad", state: "fallback", reason, source});
+      }
+    };
+    // Nothing read for an endpoint ends an open turn, whichever detector opened it.
+    const armStall = readThroughUs => {
+      clearTimeout(idle);
+      if (lastVoiceUs === null) return;
+      idle = setTimeout(() => {
+        if (!readers.has(source)) return;
+        sendLevel(source, 0, readThroughUs);
+        if (hold) endpoint(hold.nativeUs, hold.sample);
+        else endpoint(readThroughUs, sampleAt(0));
+      }, endpointUs / 1000 + METER_STALE_MS);
+    };
+    // Silero hears a read-only 16 kHz copy; the recorded PCM never passes through here.
+    const listen = (channel, readThroughUs, rate) => {
+      if (!handsFree || !vadRunner || neuralFailed) {
+        if (neural) stopNeural();
+        return;
+      }
+      try {
+        hear(channel, readThroughUs, rate);
+      } catch {
+        stopNeural("error");
+      }
+    };
+    const hear = (channel, readThroughUs, rate) => {
+      neural ??= {stream: vadRunner.stream(), rate, deciding: false, pending: 0, fed: 0, framed: 0,
+        resampler: rate === VAD_RATE ? null : new PcmResampler(rate, VAD_RATE), frame: new Float32Array(VAD_FRAME),
+        filled: 0, squares: 0, previousX: 0, previousY: 0, alpha: 1 / (1 + (2 * Math.PI * SPEECH_HPF_HZ) / VAD_RATE)};
+      const state = neural;
+      if (state.rate !== rate) {
+        stopNeural("rate");
+        return;
+      }
+      const copy = state.resampler ? Float32Array.from(state.resampler.push(floatToPcm16(channel)), v => v / 32768) : channel;
+      state.fed += channel.length;
+      state.readThroughUs = readThroughUs;
+      for (const x of copy) {
+        const y = state.alpha * (state.previousY + x - state.previousX);
+        state.previousX = x;
+        state.previousY = y;
+        state.squares += y * y;
+        state.frame[state.filled++] = x;
+        if (state.filled < VAD_FRAME) continue;
+        state.framed += VAD_FRAME;
+        const back = Math.max(0, state.fed - Math.round(state.framed * rate / VAD_RATE));
+        const nativeUs = readThroughUs - back * 1_000_000 / rate;
+        const sample = sampleAt(back);
+        const speechLevel = Math.sqrt(state.squares / VAD_FRAME);
+        const frame = state.frame.slice();
+        state.filled = 0;
+        state.squares = 0;
+        if (state.pending >= VAD_MAX_PENDING) {
+          stopNeural("backlog");
+          return;
+        }
+        state.pending++;
+        state.stream.run(frame).then(prob => {
+          state.pending--;
+          if (neural !== state) return;
+          const opening = lastVoiceUs === null;
+          detectSpeech(prob, speechLevel, nativeUs, sample, rate);
+          if (opening && lastVoiceUs !== null) armStall(state.readThroughUs);
+        }, () => {
+          state.pending--;
+          if (neural === state) stopNeural("inference");
+        });
+      }
     };
     const read = (channel, readThroughUs, rate) => {
+      keepTurnAudio(channel, rate);
       const window = Math.round(rate / 20);
+      const alpha = 1 / (1 + (2 * Math.PI * SPEECH_HPF_HZ) / rate);
       for (let i = 0; i < channel.length; i++) {
-        levelSquares += channel[i] * channel[i];
+        const x = channel[i];
+        levelSquares += x * x;
         levelSamples++;
-        if (levelSamples !== window) continue;
-        const nativeUs = readThroughUs - (channel.length - i - 1) * 1_000_000 / rate;
-        const level = Math.sqrt(levelSquares / levelSamples);
-        sendLevel(source, level, readThroughUs);
-        if (level >= VOICE_THRESHOLD) {
-          if (lastVoiceUs === null) edge("onset", nativeUs, channel.length - i - 1);
-          lastVoiceUs = nativeUs;
-        } else if (lastVoiceUs !== null
-          && Math.round(nativeUs * rate / 1_000_000) - Math.round(lastVoiceUs * rate / 1_000_000)
-            >= Math.ceil(endpointUs * rate / 1_000_000)) {
-          endpoint(nativeUs, channel.length - i - 1);
+        const y = alpha * (previousY + x - previousX);
+        previousX = x;
+        previousY = y;
+        speechSquares += y * y;
+        const sign = Math.sign(y);
+        if (sign !== 0) {
+          if (previousSign !== 0 && sign !== previousSign) crossings++;
+          previousSign = sign;
         }
+        if (levelSamples !== window) continue;
+        const back = channel.length - i - 1;
+        const nativeUs = readThroughUs - back * 1_000_000 / rate;
+        sendLevel(source, Math.sqrt(levelSquares / levelSamples), readThroughUs);
+        detect(Math.sqrt(speechSquares / window), crossings / window, nativeUs, back, rate);
         levelSquares = 0;
         levelSamples = 0;
+        speechSquares = 0;
+        crossings = 0;
       }
-      clearTimeout(idle);
-      if (lastVoiceUs !== null) {
-        idle = setTimeout(() => {
-          if (!readers.has(source)) return;
-          sendLevel(source, 0, readThroughUs);
-          endpoint(readThroughUs);
-        }, endpointUs / 1000 + METER_STALE_MS);
-      }
+      listen(channel, readThroughUs, rate);
+      armStall(readThroughUs);
     };
-    return {read, close: () => clearTimeout(idle)};
+    return {read, close: () => {
+      clearTimeout(idle);
+      dropHold();
+      endCandidate();
+      neural = null;
+    }};
   }
 
   async function readSource(source, reader, metadata) {
@@ -1062,7 +1351,18 @@ export function createCaptureCore({post, host}) {
         return;
       }
       if (event.type === "meter-policy") {
-        endpointUs = event.endpointMs * 1000;
+        const wasHandsFree = handsFree;
+        if (Number.isFinite(event.endpointMs)) endpointUs = event.endpointMs * 1000;
+        if (Number.isFinite(event.endpointCapMs)) endpointCapUs = event.endpointCapMs * 1000;
+        if (typeof event.smartTurn === "boolean") smartTurn = event.smartTurn;
+        if (typeof event.replyPlaying === "boolean") replyPlaying = event.replyPlaying;
+        if (typeof event.handsFree === "boolean") handsFree = event.handsFree;
+        if (handsFree && !wasHandsFree) vadFailed = false;
+        if (handsFree) startVad();
+        return;
+      }
+      if (event.type === "turn-check-result") {
+        turnChecks.get(event.checkId)?.(event.decision);
         return;
       }
       if (event.type === "level-accepted") {
@@ -1172,6 +1472,8 @@ export function createCaptureCore({post, host}) {
       if (event.type === "fault" && event.reason === "clock_unavailable") {
         relays.get(event.source)?.finishClockWait?.("rejected");
       }
+      if (event.type === "promote" && event.mode === "hands-free") handsFreeIds.add(event.id);
+      else if (["promote", "release", "cancel", "draft"].includes(event.type)) handsFreeIds.delete(event.id);
       advance(event);
       if (event.type === "release" || event.type === "draft") deadline(event.id, true);
       if (event.type === "interrupt") for (const id of armedIds) deadline(id);

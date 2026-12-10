@@ -148,3 +148,43 @@ class AccountMiddleware:
             await self.app(scope, receive, send)
         finally:
             current_account.reset(reset)
+
+
+async def admit_websocket(scope: Scope) -> tuple[SignedIn | None, str | None]:
+    """The sign-in a WebSocket handshake carries, or why it is refused.
+
+    The rules of a write, as for ``POST /api/offer``: a handshake from another site,
+    signed out, or locked is refused. Unlike a write, an Origin whose host is the
+    handshake's Host is this app on another of its names.
+    """
+    if not auth_required():
+        return None, None
+    scheme = {"ws": "http", "wss": "https"}.get(str(scope.get("scheme")), scope.get("scheme"))
+    origin = _header(scope, b"origin")
+    # The app answers on more than one name (the public URL and the tailnet's), and a
+    # browser need not send Sec-Fetch-Site on a handshake: an Origin naming the host the
+    # browser connected to, with the public URL's scheme (TLS ends at the proxy), is this
+    # app's own page.
+    configured = public_url()
+    expected_scheme = urlsplit(configured).scheme if configured is not None else scheme
+    host = _header(scope, b"host") or ""
+    parts = urlsplit(origin) if origin is not None else None
+    own_host = (
+        parts is not None
+        and host != ""
+        and _header(scope, b"sec-fetch-site") is None
+        and parts.scheme == expected_scheme
+        and parts.netloc == host
+    )
+    if not own_host and not _from_this_origin({**scope, "scheme": scheme}, "POST", guarded=True):
+        return None, "cross_site"
+    token = request_cookie(scope, SESSION_COOKIE)
+    signed_in = (
+        None if token is None
+        else await anyio.to_thread.run_sync(catalog_for().resolve_session, token)
+    )
+    if signed_in is None:
+        return None, "signed_out"
+    if signed_in.locked:
+        return None, "locked"
+    return signed_in, None

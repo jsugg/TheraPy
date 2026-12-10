@@ -1,0 +1,148 @@
+"""Scribe hears a live turn while it is spoken, so its words are ready at release.
+
+The hook is `streaming_stt`'s: in the main process, each turn on the ingest hub
+is streamed to Scribe in its 100 ms frames, committed when the turn ends, and
+the committed transcript is handed to the inference service under the turn and
+the digest of exactly the audio Scribe heard. The worker's transcribe of the
+stored turn asks the service for it and uses it only when the stored audio is
+that audio (`StreamedTurns.recall_transcript`); otherwise it decodes as usual.
+
+Nothing reaches Scribe until a frame is loud enough to hold speech, so a silent
+turn never opens a connection. A turn cancelled mid-way, refused, or trimmed
+to other audio than Scribe heard keeps nothing. A Scribe failure is reported as
+`stt.provider_fallback` and the worker decodes the turn without it.
+
+Off unless `THERAPY_STT=elevenlabs` in the main process, and only with the
+inference service, which is where the worker finds the transcript.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import logging
+import os
+from collections.abc import Awaitable, Callable
+from typing import Final, Protocol
+
+import numpy as np
+
+from therapy.observability.logging import emit_event
+from therapy.speech import scribe
+from therapy.voice.fence import DEFAULT_ACCOUNT_ID, own_session
+from therapy.voice.stream_wire import PcmFrame, SpanMark, TurnAudioStream, TurnEnded
+
+RATE: Final = scribe.RATE
+
+#: Takes the turn's transcript: (sha256 hex of the audio heard, samples, its first loud sample, text, language).
+type Remember = Callable[[str, int, int, str, str | None], Awaitable[None]]
+
+
+def _first_loud(pcm: bytes) -> int:
+    samples = np.abs(np.frombuffer(pcm, dtype=np.int16).astype(np.int32))
+    return int(np.flatnonzero(samples >= scribe.SILENT_PEAK_ABS)[0])
+
+
+class LiveScribe:
+    """One turn's frames to Scribe as they arrive; its transcript to `remember` on acceptance."""
+
+    def __init__(self, stt: scribe.ScribeSTT, remember: Remember) -> None:
+        self._stt = stt
+        self._remember = remember
+
+    async def run(self, stream: TurnAudioStream) -> None:
+        if stream.rate != RATE:
+            return
+        try:
+            await self._run(stream)
+        except scribe.ScribeError as failure:
+            emit_event(
+                "stt.provider_fallback",
+                severity=logging.WARNING,
+                component="voice",
+                operation=self._stt.name,
+                outcome="fallback",
+                error_type=failure.reason,
+                http_status=failure.status,
+                turn_id=stream.turn_id,
+            )
+
+    async def _run(self, stream: TurnAudioStream) -> None:
+        heard = await self._hear(stream)
+        if heard is not None:
+            await self._remember(*heard)
+
+    async def _hear(self, stream: TurnAudioStream) -> tuple[str, int, int, str, str | None] | None:
+        held: list[bytes] = []
+        events = stream.events()
+        async for item in events:
+            if isinstance(item, SpanMark) and item.kind == "cancelled" or isinstance(item, TurnEnded):
+                return None
+            if not isinstance(item, PcmFrame):
+                continue
+            held.append(item.pcm)
+            if scribe.silent(item.pcm):
+                continue
+            if not self._stt.available:
+                return None
+            first_loud = sum(len(pcm) for pcm in held[:-1]) // 2 + _first_loud(item.pcm)
+            digest = hashlib.sha256()
+            samples = 0
+            async with self._stt.session() as session:
+                for pcm in held:
+                    await session.send(pcm)
+                    digest.update(pcm)
+                    samples += len(pcm) // 2
+                async for event in events:
+                    if isinstance(event, PcmFrame):
+                        await session.send(event.pcm)
+                        digest.update(event.pcm)
+                        samples += len(event.pcm) // 2
+                    elif isinstance(event, SpanMark) and event.kind == "cancelled":
+                        return None
+                    elif isinstance(event, TurnEnded):
+                        if event.status != "accepted" or event.sha256 != digest.hexdigest():
+                            return None
+                        await session.send(b"", commit=True)
+                        transcript = await session.result()
+                        return digest.hexdigest(), samples, first_loud, transcript.text, transcript.language
+            return None
+        return None
+
+
+async def _watch(stream: TurnAudioStream, stt: scribe.ScribeSTT) -> None:
+    from therapy.inference.client import InferenceUnavailable, inference_client
+
+    session_id = getattr(stream, "session_id", None)
+    account_id = getattr(stream, "account_id", DEFAULT_ACCOUNT_ID)
+    if isinstance(session_id, str) and isinstance(account_id, str):
+        own_session(session_id, account_id=account_id)
+    client = inference_client()
+
+    async def remember(sha256: str, samples: int, first_loud: int, text: str, language: str | None) -> None:
+        await client.remember_transcript(
+            stream.turn_id, sha256=sha256, samples=samples, first_loud=first_loud, text=text, language=language,
+        )
+
+    with contextlib.suppress(InferenceUnavailable):
+        await LiveScribe(stt, remember).run(stream)
+
+
+class IngestHub(Protocol):
+    def subscribe(self, callback: Callable[[TurnAudioStream], None]) -> Callable[[], None]: ...
+
+
+def attach(hub: IngestHub, stt: scribe.ScribeSTT | None = None) -> Callable[[], None] | None:
+    """Stream every live turn on `hub` to Scribe; None when Scribe or the service is off."""
+    stt = stt or scribe.configured()
+    if stt is None or not os.environ.get("THERAPY_INFERENCE_SOCKET"):
+        return None
+    watching: set[asyncio.Task[None]] = set()
+
+    def on_turn(stream: TurnAudioStream) -> None:
+        task = asyncio.ensure_future(_watch(stream, stt))
+        watching.add(task)
+        task.add_done_callback(watching.discard)
+
+    return hub.subscribe(on_turn)

@@ -89,7 +89,7 @@ clean-scratch: ## Remove stale, uncited E2E scratch entries
 # serial pass still caught its aftermath (2 of ~10 gates, load1 7-14). See
 # `_REALTIME_AUDIO_FILES` in tests/suites/dom/conftest.py. A command-line -m
 # replaces addopts' marker expression, so each pass carries the whole of it.
-HOST_PARALLEL_MARKERS := not e2e and not topology and not ac1_native_campaign and not realtime_audio and not real_device
+HOST_PARALLEL_MARKERS := not e2e and not topology and not ac1_native_campaign and not realtime_audio and not real_device and not stt_parity
 REALTIME_AUDIO_MARKERS := dom and realtime_audio and not ac1_native_campaign and not real_device
 
 test: ## Exclusive then parallel container integration, then host suite
@@ -179,7 +179,11 @@ meta: test-meta
 
 .PHONY: test-integration integration
 test-integration: ## Just the integration suite
-	$(RUN) python -m pytest -m integration $(ARGS)
+	$(RUN) python -m pytest -m "integration and not stt_parity" $(ARGS)
+
+.PHONY: test-stt-parity
+test-stt-parity: ## Streaming STT against real Whisper: accuracy bar, latency, trims (run under the exclusive lock)
+	$(PY) -m pytest tests/suites/integration/test_speech_read_while_spoken_matches_the_whole_turn.py -m stt_parity $(ARGS)
 
 integration: test-integration
 
