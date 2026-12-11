@@ -719,10 +719,16 @@ class SeamStallWatcher(threading.Thread):
         self._read_fd = read_fd
         self._on_stall = on_stall
         self._stopped = threading.Event()
+        self._started_at: float | None = None
         # `wake_r` is public on purpose: the stall-watcher unit tests drive
         # `run` with a scripted `select` and must name the wake fd as readable.
         self.wake_r, self._wake_w = os.pipe()
         os.set_blocking(self._wake_w, False)
+
+    def start(self) -> None:
+        """Anchor the stall clock before yielding to a potentially starved thread."""
+        self._started_at = clock.now()
+        super().start()
 
     def stop(self) -> None:
         """Request the watching thread to exit and wake it out of select."""
@@ -755,7 +761,7 @@ class SeamStallWatcher(threading.Thread):
         #     gate exists to catch. The gap is already the whole hold after one
         #     post-hold step, so measuring it still reports that stall.
         stalled = False
-        last_beat = clock.now()
+        last_beat = self._started_at if self._started_at is not None else clock.now()
         while True:
             if self._stopped.is_set():
                 # Stop is requested at the loop top, not only via the wake byte:

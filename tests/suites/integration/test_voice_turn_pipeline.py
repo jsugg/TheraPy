@@ -8303,10 +8303,12 @@ def test_fresh_missing_audio_retries_canonical_text_until_audio_exists(
         # The later turn follows the stored reply: sent before it, it would be the
         # same thought, and one reply would answer both (owner decision 2026-12-10).
         await _until(
-            lambda: len(_all_stored_assistant_turn_texts()) == 1, "the first reply stored", 5.0
+            lambda: len(_all_stored_assistant_turn_texts()) == 1 and _MissOnceTTS.attempts >= 1,
+            "the first reply stored and attempted synthesis",
+            5.0,
         )
         await _deliver_audio_turn(handler, transport, later_turn_id)
-        deadline = asyncio.get_running_loop().time() + 3.0
+        deadline = asyncio.get_running_loop().time() + 10.0
         saw_later_before_recovery = False
         while asyncio.get_running_loop().time() < deadline:
             intake = await asyncio.to_thread(

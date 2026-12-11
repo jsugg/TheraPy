@@ -26,6 +26,7 @@ import asyncio
 import io
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -402,6 +403,44 @@ def _on_loop_load_blocks_the_seam(on_stall: Callable[[Stall], None]) -> None:
     asyncio.run(scenario())
 
 
+def test_seam_watcher_reports_hold_when_thread_starts_after_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A watcher thread starved until stop() must measure from start(), not run()."""
+    from therapy.observability import stalls as stalls_module
+    from therapy.observability.stalls import SeamStallWatcher
+
+    reported: list[Stall] = []
+    read_fd, write_fd = os.pipe()
+    watcher = SeamStallWatcher(
+        blame="runtime._default_pipeline_runner",
+        timeout_s=0.05,
+        threshold_s=0.4,
+        read_fd=read_fd,
+        on_stall=reported.append,
+    )
+
+    def _no_spawn(_thread: threading.Thread) -> None:
+        return None
+
+    try:
+        fake = _FakeClock(start=10.0)
+        monkeypatch.setattr(stalls_module, "clock", fake)
+        monkeypatch.setattr(threading.Thread, "start", _no_spawn)
+        watcher.start()
+        fake.advance(0.6)
+        watcher.stop()
+        watcher.run()
+    finally:
+        watcher.close()
+        os.close(read_fd)
+        os.close(write_fd)
+
+    assert len(reported) == 1
+    assert reported[0].location == "runtime._default_pipeline_runner"
+    assert math.isclose(reported[0].seconds, 0.6)
+
+
 def test_the_seam_gate_reds_for_the_mutation_that_fix_prevented() -> None:
     """The red G-14 proves the fix restores a genuinely blocking guard.
 
@@ -637,7 +676,8 @@ def test_the_configured_floor_reaches_the_watch_the_server_actually_starts(
         runtime = await start_capture(config, build_version="test")
         try:
             await asyncio.sleep(0.1)  # let the heartbeat establish a baseline
-            _spin(0.3)
+            # Block the loop for 300ms while leaving the sampler thread runnable under CI coverage.
+            _block_loop_for_rate_limit_escalation(0.3)
             # Not a wait for a duration: the watcher reports on the first poll
             # that finds the loop beating again, so the loop has to run.
             for _ in range(40):
