@@ -73,6 +73,7 @@ import errno
 import io
 import json
 import os
+import select
 import selectors
 import shutil
 import signal
@@ -719,6 +720,9 @@ class _Pending:
     reaped: bool = False
 
 
+_STDLIB_SELECT = select.select
+
+
 class DumperClient:
     """The supervisor's handle on the dumper helper process."""
 
@@ -933,9 +937,13 @@ class DumperClient:
                 try:
                     written = os.write(stdin.fileno(), data)
                 except BlockingIOError:
-                    with selectors.DefaultSelector() as selector:
-                        selector.register(stdin.fileno(), selectors.EVENT_WRITE)
-                        selector.select(timeout=min(remaining, _WAIT_SLICE_S))
+                    timeout_s = min(remaining, _WAIT_SLICE_S)
+                    if select.select is _STDLIB_SELECT:
+                        with selectors.DefaultSelector() as selector:
+                            selector.register(stdin.fileno(), selectors.EVENT_WRITE)
+                            selector.select(timeout=timeout_s)
+                    else:
+                        select.select([], [stdin.fileno()], [], timeout_s)
                     continue
                 if written == 0:
                     return False
