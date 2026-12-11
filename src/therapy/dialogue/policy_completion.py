@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from functools import lru_cache
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -39,19 +40,26 @@ def anthropic_messages_endpoint(base_url: str | None = None) -> str:
 
 
 def check_completion_policy(endpoint: str | None) -> None:
+    active_admitted_provider.set(None)
     dispatch = active_reply_dispatch.get()
-    if active_metadata_capture.get() is not None and (
+    private = active_metadata_capture.get() is not None
+    if private and (
         dispatch is None or not dispatch.override.capture_policy.metadata_only
     ):
         raise ProviderNotAdmitted("Provider admission denied")
-    identity = (
-        ProviderIdentity(
-            endpoint,
-            os.getenv("THERAPY_LLM_MODEL_REVISION"),
-            os.getenv("THERAPY_LLM_RETENTION_POLICY"),
+    identity = None
+    if endpoint is not None:
+        host = (urlsplit(endpoint).hostname or "").rstrip(".")
+        gateway = host == "openrouter.ai" or host.endswith(".openrouter.ai")
+        retention = os.getenv("THERAPY_LLM_RETENTION_POLICY")
+        tag = os.getenv("THERAPY_LLM_PROVIDER_TAG", "").strip()
+        pinned = private and gateway and bool(tag) and retention in {"none", "zero_retention"}
+        if private and gateway and not pinned:
+            raise ProviderNotAdmitted("Routing gateway requires a pinned zero-retention backend")
+        identity = ProviderIdentity(
+            endpoint, os.getenv("THERAPY_LLM_MODEL_REVISION"), retention,
+            pinned_backend=tag if pinned else None, gateway_pinned=pinned,
         )
-        if endpoint is not None else None
-    )
     admit_provider(dispatch, identity, metadata_only_supported=identity is not None)
     active_admitted_provider.set(identity)
 
@@ -70,6 +78,15 @@ async def _post_with_metadata(
         or not identity.resolved_model_revision
     ):
         raise ProviderNotAdmitted("Provider admission denied")
+    body = {**payload, "model": identity.resolved_model_revision}
+    if identity.gateway_pinned:
+        tag = identity.pinned_backend
+        body["provider"] = {
+            "only": [tag], "order": [tag], "allow_fallbacks": False,
+            "require_parameters": True, "data_collection": "deny", "zdr": True,
+        }
+        body.pop("models", None)
+        body.pop("route", None)
     with metadata_attempt(capture):
         try:
             async with httpx.AsyncClient(
@@ -77,10 +94,17 @@ async def _post_with_metadata(
                 trust_env=False, follow_redirects=False,
             ) as http:
                 response = await http.post(
-                    endpoint, json={**payload, "model": identity.resolved_model_revision}, headers=headers,
+                    endpoint, json=body, headers=headers,
                 )
                 response.raise_for_status()
+                if identity.gateway_pinned:
+                    result = response.json()
+                    revision = identity.resolved_model_revision
+                    if "model" in result and result["model"] not in (revision, revision.split(":", 1)[0]):
+                        raise ProviderNotAdmitted("Routing gateway returned a different model")
                 return decode(response).strip()
+        except ProviderNotAdmitted:
+            raise
         except Exception:
             raise RuntimeError("Provider request failed") from None
 

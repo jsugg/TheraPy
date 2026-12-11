@@ -852,14 +852,16 @@ function appendLanguageDivider(language) {
 }
 
 function bindMessageTurn(div, turn) {
+  if (div.classList.contains("assistant") && turn?.safety_action === true) div.dataset.safetyAction = "1";
   const clientTurnId = turn?.client_turn_id || turn?.turn_id;
   if (typeof clientTurnId === "string" && clientTurnId) {
     div.dataset.clientTurnId = clientTurnId;
   }
   if (Number.isSafeInteger(turn?.presentation_seq)) div.dataset.presentationSeq = String(turn.presentation_seq);
   if (Number.isSafeInteger(turn?.covered_by_reply)) div.dataset.coveredByReply = String(turn.covered_by_reply);
-  if (!turn || turn.id == null || !turn.session_id) return;
-  div.dataset.turnId = String(turn.id);
+  const id = turn?.id ?? turn?.answer_id;
+  if (id == null || !turn.session_id) return;
+  div.dataset.turnId = String(id);
   div.dataset.sessionId = String(turn.session_id);
   const generation = turn.owner_generation
     ?? (typeof activeTranscriptGeneration !== "undefined" && activeTranscriptGeneration);
@@ -1040,7 +1042,10 @@ function upgradePersistedMessage(role, text, turn) {
   const existing = messageForTurn(sessionId, turnId);
   if (!existing?.classList.contains(role)) return false;
   if (existing.dataset.mergedTurnIds) return true;
-  if (role === "assistant") markVoiceReplyShown(existing, turn.reply_to_voice_turn_ids);
+  if (role === "assistant") {
+    if (turn.safety_action === true) existing.dataset.safetyAction = "1";
+    markVoiceReplyShown(existing, turn.reply_to_voice_turn_ids);
+  }
 
   if (!audioUrl) return true;
   bindSpokenAudio(existing, audioUrl, turn, text);
@@ -5197,6 +5202,7 @@ async function startAudioTurnCapture(mode, policyLease = micInputPolicyLease) {
   if (!alreadyRunning) startCaptureProducer();
   sendAudioTurn(currentAudioTurn, {
     type: "audio_turn", phase: "begin", seq: audioTurnSeq++, rate: AUDIO_TURN_RATE,
+    capture_mode: mode === "hands-free" ? "hands_free" : "manual",
   });
 }
 

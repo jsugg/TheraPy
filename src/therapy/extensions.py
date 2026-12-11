@@ -8,7 +8,7 @@ and creating either descriptor must be free of startup side effects.
 from __future__ import annotations
 
 import os
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from importlib import import_module
@@ -88,6 +88,8 @@ class ReplyPolicyContext:
     country: str | None
     style: ConversationStyle
     style_user_set: bool
+    user_text: str | None = None
+    capture_mode: Literal["manual", "hands_free", "text"] = "text"
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +101,7 @@ class ReplyPolicyOverride:
     capture_policy: CapturePolicy = field(default_factory=CapturePolicy)
     allow_opaque_failover: bool = True
     fallback_reply: str | None = None
+    safety_action: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +109,8 @@ class ProviderIdentity:
     endpoint: str
     resolved_model_revision: str | None
     retention_policy: str | None
+    pinned_backend: str | None = None
+    gateway_pinned: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +122,13 @@ class ReplyDraft:
 
 
 @dataclass(frozen=True, slots=True)
+class ReplyQualification:
+    approved: bool
+    replacement: str | None = None
+    safety_action: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class UnheardCapture:
     account_id: str
     session_id: str
@@ -125,12 +137,14 @@ class UnheardCapture:
     quality: Literal["low", "empty", "unknown"]
     claim_token: str | None = None
     locale: str = "en"
+    capture_mode: Literal["manual", "hands_free"] = "manual"
+    transcript_text: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class WorkerPolicy:
     reply_policy: Callable[[ReplyPolicyContext], ReplyPolicyOverride | None] | None = None
-    qualify_reply: Callable[[ReplyDraft], Awaitable[bool]] | None = None
+    qualify_reply: Callable[[ReplyDraft], Awaitable[bool | ReplyQualification]] | None = None
     admit_provider: Callable[[ReplyPolicyContext, ProviderIdentity], bool] | None = None
     before_unheard: Callable[[UnheardCapture], Awaitable[str | None]] | None = None
     background_capture_policy: Callable[[str], CapturePolicy] | None = None
@@ -207,6 +221,8 @@ class Extension(WorkerPolicy):
     recover_lifecycle: Callable[[], None] | None = None
     pending_account_erases: Callable[[], frozenset[str]] | None = None
     on_presentation_receipt: Callable[[PresentationReceipt], None] | None = None
+    default_preferences: Callable[[str], Mapping[str, object] | None] | None = None
+    turn_safety_actions: Callable[[str, str], frozenset[int]] | None = None
 
 _extensions: tuple[Extension, ...] = ()
 _worker_policies: tuple[WorkerPolicy, ...] = ()
@@ -236,6 +252,14 @@ def install_extensions(extensions: tuple[Extension, ...]) -> None:
 
 def get_extensions() -> tuple[Extension, ...]:
     return _extensions
+
+
+def safety_action_turns(account_id: str, session_id: str) -> frozenset[int]:
+    return frozenset(
+        turn_id
+        for extension in get_extensions() if extension.turn_safety_actions is not None
+        for turn_id in extension.turn_safety_actions(account_id, session_id)
+    )
 
 
 def load_worker_policy_extensions() -> tuple[WorkerPolicy, ...]:

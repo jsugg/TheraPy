@@ -67,6 +67,7 @@ _SUITES = ("unit", "integration", "e2e", "dom", "meta")
 # that waits on a collection would depend on test order. Servers started in their
 # own process (the e2e lane passes explicit `-e` flags) keep the shipped default.
 os.environ.setdefault("THERAPY_GC_FREEZE", "0")
+os.environ.setdefault("THERAPY_SMART_TURN_PREWARM", "0")
 
 
 def _find_repo_root() -> Path:

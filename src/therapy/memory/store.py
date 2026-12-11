@@ -3657,6 +3657,10 @@ class MemoryStore:
                 )
         return style
 
+    def saved_preference_keys(self) -> set[str]:
+        with self._connect() as connection:
+            return {str(row["key"]) for row in connection.execute("SELECT key FROM account_preferences")}
+
     def get_accessibility_preferences(self) -> tuple[VoiceTiming, float, ReadingComfort]:
         with self._connect() as connection:
             rows = connection.execute(

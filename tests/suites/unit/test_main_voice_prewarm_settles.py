@@ -11,6 +11,23 @@ from therapy.observability import logging as event_log
 from therapy.server import app as app_mod
 
 
+def test_disabled_smart_turn_prewarm_does_not_call_the_analyzer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.integrations.pipecat import pipeline
+
+    calls: list[bytes] = []
+
+    def predict(pcm: bytes) -> tuple[bool, float]:
+        calls.append(pcm)
+        return True, 0.9
+
+    monkeypatch.setenv("THERAPY_SMART_TURN_PREWARM", "0")
+    monkeypatch.setattr(pipeline, "predict_turn_completion", predict)
+    app_mod._warm_http_smart_turn()  # pyright: ignore[reportPrivateUsage]
+    assert calls == []
+
+
 def test_missing_punkt_does_not_strand_main_prewarm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -50,6 +67,7 @@ def test_missing_punkt_does_not_strand_main_prewarm(
     async def nothing() -> None:
         pass
 
+    monkeypatch.setenv("THERAPY_SMART_TURN_PREWARM", "1")
     monkeypatch.setattr(data, "find", missing_english)
     monkeypatch.setattr(event_log, "emit_event", record)
     monkeypatch.setattr(app_mod, "_observe_model_builds", lambda: None)

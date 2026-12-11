@@ -19,6 +19,7 @@ from therapy.extensions import (
     ReplyDraft,
     ReplyPolicyContext,
     ReplyPolicyOverride,
+    ReplyQualification,
     WorkerPolicy,
 )
 from therapy.observability.capture_policy import capture_scope
@@ -36,17 +37,20 @@ class ReplyDispatch:
 
 
 def resolve_reply_dispatch(context: ReplyPolicyContext) -> ReplyDispatch | None:
-    hooks = extensions.worker_policies()
-    selected = [
-        override
-        for hook in hooks
-        if hook.reply_policy is not None and (override := hook.reply_policy(context)) is not None
-    ]
-    if len(selected) > 1:
-        raise ProviderNotAdmitted("Multiple reply overrides apply")
-    if not selected and not any(hook.qualify_reply or hook.admit_provider for hook in hooks):
-        return None
-    return ReplyDispatch(context, selected[0] if selected else ReplyPolicyOverride(), hooks)
+    selected: ReplyPolicyOverride | None = None
+    hooks: list[WorkerPolicy] = []
+    for hook in extensions.worker_policies():
+        if hook.reply_policy is not None:
+            override = hook.reply_policy(context)
+            if override is None:
+                continue
+            if selected is not None:
+                raise ProviderNotAdmitted("Multiple reply overrides apply")
+            selected = override
+        elif hook.qualify_reply is None and hook.admit_provider is None:
+            continue
+        hooks.append(hook)
+    return ReplyDispatch(context, selected or ReplyPolicyOverride(), tuple(hooks)) if hooks else None
 
 
 active_reply_dispatch: ContextVar[ReplyDispatch | None] = ContextVar(
@@ -101,15 +105,23 @@ def admit_provider(
 
 async def qualify_reply(
     dispatch: ReplyDispatch, text: str, attempt_token: str, attempt: Literal[1, 2],
-) -> bool:
+) -> ReplyQualification:
     if not text.strip():
-        return False
+        return ReplyQualification(False)
     draft = ReplyDraft(dispatch.context, text, attempt_token, attempt)
+    safety_action = False
     with reply_dispatch_scope(dispatch):
         for hook in dispatch.hooks:
-            if hook.qualify_reply is not None and not await hook.qualify_reply(draft):
-                return False
-    return True
+            if hook.qualify_reply is None:
+                continue
+            result = await hook.qualify_reply(draft)
+            if isinstance(result, ReplyQualification):
+                if not result.approved:
+                    return result
+                safety_action |= result.safety_action
+            elif not result:
+                return ReplyQualification(False)
+    return ReplyQualification(True, safety_action=safety_action)
 
 
 _REPLY_FALLBACKS = {
@@ -125,6 +137,12 @@ def reply_fallback(language: str, dispatch: ReplyDispatch | None = None) -> str:
     return _REPLY_FALLBACKS.get(language, _REPLY_FALLBACKS["en"])
 
 
+@dataclass(frozen=True, slots=True)
+class QualifiedReply:
+    text: str
+    safety_action: bool = False
+
+
 async def qualified_reply(
     dispatch: ReplyDispatch,
     generate: Callable[[ReplyDispatch], Awaitable[str]],
@@ -132,26 +150,41 @@ async def qualified_reply(
     *,
     deadline: float,
 ) -> str:
+    return (await qualified_reply_outcome(dispatch, generate, refresh, deadline=deadline)).text
+
+
+async def qualified_reply_outcome(
+    dispatch: ReplyDispatch,
+    generate: Callable[[ReplyDispatch], Awaitable[str]],
+    refresh: Callable[[], ReplyDispatch | None | Awaitable[ReplyDispatch | None]],
+    *,
+    deadline: float,
+) -> QualifiedReply:
     """Stage a draft privately and retry once while the original claim is held."""
+    safety_action = dispatch.override.safety_action
     try:
         async with asyncio.timeout_at(deadline):
             for attempt in (1, 2):
                 attempt_token = uuid.uuid4().hex
                 with reply_dispatch_scope(dispatch):
                     draft = await generate(dispatch)
-                approved = await qualify_reply(dispatch, draft, attempt_token, attempt)
+                result = await qualify_reply(dispatch, draft, attempt_token, attempt)
                 refreshed = refresh()
                 if isinstance(refreshed, Awaitable):
                     refreshed = await refreshed
                 if refreshed is None:
-                    return reply_fallback(dispatch.context.locale)
-                if approved and refreshed.context == dispatch.context and refreshed.override == dispatch.override:
-                    return draft
+                    return QualifiedReply(reply_fallback(dispatch.context.locale), safety_action)
+                if refreshed.context == dispatch.context and refreshed.override == dispatch.override:
+                    if result.approved:
+                        return QualifiedReply(draft, safety_action or result.safety_action)
+                    if result.replacement and result.replacement.strip():
+                        return QualifiedReply(result.replacement, safety_action or result.safety_action)
                 dispatch = refreshed
+                safety_action |= dispatch.override.safety_action
     except Exception:
         # Provider and verifier failures can contain request data.
         pass
-    return reply_fallback(dispatch.context.locale, dispatch)
+    return QualifiedReply(reply_fallback(dispatch.context.locale, dispatch), safety_action)
 
 
 _background_source: ContextVar[tuple[str, str | None] | None] = ContextVar(

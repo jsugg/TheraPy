@@ -196,8 +196,9 @@ from pipecat.utils.tracing.service_decorators import (
 
 from therapy import extensions, llm_defaults
 from therapy.dialogue.dispatch import (
+    QualifiedReply,
     ReplyDispatch,
-    qualified_reply,
+    qualified_reply_outcome,
     reply_fallback,
     resolve_reply_dispatch,
 )
@@ -383,6 +384,9 @@ _REPLY_OBLIGATION_GRACE_S = 1.5
 #: (`_ReplyLedger`).
 _REPLY_GENERATION: Final = "therapy.reply_generation"
 _GUARDED_REPLY_KEY: Final = "therapy.guarded_reply_key"
+_SAFETY_ACTION: Final = "therapy.safety_action"
+_REPLY_CAPTURE_MODE: Final = "therapy.reply_capture_mode"
+type _VoiceCaptureMode = Literal["manual", "hands_free"]
 _PARTIAL_DEADLINE: Final = "therapy.partial_deadline"
 #: Request metadata of a request sent unregistered (a typed turn's): the stored user
 #: turn it answers, registered as its obligation where it reaches the assembler.
@@ -7048,7 +7052,7 @@ class UserTurnAssembler(FrameProcessor):
         ) = None,
         *,
         on_recognized: Callable[[str | None, str | None], None] | None = None,
-        on_low_confidence: Callable[[str, str | None], Awaitable[None]] | None = None,
+        on_low_confidence: Callable[[str, str | None, str], Awaitable[None]] | None = None,
         on_unheard: (
             Callable[[str | None, str | None], Frame | None | Awaitable[Frame | None]]
             | None
@@ -7212,6 +7216,8 @@ class UserTurnAssembler(FrameProcessor):
                         ):
                             emotion_anchors.append(anchor)
             frame.metadata.setdefault("therapy.client_turn_ids", tuple(drained))
+            if speech and not drained:
+                frame.metadata[_REPLY_CAPTURE_MODE] = "hands_free"
             request = _reply_request(frame, generation)
             if isinstance(request, _ReplyRequestFrame):
                 request.history_through_row = through
@@ -7390,7 +7396,7 @@ class UserTurnAssembler(FrameProcessor):
             if self._on_recognized is not None:
                 self._on_recognized(drained.client_turn_id, drained.claim_token)
             if quality == "low" and self._on_low_confidence is not None and drained.client_turn_id is not None:
-                await self._on_low_confidence(drained.client_turn_id, drained.claim_token)
+                await self._on_low_confidence(drained.client_turn_id, drained.claim_token, text)
             if (
                 self._captured_audio is not None
                 and drained.client_turn_id is not None
@@ -8230,7 +8236,7 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         self._provider_token: str | None = None
         self._provider_dispatched = False
         self._guarded_task: asyncio.Task[None] | None = None
-        self._guarded_fallback: Callable[[], tuple[str, str | None]] | None = None
+        self._guarded_fallback: Callable[[], tuple[QualifiedReply, str | None]] | None = None
         self._first_word_started_at = 0.0
         self._last_provider_text_at: float | None = None
         origin: ContextVar[str | None] = ContextVar("foreground_provider_origin", default=None)
@@ -8532,8 +8538,8 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         return task
 
     def dispatch_guarded(
-        self, epoch: int, generate: Callable[[float], Awaitable[tuple[str, str | None]]],
-        *, fallback_reply: Callable[[], tuple[str, str | None]],
+        self, epoch: int, generate: Callable[[float], Awaitable[tuple[QualifiedReply, str | None]]],
+        *, fallback_reply: Callable[[], tuple[QualifiedReply, str | None]],
     ) -> None:
         if self.dispatch_epoch != epoch or self._expire_if_due():
             return
@@ -8546,16 +8552,16 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         )
 
     async def _finish_guarded_reply(
-        self, epoch: int, generate: Callable[[float], Awaitable[tuple[str, str | None]]],
-        fallback_reply: Callable[[], tuple[str, str | None]],
+        self, epoch: int, generate: Callable[[float], Awaitable[tuple[QualifiedReply, str | None]]],
+        fallback_reply: Callable[[], tuple[QualifiedReply, str | None]],
     ) -> None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, self._deadline_due_at() - time.monotonic())
         # The same generation guard also fences a non-cooperative cancelled call.
         try:
-            text, key = await generate(deadline)
+            reply, key = await generate(deadline)
         except Exception:
-            text, key = fallback_reply()
+            reply, key = fallback_reply()
         async with self._turn_lock:
             if self.dispatch_epoch != epoch or self._guarded_task is not asyncio.current_task():
                 return
@@ -8565,8 +8571,9 @@ class _ForegroundReplyFinalizer(FrameProcessor):
             self._cancel_deadline()
             end = self._retired(LLMFullResponseEndFrame())
             end.metadata[_GUARDED_REPLY_KEY] = key
+            end.metadata[_SAFETY_ACTION] = reply.safety_action
             await self.push_frame(LLMFullResponseStartFrame())
-            await self.push_frame(LLMTextFrame(text=text))
+            await self.push_frame(LLMTextFrame(text=reply.text))
             await self.push_frame(end)
 
     async def _finish_intake_at_deadline(self, turn_id: str, started_at: float) -> None:
@@ -8784,7 +8791,9 @@ class _ForegroundReplyFinalizer(FrameProcessor):
             if fallback_reply is None:
                 note = reply_deadline_note(self._get_language())
             else:
-                note, end.metadata[_GUARDED_REPLY_KEY] = fallback_reply()
+                fallback, end.metadata[_GUARDED_REPLY_KEY] = fallback_reply()
+                note = fallback.text
+                end.metadata[_SAFETY_ACTION] = fallback.safety_action
             await self.push_frame(LLMTextFrame(text=note))
             await self.push_frame(end)
         finally:
@@ -8905,8 +8914,8 @@ def _carry_the_held_notes(
 
 @dataclass(frozen=True, slots=True)
 class _GuardedVoiceReply:
-    generate: Callable[[float], Awaitable[tuple[str, str | None]]]
-    fallback_reply: Callable[[], tuple[str, str | None]]
+    generate: Callable[[float], Awaitable[tuple[QualifiedReply, str | None]]]
+    fallback_reply: Callable[[], tuple[QualifiedReply, str | None]]
 
 
 class _ForegroundReplyDeadline(FrameProcessor):
@@ -9437,6 +9446,8 @@ class BotTextRelay(FrameProcessor):
             "text": text,
             "pc_id": self._pc_id,
         }
+        if frame.metadata.get(_SAFETY_ACTION) is True:
+            message["safety_action"] = True
         if persisted is not None:
             message.update(
                 {
@@ -9769,6 +9780,8 @@ class BotTextRelay(FrameProcessor):
                     "text": output_text,
                     "pc_id": self._pc_id,
                 }
+                if frame.metadata.get(_SAFETY_ACTION) is True:
+                    message["safety_action"] = True
                 if persisted is not None:
                     message.update(
                         {
@@ -14530,6 +14543,14 @@ async def run_bot(
         if pcm is not None:
             emotion_readings.start(recording, pcm, sample_rate_hz=sample_rate, language="en")
 
+    capture_modes: OrderedDict[str, _VoiceCaptureMode] = OrderedDict()
+
+    def _remember_capture_mode(turn_id: str, mode: _VoiceCaptureMode) -> None:
+        capture_modes[turn_id] = mode
+        capture_modes.move_to_end(turn_id)
+        if len(capture_modes) > 4096:
+            capture_modes.popitem(last=False)
+
     unheard_guidance_sent = False
     unheard_admissions: set[tuple[str, str | None]] = set()
 
@@ -15800,7 +15821,8 @@ async def run_bot(
             settling_headless_claims.discard(claim)
 
     async def _before_unheard(
-        client_turn_id: str, claim: str | None, *, quality: Literal["low", "empty", "unknown"],
+        client_turn_id: str, claim: str | None, *,
+        quality: Literal["low", "empty", "unknown"], transcript_text: str | None = None,
     ) -> str | None:
         hooks = tuple(
             hook.before_unheard for hook in extensions.worker_policies()
@@ -15814,13 +15836,18 @@ async def run_bot(
         capture = UnheardCapture(
             policy_account_id, session_id, client_turn_id, generation, quality,
             claim_token=claim, locale=reply_language.language,
+            capture_mode=capture_modes.get(client_turn_id, "manual"),
+            transcript_text=transcript_text,
         )
         try:
             async with asyncio.timeout(0.25):
                 for hook in hooks:
                     guidance = await hook(capture)
                     if guidance:
-                        return guidance
+                        current = await run_in_thread(WorkloadClass.REALTIME, store.transcript_generation)
+                        if current == generation and not _of_an_ended_claim(client_turn_id, claim):
+                            return guidance
+                        return None
         except Exception as exc:
             emit_event(
                 "voice.before_unheard_failed", component="voice", operation="capture",
@@ -15828,8 +15855,10 @@ async def run_bot(
             )
         return None
 
-    async def _notify_low_confidence(client_turn_id: str, claim: str | None) -> None:
-        await _before_unheard(client_turn_id, claim, quality="low")
+    async def _notify_low_confidence(client_turn_id: str, claim: str | None, text: str) -> None:
+        guidance = await _before_unheard(client_turn_id, claim, quality="low", transcript_text=text)
+        if not _of_an_ended_claim(client_turn_id, claim):
+            await _deliver_unheard_guidance(guidance)
 
     async def _deliver_unheard_guidance(guidance: str | None) -> None:
         nonlocal unheard_guidance_sent
@@ -16718,11 +16747,13 @@ async def run_bot(
             text = staged.text
             if extensions.worker_policies():
                 try:
-                    effective = await _resolve_voice_reply_dispatch()
+                    effective = await _resolve_voice_reply_dispatch(held.request)
                     if _voice_dispatch_key(effective) != staged.end.metadata.get(_GUARDED_REPLY_KEY):
                         text = reply_fallback(reply_language.language, effective)
+                        staged.end.metadata[_SAFETY_ACTION] = bool(effective and effective.override.safety_action)
                 except Exception:
                     text = reply_fallback(reply_language.language)
+                    staged.end.metadata.pop(_SAFETY_ACTION, None)
             staged.end.metadata[_FLOOR_LET_GO] = True
             for frame in (
                 *(() if staged.start is None else (staged.start,)),
@@ -17386,11 +17417,28 @@ async def run_bot(
     transport_output.add_event_handler("on_after_process_frame", answer_display.handed_to_transport)  # pyright: ignore[reportUnknownMemberType]
     start.resources.callback(transport_output.remove_event_handler, "on_after_process_frame", answer_display.handed_to_transport)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
 
-    async def _resolve_voice_reply_dispatch() -> ReplyDispatch | None:
+    async def _resolve_voice_reply_dispatch(frame: LLMContextFrame | None) -> ReplyDispatch | None:
         style, user_set = await run_in_thread(WorkloadClass.REALTIME, store.get_conversation_style_state)
+        words = None
+        mode: Literal["manual", "hands_free", "text"] = "text"
+        if frame is not None:
+            if isinstance(frame, _ReplyRequestFrame) and frame.recognized_input is not None:
+                words = frame.recognized_input.target.words
+            else:
+                words = next((
+                    content
+                    for message in reversed(frame.context.get_messages())
+                    if isinstance(message, dict) and message.get("role") == "user"
+                    and isinstance(content := message.get("content"), str)
+                ), None)
+            ids = frame.metadata.get("therapy.client_turn_ids")
+            if frame.metadata.get(_REPLY_CAPTURE_MODE) == "hands_free":
+                mode = "hands_free"
+            elif frame.metadata.get(_REPLY_CAPTURE_MODE) != "text" and ids:
+                mode = capture_modes.get(ids[-1], "manual")
         return resolve_reply_dispatch(ReplyPolicyContext(
             account_id=policy_account_id, session_id=session_id, locale=reply_language.language,
-            country=crisis_country, style=style, style_user_set=user_set,
+            country=crisis_country, style=style, style_user_set=user_set, user_text=words, capture_mode=mode,
         ))
 
     def _voice_dispatch_key(dispatch: ReplyDispatch | None) -> str | None:
@@ -17403,20 +17451,25 @@ async def run_bot(
         if not extensions.worker_policies():
             return None
         try:
-            dispatch = await _resolve_voice_reply_dispatch()
+            dispatch = await _resolve_voice_reply_dispatch(frame)
         except Exception:
-            async def denied(_deadline: float) -> tuple[str, str | None]:
+            async def denied(_deadline: float) -> tuple[QualifiedReply, str | None]:
                 return fallback()
-            def fallback() -> tuple[str, str | None]:
-                return reply_fallback(reply_language.language), None
+            def fallback() -> tuple[QualifiedReply, str | None]:
+                return QualifiedReply(reply_fallback(reply_language.language)), None
             return _GuardedVoiceReply(denied, fallback)
         if dispatch is None:
             return None
 
         current = dispatch
 
-        def policy_fallback() -> tuple[str, str | None]:
-            return reply_fallback(reply_language.language, current), _voice_dispatch_key(current)
+        def policy_fallback() -> tuple[QualifiedReply, str | None]:
+            return (
+                QualifiedReply(
+                    reply_fallback(reply_language.language, current), current.override.safety_action,
+                ),
+                _voice_dispatch_key(current),
+            )
 
         async def generate(effective: ReplyDispatch) -> str:
             nonlocal current
@@ -17440,8 +17493,11 @@ async def run_bot(
 
             return await complete_policy_reply(messages)
 
-        async def guarded(deadline: float) -> tuple[str, str | None]:
-            reply = await qualified_reply(dispatch, generate, _resolve_voice_reply_dispatch, deadline=deadline)
+        async def refresh() -> ReplyDispatch | None:
+            return await _resolve_voice_reply_dispatch(frame)
+
+        async def guarded(deadline: float) -> tuple[QualifiedReply, str | None]:
+            reply = await qualified_reply_outcome(dispatch, generate, refresh, deadline=deadline)
             return reply, _voice_dispatch_key(current)
 
         return _GuardedVoiceReply(guarded, policy_fallback)
@@ -19147,6 +19203,8 @@ async def run_bot(
                 return
             if message.get("active") is True:
                 taken = user_floor.acquire(speaking_turn, speaking_seq)
+                if taken:
+                    _remember_capture_mode(speaking_turn, "hands_free")
                 _count_app_message("user_speaking", "accepted" if taken else "duplicate")
                 # A reply still being written waits for them instead (`_keep_the_floor`).
                 if (
@@ -19250,6 +19308,9 @@ async def run_bot(
                         )
                 if isinstance(turn_ref, str):
                     _heard_of(turn_ref)
+                    mode = message.get("capture_mode")
+                    if a_new_turn and mode in ("manual", "hands_free"):
+                        _remember_capture_mode(turn_ref, mode)
                 if a_new_turn and message.get("live") is not False:
                     assert isinstance(turn_ref, str)
                     if user_floor.turn_id == turn_ref:
@@ -19853,6 +19914,7 @@ async def run_bot(
             typed_request = LLMContextFrame(context=context)
             typed_request.metadata[_ANSWERED_TURN] = typed_turn_id
             typed_request.metadata[_TYPED_REQUEST] = True
+            typed_request.metadata[_REPLY_CAPTURE_MODE] = "text"
             frames.append(typed_request)
             # Queued at the pipeline source — frames must not be pushed from the
             # transport's event task directly.

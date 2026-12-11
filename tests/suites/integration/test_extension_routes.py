@@ -148,3 +148,25 @@ def test_destructive_restore_freeze_rejects_canonical_http_turn(
         assert store.session_transcript(session) == []
     finally:
         freeze.release(token)
+
+
+def test_extension_preference_defaults_yield_to_explicit_values(
+    client: HttpTestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy import extensions
+
+    defaults = {"voice_timing": "patient", "voice_speed": 0.85, "conversation_style": "short_clear"}
+    monkeypatch.setattr(extensions, "_extensions", (extensions.Extension(
+        default_preferences=lambda _account: defaults,
+    ),))
+
+    response = client.get("/api/preferences")
+    assert response.status_code == 200
+    assert {key: response.json()[key] for key in defaults} == defaults
+    assert response.json()["conversation_style_user_set"] is False
+    assert client.patch("/api/preferences", json={"voice_timing": "normal"}).json()["voice_speed"] == 1.0
+    assert client.put("/api/preferences/conversation-style", json={"style": "standard"}).status_code == 200
+    assert client.get("/api/preferences").json() == {
+        **response.json(), "voice_timing": "normal", "conversation_style": "standard",
+        "conversation_style_user_set": True,
+    }

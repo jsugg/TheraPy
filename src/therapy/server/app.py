@@ -132,6 +132,7 @@ from therapy.extensions import (
     install_extensions,
     load_extensions,
     run_extensions,
+    safety_action_turns,
 )
 from therapy.lifecycle import (
     account_erase_operation,
@@ -139,6 +140,7 @@ from therapy.lifecycle import (
     complete_operation,
     lifecycle_enabled,
     pending_account_erases,
+    suppress_lifecycle_notification,
 )
 from therapy.memory import MemoryStore
 from therapy.memory.search import Snippet, normalize_query
@@ -1120,6 +1122,8 @@ def _preload_the_language_detector() -> None:
 
 
 def _warm_http_smart_turn() -> None:
+    if os.getenv("THERAPY_SMART_TURN_PREWARM", "1") == "0":
+        return
     from therapy.integrations.pipecat.pipeline import predict_turn_completion
 
     predict_turn_completion(bytes(2))
@@ -3371,6 +3375,11 @@ def session_detail(
         last_turn, last_intake = store.conversation_marks(session_id)
         watermark = store.publication_watermark(session_id)
     turns = _client_turns(stored_turns)
+    account = current_account.get()
+    safety_turns = safety_action_turns(account.account_id if account else DEFAULT_ACCOUNT_ID, session_id)
+    for item in turns:
+        if item["role"] == "assistant" and isinstance(turn_id := item["id"], int) and turn_id in safety_turns:
+            item["safety_action"] = True
     _read_rows("session_detail", len(turns))
     detail: dict[str, object] = {
         "session": session,
@@ -4988,8 +4997,8 @@ def erase_marked_member(account_id: str) -> bool:
         if root is None:
             raise ValueError("the owner's account cannot be removed")
         if root.exists():
-            with acting_for(account_id, root):
-                _data().delete_all(notify_extension=False)
+            with acting_for(account_id, root), suppress_lifecycle_notification():
+                _data().delete_all()
             forget_root(root)
             shutil.rmtree(root)
         catalog.forget_account(account_id)
@@ -5261,6 +5270,8 @@ def _text_turn_response(
         body["display_token"] = issued_token
     if deferred:
         body["deferred"] = True
+    if result.safety_action and not deferred:
+        body["safety_action"] = True
     if result.processing_failed:
         body["processing_failed"] = True
     return _TextTurnResponse(
@@ -5787,8 +5798,8 @@ def _crisis_resources_response(request: Request, override: str | None) -> JSONRe
     )
 
 
-def _preferences() -> dict[str, object]:
-    store = _store()
+def _preferences(store: MemoryStore | None = None) -> dict[str, object]:
+    store = store if store is not None else _store()
     style, explicitly_set = store.get_conversation_style_state()
     timing, speed, comfort = store.get_accessibility_preferences()
     return {
@@ -5823,7 +5834,22 @@ def set_accessibility_preferences(body: AccessibilityPreferencesPatch) -> dict[s
 
 @app.get("/api/preferences")
 def preferences() -> dict[str, object]:
-    return _preferences()
+    hooks = tuple(ext.default_preferences for ext in get_extensions() if ext.default_preferences is not None)
+    if not hooks:
+        return _preferences()
+    store = _store()
+    account = current_account.get()
+    owner = account.account_id if account else DEFAULT_ACCOUNT_ID
+    with store.read_snapshot():
+        result = _preferences(store)
+        saved = store.saved_preference_keys()
+    for hook in hooks:
+        defaults = hook(owner) or {}
+        result.update({
+            key: value for key, value in defaults.items()
+            if key not in saved and key not in {"styles", "conversation_style_user_set"}
+        })
+    return result
 
 
 @app.put("/api/preferences/conversation-style")

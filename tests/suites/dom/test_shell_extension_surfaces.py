@@ -223,3 +223,29 @@ def test_accessibility_controls_fit_each_scaled_mobile_row(app: AppHarness, widt
         assert not _overflow(app, "button.opt")
         page.keyboard.press("Escape")
         expect(page.locator(".sheet.show")).to_have_count(0)
+
+
+@pytest.mark.parametrize("width", [320, 414, 1280])
+def test_assistant_bubbles_render_safety_action_from_live_and_stored_replies(
+    app: AppHarness, width: int,
+) -> None:
+    page = app.page
+    page.set_viewport_size({"width": width, "height": 844})
+    page.evaluate("""() => {
+        const session_id = 'test-session';
+        addMessage('assistant', 'Live guidance.', 'en', { id: 10, session_id, safety_action: true });
+        addMessage('assistant', 'Stored guidance.', 'en', { id: 11, session_id, safety_action: true });
+        addMessage('assistant', 'HTTP guidance.', 'en', { answer_id: 12, session_id, safety_action: true });
+        addMessage('assistant', 'Ordinary reply.', 'en', { id: 13, session_id });
+        upgradePersistedMessage('assistant', 'Reloaded guidance.', { id: 13, session_id, safety_action: true });
+        addMessage('user', 'Ordinary input.', 'en', { id: 14, session_id, safety_action: true });
+        const stored = {id: 15, session_id, role: 'assistant', type: 'transcript',
+            text: 'Guidance already loaded.', language: 'en', owner_generation: 'original'};
+        addMessage(stored.role, stored.text, stored.language, stored);
+        authoritativeTranscript = {
+            sessionId: session_id, generation: 'original', rows: [stored], publicationWatermark: 15,
+        };
+        applyDurableAssistantEvent({...stored, safety_action: true}, {readyState: 'closed'});
+    }""")
+    assert page.locator("#chat .msg.assistant[data-safety-action='1']").count() == 5
+    assert page.locator("#chat .msg.user[data-safety-action]").count() == 0

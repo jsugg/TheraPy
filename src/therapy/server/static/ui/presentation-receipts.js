@@ -5,6 +5,8 @@
   const epoch = enabled ? crypto.randomUUID() : null;
   const observed = new WeakSet();
   const presented = new Set();
+  const pending = new Map();
+  let retryTimer;
   const visible = () => document.visibilityState === "visible"
     && !document.documentElement.classList.contains("therapy-covered");
 
@@ -25,19 +27,49 @@
     if (!epoch || !visible() || !sessionId || !Number.isSafeInteger(answerTurnId) || answerTurnId <= 0) return false;
     const key = JSON.stringify([sessionId, answerTurnId, ownerGeneration, kind]);
     if (presented.has(key)) return true;
-    presented.add(key);
-    if (presented.size > 4096) presented.delete(presented.values().next().value);
-    void fetch("/api/presentation-receipts", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      keepalive: true,
-      body: JSON.stringify({
-        kind, session_id: sessionId, answer_turn_id: answerTurnId,
-        client_session_epoch_id: epoch, event_mono_ms: performance.now(),
-        ...(ownerGeneration ? { generation: ownerGeneration } : {}),
-      }),
-    }).catch(() => {});
+    if (!pending.has(key)) {
+      pending.set(key, {
+        inFlight: false,
+        body: JSON.stringify({
+          kind, session_id: sessionId, answer_turn_id: answerTurnId,
+          client_session_epoch_id: epoch, event_mono_ms: performance.now(),
+          ...(ownerGeneration ? { generation: ownerGeneration } : {}),
+        }),
+      });
+    }
+    void post(key, pending.get(key));
     return true;
+  }
+
+  async function post(key, receipt) {
+    if (receipt.inFlight || !visible()) return;
+    receipt.inFlight = true;
+    try {
+      const response = await fetch("/api/presentation-receipts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        keepalive: true,
+        body: receipt.body,
+      });
+      if (response.ok) {
+        pending.delete(key);
+        presented.add(key);
+        if (presented.size > 4096) presented.delete(presented.values().next().value);
+        return;
+      }
+    } catch {
+      // Retry after a network failure using the original observation.
+    } finally {
+      receipt.inFlight = false;
+    }
+    retryTimer ??= setTimeout(() => {
+      retryTimer = undefined;
+      retryPending();
+    }, 1000);
+  }
+
+  function retryPending() {
+    for (const [key, receipt] of pending) void post(key, receipt);
   }
 
   function textIsShown(node) {
@@ -45,42 +77,50 @@
     const copy = node.dataset.audioUrl ? node.querySelector("details.voice-transcript[open]") : node;
     if (!copy || getComputedStyle(copy).visibility !== "visible") return false;
     const bounds = copy.getBoundingClientRect();
-    return bounds.width > 0 && bounds.height > 0 && bounds.top < innerHeight && bounds.bottom > 0;
+    const transcript = node.closest("#chat")?.getBoundingClientRect();
+    const top = Math.max(0, transcript?.top ?? 0);
+    const bottom = Math.min(innerHeight, transcript?.bottom ?? innerHeight);
+    return bounds.width > 0 && bounds.height > 0 && bounds.top < bottom
+      && bounds.bottom > top && bounds.bottom <= bottom;
+  }
+
+  function checkText(node) {
+    if (observed.has(node) && node.isConnected && textIsShown(node) && present(node, "text_displayed")) {
+      observed.delete(node);
+      observer?.unobserve(node);
+    }
   }
 
   const observer = enabled && typeof IntersectionObserver === "function"
     ? new IntersectionObserver((entries) => {
       for (const { target, isIntersecting } of entries) {
         if (!target.isConnected) observer.unobserve(target);
-        else if (isIntersecting && textIsShown(target) && present(target, "text_displayed")) observer.unobserve(target);
+        else if (isIntersecting) checkText(target);
       }
     }) : null;
 
   function watch(node) {
-    if (observer && node.classList.contains("assistant")) {
+    if (enabled && node.classList.contains("assistant")) {
       observed.add(node);
-      observer.observe(node);
+      observer?.observe(node);
     }
   }
 
-  if (observer) {
+  if (enabled) {
     const checkAgain = () => {
-      for (const node of document.querySelectorAll("#chat .msg.assistant")) {
-        if (observed.has(node)) {
-          observer.unobserve(node);
-          observer.observe(node);
-        }
+      retryPending();
+      if (visible()) {
+        for (const node of document.querySelectorAll("#chat .msg.assistant")) checkText(node);
       }
     };
     document.addEventListener("visibilitychange", checkAgain);
     document.addEventListener("therapy:uncovered", checkAgain);
     document.addEventListener("close", checkAgain, true);
+    document.addEventListener("scroll", checkAgain, { capture: true, passive: true });
+    window.addEventListener("resize", checkAgain);
     document.addEventListener("toggle", (event) => {
       const node = event.target.closest?.(".msg.assistant");
-      if (node && observed.has(node)) {
-        observer.unobserve(node);
-        observer.observe(node);
-      }
+      if (node) checkText(node);
     }, true);
   }
 

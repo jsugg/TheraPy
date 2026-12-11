@@ -1859,6 +1859,7 @@ async def _deliver_audio_turn(
     turn_id: str,
     *,
     session_id: object = None,
+    capture_mode: str | None = None,
     audio: bytes = b"\x10\x27\xf0\xd8" * 800,
 ) -> None:
     """Deliver one whole held turn (begin, one chunk, end) for `turn_id`."""
@@ -1870,6 +1871,8 @@ async def _deliver_audio_turn(
         "rate": 16_000,
         "turn_id": turn_id,
     }
+    if capture_mode is not None:
+        begin["capture_mode"] = capture_mode
     if session_id is not None:
         begin["session_id"] = session_id
     await handler(

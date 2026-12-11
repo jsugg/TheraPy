@@ -36,8 +36,24 @@ def account_for_root(data_dir: Path) -> str:
     return session_owner().account_id
 
 
+_lifecycle_notification_suppressed: ContextVar[bool] = ContextVar(
+    "lifecycle_notification_suppressed", default=False,
+)
+
+
+@contextmanager
+def suppress_lifecycle_notification() -> Generator[None]:
+    token = _lifecycle_notification_suppressed.set(True)
+    try:
+        yield
+    finally:
+        _lifecycle_notification_suppressed.reset(token)
+
+
 def lifecycle_enabled() -> bool:
-    return any(ext.before_lifecycle or ext.after_lifecycle for ext in extensions.get_extensions())
+    return not _lifecycle_notification_suppressed.get() and any(
+        ext.before_lifecycle or ext.after_lifecycle for ext in extensions.get_extensions()
+    )
 
 
 def begin_operation(operation: LifecycleOperation) -> None:

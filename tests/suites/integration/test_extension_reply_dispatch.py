@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
+from tests.utils.type_contracts import HttpTestClient
 from therapy import extensions
 from therapy.acceptance import AcceptanceEmbedding
 from therapy.dialogue.styles import ConversationStyle
@@ -19,6 +20,7 @@ from therapy.memory import MemoryStore
 
 if TYPE_CHECKING:
     from tests.suites.integration.test_voice_turn_pipeline import _AppMessageHandler
+    from therapy.extensions import ReplyQualification
 
 
 pytestmark = pytest.mark.integration
@@ -60,14 +62,16 @@ def test_rejected_http_reply_never_reaches_commit_or_result(tmp_path: Path, monk
     )
 
 
+@pytest.mark.parametrize("replace", [False, True])
 def test_typed_voice_reply_is_qualified_before_reaching_the_wire(
-    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, replace: bool,
 ):
     from pipecat.frames.frames import Frame, LLMTextFrame
     from pipecat.processors.frame_processor import FrameDirection
 
     from tests.suites.integration.test_voice_turn_pipeline import (
         _assert_durable_replies,
+        _recorded_assistant_transcripts,
         _RecordingTransport,
         _run_bot_with_delivery,
     )
@@ -91,8 +95,14 @@ def test_typed_voice_reply_is_qualified_before_reaching_the_wire(
 
     monkeypatch.setattr(pipeline, "_DeterministicTestTTS", Voice)
 
-    async def qualify(draft: ReplyDraft) -> bool:
+    replacement = "Here is the verified guidance."
+
+    async def qualify(draft: ReplyDraft) -> bool | ReplyQualification:
         attempts.append(draft)
+        if replace:
+            from therapy.extensions import ReplyQualification
+
+            return ReplyQualification(False, replacement, safety_action=True)
         return False
 
     monkeypatch.setattr(
@@ -109,11 +119,17 @@ def test_typed_voice_reply_is_qualified_before_reaching_the_wire(
         await asyncio.sleep(0.35)
 
     _run_bot_with_delivery(monkeypatch, ask)
-    assert [draft.attempt for draft in attempts] == [1, 2]
-    assert attempts[0].attempt_token != attempts[1].attempt_token
-    fallback = "I'm here with you. Can you tell me what you need most right now?"
-    _assert_durable_replies(fallback)
-    assert synthesis_text == [fallback]
+    assert [draft.attempt for draft in attempts] == ([1] if replace else [1, 2])
+    if replace:
+        assert attempts[0].context.user_text == "Can we talk?"
+        assert attempts[0].context.capture_mode == "text"
+        [message] = (cast(dict[str, object], reply) for reply in _recorded_assistant_transcripts())
+        assert message["safety_action"] is True
+    else:
+        assert attempts[0].attempt_token != attempts[1].attempt_token
+    expected = replacement if replace else "I'm here with you. Can you tell me what you need most right now?"
+    _assert_durable_replies(expected)
+    assert synthesis_text == [expected]
     assert len(synthesis_contexts) == 1
 
 
@@ -249,7 +265,7 @@ def test_guarded_voice_failures_deliver_the_extension_fallback(
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
     monkeypatch.setattr(pipeline, "_FOREGROUND_REPLY_DEADLINE_S", 0.3)
-    monkeypatch.setattr(pipeline, "qualified_reply", interrupted)
+    monkeypatch.setattr(pipeline, "qualified_reply_outcome", interrupted)
     monkeypatch.setattr(extensions, "worker_policies", lambda: (WorkerPolicy(
         reply_policy=lambda _context: ReplyPolicyOverride(fallback_reply=fallback),
     ),))
@@ -307,12 +323,17 @@ def test_guarded_voice_style_preferences_are_read_off_the_event_loop(
     _run_bot_with_delivery(monkeypatch, ask)
 
 
+@pytest.mark.parametrize(("mode", "speak"), [("manual", False), ("hands_free", True)])
 def test_low_confidence_capture_notifies_before_cleanup_and_keeps_its_words(
-    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str, speak: bool,
 ) -> None:
+    from pipecat.frames.frames import Frame, TTSSpeakFrame
+    from pipecat.processors.frame_processor import FrameDirection
+
     from tests.suites.integration.test_voice_turn_pipeline import (
         _await_acks,
         _deliver_audio_turn,
+        _recorded_assistant_transcripts,
         _recorded_user_transcripts,
         _RecordingTransport,
         _run_bot_with_delivery,
@@ -321,14 +342,25 @@ def test_low_confidence_capture_notifies_before_cleanup_and_keeps_its_words(
     from therapy.extensions import UnheardCapture, UserTurnCommit
     from therapy.integrations.pipecat import pipeline
 
-    turn_id = "synthetic-low-confidence"
+    turn_id = f"synthetic-low-confidence-{mode}"
     words = "I'm getting settled in."
-    seen: list[tuple[str, str, bool]] = []
+    seen: list[tuple[UnheardCapture, bool]] = []
+    guidance = "Here is some local guidance."
+    synthesis_text: list[str] = []
     commits: list[UserTurnCommit] = []
 
-    async def before_unheard(capture: UnheardCapture) -> None:
+    class Voice(pipeline._DeterministicTestTTS):
+        async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+            if isinstance(frame, TTSSpeakFrame):
+                synthesis_text.append(frame.text)
+            await super().process_frame(frame, direction)
+
+    monkeypatch.setattr(pipeline, "_DeterministicTestTTS", Voice)
+
+    async def before_unheard(capture: UnheardCapture) -> str:
         intake = MemoryStore().voice_intake(capture.client_turn_id)
-        seen.append((capture.client_turn_id, capture.quality, bool(intake and intake.pcm)))
+        seen.append((capture, bool(intake and intake.pcm)))
+        return guidance
 
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
@@ -338,10 +370,11 @@ def test_low_confidence_capture_notifies_before_cleanup_and_keeps_its_words(
     ),))
 
     async def deliver(handler: _AppMessageHandler, transport: object) -> None:
-        await _deliver_audio_turn(handler, transport, turn_id)
+        await handler(transport, {"type": "voice_replies", "enabled": speak}, "test-client")
+        await _deliver_audio_turn(handler, transport, turn_id, capture_mode=mode)
         assert await _await_acks(1) == 1
         for _ in range(200):
-            if _recorded_user_transcripts():
+            if _recorded_user_transcripts() and (not speak or synthesis_text):
                 break
             await asyncio.sleep(0.01)
 
@@ -349,7 +382,15 @@ def test_low_confidence_capture_notifies_before_cleanup_and_keeps_its_words(
     stored = MemoryStore().stored_client_turn(turn_id)
     assert stored is not None
     assert stored.text == words
-    assert seen == [(turn_id, "low", True)]
+    [(capture, raw_audio)] = seen
+    assert (capture.client_turn_id, capture.quality, raw_audio) == (turn_id, "low", True)
+    assert capture.capture_mode == mode
+    assert capture.transcript_text == words
+    assert [
+        cast(dict[str, object], reply)["text"] for reply in _recorded_assistant_transcripts()
+        if cast(dict[str, object], reply)["text"] == guidance
+    ] == [guidance]
+    assert synthesis_text == ([guidance] if speak else [])
     [commit] = commits
     assert commit.stt_quality == "low"
     [message] = (cast(dict[str, object], reply) for reply in _recorded_user_transcripts())
@@ -574,7 +615,10 @@ def test_configured_completion_admits_and_posts_only_to_its_endpoint(
     monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-api-key")
     base = "https://openrouter.ai/api/v1" if provider == "openrouter" else "https://remote.invalid/v1"
     endpoint = f"{base}/chat/completions"
-    expected = ProviderIdentity(endpoint, "approved-model", "none")
+    tag = "azure" if provider == "openrouter" else None
+    if tag:
+        monkeypatch.setenv("THERAPY_LLM_PROVIDER_TAG", tag)
+    expected = ProviderIdentity(endpoint, "approved-model", "none", pinned_backend=tag, gateway_pinned=bool(tag))
     seen: list[ProviderIdentity] = []
     requests: list[httpx.Request] = []
 
@@ -635,3 +679,189 @@ def test_sdk_default_anthropic_endpoint_is_discovered_once(monkeypatch: pytest.M
     finally:
         if cached is not None:
             cached.cache_clear()
+
+
+def test_scoped_provider_admission_leaves_other_accounts_on_the_regular_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.accounts.scope import acting_for
+    from therapy.dialogue.dispatch import active_reply_dispatch, admit_provider
+    from therapy.extensions import (
+        CapturePolicy,
+        ProviderIdentity,
+        ReplyPolicyContext,
+        ReplyPolicyOverride,
+    )
+
+    identity = ProviderIdentity("https://provider.test/completion", "revision-1", "none")
+    admitted: list[ProviderIdentity] = []
+
+    def policy(context: ReplyPolicyContext) -> ReplyPolicyOverride | None:
+        return ReplyPolicyOverride(capture_policy=CapturePolicy(True)) if context.account_id == "b" else None
+
+    def admit(_context: ReplyPolicyContext, provider: ProviderIdentity) -> bool:
+        admitted.append(provider)
+        return provider == identity
+
+    class Responder:
+        provider: ProviderIdentity | None = None
+
+        def check_policy(self) -> None:
+            admit_provider(active_reply_dispatch.get(), self.provider, metadata_only_supported=True)
+
+        async def respond(self, *_args: object, **_kwargs: object) -> str:
+            return "Regular adapter reply."
+
+    monkeypatch.setattr(extensions, "worker_policies", lambda: (
+        WorkerPolicy(reply_policy=policy, admit_provider=admit),
+    ))
+    adapter = Responder()
+
+    def ask(account_id: str) -> str:
+        root = tmp_path / account_id
+        with acting_for(account_id, root):
+            store, model = MemoryStore(root), UserModel(root)
+            service = TextTurnService(
+                store=store, model=model, responder=adapter,
+                context=ContextAssembler(model, store, embedder=AcceptanceEmbedding()),
+            )
+            return asyncio.run(service.turn("Can we talk?", "en")).reply
+
+    assert ask("a") == "Regular adapter reply."
+    assert ask("b") != "Regular adapter reply."
+    adapter.provider = identity
+    assert ask("b") == "Regular adapter reply."
+    assert admitted == [identity]
+
+
+@pytest.mark.parametrize("approval", ["replacement", "approved", "fallback"])
+def test_http_qualification_controls_the_published_and_stored_reply(
+    client: HttpTestClient, monkeypatch: pytest.MonkeyPatch, approval: str,
+) -> None:
+    from therapy.extensions import Extension, ReplyPolicyOverride, ReplyQualification
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    contexts: list[ReplyDraft] = []
+    replacement = "Here is the verified guidance."
+    default = "Here is the fallback."
+    resolved: set[int] = set()
+
+    async def qualify(draft: ReplyDraft) -> ReplyQualification:
+        contexts.append(draft)
+        return ReplyQualification(
+            approved=approval == "approved",
+            replacement=replacement if approval == "replacement" else None,
+            safety_action=approval != "fallback",
+        )
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        reply_policy=lambda _context: ReplyPolicyOverride(
+            fallback_reply=default, safety_action=approval == "fallback",
+        ),
+        qualify_reply=qualify,
+    ),))
+    monkeypatch.setattr(extensions, "_extensions", (Extension(
+        turn_safety_actions=lambda _account, _session: frozenset(resolved),
+    ),))
+
+    response = client.post("/api/turn", json={"text": "Can we talk?", "language": "en"})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["safety_action"] is True
+    assert [draft.attempt for draft in contexts] == ([1, 2] if approval == "fallback" else [1])
+    assert contexts[0].context.user_text == "Can we talk?"
+    assert contexts[0].context.capture_mode == "text"
+    expected = {"approved": contexts[0].text, "replacement": replacement, "fallback": default}[approval]
+    assert result["reply"] == expected
+    resolved.update([result["answer_id"], result["answer_id"] - 1])
+    history = client.get(f"/api/sessions/{result['session_id']}").json()["turns"]
+    assert [(item["text"], item.get("safety_action")) for item in history] == [
+        ("Can we talk?", None), (expected, True),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tag", "retention", "model", "accepted"),
+    [
+        (None, "none", "maker/model", False),
+        ("azure", "standard", "maker/model", False),
+        ("azure", "zero_retention", "maker/model", True),
+        ("amazon-bedrock/global", "none", "maker/model:exact", True),
+        ("azure", "none", "another/model", False),
+    ],
+)
+def test_openrouter_private_dispatch_pins_the_backend_and_checks_the_model(
+    tag: str | None, retention: str, model: str, accepted: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    import httpx
+
+    from therapy.dialogue.dispatch import (
+        ProviderNotAdmitted,
+        reply_dispatch_scope,
+        resolve_reply_dispatch,
+    )
+    from therapy.dialogue.policy_completion import (
+        check_completion_policy,
+        complete_with_metadata,
+    )
+    from therapy.extensions import (
+        CapturePolicy,
+        ProviderIdentity,
+        ReplyPolicyContext,
+        ReplyPolicyOverride,
+    )
+
+    endpoint = "https://openrouter.ai/api/v1/chat/completions"
+    identities: list[ProviderIdentity] = []
+    sent: list[dict[str, object]] = []
+
+    def admit(_context: ReplyPolicyContext, identity: ProviderIdentity) -> bool:
+        identities.append(identity)
+        return True
+
+    async def receive(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"model": model, "choices": [{"message": {"content": "Reply."}}]})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", receive)
+    monkeypatch.setattr(extensions, "worker_policies", lambda: (WorkerPolicy(
+        reply_policy=lambda _context: ReplyPolicyOverride(capture_policy=CapturePolicy(True)),
+        admit_provider=admit,
+    ),))
+    monkeypatch.setenv("THERAPY_LLM_MODEL_REVISION", "maker/model:exact")
+    monkeypatch.setenv("THERAPY_LLM_RETENTION_POLICY", retention)
+    if tag is None:
+        monkeypatch.delenv("THERAPY_LLM_PROVIDER_TAG", raising=False)
+    else:
+        monkeypatch.setenv("THERAPY_LLM_PROVIDER_TAG", tag)
+
+    dispatch = resolve_reply_dispatch(ReplyPolicyContext("account", "session", "en", None, "standard", False))
+    with reply_dispatch_scope(dispatch):
+        if tag is None or retention == "standard":
+            with pytest.raises(ProviderNotAdmitted):
+                check_completion_policy(endpoint)
+            assert identities == sent == []
+            return
+        check_completion_policy(endpoint)
+        if accepted:
+            assert asyncio.run(complete_with_metadata(endpoint, {})) == "Reply."
+            monkeypatch.delenv("THERAPY_LLM_PROVIDER_TAG")
+            with pytest.raises(ProviderNotAdmitted):
+                check_completion_policy(endpoint)
+            with pytest.raises(ProviderNotAdmitted):
+                asyncio.run(complete_with_metadata(endpoint, {}))
+        else:
+            with pytest.raises(ProviderNotAdmitted):
+                asyncio.run(complete_with_metadata(endpoint, {}))
+    [identity] = identities
+    assert identity.gateway_pinned
+    assert identity.pinned_backend == tag
+    assert sent == [{
+        "model": "maker/model:exact",
+        "provider": {
+            "only": [tag], "order": [tag], "allow_fallbacks": False,
+            "require_parameters": True, "data_collection": "deny", "zdr": True,
+        },
+    }]

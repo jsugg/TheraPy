@@ -1203,7 +1203,7 @@ class DataSovereignty:
             except sqlite3.OperationalError as exc:
                 raise DataPartialErase("the database could not be rewritten") from exc
 
-    def delete_all(self, *, notify_extension: bool = True) -> Literal["directory", "symlink"] | None:
+    def delete_all(self) -> Literal["directory", "symlink"] | None:
         """Erase owner data and report what was removed at exports/."""
         from therapy.accounts.scope import auth_required
 
@@ -1228,7 +1228,7 @@ class DataSovereignty:
                 removed_exports = "directory"
 
         operation: LifecycleOperation | None = None
-        if notify_extension and lifecycle_enabled():
+        if lifecycle_enabled():
             operation = LifecycleOperation(
                 uuid4().hex, "owner_wipe", account_for_root(self.data_dir)
             )

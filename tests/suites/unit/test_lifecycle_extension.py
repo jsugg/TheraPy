@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from therapy import extensions
 from therapy.data import DataSovereignty
 from therapy.extensions import Extension, LifecycleOperation, PresentationReceipt
+from therapy.lifecycle import suppress_lifecycle_notification
 from therapy.presentation import PresentationReceiptBody, submit_presentation_receipt
 from therapy.server.freeze import DestructiveFreeze
 from therapy.voice.stream_wire import Message, decode_text, encode_text
@@ -58,8 +59,11 @@ def test_wipe_intent_precedes_mutation_and_inherited_erase_is_silent(tmp_path: P
     monkeypatch.setattr(extensions, "get_extensions", lambda: (extension,))
     service.delete_all()
     assert events == [("owner_wipe", True), ("owner_wipe", False)]
-    service.delete_all(notify_extension=False)
+    with suppress_lifecycle_notification():
+        service.delete_all()
     assert len(events) == 2
+    service.delete_all()
+    assert events[2:] == [("owner_wipe", False), ("owner_wipe", False)]
 
 
 def test_writer_and_destructive_freeze_exclude_each_other() -> None:
