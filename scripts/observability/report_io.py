@@ -3,7 +3,7 @@
 Evaluation reports carry exact fixture and response content (restricted
 plane), so by default they may only land under the repo's ignored `.local`
 directory, are created owner-read/write only, and the CLIs print a
-repo-relative label instead of an arbitrary concrete path (O3 audit privacy
+repo-relative label instead of an arbitrary concrete path (a privacy
 finding).
 """
 

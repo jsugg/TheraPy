@@ -14,7 +14,8 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from tests.type_contracts import HttpTestClient
+from tests.utils.type_contracts import HttpTestClient
+from therapy.database import open_database_path
 from therapy.knowledge.user_model import UserModel
 from therapy.memory.store import MemoryStore
 
@@ -209,7 +210,7 @@ def test_edge_delete_overlapping_endpoint_delete_succeeds(
     assert model.get_node(source) is None
     assert model.get_node(target) is not None
     assert model.get_edge(edge) is None
-    with closing(sqlite3.connect(data_dir / "therapy.db")) as connection:
+    with closing(sqlite3.connect(open_database_path(data_dir))) as connection:
         assert connection.execute(
             "SELECT claim_kind, COUNT(*) FROM tombstones GROUP BY claim_kind"
             " ORDER BY claim_kind"
@@ -226,7 +227,7 @@ def test_absent_edge_delete_does_not_wait_for_an_unrelated_writer(
     requests = ThreadPoolExecutor(max_workers=1)
     try:
         with (
-            closing(sqlite3.connect(data_dir / "therapy.db", isolation_level=None)) as writer,
+            closing(sqlite3.connect(open_database_path(data_dir), isolation_level=None)) as writer,
             closing(TestClient(app_module.app, raise_server_exceptions=False)) as raw_client,
         ):
             client = cast(HttpTestClient, raw_client)
@@ -358,7 +359,10 @@ def test_graph_and_insight_missing_state_guards_are_exact(
 
 @pytest.mark.parametrize(
     ("error", "status_code"),
-    [(ValueError("unsupported source"), 422), (RuntimeError("extractor unavailable"), 503)],
+    [
+        (ValueError("unsupported source"), 422),
+        (RuntimeError("extractor unavailable"), 503),
+    ],
 )
 def test_research_ingest_maps_domain_failures(
     client: HttpTestClient,

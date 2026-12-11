@@ -1,28 +1,54 @@
 /*
-New companion ids: #avatar, #presence, #presence-label, #presence-dot,
-#avatar-name, #avatar-tagline, #avatar-pick, #avatar-picker, #talk, #mic-mode.
+Companion ids: #avatar, #presence, #presence-label, #presence-dot,
+#avatar-name, #avatar-tagline, #avatar-pick, #mic.
 */
 (() => {
   "use strict";
 
   const DEFAULT_MANIFEST = Object.freeze({
-    id: "rowan",
-    name: "Rowan",
-    tagline: "Your wise companion",
-    light: { accent: "#1b4332", accentSoft: "#d8e8dd" },
-    dark: { accent: "#74c69d", accentSoft: "#24352b" },
+    id: "luna",
+    name: "Luna",
+    tagline: "Steady, curious, unhurried",
+    light: { accent: "#3E625C", accentSoft: "#D6E6E4" },
+    dark: { accent: "#7FB8AE", accentSoft: "#3E625C" },
   });
 
-  const PRESENCE_LABELS = Object.freeze({
-    offline: "Offline",
-    connecting: "Connecting…",
-    listening: "Ready to listen",
-    thinking: "Thinking…",
-    speaking: "Speaking",
-    "mic-off": "Mic off",
+  const PRESENCE_LABEL_KEYS = Object.freeze({
+    offline: "presenceReady",
+    connecting: "presenceConnecting",
+    reconnecting: "presenceReconnecting",
+    listening: "presenceListening",
+    thinking: "presenceThinking",
+    speaking: "presenceSpeaking",
+    "mic-off": "presenceMicOff",
+  });
+
+  // What each transport state looks like. `connected` is absent on purpose:
+  // there the conversation decides, which is the only case where anything below
+  // the transport gets a say.
+  const TRANSPORT_PRESENCE = Object.freeze({
+    idle: "offline",
+    offline: "offline",
+    failed: "offline",
+    connecting: "connecting",
+    degraded: "reconnecting",
   });
 
   const SAFE_ID = /^[a-z0-9_-]{1,64}$/i;
+
+  // A bubble that arrived this recently, before Luna started speaking, is the
+  // one she is about to speak.
+  const LIVE_BIND_WINDOW_MS = 4000;
+
+  // How long a companion's own description may take to arrive before I carry on
+  // without it. Nothing here is worth blocking on: every one of these files has
+  // a working stand-in, and the picker waits for this list, so a request that
+  // hangs rather than fails would leave the button doing nothing at all.
+  const AVATAR_ASSET_TIMEOUT_MS = 5000;
+
+  // Deprecated persona id alias; prevents stale localStorage from leaving a user
+  // on an unresolvable persona.
+  const AVATAR_ALIASES = Object.freeze({ rowan: "alder" });
   const root = document.documentElement;
   const callbacks = {
     onHoldStart: null,
@@ -33,34 +59,71 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
   const state = {
     initPromise: null,
     index: { default: DEFAULT_MANIFEST.id, avatars: [DEFAULT_MANIFEST.id] },
+    avatarOptions: [],
+    pickerBuild: null, // the list being gathered, so the picker can wait for it
     manifest: DEFAULT_MANIFEST,
     avatarId: DEFAULT_MANIFEST.id,
+    selectSequence: 0,
+    shownPersona: null,
     avatarSm: avatarUrl(DEFAULT_MANIFEST.id, "portrait-sm.webp"),
     presence: "offline",
     serverDriven: false, // the pipeline has pushed authoritative presence
     serverPresence: null, // last state it pushed (re-applied after a local mute)
     micOff: false, // local mic mute — client-owned, wins over server presence
-    micMode: "open",
-    holding: false,
-    holdSource: null, // which input started the hold (so only IT can end it)
+    micMode: "push",
     focusReturn: null, // element to restore focus to when focus mode closes
     schemeQuery: null,
     playbackAudio: null,
+    playbackSelection: null,
     activePlayButton: null,
+    speaking: false, // the reply is being spoken live over the downlink
+    speechStartedAt: 0,
+    speechBound: false, // a bubble already took this stretch of speech
+    liveMsg: null, // the assistant bubble following the live speech
+    liveStartedAt: 0,
+    liveDismissed: false, // the owner tapped it; stays off until the speech ends
+    liveCandidate: null, // a bubble that arrived before its speech began
+    silencedStretch: null, // when the speech the owner silenced began
+    transport: window.Transport?.state || "idle",
+    transportCause: window.Transport?.cause || null,
+    conversation: "listening", // what the conversation infers, under the transport
+    turn: window.Turn?.state || "idle",
+    turnReason: null,
+    microphoneNotice: null,
+    thinkingTimer: null,
+    thinkingRotations: 0,
   };
 
   const api = {
     init,
     setPresence,
     setServerPresence,
+    setMicLevel,
+    setMicrophoneNotice(key, previous = state.microphoneNotice) {
+      if (state.microphoneNotice !== previous) return;
+      if (key === "no-audio" && (state.turn !== "failed" || state.turnReason !== "not_recorded")) return;
+      state.microphoneNotice = key;
+      renderTransport();
+      renderTurn();
+    },
+    avatarId: () => state.avatarId,
+    pickedPersona,
+    showConversationPersona,
     avatarSmUrl: () => state.avatarSm,
+    displayName: () => state.manifest.name,
+    selectAvatar,
     decorateAssistant,
     addPlayButton,
+    playMessage,
+    stopPlayback,
+    isPlaying: () => liveSpeakingNow()
+      || Boolean(state.playbackAudio && !state.playbackAudio.paused && !state.playbackAudio.ended),
   };
 
   defineCallback("onHoldStart");
   defineCallback("onHoldEnd");
   defineCallback("onMicMode");
+  defineCallback("onReplySilenced");
   window.Companion = api;
 
   if (document.readyState === "loading") {
@@ -92,7 +155,7 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
     setupSchemeListener();
     setupPickerShell();
     setupMicMode();
-    setupStatusObserver();
+    setupTransport();
     setupMessageObservers();
     setupAudioPresence();
     setupFocusMode();
@@ -104,6 +167,7 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
       const chosen = stored && index.avatars.includes(stored) ? stored : index.default;
       await selectAvatar(chosen, { persist: Boolean(stored) });
       await buildAvatarPicker();
+      await updateSharedMemoryCopy();
       decorateExistingMessages();
       setPresence("offline");
     })().catch(() => {
@@ -131,14 +195,17 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
   }
 
   async function selectAvatar(id, options = {}) {
+    const sequence = ++state.selectSequence;
     const wanted = safeAvatarId(id) || state.index.default || DEFAULT_MANIFEST.id;
+    // Recorded before the load, so a header following the pick meanwhile follows this one.
+    if (options.persist) storageSet("avatar", wanted);
     let manifest = await loadManifest(wanted);
     if (!manifest && wanted !== state.index.default) {
       manifest = await loadManifest(state.index.default);
     }
+    if (sequence !== state.selectSequence) return;
     applyManifest(manifest || DEFAULT_MANIFEST);
     if (options.persist) storageSet("avatar", state.avatarId);
-    updatePickerState();
   }
 
   async function loadManifest(id) {
@@ -156,6 +223,10 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
     state.manifest = normalizeManifest(manifest, DEFAULT_MANIFEST.id);
     state.avatarId = state.manifest.id;
     state.avatarSm = avatarUrl(state.avatarId, "portrait-sm.webp");
+    // The token layer keys its accent ramp off this attribute, so the persona
+    // owns its colour in exactly one place (ui/tokens.css) instead of every
+    // component re-deriving it.
+    root.dataset.persona = state.avatarId;
     applyPalette();
     updatePortrait();
     updateCompanionText();
@@ -183,11 +254,8 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
   }
 
   function applyPalette() {
-    const palette = state.manifest[isDarkScheme() ? "dark" : "light"] || state.manifest.light;
-    root.style.setProperty("--accent", palette.accent);
-    root.style.setProperty("--accent-soft", palette.accentSoft);
-    const theme = document.querySelector('meta[name="theme-color"]');
-    if (theme) theme.setAttribute("content", palette.accent);
+    root.style.removeProperty("--accent");
+    root.style.removeProperty("--accent-soft");
   }
 
   function updatePortrait() {
@@ -196,8 +264,9 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
     const large = avatarUrl(state.avatarId, "portrait.webp");
     const small = state.avatarSm;
     img.hidden = false;
-    img.alt = `${state.manifest.name} companion portrait`;
-    img.sizes = "(max-width: 520px) 136px, 150px";
+    img.alt = (window.I18n?.t("companionPortrait") || "{persona} companion portrait")
+      .replace("{persona}", state.manifest.name);
+    img.sizes = "(max-width: 520px) 56vw, 220px";
     img.srcset = `${small} 96w, ${large} 512w`;
     img.onerror = () => {
       if (!img.dataset.smallFallback) {
@@ -210,25 +279,26 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
     };
     delete img.dataset.smallFallback;
     img.src = large;
+    const chip = byId("avatar-chip");
+    if (chip) chip.src = small;
     updateFocusPortrait();
   }
 
   function updateCompanionText() {
     setText("avatar-name", state.manifest.name);
-    setText("avatar-tagline", state.manifest.tagline);
+    setText("avatar-tagline", window.I18n?.t(state.avatarId === "alder" ? "alderStyle" : "lunaStyle") || state.manifest.tagline);
     const pickerButton = byId("avatar-pick");
     if (pickerButton) {
-      pickerButton.setAttribute("aria-label", `Choose companion, current ${state.manifest.name}`);
-      pickerButton.title = `Choose companion, current ${state.manifest.name}`;
+      const label = window.I18n?.t("chooseCompanion") || "Switch companion";
+      pickerButton.setAttribute("aria-label", label);
+      pickerButton.title = label;
     }
+    renderTransport(); // the offline copy names the persona
   }
 
-  // Presence has two drivers. The client *infers* it from #status, the mic
-  // toggle and the bot-audio element (the observers below) via setPresence.
-  // Once the pipeline pushes authoritative presence (phase C), inference yields
-  // to it — but the offline floor and a local mic mute stay client-owned (the
-  // server witnesses neither). If the server never pushes, inference stays in
-  // charge exactly as before.
+  // Presence records what the *conversation* is doing. What the connection is
+  // doing belongs to the transport, and the transport wins — there is nothing
+  // for the companion to be listening to when nothing can reach it.
   function setPresence(next) {
     const presence = normalizePresence(next);
     if (presence === "offline") {
@@ -237,38 +307,51 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
       state.serverDriven = false;
       state.serverPresence = null;
       state.micOff = false;
-      applyPresence("offline");
-      return;
-    }
-    if (presence === "mic-off") {
+      state.conversation = "listening";
+    } else if (presence === "mic-off") {
       state.micOff = true;
-      applyPresence("mic-off");
-      return;
+    } else {
+      state.micOff = false;
+      state.conversation = presence;
     }
-    state.micOff = false;
-    applyPresence(state.serverDriven ? state.serverPresence || presence : presence);
+    render();
   }
 
   function setServerPresence(next) {
-    if (!Object.hasOwn(PRESENCE_LABELS, next)) return;
+    if (!Object.hasOwn(PRESENCE_LABEL_KEYS, next)) return;
     state.serverDriven = true;
     state.serverPresence = next;
-    // A local mute indicator wins until the mic returns — the server can't see
-    // that the client muted its own track, only that no audio is arriving.
-    if (state.micOff) return;
-    applyPresence(next);
+    render();
   }
 
   function normalizePresence(next) {
-    return Object.hasOwn(PRESENCE_LABELS, next) ? next : "offline";
+    return Object.hasOwn(PRESENCE_LABEL_KEYS, next) ? next : "offline";
+  }
+
+  /* One answer, in one place, from facts nobody has to read off the screen. */
+  function resolvePresence() {
+    const fromTransport = TRANSPORT_PRESENCE[state.transport];
+    if (fromTransport) return fromTransport;
+    // A local mute wins over the server: it can only see that no audio is
+    // arriving, not that we stopped sending it.
+    if (state.micOff) return "mic-off";
+    if (state.serverDriven && state.serverPresence) return state.serverPresence;
+    return state.conversation;
+  }
+
+  function render() {
+    applyPresence(resolvePresence());
+    renderTransport();
+    renderTurn();
   }
 
   function applyPresence(next) {
     const presence = normalizePresence(next);
     state.presence = presence;
+    if (presence === "thinking" || presence === "offline") releaseLiveReply();
+    syncLiveSpeaking();
 
-    const label = byId("presence-label");
-    if (label) label.textContent = PRESENCE_LABELS[presence];
+    updatePresenceLabel(presence);
 
     const pill = byId("presence");
     if (pill) pill.dataset.presence = presence;
@@ -278,12 +361,138 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
       frame.dataset.presence = presence;
       frame.classList.toggle("is-pulsing", presence === "listening" || presence === "speaking");
     }
+    const compactFrame = byId("avatar-chip-frame");
+    if (compactFrame) compactFrame.dataset.presence = presence;
     mirrorFocusPresence(presence);
+  }
+
+  function updatePresenceLabel(presence) {
+    if (state.thinkingTimer !== null) window.clearInterval(state.thinkingTimer);
+    state.thinkingTimer = null;
+    state.thinkingRotations = 0;
+    const label = byId("presence-label");
+    if (!label) return;
+    const key = presence === "connecting" && window.Transport?.slow
+      ? "stillConnecting"
+      : PRESENCE_LABEL_KEYS[presence];
+    const base = window.I18n?.t(key) || presence;
+    label.textContent = base;
+    if (presence !== "thinking") return;
+    const alternateKey = state.avatarId === "alder" ? "thinkingAlder" : "thinkingLuna";
+    state.thinkingTimer = window.setInterval(() => {
+      state.thinkingRotations += 1;
+      label.textContent = state.thinkingRotations % 2
+        ? window.I18n?.t(alternateKey) || base
+        : base;
+      if (state.thinkingRotations >= 2) {
+        window.clearInterval(state.thinkingTimer);
+        state.thinkingTimer = null;
+      }
+    }, 1600);
+  }
+
+  function setMicLevel(level) {
+    const normalized = Number.isFinite(level) ? Math.min(1, Math.max(0, level)) : 0;
+    for (const id of ["avatar-frame", "avatar-chip-frame"]) {
+      byId(id)?.style.setProperty("--mic-level", normalized.toFixed(3));
+    }
+  }
+
+  // What each way of failing says, and what it offers. The remedies genuinely
+  // differ: a denied permission lives in browser chrome this app cannot open, a
+  // device another app is holding is free the moment it lets go, and a network
+  // that blocks calls has blocked nothing else. One sentence for all of them
+  // sends most of these owners to fix something that is not broken.
+  const OUTAGES = Object.freeze({
+    device_offline: { copy: "offlineBanner", actions: [] },
+    server_unreachable: {
+      copy: "outageServerUnreachable", actions: ["transport-retry"],
+    },
+    microphone_denied: {
+      copy: "outageMicrophoneDenied", actions: ["transport-permission-help"],
+    },
+    microphone_unavailable: {
+      copy: "outageMicrophoneUnavailable", actions: ["transport-retry"],
+    },
+    calls_blocked: {
+      copy: "outageCallsBlocked", actions: ["transport-text-only"],
+    },
+  });
+
+  const OUTAGE_ACTIONS = Object.freeze([
+    "transport-retry",
+    "transport-permission-help",
+    "transport-text-only",
+  ]);
+
+  // A connection that failed for no nameable reason is still a failure to
+  // announce, and trying again is still the thing to offer.
+  const UNNAMED_OUTAGE = Object.freeze({
+    copy: "connectionLost", actions: ["transport-retry"],
+  });
+
+  /* Announcing an outage and withdrawing the announcement are one decision,
+   * made here, from one input. They used to be two call sites in two files. */
+  function renderTransport() {
+    const failed = state.transport === "failed";
+    const transportFailed = failed || state.transport === "offline";
+    const cause = transportFailed ? state.transportCause : state.microphoneNotice;
+    const outage = OUTAGES[cause] || (transportFailed ? UNNAMED_OUTAGE : null);
+    const banner = byId("network-banner");
+    if (banner) {
+      banner.hidden = !outage;
+      if (outage && cause) {
+        banner.dataset.cause = cause;
+      } else {
+        delete banner.dataset.cause;
+      }
+      const copy = byId("network-banner-text") || banner;
+      copy.textContent = outage ? bannerCopy(outage.copy) : "";
+    }
+    // The way out, offered where the failure is explained. A disabled halo says
+    // neither what happened nor what to do.
+    for (const id of OUTAGE_ACTIONS) {
+      const action = byId(id);
+      if (action) action.hidden = !outage?.actions.includes(id);
+    }
+    const halo = byId("mic");
+    if (halo) halo.disabled = transportFailed;
+  }
+
+  // What went wrong, in the owner's words rather than the pipeline's. A reason
+  // nobody can read is the same silence the turn machine exists to end.
+  const TURN_REASON_KEYS = Object.freeze({
+    transcription_unavailable: "turnNotHeard",
+    reply_unavailable: "turnNoReply",
+    audio_lost: "turnAudioLost",
+  });
+
+  function renderTurn() {
+    // A capture failure is told once, in the chat where the recording would have been.
+    const failed = state.turn === "failed"
+      && (state.turnReason !== "not_recorded" || state.microphoneNotice === "no-audio");
+    const status = byId("turn-status");
+    const microphoneCopy = state.microphoneNotice === "starting" ? bannerCopy("microphoneStarting")
+      : state.microphoneNotice === "not-ready" ? bannerCopy("microphoneNotReady") : "";
+    if (status) status.textContent = microphoneCopy || (failed ? turnFailureCopy(state.turnReason) : "");
+    const retry = byId("turn-retry");
+    if (retry) retry.hidden = Boolean(microphoneCopy) || !failed;
+  }
+
+  function turnFailureCopy(reason) {
+    const key = state.microphoneNotice === "no-audio" ? "microphoneNoAudio"
+      : TURN_REASON_KEYS[reason] || "turnNotDelivered";
+    return window.I18n?.t(key) || "Your message didn't reach me.";
+  }
+
+  function bannerCopy(key) {
+    const copy = window.I18n?.t(key) || key;
+    return copy.replace("{persona}", state.manifest.name);
   }
 
   // ---- Fullscreen focus mode (phase C) ---------------------------------
   // An immersive, voice-first view entered by tapping the portrait. Voice and
-  // barge-in behave exactly as in the base view (speak to interrupt — SPEC §3);
+  // barge-in behave exactly as in the base view (speak to interrupt);
   // this only enlarges the companion and foregrounds its presence. It is a
   // separate overlay, not a reflow of the header, so the base layout — and
   // every id the WebRTC path and E2E depend on — is left untouched. All hooks
@@ -302,7 +511,13 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
     }
     byId("focus-exit")?.addEventListener("click", exitFocus);
     document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && isFocusOpen()) exitFocus();
+      if (!isFocusOpen() || document.querySelector("dialog:modal")) return;
+      if (event.key === "Escape") exitFocus();
+      // The overlay is modal and its close is its only control: Tab stays on it.
+      if (event.key === "Tab" && !root.classList.contains("sheet-open")) {
+        event.preventDefault();
+        byId("focus-exit")?.focus();
+      }
     });
     updateFocusPortrait();
     mirrorFocusPresence(state.presence);
@@ -337,7 +552,11 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
 
   function mirrorFocusPresence(presence) {
     const label = byId("focus-presence");
-    if (label) label.textContent = PRESENCE_LABELS[presence] || PRESENCE_LABELS.offline;
+    if (label) {
+      label.textContent = window.I18n?.t(PRESENCE_LABEL_KEYS[presence])
+        || window.I18n?.t(PRESENCE_LABEL_KEYS.offline)
+        || presence;
+    }
     const frame = byId("focus-avatar-frame");
     if (frame) {
       frame.dataset.presence = presence;
@@ -349,7 +568,8 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
     const img = byId("focus-avatar");
     if (!img) return;
     const large = avatarUrl(state.avatarId, "portrait.webp");
-    img.alt = `${state.manifest.name} companion portrait`;
+    img.alt = (window.I18n?.t("companionPortrait") || "{persona} companion portrait")
+      .replace("{persona}", state.manifest.name);
     img.sizes = "(max-width: 520px) 68vw, 22rem";
     img.srcset = `${state.avatarSm} 96w, ${large} 512w`;
     img.src = large;
@@ -368,233 +588,157 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
 
   function setupPickerShell() {
     const button = byId("avatar-pick");
-    const picker = byId("avatar-picker");
-    if (!button || !picker) return;
-
-    button.addEventListener("click", () => {
-      setPickerOpen(picker.hidden);
-    });
-
-    document.addEventListener("click", (event) => {
-      if (picker.hidden || !(event.target instanceof Node)) return;
-      if (picker.contains(event.target) || button.contains(event.target)) return;
-      setPickerOpen(false);
-    });
-
-    document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") setPickerOpen(false);
-    });
-  }
-
-  async function buildAvatarPicker() {
-    const picker = byId("avatar-picker");
-    if (!picker) return;
-    picker.replaceChildren();
-
-    for (const id of state.index.avatars) {
-      const manifest = await loadManifest(id) || normalizeManifest({ id }, id);
-      const option = document.createElement("button");
-      option.type = "button";
-      option.className = "avatar-option";
-      option.dataset.avatarId = manifest.id;
-      option.setAttribute("role", "menuitemradio");
-      option.setAttribute("aria-checked", String(manifest.id === state.avatarId));
-
-      const img = document.createElement("img");
-      img.src = avatarUrl(manifest.id, "portrait-sm.webp");
-      img.alt = "";
-      img.loading = "lazy";
-      img.decoding = "async";
-
-      const text = document.createElement("span");
-      const name = document.createElement("strong");
-      name.textContent = manifest.name;
-      const tagline = document.createElement("small");
-      tagline.textContent = manifest.tagline;
-      text.append(name, tagline);
-
-      const check = document.createElement("span");
-      check.className = "avatar-check";
-      check.setAttribute("aria-hidden", "true");
-      check.textContent = manifest.id === state.avatarId ? "✓" : "";
-
-      option.append(img, text, check);
-      option.addEventListener("click", async () => {
-        await selectAvatar(manifest.id, { persist: true });
-        setPickerOpen(false);
+    if (!button) return;
+    button.addEventListener("click", () => { void openPersonaSheet(); });
+    // A conversation's first turn settles its persona, so the picker is put
+    // away once the one on screen holds a turn (`conversation-settled`, owned by
+    // app.js). An empty one, live or not, is still the pick's to make.
+    const reflect = () => {
+      button.disabled = root.classList.contains("conversation-settled");
+    };
+    reflect();
+    if (typeof MutationObserver === "function") {
+      new MutationObserver(reflect).observe(root, {
+        attributes: true,
+        attributeFilter: ["class"],
       });
-      picker.appendChild(option);
     }
   }
 
-  function setPickerOpen(open) {
-    const picker = byId("avatar-picker");
-    const button = byId("avatar-pick");
-    if (!picker || !button) return;
-    picker.hidden = !open;
-    button.setAttribute("aria-expanded", String(open));
+  // Gathered aside and swapped in whole. Pushing each companion into the list
+  // the picker reads from meant the picker could open on a list that was still
+  // being filled — and a companion whose description had not landed yet is not
+  // late from where the owner is sitting, they are absent: no spinner, no
+  // second chance, the sheet settles on a choice and closes. The build is kept
+  // so the picker can wait for the one already running, because "the list has
+  // something in it" was never the same question as "the list is finished".
+  function buildAvatarPicker() {
+    state.pickerBuild = (async () => {
+      const gathered = [];
+      for (const id of state.index.avatars) {
+        const manifest = await loadManifest(id) || normalizeManifest({ id }, id);
+        gathered.push(manifest);
+      }
+      state.avatarOptions = gathered;
+    })();
+    return state.pickerBuild;
   }
 
-  function updatePickerState() {
-    document.querySelectorAll(".avatar-option").forEach((option) => {
-      const active = option.dataset.avatarId === state.avatarId;
-      option.setAttribute("aria-checked", String(active));
-      const check = option.querySelector(".avatar-check");
-      if (check) check.textContent = active ? "✓" : "";
+  async function openPersonaSheet() {
+    if (!window.Sheet) return;
+    // Wait for initial catalog load before building, and retry if an earlier fetch
+    // fell back to the single default companion.
+    if (state.initPromise) await state.initPromise.catch(() => {});
+    if (state.index.avatars.length < 2) {
+      const refreshed = await loadAvatarIndex();
+      if (refreshed.avatars.length > state.index.avatars.length) {
+        state.index = refreshed;
+        state.avatarOptions = [];
+        state.pickerBuild = null;
+      }
+    }
+    // A build that failed leaves the list empty rather than short, and the
+    // rebuild below is the answer to that one.
+    if (state.pickerBuild) await state.pickerBuild.catch(() => {});
+    if (!state.avatarOptions.length) await buildAvatarPicker();
+    const choice = await Sheet.open({
+      title: window.I18n?.t("companions") || "Companions",
+      subtitle: window.I18n?.t("companionsShare") || "They share one memory.",
+      options: state.avatarOptions.map((manifest) => ({
+        id: manifest.id,
+        label: manifest.name,
+        description: window.I18n?.t(manifest.id === "luna" ? "lunaStyle" : "alderStyle")
+          || manifest.tagline,
+        avatar: avatarUrl(manifest.id, "portrait-sm.webp"),
+        selected: manifest.id === state.avatarId,
+      })),
+      cancelLabel: window.I18n?.t("cancel") || "Cancel",
     });
+    if (!choice) return;
+    const changed = safeAvatarId(choice) !== state.avatarId;
+    await selectAvatar(choice, { persist: true });
+    if (changed) document.dispatchEvent(new CustomEvent("therapy:persona-picked"));
+  }
+
+  // The owner's pick, which a conversation not yet opened will be had with.
+  function pickedPersona() {
+    return safeAvatarId(storageGet("avatar")) || state.index.default || DEFAULT_MANIFEST.id;
+  }
+
+  // The header wears the persona of the conversation on screen once its turns
+  // say which one that is, and the owner's pick while there is none.
+  function showConversationPersona(id) {
+    const wanted = safeAvatarId(id) || pickedPersona();
+    if (wanted === state.shownPersona) return;
+    state.shownPersona = wanted;
+    // Already worn: a repaint here would land on whatever the page is doing, a
+    // turn starting included. A load still on its way is now stale.
+    if (wanted === state.avatarId) state.selectSequence += 1;
+    else void selectAvatar(wanted);
+  }
+
+  // The memory is ONE brain shared by every persona, so the screen that exists
+  // to earn trust must not credit a single one of them (it used to hardcode
+  // "Rowan", and read as a lie whenever Luna was active — audit C5). Naming all
+  // of them and disclosing the sharing fixes the bug at the root.
+  // The explanation belongs in the one-off note; the subtitle is the count.
+  async function updateSharedMemoryCopy() {
+    const subtitle = byId("memory-note")?.querySelector("span");
+    if (!subtitle) return;
+    const names = [];
+    for (const id of state.index.avatars) {
+      const manifest = await loadManifest(id) || normalizeManifest({ id }, id);
+      names.push(manifest.name);
+    }
+    if (!names.length) return;
+    const formattedNames = new Intl.ListFormat(window.I18n?.locale() || "en", {
+      style: "long",
+      type: "conjunction",
+    }).format(names);
+    subtitle.textContent = names.length > 1
+      ? window.I18n?.t("sharedMemoryMultiple", { names: formattedNames })
+      : window.I18n?.t("sharedMemorySingle", { name: names[0] });
   }
 
   function setupMicMode() {
-    const stored = storageGet("micMode");
-    state.micMode = stored === "push" ? "push" : "open";
-    renderMicMode();
-
-    const mode = byId("mic-mode");
-    if (mode) {
-      mode.addEventListener("click", () => {
-        setMicMode(state.micMode === "push" ? "open" : "push", true);
+    let voiceStartSequence = 0;
+    state.micMode = byId("hands-free")?.getAttribute("aria-pressed") === "true"
+      ? "open" : "push";
+    document.addEventListener("therapy:voice-start", (event) => {
+      const sequence = ++voiceStartSequence;
+      queueMicrotask(() => {
+        void Promise.resolve(event.detail?.admission ?? !event.defaultPrevented)
+          .then((admitted) => {
+            if (
+              sequence === voiceStartSequence
+              && admitted
+              && !event.defaultPrevented
+            ) safeCall(callbacks.onHoldStart);
+          });
       });
-    }
-
-    const talk = byId("talk");
-    if (!talk) return;
-
-    // Suppress the mobile long-press menu (Copy / Select all / Share). Without
-    // this, pressing and holding to talk pops the text-selection callout, which
-    // cancels the touch — firing pointercancel → endHold, so "listening" stops
-    // the instant the menu appears. CSS user-select/-webkit-touch-callout cover
-    // iOS; Android Chrome also needs the contextmenu event cancelled.
-    talk.addEventListener("contextmenu", (event) => event.preventDefault());
-    talk.addEventListener("selectstart", (event) => event.preventDefault());
-
-    // Only the input that STARTED the hold may end it. Without this, a second
-    // finger's release (or a stray keyup) would prematurely cut an in-progress
-    // hold — reachable on a touchscreen with two contacts. Pointer and Touch
-    // events are mutually exclusive here so a single tap can't self-cancel.
-    const start = (source, event) => {
-      if (state.holdSource !== null) return;
-      beginHold(event);
-      state.holdSource = state.holding ? source : null;
-    };
-    const finish = (source, event) => {
-      if (state.holdSource === source) endHold(event);
-    };
-
-    if ("PointerEvent" in window) {
-      const finishPointer = (event) => finish(`pointer:${event.pointerId}`, event);
-      talk.addEventListener("pointerdown", (event) => {
-        if (!event.isPrimary || event.button !== 0) return; // primary contact only
-        start(`pointer:${event.pointerId}`, event);
-        if (state.holding && typeof talk.setPointerCapture === "function") {
-          // Can throw if the pointer is no longer active — never break the hold.
-          try { talk.setPointerCapture(event.pointerId); } catch { /* ignore */ }
-        }
-      });
-      talk.addEventListener("pointerup", finishPointer);
-      talk.addEventListener("pointercancel", finishPointer);
-      talk.addEventListener("pointerleave", finishPointer);
-      talk.addEventListener("lostpointercapture", finishPointer);
-    } else {
-      talk.addEventListener("touchstart", (event) => {
-        const touch = event.changedTouches[0];
-        if (touch) start(`touch:${touch.identifier}`, event);
-      }, { passive: false });
-      const finishTouch = (event) => {
-        for (const touch of event.changedTouches) finish(`touch:${touch.identifier}`, event);
-      };
-      talk.addEventListener("touchend", finishTouch);
-      talk.addEventListener("touchcancel", finishTouch);
-    }
-
-    talk.addEventListener("keydown", (event) => {
-      if ((event.key === " " || event.key === "Enter") && !event.repeat) {
-        start(`key:${event.key}`, event);
-      }
     });
-    talk.addEventListener("keyup", (event) => {
-      if (event.key === " " || event.key === "Enter") finish(`key:${event.key}`, event);
+    document.addEventListener("therapy:voice-end", () => {
+      voiceStartSequence += 1;
+      safeCall(callbacks.onHoldEnd);
     });
-    // Fail safe: never leave the mic hot if focus or the tab is lost mid-hold.
-    window.addEventListener("blur", endHold);
-    document.addEventListener("visibilitychange", () => {
-      if (document.hidden) endHold();
+    document.addEventListener("therapy:hands-free", (event) => {
+      state.micMode = event.detail?.enabled === true ? "open" : "push";
+      safeCall(callbacks.onMicMode, state.micMode, true);
     });
   }
 
-  function setMicMode(mode, notify) {
-    const next = mode === "push" ? "push" : "open";
-    if (state.micMode === next) return;
-    if (state.holding) endHold();
-    state.micMode = next;
-    storageSet("micMode", next);
-    renderMicMode();
-    if (notify) safeCall(callbacks.onMicMode, next);
-  }
-
-  function renderMicMode() {
-    const push = state.micMode === "push";
-    const talk = byId("talk");
-    if (talk) {
-      talk.hidden = !push;
-      talk.setAttribute("aria-pressed", String(state.holding));
-      talk.classList.toggle("is-holding", state.holding);
-    }
-
-    const mode = byId("mic-mode");
-    if (mode) {
-      mode.textContent = push ? "Push mode" : "Open mic";
-      mode.setAttribute("aria-pressed", String(push));
-    }
-  }
-
-  function beginHold(event) {
-    if (state.micMode !== "push" || state.holding) return;
-    if (event?.cancelable) event.preventDefault();
-    state.holding = true;
-    renderMicMode();
-    safeCall(callbacks.onHoldStart);
-  }
-
-  function endHold(event) {
-    state.holdSource = null;
-    if (!state.holding) return;
-    if (event?.cancelable) event.preventDefault();
-    state.holding = false;
-    renderMicMode();
-    safeCall(callbacks.onHoldEnd);
-  }
-
-  function setupStatusObserver() {
-    const status = byId("status");
-    if (!status || typeof MutationObserver !== "function") return;
-    const observer = new MutationObserver(() => {
-      setPresence(presenceFromStatus(status));
+  function setupTransport() {
+    window.Transport?.subscribe((next, _previous, cause) => {
+      state.transport = next;
+      state.transportCause = cause || null;
+      render();
     });
-    observer.observe(status, {
-      attributes: true,
-      attributeFilter: ["data-state"],
-      childList: true,
-      characterData: true,
-      subtree: true,
+    window.Turn?.subscribe((next, reason) => {
+      if (state.microphoneNotice === "no-audio") state.microphoneNotice = null;
+      state.turn = next;
+      state.turnReason = reason;
+      render();
     });
-    setPresence(presenceFromStatus(status));
-  }
-
-  function presenceFromStatus(status) {
-    const text = (status.textContent || "").trim().toLowerCase();
-    const dataState = (status.dataset.state || "").trim().toLowerCase();
-    const mic = byId("mic");
-    const micOn = mic?.getAttribute("aria-pressed") !== "false";
-
-    if (text.startsWith("error:") || text === "disconnected") return "offline";
-    if (text === "connecting…" || text === "connecting..." || dataState === "connecting") {
-      return "connecting";
-    }
-    if (text === "mic off" || !micOn && controlsVisible()) return "mic-off";
-    if (dataState === "listening" || text === "listening" || text === "resumed") {
-      return liveAudioPlaying() ? "speaking" : "listening";
-    }
-    return "offline";
   }
 
   function setupMessageObservers() {
@@ -610,6 +754,7 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
           processAddedMessageNode(node, live);
         }
       }
+      if (mutations.some((mutation) => mutation.target === container)) regroupAssistantRuns(container);
     });
     observer.observe(container, { childList: true, subtree: true });
   }
@@ -618,12 +763,24 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (!(node instanceof Element)) return;
     const messages = node.matches(".msg") ? [node] : [...node.querySelectorAll(".msg")];
     for (const msg of messages) {
+      // Either side can have spoken: a voice turn is playable whoever said it.
+      const audioUrl = msg.dataset.audioUrl || msg.getAttribute("data-audio-url");
+      if (audioUrl) {
+        addPlayButton(msg, audioUrl, {
+          peaks: msg.dataset.peaks || null,
+          durationMs: Number(msg.dataset.audioDurationMs),
+          transcript: msg.dataset.transcript || "",
+        });
+      }
       if (msg.classList.contains("assistant")) {
         decorateAssistant(msg);
-        const audioUrl = msg.dataset.audioUrl || msg.getAttribute("data-audio-url");
-        if (audioUrl) addPlayButton(msg, audioUrl);
-        if (live) setPresence(liveAudioPlaying() ? "speaking" : baseConnectedPresence());
+        if (live) {
+          if (!state.speaking || state.speechStartedAt !== state.silencedStretch) releaseLiveReply();
+          setPresence(liveAudioPlaying() ? "speaking" : baseConnectedPresence());
+          noteLiveAssistant(msg);
+        }
       } else if (live && msg.classList.contains("user")) {
+        releaseLiveReply();
         setPresence("thinking");
       }
     }
@@ -633,16 +790,59 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
     document.querySelectorAll(".msg.assistant").forEach((msg) => decorateAssistant(msg));
   }
 
+  // The avatar and name identify a *run*, not a message. Repeating them on
+  // every consecutive reply reads as three different speakers.
+  function startsAssistantRun(msgEl) {
+    let previous = msgEl.previousElementSibling;
+    while (previous && !previous.classList.contains("msg")) {
+      previous = previous.previousElementSibling; // skip language dividers
+    }
+    return !previous || !previous.classList.contains("assistant");
+  }
+
+  // A message placed above one already shown, or taken out, moves where a run starts.
+  function regroupAssistantRuns(container) {
+    container.querySelectorAll(".msg.assistant").forEach((msgEl) => {
+      const decorated = msgEl.dataset.companionDecorated === "true";
+      if (startsAssistantRun(msgEl) === decorated) return;
+      if (decorated) {
+        msgEl.querySelector(":scope > .assistant-chip")?.remove();
+        msgEl.querySelector(":scope > .assistant-name")?.remove();
+        delete msgEl.dataset.companionDecorated;
+      } else {
+        delete msgEl.dataset.companionRun;
+      }
+      decorateAssistant(msgEl);
+    });
+  }
+
+  // The face and name a turn was made under. A turn frozen to a persona
+  // (`data-persona`, set when its transcript was rendered) keeps that one; a
+  // live turn has none and wears the current persona, following a later pick.
+  function personaSkin(msgEl) {
+    const id = safeAvatarId(msgEl?.dataset?.persona) || state.avatarId;
+    const current = id === state.avatarId;
+    return {
+      avatar: current ? state.avatarSm : avatarUrl(id, "portrait-sm.webp"),
+      name: current ? state.manifest.name : titleFromId(id),
+    };
+  }
+
   function decorateAssistant(msgEl) {
     if (!(msgEl instanceof HTMLElement) || !msgEl.classList.contains("assistant")) return;
     if (msgEl.dataset.companionDecorated === "true") return;
+    if (!startsAssistantRun(msgEl)) {
+      msgEl.dataset.companionRun = "continued";
+      return;
+    }
 
+    const skin = personaSkin(msgEl);
     const chip = document.createElement("span");
     chip.className = "assistant-chip";
     chip.setAttribute("aria-hidden", "true");
 
     const img = document.createElement("img");
-    img.src = state.avatarSm;
+    img.src = skin.avatar;
     img.alt = "";
     img.loading = "lazy";
     img.decoding = "async";
@@ -650,30 +850,153 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
 
     const name = document.createElement("span");
     name.className = "assistant-name";
-    name.textContent = state.manifest.name;
+    name.textContent = skin.name;
 
     msgEl.prepend(chip, name);
     msgEl.dataset.companionDecorated = "true";
   }
 
+  // A persona change repaints each run to ITS OWN persona, not to the new one:
+  // the turns that carry a frozen persona keep it, and only the current-persona
+  // turns follow the switch. Repointing everything is what re-skinned history.
   function refreshDecorations() {
-    document.querySelectorAll(".assistant-chip img").forEach((img) => {
-      img.src = state.avatarSm;
-    });
-    document.querySelectorAll(".assistant-name").forEach((name) => {
-      name.textContent = state.manifest.name;
+    document.querySelectorAll(".msg.assistant").forEach((msgEl) => {
+      const img = msgEl.querySelector(".assistant-chip img");
+      const name = msgEl.querySelector(".assistant-name");
+      if (!img && !name) return;
+      const skin = personaSkin(msgEl);
+      if (img) img.src = skin.avatar;
+      if (name) name.textContent = skin.name;
     });
   }
 
-  function addPlayButton(msgEl, audioUrl) {
+  // Presence says whether Luna is speaking; the transport overrides it when the
+  // connection is not carrying anything, and a local mute does not stop her.
+  function liveSpeakingNow() {
+    if (TRANSPORT_PRESENCE[state.transport]) return false;
+    const conversation = state.serverDriven && state.serverPresence
+      ? state.serverPresence
+      : state.conversation;
+    return conversation === "speaking";
+  }
+
+  function syncLiveSpeaking() {
+    if (!liveSpeakingNow()) {
+      if (!state.speaking) return;
+      state.speaking = false;
+      state.speechBound = false;
+      state.liveDismissed = false;
+      endLiveSpeaking();
+      return;
+    }
+    if (state.speaking) return;
+    state.speaking = true;
+    state.speechStartedAt = performance.now();
+    const candidate = state.liveCandidate;
+    state.liveCandidate = null;
+    if (candidate && performance.now() - candidate.at <= LIVE_BIND_WINDOW_MS) {
+      bindLiveSpeaking(candidate.msg);
+    }
+  }
+
+  function noteLiveAssistant(msg) {
+    if (state.speaking) bindLiveSpeaking(msg);
+    else state.liveCandidate = { msg, at: performance.now() };
+  }
+
+  function bindLiveSpeaking(msg) {
+    const latest = [...document.querySelectorAll("#chat .msg.assistant")].pop();
+    if (state.liveDismissed || !msg.isConnected || msg !== latest) return;
+    if (state.liveMsg !== msg) {
+      endLiveSpeaking();
+      state.liveMsg = msg;
+      state.liveStartedAt = state.speechBound ? performance.now() : state.speechStartedAt;
+      state.speechBound = true;
+    }
+    refreshLiveSpeaking(msg);
+  }
+
+  function refreshLiveSpeaking(msg) {
+    if (state.liveMsg !== msg) return;
+    const button = liveButton();
+    if (!button || !button.closest(".voice-wave") || state.activePlayButton === button) return;
+    window.VoiceWave?.setLive?.(button, state.liveStartedAt, Number(msg.dataset.audioDurationMs));
+  }
+
+  function liveButton() {
+    return state.liveMsg?.querySelector("button.play-button") || null;
+  }
+
+  function endLiveSpeaking(dismiss = false, options = {}) {
+    const button = liveButton();
+    state.liveMsg = null;
+    if (dismiss) state.liveDismissed = true;
+    if (button) window.VoiceWave?.endLive?.(button, options);
+  }
+
+  // Luna was cut off: her bubble keeps how far she got, and playing it goes on from there.
+  function interruptLiveSpeaking() {
+    const button = liveButton();
+    if (button) button.dataset.resumeAt = String(Math.max(0, (performance.now() - state.liveStartedAt) / 1000));
+    endLiveSpeaking(true, { keepProgress: true });
+  }
+
+  // The owner stopped listening to Luna: the rest of this reply is not heard, even
+  // across a gap in her speech. The next reply or turn is heard again.
+  function silenceLiveReply() {
+    if (!state.speaking) return;
+    const silenced = state.silencedStretch !== null;
+    state.silencedStretch = state.speechStartedAt;
+    if (!silenced) safeCall(callbacks.onReplySilenced, true);
+  }
+
+  function releaseLiveReply() {
+    if (state.silencedStretch === null) return;
+    state.silencedStretch = null;
+    safeCall(callbacks.onReplySilenced, false);
+  }
+
+  function onPlayClick(button) {
+    if (button === liveButton()) {
+      silenceLiveReply();
+      interruptLiveSpeaking();
+      return Promise.resolve(false);
+    }
+    return playAudio(button.dataset.audioUrl, button);
+  }
+
+  function addPlayButton(msgEl, audioUrl, options = {}) {
     if (!(msgEl instanceof HTMLElement)) return;
     const url = safeAudioUrl(audioUrl);
     if (!url) return;
 
-    let wrap = msgEl.querySelector(".message-playback");
+    let wrap = msgEl.querySelector(".voice-wave, .message-playback");
     if (wrap) {
       const button = wrap.querySelector("button");
-      if (button) button.dataset.audioUrl = url;
+      if (!button) return;
+      const sourceChanged = button.dataset.audioUrl !== url;
+      if (sourceChanged && state.playbackSelection?.button === button) {
+        state.playbackSelection = null;
+        sharedPlaybackAudio().pause();
+        setPlayButton(button, false);
+      }
+      button.dataset.audioUrl = url;
+      if (wrap.classList.contains("voice-wave")) {
+        window.VoiceWave.update(wrap, options, sourceChanged);
+      }
+      refreshLiveSpeaking(msgEl);
+      return;
+    }
+
+    if (window.VoiceWave) {
+      wrap = VoiceWave.create(options);
+      const button = wrap.querySelector("button.play-button");
+      button.dataset.audioUrl = url;
+      button.addEventListener("click", () => onPlayClick(button));
+      // Before a processing notice that arrived first, so the notice is always the bubble's last row.
+      msgEl.insertBefore(wrap, msgEl.querySelector(":scope > .voice-processing-notice"));
+      rebindPlayback(button);
+      refreshLiveSpeaking(msgEl);
       return;
     }
 
@@ -684,42 +1007,156 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
     button.type = "button";
     button.className = "play-button";
     button.dataset.audioUrl = url;
-    button.setAttribute("aria-label", "Play message audio");
-    button.textContent = "▶";
-    button.addEventListener("click", () => playAudio(url, button));
+    button.setAttribute("aria-label", window.I18n?.t("playAudio") || "Play message audio");
+    setButtonIcon(button, "i-play");
+    button.addEventListener("click", () => playAudio(button.dataset.audioUrl, button));
 
     wrap.appendChild(button);
-    msgEl.appendChild(wrap);
+    msgEl.insertBefore(wrap, msgEl.querySelector(":scope > .voice-processing-notice"));
+    rebindPlayback(button);
   }
 
+  function rebindPlayback(button) {
+    const { playbackSelection: selection, playbackAudio: audio } = state;
+    if (!selection || !audio || selection.url !== button.dataset.audioUrl
+        || selection.button.isConnected) return;
+    selection.button = button;
+    if (audio.currentSrc === selection.url) {
+      window.VoiceWave?.setMediaDuration(button, audio.duration);
+    }
+    if (!audio.paused && !audio.ended) {
+      state.activePlayButton = button;
+      setPlayButton(button, true);
+    }
+  }
+
+  // Plays a message's own audio as its play button does, and settles true once the
+  // audio is playing, false if it has none or cannot start (R34: a landing the page
+  // never streamed is heard in focus mode before it is acknowledged).
+  function playMessage(msgEl) {
+    if (!(msgEl instanceof HTMLElement)) return Promise.resolve(false);
+    const url = msgEl.dataset.audioUrl
+      || msgEl.querySelector("button.play-button")?.dataset.audioUrl;
+    if (!url) return Promise.resolve(false);
+    addPlayButton(msgEl, url, {
+      peaks: msgEl.dataset.peaks || null,
+      transcript: msgEl.dataset.transcript || "",
+    });
+    const button = msgEl.querySelector("button.play-button");
+    if (!button) return Promise.resolve(false);
+    const audio = sharedPlaybackAudio();
+    if (!audio.paused && audio.src === new URL(button.dataset.audioUrl, document.baseURI).href) {
+      return Promise.resolve(true);
+    }
+    return playAudio(button.dataset.audioUrl, button);
+  }
+
+  // Settles true once playback has started, false when it paused or failed instead.
   function playAudio(url, button) {
     const audio = sharedPlaybackAudio();
-    if (state.activePlayButton && state.activePlayButton !== button) {
-      setPlayButton(state.activePlayButton, false);
-    }
-
-    if (!audio.paused && audio.src === url) {
+    const resolvedUrl = new URL(url, document.baseURI).href;
+    silenceLiveReply();
+    if (state.speaking) interruptLiveSpeaking();
+    else endLiveSpeaking();
+    if (!audio.paused && state.playbackSelection?.button === button && audio.src === resolvedUrl) {
       audio.pause();
       setPlayButton(button, false);
-      return;
+      return Promise.resolve(false);
     }
+    if (state.activePlayButton) setPlayButton(state.activePlayButton, false);
 
-    audio.pause();
-    audio.src = url;
+    // A message paused part-way, by its own button or by talk, goes on from there.
+    // A load that never got data (Android Chrome stalls one) is loaded again instead.
+    const resume = audio.paused && !audio.ended && !audio.error
+      && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+      && state.playbackSelection?.button === button && audio.currentSrc === resolvedUrl;
+    const selection = resume ? state.playbackSelection : { button, url: resolvedUrl };
+    const resumeAt = Number(button.dataset.resumeAt);
+    if (!resume) {
+      audio.pause();
+      state.playbackSelection = selection;
+      audio.src = url;
+      // Force the resource-selection algorithm to start fetching now. A fresh
+      // element can leave `play()` stalled at HAVE_NOTHING
+      // with a promise that never settles (observed: zero resource requests,
+      // duration NaN, hung play). `load()` kicks the fetch deterministically.
+      audio.load();
+      if (resumeAt > 0) seekWhenLoaded(audio, selection, resumeAt);
+    }
     state.activePlayButton = button;
+    const started = audio.play();
     setPlayButton(button, true);
-    audio.play().catch(() => {
-      setPlayButton(button, false);
+    // Where Luna stopped is kept until a play gets past it, not lost to one that never started.
+    return started.then(() => {
+      if (state.playbackSelection !== selection) return false;
+      if (Number(button.dataset.resumeAt) === resumeAt) delete button.dataset.resumeAt;
+      return true;
+    }, (error) => {
+      console.debug("message audio did not start", error?.name, playbackDiagnostics(audio));
+      if (state.playbackSelection === selection) setPlayButton(selection.button, false);
+      return false;
     });
+  }
+
+  // Talk was pressed. A message still playing pauses where it is, so playing it again
+  // picks up there; dismissing live progress while nothing is spoken would hide the next reply's.
+  function stopPlayback() {
+    if (state.speaking) interruptLiveSpeaking();
+    const audio = state.playbackAudio;
+    if (!audio || audio.paused) return;
+    audio.pause();
+    setPlayButton(state.activePlayButton, false);
+  }
+
+  // Seeking before the first frame is decoded stalls playback on Android Chrome.
+  function seekWhenLoaded(audio, selection, seconds) {
+    const seek = () => {
+      if (state.playbackSelection !== selection) return;
+      const { duration, seekable } = audio;
+      const end = Number.isFinite(duration) ? duration
+        : seekable.length > 0 ? seekable.end(seekable.length - 1) : NaN;
+      audio.addEventListener("seeked", () => {
+        if (state.playbackSelection === selection && !audio.paused
+            && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+          audio.play().catch(() => console.debug("message audio stalled after seek", playbackDiagnostics(audio)));
+        }
+      }, { once: true });
+      audio.currentTime = !Number.isFinite(end) ? seconds
+        : seconds >= end ? 0 : Math.max(0, Math.min(seconds, end - 0.15));
+    };
+    if (audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) seek();
+    else audio.addEventListener("loadeddata", seek, { once: true });
+  }
+
+  function playbackDiagnostics(audio) {
+    const { readyState, networkState, currentTime, seeking, duration, paused } = audio;
+    return { readyState, networkState, currentTime, seeking, duration, paused, error: audio.error?.code };
   }
 
   function sharedPlaybackAudio() {
     if (state.playbackAudio) return state.playbackAudio;
     const audio = document.createElement("audio");
-    audio.preload = "metadata";
+    audio.preload = "auto";
     audio.hidden = true;
-    audio.addEventListener("ended", () => setPlayButton(state.activePlayButton, false));
-    audio.addEventListener("pause", () => setPlayButton(state.activePlayButton, false));
+    audio.addEventListener("ended", () => {
+      if (audio.ended) setPlayButton(state.activePlayButton, false);
+    });
+    audio.addEventListener("pause", () => {
+      if (audio.paused) setPlayButton(state.activePlayButton, false);
+    });
+    audio.addEventListener("error", () => {
+      if (audio.error) setPlayButton(state.activePlayButton, false);
+    });
+    const readDuration = () => {
+      // Selection outlives pause. currentSrc belongs to the resource that
+      // emitted metadata, whereas src can already point at the next message.
+      const selection = state.playbackSelection;
+      if (selection?.url === audio.currentSrc && selection.button.dataset.audioUrl === selection.url) {
+        window.VoiceWave?.setMediaDuration(selection.button, audio.duration);
+      }
+    };
+    audio.addEventListener("loadedmetadata", readDuration);
+    audio.addEventListener("durationchange", readDuration);
     document.body.appendChild(audio);
     state.playbackAudio = audio;
     return audio;
@@ -727,8 +1164,14 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
 
   function setPlayButton(button, playing) {
     if (!button) return;
-    button.textContent = playing ? "⏸" : "▶";
-    button.setAttribute("aria-label", playing ? "Pause message audio" : "Play message audio");
+    if (window.VoiceWave && button.closest(".voice-wave")) {
+      VoiceWave.setPlayback(button, sharedPlaybackAudio(), playing);
+      if (!playing && state.activePlayButton === button) state.activePlayButton = null;
+      return;
+    }
+    setButtonIcon(button, playing ? "i-pause" : "i-play");
+    button.setAttribute("aria-label", window.I18n?.t(playing ? "pauseAudio" : "playAudio")
+      || (playing ? "Pause message audio" : "Play message audio"));
     if (!playing && state.activePlayButton === button) state.activePlayButton = null;
   }
 
@@ -743,14 +1186,7 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
   }
 
   function baseConnectedPresence() {
-    const status = byId("status");
-    if (!status) return "offline";
-    const dataState = (status.dataset.state || "").trim().toLowerCase();
-    const text = (status.textContent || "").trim().toLowerCase();
-    const mic = byId("mic");
-    if (controlsVisible() && mic?.getAttribute("aria-pressed") === "false") return "mic-off";
-    if (dataState === "listening" || text === "listening" || text === "resumed") return "listening";
-    return presenceFromStatus(status);
+    return state.micOff ? "mic-off" : "listening";
   }
 
   function liveAudioPlaying() {
@@ -758,13 +1194,11 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
     return Boolean(audio && !audio.paused && !audio.ended && audio.readyState > 2);
   }
 
-  function controlsVisible() {
-    const controls = byId("controls");
-    return Boolean(controls && !controls.hidden);
-  }
-
   async function fetchJson(url) {
-    const response = await fetch(url, { cache: "no-cache" });
+    const response = await fetch(url, {
+      cache: "no-cache",
+      signal: AbortSignal.timeout(AVATAR_ASSET_TIMEOUT_MS),
+    });
     if (!response.ok) throw new Error(`Could not load ${url}`);
     return response.json();
   }
@@ -786,6 +1220,23 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
 
   function byId(id) {
     return document.getElementById(id);
+  }
+
+  function buildIcon(id, className = "") {
+    const span = document.createElement("span");
+    if (className) span.className = className;
+    span.setAttribute("aria-hidden", "true");
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.classList.add("icon");
+    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    use.setAttribute("href", `#${id}`);
+    svg.appendChild(use);
+    span.appendChild(svg);
+    return span;
+  }
+
+  function setButtonIcon(button, id) {
+    button.replaceChildren(buildIcon(id));
   }
 
   function setText(id, value) {
@@ -814,7 +1265,9 @@ New companion ids: #avatar, #presence, #presence-label, #presence-dot,
 
   function safeAvatarId(value) {
     const text = nonEmptyString(value);
-    return SAFE_ID.test(text) ? text : "";
+    if (!SAFE_ID.test(text)) return "";
+    const id = text.toLowerCase();
+    return Object.hasOwn(AVATAR_ALIASES, id) ? AVATAR_ALIASES[id] : text;
   }
 
   function titleFromId(id) {

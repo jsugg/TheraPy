@@ -1,0 +1,37 @@
+{
+  "base": "51b3fbc5",
+  "verdict": "PASS",
+  "files": [
+    {
+      "file": "tests/suites/dom/test_a_re_press_while_a_turn_is_stopping_keeps_both_whole.py",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 134,
+          "after": 135,
+          "removedOrChanged": 0,
+          "beforeSha256": "6f8cd10e11303a90ba2b1b885ffda3317b07d610c480ec3233c899f11d8b00f0",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 93,
+          "after": 93,
+          "removedOrChanged": 0,
+          "beforeSha256": "95bd618f61233b04d247679996c2dc91d61cb72df5cdbb6f28d505e2606c6a17",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 79,
+          "after": 80,
+          "removedOrChanged": 0,
+          "beforeSha256": "d6cf728e6fcdfeefa5f646237d6a539587faa0cdaf0fa63280c942413f547528",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "bbe8e99c9429e783d57722fe26173527cffa807e8d014acb0428e035fdd67b9c",
+      "afterFileSha256": "0d3177482105d804ded6084ed4b8d25faf7cd2c1287a696f7b9f65d5603eb128"
+    }
+  ]
+}

@@ -6,12 +6,13 @@ import io
 import logging
 import os
 import re
-import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, cast, runtime_checkable
+
+from therapy.observability import clock
 
 if TYPE_CHECKING:
     from PIL.Image import Image
@@ -151,9 +152,7 @@ class _PdfPage(Protocol):
 
     def get_text(self, option: str) -> object: ...
 
-    def get_pixmap(
-        self, *, dpi: int, alpha: bool, annots: bool
-    ) -> object: ...
+    def get_pixmap(self, *, dpi: int, alpha: bool, annots: bool) -> object: ...
 
 
 @runtime_checkable
@@ -463,27 +462,39 @@ def _ocr_blocks(
     image: Image, backend: OCRBackend, *, prefix: str, page: int
 ) -> list[SourceBlock]:
     _record_metric("therapy_ocr_pixels", image.width * image.height, {})
-    started = time.monotonic()
+    started = clock.now()
     try:
         recognized = backend.recognize(image)
     except TimeoutError:
-        duration = time.monotonic() - started
+        duration = clock.measure(started)
         _record_ocr_run("timeout", duration=duration)
-        _record_ocr_stage(duration, "timeout")
+        if duration is None:
+            clock.record_clock_refusal()
+        else:
+            _record_ocr_stage(duration, "timeout")
         raise
     except ValueError:
-        duration = time.monotonic() - started
+        duration = clock.measure(started)
         _record_ocr_run("error", duration=duration)
-        _record_ocr_stage(duration, "rejected")
+        if duration is None:
+            clock.record_clock_refusal()
+        else:
+            _record_ocr_stage(duration, "rejected")
         raise
     except Exception:
-        duration = time.monotonic() - started
+        duration = clock.measure(started)
         _record_ocr_run("error", duration=duration)
-        _record_ocr_stage(duration, "error")
+        if duration is None:
+            clock.record_clock_refusal()
+        else:
+            _record_ocr_stage(duration, "error")
         raise
-    duration = time.monotonic() - started
+    duration = clock.measure(started)
     _record_ocr_run("success", duration=duration)
-    _record_ocr_stage(duration, "success")
+    if duration is None:
+        clock.record_clock_refusal()
+    else:
+        _record_ocr_stage(duration, "success")
     blocks: list[SourceBlock] = []
     for index, item in enumerate(recognized, start=1):
         text = _normalize(item.text)

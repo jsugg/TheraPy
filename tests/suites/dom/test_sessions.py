@@ -1,0 +1,351 @@
+"""What the conversation list lets the owner do to a row, and what the owner sees.
+
+The list already *groups* pinned conversations at the top and paints a pinned
+card with an accent edge — a finished display waiting on an action nobody could
+reach. There was no way to pin anything: no control in the row, no request to
+the server, no field on the row to read. These drive the gesture that was
+missing, end to end — swipe the tray open, tap pin, watch the row float above
+the date headings — and the ones next to it that already worked (archive,
+delete) so the tray is tested as the one thing the owner actually touches.
+
+Reachability is the point of testing it here rather than asserting on a flag: a
+control that renders behind the card and never comes forward passes a
+`toBeVisible` check and still cannot be tapped. So the pin is *clicked* after
+the swipe, which is the check that fails if the gesture never uncovers it.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+
+import pytest
+from playwright.sync_api import Locator, expect
+
+from tests.suites.dom.harness import AppHarness
+
+pytestmark = pytest.mark.dom
+
+
+def _session(session_id: str, **overrides: object) -> dict[str, object]:
+    """One row of `/api/sessions`, with only the fields the list reads."""
+    row: dict[str, object] = {
+        "id": session_id,
+        "started_at": "2026-07-19T10:00:00+00:00",
+        "ended_at": "2026-07-19T10:30:00+00:00",
+        "title": f"Conversation {session_id}",
+        "preview": "Something we talked about.",
+        "turn_count": 3,
+        "pinned": False,
+    }
+    row.update(overrides)
+    return row
+
+
+def _open_list(app: AppHarness, sessions: list[dict[str, object]]) -> None:
+    """Open the conversation list over a fixed `/api/sessions` response."""
+    app.api["/api/sessions"] = {"sessions": sessions}
+    app.page.locator("#history").click()
+    expect(app.page.locator("#sessions-panel")).to_be_visible()
+    expect(app.page.locator(".session-card").first).to_be_visible()
+    # The panel slides in from the left edge; `toBeVisible` passes while it is
+    # still travelling. Wait for it to come to rest so a shot shows the whole
+    # list, not the tail of the open animation.
+    app.page.wait_for_function(
+        "() => { const p = document.getElementById('sessions-panel');"
+        " return p && p.getBoundingClientRect().left > -1; }"
+    )
+
+
+def _swipe_open(card: Locator) -> None:
+    """Drag a card left far enough to latch its action tray open.
+
+    The card wires the gesture on pointer events and captures the pointer, so
+    the swipe is dispatched as the pointer sequence itself — the same way the
+    hold-to-talk tests drive the mic — rather than through the mouse API, which
+    the capture does not follow. The end point clears the open threshold, so the
+    tray latches rather than springing back.
+    """
+    card.evaluate(
+        """(el) => {
+            const box = el.getBoundingClientRect();
+            const base = { pointerId: 1, isPrimary: true, bubbles: true,
+                           clientY: box.top + box.height / 2 };
+            const start = box.left + box.width / 2;
+            const end = box.left + 20;
+            el.dispatchEvent(new PointerEvent("pointerdown",
+                { ...base, button: 0, buttons: 1, clientX: start }));
+            el.dispatchEvent(new PointerEvent("pointermove",
+                { ...base, buttons: 1, clientX: end }));
+            el.dispatchEvent(new PointerEvent("pointerup",
+                { ...base, button: 0, clientX: end }));
+        }"""
+    )
+
+
+def _swipe_rename(card: Locator) -> None:
+    """Drag a card right, the gesture that opens its title for editing.
+
+    The mirror of the tray swipe: a rightward drag past the threshold hands the
+    card to rename rather than revealing the actions. Same synthetic-pointer
+    sequence, so the capture is followed the way a real thumb's would be.
+    """
+    card.evaluate(
+        """(el) => {
+            const box = el.getBoundingClientRect();
+            const base = { pointerId: 1, isPrimary: true, bubbles: true,
+                           clientY: box.top + box.height / 2 };
+            const start = box.left + box.width / 2;
+            const end = box.left + box.width - 5;
+            el.dispatchEvent(new PointerEvent("pointerdown",
+                { ...base, button: 0, buttons: 1, clientX: start }));
+            el.dispatchEvent(new PointerEvent("pointermove",
+                { ...base, buttons: 1, clientX: end }));
+            el.dispatchEvent(new PointerEvent("pointerup",
+                { ...base, button: 0, clientX: end }));
+        }"""
+    )
+
+
+def _order(app: AppHarness) -> list[str]:
+    """The conversation ids in the order the list renders them."""
+    return app.page.evaluate(
+        "() => [...document.querySelectorAll('.session-row')]"
+        ".map((row) => row.dataset.sessionId)"
+    )
+
+
+def _group_labels(app: AppHarness) -> list[str]:
+    return app.page.evaluate(
+        "() => [...document.querySelectorAll('#session-list .session-group')]"
+        ".map((heading) => heading.textContent)"
+    )
+
+
+def test_the_action_tray_offers_pin_archive_and_delete(app: AppHarness) -> None:
+    """A pin: the action tray offers pin, archive and delete.
+
+    Swiping opens the tray, and the card's own transform is the proof the
+    gesture engaged — without it the buttons are "visible" to a query and still
+    sitting behind the card.
+    """
+    _open_list(app, [_session("s1")])
+    card = app.page.locator("[data-session-id='s1'] .session-card")
+
+    _swipe_open(card)
+
+    transform = card.evaluate("(el) => el.style.transform")
+    assert "translateX(-" in transform, "the swipe did not open the tray"
+    tray = app.page.locator("[data-session-id='s1'] .session-swipe-actions")
+    expect(tray.locator(".pin")).to_have_count(1)
+    expect(tray.locator(".archive")).to_have_count(1)
+    expect(tray.locator(".delete")).to_have_count(1)
+    # Let the slide finish before the shot: mid-transition the card still covers
+    # the pin, and a photograph of that frame reads as a missing control.
+    app.page.wait_for_function(
+        """() => {
+            const el = document.querySelector("[data-session-id='s1'] .session-card");
+            const m = new DOMMatrixReadOnly(getComputedStyle(el).transform);
+            return m.m41 < -170;
+        }"""
+    )
+    app.screenshot("sessions-swipe-tray")
+
+
+def test_pinning_a_conversation_floats_it_above_the_date_groups(
+    app: AppHarness,
+) -> None:
+    """A pin: pinning a conversation floats it above the date groups.
+
+    The whole feature in one path: the swipe uncovers the pin, the tap reaches
+    it, the request carries the new state, and the row lifts above the date
+    headings under the Pinned group with its accent edge lit.
+    """
+    app.api["/api/sessions/s2/pin"] = {"id": "s2", "pinned": True}
+    _open_list(app, [_session("s1"), _session("s2"), _session("s3")])
+    card = app.page.locator("[data-session-id='s2'] .session-card")
+
+    _swipe_open(card)
+    with app.page.expect_request("**/api/sessions/s2/pin") as info:
+        app.page.locator("[data-session-id='s2'] .pin").click()
+
+    request = info.value
+    assert request.method == "POST", "a pin must be a write, not a read"
+    assert json.loads(request.post_data or "") == {"pinned": True}
+    expect(app.page.locator("[data-session-id='s2'] .session-card")).to_have_class(
+        re.compile(r"\bpinned\b")
+    )
+    expect(app.page.locator(".session-card.pinned")).to_have_count(1)
+    pinned_label = app.page.evaluate("() => window.I18n.t('pinned')")
+    assert _group_labels(app)[0] == pinned_label, "the pinned group is not on top"
+    assert _order(app)[0] == "s2", "the pinned conversation did not float up"
+    app.screenshot("sessions-pinned")
+
+
+def test_unpinning_returns_a_conversation_to_its_date_group(app: AppHarness) -> None:
+    """A pin: unpinning returns a conversation to its date group.
+
+    The inverse gesture: the button on a pinned row is the unpin, the request
+    carries `false`, and once nothing is pinned the Pinned group is gone rather
+    than left standing empty.
+    """
+    app.api["/api/sessions/s1/pin"] = {"id": "s1", "pinned": False}
+    _open_list(app, [_session("s1", pinned=True), _session("s2")])
+    expect(app.page.locator(".session-card.pinned")).to_have_count(1)
+    card = app.page.locator("[data-session-id='s1'] .session-card")
+
+    _swipe_open(card)
+    with app.page.expect_request("**/api/sessions/s1/pin") as info:
+        app.page.locator("[data-session-id='s1'] .pin").click()
+
+    assert json.loads(info.value.post_data or "") == {"pinned": False}
+    expect(app.page.locator(".session-card.pinned")).to_have_count(0)
+    pinned_label = app.page.evaluate("() => window.I18n.t('pinned')")
+    assert pinned_label not in _group_labels(app), "an empty Pinned group survived"
+    app.screenshot("sessions-unpinned")
+
+
+def test_a_failed_pin_rolls_back_and_warns(app: AppHarness) -> None:
+    """A pin: an optimistic pin survives the server refusing it.
+
+    Pinning shows immediately — the row lifts before the request lands — so a
+    refused write must put the row back where it was and say the action did not
+    finish, not leave a pin the server never recorded.
+    """
+    app.break_endpoint("/api/sessions/s1/pin", 503)
+    _open_list(app, [_session("s1")])
+    card = app.page.locator("[data-session-id='s1'] .session-card")
+
+    _swipe_open(card)
+    app.page.locator("[data-session-id='s1'] .pin").click()
+
+    expect(app.page.locator(".session-card.pinned")).to_have_count(0)
+    warning = app.page.evaluate("() => window.I18n.t('requestFailed')")
+    expect(app.page.locator(".toast")).to_contain_text(warning)
+    app.screenshot("sessions-pin-failed")
+
+
+def test_renaming_through_the_gesture_writes_the_new_title(app: AppHarness) -> None:
+    """The right-swipe hands the card to rename; the edit reaches the server.
+
+    Characterises a working action that had no dom coverage: the field opens on
+    the current title, the commit sends the new one, and the row shows it.
+    """
+    app.api["/api/sessions/s1"] = {"id": "s1", "title": "Tuesday plans"}
+    _open_list(app, [_session("s1", title="Conversation s1")])
+    card = app.page.locator("[data-session-id='s1'] .session-card")
+
+    _swipe_rename(card)
+    field = app.page.locator("[data-session-id='s1'] .session-rename-input")
+    expect(field).to_be_visible()
+    app.screenshot("sessions-rename-input")
+    field.fill("Tuesday plans")
+    with app.page.expect_request("**/api/sessions/s1") as info:
+        field.press("Enter")
+
+    assert info.value.method == "PATCH", "a rename must be a PATCH"
+    assert json.loads(info.value.post_data or "") == {"title": "Tuesday plans"}
+    expect(app.page.locator("[data-session-id='s1'] .session-title")).to_have_text(
+        "Tuesday plans"
+    )
+    app.screenshot("sessions-renamed")
+
+
+def test_archiving_moves_a_conversation_to_the_archived_group(app: AppHarness) -> None:
+    """Archiving drops the row into the Archived group and says so."""
+    _open_list(app, [_session("s1"), _session("s2")])
+    card = app.page.locator("[data-session-id='s1'] .session-card")
+
+    _swipe_open(card)
+    app.page.locator("[data-session-id='s1'] .archive").click()
+
+    expect(app.page.locator("[data-session-id='s1']")).to_have_class(
+        re.compile(r"\barchived\b")
+    )
+    archived_label = app.page.evaluate(
+        "() => window.I18n.t('archived').replace('{count}', '1')"
+    )
+    assert archived_label in _group_labels(app), "no Archived group heading"
+    archived_toast = app.page.evaluate("() => window.I18n.t('conversationArchived')")
+    expect(app.page.locator(".toast")).to_contain_text(archived_toast)
+    app.screenshot("sessions-archived")
+
+
+def test_restoring_an_archived_conversation_says_it_was_restored(
+    app: AppHarness,
+) -> None:
+    """A pin: restoring announces a restore, not another archive.
+
+    Before the fix, un-archiving a conversation read "Conversation archived" and
+    the control it was reached through still said "Archive" — the toggle only ever
+    spoke one direction. Restoring must announce a restore and the control read so.
+    """
+    _open_list(app, [_session("s1")])
+    _swipe_open(app.page.locator("[data-session-id='s1'] .session-card"))
+    app.page.locator("[data-session-id='s1'] .archive").click()
+
+    _swipe_open(app.page.locator("[data-session-id='s1'] .session-card"))
+    restore = app.page.locator("[data-session-id='s1'] .archive")
+    restore_label = app.page.evaluate("() => window.I18n.t('restore')")
+    expect(restore).to_have_attribute("aria-label", restore_label)
+    restore.click()
+
+    restored = app.page.evaluate("() => window.I18n.t('conversationRestored')")
+    expect(app.page.locator(".toast")).to_contain_text(restored)
+    expect(app.page.locator("[data-session-id='s1']")).not_to_have_class(
+        re.compile(r"\barchived\b")
+    )
+    app.screenshot("sessions-restored")
+
+
+def test_deleting_a_conversation_offers_keep_or_forget(app: AppHarness) -> None:
+    """Delete raises the two-choice sheet; keeping knowledge soft-deletes the row."""
+    _open_list(app, [_session("s1")])
+    card = app.page.locator("[data-session-id='s1'] .session-card")
+
+    _swipe_open(card)
+    app.page.locator("[data-session-id='s1'] .delete").click()
+
+    sheet = app.page.locator(".sheet")
+    expect(sheet).to_be_visible()
+    expect(sheet.locator("button[data-id='keep_knowledge']")).to_be_visible()
+    expect(sheet.locator("button[data-id='remove_derived']")).to_be_visible()
+    app.screenshot("sessions-delete-sheet")
+
+    sheet.locator("button[data-id='keep_knowledge']").click()
+
+    expect(app.page.locator("[data-session-id='s1']")).to_have_count(0)
+    deleted = app.page.evaluate("() => window.I18n.t('conversationDeleted')")
+    expect(app.page.locator(".toast")).to_contain_text(deleted)
+    app.screenshot("sessions-deleted")
+
+
+def test_undo_while_another_delete_sheet_is_open_keeps_focus_on_the_sheet(
+    app: AppHarness,
+) -> None:
+    """Undo must not steal focus from an open sheet (RCERT-CLUSTER-BC P2).
+
+    Delete A (keep_knowledge), open B's delete sheet, click A's Undo, then
+    press Escape: Escape must close B's sheet and leave the drawer open behind it.
+    """
+    _open_list(app, [_session("s1"), _session("s2")])
+    _swipe_open(app.page.locator("[data-session-id='s1'] .session-card"))
+    app.page.locator("[data-session-id='s1'] .delete").click()
+
+    sheet = app.page.locator(".sheet")
+    expect(sheet).to_be_visible()
+    sheet.locator("button[data-id='keep_knowledge']").click()
+    expect(app.page.locator("[data-session-id='s1']")).to_have_count(0)
+    expect(app.page.locator(".toast .undo")).to_be_visible()
+
+    _swipe_open(app.page.locator("[data-session-id='s2'] .session-card"))
+    app.page.locator("[data-session-id='s2'] .delete").click()
+    expect(sheet).to_be_visible()
+
+    app.page.locator(".toast .undo").click()
+    expect(app.page.locator("[data-session-id='s1']")).to_have_count(1)
+    expect(sheet).to_be_visible()
+
+    app.page.keyboard.press("Escape")
+    expect(sheet).to_be_hidden()
+    expect(app.page.get_by_role("complementary", name="Conversations")).to_be_visible()

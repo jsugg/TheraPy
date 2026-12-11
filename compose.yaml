@@ -1,8 +1,12 @@
 services:
   therapy:
     build: .
+    entrypoint: ["/app/.venv/bin/python", "/opt/therapy-format-guard/data_control_entrypoint.py"]
+    command: ["uv", "run", "--frozen", "python", "scripts/watchdog.py"]
+    # Reap orphaned Chromium/WebRTC subprocesses from browser smoke tests.
+    init: true
     restart: unless-stopped
-    # Bounded broad-log retention (obs plan O1.5): the `local` driver replaces
+    # Bounded broad-log retention: the `local` driver replaces
     # Docker's unbounded json-file default. Stdout stays authoritative.
     logging:
       driver: local
@@ -10,19 +14,31 @@ services:
         max-size: "20m"
         max-file: "5"
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
+      # Host browser reaches isolated container servers through published ports;
+      # loopback binds inside the container are not visible to the host. One port
+      # per concurrent test server.
+      - "127.0.0.1:8100-8120:8100-8120"
     env_file:
       - path: .env
         required: false
     environment:
       THERAPY_DATA_DIR: /data
+      THERAPY_TURN_PASSWORD: ${THERAPY_TURN_PASSWORD:?set THERAPY_TURN_PASSWORD (run make up once)}
+      # Whisper's bundled libgomp spin-waits by default; on this VM that made a
+      # 4-thread decode 65 s instead of 4 s. libgomp reads this once, at load,
+      # so it lives here, where every process in the container starts with it
+      # (`docker compose exec` inherits it, so the e2e servers do too).
+      OMP_WAIT_POLICY: PASSIVE
     extra_hosts:
       # Lets THERAPY_LLM=ollama reach an Ollama server on the host
       # (no-op on Docker Desktop, needed on Linux).
       - "host.docker.internal:host-gateway"
     volumes:
+      - ${THERAPY_FORMAT_GUARD_ENTRYPOINT:-./scripts/data_control_entrypoint.py}:/opt/therapy-format-guard/data_control_entrypoint.py:ro
+      - ${THERAPY_FORMAT_GUARD_MODULE:-./src/therapy/control_format.py}:/opt/therapy-format-guard/control_format.py:ro
       # All personal data (audio archive, timelines, user model) lives here —
-      # on user-controlled infrastructure only (SPEC §8).
+      # on user-controlled infrastructure only.
       - therapy-data:/data
       # Model weights (whisper, kokoro, silero) — survive rebuilds.
       - model-cache:/root/.cache
@@ -38,6 +54,17 @@ services:
       - ./tests:/app/tests:ro
       - ./scripts:/app/scripts:ro
       - ./typings:/app/typings:ro
+      # Asserted by test_reliability, test_observability_provisioning and
+      # test_observability_logs_pipeline. Without this they read the copy baked
+      # at image build, so an edited collector config or dashboard was checked
+      # against a stale snapshot and reported green either way.
+      - ./deploy:/app/deploy:ro
+      # Scratch space for the E2E lane's isolated servers, writable from both
+      # sides. The lane's pytest runs on the host and reads what the server
+      # wrote — `server.log` for the offsets the voice assertions key off, and
+      # the interaction journal as SQLite. A named volume would hide both from
+      # the host, and `docker compose exec cat` cannot open a SQLite file.
+      - ./.e2e-tmp:/e2e-tmp
       - ./pyproject.toml:/app/pyproject.toml:ro
       - ./uv.lock:/app/uv.lock:ro
     # Liveness beyond process-liveness: a wedged event loop still has a live
@@ -54,15 +81,16 @@ services:
     # Hard cap so runaway memory OOM-kills THIS container (restart policy
     # brings it back) instead of exhausting the Docker VM — an exhausted VM
     # wedges at the hypervisor level and takes the docker CLI and every
-    # port-forward down with it (observed twice on 2026-07-10).
-    mem_limit: 5g
+    # port-forward down with it (observed twice on 2026-07-10). A host with
+    # more headroom raises it via THERAPY_MEM_LIMIT in .env.
+    mem_limit: ${THERAPY_MEM_LIMIT:-5g}
 
   # TURN relay for clients whose host candidates can't reach the pipeline
   # (the phone over Tailscale: the server only advertises container-internal
   # IPs, and container→tailnet UDP is not guaranteed). The client allocates a
   # relay via turn:<page-host>:3478; the pipeline reaches the relay directly
   # on this compose network — no dependence on host↔container NAT quirks.
-  # Restricted interaction backend selected by the O0.3 ADR
+  # Restricted interaction backend selected by the backend-acceptance ADR
   # (.local/working-notes/evidence/observability-backend-spike.md). Opt-in profile; loopback
   # UI/OTLP only; synthetic 30-day retention; derived store — the owned
   # journal remains the source of truth. The image's gRPC collector port
@@ -88,7 +116,7 @@ services:
       - phoenix-data:/mnt/data
     mem_limit: 1g
 
-  # --- opt-in broad-plane dev/test stack (obs plan O2.4; NOT production) ---
+  # --- opt-in broad-plane dev/test stack (NOT production) ---
   # `docker compose --profile observability up -d` starts a pinned isolated
   # collector (two pipelines + file_storage WAL) and the disposable
   # grafana/otel-lgtm all-in-one. UI is loopback-only; OTLP stays internal.
@@ -114,6 +142,8 @@ services:
     image: grafana/otel-lgtm:0.29.0
     profiles: ["observability"]
     restart: unless-stopped
+    environment:
+      PYROSCOPE_EXTRA_ARGS: "-retention-period=168h"
     logging:
       driver: local
       options:
@@ -131,34 +161,137 @@ services:
   turn:
     image: coturn/coturn:4.6
     restart: unless-stopped
+    # Public relay: deploy/turn/entrypoint.sh keeps it off private networks.
+    entrypoint: ["sh", "/turn-entrypoint.sh"]
+    volumes:
+      - ./deploy/turn/entrypoint.sh:/turn-entrypoint.sh:ro
     logging:
       driver: local
       options:
         max-size: "10m"
         max-file: "3"
+    environment:
+      THERAPY_TURN_PASSWORD: ${THERAPY_TURN_PASSWORD:?set THERAPY_TURN_PASSWORD (run make up once)}
     command:
       - --listening-port=3478
       - --lt-cred-mech
-      - --user=therapy:${THERAPY_TURN_PASSWORD:-therapy-local}
+      - --user=therapy:${THERAPY_TURN_PASSWORD:?set THERAPY_TURN_PASSWORD (run make up once)}
       - --realm=therapy
       - --no-cli
       - --no-tls
       - --no-dtls
       - --prometheus
       - --prometheus-port=9641
+      # Enables per-session records; without --verbose, relay reachability cannot
+      # be verified from logs. Dev/test only; log volume is capped at 10m x 3.
+      - --verbose
       # Relay sockets stay on the compose network (reachable by the pipeline);
       # only the control port is published to the host.
-      - --min-port=49160
-      - --max-port=49200
+      - --min-port=49152
+      - --max-port=49999
     ports:
       - "3478:3478/udp"
       - "3478:3478/tcp"
-    # Real STUN binding round-trip against the listener — not a port-open
-    # check. turnutils_stunclient is the strongest probe the pinned image
-    # ships (no wget/nc; full TURN allocation would need credentials in argv).
+    # A real TURN ALLOCATE round-trip, not a STUN binding, and it does two jobs.
+    # It proves the relay can actually hand out a relayed transport address —
+    # a binding response only proves the listener answers — and the allocation
+    # it performs keeps coturn's allocator warm, so an idle relay never answers
+    # the first browser connect with the slow cold allocation that AC-9 Leg-2
+    # traced. `start_interval` puts the first one ~2s after boot, which is what
+    # closes the cold-start window; the 30s interval keeps it closed.
+    #
+    # turnutils_uclient runs a timed session rather than a one-shot and the
+    # image ships no `timeout`, so the probe backgrounds it, waits for the
+    # client's OWN allocation-success marker, then reaps it. The exit status is
+    # that marker's presence, so the check fails when no allocation happened:
+    # measured 11ms/exit 0 against this relay, and 7.5s/exit 1 against it with
+    # the credentials made wrong. Everything the shell needs is written `$$` so
+    # Compose passes it through instead of interpolating it away — the previous
+    # version of this check spelled it `$SELF`, which Compose replaced with an
+    # empty string, leaving a probe that allocated nothing and could not fail.
     healthcheck:
-      test: ["CMD", "turnutils_stunclient", "-p", "3478", "127.0.0.1"]
+      test:
+        - CMD
+        - sh
+        - -c
+        - >-
+          SELF="$$(hostname -i)";
+          turnutils_uclient -v -p 3478 -u therapy
+          -w "$${THERAPY_TURN_PASSWORD}"
+          -n 1 -c "$$SELF" -e "$$SELF" >/tmp/turn-health.log 2>&1 &
+          probe=$$!;
+          i=0;
+          while [ $$i -lt 60 ]; do
+          grep -q 'clnet_allocate: rtv=0' /tmp/turn-health.log && break;
+          i=$$((i + 1)); sleep 0.1;
+          done;
+          kill $$probe 2>/dev/null || true;
+          wait $$probe 2>/dev/null || true;
+          grep -q 'clnet_allocate: rtv=0' /tmp/turn-health.log
       interval: 30s
+      start_interval: 2s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    mem_limit: 256m
+
+  # A second relay on a different control port, sharing the same credentials.
+  # ICE dials both (see app.js `iceServers` / app.py `ice_config`), so one
+  # relay's transient allocation failure cannot be the only path attempt 1 can
+  # reach — which is the mid-connect teardown AC-17 / AC-10 forbid. A single
+  # coturn instance, even with UDP and TCP on the same port, is one process; a
+  # second instance is the redundancy that actually removes the SPOF.
+  turn2:
+    image: coturn/coturn:4.6
+    restart: unless-stopped
+    # Public relay: deploy/turn/entrypoint.sh keeps it off private networks.
+    entrypoint: ["sh", "/turn-entrypoint.sh"]
+    volumes:
+      - ./deploy/turn/entrypoint.sh:/turn-entrypoint.sh:ro
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      THERAPY_TURN_PASSWORD: ${THERAPY_TURN_PASSWORD:?set THERAPY_TURN_PASSWORD (run make up once)}
+    command:
+      - --listening-port=3479
+      - --lt-cred-mech
+      - --user=therapy:${THERAPY_TURN_PASSWORD:?set THERAPY_TURN_PASSWORD (run make up once)}
+      - --realm=therapy
+      - --no-cli
+      - --no-tls
+      - --no-dtls
+      - --prometheus
+      - --prometheus-port=9642
+      - --verbose
+      - --min-port=49152
+      - --max-port=49999
+    ports:
+      - "3479:3479/udp"
+      - "3479:3479/tcp"
+    healthcheck:
+      test:
+        - CMD
+        - sh
+        - -c
+        - >-
+          SELF="$$(hostname -i)";
+          turnutils_uclient -v -p 3479 -u therapy
+          -w "$${THERAPY_TURN_PASSWORD}"
+          -n 1 -c "$$SELF" -e "$$SELF" >/tmp/turn-health-2.log 2>&1 &
+          probe=$$!;
+          i=0;
+          while [ $$i -lt 60 ]; do
+          grep -q 'clnet_allocate: rtv=0' /tmp/turn-health-2.log && break;
+          i=$$((i + 1)); sleep 0.1;
+          done;
+          kill $$probe 2>/dev/null || true;
+          wait $$probe 2>/dev/null || true;
+          grep -q 'clnet_allocate: rtv=0' /tmp/turn-health-2.log
+      interval: 30s
+      start_interval: 2s
       timeout: 10s
       retries: 3
       start_period: 10s

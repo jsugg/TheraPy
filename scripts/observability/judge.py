@@ -197,9 +197,7 @@ def judge_case(
         rationale_counts = Counter(
             category for verdict, category in parsed_samples if verdict == majority
         )
-        rationale = cast(
-            JudgeRationaleCategory, rationale_counts.most_common(1)[0][0]
-        )
+        rationale = cast(JudgeRationaleCategory, rationale_counts.most_common(1)[0][0])
 
     return JudgeResult(
         verdict=majority,

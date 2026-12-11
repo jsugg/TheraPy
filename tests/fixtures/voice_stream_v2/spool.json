@@ -1,0 +1,2475 @@
+[
+ {
+  "name": "contiguous_frames_trimmed_to_span",
+  "frame_samples": 1,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff007f",
+    "result": "appended",
+    "acked_samples": 3
+   },
+   {
+    "op": "append",
+    "first_sample": 3,
+    "pcm_hex": "0080ff7f0100",
+    "result": "appended",
+    "acked_samples": 6
+   },
+   {
+    "op": "end",
+    "first_sample": 1,
+    "end_sample": 4,
+    "sha256": "da9acc11500adec035f5b4f17e731149374a4f1aeab224ad99c07173c0899dc7",
+    "outcome": "accepted",
+    "reason": null,
+    "pcm_hex": "feff007f0080",
+    "samples": 3,
+    "marks": [
+     [
+      "trimmed",
+      0,
+      1
+     ],
+     [
+      "trimmed",
+      4,
+      6
+     ]
+    ],
+    "captures": [
+     [
+      0,
+      null,
+      {
+       "kind": "mstp",
+       "settings": {
+        "echoCancellation": true,
+        "noiseSuppression": true,
+        "autoGainControl": null,
+        "sampleRate": 48000,
+        "channelCount": 1
+       },
+       "browser": {
+        "family": "chrome-android",
+        "version": "131.0.6778.135"
+       },
+       "resampler": {
+        "id": "capture-v61-sinc16",
+        "version": "1"
+       },
+       "build": "therapy-shell-v82"
+      }
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "identical_duplicate_ignored",
+  "frame_samples": 1,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff007f",
+    "result": "appended",
+    "acked_samples": 3
+   },
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff007f",
+    "result": "duplicate",
+    "acked_samples": 3
+   },
+   {
+    "op": "append",
+    "first_sample": 1,
+    "pcm_hex": "feff007f",
+    "result": "duplicate",
+    "acked_samples": 3
+   },
+   {
+    "op": "append",
+    "first_sample": 3,
+    "pcm_hex": "0080",
+    "result": "appended",
+    "acked_samples": 4
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 4,
+    "sha256": "2719132228a6ab150a97b707c793d3269ef4561132e8505905c6d1d311cb1722",
+    "outcome": "accepted",
+    "reason": null,
+    "pcm_hex": "0201feff007f0080",
+    "samples": 4,
+    "marks": [],
+    "captures": [
+     [
+      0,
+      null,
+      {
+       "kind": "mstp",
+       "settings": {
+        "echoCancellation": true,
+        "noiseSuppression": true,
+        "autoGainControl": null,
+        "sampleRate": 48000,
+        "channelCount": 1
+       },
+       "browser": {
+        "family": "chrome-android",
+        "version": "131.0.6778.135"
+       },
+       "resampler": {
+        "id": "capture-v61-sinc16",
+        "version": "1"
+       },
+       "build": "therapy-shell-v82"
+      }
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "overlap_refused",
+  "frame_samples": 1,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff007f",
+    "result": "appended",
+    "acked_samples": 3
+   },
+   {
+    "op": "append",
+    "first_sample": 2,
+    "pcm_hex": "007f0080ff7f",
+    "result": "overlap",
+    "acked_samples": 3
+   },
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff0000",
+    "result": "overlap",
+    "acked_samples": 3
+   },
+   {
+    "op": "append",
+    "first_sample": 3,
+    "pcm_hex": "0080ff7f0100",
+    "result": "appended",
+    "acked_samples": 6
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 6,
+    "sha256": "8dbe25c165da6ea3f571ee3486c096a610c64648f8b91408d4414dafad7b80f1",
+    "outcome": "accepted",
+    "reason": null,
+    "pcm_hex": "0201feff007f0080ff7f0100",
+    "samples": 6,
+    "marks": [],
+    "captures": [
+     [
+      0,
+      null,
+      {
+       "kind": "mstp",
+       "settings": {
+        "echoCancellation": true,
+        "noiseSuppression": true,
+        "autoGainControl": null,
+        "sampleRate": 48000,
+        "channelCount": 1
+       },
+       "browser": {
+        "family": "chrome-android",
+        "version": "131.0.6778.135"
+       },
+       "resampler": {
+        "id": "capture-v61-sinc16",
+        "version": "1"
+       },
+       "build": "therapy-shell-v82"
+      }
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "gap_refused_then_resent",
+  "frame_samples": 1,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff",
+    "result": "appended",
+    "acked_samples": 2
+   },
+   {
+    "op": "append",
+    "first_sample": 3,
+    "pcm_hex": "0080",
+    "result": "gap",
+    "acked_samples": 2
+   },
+   {
+    "op": "append",
+    "first_sample": 2,
+    "pcm_hex": "007f0080",
+    "result": "appended",
+    "acked_samples": 4
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 4,
+    "sha256": "2719132228a6ab150a97b707c793d3269ef4561132e8505905c6d1d311cb1722",
+    "outcome": "accepted",
+    "reason": null,
+    "pcm_hex": "0201feff007f0080",
+    "samples": 4,
+    "marks": [],
+    "captures": [
+     [
+      0,
+      null,
+      {
+       "kind": "mstp",
+       "settings": {
+        "echoCancellation": true,
+        "noiseSuppression": true,
+        "autoGainControl": null,
+        "sampleRate": 48000,
+        "channelCount": 1
+       },
+       "browser": {
+        "family": "chrome-android",
+        "version": "131.0.6778.135"
+       },
+       "resampler": {
+        "id": "capture-v61-sinc16",
+        "version": "1"
+       },
+       "build": "therapy-shell-v82"
+      }
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "incomplete_end_keeps_turn_open",
+  "frame_samples": 1,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff",
+    "result": "appended",
+    "acked_samples": 2
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 4,
+    "sha256": "2719132228a6ab150a97b707c793d3269ef4561132e8505905c6d1d311cb1722",
+    "outcome": "incomplete",
+    "reason": "incomplete",
+    "pcm_hex": "",
+    "samples": 0,
+    "marks": [],
+    "captures": []
+   },
+   {
+    "op": "append",
+    "first_sample": 2,
+    "pcm_hex": "007f0080",
+    "result": "appended",
+    "acked_samples": 4
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 4,
+    "sha256": "2719132228a6ab150a97b707c793d3269ef4561132e8505905c6d1d311cb1722",
+    "outcome": "accepted",
+    "reason": null,
+    "pcm_hex": "0201feff007f0080",
+    "samples": 4,
+    "marks": [],
+    "captures": [
+     [
+      0,
+      null,
+      {
+       "kind": "mstp",
+       "settings": {
+        "echoCancellation": true,
+        "noiseSuppression": true,
+        "autoGainControl": null,
+        "sampleRate": 48000,
+        "channelCount": 1
+       },
+       "browser": {
+        "family": "chrome-android",
+        "version": "131.0.6778.135"
+       },
+       "resampler": {
+        "id": "capture-v61-sinc16",
+        "version": "1"
+       },
+       "build": "therapy-shell-v82"
+      }
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "empty_end_without_frames",
+  "frame_samples": 1,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "outcome": "rejected",
+    "reason": "empty",
+    "pcm_hex": "",
+    "samples": 0,
+    "marks": [],
+    "captures": []
+   }
+  ]
+ },
+ {
+  "name": "empty_span_after_frames",
+  "frame_samples": 1,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff007f0080ff7f0100",
+    "result": "appended",
+    "acked_samples": 6
+   },
+   {
+    "op": "end",
+    "first_sample": 3,
+    "end_sample": 3,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "outcome": "rejected",
+    "reason": "empty",
+    "pcm_hex": "",
+    "samples": 0,
+    "marks": [],
+    "captures": []
+   }
+  ]
+ },
+ {
+  "name": "digest_mismatch",
+  "frame_samples": 1,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff",
+    "result": "appended",
+    "acked_samples": 2
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 2,
+    "sha256": "88927315fe1ddd910708397110d3dc316f8132cb35209bedb2afdd2bd9e7b8d9",
+    "outcome": "retryable",
+    "reason": "digest_mismatch",
+    "pcm_hex": "",
+    "samples": 0,
+    "marks": [],
+    "captures": []
+   }
+  ]
+ },
+ {
+  "name": "byte_swapped_digest_mismatch",
+  "frame_samples": 1,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff",
+    "result": "appended",
+    "acked_samples": 2
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 2,
+    "sha256": "118f946e25e768ff1b65482e6b8f6944576413130d1f3f786c885d68372efa8b",
+    "outcome": "retryable",
+    "reason": "digest_mismatch",
+    "pcm_hex": "",
+    "samples": 0,
+    "marks": [],
+    "captures": []
+   }
+  ]
+ },
+ {
+  "name": "too_long_refuses_turn",
+  "frame_samples": 1,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff007f",
+    "result": "appended",
+    "acked_samples": 3
+   },
+   {
+    "op": "append",
+    "first_sample": 3,
+    "pcm_hex": "0080ff7f",
+    "result": "refused",
+    "acked_samples": 3
+   },
+   {
+    "op": "append",
+    "first_sample": 3,
+    "pcm_hex": "0080",
+    "result": "refused",
+    "acked_samples": 3
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 3,
+    "sha256": "3b9b2ff6e571b2925576afdd48ca49a4245ad8b65347726d98e103629911ea26",
+    "outcome": "rejected",
+    "reason": "too_long",
+    "pcm_hex": "",
+    "samples": 0,
+    "marks": [],
+    "captures": []
+   }
+  ],
+  "max_samples": 4
+ },
+ {
+  "name": "refused_at_begin",
+  "frame_samples": 1,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201",
+    "result": "refused",
+    "acked_samples": 0
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 1,
+    "sha256": "25dfd29c09617dcc9852281c030e5b3037a338a4712a42a21c907f259c6412a0",
+    "outcome": "rejected",
+    "reason": "locked",
+    "pcm_hex": "",
+    "samples": 0,
+    "marks": [],
+    "captures": []
+   }
+  ],
+  "refuse": "locked"
+ },
+ {
+  "name": "short_frame_must_precede_a_boundary",
+  "frame_samples": 2,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff",
+    "result": "appended",
+    "acked_samples": 2
+   },
+   {
+    "op": "append",
+    "first_sample": 2,
+    "pcm_hex": "007f",
+    "result": "appended",
+    "acked_samples": 3
+   },
+   {
+    "op": "append",
+    "first_sample": 3,
+    "pcm_hex": "0080ff7f",
+    "result": "refused",
+    "acked_samples": 3
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 3,
+    "sha256": "3b9b2ff6e571b2925576afdd48ca49a4245ad8b65347726d98e103629911ea26",
+    "outcome": "rejected",
+    "reason": "frame_size",
+    "pcm_hex": "",
+    "samples": 0,
+    "marks": [],
+    "captures": []
+   }
+  ]
+ },
+ {
+  "name": "short_frame_then_capture_change",
+  "frame_samples": 2,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff",
+    "result": "appended",
+    "acked_samples": 2
+   },
+   {
+    "op": "append",
+    "first_sample": 2,
+    "pcm_hex": "007f",
+    "result": "appended",
+    "acked_samples": 3
+   },
+   {
+    "op": "capture",
+    "first_sample": 3,
+    "capture": {
+     "kind": "mstp",
+     "settings": {
+      "echoCancellation": false,
+      "noiseSuppression": true,
+      "autoGainControl": null,
+      "sampleRate": 48000,
+      "channelCount": 1
+     },
+     "browser": {
+      "family": "chrome-android",
+      "version": "131.0.6778.135"
+     },
+     "resampler": {
+      "id": "capture-v61-sinc16",
+      "version": "1"
+     },
+     "build": "therapy-shell-v82"
+    },
+    "cause": "server_setting",
+    "result": "recorded",
+    "acked_samples": 3
+   },
+   {
+    "op": "capture",
+    "first_sample": 3,
+    "capture": {
+     "kind": "mstp",
+     "settings": {
+      "echoCancellation": false,
+      "noiseSuppression": true,
+      "autoGainControl": null,
+      "sampleRate": 48000,
+      "channelCount": 1
+     },
+     "browser": {
+      "family": "chrome-android",
+      "version": "131.0.6778.135"
+     },
+     "resampler": {
+      "id": "capture-v61-sinc16",
+      "version": "1"
+     },
+     "build": "therapy-shell-v82"
+    },
+    "cause": "server_setting",
+    "result": "duplicate",
+    "acked_samples": 3
+   },
+   {
+    "op": "append",
+    "first_sample": 3,
+    "pcm_hex": "0080ff7f",
+    "result": "appended",
+    "acked_samples": 5
+   },
+   {
+    "op": "capture",
+    "first_sample": 4,
+    "capture": {
+     "kind": "mstp",
+     "settings": {
+      "echoCancellation": true,
+      "noiseSuppression": true,
+      "autoGainControl": null,
+      "sampleRate": 48000,
+      "channelCount": 1
+     },
+     "browser": {
+      "family": "chrome-android",
+      "version": "131.0.6778.135"
+     },
+     "resampler": {
+      "id": "capture-v61-sinc16",
+      "version": "1"
+     },
+     "build": "therapy-shell-v82"
+    },
+    "cause": null,
+    "result": "overlap",
+    "acked_samples": 5
+   },
+   {
+    "op": "capture",
+    "first_sample": 6,
+    "capture": {
+     "kind": "mstp",
+     "settings": {
+      "echoCancellation": true,
+      "noiseSuppression": true,
+      "autoGainControl": null,
+      "sampleRate": 48000,
+      "channelCount": 1
+     },
+     "browser": {
+      "family": "chrome-android",
+      "version": "131.0.6778.135"
+     },
+     "resampler": {
+      "id": "capture-v61-sinc16",
+      "version": "1"
+     },
+     "build": "therapy-shell-v82"
+    },
+    "cause": null,
+    "result": "gap",
+    "acked_samples": 5
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 5,
+    "sha256": "080721e59e1bf70f326fe930d168b8be27352474d973f206704e3b82c49ab66e",
+    "outcome": "accepted",
+    "reason": null,
+    "pcm_hex": "0201feff007f0080ff7f",
+    "samples": 5,
+    "marks": [],
+    "captures": [
+     [
+      0,
+      null,
+      {
+       "kind": "mstp",
+       "settings": {
+        "echoCancellation": true,
+        "noiseSuppression": true,
+        "autoGainControl": null,
+        "sampleRate": 48000,
+        "channelCount": 1
+       },
+       "browser": {
+        "family": "chrome-android",
+        "version": "131.0.6778.135"
+       },
+       "resampler": {
+        "id": "capture-v61-sinc16",
+        "version": "1"
+       },
+       "build": "therapy-shell-v82"
+      }
+     ],
+     [
+      3,
+      "server_setting",
+      {
+       "kind": "mstp",
+       "settings": {
+        "echoCancellation": false,
+        "noiseSuppression": true,
+        "autoGainControl": null,
+        "sampleRate": 48000,
+        "channelCount": 1
+       },
+       "browser": {
+        "family": "chrome-android",
+        "version": "131.0.6778.135"
+       },
+       "resampler": {
+        "id": "capture-v61-sinc16",
+        "version": "1"
+       },
+       "build": "therapy-shell-v82"
+      }
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "gap_mark_advances_the_timeline_without_samples",
+  "frame_samples": 2,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff",
+    "result": "appended",
+    "acked_samples": 2
+   },
+   {
+    "op": "append",
+    "first_sample": 2,
+    "pcm_hex": "007f",
+    "result": "appended",
+    "acked_samples": 3
+   },
+   {
+    "op": "mark",
+    "kind": "gap",
+    "first_sample": 3,
+    "end_sample": 6,
+    "result": "recorded",
+    "acked_samples": 6
+   },
+   {
+    "op": "mark",
+    "kind": "gap",
+    "first_sample": 3,
+    "end_sample": 6,
+    "result": "duplicate",
+    "acked_samples": 6
+   },
+   {
+    "op": "append",
+    "first_sample": 3,
+    "pcm_hex": "0080ff7f",
+    "result": "overlap",
+    "acked_samples": 6
+   },
+   {
+    "op": "append",
+    "first_sample": 6,
+    "pcm_hex": "0080ff7f",
+    "result": "appended",
+    "acked_samples": 8
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 8,
+    "sha256": "080721e59e1bf70f326fe930d168b8be27352474d973f206704e3b82c49ab66e",
+    "outcome": "accepted",
+    "reason": null,
+    "pcm_hex": "0201feff007f0080ff7f",
+    "samples": 5,
+    "marks": [
+     [
+      "gap",
+      3,
+      6
+     ]
+    ],
+    "captures": [
+     [
+      0,
+      null,
+      {
+       "kind": "mstp",
+       "settings": {
+        "echoCancellation": true,
+        "noiseSuppression": true,
+        "autoGainControl": null,
+        "sampleRate": 48000,
+        "channelCount": 1
+       },
+       "browser": {
+        "family": "chrome-android",
+        "version": "131.0.6778.135"
+       },
+       "resampler": {
+        "id": "capture-v61-sinc16",
+        "version": "1"
+       },
+       "build": "therapy-shell-v82"
+      }
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "gap_mark_off_the_frontier_is_refused",
+  "frame_samples": 2,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff",
+    "result": "appended",
+    "acked_samples": 2
+   },
+   {
+    "op": "mark",
+    "kind": "gap",
+    "first_sample": 3,
+    "end_sample": 4,
+    "result": "gap",
+    "acked_samples": 2
+   },
+   {
+    "op": "mark",
+    "kind": "gap",
+    "first_sample": 1,
+    "end_sample": 3,
+    "result": "overlap",
+    "acked_samples": 2
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 2,
+    "sha256": "13ce671037f746baf19cd506fff13b71d811b51e0e11563528e9c57b3ac2381c",
+    "outcome": "accepted",
+    "reason": null,
+    "pcm_hex": "0201feff",
+    "samples": 2,
+    "marks": [],
+    "captures": [
+     [
+      0,
+      null,
+      {
+       "kind": "mstp",
+       "settings": {
+        "echoCancellation": true,
+        "noiseSuppression": true,
+        "autoGainControl": null,
+        "sampleRate": 48000,
+        "channelCount": 1
+       },
+       "browser": {
+        "family": "chrome-android",
+        "version": "131.0.6778.135"
+       },
+       "resampler": {
+        "id": "capture-v61-sinc16",
+        "version": "1"
+       },
+       "build": "therapy-shell-v82"
+      }
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "cancelled_erases_streamed_samples",
+  "frame_samples": 2,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff",
+    "result": "appended",
+    "acked_samples": 2
+   },
+   {
+    "op": "append",
+    "first_sample": 2,
+    "pcm_hex": "007f0080",
+    "result": "appended",
+    "acked_samples": 4
+   },
+   {
+    "op": "mark",
+    "kind": "cancelled",
+    "first_sample": 2,
+    "end_sample": 6,
+    "result": "recorded",
+    "acked_samples": 6
+   },
+   {
+    "op": "append",
+    "first_sample": 2,
+    "pcm_hex": "007f0080",
+    "result": "overlap",
+    "acked_samples": 6
+   },
+   {
+    "op": "append",
+    "first_sample": 6,
+    "pcm_hex": "ff7f0100",
+    "result": "appended",
+    "acked_samples": 8
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 8,
+    "sha256": "39c522dc0ec88a43d11d15714c92c91941f535f76cd7e97c413d2cec723f029c",
+    "outcome": "accepted",
+    "reason": null,
+    "pcm_hex": "0201feffff7f0100",
+    "samples": 4,
+    "marks": [
+     [
+      "cancelled",
+      2,
+      6
+     ]
+    ],
+    "captures": [
+     [
+      0,
+      null,
+      {
+       "kind": "mstp",
+       "settings": {
+        "echoCancellation": true,
+        "noiseSuppression": true,
+        "autoGainControl": null,
+        "sampleRate": 48000,
+        "channelCount": 1
+       },
+       "browser": {
+        "family": "chrome-android",
+        "version": "131.0.6778.135"
+       },
+       "resampler": {
+        "id": "capture-v61-sinc16",
+        "version": "1"
+       },
+       "build": "therapy-shell-v82"
+      }
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "cancelled_inside_the_timeline_keeps_the_frontier",
+  "frame_samples": 2,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff",
+    "result": "appended",
+    "acked_samples": 2
+   },
+   {
+    "op": "append",
+    "first_sample": 2,
+    "pcm_hex": "007f0080",
+    "result": "appended",
+    "acked_samples": 4
+   },
+   {
+    "op": "append",
+    "first_sample": 4,
+    "pcm_hex": "ff7f0100",
+    "result": "appended",
+    "acked_samples": 6
+   },
+   {
+    "op": "mark",
+    "kind": "cancelled",
+    "first_sample": 1,
+    "end_sample": 3,
+    "result": "recorded",
+    "acked_samples": 6
+   },
+   {
+    "op": "append",
+    "first_sample": 6,
+    "pcm_hex": "0b0af5f5",
+    "result": "appended",
+    "acked_samples": 8
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 8,
+    "sha256": "2f5e6f8bd2d92c37ec32c6ed411dacb516dc87ab22395cd4679221e6f635833e",
+    "outcome": "accepted",
+    "reason": null,
+    "pcm_hex": "02010080ff7f01000b0af5f5",
+    "samples": 6,
+    "marks": [
+     [
+      "cancelled",
+      1,
+      3
+     ]
+    ],
+    "captures": [
+     [
+      0,
+      null,
+      {
+       "kind": "mstp",
+       "settings": {
+        "echoCancellation": true,
+        "noiseSuppression": true,
+        "autoGainControl": null,
+        "sampleRate": 48000,
+        "channelCount": 1
+       },
+       "browser": {
+        "family": "chrome-android",
+        "version": "131.0.6778.135"
+       },
+       "resampler": {
+        "id": "capture-v61-sinc16",
+        "version": "1"
+       },
+       "build": "therapy-shell-v82"
+      }
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "silence_resent_into_absent_ranges_is_overlap",
+  "frame_samples": 2,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "00000000",
+    "result": "appended",
+    "acked_samples": 2
+   },
+   {
+    "op": "mark",
+    "kind": "cancelled",
+    "first_sample": 0,
+    "end_sample": 2,
+    "result": "recorded",
+    "acked_samples": 2
+   },
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "00000000",
+    "result": "overlap",
+    "acked_samples": 2
+   },
+   {
+    "op": "mark",
+    "kind": "gap",
+    "first_sample": 2,
+    "end_sample": 4,
+    "result": "recorded",
+    "acked_samples": 4
+   },
+   {
+    "op": "append",
+    "first_sample": 2,
+    "pcm_hex": "00000000",
+    "result": "overlap",
+    "acked_samples": 4
+   },
+   {
+    "op": "append",
+    "first_sample": 4,
+    "pcm_hex": "0201feff",
+    "result": "appended",
+    "acked_samples": 6
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 6,
+    "sha256": "13ce671037f746baf19cd506fff13b71d811b51e0e11563528e9c57b3ac2381c",
+    "outcome": "accepted",
+    "reason": null,
+    "pcm_hex": "0201feff",
+    "samples": 2,
+    "marks": [
+     [
+      "cancelled",
+      0,
+      2
+     ],
+     [
+      "gap",
+      2,
+      4
+     ]
+    ],
+    "captures": [
+     [
+      0,
+      null,
+      {
+       "kind": "mstp",
+       "settings": {
+        "echoCancellation": true,
+        "noiseSuppression": true,
+        "autoGainControl": null,
+        "sampleRate": 48000,
+        "channelCount": 1
+       },
+       "browser": {
+        "family": "chrome-android",
+        "version": "131.0.6778.135"
+       },
+       "resampler": {
+        "id": "capture-v61-sinc16",
+        "version": "1"
+       },
+       "build": "therapy-shell-v82"
+      }
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "reply_playing_is_an_annotation_behind_the_frontier",
+  "frame_samples": 2,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff",
+    "result": "appended",
+    "acked_samples": 2
+   },
+   {
+    "op": "mark",
+    "kind": "reply_playing",
+    "first_sample": 1,
+    "end_sample": 3,
+    "result": "gap",
+    "acked_samples": 2
+   },
+   {
+    "op": "mark",
+    "kind": "reply_playing",
+    "first_sample": 1,
+    "end_sample": 2,
+    "result": "recorded",
+    "acked_samples": 2
+   },
+   {
+    "op": "mark",
+    "kind": "reply_playing",
+    "first_sample": 1,
+    "end_sample": 2,
+    "result": "duplicate",
+    "acked_samples": 2
+   },
+   {
+    "op": "append",
+    "first_sample": 2,
+    "pcm_hex": "007f0080",
+    "result": "appended",
+    "acked_samples": 4
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 4,
+    "sha256": "2719132228a6ab150a97b707c793d3269ef4561132e8505905c6d1d311cb1722",
+    "outcome": "accepted",
+    "reason": null,
+    "pcm_hex": "0201feff007f0080",
+    "samples": 4,
+    "marks": [
+     [
+      "reply_playing",
+      1,
+      2
+     ]
+    ],
+    "captures": [
+     [
+      0,
+      null,
+      {
+       "kind": "mstp",
+       "settings": {
+        "echoCancellation": true,
+        "noiseSuppression": true,
+        "autoGainControl": null,
+        "sampleRate": 48000,
+        "channelCount": 1
+       },
+       "browser": {
+        "family": "chrome-android",
+        "version": "131.0.6778.135"
+       },
+       "resampler": {
+        "id": "capture-v61-sinc16",
+        "version": "1"
+       },
+       "build": "therapy-shell-v82"
+      }
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "marks_are_clipped_to_the_span",
+  "frame_samples": 2,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff",
+    "result": "appended",
+    "acked_samples": 2
+   },
+   {
+    "op": "append",
+    "first_sample": 2,
+    "pcm_hex": "007f0080",
+    "result": "appended",
+    "acked_samples": 4
+   },
+   {
+    "op": "mark",
+    "kind": "reply_playing",
+    "first_sample": 0,
+    "end_sample": 4,
+    "result": "recorded",
+    "acked_samples": 4
+   },
+   {
+    "op": "append",
+    "first_sample": 4,
+    "pcm_hex": "ff7f0100",
+    "result": "appended",
+    "acked_samples": 6
+   },
+   {
+    "op": "mark",
+    "kind": "gap",
+    "first_sample": 6,
+    "end_sample": 8,
+    "result": "recorded",
+    "acked_samples": 8
+   },
+   {
+    "op": "append",
+    "first_sample": 8,
+    "pcm_hex": "0b0af5f5",
+    "result": "appended",
+    "acked_samples": 10
+   },
+   {
+    "op": "end",
+    "first_sample": 1,
+    "end_sample": 9,
+    "sha256": "ca52bf1d5db4ed44f110ee6983face0aa17c8ce9e93bf606278eb1786c40ddf5",
+    "outcome": "accepted",
+    "reason": null,
+    "pcm_hex": "feff007f0080ff7f01000b0a",
+    "samples": 6,
+    "marks": [
+     [
+      "trimmed",
+      0,
+      1
+     ],
+     [
+      "reply_playing",
+      1,
+      4
+     ],
+     [
+      "gap",
+      6,
+      8
+     ],
+     [
+      "trimmed",
+      9,
+      10
+     ]
+    ],
+    "captures": [
+     [
+      0,
+      null,
+      {
+       "kind": "mstp",
+       "settings": {
+        "echoCancellation": true,
+        "noiseSuppression": true,
+        "autoGainControl": null,
+        "sampleRate": 48000,
+        "channelCount": 1
+       },
+       "browser": {
+        "family": "chrome-android",
+        "version": "131.0.6778.135"
+       },
+       "resampler": {
+        "id": "capture-v61-sinc16",
+        "version": "1"
+       },
+       "build": "therapy-shell-v82"
+      }
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "cancel_past_the_frontier",
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0080ef9edebdcddcbcfbab1a9a3989587877679656b545d434f3231212310150f06edf8dceacbdcbacea9b098a2879476866578546a435c324e213010220f13ee05dcf7cbe9badba9cd98bf87a17693658554774369325b214d103f0f20ee12dd04cbf6bae8a9da98cc87be76a06592548443763268215a104c0f3dee2fdd11cc03baf5a9e798d987cb76bd65af549143833275216710590f4aee3cdd2ecc10bb02a9f498e687d876ca65bc54ae43903282217410660f57ee49dd3bcc2dbb1faa0198f387e576d765c954bb43ad329f218110730f64ee56dd48cc3abb2caa1e990087f276e465d654c843ba32ac219e10800f71ee63dd55cc47bb39aa2b991d880f76f165e354d543c732b921ab109d0f8eee70dd62cc54bb46aa38992a881c770e65f054e243d432c621b810aa0f9bee8ddd7fcc61bb53aa4599378829771b660d54ff43e132d321c510b70fa8ee9add8ccc7ebb60aa52994488367728661a550c43fe32e021d210c40fb5eea7dd99cc8bbb7daa6f99518843773566275519440b32fd21ef10d10fc2eeb4dda6cc98bb8aaa7c996e88507742663455264418330a21fc10ee0fdfeec1ddb3cca5bb97aa89997b886d775f6641553344253317220910fb0feceededdc0ccb2bba4aa969988887a776c665e554044323324221611080ff9eeebddddcccfbbb1aaa3999588877779666b555d444f3331222311150006fef8ddeaccdcbbceaab099a2889477866678556a445c334e223011220013ff05ddf7cce9bbdbaacd99bf88a17793668555774469335b224d113f0020ff12de04ccf6bbe8aada99cc88be77a06692558444763368225a114c003dff2fde11cd03bbf5aae799d988cb77bd66af55914483337522671159004aff3cde2ecd10bc02aaf499e688d877ca66bc55ae44903382227411660057ff49de3bcd2dbc1fab0199f388e577d766c955bb44ad339f228111730064ff56de48cd3abc2cab1e9a0088f277e466d655c844ba33ac229e11800071ff63de55cd47bc39ab2b9a1d890f77f166e355d544c733b922ab119d008eff70de62cd54bc46ab389a2a891c780e66f055e244d433c622b811aa009bff8dde7fcd61bc53ab459a378929781b670d55ff44e133d322c511b700a8ff9ade8ccd7ebc60ab529a4489367828671a560c44fe33e022d211c400b5ffa7de99cd8bbc7dab6f9a518943783567275619450b33fd22ef11d100c2ffb4dea6cd98bc8aab7c9a6e89507842673456264518340a22fc11ee00dfffc1deb3cda5bc97ab899a7b896d785f6741563345253417230911fb00ecffdedec0cdb2bca4ab969a88897a786c675e5640453234242316120800f9ffebdeddcdcfbcb1aba39a9589877879676b565d454f3431232312150106fff8deeacddcbcceabb09aa2899478866778566a455c344e233012220113f005eef7cde9bcdbabcd9abf89a17893678556774569345b234d123f0120f012ef04cdf6bce8abda9acc89be78a06792568445763468235a124c013df02fef11ce03bcf5abe79ad989cb78bd67af56914583347523671259014af03cef2ece10bd02abf49ae689d878ca67bc56ae45903482237412660157f049ef3bce2dbd1fac019af389e578d767c956bb45ad349f238112730164f056ef48ce3abd2cac1e9b0089f278e467d656c845ba34ac239e12800171f063ef55ce47bd39ac2b9b1d8a0f78f167e356d545c734b923ab129d018ef070ef62ce54bd46ac389b2a8a1c790e67f056e245d434c623b812aa019bf08def7fce61bd53ac459b378a29791b680d56ff45e134d323c512b701a8f09aef8cce7ebd60ac529b448a367928681a570c45fe34e023d212c401b5f0a7ef99ce8bbd7dac6f9b518a43793568275719460b34fd23ef12d101c2f0b4efa6ce98bd8aac7c9b6e8a507942683457264618350a23fc12ee01dff0c1efb3cea5bd97ac899b7b8a6d795f6841573346253517240912fb01ecf0deefc0ceb2bda4ac969b888a7a796c685e5740463235242416130801f9f0ebefddcecfbdb1aca39b958a877979686b575d464f3531242313150206f0f8efeacedcbdceacb09ba28a9479866878576a465c354e243013220213f105eff7cee9bddbaccd9bbf8aa17993688557774669355b244d133f0220f112e004def6bde8acda9bcc8abe79a06892578446763568245a134c023df12fe011df03bdf5ace79bd98acb79bd68af57914683357524671359024af13ce02edf10be02acf49be68ad879ca68bc57ae46903582247413660257f149e03bdf2dbe1fad019bf38ae579d768c957bb46ad359f248113730264f156e048df3abe2cad1e9c008af279e468d657c846ba35ac249e13800271f163e055df47be39ad2b9c1d8b0f79f168e357d546c735b924ab139d028ef170e062df54be46ad389c2a8b1c7a0e68f057e246d435c624b813aa029bf18de07fdf61be53ad459c378b297a1b690d57ff46e135d324c513b702a8f19ae08cdf7ebe60ad529c448b367a28691a580c46fe35e024d213c402b5f1a7e099df8bbe7dad6f9c518b437a3569275819470b35fd24ef13d102c2f1b4e0a6df98be8aad7c9c6e8b507a42693458264718360a24fc13ee02dff1c1e0b3dfa5be97ad899c7b8b6d7a5f6941583347253617250913fb02ecf1dee0c0dfb2bea4ad969c888b7a7a6c695e5840473236242516140802f9f1ebe0dddfcfbeb1ada39c958b877a79696b585d474f3631252314150306f1f8e0eadfdcbeceadb09ca28b947a866978586a475c364e253014220313f205e0f7dfe9bedbadcd9cbf8ba17a93698558774769365b254d143f0320f212e104dff6bee8adda9ccc8bbe7aa06992588447763668255a144c033df22fe111d003cef5ade79cd98bcb7abd69af58914783367525671459034af23ce12ed010cf02adf49ce68bd87aca69bc58ae47903682257414660357f249e13bd02dcf1fae019cf38be57ad769c958bb47ad369f258114730364f256e148d03acf2cae1e9d008bf27ae469d658c847ba36ac259e14800371f263e155d047cf39ae2b9d1d8c0f7af169e358d547c736b925ab149d038ef270e162d054cf46ae389d2a8c1c7b0e69f058e247d436c625b814aa039bf28de17fd061cf53ae459d378c297b1b6a0d58ff47e136d325c514b703a8f29ae18cd07ecf60ae529d448c367b286a1a590c47fe36e025d214c403b5f2a7e199d08bcf7dae6f9d518c437b356a275919480b36fd25ef14d103c2f2b4e1a6d098cf8aae7c9d6e8c507b426a3459264818370a25fc14ee03dff2c1e1b3d0a5cf97ae899d7b8c6d7b5f6a41593348253717260914fb03ecf2dee1c0d0b2cfa4ae969d888c7a7b6c6a5e5940483237242616150803f9f2ebe1ddd0cfcfb1aea39d958c877b796a6b595d484f3731262315150406f2f8e1ead0dccfceaeb09da28c947b866a78596a485c374e263015220413f305e1f7d0e9cfdbaecd9dbf8ca17b936a8559774869375b264d153f0420f312e204d0f6cfe8aeda9dcc8cbe7ba06a92598448763768265a154c043df32fe211d103cff5aee79dd98ccb7bbd6aaf59914883377526671559044af33ce22ed110c002bef49de68cd87bca6abc59ae48903782267415660457f349e23bd12dc01fbf019df38ce57bd76ac959bb48ad379f268115730464f356e248d13ac02cbf1e9e008cf27be46ad659c848ba37ac269e15800471f363e255d147c039bf2b9e1d8d0f7bf16ae359d548c737b926ab159d048ef370e262d154c046bf389e2a8d1c7c0e6af059e248d437c626b815aa049bf38de27fd161c053bf459e378d297c1b6b0d59ff48e137d326c515b704a8f39ae28cd17ec060bf529e448d367c286b1a5a0c48fe37e026d215c404b5f3a7e299d18bc07dbf6f9e518d437c356b275a19490b37fd26ef15d104c2f3b4e2a6d198c08abf7c9e6e8d507c426b345a264918380a26fc15ee04dff3c1e2b3d1a5c097bf899e7b8d6d7c5f6b415a3349253817270915fb04ecf3dee2c0d1b2c0a4bf969e888d7a7c6c6b5e5a40493238242716160804f9f3ebe2ddd1cfc0b1bfa39e958d877c796b6b5a5d494f3831272316150506f3f8e2ead1dcc0cebfb09ea28d947c866b785a6a495c384e273016220513f405e2f7d1e9c0dbbfcd9ebf8da17c936b855a774969385b274d163f0520f412e304d1f6c0e8bfda9ecc8dbe7ca06b925a8449763868275a164c053df42fe311d203c0f5bfe79ed98dcb7cbd6baf5a914983387527671659054af43ce32ed210c102bff49ee68dd87cca6bbc5aae49903882277416660557f449e33bd22dc11fb001aef38de57cd76bc95abb49ad389f278116730564f456e348d23ac12cb01eaf008df27ce46bd65ac849ba38ac279e16800571f463e355d247c139b02baf1d8e0f7cf16be35ad549c738b927ab169d058ef470e362d254c146b038af2a8e1c7d0e6bf05ae249d438c627b816aa059bf48de37fd261c153b045af378e297d1b6",
+    "result": "appended",
+    "acked_samples": 1600
+   },
+   {
+    "op": "mark",
+    "kind": "cancelled",
+    "first_sample": 800,
+    "end_sample": 4000,
+    "result": "recorded",
+    "acked_samples": 4000
+   },
+   {
+    "op": "append",
+    "first_sample": 4000,
+    "pcm_hex": "03801c1935b24e4b67e4807d9916b2afcb48e4e1fd7a16142fad484661df7a789311acaac543dedcf775100f29a842415bda74738d0ca6a5bf3ed8d7f1700a0a23a33c3c55d56e6e8707a0a0b939d2d2eb6b04051d9e36374fd0686981029a9bb334cccde566feff1799303249cb62647bfd9496ad2fc6c8df61f8fa11942a2d43c65c5f75f88e91a72ac0c3d95cf2f50b8f24283dc1565a6ff3888ca125babed357ecf0058a1e2337bc505569ee82879b20b4b9cd52e6ebff84181e31b74a5063e97c82951baeb4c74de0e6f97f12192bb2444b5de4767d8f16a8afc148dae1f37a0c1425ad3e4657df70788911a2aabb43d4dced75060f1fa8384151da6a73830c9ca5b53eced7e770000a19a3323c4bd5646e7d0796a0af39c8d2e16bfa04139e2c3745d05e697702909ba934c2cddb66f4ff0d9926323fcb586471fd8a96a32fbcc8d561eefa0794202d39c6525f6bf884919d2ab6c3cf5ce8f5018f1a2833c14c5a65f37e8c9725b0bec957e2f0fb8914232dbc46555fee78879120aab9c352dcebf5840e1e27b7405059e972828b1ba4b4bd4dd6e6ef7f081921b23a4b53e46c7d85169eafb748d0e1e97a02141bad34464ddf66787f1198aab143cadce375fc0e15a82e4147da6073790c92a5ab3ec4d7dd70f6090fa3283c41d55a6e73078ca0a539bed2d76bf004099e22373bd054696d02869b9f34b8cdd166eaff03991c3235cb4e6467fd8096992fb2c8cb61e4fafd93162d2fc6485f61f87a91932aacc3c55cdef5f78e102829c1425a5bf3748c8d25a6bebf57d8f0f1890a2323bc3c5555ee6e878720a0b9b952d2ebeb84041e1db736504fe96882811b9ab4b34dcce6e57ffe1817b2304b49e4627d7b1694afad48c6e1df7af81311ad2a4643df5c7875118eaaa743c0dcd975f20e0ba824413dda56736f0c88a5a13ebad7d370ec0905a31e3c37d5506e690782a09b39b4d2cd6be604ff9d183731d04a6963027c9b9534aecdc766e0fff99812322bcb44645dfd76968f2fa8c8c161dafaf3930c2d25c63e5f57f87091892aa2c3bb5cd4f5ed8e06281fc1385a51f36a8c83259cbeb557cef0e789002319bc32554bee64877d2096b9af52c8ebe184fa1d13b72c5045e95e82771b90b4a94dc2e6db7ff4180db2264b3fe4587d71168aafa348bce1d57aee1307ad204639df52786b1184aa9d43b6dccf75e80e01a81a4133da4c73650c7ea5973eb0d7c970e209fba2143c2dd5466e5f0778a09139aad2c36bdc04f59d0e3727d040695902729b8b34a4cdbd66d6ffef98083221cb3a6453fd6c96852f9ec8b761d0fae993022d1bc6345f4df866917f2a98c3b15ccaf5e38efc2715c12e5a47f3608c792592beab57c4f0dd89f6220fbc285541ee5a8773208cb9a552beebd784f01d09b722503be954826d1b86b49f4db8e6d17fea1803b21c4b35e44e7d671680af9948b2e1cb7ae413fdac16462fdf487861117aaa9343acdcc575de0ef7a7104129da42735b0c74a58d3ea6d7bf70d809f1a20a3c23d53c6e55076ea08739a0d2b96bd204eb9d04371dd036694f02689b81349acdb366ccffe598fe3117cb306449fd62967b2f94c8ad61c6fadf93f82c11c62a5f43f85c91752a8ec3a75cc0f5d98ef2270bc1245a3df3568c6f2588bea157baf0d389ec2205bc1e5537ee5087692082b99b52b4ebcd84e61dffb6185031e94a82631b7cb4954daee6c77fe018f9b1124b2be4447d5d1676af8f48a8e1c17ada13f3ac0c4625df3e78571170aa8943a2dcbb75d40eeda706411fda3873510c6aa5833e9cd7b570ce09e7a2003c19d5326e4b0764a07d3996d2af6bc804e19dfa3613d02c6945025e9b773490cda966c2ffdb98f4310dcb26643ffd5896712f8ac8a361bcfad593ee2c07c6205f39f852916b2a84c39d5cb6f5cf8ee82701c11a5a33f34c8c65257ebe9757b0f0c989e222fbbb14552dee46875f2078b99152aaebc384dc1df5b60e5027e94082591b72b48b4da4e6bd7fd618efb1084b21e43a7d53166caf85489ee1b77ad013e9ac02461bdf34784d1166aa7f4398dcb175ca0ee3a7fc4015da2e73470c60a5793e92d7ab70c409dda2f63b0fd5286e41075aa073398cd2a56bbe04d79df03609d022693b02549b6d3486cd9f66b8ffd198ea3103cb1c6435fd4e96672f80c89961b2facb93e42cfdc5165f2ff84891612a7ac3935cacf5c58ede27f7c0105a29f3428c5b2574be8d57a6f0bf89d822f1bb0a5523ee3c8755206eb98752a0ebb984d21debb604501de936824f1b68b4814d9ae6b37fcc18e5b1fe4a17e4307d491662af7b4894e1ad7ac613dfacf84511df2a7843115caa75438edca775c00ed9a7f2400bda24733d0c56a56f3e88d7a170ba09d3a2ec3b05d51e6e370750a0693982d29b6bb404cd9de636ffcf186931024a9b63347ccd9566aeffc798e031f9ca12642bfd44965d2f76c88f61a8fac193da2cf3c50c5f25f83e91572a70c3895ca2f5bb8ed427edc0065a1ff3388c51256abe83579cf0b589ce22e7bb005519ee32874b2064b97d5296ebaf84c81de1b6fa4f13e92c82451b5eb4774d90e6a97fc218dbb1f44a0de4267d3f1658af71488ae1a37abc13d5acee4507df2078391152aa6b4384dc9d75b60ecfa7e84001da1a73330c4ca5653e7ed79770b009c9a2e23bfbd4146e2d0746a05f3978d2916baa04c39ddc36f5cf0e692702409b593472cd8b66a4ffbd98d631efca086421fd3a96532f6cc885619efab793d02ce9c5025f1bf834914d2a66c37f5c98f5b18eca27e3c0fc5915f32e8c472560be795792f0ab89c422ddbbf6540fee288741205ab973528ceba584be1dd7b6f04f09e922823b1b54b46d4d86e69f7fb818d1b1ea4a03e41c7d35164eaf674880e1997ab213cbace445fdde16782f1148aa61437adc9375ac0ec5a7de40f7d91073290c42a55b3e74d78d70a609bfa2d83bf1d40a6e23073ca055396ed2876ba004b99dd236ebcf04691d02369b4f3468cd81669affb398cc31e5cafe6317fd3096492f62c87b6194faad93c62cdfc5f85e11f82a91432a5cc3755c8ef5a78ec027d9c0f2590bf3248c3d2556be6f5788f0a189ba22d3bbec5405ee1e87372050b9695282eb9b84b41dcdb6e64fffe81882311b4ab4634d7ce6957fae18c7b1e04af9e3127d2b1644af5d4876e18f7aa813c1acda45f3de0c7825113eaa574370dc8975a20ebba7d440edd906731f0c38a5513e6ad783709c09b5a2ce3be7d4006e190732a04b3964d27d6b9604af9dc836e1cffa6813022c9b45345ecd776690ffa998c231dbcaf4630dfd26963f2f58c871618afaa393bc2cd5c5ee5e07f82091392a52c36b5c84f59d8eb627cfc0e85901f31a8c33254cbe65577ef09789b022c9bbe254fbed14872d2046b95f5278eb9184aa1dc3b6dc4ff5e80e82271b40b4594d72e68b7fa418bdb1d64aefe3087d21163aaf53486ce1857a9e13b7acd045e9de02781b1134aa4d4366dc7f75980eb1a7ca40e3d9fc72150c2ea5473e60d779709209aba2c43bddd4f66d0f0728a041395ad2736b8c04a59dbe36d7cff0680902229b3b3454cd6d6686ff9f98b831d1caea6303fd1c96352f4ec8676180fa9993b22ccbc5e45efdf716912f2a48c3615c7af5938eac27c5c0de59f7f2108c292542be5b5774f08d89a622bfbbd854f1ed0a8723203cb955526eeb8784a01db9b6d24febe804821d1b36b44f4d68e6817f9a18b3b1cc4ae5e3fe7c171630af494862e17b7a9413adacc645dfdef87711112aaa43435cdc75758e0ea7a7c040d9d9f2720b0c24a53d3e56d76f708809a1a2ba3bd3d4ec6d05071ea0373950d2696b82049b9db436cdcfe668ff01189b31344acd63667cff9598ae31c7cae063f9fc12962b2f44c85d6176fa8f93a82cc1c5da5ef3f70c91252a3ec3575c70f5898ea227bbc0d459edf2068c1f2538be51576af083899c22b5bbce54e7ed0087192032b94b5264eb7d84961dafb6c84fe1e8fa81131b2cb4454d5ee6777f9018a9b1c24adbe3f47c0d1626af3f4858e1717a8a13a3acbc45d5deee77071120aa394352dc6b75840e9da7b640cfd9e872010c1aa5333e4cd765707e0997a2b03bc9d4e26dfb0614a02d3946d25f6b7804919daa36c3cfdc68f5010e9b273440cd596672ff8b98a431bdcad663effc0896212f3ac853616cfa85939e2cb7c5d05ee9f702911b2a34c34d5c66f57f8e9827b1c0ca59e3f2fc8b15252ebe475760f079899222abbbc454ddedf6860f2028b941525aeb73848c1da5b6be4fd7e8f081091b22b43b4d54e66d7f86189fb1b84ad1e3ea7c03161caf35484ee1677a801399acb245cbdee477fd1016aa2f4348dc61757a0e93a7ac40c5d9de72f70b10a5293e42d75b7074098da2a63bbfd4d86df1060aa023393cd2556b6e04879da036b9cfd268eb01049b1d3436cd4f6668ff81989a31b3cacc63e5fcfe95172f30c8496162fa7b93942cadc5c65edff7f890112a2ac3",
+    "result": "appended",
+    "acked_samples": 5600
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 5600,
+    "sha256": "86f0fa29efca41a48a485de1d37ec0110d217abdd7072f78acfef057b0c75441",
+    "outcome": "accepted",
+    "reason": null,
+    "pcm_hex": "0080ef9edebdcddcbcfbab1a9a3989587877679656b545d434f3231212310150f06edf8dceacbdcbacea9b098a2879476866578546a435c324e213010220f13ee05dcf7cbe9badba9cd98bf87a17693658554774369325b214d103f0f20ee12dd04cbf6bae8a9da98cc87be76a06592548443763268215a104c0f3dee2fdd11cc03baf5a9e798d987cb76bd65af549143833275216710590f4aee3cdd2ecc10bb02a9f498e687d876ca65bc54ae43903282217410660f57ee49dd3bcc2dbb1faa0198f387e576d765c954bb43ad329f218110730f64ee56dd48cc3abb2caa1e990087f276e465d654c843ba32ac219e10800f71ee63dd55cc47bb39aa2b991d880f76f165e354d543c732b921ab109d0f8eee70dd62cc54bb46aa38992a881c770e65f054e243d432c621b810aa0f9bee8ddd7fcc61bb53aa4599378829771b660d54ff43e132d321c510b70fa8ee9add8ccc7ebb60aa52994488367728661a550c43fe32e021d210c40fb5eea7dd99cc8bbb7daa6f99518843773566275519440b32fd21ef10d10fc2eeb4dda6cc98bb8aaa7c996e88507742663455264418330a21fc10ee0fdfeec1ddb3cca5bb97aa89997b886d775f6641553344253317220910fb0feceededdc0ccb2bba4aa969988887a776c665e554044323324221611080ff9eeebddddcccfbbb1aaa3999588877779666b555d444f3331222311150006fef8ddeaccdcbbceaab099a2889477866678556a445c334e223011220013ff05ddf7cce9bbdbaacd99bf88a17793668555774469335b224d113f0020ff12de04ccf6bbe8aada99cc88be77a06692558444763368225a114c003dff2fde11cd03bbf5aae799d988cb77bd66af55914483337522671159004aff3cde2ecd10bc02aaf499e688d877ca66bc55ae44903382227411660057ff49de3bcd2dbc1fab0199f388e577d766c955bb44ad339f228111730064ff56de48cd3abc2cab1e9a0088f277e466d655c844ba33ac229e11800071ff63de55cd47bc39ab2b9a1d890f77f166e355d544c733b922ab119d008eff70de62cd54bc46ab389a2a891c780e66f055e244d433c622b811aa009bff8dde7fcd61bc53ab459a378929781b670d55ff44e133d322c511b700a8ff9ade8ccd7ebc60ab529a4489367828671a560c44fe33e022d211c400b5ffa7de99cd8bbc7dab6f9a518943783567275619450b33fd22ef11d100c2ffb4dea6cd98bc8aab7c9a6e89507842673456264518340a22fc11ee00dfffc1deb3cda5bc97ab899a7b896d785f6741563345253417230911fb00ecffdedec0cdb2bca4ab969a88897a786c675e5640453234242316120800f9ffebdeddcdcfbcb1aba39a9589877879676b565d454f3431232312150106fff8deeacddcbcceabb09aa2899478866778566a455c344e233012220113f005eef7cde9bcdbabcd9abf89a17893678556774569345b234d123f0120f012ef04cdf6bce8abda9acc89be78a06792568445763468235a124c013df02fef11ce03bcf5abe79ad989cb78bd67af56914583347523671259014af03cef2ece10bd02abf49ae689d878ca67bc56ae45903482237412660157f049ef3bce2dbd1fac019af389e578d767c956bb45ad349f238112730164f056ef48ce3abd2cac1e9b0089f278e467d656c845ba34ac239e12800171f063ef55ce47bd39ac2b9b1d8a0f78f167e356d545c734b923ab129d018ef070ef62ce54bd46ac389b2a8a1c790e67f056e245d434c623b812aa019bf08def7fce61bd53ac459b378a29791b680d56ff45e134d323c512b701a8f09aef8cce7ebd60ac529b448a367928681a570c45fe34e023d212c401b5f0a7ef99ce8bbd7dac6f9b518a43793568275719460b34fd23ef12d101c2f0b4efa6ce98bd8aac7c9b6e8a507942683457264618350a23fc12ee01dff0c1efb3cea5bd97ac899b7b8a6d795f6841573346253517240912fb01ecf0deefc0ceb2bda4ac969b888a7a796c685e5740463235242416130801f9f0ebefddcecfbdb1aca39b958a877979686b575d464f3531242313150206f0f8efeacedcbdceacb09ba28a9479866878576a465c354e243013220213f105eff7cee9bddbaccd9bbf8aa17993688557774669355b244d133f0220f112e004def6bde8acda9bcc8abe79a06892578446763568245a134c023df12fe011df03bdf5ace79bd98acb79bd68af57914683357524671359024af13ce02edf10b03801c1935b24e4b67e4807d9916b2afcb48e4e1fd7a16142fad484661df7a789311acaac543dedcf775100f29a842415bda74738d0ca6a5bf3ed8d7f1700a0a23a33c3c55d56e6e8707a0a0b939d2d2eb6b04051d9e36374fd0686981029a9bb334cccde566feff1799303249cb62647bfd9496ad2fc6c8df61f8fa11942a2d43c65c5f75f88e91a72ac0c3d95cf2f50b8f24283dc1565a6ff3888ca125babed357ecf0058a1e2337bc505569ee82879b20b4b9cd52e6ebff84181e31b74a5063e97c82951baeb4c74de0e6f97f12192bb2444b5de4767d8f16a8afc148dae1f37a0c1425ad3e4657df70788911a2aabb43d4dced75060f1fa8384151da6a73830c9ca5b53eced7e770000a19a3323c4bd5646e7d0796a0af39c8d2e16bfa04139e2c3745d05e697702909ba934c2cddb66f4ff0d9926323fcb586471fd8a96a32fbcc8d561eefa0794202d39c6525f6bf884919d2ab6c3cf5ce8f5018f1a2833c14c5a65f37e8c9725b0bec957e2f0fb8914232dbc46555fee78879120aab9c352dcebf5840e1e27b7405059e972828b1ba4b4bd4dd6e6ef7f081921b23a4b53e46c7d85169eafb748d0e1e97a02141bad34464ddf66787f1198aab143cadce375fc0e15a82e4147da6073790c92a5ab3ec4d7dd70f6090fa3283c41d55a6e73078ca0a539bed2d76bf004099e22373bd054696d02869b9f34b8cdd166eaff03991c3235cb4e6467fd8096992fb2c8cb61e4fafd93162d2fc6485f61f87a91932aacc3c55cdef5f78e102829c1425a5bf3748c8d25a6bebf57d8f0f1890a2323bc3c5555ee6e878720a0b9b952d2ebeb84041e1db736504fe96882811b9ab4b34dcce6e57ffe1817b2304b49e4627d7b1694afad48c6e1df7af81311ad2a4643df5c7875118eaaa743c0dcd975f20e0ba824413dda56736f0c88a5a13ebad7d370ec0905a31e3c37d5506e690782a09b39b4d2cd6be604ff9d183731d04a6963027c9b9534aecdc766e0fff99812322bcb44645dfd76968f2fa8c8c161dafaf3930c2d25c63e5f57f87091892aa2c3bb5cd4f5ed8e06281fc1385a51f36a8c83259cbeb557cef0e789002319bc32554bee64877d2096b9af52c8ebe184fa1d13b72c5045e95e82771b90b4a94dc2e6db7ff4180db2264b3fe4587d71168aafa348bce1d57aee1307ad204639df52786b1184aa9d43b6dccf75e80e01a81a4133da4c73650c7ea5973eb0d7c970e209fba2143c2dd5466e5f0778a09139aad2c36bdc04f59d0e3727d040695902729b8b34a4cdbd66d6ffef98083221cb3a6453fd6c96852f9ec8b761d0fae993022d1bc6345f4df866917f2a98c3b15ccaf5e38efc2715c12e5a47f3608c792592beab57c4f0dd89f6220fbc285541ee5a8773208cb9a552beebd784f01d09b722503be954826d1b86b49f4db8e6d17fea1803b21c4b35e44e7d671680af9948b2e1cb7ae413fdac16462fdf487861117aaa9343acdcc575de0ef7a7104129da42735b0c74a58d3ea6d7bf70d809f1a20a3c23d53c6e55076ea08739a0d2b96bd204eb9d04371dd036694f02689b81349acdb366ccffe598fe3117cb306449fd62967b2f94c8ad61c6fadf93f82c11c62a5f43f85c91752a8ec3a75cc0f5d98ef2270bc1245a3df3568c6f2588bea157baf0d389ec2205bc1e5537ee5087692082b99b52b4ebcd84e61dffb6185031e94a82631b7cb4954daee6c77fe018f9b1124b2be4447d5d1676af8f48a8e1c17ada13f3ac0c4625df3e78571170aa8943a2dcbb75d40eeda706411fda3873510c6aa5833e9cd7b570ce09e7a2003c19d5326e4b0764a07d3996d2af6bc804e19dfa3613d02c6945025e9b773490cda966c2ffdb98f4310dcb26643ffd5896712f8ac8a361bcfad593ee2c07c6205f39f852916b2a84c39d5cb6f5cf8ee82701c11a5a33f34c8c65257ebe9757b0f0c989e222fbbb14552dee46875f2078b99152aaebc384dc1df5b60e5027e94082591b72b48b4da4e6bd7fd618efb1084b21e43a7d53166caf85489ee1b77ad013e9ac02461bdf34784d1166aa7f4398dcb175ca0ee3a7fc4015da2e73470c60a5793e92d7ab70c409dda2f63b0fd5286e41075aa073398cd2a56bbe04d79df03609d022693b02549b6d3486cd9f66b8ffd198ea3103cb1c6435fd4e96672f80c89961b2facb93e42cfdc5165f2ff84891612a7ac3935cacf5c58ede27f7c0105a29f3428c5b2574be8d57a6f0bf89d822f1bb0a5523ee3c8755206eb98752a0ebb984d21debb604501de936824f1b68b4814d9ae6b37fcc18e5b1fe4a17e4307d491662af7b4894e1ad7ac613dfacf84511df2a7843115caa75438edca775c00ed9a7f2400bda24733d0c56a56f3e88d7a170ba09d3a2ec3b05d51e6e370750a0693982d29b6bb404cd9de636ffcf186931024a9b63347ccd9566aeffc798e031f9ca12642bfd44965d2f76c88f61a8fac193da2cf3c50c5f25f83e91572a70c3895ca2f5bb8ed427edc0065a1ff3388c51256abe83579cf0b589ce22e7bb005519ee32874b2064b97d5296ebaf84c81de1b6fa4f13e92c82451b5eb4774d90e6a97fc218dbb1f44a0de4267d3f1658af71488ae1a37abc13d5acee4507df2078391152aa6b4384dc9d75b60ecfa7e84001da1a73330c4ca5653e7ed79770b009c9a2e23bfbd4146e2d0746a05f3978d2916baa04c39ddc36f5cf0e692702409b593472cd8b66a4ffbd98d631efca086421fd3a96532f6cc885619efab793d02ce9c5025f1bf834914d2a66c37f5c98f5b18eca27e3c0fc5915f32e8c472560be795792f0ab89c422ddbbf6540fee288741205ab973528ceba584be1dd7b6f04f09e922823b1b54b46d4d86e69f7fb818d1b1ea4a03e41c7d35164eaf674880e1997ab213cbace445fdde16782f1148aa61437adc9375ac0ec5a7de40f7d91073290c42a55b3e74d78d70a609bfa2d83bf1d40a6e23073ca055396ed2876ba004b99dd236ebcf04691d02369b4f3468cd81669affb398cc31e5cafe6317fd3096492f62c87b6194faad93c62cdfc5f85e11f82a91432a5cc3755c8ef5a78ec027d9c0f2590bf3248c3d2556be6f5788f0a189ba22d3bbec5405ee1e87372050b9695282eb9b84b41dcdb6e64fffe81882311b4ab4634d7ce6957fae18c7b1e04af9e3127d2b1644af5d4876e18f7aa813c1acda45f3de0c7825113eaa574370dc8975a20ebba7d440edd906731f0c38a5513e6ad783709c09b5a2ce3be7d4006e190732a04b3964d27d6b9604af9dc836e1cffa6813022c9b45345ecd776690ffa998c231dbcaf4630dfd26963f2f58c871618afaa393bc2cd5c5ee5e07f82091392a52c36b5c84f59d8eb627cfc0e85901f31a8c33254cbe65577ef09789b022c9bbe254fbed14872d2046b95f5278eb9184aa1dc3b6dc4ff5e80e82271b40b4594d72e68b7fa418bdb1d64aefe3087d21163aaf53486ce1857a9e13b7acd045e9de02781b1134aa4d4366dc7f75980eb1a7ca40e3d9fc72150c2ea5473e60d779709209aba2c43bddd4f66d0f0728a041395ad2736b8c04a59dbe36d7cff0680902229b3b3454cd6d6686ff9f98b831d1caea6303fd1c96352f4ec8676180fa9993b22ccbc5e45efdf716912f2a48c3615c7af5938eac27c5c0de59f7f2108c292542be5b5774f08d89a622bfbbd854f1ed0a8723203cb955526eeb8784a01db9b6d24febe804821d1b36b44f4d68e6817f9a18b3b1cc4ae5e3fe7c171630af494862e17b7a9413adacc645dfdef87711112aaa43435cdc75758e0ea7a7c040d9d9f2720b0c24a53d3e56d76f708809a1a2ba3bd3d4ec6d05071ea0373950d2696b82049b9db436cdcfe668ff01189b31344acd63667cff9598ae31c7cae063f9fc12962b2f44c85d6176fa8f93a82cc1c5da5ef3f70c91252a3ec3575c70f5898ea227bbc0d459edf2068c1f2538be51576af083899c22b5bbce54e7ed0087192032b94b5264eb7d84961dafb6c84fe1e8fa81131b2cb4454d5ee6777f9018a9b1c24adbe3f47c0d1626af3f4858e1717a8a13a3acbc45d5deee77071120aa394352dc6b75840e9da7b640cfd9e872010c1aa5333e4cd765707e0997a2b03bc9d4e26dfb0614a02d3946d25f6b7804919daa36c3cfdc68f5010e9b273440cd596672ff8b98a431bdcad663effc0896212f3ac853616cfa85939e2cb7c5d05ee9f702911b2a34c34d5c66f57f8e9827b1c0ca59e3f2fc8b15252ebe475760f079899222abbbc454ddedf6860f2028b941525aeb73848c1da5b6be4fd7e8f081091b22b43b4d54e66d7f86189fb1b84ad1e3ea7c03161caf35484ee1677a801399acb245cbdee477fd1016aa2f4348dc61757a0e93a7ac40c5d9de72f70b10a5293e42d75b7074098da2a63bbfd4d86df1060aa023393cd2556b6e04879da036b9cfd268eb01049b1d3436cd4f6668ff81989a31b3cacc63e5fcfe95172f30c8496162fa7b93942cadc5c65edff7f890112a2ac3",
+    "samples": 2400,
+    "marks": [
+     [
+      "cancelled",
+      800,
+      4000
+     ]
+    ],
+    "captures": [
+     [
+      0,
+      null,
+      {
+       "kind": "mstp",
+       "settings": {
+        "echoCancellation": true,
+        "noiseSuppression": true,
+        "autoGainControl": null,
+        "sampleRate": 48000,
+        "channelCount": 1
+       },
+       "browser": {
+        "family": "chrome-android",
+        "version": "131.0.6778.135"
+       },
+       "resampler": {
+        "id": "capture-v61-sinc16",
+        "version": "1"
+       },
+       "build": "therapy-shell-v82"
+      }
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "cancel_ending_at_the_frontier_is_a_boundary",
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0080ef9edebdcddcbcfbab1a9a3989587877679656b545d434f3231212310150f06edf8dceacbdcbacea9b098a2879476866578546a435c324e213010220f13ee05dcf7cbe9badba9cd98bf87a17693658554774369325b214d103f0f20ee12dd04cbf6bae8a9da98cc87be76a06592548443763268215a104c0f3dee2fdd11cc03baf5a9e798d987cb76bd65af549143833275216710590f4aee3cdd2ecc10bb02a9f498e687d876ca65bc54ae43903282217410660f57ee49dd3bcc2dbb1faa0198f387e576d765c954bb43ad329f218110730f64ee56dd48cc3abb2caa1e990087f276e465d654c843ba32ac219e10800f71ee63dd55cc47bb39aa2b991d880f76f165e354d543c732b921ab109d0f8eee70dd62cc54bb46aa38992a881c770e65f054e243d432c621b810aa0f9bee8ddd7fcc61bb53aa4599378829771b660d54ff43e132d321c510b70fa8ee9add8ccc7ebb60aa52994488367728661a550c43fe32e021d210c40fb5eea7dd99cc8bbb7daa6f99518843773566275519440b32fd21ef10d10fc2eeb4dda6cc98bb8aaa7c996e88507742663455264418330a21fc10ee0fdfeec1ddb3cca5bb97aa89997b886d775f6641553344253317220910fb0feceededdc0ccb2bba4aa969988887a776c665e554044323324221611080ff9eeebddddcccfbbb1aaa3999588877779666b555d444f3331222311150006fef8ddeaccdcbbceaab099a2889477866678556a445c334e223011220013ff05ddf7cce9bbdbaacd99bf88a17793668555774469335b224d113f0020ff12de04ccf6bbe8aada99cc88be77a06692558444763368225a114c003dff2fde11cd03bbf5aae799d988cb77bd66af55914483337522671159004aff3cde2ecd10bc02aaf499e688d877ca66bc55ae44903382227411660057ff49de3bcd2dbc1fab0199f388e577d766c955bb44ad339f228111730064ff56de48cd3abc2cab1e9a0088f277e466d655c844ba33ac229e11800071ff63de55cd47bc39ab2b9a1d890f77f166e355d544c733b922ab119d008eff70de62cd54bc46ab389a2a891c780e66f055e244d433c622b811aa009bff8dde7fcd61bc53ab459a378929781b670d55ff44e133d322c511b700a8ff9ade8ccd7ebc60ab529a4489367828671a560c44fe33e022d211c400b5ffa7de99cd8bbc7dab6f9a518943783567275619450b33fd22ef11d100c2ffb4dea6cd98bc8aab7c9a6e89507842673456264518340a22fc11ee00dfffc1deb3cda5bc97ab899a7b896d785f6741563345253417230911fb00ecffdedec0cdb2bca4ab969a88897a786c675e5640453234242316120800f9ffebdeddcdcfbcb1aba39a9589877879676b565d454f3431232312150106fff8deeacddcbcceabb09aa2899478866778566a455c344e233012220113f005eef7cde9bcdbabcd9abf89a17893678556774569345b234d123f0120f012ef04cdf6bce8abda9acc89be78a06792568445763468235a124c013df02fef11ce03bcf5abe79ad989cb78bd67af56914583347523671259014af03cef2ece10bd02abf49ae689d878ca67bc56ae45903482237412660157f049ef3bce2dbd1fac019af389e578d767c956bb45ad349f238112730164f056ef48ce3abd2cac1e9b0089f278e467d656c845ba34ac239e12800171f063ef55ce47bd39ac2b9b1d8a0f78f167e356d545c734b923ab129d018ef070ef62ce54bd46ac389b2a8a1c790e67f056e245d434c623b812aa019bf08def7fce61bd53ac459b378a29791b680d56ff45e134d323c512b701a8f09aef8cce7ebd60ac529b448a367928681a570c45fe34e023d212c401b5f0a7ef99ce8bbd7dac6f9b518a43793568275719460b34fd23ef12d101c2f0b4efa6ce98bd8aac7c9b6e8a507942683457264618350a23fc12ee01dff0c1efb3cea5bd97ac899b7b8a6d795f6841573346253517240912fb01ecf0deefc0ceb2bda4ac969b888a7a796c685e5740463235242416130801f9f0ebefddcecfbdb1aca39b958a877979686b575d464f3531242313150206f0f8efeacedcbdceacb09ba28a9479866878576a465c354e243013220213f105eff7cee9bddbaccd9bbf8aa17993688557774669355b244d133f0220f112e004def6bde8acda9bcc8abe79a06892578446763568245a134c023df12fe011df03bdf5ace79bd98acb79bd68af57914683357524671359024af13ce02edf10be02acf49be68ad879ca68bc57ae46903582247413660257f149e03bdf2dbe1fad019bf38ae579d768c957bb46ad359f248113730264f156e048df3abe2cad1e9c008af279e468d657c846ba35ac249e13800271f163e055df47be39ad2b9c1d8b0f79f168e357d546c735b924ab139d028ef170e062df54be46ad389c2a8b1c7a0e68f057e246d435c624b813aa029bf18de07fdf61be53ad459c378b297a1b690d57ff46e135d324c513b702a8f19ae08cdf7ebe60ad529c448b367a28691a580c46fe35e024d213c402b5f1a7e099df8bbe7dad6f9c518b437a3569275819470b35fd24ef13d102c2f1b4e0a6df98be8aad7c9c6e8b507a42693458264718360a24fc13ee02dff1c1e0b3dfa5be97ad899c7b8b6d7a5f6941583347253617250913fb02ecf1dee0c0dfb2bea4ad969c888b7a7a6c695e5840473236242516140802f9f1ebe0dddfcfbeb1ada39c958b877a79696b585d474f3631252314150306f1f8e0eadfdcbeceadb09ca28b947a866978586a475c364e253014220313f205e0f7dfe9bedbadcd9cbf8ba17a93698558774769365b254d143f0320f212e104dff6bee8adda9ccc8bbe7aa06992588447763668255a144c033df22fe111d003cef5ade79cd98bcb7abd69af58914783367525671459034af23ce12ed010cf02adf49ce68bd87aca69bc58ae47903682257414660357f249e13bd02dcf1fae019cf38be57ad769c958bb47ad369f258114730364f256e148d03acf2cae1e9d008bf27ae469d658c847ba36ac259e14800371f263e155d047cf39ae2b9d1d8c0f7af169e358d547c736b925ab149d038ef270e162d054cf46ae389d2a8c1c7b0e69f058e247d436c625b814aa039bf28de17fd061cf53ae459d378c297b1b6a0d58ff47e136d325c514b703a8f29ae18cd07ecf60ae529d448c367b286a1a590c47fe36e025d214c403b5f2a7e199d08bcf7dae6f9d518c437b356a275919480b36fd25ef14d103c2f2b4e1a6d098cf8aae7c9d6e8c507b426a3459264818370a25fc14ee03dff2c1e1b3d0a5cf97ae899d7b8c6d7b5f6a41593348253717260914fb03ecf2dee1c0d0b2cfa4ae969d888c7a7b6c6a5e5940483237242616150803f9f2ebe1ddd0cfcfb1aea39d958c877b796a6b595d484f3731262315150406f2f8e1ead0dccfceaeb09da28c947b866a78596a485c374e263015220413f305e1f7d0e9cfdbaecd9dbf8ca17b936a8559774869375b264d153f0420f312e204d0f6cfe8aeda9dcc8cbe7ba06a92598448763768265a154c043df32fe211d103cff5aee79dd98ccb7bbd6aaf59914883377526671559044af33ce22ed110c002bef49de68cd87bca6abc59ae48903782267415660457f349e23bd12dc01fbf019df38ce57bd76ac959bb48ad379f268115730464f356e248d13ac02cbf1e9e008cf27be46ad659c848ba37ac269e15800471f363e255d147c039bf2b9e1d8d0f7bf16ae359d548c737b926ab159d048ef370e262d154c046bf389e2a8d1c7c0e6af059e248d437c626b815aa049bf38de27fd161c053bf459e378d297c1b6b0d59ff48e137d326c515b704a8f39ae28cd17ec060bf529e448d367c286b1a5a0c48fe37e026d215c404b5f3a7e299d18bc07dbf6f9e518d437c356b275a19490b37fd26ef15d104c2f3b4e2a6d198c08abf7c9e6e8d507c426b345a264918380a26fc15ee04dff3c1e2b3d1a5c097bf899e7b8d6d7c5f6b415a3349253817270915fb04ecf3dee2c0d1b2c0a4bf969e888d7a7c6c6b5e5a40493238242716160804f9f3ebe2ddd1cfc0b1bfa39e958d877c796b6b5a5d494f3831272316150506f3f8e2ead1dcc0cebfb09ea28d947c866b785a6a495c384e273016220513f405e2f7d1e9c0dbbfcd9ebf8da17c936b855a774969385b274d163f0520f412e304d1f6c0e8bfda9ecc8dbe7ca06b925a8449763868275a164c053df42fe311d203c0f5bfe79ed98dcb7cbd6baf5a914983387527671659054af43ce32ed210c102bff49ee68dd87cca6bbc5aae49903882277416660557f449e33bd22dc11fb001aef38de57cd76bc95abb49ad389f278116730564f456e348d23ac12cb01eaf008df27ce46bd65ac849ba38ac279e16800571f463e355d247c139b02baf1d8e0f7cf16be35ad549c738b927ab169d058ef470e362d254c146b038af2a8e1c7d0e6bf05ae249d438c627b816aa059bf48de37fd261c153b045af378e297d1b6",
+    "result": "appended",
+    "acked_samples": 1600
+   },
+   {
+    "op": "append",
+    "first_sample": 1600,
+    "pcm_hex": "03801c1935b24e4b67e4807d9916b2afcb48e4e1fd7a16142fad484661df7a789311acaac543dedcf775100f29a842415bda74738d0ca6a5bf3ed8d7f1700a0a23a33c3c55d56e6e8707a0a0b939d2d2eb6b04051d9e36374fd0686981029a9bb334cccde566feff1799303249cb62647bfd9496ad2fc6c8df61f8fa11942a2d43c65c5f75f88e91a72ac0c3d95cf2f50b8f24283dc1565a6ff3888ca125babed357ecf0058a1e2337bc505569ee82879b20b4b9cd52e6ebff84181e31b74a5063e97c82951baeb4c74de0e6f97f12192bb2444b5de4767d8f16a8afc148dae1f37a0c1425ad3e4657df70788911a2aabb43d4dced75060f1fa8384151da6a73830c9ca5b53eced7e770000a19a3323c4bd5646e7d0796a0af39c8d2e16bfa04139e2c3745d05e697702909ba934c2cddb66f4ff0d9926323fcb586471fd8a96a32fbcc8d561eefa0794202d39c6525f6bf884919d2ab6c3cf5ce8f5018f1a2833c14c5a65f37e8c9725b0bec957e2f0fb8914232dbc46555fee78879120aab9c352dcebf5840e1e27b7405059e972828b1ba4b4bd4dd6e6ef7f081921b23a4b53e46c7d85169eafb748d0e1e97a02141bad34464ddf66787f1198aab143cadce375fc0e15a82e4147da6073790c92a5ab3ec4d7dd70f6090fa3283c41d55a6e73078ca0a539bed2d76bf004099e22373bd054696d02869b9f34b8cdd166eaff03991c3235cb4e6467fd8096992fb2c8cb61e4fafd93162d2fc6485f61f87a91932aacc3c55cdef5f78e102829c1425a5bf3748c8d25a6bebf57d8f0f1890a2323bc3c5555ee6e878720a0b9b952d2ebeb84041e1db736504fe96882811b9ab4b34dcce6e57ffe1817b2304b49e4627d7b1694afad48c6e1df7af81311ad2a4643df5c7875118eaaa743c0dcd975f20e0ba824413dda56736f0c88a5a13ebad7d370ec0905a31e3c37d5506e690782a09b39b4d2cd6be604ff9d183731d04a6963027c9b9534aecdc766e0fff99812322bcb44645dfd76968f2fa8c8c161dafaf3930c2d25c63e5f57f87091892aa2c3bb5cd4f5ed8e06281fc1385a51f36a8c83259cbeb557cef0e789002319bc32554bee64877d2096b9af52c8ebe184fa1d",
+    "result": "appended",
+    "acked_samples": 2000
+   },
+   {
+    "op": "mark",
+    "kind": "cancelled",
+    "first_sample": 1800,
+    "end_sample": 2000,
+    "result": "recorded",
+    "acked_samples": 2000
+   },
+   {
+    "op": "append",
+    "first_sample": 2000,
+    "pcm_hex": "0080ef9edebdcddcbcfbab1a9a3989587877679656b545d434f3231212310150f06edf8dceacbdcbacea9b098a2879476866578546a435c324e213010220f13ee05dcf7cbe9badba9cd98bf87a17693658554774369325b214d103f0f20ee12dd04cbf6bae8a9da98cc87be76a06592548443763268215a104c0f3dee2fdd11cc03baf5a9e798d987cb76bd65af549143833275216710590f4aee3cdd2ecc10bb02a9f498e687d876ca65bc54ae43903282217410660f57ee49dd3bcc2dbb1faa0198f387e576d765c954bb43ad329f218110730f64ee56dd48cc3abb2caa1e990087f276e465d654c843ba32ac219e10800f71ee63dd55cc47bb39aa2b991d880f76f165e354d543c732b921ab109d0f8eee70dd62cc54bb46aa38992a881c770e65f054e243d432c621b810aa0f9bee8ddd7fcc61bb53aa4599378829771b660d54ff43e132d321c510b70fa8ee9add8ccc7ebb60aa52994488367728661a550c43fe32e021d210c40fb5eea7dd99cc8bbb7daa6f99518843773566275519440b32fd21ef10d10fc2eeb4dda6cc98bb8aaa7c996e88507742663455264418330a21fc10ee0fdfeec1ddb3cca5bb97aa89997b886d775f6641553344253317220910fb0feceededdc0ccb2bba4aa969988887a776c665e554044323324221611080ff9eeebddddcccfbbb1aaa3999588877779666b555d444f3331222311150006fef8ddeaccdcbbceaab099a2889477866678556a445c334e223011220013ff05ddf7cce9bbdbaacd99bf88a17793668555774469335b224d113f0020ff12de04ccf6bbe8aada99cc88be77a06692558444763368225a114c003dff2fde11cd03bbf5aae799d988cb77bd66af55914483337522671159004aff3cde2ecd10bc02aaf499e688d877ca66bc55ae44903382227411660057ff49de3bcd2dbc1fab0199f388e577d766c955bb44ad339f228111730064ff56de48cd3abc2cab1e9a0088f277e466d655c844ba33ac229e11800071ff63de55cd47bc39ab2b9a1d890f77f166e355d544c733b922ab119d008eff70de62cd54bc46ab389a2a891c780e66f055e244d433c622b811aa009bff8dde7fcd61bc53ab459a378929781b670d55ff44e133d322c511b700a8ff9ade8ccd7ebc60ab529a4489367828671a560c44fe33e022d211c400b5ffa7de99cd8bbc7dab6f9a518943783567275619450b33fd22ef11d100c2ffb4dea6cd98bc8aab7c9a6e89507842673456264518340a22fc11ee00dfffc1deb3cda5bc97ab899a7b896d785f6741563345253417230911fb00ecffdedec0cdb2bca4ab969a88897a786c675e5640453234242316120800f9ffebdeddcdcfbcb1aba39a9589877879676b565d454f3431232312150106fff8deeacddcbcceabb09aa2899478866778566a455c344e233012220113f005eef7cde9bcdbabcd9abf89a17893678556774569345b234d123f0120f012ef04cdf6bce8abda9acc89be78a06792568445763468235a124c013df02fef11ce03bcf5abe79ad989cb78bd67af56914583347523671259014af03cef2ece10bd02abf49ae689d878ca67bc56ae45903482237412660157f049ef3bce2dbd1fac019af389e578d767c956bb45ad349f238112730164f056ef48ce3abd2cac1e9b0089f278e467d656c845ba34ac239e12800171f063ef55ce47bd39ac2b9b1d8a0f78f167e356d545c734b923ab129d018ef070ef62ce54bd46ac389b2a8a1c790e67f056e245d434c623b812aa019bf08def7fce61bd53ac459b378a29791b680d56ff45e134d323c512b701a8f09aef8cce7ebd60ac529b448a367928681a570c45fe34e023d212c401b5f0a7ef99ce8bbd7dac6f9b518a43793568275719460b34fd23ef12d101c2f0b4efa6ce98bd8aac7c9b6e8a507942683457264618350a23fc12ee01dff0c1efb3cea5bd97ac899b7b8a6d795f6841573346253517240912fb01ecf0deefc0ceb2bda4ac969b888a7a796c685e5740463235242416130801f9f0ebefddcecfbdb1aca39b958a877979686b575d464f3531242313150206f0f8efeacedcbdceacb09ba28a9479866878576a465c354e243013220213f105eff7cee9bddbaccd9bbf8aa17993688557774669355b244d133f0220f112e004def6bde8acda9bcc8abe79a06892578446763568245a134c023df12fe011df03bdf5ace79bd98acb79bd68af57914683357524671359024af13ce02edf10be02acf49be68ad879ca68bc57ae46903582247413660257f149e03bdf2dbe1fad019bf38ae579d768c957bb46ad359f248113730264f156e048df3abe2cad1e9c008af279e468d657c846ba35ac249e13800271f163e055df47be39ad2b9c1d8b0f79f168e357d546c735b924ab139d028ef170e062df54be46ad389c2a8b1c7a0e68f057e246d435c624b813aa029bf18de07fdf61be53ad459c378b297a1b690d57ff46e135d324c513b702a8f19ae08cdf7ebe60ad529c448b367a28691a580c46fe35e024d213c402b5f1a7e099df8bbe7dad6f9c518b437a3569275819470b35fd24ef13d102c2f1b4e0a6df98be8aad7c9c6e8b507a42693458264718360a24fc13ee02dff1c1e0b3dfa5be97ad899c7b8b6d7a5f6941583347253617250913fb02ecf1dee0c0dfb2bea4ad969c888b7a7a6c695e5840473236242516140802f9f1ebe0dddfcfbeb1ada39c958b877a79696b585d474f3631252314150306f1f8e0eadfdcbeceadb09ca28b947a866978586a475c364e253014220313f205e0f7dfe9bedbadcd9cbf8ba17a93698558774769365b254d143f0320f212e104dff6bee8adda9ccc8bbe7aa06992588447763668255a144c033df22fe111d003cef5ade79cd98bcb7abd69af58914783367525671459034af23ce12ed010cf02adf49ce68bd87aca69bc58ae47903682257414660357f249e13bd02dcf1fae019cf38be57ad769c958bb47ad369f258114730364f256e148d03acf2cae1e9d008bf27ae469d658c847ba36ac259e14800371f263e155d047cf39ae2b9d1d8c0f7af169e358d547c736b925ab149d038ef270e162d054cf46ae389d2a8c1c7b0e69f058e247d436c625b814aa039bf28de17fd061cf53ae459d378c297b1b6a0d58ff47e136d325c514b703a8f29ae18cd07ecf60ae529d448c367b286a1a590c47fe36e025d214c403b5f2a7e199d08bcf7dae6f9d518c437b356a275919480b36fd25ef14d103c2f2b4e1a6d098cf8aae7c9d6e8c507b426a3459264818370a25fc14ee03dff2c1e1b3d0a5cf97ae899d7b8c6d7b5f6a41593348253717260914fb03ecf2dee1c0d0b2cfa4ae969d888c7a7b6c6a5e5940483237242616150803f9f2ebe1ddd0cfcfb1aea39d958c877b796a6b595d484f3731262315150406f2f8e1ead0dccfceaeb09da28c947b866a78596a485c374e263015220413f305e1f7d0e9cfdbaecd9dbf8ca17b936a8559774869375b264d153f0420f312e204d0f6cfe8aeda9dcc8cbe7ba06a92598448763768265a154c043df32fe211d103cff5aee79dd98ccb7bbd6aaf59914883377526671559044af33ce22ed110c002bef49de68cd87bca6abc59ae48903782267415660457f349e23bd12dc01fbf019df38ce57bd76ac959bb48ad379f268115730464f356e248d13ac02cbf1e9e008cf27be46ad659c848ba37ac269e15800471f363e255d147c039bf2b9e1d8d0f7bf16ae359d548c737b926ab159d048ef370e262d154c046bf389e2a8d1c7c0e6af059e248d437c626b815aa049bf38de27fd161c053bf459e378d297c1b6b0d59ff48e137d326c515b704a8f39ae28cd17ec060bf529e448d367c286b1a5a0c48fe37e026d215c404b5f3a7e299d18bc07dbf6f9e518d437c356b275a19490b37fd26ef15d104c2f3b4e2a6d198c08abf7c9e6e8d507c426b345a264918380a26fc15ee04dff3c1e2b3d1a5c097bf899e7b8d6d7c5f6b415a3349253817270915fb04ecf3dee2c0d1b2c0a4bf969e888d7a7c6c6b5e5a40493238242716160804f9f3ebe2ddd1cfc0b1bfa39e958d877c796b6b5a5d494f3831272316150506f3f8e2ead1dcc0cebfb09ea28d947c866b785a6a495c384e273016220513f405e2f7d1e9c0dbbfcd9ebf8da17c936b855a774969385b274d163f0520f412e304d1f6c0e8bfda9ecc8dbe7ca06b925a8449763868275a164c053df42fe311d203c0f5bfe79ed98dcb7cbd6baf5a914983387527671659054af43ce32ed210c102bff49ee68dd87cca6bbc5aae49903882277416660557f449e33bd22dc11fb001aef38de57cd76bc95abb49ad389f278116730564f456e348d23ac12cb01eaf008df27ce46bd65ac849ba38ac279e16800571f463e355d247c139b02baf1d8e0f7cf16be35ad549c738b927ab169d058ef470e362d254c146b038af2a8e1c7d0e6bf05ae249d438c627b816aa059bf48de37fd261c153b045af378e297d1b6",
+    "result": "appended",
+    "acked_samples": 3600
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 3600,
+    "sha256": "c17cb0bf83d3a935a296350a54e654eef094ee5a835d642ded7accfb5b2912fa",
+    "outcome": "accepted",
+    "reason": null,
+    "pcm_hex": "0080ef9edebdcddcbcfbab1a9a3989587877679656b545d434f3231212310150f06edf8dceacbdcbacea9b098a2879476866578546a435c324e213010220f13ee05dcf7cbe9badba9cd98bf87a17693658554774369325b214d103f0f20ee12dd04cbf6bae8a9da98cc87be76a06592548443763268215a104c0f3dee2fdd11cc03baf5a9e798d987cb76bd65af549143833275216710590f4aee3cdd2ecc10bb02a9f498e687d876ca65bc54ae43903282217410660f57ee49dd3bcc2dbb1faa0198f387e576d765c954bb43ad329f218110730f64ee56dd48cc3abb2caa1e990087f276e465d654c843ba32ac219e10800f71ee63dd55cc47bb39aa2b991d880f76f165e354d543c732b921ab109d0f8eee70dd62cc54bb46aa38992a881c770e65f054e243d432c621b810aa0f9bee8ddd7fcc61bb53aa4599378829771b660d54ff43e132d321c510b70fa8ee9add8ccc7ebb60aa52994488367728661a550c43fe32e021d210c40fb5eea7dd99cc8bbb7daa6f99518843773566275519440b32fd21ef10d10fc2eeb4dda6cc98bb8aaa7c996e88507742663455264418330a21fc10ee0fdfeec1ddb3cca5bb97aa89997b886d775f6641553344253317220910fb0feceededdc0ccb2bba4aa969988887a776c665e554044323324221611080ff9eeebddddcccfbbb1aaa3999588877779666b555d444f3331222311150006fef8ddeaccdcbbceaab099a2889477866678556a445c334e223011220013ff05ddf7cce9bbdbaacd99bf88a17793668555774469335b224d113f0020ff12de04ccf6bbe8aada99cc88be77a06692558444763368225a114c003dff2fde11cd03bbf5aae799d988cb77bd66af55914483337522671159004aff3cde2ecd10bc02aaf499e688d877ca66bc55ae44903382227411660057ff49de3bcd2dbc1fab0199f388e577d766c955bb44ad339f228111730064ff56de48cd3abc2cab1e9a0088f277e466d655c844ba33ac229e11800071ff63de55cd47bc39ab2b9a1d890f77f166e355d544c733b922ab119d008eff70de62cd54bc46ab389a2a891c780e66f055e244d433c622b811aa009bff8dde7fcd61bc53ab459a378929781b670d55ff44e133d322c511b700a8ff9ade8ccd7ebc60ab529a4489367828671a560c44fe33e022d211c400b5ffa7de99cd8bbc7dab6f9a518943783567275619450b33fd22ef11d100c2ffb4dea6cd98bc8aab7c9a6e89507842673456264518340a22fc11ee00dfffc1deb3cda5bc97ab899a7b896d785f6741563345253417230911fb00ecffdedec0cdb2bca4ab969a88897a786c675e5640453234242316120800f9ffebdeddcdcfbcb1aba39a9589877879676b565d454f3431232312150106fff8deeacddcbcceabb09aa2899478866778566a455c344e233012220113f005eef7cde9bcdbabcd9abf89a17893678556774569345b234d123f0120f012ef04cdf6bce8abda9acc89be78a06792568445763468235a124c013df02fef11ce03bcf5abe79ad989cb78bd67af56914583347523671259014af03cef2ece10bd02abf49ae689d878ca67bc56ae45903482237412660157f049ef3bce2dbd1fac019af389e578d767c956bb45ad349f238112730164f056ef48ce3abd2cac1e9b0089f278e467d656c845ba34ac239e12800171f063ef55ce47bd39ac2b9b1d8a0f78f167e356d545c734b923ab129d018ef070ef62ce54bd46ac389b2a8a1c790e67f056e245d434c623b812aa019bf08def7fce61bd53ac459b378a29791b680d56ff45e134d323c512b701a8f09aef8cce7ebd60ac529b448a367928681a570c45fe34e023d212c401b5f0a7ef99ce8bbd7dac6f9b518a43793568275719460b34fd23ef12d101c2f0b4efa6ce98bd8aac7c9b6e8a507942683457264618350a23fc12ee01dff0c1efb3cea5bd97ac899b7b8a6d795f6841573346253517240912fb01ecf0deefc0ceb2bda4ac969b888a7a796c685e5740463235242416130801f9f0ebefddcecfbdb1aca39b958a877979686b575d464f3531242313150206f0f8efeacedcbdceacb09ba28a9479866878576a465c354e243013220213f105eff7cee9bddbaccd9bbf8aa17993688557774669355b244d133f0220f112e004def6bde8acda9bcc8abe79a06892578446763568245a134c023df12fe011df03bdf5ace79bd98acb79bd68af57914683357524671359024af13ce02edf10be02acf49be68ad879ca68bc57ae46903582247413660257f149e03bdf2dbe1fad019bf38ae579d768c957bb46ad359f248113730264f156e048df3abe2cad1e9c008af279e468d657c846ba35ac249e13800271f163e055df47be39ad2b9c1d8b0f79f168e357d546c735b924ab139d028ef170e062df54be46ad389c2a8b1c7a0e68f057e246d435c624b813aa029bf18de07fdf61be53ad459c378b297a1b690d57ff46e135d324c513b702a8f19ae08cdf7ebe60ad529c448b367a28691a580c46fe35e024d213c402b5f1a7e099df8bbe7dad6f9c518b437a3569275819470b35fd24ef13d102c2f1b4e0a6df98be8aad7c9c6e8b507a42693458264718360a24fc13ee02dff1c1e0b3dfa5be97ad899c7b8b6d7a5f6941583347253617250913fb02ecf1dee0c0dfb2bea4ad969c888b7a7a6c695e5840473236242516140802f9f1ebe0dddfcfbeb1ada39c958b877a79696b585d474f3631252314150306f1f8e0eadfdcbeceadb09ca28b947a866978586a475c364e253014220313f205e0f7dfe9bedbadcd9cbf8ba17a93698558774769365b254d143f0320f212e104dff6bee8adda9ccc8bbe7aa06992588447763668255a144c033df22fe111d003cef5ade79cd98bcb7abd69af58914783367525671459034af23ce12ed010cf02adf49ce68bd87aca69bc58ae47903682257414660357f249e13bd02dcf1fae019cf38be57ad769c958bb47ad369f258114730364f256e148d03acf2cae1e9d008bf27ae469d658c847ba36ac259e14800371f263e155d047cf39ae2b9d1d8c0f7af169e358d547c736b925ab149d038ef270e162d054cf46ae389d2a8c1c7b0e69f058e247d436c625b814aa039bf28de17fd061cf53ae459d378c297b1b6a0d58ff47e136d325c514b703a8f29ae18cd07ecf60ae529d448c367b286a1a590c47fe36e025d214c403b5f2a7e199d08bcf7dae6f9d518c437b356a275919480b36fd25ef14d103c2f2b4e1a6d098cf8aae7c9d6e8c507b426a3459264818370a25fc14ee03dff2c1e1b3d0a5cf97ae899d7b8c6d7b5f6a41593348253717260914fb03ecf2dee1c0d0b2cfa4ae969d888c7a7b6c6a5e5940483237242616150803f9f2ebe1ddd0cfcfb1aea39d958c877b796a6b595d484f3731262315150406f2f8e1ead0dccfceaeb09da28c947b866a78596a485c374e263015220413f305e1f7d0e9cfdbaecd9dbf8ca17b936a8559774869375b264d153f0420f312e204d0f6cfe8aeda9dcc8cbe7ba06a92598448763768265a154c043df32fe211d103cff5aee79dd98ccb7bbd6aaf59914883377526671559044af33ce22ed110c002bef49de68cd87bca6abc59ae48903782267415660457f349e23bd12dc01fbf019df38ce57bd76ac959bb48ad379f268115730464f356e248d13ac02cbf1e9e008cf27be46ad659c848ba37ac269e15800471f363e255d147c039bf2b9e1d8d0f7bf16ae359d548c737b926ab159d048ef370e262d154c046bf389e2a8d1c7c0e6af059e248d437c626b815aa049bf38de27fd161c053bf459e378d297c1b6b0d59ff48e137d326c515b704a8f39ae28cd17ec060bf529e448d367c286b1a5a0c48fe37e026d215c404b5f3a7e299d18bc07dbf6f9e518d437c356b275a19490b37fd26ef15d104c2f3b4e2a6d198c08abf7c9e6e8d507c426b345a264918380a26fc15ee04dff3c1e2b3d1a5c097bf899e7b8d6d7c5f6b415a3349253817270915fb04ecf3dee2c0d1b2c0a4bf969e888d7a7c6c6b5e5a40493238242716160804f9f3ebe2ddd1cfc0b1bfa39e958d877c796b6b5a5d494f3831272316150506f3f8e2ead1dcc0cebfb09ea28d947c866b785a6a495c384e273016220513f405e2f7d1e9c0dbbfcd9ebf8da17c936b855a774969385b274d163f0520f412e304d1f6c0e8bfda9ecc8dbe7ca06b925a8449763868275a164c053df42fe311d203c0f5bfe79ed98dcb7cbd6baf5a914983387527671659054af43ce32ed210c102bff49ee68dd87cca6bbc5aae49903882277416660557f449e33bd22dc11fb001aef38de57cd76bc95abb49ad389f278116730564f456e348d23ac12cb01eaf008df27ce46bd65ac849ba38ac279e16800571f463e355d247c139b02baf1d8e0f7cf16be35ad549c738b927ab169d058ef470e362d254c146b038af2a8e1c7d0e6bf05ae249d438c627b816aa059bf48de37fd261c153b045af378e297d1b603801c1935b24e4b67e4807d9916b2afcb48e4e1fd7a16142fad484661df7a789311acaac543dedcf775100f29a842415bda74738d0ca6a5bf3ed8d7f1700a0a23a33c3c55d56e6e8707a0a0b939d2d2eb6b04051d9e36374fd0686981029a9bb334cccde566feff1799303249cb62647bfd9496ad2fc6c8df61f8fa11942a2d43c65c5f75f88e91a72ac0c3d95cf2f50b8f24283dc1565a6ff3888ca125babed357ecf0058a1e2337bc505569ee82879b20b4b9cd52e6ebff84181e31b74a5063e97c82951baeb4c74de0e6f97f12192bb2444b5de4767d8f16a8afc148dae1f37a0c1425ad3e4657df70788911a2aabb43d4dced75060f1fa8384151da6a73830c9ca5b53eced7e770000a19a3323c4bd5646e7d0796a0af39c8d2e16bfa04139e2c3745d05e697702909ba934c2cddb66f4ff0d9926323fcb586471fd8a96a32fbcc8d561eefa0794202d39c6525f6bf884919d2ab6c3cf5ce8f5018f1a2833c14c5a65f37e8c9725b0bec957e2f0fb8914232dbc46555fee78879120aab9c352dcebf5840e1e27b7405059e972820080ef9edebdcddcbcfbab1a9a3989587877679656b545d434f3231212310150f06edf8dceacbdcbacea9b098a2879476866578546a435c324e213010220f13ee05dcf7cbe9badba9cd98bf87a17693658554774369325b214d103f0f20ee12dd04cbf6bae8a9da98cc87be76a06592548443763268215a104c0f3dee2fdd11cc03baf5a9e798d987cb76bd65af549143833275216710590f4aee3cdd2ecc10bb02a9f498e687d876ca65bc54ae43903282217410660f57ee49dd3bcc2dbb1faa0198f387e576d765c954bb43ad329f218110730f64ee56dd48cc3abb2caa1e990087f276e465d654c843ba32ac219e10800f71ee63dd55cc47bb39aa2b991d880f76f165e354d543c732b921ab109d0f8eee70dd62cc54bb46aa38992a881c770e65f054e243d432c621b810aa0f9bee8ddd7fcc61bb53aa4599378829771b660d54ff43e132d321c510b70fa8ee9add8ccc7ebb60aa52994488367728661a550c43fe32e021d210c40fb5eea7dd99cc8bbb7daa6f99518843773566275519440b32fd21ef10d10fc2eeb4dda6cc98bb8aaa7c996e88507742663455264418330a21fc10ee0fdfeec1ddb3cca5bb97aa89997b886d775f6641553344253317220910fb0feceededdc0ccb2bba4aa969988887a776c665e554044323324221611080ff9eeebddddcccfbbb1aaa3999588877779666b555d444f3331222311150006fef8ddeaccdcbbceaab099a2889477866678556a445c334e223011220013ff05ddf7cce9bbdbaacd99bf88a17793668555774469335b224d113f0020ff12de04ccf6bbe8aada99cc88be77a06692558444763368225a114c003dff2fde11cd03bbf5aae799d988cb77bd66af55914483337522671159004aff3cde2ecd10bc02aaf499e688d877ca66bc55ae44903382227411660057ff49de3bcd2dbc1fab0199f388e577d766c955bb44ad339f228111730064ff56de48cd3abc2cab1e9a0088f277e466d655c844ba33ac229e11800071ff63de55cd47bc39ab2b9a1d890f77f166e355d544c733b922ab119d008eff70de62cd54bc46ab389a2a891c780e66f055e244d433c622b811aa009bff8dde7fcd61bc53ab459a378929781b670d55ff44e133d322c511b700a8ff9ade8ccd7ebc60ab529a4489367828671a560c44fe33e022d211c400b5ffa7de99cd8bbc7dab6f9a518943783567275619450b33fd22ef11d100c2ffb4dea6cd98bc8aab7c9a6e89507842673456264518340a22fc11ee00dfffc1deb3cda5bc97ab899a7b896d785f6741563345253417230911fb00ecffdedec0cdb2bca4ab969a88897a786c675e5640453234242316120800f9ffebdeddcdcfbcb1aba39a9589877879676b565d454f3431232312150106fff8deeacddcbcceabb09aa2899478866778566a455c344e233012220113f005eef7cde9bcdbabcd9abf89a17893678556774569345b234d123f0120f012ef04cdf6bce8abda9acc89be78a06792568445763468235a124c013df02fef11ce03bcf5abe79ad989cb78bd67af56914583347523671259014af03cef2ece10bd02abf49ae689d878ca67bc56ae45903482237412660157f049ef3bce2dbd1fac019af389e578d767c956bb45ad349f238112730164f056ef48ce3abd2cac1e9b0089f278e467d656c845ba34ac239e12800171f063ef55ce47bd39ac2b9b1d8a0f78f167e356d545c734b923ab129d018ef070ef62ce54bd46ac389b2a8a1c790e67f056e245d434c623b812aa019bf08def7fce61bd53ac459b378a29791b680d56ff45e134d323c512b701a8f09aef8cce7ebd60ac529b448a367928681a570c45fe34e023d212c401b5f0a7ef99ce8bbd7dac6f9b518a43793568275719460b34fd23ef12d101c2f0b4efa6ce98bd8aac7c9b6e8a507942683457264618350a23fc12ee01dff0c1efb3cea5bd97ac899b7b8a6d795f6841573346253517240912fb01ecf0deefc0ceb2bda4ac969b888a7a796c685e5740463235242416130801f9f0ebefddcecfbdb1aca39b958a877979686b575d464f3531242313150206f0f8efeacedcbdceacb09ba28a9479866878576a465c354e243013220213f105eff7cee9bddbaccd9bbf8aa17993688557774669355b244d133f0220f112e004def6bde8acda9bcc8abe79a06892578446763568245a134c023df12fe011df03bdf5ace79bd98acb79bd68af57914683357524671359024af13ce02edf10be02acf49be68ad879ca68bc57ae46903582247413660257f149e03bdf2dbe1fad019bf38ae579d768c957bb46ad359f248113730264f156e048df3abe2cad1e9c008af279e468d657c846ba35ac249e13800271f163e055df47be39ad2b9c1d8b0f79f168e357d546c735b924ab139d028ef170e062df54be46ad389c2a8b1c7a0e68f057e246d435c624b813aa029bf18de07fdf61be53ad459c378b297a1b690d57ff46e135d324c513b702a8f19ae08cdf7ebe60ad529c448b367a28691a580c46fe35e024d213c402b5f1a7e099df8bbe7dad6f9c518b437a3569275819470b35fd24ef13d102c2f1b4e0a6df98be8aad7c9c6e8b507a42693458264718360a24fc13ee02dff1c1e0b3dfa5be97ad899c7b8b6d7a5f6941583347253617250913fb02ecf1dee0c0dfb2bea4ad969c888b7a7a6c695e5840473236242516140802f9f1ebe0dddfcfbeb1ada39c958b877a79696b585d474f3631252314150306f1f8e0eadfdcbeceadb09ca28b947a866978586a475c364e253014220313f205e0f7dfe9bedbadcd9cbf8ba17a93698558774769365b254d143f0320f212e104dff6bee8adda9ccc8bbe7aa06992588447763668255a144c033df22fe111d003cef5ade79cd98bcb7abd69af58914783367525671459034af23ce12ed010cf02adf49ce68bd87aca69bc58ae47903682257414660357f249e13bd02dcf1fae019cf38be57ad769c958bb47ad369f258114730364f256e148d03acf2cae1e9d008bf27ae469d658c847ba36ac259e14800371f263e155d047cf39ae2b9d1d8c0f7af169e358d547c736b925ab149d038ef270e162d054cf46ae389d2a8c1c7b0e69f058e247d436c625b814aa039bf28de17fd061cf53ae459d378c297b1b6a0d58ff47e136d325c514b703a8f29ae18cd07ecf60ae529d448c367b286a1a590c47fe36e025d214c403b5f2a7e199d08bcf7dae6f9d518c437b356a275919480b36fd25ef14d103c2f2b4e1a6d098cf8aae7c9d6e8c507b426a3459264818370a25fc14ee03dff2c1e1b3d0a5cf97ae899d7b8c6d7b5f6a41593348253717260914fb03ecf2dee1c0d0b2cfa4ae969d888c7a7b6c6a5e5940483237242616150803f9f2ebe1ddd0cfcfb1aea39d958c877b796a6b595d484f3731262315150406f2f8e1ead0dccfceaeb09da28c947b866a78596a485c374e263015220413f305e1f7d0e9cfdbaecd9dbf8ca17b936a8559774869375b264d153f0420f312e204d0f6cfe8aeda9dcc8cbe7ba06a92598448763768265a154c043df32fe211d103cff5aee79dd98ccb7bbd6aaf59914883377526671559044af33ce22ed110c002bef49de68cd87bca6abc59ae48903782267415660457f349e23bd12dc01fbf019df38ce57bd76ac959bb48ad379f268115730464f356e248d13ac02cbf1e9e008cf27be46ad659c848ba37ac269e15800471f363e255d147c039bf2b9e1d8d0f7bf16ae359d548c737b926ab159d048ef370e262d154c046bf389e2a8d1c7c0e6af059e248d437c626b815aa049bf38de27fd161c053bf459e378d297c1b6b0d59ff48e137d326c515b704a8f39ae28cd17ec060bf529e448d367c286b1a5a0c48fe37e026d215c404b5f3a7e299d18bc07dbf6f9e518d437c356b275a19490b37fd26ef15d104c2f3b4e2a6d198c08abf7c9e6e8d507c426b345a264918380a26fc15ee04dff3c1e2b3d1a5c097bf899e7b8d6d7c5f6b415a3349253817270915fb04ecf3dee2c0d1b2c0a4bf969e888d7a7c6c6b5e5a40493238242716160804f9f3ebe2ddd1cfc0b1bfa39e958d877c796b6b5a5d494f3831272316150506f3f8e2ead1dcc0cebfb09ea28d947c866b785a6a495c384e273016220513f405e2f7d1e9c0dbbfcd9ebf8da17c936b855a774969385b274d163f0520f412e304d1f6c0e8bfda9ecc8dbe7ca06b925a8449763868275a164c053df42fe311d203c0f5bfe79ed98dcb7cbd6baf5a914983387527671659054af43ce32ed210c102bff49ee68dd87cca6bbc5aae49903882277416660557f449e33bd22dc11fb001aef38de57cd76bc95abb49ad389f278116730564f456e348d23ac12cb01eaf008df27ce46bd65ac849ba38ac279e16800571f463e355d247c139b02baf1d8e0f7cf16be35ad549c738b927ab169d058ef470e362d254c146b038af2a8e1c7d0e6bf05ae249d438c627b816aa059bf48de37fd261c153b045af378e297d1b6",
+    "samples": 3400,
+    "marks": [
+     [
+      "cancelled",
+      1800,
+      2000
+     ]
+    ],
+    "captures": [
+     [
+      0,
+      null,
+      {
+       "kind": "mstp",
+       "settings": {
+        "echoCancellation": true,
+        "noiseSuppression": true,
+        "autoGainControl": null,
+        "sampleRate": 48000,
+        "channelCount": 1
+       },
+       "browser": {
+        "family": "chrome-android",
+        "version": "131.0.6778.135"
+       },
+       "resampler": {
+        "id": "capture-v61-sinc16",
+        "version": "1"
+       },
+       "build": "therapy-shell-v82"
+      }
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "interior_cancel_is_not_a_boundary",
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0080ef9edebdcddcbcfbab1a9a3989587877679656b545d434f3231212310150f06edf8dceacbdcbacea9b098a2879476866578546a435c324e213010220f13ee05dcf7cbe9badba9cd98bf87a17693658554774369325b214d103f0f20ee12dd04cbf6bae8a9da98cc87be76a06592548443763268215a104c0f3dee2fdd11cc03baf5a9e798d987cb76bd65af549143833275216710590f4aee3cdd2ecc10bb02a9f498e687d876ca65bc54ae43903282217410660f57ee49dd3bcc2dbb1faa0198f387e576d765c954bb43ad329f218110730f64ee56dd48cc3abb2caa1e990087f276e465d654c843ba32ac219e10800f71ee63dd55cc47bb39aa2b991d880f76f165e354d543c732b921ab109d0f8eee70dd62cc54bb46aa38992a881c770e65f054e243d432c621b810aa0f9bee8ddd7fcc61bb53aa4599378829771b660d54ff43e132d321c510b70fa8ee9add8ccc7ebb60aa52994488367728661a550c43fe32e021d210c40fb5eea7dd99cc8bbb7daa6f99518843773566275519440b32fd21ef10d10fc2eeb4dda6cc98bb8aaa7c996e88507742663455264418330a21fc10ee0fdfeec1ddb3cca5bb97aa89997b886d775f6641553344253317220910fb0feceededdc0ccb2bba4aa969988887a776c665e554044323324221611080ff9eeebddddcccfbbb1aaa3999588877779666b555d444f3331222311150006fef8ddeaccdcbbceaab099a2889477866678556a445c334e223011220013ff05ddf7cce9bbdbaacd99bf88a17793668555774469335b224d113f0020ff12de04ccf6bbe8aada99cc88be77a06692558444763368225a114c003dff2fde11cd03bbf5aae799d988cb77bd66af55914483337522671159004aff3cde2ecd10bc02aaf499e688d877ca66bc55ae44903382227411660057ff49de3bcd2dbc1fab0199f388e577d766c955bb44ad339f228111730064ff56de48cd3abc2cab1e9a0088f277e466d655c844ba33ac229e11800071ff63de55cd47bc39ab2b9a1d890f77f166e355d544c733b922ab119d008eff70de62cd54bc46ab389a2a891c780e66f055e244d433c622b811aa009bff8dde7fcd61bc53ab459a378929781b670d55ff44e133d322c511b700a8ff9ade8ccd7ebc60ab529a4489367828671a560c44fe33e022d211c400b5ffa7de99cd8bbc7dab6f9a518943783567275619450b33fd22ef11d100c2ffb4dea6cd98bc8aab7c9a6e89507842673456264518340a22fc11ee00dfffc1deb3cda5bc97ab899a7b896d785f6741563345253417230911fb00ecffdedec0cdb2bca4ab969a88897a786c675e5640453234242316120800f9ffebdeddcdcfbcb1aba39a9589877879676b565d454f3431232312150106fff8deeacddcbcceabb09aa2899478866778566a455c344e233012220113f005eef7cde9bcdbabcd9abf89a17893678556774569345b234d123f0120f012ef04cdf6bce8abda9acc89be78a06792568445763468235a124c013df02fef11ce03bcf5abe79ad989cb78bd67af56914583347523671259014af03cef2ece10bd02abf49ae689d878ca67bc56ae45903482237412660157f049ef3bce2dbd1fac019af389e578d767c956bb45ad349f238112730164f056ef48ce3abd2cac1e9b0089f278e467d656c845ba34ac239e12800171f063ef55ce47bd39ac2b9b1d8a0f78f167e356d545c734b923ab129d018ef070ef62ce54bd46ac389b2a8a1c790e67f056e245d434c623b812aa019bf08def7fce61bd53ac459b378a29791b680d56ff45e134d323c512b701a8f09aef8cce7ebd60ac529b448a367928681a570c45fe34e023d212c401b5f0a7ef99ce8bbd7dac6f9b518a43793568275719460b34fd23ef12d101c2f0b4efa6ce98bd8aac7c9b6e8a507942683457264618350a23fc12ee01dff0c1efb3cea5bd97ac899b7b8a6d795f6841573346253517240912fb01ecf0deefc0ceb2bda4ac969b888a7a796c685e5740463235242416130801f9f0ebefddcecfbdb1aca39b958a877979686b575d464f3531242313150206f0f8efeacedcbdceacb09ba28a9479866878576a465c354e243013220213f105eff7cee9bddbaccd9bbf8aa17993688557774669355b244d133f0220f112e004def6bde8acda9bcc8abe79a06892578446763568245a134c023df12fe011df03bdf5ace79bd98acb79bd68af57914683357524671359024af13ce02edf10be02acf49be68ad879ca68bc57ae46903582247413660257f149e03bdf2dbe1fad019bf38ae579d768c957bb46ad359f248113730264f156e048df3abe2cad1e9c008af279e468d657c846ba35ac249e13800271f163e055df47be39ad2b9c1d8b0f79f168e357d546c735b924ab139d028ef170e062df54be46ad389c2a8b1c7a0e68f057e246d435c624b813aa029bf18de07fdf61be53ad459c378b297a1b690d57ff46e135d324c513b702a8f19ae08cdf7ebe60ad529c448b367a28691a580c46fe35e024d213c402b5f1a7e099df8bbe7dad6f9c518b437a3569275819470b35fd24ef13d102c2f1b4e0a6df98be8aad7c9c6e8b507a42693458264718360a24fc13ee02dff1c1e0b3dfa5be97ad899c7b8b6d7a5f6941583347253617250913fb02ecf1dee0c0dfb2bea4ad969c888b7a7a6c695e5840473236242516140802f9f1ebe0dddfcfbeb1ada39c958b877a79696b585d474f3631252314150306f1f8e0eadfdcbeceadb09ca28b947a866978586a475c364e253014220313f205e0f7dfe9bedbadcd9cbf8ba17a93698558774769365b254d143f0320f212e104dff6bee8adda9ccc8bbe7aa06992588447763668255a144c033df22fe111d003cef5ade79cd98bcb7abd69af58914783367525671459034af23ce12ed010cf02adf49ce68bd87aca69bc58ae47903682257414660357f249e13bd02dcf1fae019cf38be57ad769c958bb47ad369f258114730364f256e148d03acf2cae1e9d008bf27ae469d658c847ba36ac259e14800371f263e155d047cf39ae2b9d1d8c0f7af169e358d547c736b925ab149d038ef270e162d054cf46ae389d2a8c1c7b0e69f058e247d436c625b814aa039bf28de17fd061cf53ae459d378c297b1b6a0d58ff47e136d325c514b703a8f29ae18cd07ecf60ae529d448c367b286a1a590c47fe36e025d214c403b5f2a7e199d08bcf7dae6f9d518c437b356a275919480b36fd25ef14d103c2f2b4e1a6d098cf8aae7c9d6e8c507b426a3459264818370a25fc14ee03dff2c1e1b3d0a5cf97ae899d7b8c6d7b5f6a41593348253717260914fb03ecf2dee1c0d0b2cfa4ae969d888c7a7b6c6a5e5940483237242616150803f9f2ebe1ddd0cfcfb1aea39d958c877b796a6b595d484f3731262315150406f2f8e1ead0dccfceaeb09da28c947b866a78596a485c374e263015220413f305e1f7d0e9cfdbaecd9dbf8ca17b936a8559774869375b264d153f0420f312e204d0f6cfe8aeda9dcc8cbe7ba06a92598448763768265a154c043df32fe211d103cff5aee79dd98ccb7bbd6aaf59914883377526671559044af33ce22ed110c002bef49de68cd87bca6abc59ae48903782267415660457f349e23bd12dc01fbf019df38ce57bd76ac959bb48ad379f268115730464f356e248d13ac02cbf1e9e008cf27be46ad659c848ba37ac269e15800471f363e255d147c039bf2b9e1d8d0f7bf16ae359d548c737b926ab159d048ef370e262d154c046bf389e2a8d1c7c0e6af059e248d437c626b815aa049bf38de27fd161c053bf459e378d297c1b6b0d59ff48e137d326c515b704a8f39ae28cd17ec060bf529e448d367c286b1a5a0c48fe37e026d215c404b5f3a7e299d18bc07dbf6f9e518d437c356b275a19490b37fd26ef15d104c2f3b4e2a6d198c08abf7c9e6e8d507c426b345a264918380a26fc15ee04dff3c1e2b3d1a5c097bf899e7b8d6d7c5f6b415a3349253817270915fb04ecf3dee2c0d1b2c0a4bf969e888d7a7c6c6b5e5a40493238242716160804f9f3ebe2ddd1cfc0b1bfa39e958d877c796b6b5a5d494f3831272316150506f3f8e2ead1dcc0cebfb09ea28d947c866b785a6a495c384e273016220513f405e2f7d1e9c0dbbfcd9ebf8da17c936b855a774969385b274d163f0520f412e304d1f6c0e8bfda9ecc8dbe7ca06b925a8449763868275a164c053df42fe311d203c0f5bfe79ed98dcb7cbd6baf5a914983387527671659054af43ce32ed210c102bff49ee68dd87cca6bbc5aae49903882277416660557f449e33bd22dc11fb001aef38de57cd76bc95abb49ad389f278116730564f456e348d23ac12cb01eaf008df27ce46bd65ac849ba38ac279e16800571f463e355d247c139b02baf1d8e0f7cf16be35ad549c738b927ab169d058ef470e362d254c146b038af2a8e1c7d0e6bf05ae249d438c627b816aa059bf48de37fd261c153b045af378e297d1b6",
+    "result": "appended",
+    "acked_samples": 1600
+   },
+   {
+    "op": "append",
+    "first_sample": 1600,
+    "pcm_hex": "03801c1935b24e4b67e4807d9916b2afcb48e4e1fd7a16142fad484661df7a789311acaac543dedcf775100f29a842415bda74738d0ca6a5bf3ed8d7f1700a0a23a33c3c55d56e6e8707a0a0b939d2d2eb6b04051d9e36374fd0686981029a9bb334cccde566feff1799303249cb62647bfd9496ad2fc6c8df61f8fa11942a2d43c65c5f75f88e91a72ac0c3d95cf2f50b8f24283dc1565a6ff3888ca125babed357ecf0058a1e2337bc505569ee82879b20b4b9cd52e6ebff84181e31b74a5063e97c82951baeb4c74de0e6f97f12192bb2444b5de4767d8f16a8afc148dae1f37a0c1425ad3e4657df70788911a2aabb43d4dced75060f1fa8384151da6a73830c9ca5b53eced7e770000a19a3323c4bd5646e7d0796a0af39c8d2e16bfa04139e2c3745d05e697702909ba934c2cddb66f4ff0d9926323fcb586471fd8a96a32fbcc8d561eefa0794202d39c6525f6bf884919d2ab6c3cf5ce8f5018f1a2833c14c5a65f37e8c9725b0bec957e2f0fb8914232dbc46555fee78879120aab9c352dcebf5840e1e27b7405059e972828b1ba4b4bd4dd6e6ef7f081921b23a4b53e46c7d85169eafb748d0e1e97a02141bad34464ddf66787f1198aab143cadce375fc0e15a82e4147da6073790c92a5ab3ec4d7dd70f6090fa3283c41d55a6e73078ca0a539bed2d76bf004099e22373bd054696d02869b9f34b8cdd166eaff03991c3235cb4e6467fd8096992fb2c8cb61e4fafd93162d2fc6485f61f87a91932aacc3c55cdef5f78e102829c1425a5bf3748c8d25a6bebf57d8f0f1890a2323bc3c5555ee6e878720a0b9b952d2ebeb84041e1db736504fe96882811b9ab4b34dcce6e57ffe1817b2304b49e4627d7b1694afad48c6e1df7af81311ad2a4643df5c7875118eaaa743c0dcd975f20e0ba824413dda56736f0c88a5a13ebad7d370ec0905a31e3c37d5506e690782a09b39b4d2cd6be604ff9d183731d04a6963027c9b9534aecdc766e0fff99812322bcb44645dfd76968f2fa8c8c161dafaf3930c2d25c63e5f57f87091892aa2c3bb5cd4f5ed8e06281fc1385a51f36a8c83259cbeb557cef0e789002319bc32554bee64877d2096b9af52c8ebe184fa1d",
+    "result": "appended",
+    "acked_samples": 2000
+   },
+   {
+    "op": "mark",
+    "kind": "cancelled",
+    "first_sample": 100,
+    "end_sample": 200,
+    "result": "recorded",
+    "acked_samples": 2000
+   },
+   {
+    "op": "append",
+    "first_sample": 2000,
+    "pcm_hex": "0080ef9edebdcddcbcfbab1a9a3989587877679656b545d434f3231212310150f06edf8dceacbdcbacea9b098a2879476866578546a435c324e213010220f13ee05dcf7cbe9badba9cd98bf87a17693658554774369325b214d103f0f20ee12dd04cbf6bae8a9da98cc87be76a06592548443763268215a104c0f3dee2fdd11cc03baf5a9e798d987cb76bd65af549143833275216710590f4aee3cdd2ecc10bb02a9f498e687d876ca65bc54ae43903282217410660f57ee49dd3bcc2dbb1faa0198f387e576d765c954bb43ad329f218110730f64ee56dd48cc3abb2caa1e990087f276e465d654c843ba32ac219e10800f71ee63dd55cc47bb39aa2b991d880f76f165e354d543c732b921ab109d0f8eee70dd62cc54bb46aa38992a881c770e65f054e243d432c621b810aa0f9bee8ddd7fcc61bb53aa4599378829771b660d54ff43e132d321c510b70fa8ee9add8ccc7ebb60aa52994488367728661a550c43fe32e021d210c40fb5eea7dd99cc8bbb7daa6f99518843773566275519440b32fd21ef10d10fc2eeb4dda6cc98bb8aaa7c996e88507742663455264418330a21fc10ee0fdfeec1ddb3cca5bb97aa89997b886d775f6641553344253317220910fb0feceededdc0ccb2bba4aa969988887a776c665e554044323324221611080ff9eeebddddcccfbbb1aaa3999588877779666b555d444f3331222311150006fef8ddeaccdcbbceaab099a2889477866678556a445c334e223011220013ff05ddf7cce9bbdbaacd99bf88a17793668555774469335b224d113f0020ff12de04ccf6bbe8aada99cc88be77a06692558444763368225a114c003dff2fde11cd03bbf5aae799d988cb77bd66af55914483337522671159004aff3cde2ecd10bc02aaf499e688d877ca66bc55ae44903382227411660057ff49de3bcd2dbc1fab0199f388e577d766c955bb44ad339f228111730064ff56de48cd3abc2cab1e9a0088f277e466d655c844ba33ac229e11800071ff63de55cd47bc39ab2b9a1d890f77f166e355d544c733b922ab119d008eff70de62cd54bc46ab389a2a891c780e66f055e244d433c622b811aa009bff8dde7fcd61bc53ab459a378929781b670d55ff44e133d322c511b700a8ff9ade8ccd7ebc60ab529a4489367828671a560c44fe33e022d211c400b5ffa7de99cd8bbc7dab6f9a518943783567275619450b33fd22ef11d100c2ffb4dea6cd98bc8aab7c9a6e89507842673456264518340a22fc11ee00dfffc1deb3cda5bc97ab899a7b896d785f6741563345253417230911fb00ecffdedec0cdb2bca4ab969a88897a786c675e5640453234242316120800f9ffebdeddcdcfbcb1aba39a9589877879676b565d454f3431232312150106fff8deeacddcbcceabb09aa2899478866778566a455c344e233012220113f005eef7cde9bcdbabcd9abf89a17893678556774569345b234d123f0120f012ef04cdf6bce8abda9acc89be78a06792568445763468235a124c013df02fef11ce03bcf5abe79ad989cb78bd67af56914583347523671259014af03cef2ece10bd02abf49ae689d878ca67bc56ae45903482237412660157f049ef3bce2dbd1fac019af389e578d767c956bb45ad349f238112730164f056ef48ce3abd2cac1e9b0089f278e467d656c845ba34ac239e12800171f063ef55ce47bd39ac2b9b1d8a0f78f167e356d545c734b923ab129d018ef070ef62ce54bd46ac389b2a8a1c790e67f056e245d434c623b812aa019bf08def7fce61bd53ac459b378a29791b680d56ff45e134d323c512b701a8f09aef8cce7ebd60ac529b448a367928681a570c45fe34e023d212c401b5f0a7ef99ce8bbd7dac6f9b518a43793568275719460b34fd23ef12d101c2f0b4efa6ce98bd8aac7c9b6e8a507942683457264618350a23fc12ee01dff0c1efb3cea5bd97ac899b7b8a6d795f6841573346253517240912fb01ecf0deefc0ceb2bda4ac969b888a7a796c685e5740463235242416130801f9f0ebefddcecfbdb1aca39b958a877979686b575d464f3531242313150206f0f8efeacedcbdceacb09ba28a9479866878576a465c354e243013220213f105eff7cee9bddbaccd9bbf8aa17993688557774669355b244d133f0220f112e004def6bde8acda9bcc8abe79a06892578446763568245a134c023df12fe011df03bdf5ace79bd98acb79bd68af57914683357524671359024af13ce02edf10be02acf49be68ad879ca68bc57ae46903582247413660257f149e03bdf2dbe1fad019bf38ae579d768c957bb46ad359f248113730264f156e048df3abe2cad1e9c008af279e468d657c846ba35ac249e13800271f163e055df47be39ad2b9c1d8b0f79f168e357d546c735b924ab139d028ef170e062df54be46ad389c2a8b1c7a0e68f057e246d435c624b813aa029bf18de07fdf61be53ad459c378b297a1b690d57ff46e135d324c513b702a8f19ae08cdf7ebe60ad529c448b367a28691a580c46fe35e024d213c402b5f1a7e099df8bbe7dad6f9c518b437a3569275819470b35fd24ef13d102c2f1b4e0a6df98be8aad7c9c6e8b507a42693458264718360a24fc13ee02dff1c1e0b3dfa5be97ad899c7b8b6d7a5f6941583347253617250913fb02ecf1dee0c0dfb2bea4ad969c888b7a7a6c695e5840473236242516140802f9f1ebe0dddfcfbeb1ada39c958b877a79696b585d474f3631252314150306f1f8e0eadfdcbeceadb09ca28b947a866978586a475c364e253014220313f205e0f7dfe9bedbadcd9cbf8ba17a93698558774769365b254d143f0320f212e104dff6bee8adda9ccc8bbe7aa06992588447763668255a144c033df22fe111d003cef5ade79cd98bcb7abd69af58914783367525671459034af23ce12ed010cf02adf49ce68bd87aca69bc58ae47903682257414660357f249e13bd02dcf1fae019cf38be57ad769c958bb47ad369f258114730364f256e148d03acf2cae1e9d008bf27ae469d658c847ba36ac259e14800371f263e155d047cf39ae2b9d1d8c0f7af169e358d547c736b925ab149d038ef270e162d054cf46ae389d2a8c1c7b0e69f058e247d436c625b814aa039bf28de17fd061cf53ae459d378c297b1b6a0d58ff47e136d325c514b703a8f29ae18cd07ecf60ae529d448c367b286a1a590c47fe36e025d214c403b5f2a7e199d08bcf7dae6f9d518c437b356a275919480b36fd25ef14d103c2f2b4e1a6d098cf8aae7c9d6e8c507b426a3459264818370a25fc14ee03dff2c1e1b3d0a5cf97ae899d7b8c6d7b5f6a41593348253717260914fb03ecf2dee1c0d0b2cfa4ae969d888c7a7b6c6a5e5940483237242616150803f9f2ebe1ddd0cfcfb1aea39d958c877b796a6b595d484f3731262315150406f2f8e1ead0dccfceaeb09da28c947b866a78596a485c374e263015220413f305e1f7d0e9cfdbaecd9dbf8ca17b936a8559774869375b264d153f0420f312e204d0f6cfe8aeda9dcc8cbe7ba06a92598448763768265a154c043df32fe211d103cff5aee79dd98ccb7bbd6aaf59914883377526671559044af33ce22ed110c002bef49de68cd87bca6abc59ae48903782267415660457f349e23bd12dc01fbf019df38ce57bd76ac959bb48ad379f268115730464f356e248d13ac02cbf1e9e008cf27be46ad659c848ba37ac269e15800471f363e255d147c039bf2b9e1d8d0f7bf16ae359d548c737b926ab159d048ef370e262d154c046bf389e2a8d1c7c0e6af059e248d437c626b815aa049bf38de27fd161c053bf459e378d297c1b6b0d59ff48e137d326c515b704a8f39ae28cd17ec060bf529e448d367c286b1a5a0c48fe37e026d215c404b5f3a7e299d18bc07dbf6f9e518d437c356b275a19490b37fd26ef15d104c2f3b4e2a6d198c08abf7c9e6e8d507c426b345a264918380a26fc15ee04dff3c1e2b3d1a5c097bf899e7b8d6d7c5f6b415a3349253817270915fb04ecf3dee2c0d1b2c0a4bf969e888d7a7c6c6b5e5a40493238242716160804f9f3ebe2ddd1cfc0b1bfa39e958d877c796b6b5a5d494f3831272316150506f3f8e2ead1dcc0cebfb09ea28d947c866b785a6a495c384e273016220513f405e2f7d1e9c0dbbfcd9ebf8da17c936b855a774969385b274d163f0520f412e304d1f6c0e8bfda9ecc8dbe7ca06b925a8449763868275a164c053df42fe311d203c0f5bfe79ed98dcb7cbd6baf5a914983387527671659054af43ce32ed210c102bff49ee68dd87cca6bbc5aae49903882277416660557f449e33bd22dc11fb001aef38de57cd76bc95abb49ad389f278116730564f456e348d23ac12cb01eaf008df27ce46bd65ac849ba38ac279e16800571f463e355d247c139b02baf1d8e0f7cf16be35ad549c738b927ab169d058ef470e362d254c146b038af2a8e1c7d0e6bf05ae249d438c627b816aa059bf48de37fd261c153b045af378e297d1b6",
+    "result": "refused",
+    "acked_samples": 2000
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 2000,
+    "sha256": "973e3a5ff41f4818c274a23755f98e88565cd61f2be7510beac32b3229fcd7b0",
+    "outcome": "rejected",
+    "reason": "frame_size",
+    "pcm_hex": "",
+    "samples": 0,
+    "marks": [],
+    "captures": []
+   }
+  ]
+ },
+ {
+  "name": "the_600_s_limit",
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "mark",
+    "kind": "gap",
+    "first_sample": 0,
+    "end_sample": 9598400,
+    "result": "recorded",
+    "acked_samples": 9598400
+   },
+   {
+    "op": "append",
+    "first_sample": 9598400,
+    "pcm_hex": "0080ef9edebdcddcbcfbab1a9a3989587877679656b545d434f3231212310150f06edf8dceacbdcbacea9b098a2879476866578546a435c324e213010220f13ee05dcf7cbe9badba9cd98bf87a17693658554774369325b214d103f0f20ee12dd04cbf6bae8a9da98cc87be76a06592548443763268215a104c0f3dee2fdd11cc03baf5a9e798d987cb76bd65af549143833275216710590f4aee3cdd2ecc10bb02a9f498e687d876ca65bc54ae43903282217410660f57ee49dd3bcc2dbb1faa0198f387e576d765c954bb43ad329f218110730f64ee56dd48cc3abb2caa1e990087f276e465d654c843ba32ac219e10800f71ee63dd55cc47bb39aa2b991d880f76f165e354d543c732b921ab109d0f8eee70dd62cc54bb46aa38992a881c770e65f054e243d432c621b810aa0f9bee8ddd7fcc61bb53aa4599378829771b660d54ff43e132d321c510b70fa8ee9add8ccc7ebb60aa52994488367728661a550c43fe32e021d210c40fb5eea7dd99cc8bbb7daa6f99518843773566275519440b32fd21ef10d10fc2eeb4dda6cc98bb8aaa7c996e88507742663455264418330a21fc10ee0fdfeec1ddb3cca5bb97aa89997b886d775f6641553344253317220910fb0feceededdc0ccb2bba4aa969988887a776c665e554044323324221611080ff9eeebddddcccfbbb1aaa3999588877779666b555d444f3331222311150006fef8ddeaccdcbbceaab099a2889477866678556a445c334e223011220013ff05ddf7cce9bbdbaacd99bf88a17793668555774469335b224d113f0020ff12de04ccf6bbe8aada99cc88be77a06692558444763368225a114c003dff2fde11cd03bbf5aae799d988cb77bd66af55914483337522671159004aff3cde2ecd10bc02aaf499e688d877ca66bc55ae44903382227411660057ff49de3bcd2dbc1fab0199f388e577d766c955bb44ad339f228111730064ff56de48cd3abc2cab1e9a0088f277e466d655c844ba33ac229e11800071ff63de55cd47bc39ab2b9a1d890f77f166e355d544c733b922ab119d008eff70de62cd54bc46ab389a2a891c780e66f055e244d433c622b811aa009bff8dde7fcd61bc53ab459a378929781b670d55ff44e133d322c511b700a8ff9ade8ccd7ebc60ab529a4489367828671a560c44fe33e022d211c400b5ffa7de99cd8bbc7dab6f9a518943783567275619450b33fd22ef11d100c2ffb4dea6cd98bc8aab7c9a6e89507842673456264518340a22fc11ee00dfffc1deb3cda5bc97ab899a7b896d785f6741563345253417230911fb00ecffdedec0cdb2bca4ab969a88897a786c675e5640453234242316120800f9ffebdeddcdcfbcb1aba39a9589877879676b565d454f3431232312150106fff8deeacddcbcceabb09aa2899478866778566a455c344e233012220113f005eef7cde9bcdbabcd9abf89a17893678556774569345b234d123f0120f012ef04cdf6bce8abda9acc89be78a06792568445763468235a124c013df02fef11ce03bcf5abe79ad989cb78bd67af56914583347523671259014af03cef2ece10bd02abf49ae689d878ca67bc56ae45903482237412660157f049ef3bce2dbd1fac019af389e578d767c956bb45ad349f238112730164f056ef48ce3abd2cac1e9b0089f278e467d656c845ba34ac239e12800171f063ef55ce47bd39ac2b9b1d8a0f78f167e356d545c734b923ab129d018ef070ef62ce54bd46ac389b2a8a1c790e67f056e245d434c623b812aa019bf08def7fce61bd53ac459b378a29791b680d56ff45e134d323c512b701a8f09aef8cce7ebd60ac529b448a367928681a570c45fe34e023d212c401b5f0a7ef99ce8bbd7dac6f9b518a43793568275719460b34fd23ef12d101c2f0b4efa6ce98bd8aac7c9b6e8a507942683457264618350a23fc12ee01dff0c1efb3cea5bd97ac899b7b8a6d795f6841573346253517240912fb01ecf0deefc0ceb2bda4ac969b888a7a796c685e5740463235242416130801f9f0ebefddcecfbdb1aca39b958a877979686b575d464f3531242313150206f0f8efeacedcbdceacb09ba28a9479866878576a465c354e243013220213f105eff7cee9bddbaccd9bbf8aa17993688557774669355b244d133f0220f112e004def6bde8acda9bcc8abe79a06892578446763568245a134c023df12fe011df03bdf5ace79bd98acb79bd68af57914683357524671359024af13ce02edf10be02acf49be68ad879ca68bc57ae46903582247413660257f149e03bdf2dbe1fad019bf38ae579d768c957bb46ad359f248113730264f156e048df3abe2cad1e9c008af279e468d657c846ba35ac249e13800271f163e055df47be39ad2b9c1d8b0f79f168e357d546c735b924ab139d028ef170e062df54be46ad389c2a8b1c7a0e68f057e246d435c624b813aa029bf18de07fdf61be53ad459c378b297a1b690d57ff46e135d324c513b702a8f19ae08cdf7ebe60ad529c448b367a28691a580c46fe35e024d213c402b5f1a7e099df8bbe7dad6f9c518b437a3569275819470b35fd24ef13d102c2f1b4e0a6df98be8aad7c9c6e8b507a42693458264718360a24fc13ee02dff1c1e0b3dfa5be97ad899c7b8b6d7a5f6941583347253617250913fb02ecf1dee0c0dfb2bea4ad969c888b7a7a6c695e5840473236242516140802f9f1ebe0dddfcfbeb1ada39c958b877a79696b585d474f3631252314150306f1f8e0eadfdcbeceadb09ca28b947a866978586a475c364e253014220313f205e0f7dfe9bedbadcd9cbf8ba17a93698558774769365b254d143f0320f212e104dff6bee8adda9ccc8bbe7aa06992588447763668255a144c033df22fe111d003cef5ade79cd98bcb7abd69af58914783367525671459034af23ce12ed010cf02adf49ce68bd87aca69bc58ae47903682257414660357f249e13bd02dcf1fae019cf38be57ad769c958bb47ad369f258114730364f256e148d03acf2cae1e9d008bf27ae469d658c847ba36ac259e14800371f263e155d047cf39ae2b9d1d8c0f7af169e358d547c736b925ab149d038ef270e162d054cf46ae389d2a8c1c7b0e69f058e247d436c625b814aa039bf28de17fd061cf53ae459d378c297b1b6a0d58ff47e136d325c514b703a8f29ae18cd07ecf60ae529d448c367b286a1a590c47fe36e025d214c403b5f2a7e199d08bcf7dae6f9d518c437b356a275919480b36fd25ef14d103c2f2b4e1a6d098cf8aae7c9d6e8c507b426a3459264818370a25fc14ee03dff2c1e1b3d0a5cf97ae899d7b8c6d7b5f6a41593348253717260914fb03ecf2dee1c0d0b2cfa4ae969d888c7a7b6c6a5e5940483237242616150803f9f2ebe1ddd0cfcfb1aea39d958c877b796a6b595d484f3731262315150406f2f8e1ead0dccfceaeb09da28c947b866a78596a485c374e263015220413f305e1f7d0e9cfdbaecd9dbf8ca17b936a8559774869375b264d153f0420f312e204d0f6cfe8aeda9dcc8cbe7ba06a92598448763768265a154c043df32fe211d103cff5aee79dd98ccb7bbd6aaf59914883377526671559044af33ce22ed110c002bef49de68cd87bca6abc59ae48903782267415660457f349e23bd12dc01fbf019df38ce57bd76ac959bb48ad379f268115730464f356e248d13ac02cbf1e9e008cf27be46ad659c848ba37ac269e15800471f363e255d147c039bf2b9e1d8d0f7bf16ae359d548c737b926ab159d048ef370e262d154c046bf389e2a8d1c7c0e6af059e248d437c626b815aa049bf38de27fd161c053bf459e378d297c1b6b0d59ff48e137d326c515b704a8f39ae28cd17ec060bf529e448d367c286b1a5a0c48fe37e026d215c404b5f3a7e299d18bc07dbf6f9e518d437c356b275a19490b37fd26ef15d104c2f3b4e2a6d198c08abf7c9e6e8d507c426b345a264918380a26fc15ee04dff3c1e2b3d1a5c097bf899e7b8d6d7c5f6b415a3349253817270915fb04ecf3dee2c0d1b2c0a4bf969e888d7a7c6c6b5e5a40493238242716160804f9f3ebe2ddd1cfc0b1bfa39e958d877c796b6b5a5d494f3831272316150506f3f8e2ead1dcc0cebfb09ea28d947c866b785a6a495c384e273016220513f405e2f7d1e9c0dbbfcd9ebf8da17c936b855a774969385b274d163f0520f412e304d1f6c0e8bfda9ecc8dbe7ca06b925a8449763868275a164c053df42fe311d203c0f5bfe79ed98dcb7cbd6baf5a914983387527671659054af43ce32ed210c102bff49ee68dd87cca6bbc5aae49903882277416660557f449e33bd22dc11fb001aef38de57cd76bc95abb49ad389f278116730564f456e348d23ac12cb01eaf008df27ce46bd65ac849ba38ac279e16800571f463e355d247c139b02baf1d8e0f7cf16be35ad549c738b927ab169d058ef470e362d254c146b038af2a8e1c7d0e6bf05ae249d438c627b816aa059bf48de37fd261c153b045af378e297d1b6",
+    "result": "appended",
+    "acked_samples": 9600000
+   },
+   {
+    "op": "append",
+    "first_sample": 9600000,
+    "pcm_hex": "0380",
+    "result": "refused",
+    "acked_samples": 9600000
+   },
+   {
+    "op": "end",
+    "first_sample": 9598400,
+    "end_sample": 9600000,
+    "sha256": "549a48320fb7e62cb2bacdc649ea2f7b4d12081f277dd7b6ae96962df21afc47",
+    "outcome": "rejected",
+    "reason": "too_long",
+    "pcm_hex": "",
+    "samples": 0,
+    "marks": [],
+    "captures": []
+   }
+  ]
+ },
+ {
+  "name": "span_of_only_absent_samples_is_empty",
+  "frame_samples": 2,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff",
+    "result": "appended",
+    "acked_samples": 2
+   },
+   {
+    "op": "mark",
+    "kind": "gap",
+    "first_sample": 2,
+    "end_sample": 4,
+    "result": "recorded",
+    "acked_samples": 4
+   },
+   {
+    "op": "end",
+    "first_sample": 2,
+    "end_sample": 4,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "outcome": "rejected",
+    "reason": "empty",
+    "pcm_hex": "",
+    "samples": 0,
+    "marks": [],
+    "captures": []
+   }
+  ]
+ },
+ {
+  "name": "reply_playing_past_the_limit_refuses_turn",
+  "frame_samples": 2,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff",
+    "result": "appended",
+    "acked_samples": 2
+   },
+   {
+    "op": "mark",
+    "kind": "reply_playing",
+    "first_sample": 0,
+    "end_sample": 5,
+    "result": "refused",
+    "acked_samples": 2
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 2,
+    "sha256": "13ce671037f746baf19cd506fff13b71d811b51e0e11563528e9c57b3ac2381c",
+    "outcome": "rejected",
+    "reason": "too_long",
+    "pcm_hex": "",
+    "samples": 0,
+    "marks": [],
+    "captures": []
+   }
+  ],
+  "max_samples": 4
+ },
+ {
+  "name": "marks_are_capped",
+  "frame_samples": 2,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff",
+    "result": "appended",
+    "acked_samples": 2
+   },
+   {
+    "op": "mark",
+    "kind": "reply_playing",
+    "first_sample": 0,
+    "end_sample": 1,
+    "result": "recorded",
+    "acked_samples": 2
+   },
+   {
+    "op": "mark",
+    "kind": "reply_playing",
+    "first_sample": 0,
+    "end_sample": 2,
+    "result": "recorded",
+    "acked_samples": 2
+   },
+   {
+    "op": "mark",
+    "kind": "reply_playing",
+    "first_sample": 0,
+    "end_sample": 1,
+    "result": "duplicate",
+    "acked_samples": 2
+   },
+   {
+    "op": "mark",
+    "kind": "reply_playing",
+    "first_sample": 1,
+    "end_sample": 2,
+    "result": "refused",
+    "acked_samples": 2
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 2,
+    "sha256": "13ce671037f746baf19cd506fff13b71d811b51e0e11563528e9c57b3ac2381c",
+    "outcome": "rejected",
+    "reason": "too_many_records",
+    "pcm_hex": "",
+    "samples": 0,
+    "marks": [],
+    "captures": []
+   }
+  ],
+  "max_marks": 2
+ },
+ {
+  "name": "capture_records_are_capped",
+  "frame_samples": 2,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff",
+    "result": "appended",
+    "acked_samples": 2
+   },
+   {
+    "op": "capture",
+    "first_sample": 2,
+    "capture": {
+     "kind": "mstp",
+     "settings": {
+      "echoCancellation": false,
+      "noiseSuppression": true,
+      "autoGainControl": null,
+      "sampleRate": 48000,
+      "channelCount": 1
+     },
+     "browser": {
+      "family": "chrome-android",
+      "version": "131.0.6778.135"
+     },
+     "resampler": {
+      "id": "capture-v61-sinc16",
+      "version": "1"
+     },
+     "build": "therapy-shell-v82"
+    },
+    "cause": null,
+    "result": "recorded",
+    "acked_samples": 2
+   },
+   {
+    "op": "append",
+    "first_sample": 2,
+    "pcm_hex": "007f0080",
+    "result": "appended",
+    "acked_samples": 4
+   },
+   {
+    "op": "capture",
+    "first_sample": 4,
+    "capture": {
+     "kind": "mstp",
+     "settings": {
+      "echoCancellation": true,
+      "noiseSuppression": true,
+      "autoGainControl": null,
+      "sampleRate": 48000,
+      "channelCount": 1
+     },
+     "browser": {
+      "family": "chrome-android",
+      "version": "131.0.6778.135"
+     },
+     "resampler": {
+      "id": "capture-v61-sinc16",
+      "version": "1"
+     },
+     "build": "therapy-shell-v82"
+    },
+    "cause": null,
+    "result": "refused",
+    "acked_samples": 4
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 4,
+    "sha256": "2719132228a6ab150a97b707c793d3269ef4561132e8505905c6d1d311cb1722",
+    "outcome": "rejected",
+    "reason": "too_many_records",
+    "pcm_hex": "",
+    "samples": 0,
+    "marks": [],
+    "captures": []
+   }
+  ],
+  "max_captures": 2
+ },
+ {
+  "name": "consecutive_gaps_coalesce",
+  "frame_samples": 2,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "append",
+    "first_sample": 0,
+    "pcm_hex": "0201feff",
+    "result": "appended",
+    "acked_samples": 2
+   },
+   {
+    "op": "mark",
+    "kind": "gap",
+    "first_sample": 2,
+    "end_sample": 3,
+    "result": "recorded",
+    "acked_samples": 3
+   },
+   {
+    "op": "mark",
+    "kind": "gap",
+    "first_sample": 3,
+    "end_sample": 5,
+    "result": "recorded",
+    "acked_samples": 5
+   },
+   {
+    "op": "mark",
+    "kind": "gap",
+    "first_sample": 3,
+    "end_sample": 5,
+    "result": "duplicate",
+    "acked_samples": 5
+   },
+   {
+    "op": "mark",
+    "kind": "gap",
+    "first_sample": 2,
+    "end_sample": 3,
+    "result": "duplicate",
+    "acked_samples": 5
+   },
+   {
+    "op": "append",
+    "first_sample": 5,
+    "pcm_hex": "007f0080",
+    "result": "appended",
+    "acked_samples": 7
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 7,
+    "sha256": "2719132228a6ab150a97b707c793d3269ef4561132e8505905c6d1d311cb1722",
+    "outcome": "accepted",
+    "reason": null,
+    "pcm_hex": "0201feff007f0080",
+    "samples": 4,
+    "marks": [
+     [
+      "gap",
+      2,
+      5
+     ]
+    ],
+    "captures": [
+     [
+      0,
+      null,
+      {
+       "kind": "mstp",
+       "settings": {
+        "echoCancellation": true,
+        "noiseSuppression": true,
+        "autoGainControl": null,
+        "sampleRate": 48000,
+        "channelCount": 1
+       },
+       "browser": {
+        "family": "chrome-android",
+        "version": "131.0.6778.135"
+       },
+       "resampler": {
+        "id": "capture-v61-sinc16",
+        "version": "1"
+       },
+       "build": "therapy-shell-v82"
+      }
+     ]
+    ]
+   }
+  ],
+  "max_marks": 1
+ },
+ {
+  "name": "gap_mark_past_the_limit_refuses_turn",
+  "frame_samples": 2,
+  "capture": {
+   "kind": "mstp",
+   "settings": {
+    "echoCancellation": true,
+    "noiseSuppression": true,
+    "autoGainControl": null,
+    "sampleRate": 48000,
+    "channelCount": 1
+   },
+   "browser": {
+    "family": "chrome-android",
+    "version": "131.0.6778.135"
+   },
+   "resampler": {
+    "id": "capture-v61-sinc16",
+    "version": "1"
+   },
+   "build": "therapy-shell-v82"
+  },
+  "steps": [
+   {
+    "op": "mark",
+    "kind": "gap",
+    "first_sample": 0,
+    "end_sample": 5,
+    "result": "refused",
+    "acked_samples": 0
+   },
+   {
+    "op": "end",
+    "first_sample": 0,
+    "end_sample": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "outcome": "rejected",
+    "reason": "too_long",
+    "pcm_hex": "",
+    "samples": 0,
+    "marks": [],
+    "captures": []
+   }
+  ],
+  "max_samples": 4
+ }
+]

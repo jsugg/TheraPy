@@ -1,4 +1,4 @@
-# Initial alert rules (obs plan §9): consecutive-event/absolute symptoms
+# Initial alert rules: consecutive-event/absolute symptoms
 # only; thresholds tuned after the O4 dogfood baseline. Content, product
 # IDs, session counts, insight decisions, and engagement proxies are never
 # alert inputs. Every group has a runbook in deploy/observability/runbooks.
@@ -72,7 +72,7 @@ groups:
             relativeTimeRange: {from: 600, to: 0}
             datasourceUid: prometheus
             model:
-              expr: sum(rate(therapy_broad_span_drops_total{reason=~"forbidden_attribute|unknown_scope"}[5m]))
+              expr: (sum(rate(therapy_broad_span_attribute_drops_total{scope="therapy.broad"}[5m])) or vector(0)) + (sum(rate(therapy_broad_spans_dropped_total[5m])) or vector(0))
               instant: true
               range: false
               refId: A
@@ -127,7 +127,17 @@ groups:
             relativeTimeRange: {from: 600, to: 0}
             datasourceUid: prometheus
             model:
-              expr: sum(increase(therapy_voice_connections_total{outcome="error"}[5m]))
+              # `outcome!="success"` rather than a value: this instrument does not
+              # have an `error` outcome and never did. `negotiate` records the
+              # finite set success|conflict|invalid|no_answer|unavailable, and the
+              # `error` this alert asked for is the vocabulary of the *log* event
+              # emitted beside it, which collapses the same variable to
+              # success|error. Naming it here matched nothing, so a critical alert
+              # on repeated negotiation failure could not fire for as long as it
+              # existed. Negating the one success value also keeps a failure
+              # outcome added later inside the alert by default, which is the
+              # safe direction for this to drift.
+              expr: sum(increase(therapy_voice_connections_total{outcome!="success"}[5m]))
               instant: true
               range: false
               refId: A

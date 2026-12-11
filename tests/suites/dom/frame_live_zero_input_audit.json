@@ -1,0 +1,37 @@
+{
+  "base": "03e5bf5f",
+  "verdict": "PASS",
+  "files": [
+    {
+      "file": "tests/suites/dom/ramp_microphone.py",
+      "newFixtureFile": false,
+      "acorn": "8.8.1",
+      "checks": {
+        "assertions": {
+          "before": 3,
+          "after": 3,
+          "removedOrChanged": 0,
+          "beforeSha256": "4b97991cf851429d8e584439fff170356c0f453710f567cedbd0211da567657e",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 2,
+          "after": 2,
+          "removedOrChanged": 0,
+          "beforeSha256": "55c739c261dc4132517004e4b39bc79173ca878b1e00424555f46ac0ae8ed699",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 4,
+          "after": 4,
+          "removedOrChanged": 0,
+          "beforeSha256": "a3bb51529f2ec1f66b48866eeee006b0439db8fabfbb38f8de5c26fec25d6f69",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "835c43cb15feedd1cd3f324cb9266cad094bda56c5f7f1eb9b9abf9de939634e",
+      "afterFileSha256": "03ca5079e3c37b00978cb479ab71cb14109368fbdc473817bcf5b9eed1d45fe8"
+    }
+  ]
+}

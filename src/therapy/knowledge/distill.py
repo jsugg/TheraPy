@@ -1,16 +1,20 @@
 """Transactional session distillation and evidence-gated graduation (Phase 4 B).
 
-LLM output is untrusted: complete schema validation runs before writes, source
-authority is assigned here, and every stored quote is matched to an actual user
-turn. Candidate/evidence writes and inbox consumption commit as one transaction.
+LLM output is untrusted: each candidate's complete schema is validated before
+writes, and a candidate that fails is dropped (counted by reason) rather than
+repaired; an edge goes with a dropped or unresolvable endpoint, and a batch with
+nothing valid fails as a whole. Source authority is assigned here, and every
+stored quote is matched to an actual user turn. Candidate/evidence writes and
+inbox consumption commit as one transaction.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
-import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, TypedDict, cast
@@ -20,9 +24,16 @@ from therapy.knowledge.schema import (
     NODE_TYPES,
     canonical_edge_type,
     canonical_node_type,
+    normalize_statement,
 )
-from therapy.knowledge.user_model import GraphQuote, UserModel
+from therapy.knowledge.user_model import (
+    GraphQuote,
+    SessionLease,
+    SessionLeaseRevokedError,
+    UserModel,
+)
 from therapy.memory.summarizer import complete, render_transcript
+from therapy.observability import clock
 from therapy.observability.model import InteractionOperation
 
 EXTRACTOR_VERSION = "phase4-distill-v2"
@@ -35,6 +46,21 @@ type Extractor = Callable[[str, list[str]], Awaitable[list[RawCandidate]]]
 type Judger = Callable[[Literal["node", "edge"], Mapping[str, object]], Awaitable[bool]]
 type DistillationAttemptOutcome = Literal["success", "invalid", "retry", "error"]
 type CandidateDisposition = Literal["candidate", "promoted", "proposed", "deferred"]
+type DropReason = Literal[
+    "unknown_kind",
+    "unknown_field",
+    "unknown_type",
+    "invalid_field",
+    "endpoint_missing",
+    "quote_not_verbatim",
+    "endpoint_dropped",
+    "endpoint_unresolved",
+    "self_loop",
+]
+type DropKind = Literal["node", "edge", "unknown"]
+type DropKey = tuple[DropKind, DropReason]
+
+logger = logging.getLogger(__name__)
 
 
 def _required_int(value: object, field: str) -> int:
@@ -92,19 +118,52 @@ def _record_validation_failure(category: Literal["schema", "json", "value"]) -> 
     )
 
 
+def _record_drops(dropped: Mapping[DropKey, int], offered: int) -> None:
+    """Count and log dropped candidates by kind and reason, never their content."""
+    if not dropped:
+        return
+    from therapy.observability import telemetry
+
+    for (kind, reason), count in sorted(dropped.items()):
+        telemetry.record_metric(
+            "therapy_distillation_dropped_candidates_total",
+            count,
+            {"kind": kind, "reason": reason},
+        )
+    logger.info(
+        "distillation dropped %d of %d candidates: %s",
+        sum(dropped.values()),
+        offered,
+        ", ".join(
+            f"{kind}/{reason}={count}"
+            for (kind, reason), count in sorted(dropped.items())
+        ),
+    )
+
+
 def _record_duration(outcome: Literal["success", "error"], started: float) -> None:
     """Record one complete distillation duration."""
     from therapy.observability import telemetry
 
+    # Nothing here but the duration, so an unmeasurable interval leaves nothing
+    # honest to publish; the run's own outcome is counted by `_record_run`.
+    elapsed = clock.measure(started)
+    if elapsed is None:
+        clock.record_clock_refusal()
+        return
     telemetry.record_metric(
         "therapy_distillation_seconds",
-        time.monotonic() - started,
+        elapsed,
         {"outcome": outcome},
     )
 
 
 class CandidateValidationError(ValueError):
     """Extractor output failed complete boundary validation."""
+
+    def __init__(self, message: str, reason: DropReason = "invalid_field") -> None:
+        super().__init__(message)
+        self.reason: DropReason = reason
 
 
 class ValidatedNode(TypedDict):
@@ -167,20 +226,45 @@ class DistillResult:
         return self.proposed_nodes
 
 
+def _bare_objects(text: str) -> str:
+    """Wrap a comma- or whitespace-separated run of JSON objects as one array."""
+    decoder = json.JSONDecoder()
+    spans: list[str] = []
+    index = 0
+    while index < len(text):
+        try:
+            _, end = decoder.raw_decode(text, index)
+        except json.JSONDecodeError:
+            return text
+        spans.append(text[index:end])
+        index = end
+        while index < len(text) and text[index] in " \t\r\n,":
+            index += 1
+    return "[" + ",".join(spans) + "]"
+
+
 def parse_candidates(raw: str) -> list[dict[str, object]]:
-    """Parse strict JSON array, allowing only one surrounding Markdown fence."""
+    """Parse strict JSON array, allowing only one surrounding Markdown fence.
+
+    The local model sometimes leaves out the array brackets around its objects;
+    a run of bare objects with nothing else around them is read as that array.
+    """
     text = raw.strip()
     if text.startswith("```"):
         lines = text.splitlines()
         if len(lines) < 3 or lines[-1].strip() != "```":
             raise CandidateValidationError("unterminated JSON fence")
         text = "\n".join(lines[1:-1]).strip()
+    if text.startswith("{"):
+        text = _bare_objects(text)
     if not text.startswith("[") or not text.endswith("]"):
         raise CandidateValidationError("extractor must return only one JSON array")
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError as error:
-        raise CandidateValidationError(f"invalid candidate JSON: {error.msg}") from error
+        raise CandidateValidationError(
+            f"invalid candidate JSON: {error.msg}"
+        ) from error
     if not isinstance(parsed, list):
         raise CandidateValidationError("candidate root must be an array")
     parsed_items = cast(list[object], parsed)
@@ -220,14 +304,21 @@ def _raw_quotes(value: object) -> list[str]:
         )
     quotes: list[str] = []
     for item in items:
+        if isinstance(item, str):
+            quotes.append(_bounded_text(item, "quote", 8_000))
+            continue
         if not isinstance(item, dict):
-            raise CandidateValidationError("quote objects may contain text/language only")
+            raise CandidateValidationError(
+                "quote objects may contain text/language only"
+            )
         raw_item = cast(dict[object, object], item)
         if not all(isinstance(key, str) for key in raw_item):
             raise CandidateValidationError("quote field names must be strings")
         quote = cast(dict[str, object], raw_item)
         if set(quote) - {"text", "language", "lang"}:
-            raise CandidateValidationError("quote objects may contain text/language only")
+            raise CandidateValidationError(
+                "quote objects may contain text/language only"
+            )
         quotes.append(_bounded_text(quote.get("text"), "quote.text", 8_000))
     return quotes
 
@@ -243,16 +334,22 @@ def _raw_aliases(value: object) -> list[dict[str, str]]:
     aliases: list[dict[str, str]] = []
     for item in items:
         if isinstance(item, str):
-            aliases.append({"text": _bounded_text(item, "alias", 1_000), "language": "und"})
+            aliases.append(
+                {"text": _bounded_text(item, "alias", 1_000), "language": "und"}
+            )
             continue
         if not isinstance(item, dict):
-            raise CandidateValidationError("alias must be string or text/language object")
+            raise CandidateValidationError(
+                "alias must be string or text/language object"
+            )
         raw_item = cast(dict[object, object], item)
         if not all(isinstance(key, str) for key in raw_item):
             raise CandidateValidationError("alias field names must be strings")
         alias = cast(dict[str, object], raw_item)
         if set(alias) - {"text", "language"}:
-            raise CandidateValidationError("alias must be string or text/language object")
+            raise CandidateValidationError(
+                "alias must be string or text/language object"
+            )
         aliases.append(
             {
                 "text": _bounded_text(alias.get("text"), "alias.text", 1_000),
@@ -262,75 +359,85 @@ def _raw_aliases(value: object) -> list[dict[str, str]]:
     return aliases
 
 
+def _validate_candidate(index: int, candidate: RawCandidate) -> dict[str, object]:
+    """Validate one candidate's schema and canonicalize its registry values."""
+    kind = candidate.get("kind")
+    if kind == "node":
+        allowed = {
+            "kind",
+            "type",
+            "statement",
+            "quotes",
+            "aliases",
+            "never_initiate",
+        }
+        if set(candidate) - allowed:
+            raise CandidateValidationError(
+                f"node candidate {index} has unknown fields: {sorted(set(candidate) - allowed)}",
+                "unknown_field",
+            )
+        never_initiate = candidate.get("never_initiate", False)
+        if not isinstance(never_initiate, bool):
+            raise CandidateValidationError("never_initiate must be boolean")
+        node_type = _registry_type(candidate, canonical_node_type)
+        return {
+            "kind": "node",
+            "type": node_type,
+            "statement": _bounded_text(candidate.get("statement"), "statement"),
+            "raw_quotes": _raw_quotes(candidate.get("quotes")),
+            "aliases": _raw_aliases(candidate.get("aliases")),
+            "never_initiate": never_initiate,
+        }
+    if kind == "edge":
+        allowed = {"kind", "type", "src", "dst", "statement", "quotes"}
+        # Node-only fields the model copies onto edges, harmless only when empty.
+        if candidate.get("aliases", []) == []:
+            allowed.add("aliases")
+        if candidate.get("never_initiate", False) is False:
+            allowed.add("never_initiate")
+        if set(candidate) - allowed:
+            raise CandidateValidationError(
+                f"edge candidate {index} has unknown fields: {sorted(set(candidate) - allowed)}",
+                "unknown_field",
+            )
+        edge_type = _registry_type(candidate, canonical_edge_type)
+        try:
+            src = _bounded_text(candidate.get("src"), "src")
+            dst = _bounded_text(candidate.get("dst"), "dst")
+        except CandidateValidationError as error:
+            raise CandidateValidationError(str(error), "endpoint_missing") from error
+        return {
+            "kind": "edge",
+            "type": edge_type,
+            "src": src,
+            "dst": dst,
+            "statement": _bounded_text(candidate.get("statement"), "statement"),
+            "raw_quotes": _raw_quotes(candidate.get("quotes")),
+        }
+    raise CandidateValidationError(
+        f"candidate {index} kind must be node or edge", "unknown_kind"
+    )
+
+
+def _registry_type(candidate: RawCandidate, canonical: Callable[[str], str]) -> str:
+    text = _bounded_text(candidate.get("type"), "type", 100)
+    try:
+        return canonical(text)
+    except ValueError as error:
+        raise CandidateValidationError(str(error), "unknown_type") from error
+
+
 def validate_candidates(candidates: Sequence[RawCandidate]) -> list[dict[str, object]]:
-    """Validate complete candidate schema and canonicalize registry values."""
+    """Validate complete candidate schema, rejecting the batch on any failure."""
     if len(candidates) > MAX_CANDIDATES:
         raise CandidateValidationError(f"candidate count exceeds {MAX_CANDIDATES}")
-    validated: list[dict[str, object]] = []
-    for index, candidate in enumerate(candidates):
-        kind = candidate.get("kind")
-        if kind == "node":
-            allowed = {
-                "kind",
-                "type",
-                "statement",
-                "quotes",
-                "aliases",
-                "never_initiate",
-            }
-            if set(candidate) - allowed:
-                raise CandidateValidationError(
-                    f"node candidate {index} has unknown fields: {sorted(set(candidate) - allowed)}"
-                )
-            never_initiate = candidate.get("never_initiate", False)
-            if not isinstance(never_initiate, bool):
-                raise CandidateValidationError("never_initiate must be boolean")
-            try:
-                node_type = canonical_node_type(_bounded_text(candidate.get("type"), "type", 100))
-            except ValueError as error:
-                raise CandidateValidationError(str(error)) from error
-            validated.append(
-                {
-                    "kind": "node",
-                    "type": node_type,
-                    "statement": _bounded_text(candidate.get("statement"), "statement"),
-                    "raw_quotes": _raw_quotes(candidate.get("quotes")),
-                    "aliases": _raw_aliases(candidate.get("aliases")),
-                    "never_initiate": never_initiate,
-                }
-            )
-            continue
-        if kind == "edge":
-            allowed = {"kind", "type", "src", "dst", "statement", "quotes"}
-            if set(candidate) - allowed:
-                raise CandidateValidationError(
-                    f"edge candidate {index} has unknown fields: {sorted(set(candidate) - allowed)}"
-                )
-            try:
-                edge_type = canonical_edge_type(_bounded_text(candidate.get("type"), "type", 100))
-            except ValueError as error:
-                raise CandidateValidationError(str(error)) from error
-            validated.append(
-                {
-                    "kind": "edge",
-                    "type": edge_type,
-                    "src": _bounded_text(candidate.get("src"), "src"),
-                    "dst": _bounded_text(candidate.get("dst"), "dst"),
-                    "statement": _bounded_text(candidate.get("statement"), "statement"),
-                    "raw_quotes": _raw_quotes(candidate.get("quotes")),
-                }
-            )
-            continue
-        raise CandidateValidationError(f"candidate {index} kind must be node or edge")
-    return validated
+    return [
+        _validate_candidate(index, candidate)
+        for index, candidate in enumerate(candidates)
+    ]
 
 
-def verify_quotes(
-    candidates: Sequence[Mapping[str, object]],
-    turns: Sequence[Mapping[str, object]],
-    session_id: str,
-) -> list[ValidatedCandidate]:
-    """Replace model quote metadata with exact user-turn provenance."""
+def _user_turns(turns: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:
     user_turns: list[Mapping[str, object]] = []
     for turn in turns:
         role = turn.get("role")
@@ -339,58 +446,156 @@ def verify_quotes(
             raise CandidateValidationError("turns require valid role and text")
         if role == "user":
             user_turns.append(turn)
-    verified: list[ValidatedCandidate] = []
-    for candidate in candidates:
-        quotes: list[GraphQuote] = []
-        for quote_text in cast(list[str], candidate.get("raw_quotes", [])):
-            match = next(
-                (turn for turn in user_turns if quote_text in str(turn["text"])), None
+    return user_turns
+
+
+def _verify_candidate(
+    candidate: Mapping[str, object],
+    user_turns: Sequence[Mapping[str, object]],
+    session_id: str,
+) -> ValidatedCandidate:
+    quotes: list[GraphQuote] = []
+    for quote_text in cast(list[str], candidate.get("raw_quotes", [])):
+        match = next(
+            (turn for turn in user_turns if quote_text in str(turn["text"])), None
+        )
+        if match is None:
+            raise CandidateValidationError(
+                f"quote is not verbatim in a user turn: {quote_text[:120]!r}",
+                "quote_not_verbatim",
             )
-            if match is None:
-                raise CandidateValidationError(
-                    f"quote is not verbatim in a user turn: {quote_text[:120]!r}"
+        quote: GraphQuote = {
+            "text": quote_text,
+            "language": str(match.get("language", "und")),
+            "session_id": session_id,
+        }
+        if isinstance(match.get("id"), int):
+            quote["turn_id"] = cast(int, match["id"])
+        if isinstance(match.get("ts"), str):
+            quote["observed_at"] = cast(str, match["ts"])
+        quotes.append(quote)
+    if candidate["kind"] == "node":
+        aliases = cast(list[dict[str, str]], candidate.get("aliases", []))
+        aliases.extend(
+            {"text": quote["text"], "language": quote["language"]} for quote in quotes
+        )
+        return {
+            "kind": "node",
+            "type": str(candidate["type"]),
+            "statement": str(candidate["statement"]),
+            "quotes": quotes,
+            "aliases": aliases,
+            "never_initiate": bool(candidate["never_initiate"]),
+        }
+    return {
+        "kind": "edge",
+        "type": str(candidate["type"]),
+        "src": str(candidate["src"]),
+        "dst": str(candidate["dst"]),
+        "statement": str(candidate["statement"]),
+        "quotes": quotes,
+    }
+
+
+def verify_quotes(
+    candidates: Sequence[Mapping[str, object]],
+    turns: Sequence[Mapping[str, object]],
+    session_id: str,
+) -> list[ValidatedCandidate]:
+    """Replace model quote metadata with exact user-turn provenance."""
+    user_turns = _user_turns(turns)
+    return [
+        _verify_candidate(candidate, user_turns, session_id) for candidate in candidates
+    ]
+
+
+def _reference_keys(candidate: Mapping[str, object]) -> set[str]:
+    """Every text an edge could use to point at this node candidate."""
+    texts: list[object] = [candidate.get("statement")]
+    for field_name in ("aliases", "quotes"):
+        items = candidate.get(field_name)
+        if isinstance(items, list):
+            for item in cast(list[object], items):
+                if isinstance(item, dict):
+                    texts.append(cast(dict[object, object], item).get("text"))
+                else:
+                    texts.append(item)
+    return {
+        normalize_statement(text)
+        for text in texts
+        if isinstance(text, str) and text.strip()
+    }
+
+
+@dataclass(frozen=True)
+class CandidateSelection:
+    """The candidates valid on their own, and what was dropped and why."""
+
+    kept: list[ValidatedCandidate]
+    dropped: Counter[DropKey]
+    first_error: CandidateValidationError | None
+
+
+def select_candidates(
+    candidates: Sequence[RawCandidate],
+    turns: Sequence[Mapping[str, object]],
+    session_id: str,
+) -> CandidateSelection:
+    """Keep each candidate that is valid on its own; never repair the others.
+
+    An edge pointing at a dropped node goes with it, since it would otherwise
+    attach to nothing or to a different node.
+    """
+    if len(candidates) > MAX_CANDIDATES:
+        raise CandidateValidationError(f"candidate count exceeds {MAX_CANDIDATES}")
+    user_turns = _user_turns(turns)
+    valid: list[ValidatedCandidate] = []
+    dropped: Counter[DropKey] = Counter()
+    first_error: CandidateValidationError | None = None
+    dropped_references: set[str] = set()
+    for index, candidate in enumerate(candidates):
+        try:
+            valid.append(
+                _verify_candidate(
+                    _validate_candidate(index, candidate), user_turns, session_id
                 )
-            quote: GraphQuote = {
-                "text": quote_text,
-                "language": str(match.get("language", "und")),
-                "session_id": session_id,
-            }
-            if isinstance(match.get("id"), int):
-                quote["turn_id"] = cast(int, match["id"])
-            if isinstance(match.get("ts"), str):
-                quote["observed_at"] = cast(str, match["ts"])
-            quotes.append(quote)
+            )
+        except CandidateValidationError as error:
+            raw_kind = candidate.get("kind")
+            kind: DropKind = "unknown"
+            if raw_kind == "node":
+                kind = "node"
+            elif raw_kind == "edge":
+                kind = "edge"
+            dropped[(kind, error.reason)] += 1
+            first_error = first_error or error
+            if kind == "node":
+                dropped_references |= _reference_keys(candidate)
+    for candidate in valid:
         if candidate["kind"] == "node":
-            aliases = cast(list[dict[str, str]], candidate.get("aliases", []))
-            aliases.extend(
-                {"text": quote["text"], "language": quote["language"]}
-                for quote in quotes
+            dropped_references -= _reference_keys(candidate)
+    kept: list[ValidatedCandidate] = []
+    for candidate in valid:
+        if (
+            candidate["kind"] == "edge"
+            and {
+                normalize_statement(candidate["src"]),
+                normalize_statement(candidate["dst"]),
+            }
+            & dropped_references
+        ):
+            dropped[("edge", "endpoint_dropped")] += 1
+            first_error = first_error or CandidateValidationError(
+                "edge endpoint was dropped", "endpoint_dropped"
             )
-            verified.append(
-                {
-                    "kind": "node",
-                    "type": str(candidate["type"]),
-                    "statement": str(candidate["statement"]),
-                    "quotes": quotes,
-                    "aliases": aliases,
-                    "never_initiate": bool(candidate["never_initiate"]),
-                }
-            )
-        else:
-            verified.append(
-                {
-                    "kind": "edge",
-                    "type": str(candidate["type"]),
-                    "src": str(candidate["src"]),
-                    "dst": str(candidate["dst"]),
-                    "statement": str(candidate["statement"]),
-                    "quotes": quotes,
-                }
-            )
-    return verified
+            continue
+        kept.append(candidate)
+    return CandidateSelection(kept=kept, dropped=dropped, first_error=first_error)
 
 
-async def extract_candidates(transcript: str, observations: list[str]) -> list[RawCandidate]:
+async def extract_candidates(
+    transcript: str, observations: list[str]
+) -> list[RawCandidate]:
     """Call provider-agnostic extractor and parse strict JSON output."""
     system = EXTRACTION_PROMPT.format(
         types=", ".join(NODE_TYPES), edge_types=", ".join(EDGE_TYPES)
@@ -421,10 +626,17 @@ async def judge_candidate(
         ensure_ascii=False,
     )
     answer = (
-        await complete(
-            JUDGMENT_PROMPT, body, max_tokens=8, operation=InteractionOperation.JUDGE
+        (
+            await complete(
+                JUDGMENT_PROMPT,
+                body,
+                max_tokens=8,
+                operation=InteractionOperation.JUDGE,
+            )
         )
-    ).strip().casefold()
+        .strip()
+        .casefold()
+    )
     return answer == "yes"
 
 
@@ -438,8 +650,12 @@ async def _extract_with_retry(
     last_error: BaseException | None = None
     for attempt in range(MAX_EXTRACTION_ATTEMPTS):
         try:
-            validated = validate_candidates(await extractor(transcript, observations))
-            verified = verify_quotes(validated, turns, session_id)
+            raw = await extractor(transcript, observations)
+            selection = select_candidates(raw, turns, session_id)
+            _record_drops(selection.dropped, len(raw))
+            if selection.first_error is not None and not selection.kept:
+                raise selection.first_error
+            verified = selection.kept
         except TimeoutError as error:
             _record_attempt("retry")
             last_error = error
@@ -474,8 +690,13 @@ async def graduate(
     model: UserModel,
     *,
     judger: Judger | None = None,
+    lease: SessionLease | None = None,
 ) -> tuple[list[int], list[int]]:
-    """Run explicit longitudinal judgment for eligible node and edge claims."""
+    """Run explicit longitudinal judgment for eligible node and edge claims.
+
+    A judgment can take the model a while, so a finalizer's lease can be gone by
+    the time one comes back: each write is made under `lease` (C2 LD20).
+    """
     judge = judger or judge_candidate
     proposed_nodes: list[int] = []
     proposed_edges: list[int] = []
@@ -489,9 +710,9 @@ async def graduate(
                 continue
             if await judge(claim_kind, claim):
                 proposed = (
-                    model.propose(claim_id)
+                    model.propose(claim_id, lease=lease)
                     if claim_kind == "node"
-                    else model.propose_edge(claim_id)
+                    else model.propose_edge(claim_id, lease=lease)
                 )
                 if proposed:
                     (proposed_nodes if claim_kind == "node" else proposed_edges).append(
@@ -499,7 +720,7 @@ async def graduate(
                     )
                     _record_candidates("proposed", 1)
             else:
-                model.defer_proposal(claim_kind, claim_id)
+                model.defer_proposal(claim_kind, claim_id, lease=lease)
                 _record_candidates("deferred", 1)
     return proposed_nodes, proposed_edges
 
@@ -529,9 +750,14 @@ async def distill_session(
     extractor: Extractor | None = None,
     judger: Judger | None = None,
     extractor_version: str = EXTRACTOR_VERSION,
+    lease_g: int | None = None,
 ) -> DistillResult:
-    """Distill one session idempotently; failed validation consumes nothing."""
-    started = time.monotonic()
+    """Distill one session idempotently; failed validation consumes nothing.
+
+    `lease_g` is the finalizer's: the result is applied, and its claims graduated,
+    only while the session still carries it (C2 LD20).
+    """
+    started = clock.now()
     run_id: str | None = None
     try:
         if session_id is None:
@@ -541,12 +767,10 @@ async def distill_session(
         if existing is not None and existing["state"] == "succeeded":
             result = cast(dict[str, list[int]], existing.get("result", {}))
             promoted_nodes = [
-                _required_int(item, "node_id")
-                for item in result.get("node_ids", [])
+                _required_int(item, "node_id") for item in result.get("node_ids", [])
             ]
             promoted_edges = [
-                _required_int(item, "edge_id")
-                for item in result.get("edge_ids", [])
+                _required_int(item, "edge_id") for item in result.get("edge_ids", [])
             ]
             idempotent_result = DistillResult(
                 run_id=run_id,
@@ -575,21 +799,33 @@ async def distill_session(
             session_id,
         )
         _record_candidates("candidate", len(verified))
-        inbox_ids = [
-            _required_int(row["id"], "observation_id") for row in pending
-        ]
-        run_id, node_ids, edge_ids = model.apply_distillation(
-            session_id=session_id,
-            extractor_version=extractor_version,
-            candidates=cast(list[Mapping[str, object]], verified),
-            inbox_ids=inbox_ids,
-        )
+        inbox_ids = [_required_int(row["id"], "observation_id") for row in pending]
+        apply_drops: Counter[DropKey] = Counter()
+
+        def drop_edge(reason: Literal["endpoint_unresolved", "self_loop"]) -> None:
+            apply_drops[("edge", reason)] += 1
+
+        try:
+            run_id, node_ids, edge_ids = model.apply_distillation(
+                session_id=session_id,
+                extractor_version=extractor_version,
+                candidates=cast(list[Mapping[str, object]], verified),
+                inbox_ids=inbox_ids,
+                lease_g=lease_g,
+                on_dropped_edge=drop_edge,
+            )
+        finally:
+            _record_drops(apply_drops, len(verified))
         _record_candidates("promoted", len(node_ids) + len(edge_ids))
-        proposed_nodes, proposed_edges = await graduate(model, judger=judger)
+        proposed_nodes, proposed_edges = await graduate(
+            model,
+            judger=judger,
+            lease=None if lease_g is None else SessionLease(session_id, lease_g),
+        )
     except Exception as error:
         _record_run("error", idempotent=False)
         _record_duration("error", started)
-        if run_id is not None:
+        if run_id is not None and not isinstance(error, SessionLeaseRevokedError):
             model.fail_distillation_run(run_id, error)
         raise
     result = DistillResult(
@@ -613,6 +849,7 @@ __all__ = [
     "graduate",
     "parse_candidates",
     "promote",
+    "select_candidates",
     "validate_candidates",
     "verify_quotes",
     "distill_session",

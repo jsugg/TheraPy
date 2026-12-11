@@ -1,0 +1,433 @@
+"""Isolated control storage. No production startup path activates this module."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+from uuid import UUID, uuid4, uuid5
+
+from therapy.control_format import (
+    FORMAT_MARKER,
+    ControlFormatError,
+    check_compatibility,
+)
+from therapy.database import LEGACY_DATABASE_NAME, database_path
+from therapy.voice.workers.boot_record import DataDirOwnership, ownership_lock
+
+CONTROL_FORMAT_VERSION = 1
+_KINDS = {"restore", "erase", "delete", "export", "maintenance"}
+_TERMINAL = {"COMPLETED", "NOT_APPLIED"}
+_PHASES = {"BOOT", "OPEN", "RECEIVING", "CHECKING", "DRAINING", "APPLYING", "RESOLVING", "RELOADING", "RETRYING", "OTHER"}
+_TRANSITIONS = {
+    "BOOT": {"OPEN"}, "RECEIVING": {"CHECKING"}, "CHECKING": {"DRAINING"},
+    "DRAINING": {"APPLYING"}, "RELOADING": {"RETRYING"},
+    "RETRYING": {"RELOADING", "RESOLVING"}, "RESOLVING": {"RETRYING", "RELOADING"},
+    "OTHER": {"OTHER"},
+}
+_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS schema_migrations(component TEXT PRIMARY KEY, version INTEGER NOT NULL, applied_at TEXT NOT NULL)",
+    """CREATE TABLE data_control(
+        id INTEGER PRIMARY KEY CHECK(id=1), format_version INTEGER NOT NULL,
+        installation_id TEXT NOT NULL, active_epoch INTEGER NOT NULL CHECK(active_epoch>=0),
+        main_boot_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>=0),
+        phase TEXT NOT NULL, active_operation TEXT,
+        legacy_fingerprint TEXT, legacy_operation_id TEXT, legacy_retired INTEGER NOT NULL CHECK(legacy_retired IN (0,1)),
+        refreshed_epoch INTEGER, outage_started_at REAL, outage_elapsed_floor REAL NOT NULL DEFAULT 0,
+        overdue INTEGER NOT NULL DEFAULT 0 CHECK(overdue IN (0,1)))""",
+    """CREATE TABLE data_operation_ids(
+        id TEXT PRIMARY KEY, installation_id TEXT NOT NULL, kind TEXT,
+        consumed INTEGER NOT NULL CHECK(consumed IN (0,1)), outcome TEXT, committed_epoch INTEGER)""",
+    """CREATE TABLE data_operations(
+        id TEXT PRIMARY KEY REFERENCES data_operation_ids(id), kind TEXT NOT NULL, phase TEXT NOT NULL,
+        previous_epoch INTEGER NOT NULL, target_epoch INTEGER, revision INTEGER NOT NULL,
+        attempt_id TEXT NOT NULL, plan_json TEXT, plan_digest TEXT,
+        deadline REAL, next_retry REAL, last_failure TEXT)""",
+)
+
+
+class ControlDamaged(RuntimeError):
+    pass
+
+
+class OwnershipRequired(RuntimeError):
+    pass
+
+
+class StateConflict(RuntimeError):
+    pass
+
+
+class UnknownOperation(RuntimeError):
+    pass
+
+
+class AlreadyConsumed(StateConflict):
+    pass
+
+
+@dataclass(frozen=True)
+class Control:
+    installation_id: str
+    active_epoch: int
+    main_boot_id: str
+    revision: int
+    phase: str
+    operation_id: str | None
+    kind: str | None
+    attempt_id: str | None
+    previous_epoch: int | None
+    target_epoch: int | None
+
+
+@dataclass(frozen=True)
+class Receipt:
+    id: str
+    consumed: bool
+    kind: str | None
+    outcome: str | None
+    committed_epoch: int | None
+    detail_expired: bool
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate legacy intent field")
+        result[key] = value
+    return result
+
+
+def _uuid(value: str) -> str:
+    if str(UUID(value)) != value:
+        raise ValueError("Noncanonical operation identity")
+    return value
+
+
+def _sync_directory(root: Path) -> None:
+    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+class DataOperations:
+    def __init__(self, root: Path) -> None:
+        self.root = root.resolve()
+        self.db_path = database_path(self.root)
+
+    def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
+        mode = "ro" if readonly else "rw"
+        connection = sqlite3.connect(f"{self.db_path.as_uri()}?mode={mode}", uri=True, timeout=0.1, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys=ON")
+        if not readonly:
+            connection.execute("PRAGMA synchronous=FULL")
+        return connection
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            yield connection
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    @contextmanager
+    def _view(self) -> Iterator[sqlite3.Connection]:
+        connection = self._connect(readonly=True)
+        try:
+            connection.execute("BEGIN")
+            yield connection
+        finally:
+            connection.close()
+
+    def _load(self, reader: sqlite3.Connection) -> Control:
+        try:
+            marker = reader.execute("SELECT version FROM schema_migrations WHERE component='data_control'").fetchone()
+            row = reader.execute("SELECT * FROM data_control WHERE id=1").fetchone()
+            if marker is None or marker[0] != CONTROL_FORMAT_VERSION or row is None or row["format_version"] != CONTROL_FORMAT_VERSION:
+                raise ValueError("Missing control or migration record")
+            _uuid(row["installation_id"])
+            UUID(row["main_boot_id"])
+            if row["active_epoch"] < 0 or row["revision"] < 0 or row["phase"] not in _PHASES:
+                raise ValueError("Invalid control state")
+            operation = None
+            active = row["active_operation"]
+            count = reader.execute("SELECT COUNT(*) FROM data_operations WHERE phase NOT IN ('COMPLETED','NOT_APPLIED')").fetchone()[0]
+            if active is not None:
+                _uuid(active)
+                operation = reader.execute("SELECT * FROM data_operations WHERE id=?", (active,)).fetchone()
+                receipt = reader.execute("SELECT * FROM data_operation_ids WHERE id=?", (active,)).fetchone()
+                if operation is None or receipt is None or not receipt["consumed"] or receipt["installation_id"] != row["installation_id"] or receipt["kind"] != operation["kind"]:
+                    raise ValueError("Missing active operation authority")
+                _uuid(operation["attempt_id"])
+                if count != 1 or operation["kind"] not in _KINDS or operation["phase"] != row["phase"] or operation["revision"] != row["revision"]:
+                    raise ValueError("Contradictory active operation")
+                if operation["previous_epoch"] > row["active_epoch"]:
+                    raise ValueError("Contradictory epoch")
+                if operation["kind"] == "restore":
+                    if operation["target_epoch"] != operation["previous_epoch"] + 1:
+                        raise ValueError("Invalid target epoch")
+                    committed = row["phase"] in {"RELOADING", "RETRYING"}
+                    wanted = operation["target_epoch"] if committed else operation["previous_epoch"]
+                    if row["phase"] != "RESOLVING" and row["active_epoch"] != wanted:
+                        raise ValueError("Commit witness disagrees with phase")
+            elif count or row["phase"] not in {"BOOT", "OPEN"}:
+                raise ValueError("Orphan operation")
+            return Control(row["installation_id"], row["active_epoch"], row["main_boot_id"], row["revision"], row["phase"], active,
+                           None if operation is None else operation["kind"],
+                           None if operation is None else operation["attempt_id"],
+                           None if operation is None else operation["previous_epoch"],
+                           None if operation is None else operation["target_epoch"])
+        except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+            raise ControlDamaged("Data control is missing or contradictory") from exc
+
+    def read(self) -> Control:
+        try:
+            with self._view() as reader:
+                return self._load(reader)
+        except sqlite3.Error as exc:
+            raise ControlDamaged("Data control cannot be read") from exc
+
+    def _checked(self, connection: sqlite3.Connection, expected: Control) -> Control:
+        current = self._load(connection)
+        if current != expected:
+            raise StateConflict("The operation, epoch, boot, revision or attempt changed")
+        return current
+
+    def _legacy(self) -> tuple[str, str] | None:
+        path = self.root / ".erase-pending.json"
+        try:
+            payload = path.read_bytes()
+        except FileNotFoundError:
+            return None
+        try:
+            raw = json.loads(payload, object_pairs_hook=_unique_fields)
+            scope = raw.get("scope")
+            session = raw.get("session_id")
+            claim = raw.get("claim_id")
+            if scope not in {"all", "session", "node", "edge"} or type(raw.get("remove_derived")) is not bool:
+                raise ValueError
+            if scope == "session":
+                if not isinstance(session, str) or session in {"", ".", ".."} or Path(session).name != session:
+                    raise ValueError
+            elif session is not None:
+                raise ValueError
+            if scope in {"node", "edge"}:
+                if type(claim) is not int:
+                    raise ValueError
+            elif claim is not None:
+                raise ValueError
+            if not isinstance(raw.get("client_turn_ids"), list) or not all(isinstance(item, str) for item in raw["client_turn_ids"]):
+                raise ValueError
+            if any(raw.get(key) is not None and not isinstance(raw[key], str) for key in ["journal", "dump_directory", "journal_since"]):
+                raise ValueError
+            return sha256(payload).hexdigest(), json.dumps(raw, sort_keys=True, separators=(",", ":"))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ControlDamaged("Invalid pending legacy erase") from exc
+
+    def initialize(self, ownership: DataDirOwnership | None, *, boot_id: str) -> Control:
+        UUID(boot_id)
+        if ownership is None or not ownership.subprocess_fds(ownership_lock(self.root / "voice-workers.json")):
+            raise OwnershipRequired("Migration requires this root's main ownership")
+        descriptor = os.open(self.root / ".data-operation.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return self._initialize_locked(boot_id)
+        finally:
+            os.close(descriptor)
+
+    def _initialize_locked(self, boot_id: str) -> Control:
+        try:
+            format_version = check_compatibility(self.root, supported=CONTROL_FORMAT_VERSION)
+        except ControlFormatError as exc:
+            raise ControlDamaged("Unsupported or damaged data control format") from exc
+        legacy = self._legacy()
+        if not self.db_path.exists():
+            if format_version or legacy is not None or (self.root / LEGACY_DATABASE_NAME).exists():
+                raise ControlDamaged("Existing data requires reconciliation before control initialization")
+            descriptor = os.open(self.db_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            os.close(descriptor)
+        with self.transaction() as writer:
+            names = {row[0] for row in writer.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+            marker = None if "schema_migrations" not in names else writer.execute("SELECT version FROM schema_migrations WHERE component='data_control'").fetchone()
+            if marker is not None or "data_control" in names or format_version:
+                state = self._load(writer)
+                self._verify_format_identity(state.installation_id)
+                migration = writer.execute("SELECT legacy_fingerprint FROM data_control WHERE id=1").fetchone()[0]
+                if legacy is not None and migration != legacy[0]:
+                    raise ControlDamaged("Conflicting legacy erase and control record")
+                if state.main_boot_id != boot_id:
+                    phase = "BOOT" if state.operation_id is None else state.phase
+                    writer.execute("UPDATE data_control SET main_boot_id=?, phase=?, refreshed_epoch=NULL, revision=revision+1 WHERE id=1", (boot_id, phase))
+                    if state.operation_id is not None:
+                        writer.execute("UPDATE data_operations SET revision=revision+1, attempt_id=? WHERE id=?", (str(uuid4()), state.operation_id))
+            else:
+                if legacy is not None and not names:
+                    raise ControlDamaged("Pending erase has no recognized owner schema")
+                if names:
+                    known = None if "schema_migrations" not in names else writer.execute("SELECT version FROM schema_migrations WHERE component='knowledge'").fetchone()
+                    if known is None or known[0] != 7 or not {"sessions", "turns"}.issubset(names):
+                        raise ControlDamaged("Unrecognized legacy schema")
+                for statement in _SCHEMA:
+                    writer.execute(statement)
+                installation = str(uuid4())
+                operation_id = None if legacy is None else str(uuid5(UUID(installation), "legacy-erase:" + legacy[0]))
+                writer.execute("INSERT INTO data_control(id,format_version,installation_id,active_epoch,main_boot_id,revision,phase,active_operation,legacy_fingerprint,legacy_operation_id,legacy_retired) VALUES (1,?,?,0,?,0,?,?,?, ?,?)",
+                               (CONTROL_FORMAT_VERSION, installation, boot_id, "BOOT" if legacy is None else "OTHER", operation_id,
+                                None if legacy is None else legacy[0], operation_id, int(legacy is None)))
+                if legacy is not None:
+                    writer.execute("INSERT INTO data_operation_ids(id,installation_id,kind,consumed) VALUES (?,?,'erase',1)", (operation_id, installation))
+                    writer.execute("INSERT INTO data_operations(id,kind,phase,previous_epoch,revision,attempt_id,plan_json,plan_digest) VALUES (?,'erase','OTHER',0,0,?,?,?)", (operation_id, str(uuid4()), legacy[1], legacy[0]))
+                writer.execute("INSERT INTO schema_migrations(component,version,applied_at) VALUES ('data_control',?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))", (CONTROL_FORMAT_VERSION,))
+                self._load(writer)
+        state = self.read()
+        self._publish_format(state.installation_id)
+        with self._view() as reader:
+            migration = reader.execute("SELECT legacy_fingerprint,legacy_retired FROM data_control WHERE id=1").fetchone()
+        if migration[0] is not None:
+            pending = self._legacy()
+            if pending is not None:
+                if pending[0] != migration[0]:
+                    raise ControlDamaged("Legacy erase changed after import")
+                (self.root / ".erase-pending.json").unlink()
+            _sync_directory(self.root)
+            if not migration[1]:
+                with self.transaction() as writer:
+                    writer.execute("UPDATE data_control SET legacy_retired=1 WHERE id=1")
+        return self.read()
+
+    def _verify_format_identity(self, installation: str) -> None:
+        marker = self.root / FORMAT_MARKER
+        if marker.exists() and json.loads(marker.read_bytes()).get("installation_id") != installation:
+            raise ControlDamaged("Control marker names another installation")
+
+    def _publish_format(self, installation: str) -> None:
+        marker = self.root / FORMAT_MARKER
+        if marker.exists():
+            self._verify_format_identity(installation)
+            _sync_directory(self.root)
+            return
+        temporary = marker.with_name(marker.name + ".tmp")
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(json.dumps({"format_version": CONTROL_FORMAT_VERSION, "installation_id": installation}, sort_keys=True).encode())
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, marker)
+        _sync_directory(self.root)
+
+    def issue_id(self) -> str:
+        operation_id = str(uuid4())
+        with self.transaction() as writer:
+            state = self._load(writer)
+            writer.execute("INSERT INTO data_operation_ids(id,installation_id,consumed) VALUES (?,?,0)", (operation_id, state.installation_id))
+        return operation_id
+
+    def abandon_id(self, operation_id: str) -> None:
+        _uuid(operation_id)
+        with self.transaction() as writer:
+            state = self._load(writer)
+            receipt = writer.execute("SELECT * FROM data_operation_ids WHERE id=?", (operation_id,)).fetchone()
+            if receipt is None or receipt["installation_id"] != state.installation_id:
+                raise UnknownOperation("Operation ID was not issued by this installation")
+            if receipt["consumed"]:
+                raise AlreadyConsumed("Operation ID was already consumed; look up its result")
+            writer.execute("UPDATE data_operation_ids SET consumed=1,outcome='not_applied' WHERE id=?", (operation_id,))
+
+    def begin(self, operation_id: str, *, kind: str, expected: Control) -> Control:
+        _uuid(operation_id)
+        if kind not in _KINDS:
+            raise ValueError("Unknown operation kind")
+        with self.transaction() as writer:
+            receipt = writer.execute("SELECT * FROM data_operation_ids WHERE id=?", (operation_id,)).fetchone()
+            if receipt is None or receipt["installation_id"] != expected.installation_id:
+                raise UnknownOperation("Operation ID was not issued by this installation")
+            if receipt["consumed"]:
+                raise AlreadyConsumed("Operation ID was already consumed; look up its result")
+            state = self._checked(writer, expected)
+            if state.phase != "OPEN" or state.operation_id is not None:
+                raise StateConflict("Another operation owns admission")
+            phase = "RECEIVING" if kind == "restore" else "OTHER"
+            writer.execute("INSERT INTO data_operations(id,kind,phase,previous_epoch,target_epoch,revision,attempt_id) VALUES (?,?,?,?,?,?,?)",
+                           (operation_id, kind, phase, state.active_epoch, state.active_epoch + 1 if kind == "restore" else None, state.revision + 1, str(uuid4())))
+            writer.execute("UPDATE data_operation_ids SET consumed=1,kind=? WHERE id=?", (kind, operation_id))
+            writer.execute("UPDATE data_control SET active_operation=?,phase=?,revision=revision+1 WHERE id=1", (operation_id, phase))
+            return self._load(writer)
+
+    def transition(self, expected: Control, *, phase: str) -> Control:
+        with self.transaction() as writer:
+            state = self._checked(writer, expected)
+            if phase not in _TRANSITIONS.get(state.phase, set()):
+                raise StateConflict("Unsupported control transition")
+            writer.execute("UPDATE data_control SET phase=?,revision=revision+1 WHERE id=1", (phase,))
+            if state.operation_id is not None:
+                writer.execute("UPDATE data_operations SET phase=?,revision=revision+1,attempt_id=? WHERE id=?", (phase, str(uuid4()), state.operation_id))
+            return self._load(writer)
+
+    def record_restore_commit(self, writer: sqlite3.Connection, expected: Control) -> Control:
+        databases = writer.execute("PRAGMA database_list").fetchall()
+        if not writer.in_transaction or Path(databases[0][2]).resolve() != self.db_path:
+            raise StateConflict("Restore witness must share the owner transaction")
+        state = self._checked(writer, expected)
+        if state.kind != "restore" or state.phase != "APPLYING":
+            raise StateConflict("This restore attempt cannot commit")
+        writer.execute("UPDATE data_control SET active_epoch=active_epoch+1,phase='RELOADING',revision=revision+1,refreshed_epoch=NULL WHERE id=1")
+        writer.execute("UPDATE data_operations SET phase='RELOADING',revision=revision+1,attempt_id=? WHERE id=?", (str(uuid4()), state.operation_id))
+        writer.execute("UPDATE data_operation_ids SET committed_epoch=? WHERE id=?", (state.target_epoch, state.operation_id))
+        return self._load(writer)
+
+    def finish(self, expected: Control, *, outcome: str) -> Control:
+        if outcome not in {"complete", "not_applied"}:
+            raise ValueError("Invalid terminal outcome")
+        with self.transaction() as writer:
+            state = self._checked(writer, expected)
+            if state.operation_id is None:
+                raise StateConflict("There is no operation to finish")
+            if outcome == "complete" and state.phase not in {"OTHER", "RELOADING"}:
+                raise StateConflict("Operation is not ready to finish")
+            if outcome == "not_applied" and state.active_epoch != state.previous_epoch:
+                raise StateConflict("Committed data cannot become not applied")
+            writer.execute("UPDATE data_operation_ids SET outcome=?,committed_epoch=? WHERE id=?", (outcome, state.active_epoch if outcome == "complete" else None, state.operation_id))
+            writer.execute("UPDATE data_operations SET phase=?,revision=revision+1,plan_json=NULL,plan_digest=NULL,last_failure=NULL,deadline=NULL,next_retry=NULL WHERE id=?", ("COMPLETED" if outcome == "complete" else "NOT_APPLIED", state.operation_id))
+            writer.execute("UPDATE data_control SET phase='OPEN',active_operation=NULL,revision=revision+1 WHERE id=1")
+            return self._load(writer)
+
+    def read_operation(self, operation_id: str) -> dict[str, object]:
+        with self._view() as reader:
+            self._load(reader)
+            row = reader.execute("SELECT * FROM data_operations WHERE id=?", (operation_id,)).fetchone()
+            if row is None:
+                raise UnknownOperation("Operation detail is unavailable")
+            return dict(row)
+
+    def lookup(self, operation_id: str) -> Receipt:
+        with self._view() as reader:
+            state = self._load(reader)
+            row = reader.execute("SELECT * FROM data_operation_ids WHERE id=?", (operation_id,)).fetchone()
+            if row is None or row["installation_id"] != state.installation_id:
+                raise UnknownOperation("Unknown operation")
+            detailed = reader.execute("SELECT 1 FROM data_operations WHERE id=?", (operation_id,)).fetchone()
+            return Receipt(operation_id, bool(row["consumed"]), row["kind"], row["outcome"], row["committed_epoch"], bool(row["consumed"] and detailed is None))
+
+    def forget_details(self, operation_id: str) -> None:
+        with self.transaction() as writer:
+            self._load(writer)
+            row = writer.execute("SELECT phase FROM data_operations WHERE id=?", (operation_id,)).fetchone()
+            if row is not None and row[0] not in _TERMINAL:
+                raise StateConflict("An active plan cannot expire")
+            writer.execute("DELETE FROM data_operations WHERE id=?", (operation_id,))

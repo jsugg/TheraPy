@@ -1,0 +1,177 @@
+"""What the service decoded of each live turn while it was spoken (lane L8).
+
+The main process sends a live turn's pieces as the owner speaks
+(`streaming_stt.LiveSegmenter`); each is kept here by turn, digest, language
+and threshold. When the worker's ordinary transcribe names the turn, the stored
+turn is found in its audio by the first piece's opening samples, read with
+`streaming_stt.read_stored_turn`, and every piece whose bytes were decoded
+already is reused. Anything else is decoded as it always was.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import threading
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Final, cast
+
+import numpy as np
+
+from therapy.inference.types import DecodedUtterance
+from therapy.voice import streaming_stt
+
+#: Turns kept at once; the oldest is dropped first.
+_KEPT_TURNS: Final = 32
+#: How much of the first piece locates the stored turn in the worker's audio.
+_PROBE_BYTES: Final = 2 * 4_000
+
+type _Decode = Callable[[bytes, float, str | None], object]
+#: A turn as ingest keys it: (account, session, turn).
+type TurnKey = tuple[str, str | None, str]
+
+
+@dataclass(slots=True)
+class _Turn:
+    pieces: dict[tuple[bytes, str | None, float], DecodedUtterance] = field(
+        default_factory=dict[tuple[bytes, str | None, float], DecodedUtterance]
+    )
+    #: The opening samples of the turn's stored audio, from a piece at sample 0.
+    probe: bytes | None = None
+    #: Scribe's transcript of the turn (`live_scribe`): digest, samples and first loud sample of the
+    #: audio it heard, then its text and language.
+    transcript: tuple[str, int, int, str, str | None] | None = None
+
+
+class StreamedTurns:
+    """Piece decodes by turn, shared by the recognition thread and the event loop."""
+
+    def __init__(self) -> None:
+        self._turns: OrderedDict[TurnKey, _Turn] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def forget(self, turn_id: TurnKey) -> None:
+        with self._lock:
+            self._turns.pop(turn_id, None)
+
+    def decode(
+        self,
+        decoder: _Decode,
+        payload: bytes,
+        no_speech: float,
+        language: str | None,
+        *,
+        turn_id: TurnKey | None,
+        turn_piece: tuple[int, int] | None,
+    ) -> object:
+        """Run one transcribe job, through what this turn already decoded where it applies."""
+        if turn_id is None:
+            return decoder(payload, no_speech, language)
+        if turn_piece is not None:
+            result = decoder(payload, no_speech, language)
+            utterance = _utterance(result)
+            if utterance is not None:
+                self._keep(turn_id, turn_piece, payload, no_speech, language, utterance)
+            return result
+        stored = None if language is not None else self._stored(turn_id, payload)
+        if stored is None:
+            return decoder(payload, no_speech, language)
+
+        def piece(pcm: bytes, locked: str | None) -> DecodedUtterance:
+            key = (hashlib.sha256(pcm).digest(), locked, no_speech)
+            with self._lock:
+                turn = self._turns.get(turn_id)
+                found = None if turn is None else turn.pieces.get(key)
+            if found is not None:
+                return found
+            result = _utterance(decoder(pcm, no_speech, locked))
+            if result is None:
+                raise TypeError("decoder did not return an utterance")
+            return result
+
+        read = streaming_stt.read_stored_turn(stored, piece)
+        return decoder(payload, no_speech, language) if read is None else read
+
+    def remember_transcript(
+        self, turn_id: TurnKey, *, sha256: str, samples: int, first_loud: int, text: str, language: str | None,
+    ) -> None:
+        with self._lock:
+            turn = self._turns.pop(turn_id, None) or _Turn()
+            self._turns[turn_id] = turn
+            turn.transcript = (sha256, samples, first_loud, text, language)
+            while len(self._turns) > _KEPT_TURNS:
+                self._turns.popitem(last=False)
+
+    def recall_transcript(self, turn_id: TurnKey, payload: bytes) -> tuple[str, str | None] | None:
+        """The kept transcript when `payload` is the audio it was made of, given up on use.
+
+        The worker's audio may lead and trail with replay silence; any sound
+        outside that audio, or audio different from it, is not what Scribe heard.
+        """
+        with self._lock:
+            turn = self._turns.get(turn_id)
+            kept = None if turn is None else turn.transcript
+        if turn is None or kept is None:
+            return None
+        digest, samples, first_loud, text, language = kept
+        audio = np.frombuffer(payload[: len(payload) // 2 * 2], dtype=np.int16)
+        loud = np.flatnonzero(np.abs(audio.astype(np.int32)) >= streaming_stt.SILENT_PEAK_ABS)
+        if not loud.size:
+            return None
+        start = int(loud[0]) - first_loud
+        if start < 0 or start + samples > audio.size or int(loud[-1]) >= start + samples:
+            return None
+        if hashlib.sha256(payload[start * 2 : (start + samples) * 2]).hexdigest() != digest:
+            return None
+        with self._lock:
+            if turn.transcript is kept:
+                turn.transcript = None
+        return text, language
+
+    def _keep(
+        self,
+        turn_id: TurnKey,
+        span: tuple[int, int],
+        payload: bytes,
+        no_speech: float,
+        language: str | None,
+        result: DecodedUtterance,
+    ) -> None:
+        with self._lock:
+            turn = self._turns.pop(turn_id, None) or _Turn()
+            self._turns[turn_id] = turn
+            turn.pieces[(hashlib.sha256(payload).digest(), language, no_speech)] = result
+            opening = payload[:_PROBE_BYTES]
+            if span[0] == 0 and len(opening) == _PROBE_BYTES and not streaming_stt.silent(opening):
+                turn.probe = opening
+            while len(self._turns) > _KEPT_TURNS:
+                self._turns.popitem(last=False)
+
+    def _stored(self, turn_id: TurnKey, payload: bytes) -> bytes | None:
+        """The stored turn inside the worker's audio, which may lead with replay silence."""
+        with self._lock:
+            turn = self._turns.get(turn_id)
+            probe = None if turn is None else turn.probe
+        if probe is None:
+            return None
+        at = payload.find(probe)
+        while at != -1 and at % 2:
+            at = payload.find(probe, at + 1)
+        return None if at == -1 else payload[at:]
+
+
+def _utterance(result: object) -> DecodedUtterance | None:
+    """The decoder's result as an utterance (stand-in decoders return its fields)."""
+    if isinstance(result, DecodedUtterance):
+        return result
+    if isinstance(result, dict):
+        fields = cast(dict[str, object], result)
+        try:
+            return DecodedUtterance(**{
+                key: tuple(cast(list[str], value)) if key == "rejected_by" else value
+                for key, value in fields.items()
+            })  # type: ignore[arg-type]
+        except TypeError:
+            return None
+    return None

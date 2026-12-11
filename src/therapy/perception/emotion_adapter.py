@@ -5,6 +5,7 @@ is for bounded backends and offline re-analysis; it starts no SER processes.
 """
 
 import math
+import sys
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -49,6 +50,24 @@ def _probability(value: object) -> bool:
     )
 
 
+def _copy_depth_is_safe(record: Mapping[str, object]) -> bool:
+    # An ordinary container needs both deepcopy and its recursive copier on the stack.
+    limit = sys.getrecursionlimit() // 2
+    pending: list[tuple[object, int]] = [(record, 1)]
+    while pending:
+        value, depth = pending.pop()
+        if isinstance(value, Mapping):
+            children = cast(Mapping[object, object], value).values()
+        elif isinstance(value, list | tuple):
+            children = cast(list[object] | tuple[object, ...], value)
+        else:
+            continue
+        if depth >= limit:
+            return False
+        pending.extend((child, depth + 1) for child in children)
+    return True
+
+
 def from_record(
     turn_id: str,
     start_s: float,
@@ -58,6 +77,8 @@ def from_record(
     """Project an existing stored record without loading SER or altering its raw layer."""
     raw: dict[str, object] | None = None
     try:
+        if not _copy_depth_is_safe(record):
+            return TurnEmotion(turn_id, "unusable")
         raw = deepcopy(dict(record))
         status = raw.get("status")
         if not isinstance(status, str) or status not in _STATUSES:

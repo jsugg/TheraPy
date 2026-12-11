@@ -1,4 +1,4 @@
-"""Backend-neutral interaction export (plan §3, O1.2).
+"""Backend-neutral interaction export.
 
 `InteractionExporter` is the only seam a backend adapter implements; no
 product or domain module imports a backend SDK. The Phoenix OTLP adapter is
@@ -7,7 +7,7 @@ constructed by `telemetry.py` (the sole OTel importer) and injected here.
 The worker drains the journal's replay cursor asynchronously: backend ACK is
 recorded idempotently, only retryable failures retry (exponential backoff
 plus jitter, bounded attempts per cycle), and records are kept until ACK.
-Backend availability is never synchronous with the product path (§5.3).
+Backend availability is never synchronous with the product path.
 """
 
 from __future__ import annotations
@@ -15,12 +15,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Protocol, cast
 
+from therapy.observability import clock
 from therapy.observability.journal import JournalStore, LoadedInteraction
 from therapy.observability.logging import emit_event
 
@@ -114,7 +114,10 @@ class ExportWorker:
         )
         attempted = 0
         for interaction_id in pending:
-            if attempted >= self._config.max_attempts_per_cycle * self._config.batch_limit:
+            if (
+                attempted
+                >= self._config.max_attempts_per_cycle * self._config.batch_limit
+            ):
                 break
             payload = await run_in_thread(
                 WorkloadClass.BACKGROUND, self._store.load, interaction_id
@@ -123,7 +126,7 @@ class ExportWorker:
                 continue
             operation = self._operation(payload)
             attempted += 1
-            export_started = time.monotonic()
+            export_started = clock.now()
             outcome = "error"
             export_outcome = "failure"
             try:
@@ -173,11 +176,18 @@ class ExportWorker:
             finally:
                 from therapy.observability.telemetry import record_metric
 
-                record_metric(
-                    "therapy_llm_capture_export_seconds",
-                    time.monotonic() - export_started,
-                    {"outcome": outcome},
-                )
+                exported_in = clock.measure(export_started)
+                if exported_in is None:
+                    # The attempt itself still counts below -- accepted,
+                    # rejected or failed is not in doubt. Only how long the
+                    # backend took went with the reading.
+                    clock.record_clock_refusal()
+                else:
+                    record_metric(
+                        "therapy_llm_capture_export_seconds",
+                        exported_in,
+                        {"outcome": outcome},
+                    )
                 record_metric(
                     "therapy_llm_capture_exports_total",
                     1,
@@ -204,7 +214,9 @@ class ExportWorker:
                 interaction = cast(Mapping[str, object], interaction_value)
         raw = interaction.get("operation") if interaction is not None else None
         try:
-            return InteractionOperation(raw).value if isinstance(raw, str) else "unknown"
+            return (
+                InteractionOperation(raw).value if isinstance(raw, str) else "unknown"
+            )
         except ValueError:
             return "unknown"
 
@@ -214,9 +226,7 @@ class ExportWorker:
 
         from therapy.observability.telemetry import record_metric
 
-        record_metric(
-            "therapy_llm_capture_last_export_success_unixtime", _time.time()
-        )
+        record_metric("therapy_llm_capture_last_export_success_unixtime", _time.time())
         record_metric(
             "therapy_llm_capture_records_total",
             1,
@@ -226,11 +236,13 @@ class ExportWorker:
     def _attempts_so_far(self, interaction_id: str, backend: str) -> int:
         return self._store.export_attempts(interaction_id, backend)
 
-    def _backoff_at(self, attempts: int) -> str:
+    def _backoff_at(self, attempts: int) -> str | None:
         delay = min(
             self._config.max_backoff_s,
             self._config.base_backoff_s * (2 ** max(0, attempts - 1)),
         )
+        if delay <= 0.0:
+            return None
         delay *= 0.5 + random.random()  # jitter in [0.5x, 1.5x)
         return (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
 

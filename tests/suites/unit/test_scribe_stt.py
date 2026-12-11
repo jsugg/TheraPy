@@ -1,0 +1,732 @@
+# pyright: reportPrivateUsage=false
+"""`THERAPY_STT=elevenlabs` reads a turn with Scribe, and the local recogniser is the floor.
+
+Scribe hears a copy of the turn's 16 kHz PCM16 and nothing else changes: the
+stored turn, its archive and what the emotion model reads are the bytes the
+recogniser was given. A silent clip never opens a connection. Any Scribe
+failure (a refused handshake, a closed socket, a timeout, an error message)
+falls back to the local recogniser for that turn and rests Scribe for 60 s.
+
+The Scribe here is a local WebSocket server speaking the documented wire
+(tests/utils/scribe_server.py); the audio is real speech.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import time
+import traceback
+import wave
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+import pytest
+from pipecat.transcriptions.language import Language
+
+from tests.utils.scribe_server import ScribeServer, scribe_server
+from therapy.inference import protocol
+from therapy.inference.streamed_turns import StreamedTurns
+from therapy.inference.types import DecodedUtterance
+from therapy.integrations.pipecat import pipeline
+from therapy.integrations.pipecat.pipeline import MultilingualWhisperSTTService
+from therapy.speech import scribe
+from therapy.voice import live_scribe
+from therapy.voice.stream_wire import PcmFrame, SpanMark, StreamEvent, TurnEnded
+
+pytestmark = pytest.mark.unit
+
+AUDIO = Path(__file__).resolve().parents[2] / "data" / "audio" / "streaming"
+RATE = 16_000
+KEY = "sk-scribe-test-0123456789"
+TURN = "turn-1"
+TURN_KEY = ("default", "session-1", TURN)
+CLIPS = {
+    "en": ("en-1089-134691-0009.wav", "eng"),
+    "es": ("es-3503_2162_000015.wav", "spa"),
+    "pt": ("pt-12670_13511_000002.wav", "pt-BR"),
+}
+
+
+def _pcm(name: str) -> bytes:
+    with wave.open(str(AUDIO / name)) as recording:
+        assert recording.getframerate() == RATE
+        assert recording.getnchannels() == 1
+        return recording.readframes(recording.getnframes())
+
+
+SPEECH = _pcm(CLIPS["es"][0])
+
+
+def _first_loud(pcm: bytes) -> int:
+    return int(np.flatnonzero(np.abs(np.frombuffer(pcm, dtype=np.int16).astype(np.int32)) >= 150)[0])
+
+#: Two seconds just under the silent-clip line (peak 149).
+SILENCE = np.random.default_rng(7).integers(-149, 150, RATE * 2).astype("<i2").tobytes()
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _stt(server: ScribeServer, clock: _Clock | None = None, *, result_timeout_s: float = 2.0) -> scribe.ScribeSTT:
+    return scribe.ScribeSTT(
+        KEY, url=server.url, clock=clock or _Clock(), connect_timeout_s=2.0, result_timeout_s=result_timeout_s,
+    )
+
+
+# Path 1: a whole recording.
+
+
+@pytest.mark.parametrize("language", ["en", "es", "pt"])
+def test_a_whole_turn_is_streamed_in_100ms_chunks_and_read_with_its_language(language: str) -> None:
+    clip, reported = CLIPS[language]
+    pcm = _pcm(clip)
+
+    async def scenario() -> tuple[scribe.ScribeTranscript, ScribeServer]:
+        async with scribe_server(reply=lambda _: (f"words in {language}", reported)) as server:
+            return await _stt(server).transcribe(pcm), server
+
+    heard, server = asyncio.run(scenario())
+
+    assert heard == scribe.ScribeTranscript(f"words in {language}", language)
+    [connection] = server.connections
+    assert connection.query == {
+        "model_id": "scribe_v3_live", "audio_format": "pcm_16000",
+        "commit_strategy": "manual", "include_language_detection": "true",
+    }
+    assert connection.api_key == KEY
+    assert connection.audio == pcm
+    assert all(len(chunk) == 3_200 for chunk in connection.chunks[:-1])
+    assert connection.commits == [len(connection.chunks)]
+
+
+def test_a_forced_language_is_named_to_scribe() -> None:
+    async def scenario() -> ScribeServer:
+        async with scribe_server() as server:
+            await _stt(server).transcribe(SPEECH, "pt-br")
+            return server
+
+    [connection] = asyncio.run(scenario()).connections
+    assert connection.query["language_code"] == "pt"
+    assert "include_language_detection" not in connection.query
+
+
+@pytest.mark.parametrize("language", ["en", "es", "pt"])
+def test_a_forced_language_is_read_from_the_committed_transcript_alone(language: str) -> None:
+    """Without detection or timestamps Scribe sends no timestamped copy; the read must not wait for one."""
+    pcm = _pcm(CLIPS[language][0])
+    clock = _Clock()
+
+    async def scenario() -> tuple[scribe.ScribeTranscript, float, bool]:
+        async with scribe_server(reply=lambda _: (f" words in {language} ", "ignored")) as server:
+            stt = _stt(server, clock, result_timeout_s=2.0)
+            started = time.monotonic()
+            heard = await stt.transcribe(pcm, language)
+            return heard, time.monotonic() - started, stt.available
+
+    heard, elapsed, available = asyncio.run(scenario())
+
+    assert heard == scribe.ScribeTranscript(f"words in {language}", language)
+    assert elapsed < 1.0
+    assert available
+
+
+def test_a_silent_clip_never_opens_a_connection() -> None:
+    async def scenario() -> tuple[scribe.ScribeTranscript, ScribeServer]:
+        async with scribe_server() as server:
+            return await _stt(server).transcribe(SILENCE), server
+
+    heard, server = asyncio.run(scenario())
+    assert heard == scribe.ScribeTranscript("", None)
+    assert server.connections == []
+
+
+@pytest.mark.parametrize(
+    ("options", "reason", "status"),
+    [
+        ({"mode": "refuse", "status": 401}, "HTTP 401", 401),
+        ({"mode": "refuse", "status": 403}, "HTTP 403", 403),
+        ({"mode": "refuse", "status": 429}, "HTTP 429", 429),
+        ({"mode": "refuse", "status": 503}, "HTTP 503", 503),
+        ({"mode": "close"}, "ws_closed", None),
+        ({"mode": "hang"}, "timeout", None),
+        ({"mode": "error", "error": "quota_exceeded"}, "quota_exceeded", None),
+    ],
+    ids=["401", "403", "429", "503", "ws_close", "timeout", "error_message"],
+)
+def test_every_failure_raises_without_the_key_and_rests_scribe(
+    options: dict[str, Any], reason: str, status: int | None,
+) -> None:
+    clock = _Clock()
+
+    async def scenario() -> scribe.ScribeError:
+        async with scribe_server(**options) as server:
+            stt = _stt(server, clock, result_timeout_s=0.3)
+            assert stt.available
+            with pytest.raises(scribe.ScribeError) as raised:
+                await stt.transcribe(SPEECH)
+            assert not stt.available
+            clock.now += scribe.COOLDOWN_S - 0.1
+            assert not stt.available
+            clock.now += 0.2
+            assert stt.available
+            return raised.value
+
+    failure = asyncio.run(scenario())
+    assert (failure.reason, failure.status) == (reason, status)
+    assert failure.__cause__ is None
+    assert failure.__suppress_context__
+    assert KEY not in "".join(traceback.format_exception(failure))
+
+
+def test_too_little_audio_activity_falls_back_without_resting_scribe() -> None:
+    clock = _Clock()
+
+    async def scenario() -> tuple[scribe.ScribeError, bool]:
+        async with scribe_server(mode="error", error="insufficient_audio_activity") as server:
+            stt = _stt(server, clock, result_timeout_s=0.3)
+            with pytest.raises(scribe.ScribeError) as raised:
+                await stt.transcribe(SPEECH)
+            return raised.value, stt.available
+
+    failure, available = asyncio.run(scenario())
+    assert failure.reason == "insufficient_audio_activity"
+    assert available
+
+
+# Configuration.
+
+
+def test_local_is_the_default_and_unknown_backends_refuse_to_start() -> None:
+    assert scribe.stt_from_environment({}) is None
+    assert scribe.stt_from_environment({"THERAPY_STT": "local"}) is None
+    with pytest.raises(ValueError, match="THERAPY_STT"):
+        scribe.stt_from_environment({"THERAPY_STT": "whisperx"})
+
+
+def test_elevenlabs_needs_a_key_and_never_shows_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(scribe, "_DEFAULT_KEY_FILE", str(tmp_path / "absent"))
+    with pytest.raises(ValueError, match="ELEVENLABS_API_KEY"):
+        scribe.stt_from_environment({"THERAPY_STT": "elevenlabs"})
+    stt = scribe.stt_from_environment({"THERAPY_STT": "elevenlabs", "ELEVENLABS_API_KEY": KEY})
+    assert stt is not None
+    assert stt.model == "scribe_v3_live"
+    assert KEY not in repr(stt)
+
+
+def test_key_files_resolve_stt_first_then_shared_then_default_then_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name, secret in (("stt", "k-stt"), ("shared", "k-shared"), ("default", "k-default")):
+        (tmp_path / name).write_text(f"{secret}\n")
+    monkeypatch.setattr(scribe, "_DEFAULT_KEY_FILE", str(tmp_path / "default"))
+    base = {"THERAPY_STT": "elevenlabs", "ELEVENLABS_API_KEY": "k-env", "THERAPY_ELEVENLABS_STT_MODEL": "scribe_x"}
+
+    def key(environ: dict[str, str]) -> str:
+        stt = scribe.stt_from_environment(environ)
+        assert stt is not None
+        assert stt.model == "scribe_x"
+        return stt._api_key
+
+    assert key({
+        **base, "THERAPY_ELEVENLABS_STT_API_KEY_FILE": str(tmp_path / "stt"),
+        "THERAPY_ELEVENLABS_API_KEY_FILE": str(tmp_path / "shared"),
+    }) == "k-stt"
+    assert key({**base, "THERAPY_ELEVENLABS_API_KEY_FILE": str(tmp_path / "shared")}) == "k-shared"
+    assert key(base) == "k-default"
+    monkeypatch.setattr(scribe, "_DEFAULT_KEY_FILE", str(tmp_path / "absent"))
+    assert key(base) == "k-env"
+    (tmp_path / "empty").write_text("")
+    with pytest.raises(ValueError, match="empty"):
+        scribe.stt_from_environment({**base, "THERAPY_ELEVENLABS_STT_API_KEY_FILE": str(tmp_path / "empty")})
+
+
+# Path 1 inside the recogniser.
+
+
+@dataclass(frozen=True)
+class _Info:
+    language: str
+    language_probability: float
+
+
+@dataclass(frozen=True)
+class _Segment:
+    text: str
+    no_speech_prob: float = 0.05
+    avg_logprob: float = -0.1
+    compression_ratio: float = 1.0
+
+
+class _Whisper:
+    def __init__(self) -> None:
+        self.heard: list[bytes] = []
+
+    def transcribe(self, audio: np.ndarray, **_: object) -> tuple[list[_Segment], _Info]:
+        self.heard.append((np.asarray(audio) * 32768.0).round().astype("<i2").tobytes())
+        return [_Segment(" palabras locales")], _Info("es", 0.97)
+
+
+class _Buffer:
+    """The turn buffer: what the archive and the emotion model are given."""
+
+    client_turn_id = None
+    on_english_recording = None
+
+    def __init__(self) -> None:
+        self.audio: list[bytes] = []
+
+    def add_audio(self, audio: bytes, _turn: str | None) -> None:
+        self.audio.append(audio)
+
+    def note_rejection(self, _turn: str | None) -> None: ...
+
+
+@pytest.fixture
+def whisper(monkeypatch: pytest.MonkeyPatch) -> _Whisper:
+    local = _Whisper()
+
+    def fake_load(stt: MultilingualWhisperSTTService) -> None:
+        monkeypatch.setattr(stt, "_model", local)
+
+    monkeypatch.setattr(MultilingualWhisperSTTService, "_load", fake_load)
+    monkeypatch.setattr(pipeline, "_uses_inference_service", lambda: False)
+    return local
+
+
+@pytest.fixture
+def events(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[str, Any]]]:
+    seen: list[tuple[str, dict[str, Any]]] = []
+    emit = pipeline.emit_event
+
+    def record(name: str, **fields: Any) -> None:
+        seen.append((name, fields))
+        emit(name, **fields)
+
+    monkeypatch.setattr(pipeline, "emit_event", record)
+    return seen
+
+
+def _use(monkeypatch: pytest.MonkeyPatch, stt: scribe.ScribeSTT | None) -> None:
+    monkeypatch.setattr(scribe, "_configured", stt)
+    monkeypatch.setattr(scribe, "_resolved", True)
+
+
+async def _run_stt(audio: bytes, buffer: _Buffer | None = None) -> list[tuple[str, object]]:
+    stt = MultilingualWhisperSTTService(turn_buffer=buffer)  # pyright: ignore[reportArgumentType]
+    stt._recordings_awaiting_a_decode.append(pipeline._HeardRecording(TURN, "live", None))
+    return [(str(frame.text), frame.language) async for frame in stt.run_stt(audio)]
+
+
+def test_the_recogniser_reads_the_turn_with_scribe_and_keeps_every_byte(
+    monkeypatch: pytest.MonkeyPatch, whisper: _Whisper,
+) -> None:
+    buffer = _Buffer()
+    original = bytes(SPEECH)
+
+    async def scenario() -> tuple[list[tuple[str, object]], ScribeServer]:
+        async with scribe_server(reply=lambda _: ("hola desde scribe", "spa")) as server:
+            _use(monkeypatch, _stt(server))
+            return await _run_stt(SPEECH, buffer), server
+
+    frames, server = asyncio.run(scenario())
+
+    assert frames == [("hola desde scribe", Language.ES)]
+    assert whisper.heard == []
+    assert server.connections[0].audio == original
+    assert buffer.audio == [original]
+    assert original == SPEECH
+
+
+def test_the_local_recogniser_is_untouched_when_stt_is_local(
+    monkeypatch: pytest.MonkeyPatch, whisper: _Whisper,
+) -> None:
+    _use(monkeypatch, None)
+    buffer = _Buffer()
+
+    assert [text for text, _ in asyncio.run(_run_stt(SPEECH, buffer))] == ["palabras locales"]
+    assert whisper.heard
+    assert buffer.audio == [SPEECH]
+
+
+def test_a_silent_turn_reaches_neither_scribe_nor_the_recogniser(
+    monkeypatch: pytest.MonkeyPatch, whisper: _Whisper,
+) -> None:
+    async def scenario() -> tuple[list[tuple[str, object]], ScribeServer]:
+        async with scribe_server() as server:
+            _use(monkeypatch, _stt(server))
+            return await _run_stt(SILENCE), server
+
+    frames, server = asyncio.run(scenario())
+    assert frames == []
+    assert server.connections == []
+    assert whisper.heard == []
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"mode": "refuse", "status": 401}, {"mode": "close"}, {"mode": "hang"}],
+    ids=["http_401", "ws_close", "timeout"],
+)
+def test_a_scribe_failure_falls_back_to_local_and_scribe_rests_60s(
+    monkeypatch: pytest.MonkeyPatch, whisper: _Whisper,
+    events: list[tuple[str, dict[str, Any]]], options: dict[str, Any],
+) -> None:
+    clock = _Clock()
+    buffer = _Buffer()
+
+    async def scenario() -> tuple[list[list[str]], ScribeServer]:
+        async with scribe_server(**options) as server:
+            _use(monkeypatch, _stt(server, clock, result_timeout_s=0.3))
+            texts = [[text for text, _ in await _run_stt(SPEECH, buffer)]]
+            clock.now += 59.0
+            texts.append([text for text, _ in await _run_stt(SPEECH, buffer)])
+            assert len(server.connections) == 1, "Scribe was asked again while resting"
+            clock.now += 1.5
+            texts.append([text for text, _ in await _run_stt(SPEECH, buffer)])
+            return texts, server
+
+    texts, server = asyncio.run(scenario())
+
+    assert texts == [["palabras locales"]] * 3
+    assert len(server.connections) == 2
+    assert whisper.heard == [SPEECH] * 3
+    assert buffer.audio == [SPEECH] * 3
+    fallbacks = [fields for name, fields in events if name == "stt.provider_fallback"]
+    assert len(fallbacks) == 2
+    assert all(fields["severity"] > 20 and fields["outcome"] == "fallback" for fields in fallbacks)
+    assert KEY not in repr(events)
+
+
+# Path 2: the live tee.
+
+
+class _Stream:
+    """A turn as server ingest streams it: 100 ms frames, marks, then `TurnEnded`."""
+
+    rate = RATE
+
+    def __init__(
+        self, pcm: bytes, *, trim_tail: int = 0, cancel_at: int | None = None,
+        status: Literal["accepted", "rejected"] = "accepted", pace_s: float = 0.0,
+    ) -> None:
+        self.turn_id = TURN
+        self._pace_s = pace_s
+        self._pcm = pcm
+        self._trim_tail = trim_tail
+        self._cancel_at = cancel_at
+        self._status: Literal["accepted", "rejected"] = status
+        self.before_end: Callable[[], Awaitable[None]] | None = None
+        self.stored = b""
+
+    async def events(self) -> AsyncIterator[StreamEvent]:
+        total = len(self._pcm) // 2
+        for index, first in enumerate(range(0, total, 1_600)):
+            yield PcmFrame(first, self._pcm[first * 2 : (first + 1_600) * 2])
+            if index == self._cancel_at:
+                yield SpanMark("cancelled", 0, first)
+            await asyncio.sleep(self._pace_s)
+        end = total - self._trim_tail
+        if self._trim_tail:
+            yield SpanMark("trimmed", end, total)
+        self.stored = self._pcm[: end * 2]
+        if self.before_end is not None:
+            await self.before_end()
+        yield TurnEnded(self._status, None, 0, end, end, hashlib.sha256(self.stored).hexdigest())
+
+    async def __aiter__(self) -> AsyncIterator[PcmFrame]:
+        async for event in self.events():
+            if isinstance(event, PcmFrame):
+                yield event
+
+    async def final_span(self) -> tuple[int, int] | None:
+        return 0, len(self.stored) // 2
+
+
+class _Service:
+    """Main's `remember_transcript` into a real `StreamedTurns`, checked against the wire contract."""
+
+    def __init__(self) -> None:
+        self.turns = StreamedTurns()
+        self.remembered: list[tuple[str, int, int, str, str | None]] = []
+
+    async def remember(self, sha256: str, samples: int, first_loud: int, text: str, language: str | None) -> None:
+        protocol.validate_message({
+            "type": "remember_transcript", "account_id": "default", "session_id": "session-1",
+            "turn_id": TURN, "sha256": sha256, "samples": samples, "first_loud": first_loud,
+            "text": text, "language": language,
+        }, b"")
+        self.remembered.append((sha256, samples, first_loud, text, language))
+        self.turns.remember_transcript(
+            TURN_KEY, sha256=sha256, samples=samples, first_loud=first_loud, text=text, language=language,
+        )
+
+
+def _live(
+    stream: _Stream, *, reply: Callable[[bytes], tuple[str, str]] | None = None, **server_options: Any,
+) -> tuple[_Service, ScribeServer, list[int]]:
+    service = _Service()
+    sent_before_end: list[int] = []
+
+    async def scenario() -> ScribeServer:
+        async with scribe_server(reply=reply, **server_options) as server:
+
+            async def before_end() -> None:
+                if server.connections:
+                    await asyncio.sleep(0.05)
+                    sent_before_end.append(sum(len(c) for heard in server.connections for c in heard.chunks))
+
+            stream.before_end = before_end
+            await live_scribe.LiveScribe(_stt(server), service.remember).run(stream)
+            return server
+
+    return service, asyncio.run(scenario()), sent_before_end
+
+
+def test_a_live_turn_is_streamed_as_spoken_and_committed_at_its_end() -> None:
+    stream = _Stream(SPEECH)
+    service, server, sent_before_end = _live(stream, reply=lambda _: ("hola en vivo", "spa"))
+
+    [connection] = server.connections
+    assert connection.audio == SPEECH
+    assert sent_before_end, "frames waited for the turn's end"
+    assert sent_before_end[0] > len(SPEECH) // 2, "frames waited for the turn's end"
+    assert connection.commits == [len(connection.chunks)]
+    assert connection.chunks[-1] == b""
+    assert service.remembered == [
+        (hashlib.sha256(SPEECH).hexdigest(), len(SPEECH) // 2, _first_loud(SPEECH), "hola en vivo", "es"),
+    ]
+    assert stream.stored == SPEECH
+
+
+def test_the_worker_reuses_the_live_transcript_only_for_the_audio_scribe_heard() -> None:
+    service, _, _ = _live(_Stream(SPEECH), reply=lambda _: ("hola en vivo", "spa"))
+    replay_lead = np.zeros(RATE // 2, dtype=np.int16).tobytes()
+    noisy_lead = np.full(RATE // 2, 900, dtype=np.int16).tobytes()
+
+    assert service.turns.recall_transcript(TURN_KEY, SPEECH[:-3_200]) is None
+    assert service.turns.recall_transcript(TURN_KEY, noisy_lead + SPEECH) is None
+    assert service.turns.recall_transcript(TURN_KEY, SPEECH + noisy_lead) is None
+    assert service.turns.recall_transcript(("default", "session-2", TURN), SPEECH) is None
+    assert service.turns.recall_transcript(TURN_KEY, replay_lead + SPEECH) == ("hola en vivo", "es")
+    assert service.turns.recall_transcript(TURN_KEY, replay_lead + SPEECH) is None, "kept after use"
+
+    service, _, _ = _live(_Stream(SPEECH), reply=lambda _: ("hola en vivo", "spa"))
+    assert service.turns.recall_transcript(TURN_KEY, SPEECH) == ("hola en vivo", "es")
+    service, _, _ = _live(_Stream(SPEECH), reply=lambda _: ("hola en vivo", "spa"))
+    service.turns.forget(TURN_KEY)
+    assert service.turns.recall_transcript(TURN_KEY, SPEECH) is None
+
+
+#: The held-turn replay around a stored turn: warm-up silence before, release and trailing silence after.
+_REPLAY_LEAD = np.zeros(RATE // 2, dtype=np.int16).tobytes()
+_REPLAY_TAIL = np.zeros(RATE * 3 // 2, dtype=np.int16).tobytes()
+
+
+@pytest.mark.parametrize("quiet_head", [False, True], ids=["loud_head", "quiet_head"])
+def test_the_worker_recalls_the_live_transcript_inside_a_replay_with_trailing_silence(quiet_head: bool) -> None:
+    pcm = (SILENCE[:6_400] if quiet_head else b"") + SPEECH + (SILENCE[:3_200] if quiet_head else b"")
+    service, _, _ = _live(_Stream(pcm), reply=lambda _: ("hola en vivo", "spa"))
+    replayed = _REPLAY_LEAD + pcm + _REPLAY_TAIL
+    speech_after = _REPLAY_LEAD + pcm + SPEECH[:3_200] + _REPLAY_TAIL
+    speech_before = SPEECH[-3_200:] + _REPLAY_LEAD + pcm + _REPLAY_TAIL
+
+    assert service.turns.recall_transcript(TURN_KEY, speech_after) is None
+    assert service.turns.recall_transcript(TURN_KEY, speech_before) is None
+    assert service.turns.recall_transcript(TURN_KEY, replayed) == ("hola en vivo", "es")
+
+
+def test_a_trimmed_turn_keeps_no_live_transcript() -> None:
+    stream = _Stream(SPEECH, trim_tail=8_000)
+    service, server, _ = _live(stream)
+
+    assert len(server.connections) == 1
+    assert server.connections[0].commits == []
+    assert service.remembered == []
+    assert service.turns.recall_transcript(TURN_KEY, stream.stored) is None
+
+
+@pytest.mark.parametrize("kind", ["cancelled", "rejected"])
+def test_a_cancelled_or_refused_turn_keeps_no_live_transcript(kind: str) -> None:
+    stream = _Stream(SPEECH, cancel_at=20) if kind == "cancelled" else _Stream(SPEECH, status="rejected")
+    service, server, _ = _live(stream)
+    assert service.remembered == []
+    assert server.connections
+    assert all(connection.commits == [] for connection in server.connections)
+
+
+def test_a_silent_live_turn_never_opens_a_connection() -> None:
+    service, server, _ = _live(_Stream(SILENCE))
+    assert server.connections == []
+    assert service.remembered == []
+
+
+def test_audio_before_the_first_loud_frame_still_reaches_scribe() -> None:
+    pcm = SILENCE[:6_400] + SPEECH
+    service, server, _ = _live(_Stream(pcm))
+    assert server.connections[0].audio == pcm
+    assert service.remembered[0][:3] == (hashlib.sha256(pcm).hexdigest(), len(pcm) // 2, 3_200 + _first_loud(SPEECH))
+
+
+@pytest.mark.parametrize(
+    "options", [{"mode": "close"}, {"mode": "refuse", "status": 429}], ids=["ws_close", "http_429"],
+)
+def test_a_live_failure_keeps_nothing_and_rests_scribe(options: dict[str, Any]) -> None:
+    service = _Service()
+
+    async def scenario() -> scribe.ScribeSTT:
+        async with scribe_server(**options) as server:
+            stt = _stt(server)
+            await live_scribe.LiveScribe(stt, service.remember).run(_Stream(SPEECH))
+            return stt
+
+    stt = asyncio.run(scenario())
+    assert service.remembered == []
+    assert not stt.available
+
+
+def test_a_long_live_turn_keeps_reading_scribes_partials_while_it_streams() -> None:
+    """Unread partials fill the socket's queue; reading stops and keepalive pings go unanswered."""
+    stream = _Stream(SPEECH, pace_s=0.005)
+    service, server, _ = _live(
+        stream, reply=lambda _: ("hola en vivo", "spa"), partials=True, ping_interval=0.05, ping_timeout=0.25,
+    )
+
+    [connection] = server.connections
+    assert server.partials_sent >= 40
+    assert connection.audio == SPEECH
+    assert connection.commits == [len(connection.chunks)]
+    assert service.remembered == [
+        (hashlib.sha256(SPEECH).hexdigest(), len(SPEECH) // 2, _first_loud(SPEECH), "hola en vivo", "es"),
+    ]
+
+
+def test_a_live_error_stops_the_stream_at_once_and_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    def record(name: str, **fields: Any) -> None:
+        seen.append((name, fields))
+
+    monkeypatch.setattr(live_scribe, "emit_event", record)
+    service = _Service()
+
+    async def scenario() -> tuple[scribe.ScribeSTT, ScribeServer]:
+        async with scribe_server(mode="error", error="quota_exceeded") as server:
+            stt = _stt(server)
+            await live_scribe.LiveScribe(stt, service.remember).run(_Stream(SPEECH, pace_s=0.005))
+            return stt, server
+
+    stt, server = asyncio.run(scenario())
+
+    assert service.remembered == []
+    assert not stt.available
+    assert len(server.connections[0].chunks) < len(SPEECH) // 3_200 // 2, "the turn kept streaming after the error"
+    [(name, fields)] = seen
+    assert name == "stt.provider_fallback"
+    assert fields["severity"] > 20
+    assert fields["error_type"] == "quota_exceeded"
+    assert fields["turn_id"] == TURN
+    assert KEY not in repr(seen)
+
+
+class _Recall:
+    """The worker's inference client: its recall of the live transcript, or none."""
+
+    def __init__(self, turns: StreamedTurns) -> None:
+        self.turns = turns
+        self.asked = 0
+        self.transcribed = 0
+
+    async def recall_transcript(self, audio: bytes, *, turn_id: str) -> tuple[str, str | None] | None:
+        self.asked += 1
+        assert turn_id == TURN
+        return self.turns.recall_transcript(TURN_KEY, audio)
+
+    async def transcribe(self, _audio: bytes, **_: object) -> DecodedUtterance:
+        self.transcribed += 1
+        return DecodedUtterance("palabras del servicio", "es", 0.97, 1, 0, False, no_speech_threshold=0.4)
+
+
+@pytest.mark.parametrize("matches", [True, False], ids=["same_audio", "trimmed_audio"])
+def test_the_recogniser_uses_the_live_transcript_when_the_audio_matches(
+    monkeypatch: pytest.MonkeyPatch, whisper: _Whisper, matches: bool,
+) -> None:
+    from therapy.inference import client as client_module
+
+    turns = StreamedTurns()
+    turns.remember_transcript(
+        TURN_KEY, sha256=hashlib.sha256(SPEECH).hexdigest(), samples=len(SPEECH) // 2,
+        first_loud=_first_loud(SPEECH), text="hola en vivo", language="es",
+    )
+    recall = _Recall(turns)
+    monkeypatch.setattr(pipeline, "_uses_inference_service", lambda: True)
+    monkeypatch.setattr(client_module, "inference_client", lambda: recall)
+    worker_audio = np.zeros(RATE // 2, dtype=np.int16).tobytes() + (SPEECH if matches else SPEECH[:-3_200])
+
+    async def scenario() -> tuple[list[tuple[str, object]], ScribeServer]:
+        async with scribe_server(reply=lambda _: ("hola por scribe", "spa")) as server:
+            _use(monkeypatch, _stt(server))
+            return await _run_stt(worker_audio), server
+
+    frames, server = asyncio.run(scenario())
+
+    assert recall.asked == 1
+    assert recall.transcribed == 0
+    assert whisper.heard == []
+    if matches:
+        assert [text for text, _ in frames] == ["hola en vivo"]
+        assert server.connections == []
+    else:
+        assert [text for text, _ in frames] == ["hola por scribe"]
+        assert server.connections[0].audio == worker_audio
+
+
+def test_the_transcript_messages_follow_the_inference_contract() -> None:
+    digest = hashlib.sha256(b"x").hexdigest()
+    remember = {
+        "type": "remember_transcript", "account_id": "a", "turn_id": TURN, "sha256": digest,
+        "samples": 10, "first_loud": 9, "text": "hola", "language": "es",
+    }
+    protocol.validate_message(remember, b"")
+    protocol.validate_message({"type": "recall_transcript", "id": "r", "account_id": "a", "turn_id": TURN}, b"\0\0")
+    protocol.validate_message({"type": "recalled_transcript", "id": "r", "text": None, "language": None}, b"")
+    for bad, payload in (
+        ({**remember, "sha256": "nope"}, b""),
+        ({**remember, "samples": 0}, b""),
+        ({**remember, "first_loud": 10}, b""),
+        ({**remember, "first_loud": -1}, b""),
+        ({key: value for key, value in remember.items() if key != "first_loud"}, b""),
+        (remember, b"\0\0"),
+        ({"type": "recall_transcript", "id": "r", "account_id": "a", "turn_id": TURN}, b""),
+    ):
+        with pytest.raises(protocol.ProtocolError):
+            protocol.validate_message(bad, payload)
+
+
+def test_live_scribe_attaches_only_with_scribe_and_the_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Hub:
+        def __init__(self) -> None:
+            self.subscribed: list[object] = []
+
+        def subscribe(self, callback: object) -> Callable[[], None]:
+            self.subscribed.append(callback)
+            return lambda: None
+
+    hub = _Hub()
+    _use(monkeypatch, None)
+    monkeypatch.setenv("THERAPY_INFERENCE_SOCKET", "/tmp/x.sock")
+    assert live_scribe.attach(hub) is None
+    _use(monkeypatch, scribe.ScribeSTT(KEY))
+    monkeypatch.delenv("THERAPY_INFERENCE_SOCKET")
+    assert live_scribe.attach(hub) is None
+    monkeypatch.setenv("THERAPY_INFERENCE_SOCKET", "/tmp/x.sock")
+    assert live_scribe.attach(hub) is not None
+    assert len(hub.subscribed) == 1

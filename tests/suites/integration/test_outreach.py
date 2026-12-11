@@ -3,44 +3,39 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
 import logging
+import secrets
 import threading
-from collections.abc import Callable
+from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
+from tests.utils.type_contracts import MetricCall
 from therapy.dialogue.outreach import (
     ProactivityScheduler,
     ProactivityService,
     VapidKeys,
     WebPushSender,
+    answer_payload,
 )
 from therapy.knowledge.user_model import UserModel
 
-type MetricCall = tuple[str, float, dict[str, str]]
 
-
-def _discard_push(subscription: dict[str, object], payload: str) -> None:
-    del subscription, payload
-
-
-def _metric_recorder(
-    calls: list[MetricCall],
-) -> Callable[[str, float, dict[str, str] | None], None]:
-    """Build one fully typed metric recorder test double."""
-
-    def record(
-        name: str, value: float, attrs: dict[str, str] | None = None
-    ) -> None:
-        calls.append((name, value, attrs or {}))
-
-    return record
+def _discard_push(
+    subscription: dict[str, object], payload: str, *, urgency: str = "normal"
+) -> None:
+    del subscription, payload, urgency
 
 
 def _settings(
@@ -92,7 +87,9 @@ def test_channels_default_off_and_settings_validate_iana_zone(tmp_path: Path) ->
         _settings(service, "check_in", timezone="Not/AZone")
 
 
-def test_scheduler_survives_restart_and_period_job_is_idempotent(tmp_path: Path) -> None:
+def test_scheduler_survives_restart_and_period_job_is_idempotent(
+    tmp_path: Path,
+) -> None:
     now = datetime(2026, 7, 15, 20, tzinfo=UTC)
     first = ProactivityService(tmp_path, push_sender=_discard_push)
     _settings(
@@ -117,9 +114,8 @@ def test_scheduler_survives_restart_and_period_job_is_idempotent(tmp_path: Path)
 
 
 def test_scheduler_loop_survives_repeated_tick_failures_and_stops_cleanly(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, metric_calls: list[MetricCall], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from therapy.observability import telemetry
     from therapy.observability.logging import BroadJsonFormatter
 
     service = ProactivityService(tmp_path, push_sender=_discard_push)
@@ -131,8 +127,6 @@ def test_scheduler_loop_survives_repeated_tick_failures_and_stops_cleanly(
         raise RuntimeError("private-scheduler-failure-canary")
 
     monkeypatch.setattr(service, "tick", fail_tick)
-    metric_calls: list[tuple[str, float, dict[str, str]]] = []
-    monkeypatch.setattr(telemetry, "record_metric", _metric_recorder(metric_calls))
 
     stream = io.StringIO()
     handler = logging.StreamHandler(stream)
@@ -173,13 +167,16 @@ def test_scheduler_loop_survives_repeated_tick_failures_and_stops_cleanly(
     assert len(failures) == tick_calls
     assert all(event["outcome"] == "error" for event in failures)
     assert all(event["error.type"] == "RuntimeError" for event in failures)
-    assert sum(
-        1
-        for name, value, attrs in metric_calls
-        if name == "therapy_proactivity_ticks_total"
-        and value == 1
-        and attrs == {"outcome": "error"}
-    ) == tick_calls
+    assert (
+        sum(
+            1
+            for name, value, attrs in metric_calls
+            if name == "therapy_proactivity_ticks_total"
+            and value == 1
+            and attrs == {"outcome": "error"}
+        )
+        == tick_calls
+    )
     broad_payload = stream.getvalue()
     assert "private-scheduler-failure-canary" not in broad_payload
     assert "/Users/" not in broad_payload
@@ -224,7 +221,9 @@ def test_scheduler_hanging_tick_respects_bounded_task_shutdown(
     asyncio.run(scenario())
 
 
-def test_delivery_rechecks_never_initiate_immediately_before_send(tmp_path: Path) -> None:
+def test_delivery_rechecks_never_initiate_immediately_before_send(
+    tmp_path: Path,
+) -> None:
     model = UserModel(tmp_path)
     service = ProactivityService(tmp_path, model=model, push_sender=_discard_push)
     _settings(
@@ -235,7 +234,10 @@ def test_delivery_rechecks_never_initiate_immediately_before_send(tmp_path: Path
         topic="family conflict",
     )
     job_id = service.enqueue(
-        "check_in", datetime.now(UTC), idempotency_key="guarded", topic="family conflict"
+        "check_in",
+        datetime.now(UTC),
+        idempotency_key="guarded",
+        topic="family conflict",
     )
     model.add_boundary("never_initiate", "family")
 
@@ -279,7 +281,7 @@ def test_push_is_encrypted_adapter_payload_without_sensitive_statement(
     service = ProactivityService(
         tmp_path,
         model=model,
-        push_sender=lambda subscription, payload: deliveries.append(
+        push_sender=lambda subscription, payload, *, urgency="normal": deliveries.append(
             (subscription, payload)
         ),
     )
@@ -326,7 +328,13 @@ def test_external_delivery_retries_are_bounded_and_idempotent(tmp_path: Path) ->
     model = UserModel(tmp_path)
     _proposal(model)
 
-    def fail(_subscription: dict[str, object], _payload: str) -> None:
+    def fail(
+        _subscription: dict[str, object],
+        _payload: str,
+        *,
+        urgency: str = "normal",
+    ) -> None:
+        del urgency
         raise TimeoutError("push timed out")
 
     service = ProactivityService(tmp_path, model=model, push_sender=fail)
@@ -347,13 +355,9 @@ def test_external_delivery_retries_are_bounded_and_idempotent(tmp_path: Path) ->
 
 
 def test_proactivity_job_and_subscription_metrics_cover_lifecycle(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, metric_calls: list[MetricCall]
 ) -> None:
-    from therapy.observability import telemetry
-
     service = ProactivityService(tmp_path, push_sender=_discard_push)
-    calls: list[tuple[str, float, dict[str, str]]] = []
-    monkeypatch.setattr(telemetry, "record_metric", _metric_recorder(calls))
     _settings(service, "check_in", quiet_start="00:00", quiet_end="00:00")
     now = datetime(2026, 7, 17, 12, tzinfo=UTC)
     service.enqueue("check_in", now - timedelta(seconds=5), idempotency_key="metric")
@@ -370,7 +374,7 @@ def test_proactivity_job_and_subscription_metrics_cover_lifecycle(
 
     jobs = [
         attrs
-        for name, value, attrs in calls
+        for name, value, attrs in metric_calls
         if name == "therapy_proactivity_jobs_total" and value == 1
     ]
     assert {item["stage"] for item in jobs} >= {
@@ -383,11 +387,11 @@ def test_proactivity_job_and_subscription_metrics_cover_lifecycle(
     assert all(item["channel"] == "check_in" for item in jobs)
     assert any(
         name == "therapy_proactivity_oldest_due_age_seconds" and value >= 5
-        for name, value, _ in calls
+        for name, value, _ in metric_calls
     )
     queue_series = {
         (attrs["state"], attrs["channel"])
-        for name, _, attrs in calls
+        for name, _, attrs in metric_calls
         if name == "therapy_proactivity_queue_jobs"
     }
     assert queue_series == {
@@ -399,34 +403,31 @@ def test_proactivity_job_and_subscription_metrics_cover_lifecycle(
         "therapy_proactivity_suppressions_total",
         1,
         {"reason": "channel_disabled", "channel": "check_in"},
-    ) in calls
+    ) in metric_calls
     subscription_events = [
         attrs["event"]
-        for name, _, attrs in calls
+        for name, _, attrs in metric_calls
         if name == "therapy_webpush_subscription_events_total"
     ]
     assert subscription_events == ["created", "refreshed", "invalidated"]
     active_counts = [
         value
-        for name, value, _ in calls
+        for name, value, _ in metric_calls
         if name == "therapy_webpush_active_subscriptions"
     ]
     assert active_counts[-3:] == [1, 1, 0]
-    assert "push.example" not in repr(calls)
+    assert "push.example" not in repr(metric_calls)
 
 
 def test_webpush_adapter_records_bounded_status_without_exception_payload(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, metric_calls: list[MetricCall], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import pywebpush
 
-    from therapy.observability import telemetry
-
     keys = VapidKeys(tmp_path)
     monkeypatch.setattr(keys, "ensure", lambda: None)
-    calls: list[tuple[str, float, dict[str, str]]] = []
-    monkeypatch.setattr(telemetry, "record_metric", _metric_recorder(calls))
     sender = WebPushSender(keys)
+
     def successful_webpush(**_kwargs: object) -> SimpleNamespace:
         return SimpleNamespace(status_code=201)
 
@@ -449,12 +450,451 @@ def test_webpush_adapter_records_bounded_status_without_exception_payload(
 
     statuses = [
         attrs["status_class"]
-        for name, _, attrs in calls
+        for name, _, attrs in metric_calls
         if name == "therapy_webpush_deliveries_total"
     ]
     assert statuses == ["2xx", "4xx"]
     ttl_values = [
-        value for name, value, _ in calls if name == "therapy_webpush_ttl_seconds"
+        value
+        for name, value, _ in metric_calls
+        if name == "therapy_webpush_ttl_seconds"
     ]
     assert ttl_values == [3_600, 3_600]
-    assert "private-" not in repr(calls)
+    assert "private-" not in repr(metric_calls)
+
+
+def test_an_answer_push_send_sets_urgency_high_and_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-8 (C3 R4 §2): the send main makes for an answer carries `Urgency: high` and
+    a one-hour TTL, as read off the Web Push call itself, not the sender's defaults.
+    Only the network call is a double. Observation window: one synchronous send.
+    Reddening value: either header missing or changed on the call."""
+    import pywebpush
+
+    calls: list[dict[str, object]] = []
+
+    def captured_webpush(**kwargs: object) -> SimpleNamespace:
+        calls.append(kwargs)
+        return SimpleNamespace(status_code=201)
+
+    monkeypatch.setattr(pywebpush, "webpush", captured_webpush)
+    service = ProactivityService(tmp_path)
+    monkeypatch.setattr(service.vapid, "ensure", lambda: None)
+    service.subscribe("https://push.example/phone", "p256dh-1", "auth-1")
+
+    assert service.notify_answer_ready("session-42") == 1
+
+    sent = [(call.get("ttl"), call.get("headers")) for call in calls]
+    print(f"[answer push headers] {sent}")
+    assert sent == [(3_600, {"Urgency": "high"})]
+
+
+#: Past the 10 s cut-off that misreported real field deliveries, inside AC-8's 30 s.
+_LATE_ACCEPTANCE_S = 12.0
+
+
+@dataclass(frozen=True)
+class _SlowPushService:
+    endpoint: str
+    content_encodings: list[str]
+
+
+@pytest.fixture
+def slow_push_service() -> Iterator[_SlowPushService]:
+    """A push service that accepts a message, but only answers after 12 s."""
+    content_encodings: list[str] = []
+    release = threading.Event()
+
+    class _AcceptLate(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            content_encodings.append(self.headers.get("Content-Encoding", ""))
+            release.wait(timeout=_LATE_ACCEPTANCE_S)
+            self.send_response(201)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _AcceptLate)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield _SlowPushService(
+            f"http://127.0.0.1:{server.server_port}/push/owner", content_encodings
+        )
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _browser_subscription_keys() -> dict[str, str]:
+    """A real P-256 receiver key and auth secret, as a browser would publish them."""
+    receiver = ec.generate_private_key(ec.SECP256R1()).public_key()
+    point = receiver.public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+    )
+    return {
+        "p256dh": base64.urlsafe_b64encode(point).rstrip(b"=").decode("ascii"),
+        "auth": base64.urlsafe_b64encode(secrets.token_bytes(16))
+        .rstrip(b"=")
+        .decode("ascii"),
+    }
+
+
+def test_a_push_the_service_accepts_late_is_recorded_as_delivered(
+    tmp_path: Path,
+    metric_calls: list[MetricCall],
+    slow_push_service: _SlowPushService,
+) -> None:
+    """A slow 201 is a delivery, not a timeout, and it is sent exactly once.
+
+    The field's push services answered in ~1 s typically, yet ~1.3% took over
+    10 s and delivered anyway; within AC-8's budget that must count as sent.
+    """
+    sender = WebPushSender(VapidKeys(tmp_path))
+    subscription: dict[str, object] = {
+        "endpoint": slow_push_service.endpoint,
+        "keys": _browser_subscription_keys(),
+    }
+
+    sender(subscription, answer_payload("session-late"), urgency="high")
+
+    statuses = [
+        attrs["status_class"]
+        for name, _, attrs in metric_calls
+        if name == "therapy_webpush_deliveries_total"
+    ]
+    assert statuses == ["2xx"]
+    assert slow_push_service.content_encodings == ["aes128gcm"]
+
+
+def test_a_skipped_upcoming_job_is_suppressed_and_never_delivered(
+    tmp_path: Path,
+) -> None:
+    """`Skip this one` retires the next job by hand, once and for good."""
+    now = datetime(2026, 7, 15, 20, tzinfo=UTC)
+    service = ProactivityService(tmp_path, push_sender=_discard_push)
+    _settings(
+        service,
+        "check_in",
+        quiet_start="00:00",
+        quiet_end="00:00",
+        schedule_time="19:00",
+        frequency="daily",
+        topic="weekly planning",
+    )
+    assert service.ensure_scheduled(now) == 1
+    job_id = service.jobs()[0]["id"]
+
+    skipped = service.suppress_job(job_id)
+    assert skipped is not None
+    assert skipped["state"] == "suppressed"
+
+    assert service.tick(now=now) == 0
+    assert service.jobs()[0]["state"] == "suppressed"
+    assert service.in_app_messages() == []
+
+
+def test_only_an_upcoming_job_can_be_skipped(tmp_path: Path) -> None:
+    """A missing or already-delivered job has nothing left to skip."""
+    now = datetime(2026, 7, 15, 20, tzinfo=UTC)
+    service = ProactivityService(tmp_path, push_sender=_discard_push)
+    assert service.suppress_job("does-not-exist") is None
+
+    _settings(
+        service,
+        "check_in",
+        quiet_start="00:00",
+        quiet_end="00:00",
+        schedule_time="19:00",
+        frequency="daily",
+        topic="planning",
+    )
+    assert service.ensure_scheduled(now) == 1
+    job_id = service.jobs()[0]["id"]
+    assert service.tick(now=now) == 1
+    assert service.jobs()[0]["state"] == "delivered"
+
+    assert service.suppress_job(job_id) is None
+    assert service.jobs()[0]["state"] == "delivered"
+
+
+def test_muting_a_topic_retires_its_jobs_and_blocks_new_ones(tmp_path: Path) -> None:
+    """`Not this topic` cancels the pending job and stops the topic recurring."""
+    now = datetime(2026, 7, 15, 20, tzinfo=UTC)
+    service = ProactivityService(tmp_path, push_sender=_discard_push)
+    _settings(
+        service,
+        "check_in",
+        quiet_start="00:00",
+        quiet_end="00:00",
+        schedule_time="19:00",
+        frequency="daily",
+        topic="weekly planning",
+    )
+    assert service.ensure_scheduled(now) == 1
+
+    cancelled = service.suppress_topic("weekly planning")
+    assert cancelled == 1
+    assert "weekly planning" in service.suppressed_topics()
+    assert service.jobs()[0]["state"] == "suppressed"
+
+    next_day = now + timedelta(days=1)
+    assert service.ensure_scheduled(next_day) == 0
+    assert service.tick(now=next_day) == 0
+
+
+def test_a_muted_topic_is_refused_at_delivery_on_any_channel(tmp_path: Path) -> None:
+    """A job created after the mute is still stopped at the delivery choke point."""
+    now = datetime(2026, 7, 15, 14, tzinfo=UTC)
+    service = ProactivityService(tmp_path, push_sender=_discard_push)
+    _settings(
+        service,
+        "greeting",
+        quiet_start="00:00",
+        quiet_end="00:00",
+        topic="grief",
+    )
+    service.suppress_topic("grief")
+
+    job_id = service.queue_greeting(now)
+    assert job_id is not None
+    delivered = service.deliver(job_id, now=now)
+    assert delivered["state"] == "suppressed"
+    assert delivered["result"] == {"reason": "topic_suppressed"}
+    assert service.in_app_messages() == []
+
+
+def test_a_delivered_check_in_records_when_it_was_opened(tmp_path: Path) -> None:
+    """An open is a real signal the job carries, not a guessed `seen`."""
+    now = datetime(2026, 7, 15, 20, tzinfo=UTC)
+    service = ProactivityService(tmp_path, push_sender=_discard_push)
+    _settings(
+        service,
+        "check_in",
+        quiet_start="00:00",
+        quiet_end="00:00",
+        schedule_time="19:00",
+        frequency="daily",
+        topic="planning",
+    )
+    assert service.ensure_scheduled(now) == 1
+    assert service.tick(now=now) == 1
+    job_id = service.jobs()[0]["id"]
+    assert service.jobs()[0]["opened_at"] is None
+
+    opened = service.mark_opened(job_id, now=now)
+    assert opened is not None
+    assert opened["opened_at"] is not None
+    assert service.jobs()[0]["opened_at"] == opened["opened_at"]
+
+
+def test_opening_keeps_the_first_time_it_was_seen(tmp_path: Path) -> None:
+    """A second tap never rewrites when the contact was first opened."""
+    now = datetime(2026, 7, 15, 20, tzinfo=UTC)
+    service = ProactivityService(tmp_path, push_sender=_discard_push)
+    _settings(
+        service,
+        "check_in",
+        quiet_start="00:00",
+        quiet_end="00:00",
+        schedule_time="19:00",
+        frequency="daily",
+        topic="planning",
+    )
+    assert service.ensure_scheduled(now) == 1
+    assert service.tick(now=now) == 1
+    job_id = service.jobs()[0]["id"]
+
+    first = service.mark_opened(job_id, now=now)
+    assert first is not None
+    later = service.mark_opened(job_id, now=now + timedelta(hours=2))
+    assert later is not None
+    assert later["opened_at"] == first["opened_at"]
+
+
+def test_only_a_delivered_contact_can_be_opened(tmp_path: Path) -> None:
+    """Opening is meaningless for a job that never went out."""
+    now = datetime(2026, 7, 15, 20, tzinfo=UTC)
+    service = ProactivityService(tmp_path, push_sender=_discard_push)
+    assert service.mark_opened("does-not-exist") is None
+
+    _settings(
+        service,
+        "check_in",
+        quiet_start="00:00",
+        quiet_end="00:00",
+        schedule_time="19:00",
+        frequency="daily",
+        topic="planning",
+    )
+    assert service.ensure_scheduled(now) == 1
+    job_id = service.jobs()[0]["id"]
+    assert service.mark_opened(job_id, now=now) is None
+    assert service.jobs()[0]["opened_at"] is None
+
+
+def test_a_delivered_push_names_its_job_for_the_open_signal(tmp_path: Path) -> None:
+    """The push must carry its job id so a tap can report the open honestly."""
+    model = UserModel(tmp_path)
+    _proposal(model, "A private but allowed recurring pattern.")
+    deliveries: list[tuple[dict[str, object], str]] = []
+    now = datetime(2026, 7, 15, 20, tzinfo=UTC)
+    service = ProactivityService(
+        tmp_path,
+        model=model,
+        push_sender=lambda subscription, payload, *, urgency="normal": deliveries.append(
+            (subscription, payload)
+        ),
+    )
+    _settings(service, "push", quiet_start="00:00", quiet_end="00:00")
+    service.subscribe("https://push.example/owner", "p256dh", "auth")
+    job_id = service.enqueue("push", now, idempotency_key="push-open")
+
+    assert service.deliver(job_id, now=now)["state"] == "delivered"
+    assert len(deliveries) == 1
+    assert job_id in deliveries[0][1]
+
+
+def test_an_answer_push_reaches_every_subscribed_device_at_high_urgency(
+    tmp_path: Path,
+) -> None:
+    """The one push the owner is actually waiting on cannot be batched.
+
+    Urgency is not decoration. Left at the default a push service may hold the
+    message behind its own power saving, and the minutes that buys are
+    indistinguishable, from the owner's side, from the app never having sent
+    anything — which is the field defect this whole path exists to answer.
+    """
+    sent: list[tuple[str, str]] = []
+    service = ProactivityService(
+        tmp_path,
+        push_sender=lambda subscription, payload, *, urgency="normal": sent.append(
+            (payload, urgency)
+        ),
+    )
+    service.subscribe("https://push.example/phone", "p256dh-1", "auth-1")
+    service.subscribe("https://push.example/tablet", "p256dh-2", "auth-2")
+
+    assert service.notify_answer_ready("session-42") == 2
+    assert [urgency for _, urgency in sent] == ["high", "high"]
+    assert all("session-42" in payload for payload, _ in sent)
+
+
+def test_an_answer_push_says_nothing_about_the_answer(tmp_path: Path) -> None:
+    sent: list[str] = []
+    service = ProactivityService(
+        tmp_path,
+        push_sender=lambda subscription, payload, *, urgency="normal": sent.append(
+            payload
+        ),
+    )
+    service.subscribe("https://push.example/phone", "p256dh", "auth")
+
+    service.notify_answer_ready("session-42")
+    delivered = json.loads(sent[0])
+    assert set(delivered) == {"title", "type", "url", "session_id"}
+    assert delivered["type"] == "answer_available"
+
+
+def test_an_owner_with_no_subscription_is_not_an_error(tmp_path: Path) -> None:
+    """No device to reach is not a misconfiguration, unlike a scheduled digest.
+
+    A digest that fires with nothing to send it to means the owner enabled a
+    channel that cannot work, and saying so loudly is right. An answer is not a
+    channel the owner scheduled — it is the reply to something they asked
+    seconds ago, and it is already stored. Raising here would turn "we could not
+    interrupt you" into a failure in the middle of a pipeline teardown.
+    """
+    service = ProactivityService(tmp_path, push_sender=_discard_push)
+
+    assert service.notify_answer_ready("session-42") == 0
+
+
+def test_a_scheduled_digest_still_refuses_to_run_without_a_device(
+    tmp_path: Path,
+) -> None:
+    model = UserModel(tmp_path)
+    _proposal(model)
+    service = ProactivityService(tmp_path, model=model, push_sender=_discard_push)
+    _settings(service, "push", quiet_start="00:00", quiet_end="00:00")
+    job_id = service.enqueue("push", datetime.now(UTC), idempotency_key="push-none")
+
+    assert service.deliver(job_id)["state"] != "delivered"
+
+
+def test_a_device_that_has_gone_away_is_dropped_when_the_answer_is_pushed(
+    tmp_path: Path,
+) -> None:
+    """A 410 is the push service saying that subscription is dead for good."""
+
+    class _Gone(Exception):
+        def __init__(self) -> None:
+            super().__init__("gone")
+            self.response = SimpleNamespace(status_code=410)
+
+    def refuse(
+        _subscription: dict[str, object],
+        _payload: str,
+        *,
+        urgency: str = "normal",
+    ) -> None:
+        del urgency
+        raise _Gone
+
+    service = ProactivityService(tmp_path, push_sender=refuse)
+    service.subscribe("https://push.example/retired", "p256dh", "auth")
+
+    with pytest.raises(_Gone):
+        service.notify_answer_ready("session-42")
+    assert service.notify_answer_ready("session-42") == 0
+
+
+def test_one_dead_device_does_not_silence_the_others(tmp_path: Path) -> None:
+    """A retired subscription must not take the owner's live phone down with it.
+
+    The delivery loop used to re-raise where it stood, so the first endpoint the
+    push service had given up on ended the whole send — every device after it in
+    the list was never tried. On the digest path a retry hid that. The answer
+    path has no retry by design, because the answer is already durable and a
+    failed push is not worth failing a teardown for, so there the owner simply
+    was never told.
+
+    The order matters and is fixed on purpose: subscriptions come back oldest
+    first, and the retired laptop is the older row. A test that put the live
+    phone first would pass against the broken loop.
+    """
+
+    class _Gone(Exception):
+        def __init__(self) -> None:
+            super().__init__("gone")
+            self.response = SimpleNamespace(status_code=410)
+
+    reached: list[str] = []
+
+    def refuse_the_retired_one(
+        subscription: dict[str, object],
+        _payload: str,
+        *,
+        urgency: str = "normal",
+    ) -> None:
+        del urgency
+        endpoint = str(subscription.get("endpoint", ""))
+        if endpoint.endswith("/retired"):
+            raise _Gone
+        reached.append(endpoint)
+
+    service = ProactivityService(tmp_path, push_sender=refuse_the_retired_one)
+    service.subscribe("https://push.example/retired", "p256dh-1", "auth-1")
+    service.subscribe("https://push.example/phone", "p256dh-2", "auth-2")
+
+    assert service.notify_answer_ready("session-42") == 1
+    assert reached == ["https://push.example/phone"]
+    # And the dead one is gone, so the next answer does not pay for it again.
+    assert service.notify_answer_ready("session-43") == 1
+    assert reached == ["https://push.example/phone"] * 2

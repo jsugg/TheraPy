@@ -47,9 +47,19 @@ _MALFORMED: list[_MalformedCase] = [
     ("non-string-keys", "[]", [{1: "x"}], "only label and value"),
     ("non-string-label-value", '[{"label": 1, "value": "y"}]', None, "must be strings"),
     ("empty-label", '[{"label": "", "value": "y"}]', None, "length is invalid"),
-    ("over-long-label", '[{"label": "' + "x" * 101 + '", "value": "y"}]', None, "length is invalid"),
+    (
+        "over-long-label",
+        '[{"label": "' + "x" * 101 + '", "value": "y"}]',
+        None,
+        "length is invalid",
+    ),
     ("control-characters", _CONTROL, None, "control characters"),
-    ("extra-keys", '[{"label": "a", "value": "b", "extra": "c"}]', None, "only label and value"),
+    (
+        "extra-keys",
+        '[{"label": "a", "value": "b", "extra": "c"}]',
+        None,
+        "only label and value",
+    ),
     ("missing-value", '[{"label": "Only label"}]', None, "only label and value"),
     ("oversize-over-10kb", _OVERSIZE, None, "exceeds 10 KB"),
 ]
@@ -78,7 +88,9 @@ def _override_loads(monkeypatch: pytest.MonkeyPatch, value: object) -> None:
     )
 
 
-@pytest.mark.parametrize(("raw", "loads_return", "match"), _MALFORMED_ARGS, ids=_MALFORMED_IDS)
+@pytest.mark.parametrize(
+    ("raw", "loads_return", "match"), _MALFORMED_ARGS, ids=_MALFORMED_IDS
+)
 def test_malformed_crisis_contacts_raise_typed_error(
     monkeypatch: pytest.MonkeyPatch,
     raw: str,
@@ -92,7 +104,9 @@ def test_malformed_crisis_contacts_raise_typed_error(
         crisis_contacts()
 
 
-@pytest.mark.parametrize(("raw", "loads_return", "match"), _MALFORMED_ARGS, ids=_MALFORMED_IDS)
+@pytest.mark.parametrize(
+    ("raw", "loads_return", "match"), _MALFORMED_ARGS, ids=_MALFORMED_IDS
+)
 def test_malformed_crisis_config_degrades_to_default(
     monkeypatch: pytest.MonkeyPatch,
     raw: str,
@@ -181,7 +195,9 @@ class _EmptyGraphModel:
 def test_graph_continuity_note_appends_summaries_when_graph_is_empty() -> None:
     note = graph_continuity_note(
         _EmptyGraphModel(),
-        summaries=[{"started_at": "2026-07-09T20:00:00+00:00", "summary": "Talked about work."}],
+        summaries=[
+            {"started_at": "2026-07-09T20:00:00+00:00", "summary": "Talked about work."}
+        ],
     )
     assert note is not None
     assert "# Previous conversations" in note

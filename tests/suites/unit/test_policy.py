@@ -8,6 +8,7 @@ from therapy.dialogue.policy import (
     crisis_resources,
     language_pin_note,
     language_switch_note,
+    plain_text_reply_note,
     rehydrate_messages,
     resume_note,
 )
@@ -43,6 +44,48 @@ def test_prompt_covers_trilingual_and_boundaries() -> None:
     assert "never diagnose" in prompt
     assert "validate" in prompt.lower()
     assert "challenge" in prompt.lower()
+    assert "Never use Markdown syntax" in prompt
+    assert all(token in prompt for token in ("headings", "emphasis", "code fences"))
+
+
+def test_the_persona_reaches_the_prompt() -> None:
+    """A persona is a distinct character, so it must change the system prompt.
+
+    A hardcoded single character, with the picker only swapping a portrait and a
+    name, would make two personas share a prompt. If a persona is the
+    conversation's identity, they cannot — the character is theirs. This is the
+    test that decides whether persona means anything at all, and it pins that it
+    does.
+    """
+    luna = build_system_prompt("luna")
+    alder = build_system_prompt("alder")
+
+    assert luna != alder, "the persona did not change the system prompt"
+    assert "Luna" in luna, "Luna's prompt is not named as itself"
+    assert "Alder" in alder, "Alder's prompt is not named as itself"
+    assert "Alder" not in luna, "Alder bled into Luna's prompt"
+    assert "Luna" not in alder, "Luna bled into Alder's prompt"
+
+
+def test_persona_keeps_the_shared_rules_it_must_not_rewrite() -> None:
+    """The inverse: persona is the character, not a different app.
+
+    Swapping the character must not drop the boundaries, the languages or the
+    plain-text rule — those belong to every persona. A persona that rewrote the
+    whole prompt would be as wrong as one that changed nothing.
+    """
+    for persona in ("luna", "alder"):
+        prompt = build_system_prompt(persona)
+        for shared in ("Spanish", "English", "Portuguese", "never diagnose"):
+            assert shared in prompt, f"{persona} lost the shared rule: {shared!r}"
+        assert "Never use Markdown syntax" in prompt
+
+
+def test_plain_text_reply_note_bans_tts_hostile_formatting() -> None:
+    note = plain_text_reply_note()
+    assert "plain text only" in note
+    assert "Markdown" in note
+    assert all(token in note for token in ("#", "*", "_", "backticks"))
 
 
 def test_crisis_resources_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -85,6 +128,23 @@ def test_reply_language_reminder_is_short_and_in_target_language() -> None:
     note = reply_language_reminder("es")
     assert "español" in note
     assert len(note) < 100  # per-turn cost must stay negligible
+
+
+def test_system_language_detection_defers_to_the_current_turn_instruction() -> None:
+    prompt = build_system_prompt()
+    assert "Follow the reply-language instruction for the current turn" in prompt
+    assert "Without that instruction, detect the language" in prompt
+
+
+def test_plain_text_reply_note_bans_markdown() -> None:
+    from therapy.dialogue.policy import plain_text_reply_note
+
+    note = plain_text_reply_note()
+    assert "plain text only" in note
+    assert "Markdown" in note
+    assert "#" in note
+    assert "*" in note
+    assert "_" in note
 
 
 def test_continuity_note_empty_history_is_none() -> None:

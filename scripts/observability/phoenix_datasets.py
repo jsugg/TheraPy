@@ -1,4 +1,4 @@
-"""Upsert O3.4 golden datasets into the selected local Phoenix 18.0.0.
+"""Upsert the golden datasets into the selected local Phoenix 18.0.0.
 
 Run this module with the existing spike environment, not the project venv::
 
@@ -28,8 +28,8 @@ REPO_ROOT = next(
     for path in Path(__file__).resolve().parents
     if (path / "pyproject.toml").exists()
 )
-INTERACTIONS_ROOT = REPO_ROOT / "tests/fixtures/observability/interactions"
-BEHAVIOR_FIXTURE_PATH = REPO_ROOT / "tests/fixtures/observability/behavior/cases.json"
+INTERACTIONS_ROOT = REPO_ROOT / "tests/data/observability/interactions"
+BEHAVIOR_FIXTURE_PATH = REPO_ROOT / "tests/data/observability/behavior/cases.json"
 PHOENIX_VERSION = "18.0.0"
 GOLDEN_DATASET_NAME = "therapy-golden-interactions"
 BEHAVIOR_DATASET_NAME = "therapy-behavior-cases"
@@ -85,9 +85,7 @@ def _json_value(value: object, label: str) -> JsonValue:
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
     if isinstance(value, list):
-        return [
-            _json_value(item, f"{label}[]") for item in cast(list[object], value)
-        ]
+        return [_json_value(item, f"{label}[]") for item in cast(list[object], value)]
     if isinstance(value, dict):
         raw_mapping = cast(dict[object, object], value)
         if not all(isinstance(key, str) for key in raw_mapping):

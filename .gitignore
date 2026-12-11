@@ -25,6 +25,18 @@ data/
 *.ogg
 *.webm
 
+# The audio test lane needs a real
+# recording of real speech: it is the only way a test can prove that what is
+# said becomes what is written down, and everything above this line is why no
+# recording of the owner may ever stand in for it. What is here is synthesized
+# by the app's own voice, says one fixed sentence, and is about nobody.
+!tests/data/
+tests/data/*
+!tests/data/audio/
+!tests/data/audio/**
+# Versioned synthetic observability corpus.
+!tests/data/observability/
+
 # OS / editor
 .DS_Store
 .idea/
@@ -35,6 +47,14 @@ data/
 .claude/
 .serena/
 .local/
+.agents/
+skills-lock.json
+
+# Scratch shared with the app container for E2E servers (logs, journals, data
+# dirs). Recreated per run; bind-mounted at /e2e-tmp by compose.
+.e2e-tmp/
 
 # local data-volume backups (my personal test data -- never EVER commit)
 data-backup-*.tgz
+
+.githooks/

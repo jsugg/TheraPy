@@ -20,6 +20,7 @@
         "x": 0,
         "y": 0
       },
+      "id": 1,
       "targets": [
         {
           "datasource": {
@@ -50,6 +51,7 @@
         "x": 12,
         "y": 0
       },
+      "id": 2,
       "targets": [
         {
           "datasource": {
@@ -80,6 +82,7 @@
         "x": 0,
         "y": 8
       },
+      "id": 3,
       "targets": [
         {
           "datasource": {
@@ -110,6 +113,7 @@
         "x": 12,
         "y": 8
       },
+      "id": 4,
       "targets": [
         {
           "datasource": {
@@ -140,6 +144,7 @@
         "x": 0,
         "y": 16
       },
+      "id": 5,
       "targets": [
         {
           "datasource": {
@@ -170,6 +175,7 @@
         "x": 12,
         "y": 16
       },
+      "id": 6,
       "targets": [
         {
           "datasource": {
@@ -200,6 +206,7 @@
         "x": 0,
         "y": 24
       },
+      "id": 7,
       "targets": [
         {
           "datasource": {
@@ -230,6 +237,7 @@
         "x": 6,
         "y": 24
       },
+      "id": 8,
       "targets": [
         {
           "datasource": {
@@ -260,6 +268,7 @@
         "x": 15,
         "y": 24
       },
+      "id": 9,
       "targets": [
         {
           "datasource": {
@@ -290,6 +299,7 @@
         "x": 0,
         "y": 32
       },
+      "id": 10,
       "targets": [
         {
           "datasource": {
@@ -311,8 +321,9 @@
         "x": 0,
         "y": 40
       },
+      "id": 11,
       "panels": [],
-      "title": "\u00a79 service-level indicators",
+      "title": "Service-level indicators",
       "type": "row"
     },
     {
@@ -333,6 +344,7 @@
         "x": 0,
         "y": 41
       },
+      "id": 12,
       "targets": [
         {
           "datasource": {
@@ -364,6 +376,7 @@
         "x": 12,
         "y": 41
       },
+      "id": 13,
       "targets": [
         {
           "datasource": {
@@ -382,7 +395,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Definition: persisted assistant responses plus explicit classified failures divided by accepted, durably persisted user turns. Target: numeric objective unset pending baseline; no accepted turn may vanish.",
+      "description": "Definition: durably persisted assistant replies plus turns that ended unanswered with a named cause, divided by accepted, durably persisted user turns. Target: numeric objective unset pending baseline; no accepted turn may vanish.",
       "fieldConfig": {
         "defaults": {
           "unit": "percentunit"
@@ -395,13 +408,14 @@
         "x": 0,
         "y": 49
       },
+      "id": 14,
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "((sum(rate(therapy_persist_total{artifact=\"assistant\", outcome=\"success\"}[30m])) or vector(0)) + (sum(rate(therapy_conversation_turns_total{outcome=\"classified_failure\"}[30m])) or vector(0))) / clamp_min(sum(rate(therapy_persist_total{artifact=\"user\", outcome=\"success\"}[30m])), 0.000001)",
+          "expr": "((sum(rate(therapy_turn_answered_total{modality=\"voice\"}[30m])) or vector(0)) + (sum(rate(therapy_turn_unanswered_total[30m])) or vector(0))) / clamp_min(sum(rate(therapy_turn_stage_duration_seconds_count{stage=\"persist_user\", outcome=\"success\"}[30m])), 0.000001)",
           "refId": "A"
         }
       ],
@@ -426,6 +440,7 @@
         "x": 12,
         "y": 49
       },
+      "id": 15,
       "targets": [
         {
           "datasource": {
@@ -457,6 +472,7 @@
         "x": 0,
         "y": 57
       },
+      "id": 16,
       "targets": [
         {
           "datasource": {
@@ -488,13 +504,14 @@
         "x": 12,
         "y": 57
       },
+      "id": 17,
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "(sum(rate(therapy_schema_migrations_total{outcome=\"error\"}[30m])) or vector(0)) + (sum(rate(therapy_backups_total{outcome=\"error\"}[30m])) or vector(0)) + (sum(rate(therapy_sovereignty_rollbacks_total{outcome=\"error\"}[30m])) or vector(0))",
+          "expr": "(sum(rate(therapy_schema_migrations_total{outcome=\"error\"}[30m])) or vector(0)) + (sum(rate(therapy_backups_total{outcome=\"error\"}[30m])) or vector(0)) + (sum(rate(therapy_sovereignty_rollbacks_total{outcome=\"failed\"}[30m])) or vector(0))",
           "refId": "A"
         }
       ],
@@ -519,6 +536,7 @@
         "x": 0,
         "y": 65
       },
+      "id": 18,
       "targets": [
         {
           "datasource": {
@@ -550,6 +568,7 @@
         "x": 12,
         "y": 65
       },
+      "id": 19,
       "targets": [
         {
           "datasource": {
@@ -581,6 +600,7 @@
         "x": 0,
         "y": 73
       },
+      "id": 20,
       "targets": [
         {
           "datasource": {
@@ -612,6 +632,7 @@
         "x": 12,
         "y": 73
       },
+      "id": 21,
       "targets": [
         {
           "datasource": {
@@ -630,7 +651,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "Definition: forbidden content/infrastructure canary or unknown-scope attempts reaching the broad-plane guard; restricted-canary presence is verified separately. Target: exactly zero; this is a hard release gate.",
+      "description": "Definition: a forbidden key on a span this codebase owns, or a whole span lost in routing. Target: exactly zero; this is a hard release gate. The scope filter on the first term is what makes that target reachable \u2014 vendor instrumentation sheds url.path on every single request, which is the guard working, not a violation, and counting it here buried a real leak under roughly 119k routine drops per 12h. Whole-span losses are unfiltered because unknown_scope means the scope is by definition not ours. Each term is wrapped in `or vector(0)` so the sum still evaluates when one instrument has never been observed; a bare `+` between two vectors yields nothing when either side is empty, which would silently pin a release gate at no-data.",
       "fieldConfig": {
         "defaults": {
           "unit": "ops"
@@ -643,13 +664,14 @@
         "x": 0,
         "y": 81
       },
+      "id": 22,
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(therapy_broad_span_drops_total{reason=~\"forbidden_attribute|unknown_scope\"}[30m]))",
+          "expr": "(sum(rate(therapy_broad_span_attribute_drops_total{scope=\"therapy.broad\"}[30m])) or vector(0)) + (sum(rate(therapy_broad_spans_dropped_total[30m])) or vector(0))",
           "refId": "A"
         }
       ],

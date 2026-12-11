@@ -1,0 +1,14 @@
+{
+  "como-estas.wav": {
+    "text": "¿Cómo estás esta mañana?",
+    "voice": "Mónica"
+  },
+  "dia-largo.wav": {
+    "text": "Hoy tuve un día muy largo y me gustaría hablar de ello contigo.",
+    "voice": "Mónica"
+  },
+  "hola-alder.wav": {
+    "text": "Hola Alder, buenas tardes.",
+    "voice": "Mónica"
+  }
+}

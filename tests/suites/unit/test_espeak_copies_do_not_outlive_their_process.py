@@ -11,6 +11,7 @@ test's own (`TMPDIR`), so what is counted is only what the children left.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import subprocess
@@ -122,6 +123,41 @@ def test_a_starting_process_leaves_a_living_ones_copies_alone(tmp_path: Path) ->
 
     assert before, "the living process holds no copy: nothing was at stake"
     assert set(before) <= set(after), (before, after)
+
+
+def test_the_synthesizer_phonemizes_only_through_the_owned_copies() -> None:
+    """Both of the pipeline's phonemize calls go through `espeak_copies.phonemize`.
+
+    Reddening value: a `.tokenizer.phonemize(` call left in the pipeline (at
+    e481663: two), whose wrapper would copy the library into the shared temp dir.
+    """
+    source = (
+        Path(__file__).resolve().parents[3]
+        / "src/therapy/integrations/pipecat/pipeline.py"
+    )
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    direct = [
+        call.lineno
+        for call in ast.walk(tree)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "phonemize"
+        and not (
+            isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "espeak_copies"
+        )
+    ]
+    owned = [
+        call.lineno
+        for call in ast.walk(tree)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "phonemize"
+        and isinstance(call.func.value, ast.Name)
+        and call.func.value.id == "espeak_copies"
+    ]
+    assert direct == [], f"pipeline.py phonemizes around the owned copies at {direct}"
+    assert len(owned) == 2, owned
 
 
 _EARLIER_FINALIZER_CHILD: Final = """

@@ -1,4 +1,4 @@
-"""Telemetry-off baseline measurement (plan O0.4).
+"""Telemetry-off baseline measurement.
 
 Drives scripted workloads against a RUNNING TheraPy instance and records
 distributions for HTTP reads, research ingest/query/delete, owner-data
@@ -24,7 +24,7 @@ Writes raw JSON to `.local/obs-baseline/baseline-<label>.json` (gitignored)
 and prints a content-free summary. Raw logs never enter the repo.
 
 Usage:
-    .venv/bin/python scripts/observability/baseline.py --label off
+    uv run --locked python scripts/observability/baseline.py --label off
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ import httpx
 REPO_ROOT = next(
     p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").exists()
 )
-FIXTURES = REPO_ROOT / "tests/fixtures/observability/research"
+FIXTURES = REPO_ROOT / "tests/data/observability/research"
 
 
 def _dist(samples: list[float]) -> dict[str, float]:
@@ -63,7 +63,9 @@ def _dist(samples: list[float]) -> dict[str, float]:
 class StatsSampler(threading.Thread):
     """Samples `docker stats` for one container (name substring) until stopped."""
 
-    def __init__(self, interval: float = 2.0, container: str = "therapy-therapy") -> None:
+    def __init__(
+        self, interval: float = 2.0, container: str = "therapy-therapy"
+    ) -> None:
         super().__init__(daemon=True)
         self.interval = interval
         self.container = container
@@ -75,7 +77,10 @@ class StatsSampler(threading.Thread):
             try:
                 out = subprocess.run(
                     [
-                        "docker", "stats", "--no-stream", "--format",
+                        "docker",
+                        "stats",
+                        "--no-stream",
+                        "--format",
                         "{{.Name}} {{.CPUPerc}} {{.MemUsage}}",
                     ],
                     capture_output=True,
@@ -142,7 +147,10 @@ class Workloads:
 
     def http_reads(self) -> dict[str, object]:
         results: dict[str, list[float]] = {
-            "health": [], "sessions": [], "graph": [], "research_list": [],
+            "health": [],
+            "sessions": [],
+            "graph": [],
+            "research_list": [],
         }
         for _ in range(50):
             duration, response = self._timed("GET", "/health")
@@ -264,11 +272,26 @@ class Workloads:
 def storage_sizes() -> dict[str, object]:
     sizes: dict[str, object] = {}
     try:
-        out = subprocess.run(
-            ["docker", "compose", "exec", "-T", "therapy", "sh", "-c",
-             "du -sb /data 2>/dev/null | cut -f1"],
-            capture_output=True, text=True, timeout=60, cwd=REPO_ROOT,
-        ).stdout.strip().splitlines()
+        out = (
+            subprocess.run(
+                [
+                    "docker",
+                    "compose",
+                    "exec",
+                    "-T",
+                    "therapy",
+                    "sh",
+                    "-c",
+                    "du -sb /data 2>/dev/null | cut -f1",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                cwd=REPO_ROOT,
+            )
+            .stdout.strip()
+            .splitlines()
+        )
         if out:
             sizes["data_dir_bytes"] = int(out[0])
     except (subprocess.SubprocessError, ValueError) as exc:
@@ -276,7 +299,9 @@ def storage_sizes() -> dict[str, object]:
     try:
         logs = subprocess.run(
             ["docker", "compose", "logs", "--no-color", "therapy"],
-            capture_output=True, cwd=REPO_ROOT, timeout=120,
+            capture_output=True,
+            cwd=REPO_ROOT,
+            timeout=120,
         ).stdout
         sizes["log_bytes_since_start"] = len(logs)
         sizes["log_lines_since_start"] = logs.count(b"\n")
@@ -291,10 +316,16 @@ def main() -> int:
     parser.add_argument("--server", default="http://localhost:8000")
     parser.add_argument("--idle-seconds", type=int, default=60)
     parser.add_argument("--agent-turns", type=int, default=5)
-    parser.add_argument("--skip-llm", action="store_true",
-                        help="skip agent-turn/scheduler workloads entirely")
-    parser.add_argument("--container", default="therapy-therapy",
-                        help="docker stats name substring to sample")
+    parser.add_argument(
+        "--skip-llm",
+        action="store_true",
+        help="skip agent-turn/scheduler workloads entirely",
+    )
+    parser.add_argument(
+        "--container",
+        default="therapy-therapy",
+        help="docker stats name substring to sample",
+    )
     args = parser.parse_args()
 
     report: dict[str, object] = {

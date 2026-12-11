@@ -7,25 +7,9 @@ from pathlib import Path
 
 import pytest
 
+from tests.utils.type_contracts import MetricCall
 from therapy.knowledge import insight
 from therapy.knowledge.user_model import GraphNode, UserModel
-
-type MetricCall = tuple[str, float, dict[str, str]]
-
-
-@pytest.fixture
-def metric_calls(monkeypatch: pytest.MonkeyPatch) -> list[MetricCall]:
-    from therapy.observability import telemetry
-
-    calls: list[MetricCall] = []
-
-    def capture(
-        name: str, value: float, attrs: dict[str, str] | None = None
-    ) -> None:
-        calls.append((name, value, attrs or {}))
-
-    monkeypatch.setattr(telemetry, "record_metric", capture)
-    return calls
 
 
 def _proposed_node(model: UserModel, statement: str = "Skips lunch when busy.") -> int:
@@ -172,9 +156,7 @@ def test_session_recap_uses_injected_recapper() -> None:
     async def recapper(transcript: str) -> str:
         return f"recap of {len(transcript)} chars"
 
-    turns = [
-        {"role": "user", "text": "hi", "language": "en", "modality": "text"}
-    ]
+    turns = [{"role": "user", "text": "hi", "language": "en", "modality": "text"}]
     result = asyncio.run(insight.session_recap(turns, recapper=recapper))
     assert result.startswith("recap of")
     assert asyncio.run(insight.session_recap([], recapper=recapper)) == ""

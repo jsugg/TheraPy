@@ -1,0 +1,37 @@
+{
+  "base": "ed2ae231",
+  "verdict": "PASS",
+  "files": [
+    {
+      "file": "tests/suites/dom/test_capture_turn_ledger_proof.py",
+      "newFixtureFile": false,
+      "acorn": "8.8.1",
+      "checks": {
+        "assertions": {
+          "before": 21,
+          "after": 28,
+          "removedOrChanged": 0,
+          "beforeSha256": "126b965ad00a991850bf8ce3d1e0635de2b389ac1d57b5d66247e941d66d24c7",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 2,
+          "after": 2,
+          "removedOrChanged": 0,
+          "beforeSha256": "804dc64087bedf26ae42ea8701428b5185aeb22aa27a03d06b4e62acd2605d24",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "377e3953e355ca690ca92fc92d4d98e6a74bf5a2f53746b981abb289d0b726be",
+      "afterFileSha256": "276b0dd506b9a9094b19db55fc4a8d2f95d5a2a89c903abab755949eb4d18dec"
+    }
+  ]
+}

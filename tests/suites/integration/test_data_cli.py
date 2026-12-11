@@ -16,7 +16,7 @@ from typing import Literal, cast
 import numpy as np
 import pytest
 
-from tests.type_contracts import HttpTestClient
+from tests.utils.type_contracts import HttpTestClient, MetricCall
 from therapy.data import DataSovereignty
 from therapy.dialogue.outreach import ProactivityService
 from therapy.knowledge.embeddings import EmbeddingMetadata
@@ -25,8 +25,7 @@ from therapy.knowledge.user_model import UserModel
 from therapy.memory import MemoryStore
 from therapy.memory import __main__ as cli_module
 from therapy.memory.__main__ import main
-
-MetricCall = tuple[str, float, dict[str, str]]
+from therapy.write_fence import FencedConnection
 
 
 class _CapturedSpan:
@@ -37,22 +36,6 @@ class _CapturedSpan:
 
     def set_attribute(self, key: str, value: int | str) -> None:
         self.attributes[key] = value
-
-
-@pytest.fixture
-def metric_calls(monkeypatch: pytest.MonkeyPatch) -> list[MetricCall]:
-    """Capture broad metric calls before the OTel manifest backend."""
-    from therapy.observability import telemetry
-
-    calls: list[MetricCall] = []
-
-    def capture_metric(
-        name: str, value: float, attrs: dict[str, str] | None = None
-    ) -> None:
-        calls.append((name, value, attrs or {}))
-
-    monkeypatch.setattr(telemetry, "record_metric", capture_metric)
-    return calls
 
 
 @pytest.fixture
@@ -129,12 +112,13 @@ def _seed(data_dir: Path) -> tuple[str, int]:
     model.add_boundary("never_initiate", "private topic")
     research = ResearchKB(data_dir, embedder=ExportEmbedder())
     research.ingest("Journaling paper", "Doe 2025", "Journaling supports planning.")
-    def _discard_push(subscription: dict[str, object], payload: str) -> None:
-        del subscription, payload
 
-    outreach = ProactivityService(
-        data_dir, model=model, push_sender=_discard_push
-    )
+    def _discard_push(
+        subscription: dict[str, object], payload: str, *, urgency: str = "normal"
+    ) -> None:
+        del subscription, payload, urgency
+
+    outreach = ProactivityService(data_dir, model=model, push_sender=_discard_push)
     outreach.update_settings(
         "greeting",
         enabled=True,
@@ -162,13 +146,18 @@ def test_cli_export_contains_all_tables_audio_corpus_and_private_mode(
     assert snapshot["format"] == "therapy-owner-data"
     assert snapshot["tables"]["sessions"][0]["id"] == session_id
     assert snapshot["tables"]["nodes"][0]["statement"] == "The user journals."
-    assert snapshot["tables"]["research_documents"][0]["source_title"] == "Journaling paper"
+    assert (
+        snapshot["tables"]["research_documents"][0]["source_title"]
+        == "Journaling paper"
+    )
     assert any(
         row["channel"] == "greeting" and row["enabled"] == 1
         for row in snapshot["tables"]["proactivity_settings"]
     )
     assert any(file["path"].endswith(".wav") for file in snapshot["files"])
-    assert any(file["path"].startswith("research/sources/") for file in snapshot["files"])
+    assert any(
+        file["path"].startswith("research/sources/") for file in snapshot["files"]
+    )
     assert os.stat(output).st_mode & 0o777 == 0o600
 
 
@@ -195,11 +184,36 @@ def test_cli_delete_requires_confirmation_and_then_erases_every_store(
     assert not list(tmp_path.glob("therapy.db*.bak"))
 
 
+def test_cli_delete_a_reader_holds_back_says_partial_and_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
+    _seed(tmp_path)
+    reader = sqlite3.connect(DataSovereignty(tmp_path).db_path)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        assert main(["delete", "--yes"]) == 1
+    finally:
+        reader.close()
+
+    assert "erase is partial" in capsys.readouterr().err
+    assert main(["delete", "--yes"]) == 0
+
+
 def test_cli_restore_round_trip_recovers_rows_audio_keys_and_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
     session_id, node_id = _seed(tmp_path)
+    store = MemoryStore(tmp_path)
+    covered = store.add_turn(session_id, "user", "text", "en", "First part.")
+    primary = store.add_turn(session_id, "user", "text", "en", "Second part.")
+    answer = store.commit_answer(
+        session_id, primary, "text", "en", "One shared answer.", covered_turn_ids=(covered,),
+    )
     vapid_public_key = ProactivityService(tmp_path).vapid.public_key()
     output = tmp_path / "snapshot.json"
     assert main(["export", "--output", str(output)]) == 0
@@ -210,21 +224,98 @@ def test_cli_restore_round_trip_recovers_rows_audio_keys_and_settings(
 
     store = MemoryStore(tmp_path)
     assert store.sessions()[0]["id"] == session_id
+    restored_answer = store.commit_answer(session_id, covered, "text", "en", "A duplicate.")
+    assert restored_answer.verdict == "lost"
+    assert restored_answer.turn_id == answer.turn_id
     turn_id = store.session_turns(session_id)[0]["id"]
     assert isinstance(turn_id, int)
     assert store.turn_audio_path(session_id, turn_id)
     node = UserModel(tmp_path).get_node(node_id)
     assert node is not None
     assert node["statement"] == "The user journals."
-    assert ResearchKB(tmp_path, embedder=ExportEmbedder()).documents()[0]["source_ref"] == "Doe 2025"
+    assert (
+        ResearchKB(tmp_path, embedder=ExportEmbedder()).documents()[0]["source_ref"]
+        == "Doe 2025"
+    )
     assert ProactivityService(tmp_path).vapid.public_key() == vapid_public_key
     greeting = next(
-        item for item in ProactivityService(tmp_path).settings() if item["channel"] == "greeting"
+        item
+        for item in ProactivityService(tmp_path).settings()
+        if item["channel"] == "greeting"
     )
     assert greeting["enabled"] is True
 
 
-def test_invalid_restore_is_rejected_before_current_data_changes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("marker_free", [True, False], ids=["marker-free", "explicit-flags"])
+def test_restore_v1_preserves_the_reconnect_obligation(
+    tmp_path: Path, marker_free: bool
+) -> None:
+    source = DataSovereignty(tmp_path / "source")
+    session = source.store.create_session()
+    earlier = source.store.add_turn(session, "user", "text", "en", "Earlier question.")
+    source.store.add_turn(session, "assistant", "text", "en", "Unlinked response.")
+    tail = source.store.add_turn(session, "user", "text", "en", "Unanswered tail.")
+    other_session = source.store.create_session()
+    source.store.add_turn(other_session, "assistant", "text", "en", "Another session.")
+    if marker_free:
+        with sqlite3.connect(source.db_path) as connection:
+            connection.execute("ALTER TABLE turns DROP COLUMN reconnect_history_settled")
+
+    snapshot = source.export_snapshot()
+    snapshot["version"] = 1
+    tables = cast(dict[str, object], snapshot["tables"])
+    for table in ("answer_display_outbox", "voice_intake", "voice_reply_publication", "session_deletions"):
+        del tables[table]
+    target = DataSovereignty(tmp_path / "target")
+    restored = target.restore_snapshot(snapshot)
+    assert restored.get("archive_notice") == "Version 1 archives omit accepted recordings and their bindings."
+    expected = tail if marker_free else earlier
+    assert target.store.owed_reconnect_reply(session) == expected, (
+        "v1 restore misclassified the earlier user obligation"
+    )
+    assert target.store.owed_reconnect_reply(session, turn_id=tail) == tail
+    if marker_free:
+        with sqlite3.connect(target.db_path) as connection:
+            flag = connection.execute(
+                "SELECT reconnect_history_settled FROM turns WHERE id = ?", (earlier,)
+            ).fetchone()
+            assert connection.execute(
+                "SELECT id FROM turns WHERE answers_turn_id = ?", (earlier,)
+            ).fetchone() is None
+        assert flag == (1,)
+    else:
+        assert target.store.owed_reconnect_reply(session) == (
+            source.store.owed_reconnect_reply(session)
+        )
+
+
+def test_restore_v1_preserves_deadline_note_link_to_later_user_row(tmp_path: Path) -> None:
+    source = DataSovereignty(tmp_path / "source")
+    session = source.store.create_session()
+    note = source.store.add_turn(session, "assistant", "text", "en", "Couldn't be processed.")
+    user = source.store.add_turn(session, "user", "voice", "en", "Recognized after the note.")
+    with sqlite3.connect(source.db_path) as connection:
+        connection.execute("UPDATE turns SET answers_turn_id = ? WHERE id = ?", (user, note))
+
+    target = DataSovereignty(tmp_path / "target")
+    snapshot = source.export_snapshot()
+    snapshot["version"] = 1
+    tables = cast(dict[str, object], snapshot["tables"])
+    for table in ("answer_display_outbox", "voice_intake", "voice_reply_publication", "session_deletions"):
+        del tables[table]
+    target.restore_snapshot(snapshot)
+    with sqlite3.connect(target.db_path) as connection:
+        rows = connection.execute(
+            "SELECT id, answers_turn_id FROM turns WHERE session_id = ? ORDER BY id",
+            (session,),
+        ).fetchall()
+    assert rows == [(note, user), (user, None)]
+    assert target.store.owed_reconnect_reply(session) is None
+
+
+def test_invalid_restore_is_rejected_before_current_data_changes(
+    tmp_path: Path,
+) -> None:
     session_id, _ = _seed(tmp_path)
     service = DataSovereignty(tmp_path)
     snapshot = service.export_snapshot()
@@ -275,9 +366,7 @@ def test_restore_rejection_categories_are_finite_and_private(
     elif category == "table":
         snapshot["tables"] = {canary: []}
     else:
-        snapshot["files"] = [
-            {"path": f"../{canary}", "size": 0, "content_base64": ""}
-        ]
+        snapshot["files"] = [{"path": f"../{canary}", "size": 0, "content_base64": ""}]
 
     with pytest.raises(ValueError, match="unsupported|snapshot"):
         service.restore_snapshot(snapshot)
@@ -412,10 +501,10 @@ def test_schema_migration_and_backup_failures_are_critical_and_private(
         connection.execute("CREATE TABLE nodes (id INTEGER PRIMARY KEY)")
     backup_canary = "backup-secret-message"
 
-    def fail_backup(_source: Path, _destination: Path) -> None:
+    def fail_backup(_source: sqlite3.Connection, _target: sqlite3.Connection) -> None:
         raise OSError(backup_canary)
 
-    monkeypatch.setattr(schema.shutil, "copy2", fail_backup)
+    monkeypatch.setattr(FencedConnection, "backup", fail_backup)
     with pytest.raises(OSError, match=backup_canary):
         schema.migrate_database(backup_database)
 
@@ -436,8 +525,7 @@ def test_schema_migration_and_backup_failures_are_critical_and_private(
     ) in metric_calls
     events = _broad_events(broad_log)
     assert {
-        (event["operation"], event["severity"], event["error.type"])
-        for event in events
+        (event["operation"], event["severity"], event["error.type"]) for event in events
     } >= {
         ("migrate", "CRITICAL", "RuntimeError"),
         ("backup", "CRITICAL", "OSError"),
@@ -524,9 +612,7 @@ def test_invalid_snapshot_is_categorized_and_rollback_cleanup_preserves_primary(
     cleanup_canary = "cleanup-secret-message"
     original_rmtree = shutil.rmtree
 
-    def fail_staged_cleanup(
-        path: str | Path, ignore_errors: bool = False
-    ) -> None:
+    def fail_staged_cleanup(path: str | Path, ignore_errors: bool = False) -> None:
         if Path(path).name.startswith(".restore-"):
             raise OSError(cleanup_canary)
         original_rmtree(path, ignore_errors=ignore_errors)
@@ -609,9 +695,12 @@ def test_product_storage_inspection_is_bounded_and_failure_safe(
     from therapy.observability import capture
 
     model = UserModel(tmp_path)
-    assert model.add_observation(
-        "private-backlog-canary", session_id="private-session-canary"
-    ) is not None
+    assert (
+        model.add_observation(
+            "private-backlog-canary", session_id="private-session-canary"
+        )
+        is not None
+    )
     claim_id: int | None = None
     for index in range(3):
         claim_id = model.upsert_node(
@@ -623,8 +712,17 @@ def test_product_storage_inspection_is_bounded_and_failure_safe(
     assert claim_id is not None
     assert model.propose(claim_id)
     assert InsightService(model).sync_proposals() == 1
-    db_size = (tmp_path / "therapy.db").stat().st_size
-    (tmp_path / "therapy.db-wal").write_bytes(b"wal")
+    # AC-1 P1-a runs the graph database with `wal_autocheckpoint=0`, so committed
+    # rows stay in the WAL until an explicit checkpoint folds them into
+    # `therapy.db`. This mirrors the production maintenance job
+    # (`MemoryStore().checkpoint` in the health monitor) that keeps the shared
+    # db file durable; without it, the WAL-clobber probe below would orphan the
+    # just-written rows instead of exercising inspection robustness. Measure the
+    # db size *after* the checkpoint so the asserted `db` gauge reflects the
+    # actual on-disk bytes once the WAL has been folded in.
+    MemoryStore(tmp_path).checkpoint()
+    db_size = (tmp_path / "therapy-v2.db").stat().st_size
+    (tmp_path / "therapy-v2.db-wal").write_bytes(b"wal")
     (tmp_path / "audio" / "nested").mkdir(parents=True)
     (tmp_path / "audio" / "nested" / "turn.wav").write_bytes(b"audio")
     (tmp_path / "research").mkdir()
@@ -667,8 +765,7 @@ def test_product_storage_inspection_is_bounded_and_failure_safe(
         {"state": "queued"},
     ) in metric_calls
     assert any(
-        name == "therapy_graph_revalidation_backlog"
-        for name, _, _ in metric_calls
+        name == "therapy_graph_revalidation_backlog" for name, _, _ in metric_calls
     )
     assert (
         "therapy_storage_inspections_total",
@@ -707,10 +804,16 @@ def test_api_export_delete_and_restore_round_trip(
     assert exported.status_code == 200
     assert "attachment" in exported.headers["content-disposition"]
 
-    assert client.request("DELETE", "/api/data", json={"confirmation": "no"}).status_code == 422
-    assert client.request(
-        "DELETE", "/api/data", json={"confirmation": "DELETE EVERYTHING"}
-    ).status_code == 200
+    assert (
+        client.request("DELETE", "/api/data", json={"confirmation": "no"}).status_code
+        == 422
+    )
+    assert (
+        client.request(
+            "DELETE", "/api/data", json={"confirmation": "DELETE EVERYTHING"}
+        ).status_code
+        == 200
+    )
     assert MemoryStore(data_dir).sessions() == []
 
     restored = client.post(
@@ -738,16 +841,19 @@ def test_research_cli_ingest_preview_correct_reindex_list_and_delete(
         encoding="utf-8",
     )
 
-    assert main(
-        [
-            "research-ingest",
-            str(source),
-            "--title",
-            "Planning transitions",
-            "--ref",
-            "Owner guide",
-        ]
-    ) == 0
+    assert (
+        main(
+            [
+                "research-ingest",
+                str(source),
+                "--title",
+                "Planning transitions",
+                "--ref",
+                "Owner guide",
+            ]
+        )
+        == 0
+    )
     document_id = json.loads(capsys.readouterr().out)["document_id"]
 
     assert main(["research-list"]) == 0
@@ -760,10 +866,13 @@ def test_research_cli_ingest_preview_correct_reindex_list_and_delete(
     assert anchor == "section-planning-transitions-block-1"
 
     corrected = "A visible checklist can reduce planning load."
-    assert main(
-        ["research-correct", str(document_id), anchor, "--text", corrected]
-    ) == 0
-    assert json.loads(capsys.readouterr().out)["document"]["blocks"][0]["text"] == corrected
+    assert (
+        main(["research-correct", str(document_id), anchor, "--text", corrected]) == 0
+    )
+    assert (
+        json.loads(capsys.readouterr().out)["document"]["blocks"][0]["text"]
+        == corrected
+    )
 
     assert main(["research-reindex", str(document_id)]) == 0
     assert json.loads(capsys.readouterr().out)["chunks_indexed"] == 1
@@ -771,3 +880,299 @@ def test_research_cli_ingest_preview_correct_reindex_list_and_delete(
     assert main(["research-delete", str(document_id), "--yes"]) == 0
     assert json.loads(capsys.readouterr().out)["deleted"] == document_id
     assert ResearchKB(tmp_path, embedder=ExportEmbedder()).documents() == []
+
+
+def test_archive_restores_outbox_progress_without_live_publisher(tmp_path: Path) -> None:
+    source = DataSovereignty(tmp_path / "source")
+    session = source.store.create_session()
+    expected: list[tuple[int, str, float, None, str]] = []
+    for state in ("delivered", "deferred", "pending"):
+        user = source.store.add_turn(session, "user", "text", "en", f"Question {state}")
+        answer = source.store.commit_answer(session, user, "text", "en", f"Answer {state}")
+        assert answer.turn_id is not None
+        with sqlite3.connect(source.db_path) as connection:
+            connection.execute(
+                "INSERT OR REPLACE INTO answer_display_outbox "
+                "(answer_id, session_id, deadline, token, state) VALUES (?, ?, ?, ?, ?)",
+                (answer.turn_id, session, 123.0, "live-publisher", state),
+            )
+        expected.append((answer.turn_id, session, 123.0, None, state))
+
+    target = DataSovereignty(tmp_path / "target")
+    target.restore_snapshot(source.export_snapshot())
+    with sqlite3.connect(target.db_path) as connection:
+        restored = connection.execute(
+            "SELECT answer_id, session_id, deadline, token, state "
+            "FROM answer_display_outbox ORDER BY answer_id"
+        ).fetchall()
+    assert restored == expected
+
+
+def test_archive_outbox_and_turns_share_one_read_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy import data as data_module
+
+    service = DataSovereignty(tmp_path / "source")
+    session = service.store.create_session()
+    user = service.store.add_turn(session, "user", "text", "en", "Question")
+    original = data_module._sqlite_row  # pyright: ignore[reportPrivateUsage]
+    committed = False
+
+    def commit_during_export(row: sqlite3.Row) -> dict[str, object]:
+        nonlocal committed
+        if not committed:
+            committed = True
+            answer = service.store.commit_answer(session, user, "text", "en", "Answer")
+            assert answer.turn_id is not None
+            with sqlite3.connect(service.db_path) as connection:
+                connection.execute(
+                    "INSERT OR REPLACE INTO answer_display_outbox "
+                    "(answer_id, session_id, deadline) VALUES (?, ?, ?)",
+                    (answer.turn_id, session, 123.0),
+                )
+        return original(row)
+
+    monkeypatch.setattr(data_module, "_sqlite_row", commit_during_export)
+    tables = cast(dict[str, list[dict[str, object]]], service.export_snapshot()["tables"])
+    assert committed
+    assert [row["id"] for row in tables["turns"]] == [user]
+    assert tables["answer_display_outbox"] == []
+
+
+@pytest.mark.parametrize(
+    ("stage", "adopted"),
+    [
+        ("validate", False), ("file_sync", False), ("stage_files", False),
+        ("database_clear", False), ("table_turns", False), ("before_activate", False),
+        ("activate", True), ("refresh_keys", True),
+    ],
+)
+def test_restore_process_death_leaves_rows_with_their_media(
+    tmp_path: Path, stage: str, adopted: bool,
+) -> None:
+    import subprocess
+    import sys
+
+    source_dir, target_dir = tmp_path / "source", tmp_path / "target"
+    expected: list[tuple[str, int, bytes, str, str, bytes]] = []
+    for directory, pcm in ((target_dir, b"\x0c\x00"), (source_dir, b"\x19\x00")):
+        service = DataSovereignty(directory)
+        session = service.store.create_session()
+        turn = service.store.add_turn(session, "user", "voice", "en", "Words", audio=pcm * 200)
+        wav = service.store.turn_audio_path(session, turn)
+        assert wav is not None
+        research = ResearchKB(directory, embedder=ExportEmbedder())
+        research_text = f"Corpus content {directory.name}."
+        research.ingest("Restore proof", directory.name, research_text)
+        expected.append((
+            session, turn, wav.read_bytes(),
+            service.model.digest("restore-boundary"),
+            service.proactivity.vapid.public_key(), research_text.encode(),
+        ))
+    archive = tmp_path / "archive.json"
+    archive.write_bytes(DataSovereignty(source_dir).export_json())
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import json
+import os
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+
+from therapy import data
+
+service = data.DataSovereignty(Path(sys.argv[1]))
+original = data._sovereignty_stage
+if sys.argv[3] == "file_sync":
+    write = data._write_restore_file
+    def exit_after_file_sync(*args, **kwargs):
+        write(*args, **kwargs)
+        os._exit(77)
+    data._write_restore_file = exit_after_file_sync
+
+@contextmanager
+def exit_after_stage(operation, stage):
+    with original(operation, stage):
+        if operation == "restore" and stage == "activate" and sys.argv[3] == "before_activate":
+            os._exit(77)
+        yield
+    if operation == "restore" and stage == sys.argv[3]:
+        os._exit(77)
+
+data._sovereignty_stage = exit_after_stage
+service.restore_snapshot(json.loads(Path(sys.argv[2]).read_bytes()))
+""", str(target_dir), str(archive), stage],
+        check=False,
+        timeout=20,
+    )
+    assert result.returncode == 77, f"child did not reach {stage}"
+    reopened = DataSovereignty(target_dir)
+    session, turn, wav, digest, vapid, corpus = expected[adopted]
+    assert [row["id"] for row in reopened.store.sessions()] == [session]
+    assert reopened.model.digest("restore-boundary") == digest
+    assert reopened.proactivity.vapid.public_key() == vapid
+    with sqlite3.connect(reopened.db_path) as connection:
+        [(artifact,)] = connection.execute("SELECT artifact_path FROM research_documents")
+    assert isinstance(artifact, str)
+    assert (target_dir / artifact).read_bytes() == corpus
+    actual = reopened.store.turn_audio_path(session, turn)
+    assert actual is not None, f"{stage} exposed a row before its WAV"
+    assert actual.read_bytes() == wav
+
+
+def test_restore_rejects_an_invalid_generation_key_before_adoption(tmp_path: Path) -> None:
+    source = DataSovereignty(tmp_path / "source")
+    source.store.create_session()
+    target = DataSovereignty(tmp_path / "target")
+    retained = target.store.create_session()
+    snapshot = source.export_snapshot()
+    files = cast(list[dict[str, object]], snapshot["files"])
+    key = next(file for file in files if file["path"] == "tombstone.key")
+    key.update(size=1, content_base64="AA==")
+
+    with pytest.raises(ValueError, match="invalid tombstone key"):
+        target.restore_snapshot(snapshot)
+    assert [row["id"] for row in target.store.sessions()] == [retained]
+
+
+@pytest.mark.parametrize("damage", ["missing", "invalid-wav"])
+def test_restore_rejects_unusable_media_before_adoption(tmp_path: Path, damage: str) -> None:
+    source = DataSovereignty(tmp_path / "source")
+    session = source.store.create_session()
+    source.store.add_turn(session, "user", "voice", "en", "Archived", audio=b"\x12\x00")
+    target = DataSovereignty(tmp_path / "target")
+    retained = target.store.create_session()
+    snapshot = source.export_snapshot()
+    files = cast(list[dict[str, object]], snapshot["files"])
+    wav = next(file for file in files if str(file["path"]).endswith(".wav"))
+    if damage == "missing":
+        files.remove(wav)
+    else:
+        wav.update(size=1, content_base64="AA==")
+
+    with pytest.raises(ValueError, match="omits referenced media|invalid WAV"):
+        target.restore_snapshot(snapshot)
+    assert [row["id"] for row in target.store.sessions()] == [retained]
+
+
+def test_archive_preserves_intake_pcm_and_budget_but_retires_the_old_claim(tmp_path: Path) -> None:
+    source = DataSovereignty(tmp_path / "source")
+    session = source.store.create_session()
+    pcm = b"\x19\x00" * 160
+    source.store.accept_voice_intake(session, "recording", pcm, 16_000)
+    claimed = source.store.claim_voice_intake("recording", claimant="old-worker")
+    assert claimed is not None
+    assert claimed.claim_token is not None
+
+    target = DataSovereignty(tmp_path / "target")
+    target.restore_snapshot(source.export_snapshot())
+    pending = target.store.voice_intake("recording")
+    assert pending is not None
+    assert pending.state == "pending_transcription"
+    assert pending.claim_token is None
+    assert pending.pcm == pcm
+    assert pending.attempts == claimed.attempts
+    assert pending.session_ordinal == claimed.session_ordinal
+    adopted = target.store.claim_voice_intake("recording", claimant="new-worker")
+    assert adopted is not None
+    assert adopted.claim_token != claimed.claim_token
+
+
+def test_archive_preserves_shared_claimed_answer_membership(tmp_path: Path) -> None:
+    source = DataSovereignty(tmp_path / "source")
+    writer = source.store
+    session = writer.create_session()
+    pcm = b"\x22\x00" * 160
+    typed = writer.add_turn(session, "user", "text", "en", "Typed question")
+    writer.accept_voice_intake(session, "recording", pcm, 16_000)
+    claim = writer.claim_voice_intake("recording", claimant="original")
+    assert claim is not None
+    token = claim.claim_token
+    assert token is not None
+    voice = writer.add_turn_once(
+        session, "user", "voice", "en", "Spoken question", audio=pcm,
+        client_turn_id="recording", voice_intake_claim=token,
+    ).turn_id
+    reply = writer.commit_answer(
+        session, typed, "text", "en", "One shared reply", claims={"recording": token},
+    )
+    assert reply.turn_id is not None
+    initial = writer.voice_intake("recording")
+    assert initial is not None
+    assert initial.assistant_turn_id == reply.turn_id
+
+    target = DataSovereignty(tmp_path / "target")
+    target.restore_snapshot(source.export_snapshot())
+    restored = target.store.voice_intake("recording")
+    assert restored is not None
+    assert (restored.state, restored.assistant_turn_id, restored.claim_token) == (
+        "completed", reply.turn_id, None,
+    )
+    assert target.store.owed_reconnect_reply(session, turn_id=typed) is None
+    assert target.store.owed_reconnect_reply(session, turn_id=voice) is None
+    duplicate = target.store.commit_answer(session, voice, "text", "en", "A duplicate")
+    assert duplicate.verdict == "lost"
+    assert duplicate.turn_id == reply.turn_id
+    assert target.store.voice_reply_publications(session)[0].client_turn_ids == ("recording",)
+
+
+@pytest.mark.parametrize("damage", ["canonical", "coverage", "failure", "conflicting"])
+def test_restore_rejects_invalid_answer_ownership_edges(tmp_path: Path, damage: str) -> None:
+    source = DataSovereignty(tmp_path / "source")
+    first, second = source.store.create_session(), source.store.create_session()
+    user = source.store.add_turn(second, "user", "text", "en", "Question")
+    local = source.store.add_turn(second, "assistant", "text", "en", "Local answer")
+    foreign = source.store.add_turn(first, "assistant", "text", "en", "Foreign answer")
+    snapshot = source.export_snapshot()
+    tables = cast(dict[str, list[dict[str, object]]], snapshot["tables"])
+    by_id = {row["id"]: row for row in tables["turns"]}
+    match damage:
+        case "canonical":
+            by_id[foreign]["answers_turn_id"] = user
+        case "coverage":
+            by_id[user]["covered_by_reply"] = foreign
+        case "failure":
+            by_id[user]["reconnect_failure_turn"] = foreign
+        case _:
+            by_id[user]["reconnect_history_settled"] = 1
+            by_id[user]["covered_by_reply"] = local
+
+    target = DataSovereignty(tmp_path / "target")
+    retained = target.store.create_session()
+    generation = target.store.transcript_generation()
+    with pytest.raises(ValueError, match="invalid answer ownership"):
+        target.restore_snapshot(snapshot)
+    assert [row["id"] for row in target.store.sessions()] == [retained]
+    assert target.store.transcript_generation() == generation
+
+
+def test_export_keeps_the_audio_version_named_by_its_read_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+    from collections.abc import Mapping
+
+    service = DataSovereignty(tmp_path)
+    other = MemoryStore(tmp_path)
+    session = service.store.create_session()
+    turn = service.store.add_turn(session, "assistant", "voice", "en", "Reply", audio=b"\x10\x00" * 80)
+    path = service.store.turn_audio_path(session, turn)
+    assert path is not None
+    original_wav = path.read_bytes()
+    original_read = service._export_files  # pyright: ignore[reportPrivateUsage]
+
+    def replace_between_reads(
+        tables: Mapping[str, list[dict[str, object]]], key_root: Path,
+    ) -> list[dict[str, object]]:
+        assert other.set_turn_audio(session, turn, b"\x20\x00" * 256)
+        return original_read(tables, key_root)
+
+    monkeypatch.setattr(service, "_export_files", replace_between_reads)
+    snapshot = service.export_snapshot()
+    files = cast(list[dict[str, object]], snapshot["files"])
+    [audio] = [item for item in files if str(item["path"]).endswith(".wav")]
+    assert base64.b64decode(str(audio["content_base64"])) == original_wav
+    latest = service.store.turn_audio_path(session, turn)
+    assert latest is not None
+    assert latest != path

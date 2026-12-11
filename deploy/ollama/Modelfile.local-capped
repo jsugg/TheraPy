@@ -1,0 +1,7 @@
+# Local development only: the same model, held to half of an 8-core host's
+# physical cores so the voice server keeps CPU while a reply is generated.
+# A CPU-only model left uncapped took ~6 of 8 cores and starved the voice
+# server's event loop for seconds at a time (spec Decisions 2026-10-10, AC-12).
+# Production uses a hosted provider instead (THERAPY_LLM=anthropic|openrouter).
+FROM pedrolucas/smollm3:3b-q4_k_m
+PARAMETER num_thread 4

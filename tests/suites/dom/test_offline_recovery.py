@@ -1,0 +1,496 @@
+"""Losing the connection, and what the app owes the owner while it is gone.
+
+There was one message for every way this can fail — dropped Wi-Fi, our own
+server being down, a refused microphone, a network that blocks calls — and it
+appeared the instant anything went wrong, before the app had tried again even
+once. It stated a fact, blamed nothing, and offered nothing to do about it.
+
+These tests are written against what replaces it. Try first and announce
+second, because most drops resolve inside two attempts and a banner for every
+blip teaches the owner to ignore the banner. Name the cause, because the remedy
+differs and "reconnect to continue" is not one. And never leave a dead end: the
+transcript stays readable, the composer stays live, and a message typed while
+disconnected is delivered when the connection comes back rather than discarded.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import pytest
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+from tests.suites.dom.harness import AppHarness
+
+pytestmark = pytest.mark.dom
+
+# The recovery policy, read back from the module rather than restated here, so
+# changing it stays a one-line change in one place.
+DELAYS = "() => window.Reconnect.DELAYS_MS"
+BUDGET = "() => window.Reconnect.BUDGET_MS / 1000"
+
+Failure = Callable[[AppHarness], None]
+
+
+def _live(app: AppHarness) -> None:
+    """Take the client all the way to a conversation that is actually carrying."""
+    app.start_conversation()
+    app.open_channel()
+    app.drive("connected")
+
+
+def _attempts(app: AppHarness) -> int:
+    """How many times the client has tried to build a connection."""
+    return app.page.evaluate("() => window.__rtc.peers.length")
+
+
+def _retry_lands(app: AppHarness, after: int) -> bool:
+    """Wait for a scheduled retry to get as far as building a peer.
+
+    The timer is fake and the work it starts is not: firing the schedule only
+    begins an attempt whose microphone and network lookups settle in real time.
+    A count read the instant the clock moves is taken before any of that.
+    """
+    try:
+        app.page.wait_for_function(
+            "(n) => window.__rtc.peers.length > n",
+            arg=after,
+            timeout=4000,
+        )
+    except PlaywrightTimeoutError:
+        return False
+    return True
+
+
+def _wait_until_scheduled(app: AppHarness, count: int) -> None:
+    """Wait until the client has arranged its `count`-th attempt."""
+    app.page.wait_for_function(
+        "(n) => window.Reconnect.attempts >= n",
+        arg=count,
+        timeout=8000,
+    )
+
+
+# ---- the five ways a conversation fails to start or to survive -------------
+# Each leaves the app announcing something, and the point of the table is that
+# what it announces is not the same sentence five times.
+
+
+def _device_offline(app: AppHarness) -> None:
+    app.go_offline()
+
+
+def _server_unreachable(app: AppHarness) -> None:
+    app.break_endpoint("/api/offer")
+    app.attempt_conversation()
+    app.exhaust_recovery()
+
+
+def _microphone_denied(app: AppHarness) -> None:
+    app.refuse_microphone("NotAllowedError")
+    app.attempt_conversation()
+    app.open_channel()
+    app.drive("connected")
+    app.page.evaluate("() => startVoiceInput()")
+
+
+def _microphone_unavailable(app: AppHarness) -> None:
+    app.refuse_microphone("NotReadableError")
+    app.attempt_conversation()
+    app.open_channel()
+    app.drive("connected")
+    app.page.evaluate("() => startVoiceInput()")
+
+
+def _calls_blocked(app: AppHarness) -> None:
+    # Our side answered and the peer was built; it is the path between the two
+    # ends that never carried anything.
+    app.begin_conversation()
+    app.drive("failed")
+    app.exhaust_recovery()
+
+
+FAILURES: dict[str, Failure] = {
+    "device_offline": _device_offline,
+    "server_unreachable": _server_unreachable,
+    "microphone_denied": _microphone_denied,
+    "microphone_unavailable": _microphone_unavailable,
+    "calls_blocked": _calls_blocked,
+}
+
+
+# ---- try first, announce second --------------------------------------------
+
+
+@pytest.mark.fake_clock
+def test_a_lost_connection_is_retried_before_it_is_mentioned(app: AppHarness) -> None:
+    """A pin: a dropped connection is retried before it is mentioned.
+
+    A peer drops on every consent refresh and Wi-Fi roam, and nearly all of
+    them come back. Announcing before trying meant the owner was told about
+    outages that were over before they finished reading the sentence.
+    """
+    _live(app)
+    tried = _attempts(app)
+
+    app.drive("failed")
+
+    assert not app.banner_visible, "the connection was announced before it was retried"
+
+    app.fast_forward(app.page.evaluate(f"{DELAYS}[0] / 1000"))
+
+    assert _retry_lands(app, tried), "nothing was retried; the app only complained"
+    assert not app.banner_visible, "a retry in flight was announced as an outage"
+
+
+@pytest.mark.fake_clock
+def test_the_wait_before_each_retry_grows(app: AppHarness) -> None:
+    """A pin: the wait before each retry grows.
+
+    A fixed interval against a server that is down is a request every half
+    second for as long as the owner leaves the app open. Backing off is what
+    makes retrying automatic acceptable at all.
+    """
+    _live(app)
+    # Every retry has to fail, or the app stops after the first one and there is
+    # no second wait to measure — a green test that checked nothing.
+    app.break_endpoint("/api/offer")
+    step = app.page.evaluate(f"{DELAYS}[0] / 1000")
+
+    app.drive("failed")
+    app.fast_forward(step)
+    _wait_until_scheduled(app, 2)  # the first retry ran, failed, and queued another
+    after_first = _attempts(app)
+
+    app.fast_forward(step)
+
+    assert _attempts(app) == after_first, (
+        "the second retry came as fast as the first, so the app asks a server "
+        "that is down again every half second"
+    )
+
+
+@pytest.mark.fake_clock
+def test_retrying_stops_instead_of_going_on_forever(app: AppHarness) -> None:
+    """The bound, and the inverse of retrying at all.
+
+    Trying forever is its own failure: the app never says anything, the owner
+    never learns why, and a phone in a pocket keeps building peer connections
+    against a network that is not there.
+    """
+    _live(app)
+
+    app.drive("failed")
+    app.exhaust_recovery()
+    settled = _attempts(app)
+
+    app.fast_forward(app.page.evaluate(BUDGET) * 4)
+
+    assert _attempts(app) == settled, "the app is still retrying after it gave up"
+    assert app.banner_visible, "the app gave up without saying so"
+
+
+@pytest.mark.fake_clock
+def test_a_connection_that_comes_back_is_never_announced(app: AppHarness) -> None:
+    """The inverse that matters most: recovery is silence, not an apology.
+
+    The whole point of retrying first is that a blip the app fixed itself is
+    not news. If the banner appears anyway, the retry only changed how long the
+    owner waits to be told about something that no longer applies.
+    """
+    _live(app)
+
+    app.drive("failed")
+    app.fast_forward(app.page.evaluate(f"{DELAYS}[0] / 1000"))
+    assert _retry_lands(app, 1), "there was no retry to come back on"
+    app.open_channel()
+    app.drive("connected")
+
+    assert app.transport == "connected"
+    assert not app.banner_visible, "a connection that came back apologised for leaving"
+
+    app.fast_forward(app.page.evaluate(BUDGET) * 2)
+
+    assert app.transport == "connected", "a recovered connection was retried out of"
+    assert not app.banner_visible
+
+
+# ---- name the cause, because the remedy differs ----------------------------
+
+
+@pytest.mark.fake_clock
+def test_every_way_of_failing_says_something_different(app: AppHarness) -> None:
+    """A pin: each way of failing says something different.
+
+    "Offline. Reconnect to continue" was shown to someone whose microphone is
+    denied, someone whose network blocks calls, and someone whose server is
+    down. Two of them cannot act on it at all and the third was being blamed for
+    our outage.
+    """
+    seen: dict[str, object] = {}
+    for name, fail in FAILURES.items():
+        app.reopen()
+        app.restore_environment()
+        fail(app)
+        banner = app.banner
+        app.screenshot(f"outage-{name}")
+        assert banner is not None, f"{name} was not announced at all"
+        seen[name] = banner["text"]
+
+    distinct = set(seen.values())
+    assert len(distinct) == len(seen), (
+        f"failures that need different remedies share one message: {seen}"
+    )
+
+
+@pytest.mark.fake_clock
+@pytest.mark.parametrize("cause", sorted(FAILURES))
+def test_each_failure_names_itself(app: AppHarness, cause: str) -> None:
+    """The machine's answer, not the copy's: what happened has to be nameable.
+
+    Copy is translated three ways and rewritten whenever it reads badly. If the
+    only record of which failure this was is the sentence on screen, then every
+    translation is its own state and nothing can be logged or tested about it.
+    """
+    FAILURES[cause](app)
+
+    if cause.startswith("microphone_"):
+        banner = app.banner
+        assert banner is not None
+        assert banner["cause"] == cause
+        assert app.transport == "connected"
+    else:
+        assert app.transport_cause == cause
+
+
+def test_a_denied_microphone_is_told_how_to_allow_it(app: AppHarness) -> None:
+    """A permission the owner has to grant, and nowhere in the app to grant it.
+
+    The remedy lives in browser chrome the app cannot open, so the only useful
+    thing to say is where it is. "Try again" without that is a button that
+    fails again.
+    """
+    _microphone_denied(app)
+    banner = app.banner
+
+    assert banner is not None
+    assert banner["cause"] == "microphone_denied"
+    assert "transport-permission-help" in app.banner_actions, (
+        f"nothing said where the microphone permission lives: {banner}"
+    )
+
+
+def test_a_microphone_someone_else_is_holding_offers_a_retry(app: AppHarness) -> None:
+    """The other microphone failure, and the one where trying again is the fix.
+
+    A device another app has open is free the moment that app lets go, so this
+    is the case where a retry is exactly right — and the case a denied
+    permission must not be confused with, because there the retry is theatre.
+    """
+    _microphone_unavailable(app)
+    banner = app.banner
+
+    assert banner is not None
+    assert banner["cause"] == "microphone_unavailable"
+    assert "transport-retry" in app.banner_actions
+
+
+@pytest.mark.fake_clock
+def test_our_own_server_being_down_does_not_blame_the_owner(app: AppHarness) -> None:
+    """When the fault is ours, say so plainly.
+
+    Telling someone to check their network while our server is refusing every
+    request sends them to reboot a router that is working. The app knows the
+    difference — the device is online and we are the one not answering.
+    """
+    _server_unreachable(app)
+    banner = app.banner
+
+    assert banner is not None
+    assert banner["cause"] == "server_unreachable"
+    assert "transport-retry" in app.banner_actions
+
+
+@pytest.mark.fake_clock
+def test_a_network_that_blocks_calls_offers_the_thing_that_still_works(
+    app: AppHarness,
+) -> None:
+    """A pin: the one failure with a real way around it hands that way over.
+
+    A network that blocks calls has not blocked anything else. Saying so and
+    handing over a way to keep talking is the difference between an outage and
+    a degraded mode, and it is the only cause in the table where the app can
+    offer the remedy itself.
+    """
+    _calls_blocked(app)
+    banner = app.banner
+
+    assert banner is not None
+    assert banner["cause"] == "calls_blocked"
+    assert "transport-text-only" in app.banner_actions, (
+        f"a network that blocks calls offered no way to keep talking: {banner}"
+    )
+
+
+# ---- never a dead end ------------------------------------------------------
+
+
+@pytest.mark.fake_clock
+def test_the_conversation_stays_readable_while_the_connection_is_gone(
+    app: AppHarness,
+) -> None:
+    """Losing the connection must not lose what was already said.
+
+    Everything in the transcript arrived before the failure and is still true
+    after it. Clearing it turns a connection problem into the appearance of
+    lost history.
+    """
+    _live(app)
+    app.receive({"type": "transcript", "role": "assistant", "text": "I hear you"})
+    app.page.wait_for_function(
+        "() => document.getElementById('chat').textContent.includes('I hear you')",
+        timeout=8000,
+    )
+
+    app.drive("failed")
+    app.exhaust_recovery()
+
+    transcript = app.page.evaluate("() => document.getElementById('chat').textContent")
+    assert "I hear you" in transcript, "the outage took the conversation with it"
+
+
+@pytest.mark.fake_clock
+def test_a_message_typed_while_disconnected_is_delivered_when_it_comes_back(
+    app: AppHarness,
+) -> None:
+    """A therapy app that discards what someone just wrote is doing the opposite of its job.
+
+    The moment after a connection drops is exactly when someone finishes the
+    sentence they were in the middle of. It has to survive the reconnection.
+    """
+    _live(app)
+    app.drive("failed")
+    app.exhaust_recovery()
+    settled = _attempts(app)
+
+    app.type_message("I need to say this now")
+    app.await_connection_attempt()
+    assert _attempts(app) > settled, "saying something did not reach for a connection"
+    app.open_channel()
+
+    sent = [message for message in app.sent() if message.get("type") == "user_text"]
+    assert [message["text"] for message in sent] == ["I need to say this now"], (
+        f"what was typed while disconnected never arrived: {app.sent()}"
+    )
+
+
+@pytest.mark.fake_clock
+def test_nothing_typed_while_disconnected_is_lost(app: AppHarness) -> None:
+    """A pin: nothing typed while disconnected is lost.
+
+    One pending message is not a queue. Holding only the latest meant the app
+    accepted everything the owner typed and silently delivered one of them, which
+    they only discovered by re-reading the transcript later.
+    """
+    _live(app)
+    app.drive("failed")
+    app.exhaust_recovery()
+    settled = _attempts(app)
+
+    app.type_message("first thing")
+    app.type_message("second thing")
+    app.await_connection_attempt()
+    assert _attempts(app) > settled, "saying something did not reach for a connection"
+    app.open_channel()
+
+    said = [
+        message["text"] for message in app.sent() if message.get("type") == "user_text"
+    ]
+    assert said == ["first thing", "second thing"], (
+        f"messages typed while disconnected were dropped or reordered: {said}"
+    )
+
+
+@pytest.mark.fake_clock
+def test_a_waiting_message_says_it_is_waiting(app: AppHarness) -> None:
+    """A pin: a waiting message says it is waiting.
+
+    The input cleared either way, so the owner had no way to tell whether what
+    they wrote was on its way or sitting in a queue. Showing it as waiting is
+    the affordance that makes queueing honest rather than merely quiet.
+    """
+    _live(app)
+    app.drive("failed")
+    app.exhaust_recovery()
+
+    app.type_message("still here")
+    app.screenshot("queued-message")
+
+    transcript = app.page.evaluate("() => document.getElementById('chat').innerHTML")
+    assert (
+        app.page.evaluate(
+            """() => document.querySelectorAll(
+            "#chat .msg.user[data-queued]").length""",
+        )
+        == 1
+    ), f"a message waiting for the connection was not drawn as waiting: {transcript}"
+
+
+def test_a_message_sent_on_a_live_connection_is_not_queued(app: AppHarness) -> None:
+    """The inverse: queueing must not become the normal path.
+
+    A queue that also holds messages on a healthy connection would put a delay
+    and a pending mark on every ordinary turn, which is the same defect wearing
+    the fix's clothes.
+    """
+    _live(app)
+
+    app.type_message("just talking")
+
+    assert (
+        app.page.evaluate(
+            """() => document.querySelectorAll(
+            "#chat .msg.user[data-queued]").length""",
+        )
+        == 0
+    ), "an ordinary message was drawn as if it were waiting for something"
+    said = [
+        message["text"] for message in app.sent() if message.get("type") == "user_text"
+    ]
+    assert said == ["just talking"]
+
+
+def test_words_a_leaving_conversation_did_not_take_go_out_on_the_next_one(
+    app: AppHarness,
+) -> None:
+    """D:8: words the server handed back (`user_text_refused`, its conversation was
+    leaving) wait as queued words do and are sent again on the next connection.
+    Reddening values: the bubble still awaiting an echo that will never come, or the
+    words never sent again."""
+    _live(app)
+    app.type_message("said as it was leaving")
+    app.receive({"type": "user_text_refused", "text": "said as it was leaving"})
+
+    held = app.page.evaluate(
+        """() => [...document.querySelectorAll("#chat .msg.user")].map((bubble) => ({
+            queued: bubble.dataset.queued === "true",
+            awaiting: bubble.hasAttribute("data-awaiting-echo"),
+        }))"""
+    )
+    assert held == [{"queued": True, "awaiting": False}], f"the handed-back words: {held}"
+    previous_peers = app.page.evaluate("() => window.__rtc.peers.length")
+    app.close_channel()
+    app.page.evaluate("() => { startConversation().catch(observeConnectionRejection); }")
+    app.page.wait_for_function(
+        "(count) => window.__rtc.peers.length > count && window.__rtc.channel()?.onmessage",
+        arg=previous_peers,
+        timeout=8000,
+    )
+    app.open_channel()
+
+    said = [
+        message["text"] for message in app.sent_on_every_peer() if message.get("type") == "user_text"
+    ]
+    assert said == ["said as it was leaving", "said as it was leaving"], (
+        f"the handed-back words were not sent again: {said}"
+    )

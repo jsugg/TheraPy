@@ -1,0 +1,208 @@
+{
+  "browser": {
+    "machine": "reference-host",
+    "product": "067eab5d",
+    "turnLedgerSha256": "1976e80038decf917d4d5fa50d0993c445cf69d670f23e90afbea05e11b2f869",
+    "pin": "worklet; both physical producers explicitly parametrized in the ledger controls",
+    "rows": [
+      {
+        "id": "tests.suites.dom.test_capture_turn_ledger_r52::test_discard_sends_a_card_release_to_the_ledger",
+        "status": "green"
+      },
+      {
+        "id": "tests.suites.dom.test_capture_turn_ledger_r52::test_overlapping_holds_keep_their_audio[contested-only-processor]",
+        "status": "green"
+      },
+      {
+        "id": "tests.suites.dom.test_capture_turn_ledger_r52::test_overlapping_holds_keep_their_audio[independent-losses-cap-processor]",
+        "status": "green"
+      },
+      {
+        "id": "tests.suites.dom.test_capture_turn_ledger_boundaries::test_a_native_counted_loss_drafts_its_successor_without_drafting_the_complete_first_hold",
+        "status": "green"
+      },
+      {
+        "id": "tests.suites.dom.test_capture_turn_ledger_r52::test_overlapping_holds_keep_their_audio[contested-only-worklet]",
+        "status": "green"
+      },
+      {
+        "id": "tests.suites.dom.test_capture_turn_ledger_r52::test_overlapping_holds_keep_their_audio[independent-losses-cap-worklet]",
+        "status": "green"
+      },
+      {
+        "id": "tests.suites.dom.test_capture_turn_ledger_r52::test_unknown_assignment_cards_do_not_exhaust_later_capture",
+        "status": "green"
+      },
+      {
+        "id": "tests.suites.dom.test_capture_turn_ledger_invariants::test_discarding_cards_releases_their_turns",
+        "status": "green"
+      },
+      {
+        "id": "tests.suites.dom.test_capture_turn_ledger_silence::test_an_overlap_of_a_silent_and_a_sounded_hold_keeps_the_sound[before-successor-press]",
+        "status": "green"
+      },
+      {
+        "id": "tests.suites.dom.test_capture_turn_ledger_silence::test_an_overlap_of_a_silent_and_a_sounded_hold_keeps_the_sound[after-successor-press-before-first-end]",
+        "status": "green"
+      },
+      {
+        "id": "tests.suites.dom.test_capture_turn_ledger_silence::test_an_overlap_of_a_silent_and_a_sounded_hold_keeps_the_sound[after-first-end]",
+        "status": "green"
+      }
+    ]
+  },
+  "nodeProduct": "e266aa13",
+  "nodeTurnLedgerSha256": "61c205d902d7280279b12ff41d7039ef4a72d22b6fdd0969672e0de28a7f4226",
+  "mutations": [
+    {
+      "name": "shared-card-valid-input",
+      "red": true,
+      "failure": "Valid mapped holds have independent outcomes"
+    },
+    {
+      "name": "wrong-sound-owner",
+      "red": true,
+      "failure": "Only the hold whose own span contains sound sends"
+    },
+    {
+      "name": "loss-bearing-B-complete",
+      "red": true,
+      "failure": "Each hold is judged on its own loss evidence"
+    },
+    {
+      "name": "release-card-no-op",
+      "red": true,
+      "failure": "Released quarantine still refuses A0"
+    },
+    {
+      "name": "quarantines-block-later-capture",
+      "red": true,
+      "failure": "Later hold must seal its own publication"
+    },
+    {
+      "name": "duplicate-card-sample",
+      "red": true,
+      "failure": "Card input PCM differs from [12800,21632)"
+    },
+    {
+      "name": "omit-card-sample",
+      "red": true,
+      "failure": "Card input PCM differs from [12800,21632)"
+    }
+  ],
+  "browserMutation": {
+    "change": "release-card no-op",
+    "shippedHashGuard": true,
+    "failure": "Released quarantine still refuses A0",
+    "raw": "============================= test session starts ==============================\nplatform linux -- Python 3.12.16, pytest-8.4.2, pluggy-1.6.0 -- /path/to/TheraPy/.venv/bin/python\nrootdir: /path/to/TheraPy\nconfigfile: pyproject.toml\nplugins: base-url-2.1.0, anyio-4.14.1, playwright-0.8.0, xdist-3.8.0, cov-7.1.0\ncreated: 4/4 workers\n4 workers [1 item]\n\nscheduling tests via LoadScheduling\n\ntests/suites/dom/test_capture_turn_ledger_r52.py::test_discard_sends_a_card_release_to_the_ledger \n[gw0] FAILED tests/suites/dom/test_capture_turn_ledger_r52.py::test_discard_sends_a_card_release_to_the_ledger \n\n=== run: lane=ad-hoc suites=dom selected=1 executed=1 verdict=VALID void=0 red=1 ===\n\n=================================== FAILURES ===================================\n_______________ test_discard_sends_a_card_release_to_the_ledger ________________\n[gw0] linux -- Python 3.12.16 /path/to/TheraPy/.venv/bin/python\ntests/suites/dom/test_capture_turn_ledger_r52.py:79: in test_discard_sends_a_card_release_to_the_ledger\n    result = static_page.evaluate(\ntests/suites/dom/capture_frame_clock_hosts.py:183: in physical_evaluate\n    return evaluate_observed(page, expression, arg)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\ntests/suites/dom/capture_frame_clock_hosts.py:138: in evaluate_observed\n    return evaluate(page, expression, arg)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n../nc2-v62-ledger/.venv/lib/python3.12/site-packages/playwright/sync_api/_generated.py:9280: in evaluate\n    self._sync(\n../nc2-v62-ledger/.venv/lib/python3.12/site-packages/playwright/_impl/_page.py:472: in evaluate\n    return await self._main_frame.evaluate(expression, arg)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n../nc2-v62-ledger/.venv/lib/python3.12/site-packages/playwright/_impl/_frame.py:345: in evaluate\n    await self._channel.send(\n../nc2-v62-ledger/.venv/lib/python3.12/site-packages/playwright/_impl/_connection.py:69: in send\n    return await self._connection.wrap_api_call(\n../nc2-v62-ledger/.venv/lib/python3.12/site-packages/playwright/_impl/_connection.py:563: in wrap_api_call\n    raise rewrite_error(error, f\"{parsed_st['apiName']}: {error}\") from None\nE   playwright._impl._errors.Error: Page.evaluate: Error: Released quarantine still refuses A0\nE       at Object.released (eval at <anonymous> (eval at evaluate (:303:30)), <anonymous>:79:15)\nE       at Object.discard (eval at <anonymous> (eval at evaluate (:303:30)), <anonymous>:113:45)\nE       at async eval (eval at evaluate (:303:30), <anonymous>:349:23)\nE       at async eval (eval at evaluate (:303:30), <anonymous>:333:8)\nE       at async <anonymous>:329:30\n- generated xml file: /path/to/TheraPy/.e2e-tmp/suite4/step3-seven/release-no-op-browser.xml -\n=========================== short test summary info ============================\nFAILED tests/suites/dom/test_capture_turn_ledger_r52.py::test_discard_sends_a_card_release_to_the_ledger\n============================== 1 failed in 2.13s ===============================\n"
+  },
+  "nativeAlone": [
+    {
+      "product": "51b3fbc5",
+      "alone": "pair",
+      "effects": [
+        {
+          "type": "overlap",
+          "id": "A"
+        }
+      ]
+    },
+    {
+      "product": "51b3fbc5",
+      "alone": "A",
+      "effects": [
+        {
+          "type": "publication",
+          "id": "A",
+          "first": 2560,
+          "end": 4960
+        },
+        {
+          "type": "sealed",
+          "id": "A",
+          "first": 2560,
+          "end": 4960
+        }
+      ]
+    },
+    {
+      "product": "51b3fbc5",
+      "alone": "B",
+      "effects": [
+        {
+          "type": "draft",
+          "id": "B",
+          "reason": null,
+          "continuity": "unconfirmed",
+          "first": 4480,
+          "end": 6880
+        }
+      ]
+    },
+    {
+      "product": "e266aa13",
+      "alone": "pair",
+      "stampCorrection": "builder path was e266, not067",
+      "effects": [
+        {
+          "type": "publication",
+          "id": "A",
+          "first": 2560,
+          "end": 4960
+        },
+        {
+          "type": "sealed",
+          "id": "A",
+          "first": 2560,
+          "end": 4960
+        },
+        {
+          "type": "draft",
+          "id": "B",
+          "reason": null,
+          "continuity": "unconfirmed",
+          "first": 4960,
+          "end": 6880
+        }
+      ]
+    },
+    {
+      "product": "e266aa13",
+      "alone": "A",
+      "stampCorrection": "builder path was e266, not067",
+      "effects": [
+        {
+          "type": "publication",
+          "id": "A",
+          "first": 2560,
+          "end": 4960
+        },
+        {
+          "type": "sealed",
+          "id": "A",
+          "first": 2560,
+          "end": 4960
+        }
+      ]
+    },
+    {
+      "product": "e266aa13",
+      "alone": "B",
+      "stampCorrection": "builder path was e266, not067",
+      "effects": [
+        {
+          "type": "draft",
+          "id": "B",
+          "reason": null,
+          "continuity": "unconfirmed",
+          "first": 4480,
+          "end": 6880
+        }
+      ]
+    }
+  ],
+  "oldNativeReleaseParameter": "removed; no native overlap emission in product, runtime transport remains covered by test_sending_a_card_releases_its_ledger_rows",
+  "rawAudit": "FAIL retained unedited; nine approved assertion/expectation changes, no timeouts changed",
+  "initialBrowserAttempt": "8 pass, 3 fixture transport errors; preserved separately, corrected only after approval",
+  "artifactDirectory": "/path/to/TheraPy/.e2e-tmp/suite4/seven-card"
+}

@@ -1,0 +1,6 @@
+import numpy as np
+from numpy.typing import NDArray
+
+def pad_or_trim(
+    array: NDArray[np.float32], length: int = ..., *, axis: int = ...
+) -> NDArray[np.float32]: ...

@@ -1,4 +1,4 @@
-"""Realtime capture regression tests (plan O1.4 item 4; container-only).
+"""Realtime capture regression tests.
 
 Prove: the exact transcript reaches restricted capture exactly once, the
 broad plane carries no content, and interruption yields an explicit
@@ -13,10 +13,7 @@ from collections.abc import Coroutine, Iterator
 from pathlib import Path
 
 import pytest
-
-pytest.importorskip("pipecat")
-
-from pipecat.frames.frames import (  # noqa: E402
+from pipecat.frames.frames import (
     Frame,
     InterruptionFrame,
     LLMContextFrame,
@@ -24,31 +21,35 @@ from pipecat.frames.frames import (  # noqa: E402
     LLMFullResponseStartFrame,
     LLMTextFrame,
 )
-from pipecat.observers.base_observer import FramePushed  # noqa: E402
-from pipecat.processors.aggregators.llm_context import LLMContext  # noqa: E402
-from pipecat.processors.frame_processor import (  # noqa: E402
+from pipecat.observers.base_observer import FrameProcessed, FramePushed
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.frame_processor import (
     FrameDirection,
     FrameProcessor,
 )
 
-from therapy.integrations.pipecat.observability import (  # noqa: E402
+from tests.utils.broad_log import capture_broad_log
+from therapy.integrations.pipecat.observability import (
     InteractionCaptureObserver,
     build_task_telemetry,
 )
-from therapy.observability.capture import (  # noqa: E402
+from therapy.observability.capture import (
     set_capture_service,
     start_capture,
 )
-from therapy.observability.config import ObservabilityConfig  # noqa: E402
-from therapy.observability.journal import (  # noqa: E402
+from therapy.observability.config import ObservabilityConfig
+from therapy.observability.context import TraceContext, trace_scope
+from therapy.observability.interactions import JsonValue, require_json_object
+from therapy.observability.journal import (
     JournalStore,
     LoadedInteraction,
 )
-from therapy.observability.logging import BroadJsonFormatter  # noqa: E402
 
 TRANSCRIPT_CANARY = "OBS-TEST-VOICE-TRANSCRIPT-9f2c"
 SYSTEM_CANARY = "OBS-TEST-SYSTEM-PROMPT-7d1a"
 COMPLETION_CANARY = "OBS-TEST-COMPLETION-3b8e"
+CLIENT_TURN_ID = "37a669fe-75ef-4983-8f96-304a5163875b"
+OTHER_TURN_ID = "75edcf17-43ae-46df-bc13-5f8a31490703"
 
 
 class _FakeLLM(FrameProcessor):
@@ -71,59 +72,369 @@ def _pushed(
     )
 
 
-def _context_frame() -> LLMContextFrame:
+def _processed(frame: Frame, processor: FrameProcessor) -> FrameProcessed:
+    return FrameProcessed(
+        processor=processor,
+        frame=frame,
+        direction=FrameDirection.DOWNSTREAM,
+        timestamp=0,
+    )
+
+
+def _context_frame(turn_ids: tuple[str, ...] = ()) -> LLMContextFrame:
     context = LLMContext(
         messages=[
             {"role": "system", "content": SYSTEM_CANARY},
             {"role": "user", "content": TRANSCRIPT_CANARY},
         ]
     )
-    return LLMContextFrame(context=context)
+    frame = LLMContextFrame(context=context)
+    frame.metadata["therapy.client_turn_ids"] = turn_ids
+    return frame
 
 
 @pytest.fixture
 def broad_log() -> Iterator[io.StringIO]:
-    stream = io.StringIO()
-    handler = logging.StreamHandler(stream)
-    handler.setFormatter(BroadJsonFormatter(environment="test"))
-    logger = logging.getLogger("therapy.broad")
-    logger.handlers = [handler]
-    logger.setLevel(logging.DEBUG)
-    logger.propagate = False
-    yield stream
-    logger.handlers = []
+    """Shadows the conftest fixture only to widen it to DEBUG."""
+    with capture_broad_log(logging.DEBUG) as stream:
+        yield stream
 
 
 def _drive(
     observer: InteractionCaptureObserver, llm: _FakeLLM, *, interrupt: bool
 ) -> Coroutine[object, object, None]:
     async def scenario() -> None:
-        await observer.on_push_frame(
-            _pushed(_context_frame(), destination=llm)
-        )
-        await observer.on_push_frame(
-            _pushed(LLMFullResponseStartFrame(), source=llm)
-        )
+        frame = _context_frame()
+        await observer.on_push_frame(_pushed(frame, destination=llm))
+        await observer.on_process_frame(_processed(frame, llm))
+        await observer.on_push_frame(_pushed(LLMFullResponseStartFrame(), source=llm))
         await observer.on_push_frame(
             _pushed(LLMTextFrame(text=COMPLETION_CANARY[:12]), source=llm)
         )
         if interrupt:
-            await observer.on_push_frame(_pushed(InterruptionFrame()))
+            await observer.on_push_frame(_pushed(InterruptionFrame(), destination=llm))
         else:
             await observer.on_push_frame(
                 _pushed(LLMTextFrame(text=COMPLETION_CANARY[12:]), source=llm)
             )
-            await observer.on_push_frame(
-                _pushed(LLMFullResponseEndFrame(), source=llm)
-            )
+            await observer.on_push_frame(_pushed(LLMFullResponseEndFrame(), source=llm))
 
     return scenario()
+
+
+def test_an_interruption_the_model_forwards_ends_its_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reply deadline queues its interruption straight into the model; the
+    observer only sees the model pass it on, and that is still the model being
+    stopped."""
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("THERAPY_INTERACTION_JOURNAL", raising=False)
+    config = ObservabilityConfig.from_env()
+
+    async def scenario() -> None:
+        runtime = await start_capture(config, build_version="test")
+        llm = _FakeLLM()
+        downstream = _FakeLLM()
+        observer = InteractionCaptureObserver(
+            llm, session_id=None, provider="ollama", requested_model="m"
+        )
+        try:
+            frame = _context_frame()
+            await observer.on_push_frame(_pushed(frame, destination=llm))
+            await observer.on_process_frame(_processed(frame, llm))
+            await observer.on_push_frame(
+                _pushed(LLMFullResponseStartFrame(), source=llm)
+            )
+            await observer.on_push_frame(
+                _pushed(InterruptionFrame(), source=llm, destination=downstream)
+            )
+            assert runtime.writer is not None
+            await runtime.writer.flush()
+            store = runtime.store
+            assert store is not None
+            ids = list(store.iter_interaction_ids())
+            assert len(ids) == 1
+            interaction = _loaded(store, ids[0])["interaction"]
+            assert interaction["status"] == "incomplete", interaction
+            terminal_json = interaction["terminal_json"]
+            assert terminal_json is not None
+            assert json.loads(terminal_json)["reason"] == "barge_in"
+        finally:
+            await runtime.close()
+
+    asyncio.run(scenario())
+
+
+def test_an_interruption_that_never_reaches_the_model_leaves_its_attempt_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An interruption sent elsewhere (the user aggregator's upstream copy) does
+    not stop the model, so it must not end the attempt the model is still in."""
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("THERAPY_INTERACTION_JOURNAL", raising=False)
+    config = ObservabilityConfig.from_env()
+
+    async def scenario() -> None:
+        runtime = await start_capture(config, build_version="test")
+        llm = _FakeLLM()
+        elsewhere = _FakeLLM()
+        observer = InteractionCaptureObserver(
+            llm, session_id=None, provider="ollama", requested_model="m"
+        )
+        try:
+            frame = _context_frame()
+            await observer.on_push_frame(_pushed(frame, destination=llm))
+            await observer.on_process_frame(_processed(frame, llm))
+            await observer.on_push_frame(
+                _pushed(LLMFullResponseStartFrame(), source=llm)
+            )
+            await observer.on_push_frame(
+                _pushed(InterruptionFrame(), source=elsewhere, destination=elsewhere)
+            )
+            await observer.on_push_frame(
+                _pushed(LLMTextFrame(text=COMPLETION_CANARY), source=llm)
+            )
+            await observer.on_push_frame(_pushed(LLMFullResponseEndFrame(), source=llm))
+            assert runtime.writer is not None
+            await runtime.writer.flush()
+            store = runtime.store
+            assert store is not None
+            ids = list(store.iter_interaction_ids())
+            assert len(ids) == 1
+            loaded = _loaded(store, ids[0])
+            assert loaded["interaction"]["status"] == "succeeded", loaded["interaction"]
+        finally:
+            await runtime.close()
+
+    asyncio.run(scenario())
 
 
 def _loaded(store: JournalStore, interaction_id: str) -> LoadedInteraction:
     loaded = store.load(interaction_id)
     assert loaded is not None
     return loaded
+
+
+def _attempt_events(stream: io.StringIO) -> list[dict[str, JsonValue]]:
+    events = [
+        require_json_object(json.loads(line), "test.log.event")
+        for line in stream.getvalue().splitlines()
+    ]
+    return [
+        event
+        for event in events
+        if event.get("event.name") in {"llm.attempt_started", "llm.attempt"}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("turn_ids", "expected"),
+    [
+        ((CLIENT_TURN_ID,), CLIENT_TURN_ID),
+        ((CLIENT_TURN_ID.replace("-", "").upper(),), CLIENT_TURN_ID),
+        ((CLIENT_TURN_ID, OTHER_TURN_ID), None),
+        ((), None),
+        ((TRANSCRIPT_CANARY,), None),
+        ((CLIENT_TURN_ID, TRANSCRIPT_CANARY), None),
+        (CLIENT_TURN_ID, None),
+        ((17,), None),
+    ],
+)
+def test_attempt_events_attribute_only_a_valid_singleton_processed_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    broad_log: io.StringIO,
+    turn_ids: object,
+    expected: str | None,
+) -> None:
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("THERAPY_INTERACTION_JOURNAL", raising=False)
+
+    async def scenario() -> None:
+        runtime = await start_capture(
+            ObservabilityConfig.from_env(), build_version="test"
+        )
+        llm = _FakeLLM()
+        observer = InteractionCaptureObserver(
+            llm, session_id=None, provider="ollama", requested_model="m"
+        )
+        try:
+            frame = _context_frame()
+            frame.metadata["therapy.client_turn_ids"] = turn_ids
+            await observer.on_process_frame(_processed(frame, llm))
+            with trace_scope(TraceContext("a" * 32, "b" * 16)):
+                await observer.on_push_frame(
+                    _pushed(LLMFullResponseStartFrame(), source=llm)
+                )
+            frame.metadata["therapy.client_turn_ids"] = (OTHER_TURN_ID,)
+            with trace_scope(TraceContext("c" * 32, "d" * 16)):
+                await observer.on_push_frame(
+                    _pushed(LLMFullResponseEndFrame(), source=llm)
+                )
+            assert runtime.store is not None
+            assert runtime.writer is not None
+            await runtime.writer.flush()
+            (interaction_id,) = list(runtime.store.iter_interaction_ids())
+            row = _loaded(runtime.store, interaction_id)["interaction"]
+            assert TRANSCRIPT_CANARY in str(row["canonical_request_json"])
+        finally:
+            await runtime.close()
+
+    asyncio.run(scenario())
+    events = _attempt_events(broad_log)
+    assert [event["event.name"] for event in events] == [
+        "llm.attempt_started",
+        "llm.attempt",
+    ]
+    for event in events:
+        assert event["operation"] == "reply"
+        if expected is None:
+            assert "turn_id" not in event
+        else:
+            assert event["turn_id"] == expected
+        assert event["trace_id"] == "a" * 32
+        assert event["span_id"] == "b" * 16
+    assert TRANSCRIPT_CANARY not in broad_log.getvalue()
+
+
+def test_a_reply_attempt_names_the_connection_it_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broad_log: io.StringIO
+) -> None:
+    """C2 S2: a handed-off turn is attributed by `pc_id` on `llm.attempt_started`.
+
+    Direct, and through the telemetry the pipeline builds its worker with.
+    """
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("THERAPY_INTERACTION_JOURNAL", raising=False)
+
+    async def scenario() -> None:
+        runtime = await start_capture(
+            ObservabilityConfig.from_env(), build_version="test"
+        )
+        llm = _FakeLLM()
+        direct = InteractionCaptureObserver(
+            llm,
+            session_id=None,
+            provider="ollama",
+            requested_model="m",
+            pc_id="peer-direct",
+        )
+        wired = build_task_telemetry(llm, session_id=None, pc_id="peer-wired")[
+            "observers"
+        ][0]
+        assert isinstance(wired, InteractionCaptureObserver)
+        try:
+            for observer in (direct, wired):
+                await _drive(observer, llm, interrupt=False)
+        finally:
+            await runtime.close()
+
+    asyncio.run(scenario())
+
+    started = [
+        event
+        for event in _attempt_events(broad_log)
+        if event["event.name"] == "llm.attempt_started"
+    ]
+    print(f"[attempts] {started}")
+    assert [(event["operation"], event.get("pc_id")) for event in started] == [
+        ("reply", "peer-direct"),
+        ("reply", "peer-wired"),
+    ]
+
+
+@pytest.mark.parametrize("processed_context", [False, True])
+def test_synthetic_response_requires_a_fresh_processed_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    broad_log: io.StringIO,
+    processed_context: bool,
+) -> None:
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("THERAPY_INTERACTION_JOURNAL", raising=False)
+
+    async def response(observer: InteractionCaptureObserver, llm: _FakeLLM) -> None:
+        for frame in (
+            LLMFullResponseStartFrame(),
+            LLMTextFrame(text=COMPLETION_CANARY),
+            LLMFullResponseEndFrame(),
+        ):
+            await observer.on_push_frame(_pushed(frame, source=llm))
+
+    async def scenario() -> None:
+        runtime = await start_capture(
+            ObservabilityConfig.from_env(), build_version="test"
+        )
+        llm = _FakeLLM()
+        observer = InteractionCaptureObserver(
+            llm, session_id=None, provider="ollama", requested_model="m"
+        )
+        try:
+            context = _context_frame((CLIENT_TURN_ID,))
+            await observer.on_push_frame(_pushed(context, destination=llm))
+            if processed_context:
+                await observer.on_process_frame(_processed(context, llm))
+                await response(observer, llm)
+            else:
+                await observer.on_process_frame(_processed(context, _FakeLLM()))
+            await response(observer, llm)
+            assert runtime.writer is not None
+            await runtime.writer.flush()
+            assert runtime.store is not None
+            assert len(list(runtime.store.iter_interaction_ids())) == int(
+                processed_context
+            )
+        finally:
+            await runtime.close()
+
+    asyncio.run(scenario())
+    assert len(_attempt_events(broad_log)) == 2 * int(processed_context)
+
+
+def test_queued_context_cannot_replace_the_processed_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broad_log: io.StringIO
+) -> None:
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("THERAPY_INTERACTION_JOURNAL", raising=False)
+
+    async def scenario() -> None:
+        runtime = await start_capture(
+            ObservabilityConfig.from_env(), build_version="test"
+        )
+        llm = _FakeLLM()
+        observer = InteractionCaptureObserver(
+            llm, session_id=None, provider="ollama", requested_model="m"
+        )
+        try:
+            current = _context_frame((CLIENT_TURN_ID,))
+            queued = LLMContextFrame(
+                context=LLMContext(messages=[{"role": "user", "content": "next turn"}])
+            )
+            queued.metadata["therapy.client_turn_ids"] = (OTHER_TURN_ID,)
+            await observer.on_push_frame(_pushed(current, destination=llm))
+            await observer.on_process_frame(_processed(current, llm))
+            await observer.on_push_frame(_pushed(queued, destination=llm))
+            await observer.on_push_frame(
+                _pushed(LLMFullResponseStartFrame(), source=llm)
+            )
+            await observer.on_push_frame(_pushed(LLMFullResponseEndFrame(), source=llm))
+            assert runtime.writer is not None
+            await runtime.writer.flush()
+            assert runtime.store is not None
+            (interaction_id,) = list(runtime.store.iter_interaction_ids())
+            request = _loaded(runtime.store, interaction_id)["interaction"][
+                "canonical_request_json"
+            ]
+            assert TRANSCRIPT_CANARY in str(request)
+            assert "next turn" not in str(request)
+        finally:
+            await runtime.close()
+
+    asyncio.run(scenario())
+    events = _attempt_events(broad_log)
+    assert len(events) == 2
+    assert all(event["turn_id"] == CLIENT_TURN_ID for event in events)
 
 
 def test_transcript_reaches_restricted_capture_once_and_never_broad(
@@ -218,7 +529,9 @@ def test_task_telemetry_kwargs_are_safe(monkeypatch: pytest.MonkeyPatch) -> None
     owned provider; observers wired."""
     set_capture_service(None)
     llm = _FakeLLM()
-    kwargs = build_task_telemetry(llm, session_id="sess-product-42")
+    kwargs = build_task_telemetry(
+        llm, session_id="sess-product-42", pc_id="peer-telemetry"
+    )
     assert kwargs["enable_tracing"] is False  # owned provider not installed
     assert kwargs["enable_turn_tracking"] is False
     conversation_id = kwargs["conversation_id"]

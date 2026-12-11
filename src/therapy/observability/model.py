@@ -1,4 +1,4 @@
-"""Framework-free observability contracts (plan §3 dependency rule, §5.1).
+"""Framework-free observability contracts, per the dependency rule.
 
 Everything in this module is stdlib-only so product/domain code may import it
 freely. Vendor SDK imports live in `telemetry.py` / `exporters.py` only; the
@@ -30,7 +30,7 @@ class TelemetryPlane(StrEnum):
 
 
 class FieldClassification(StrEnum):
-    """Destination policy for one schema field (O0.2 destination matrix)."""
+    """Destination policy for one schema field."""
 
     RESTRICTED = "restricted"  # exact content; journal/restricted backend only
     BROAD = "broad"  # bounded enum/count/duration/size/status/ID
@@ -46,7 +46,7 @@ class CaptureMode(StrEnum):
 
 
 class InteractionOperation(StrEnum):
-    """Versioned operation vocabulary for LLM attempts (plan §5.1)."""
+    """Versioned operation vocabulary for LLM attempts."""
 
     REPLY = "reply"
     SUMMARY = "summary"
@@ -60,7 +60,7 @@ class InteractionOperation(StrEnum):
 
 
 class InteractionStatus(StrEnum):
-    """Monotonic journal lifecycle states (plan §5.3)."""
+    """Monotonic journal lifecycle states."""
 
     STARTED = "started"
     STREAMING = "streaming"
@@ -70,8 +70,10 @@ class InteractionStatus(StrEnum):
 
 
 #: Legal monotonic transitions; identical repeats are idempotent successes,
-#: anything else is a visible conflict (plan §5.3).
-INTERACTION_STATUS_TRANSITIONS: dict[InteractionStatus, frozenset[InteractionStatus]] = {
+#: anything else is a visible conflict.
+INTERACTION_STATUS_TRANSITIONS: dict[
+    InteractionStatus, frozenset[InteractionStatus]
+] = {
     InteractionStatus.STARTED: frozenset(
         {
             InteractionStatus.STREAMING,
@@ -102,7 +104,7 @@ TERMINAL_INTERACTION_STATUSES = frozenset(
 
 
 class InteractionEventKind(StrEnum):
-    """Ordered per-attempt journal event kinds (plan §5.2 stream/native)."""
+    """Ordered per-attempt journal event kinds, stream and native."""
 
     STREAM_DELTA = "stream_delta"
     TOOL_DELTA = "tool_delta"
@@ -155,7 +157,7 @@ class Component(StrEnum):
 
 
 class WorkloadClass(StrEnum):
-    """Finite executor/thread workload classes (plan §8 observer health)."""
+    """Finite executor/thread workload classes, for observer health."""
 
     REALTIME = "realtime"
     BACKGROUND = "background"
@@ -185,7 +187,7 @@ class Modality(StrEnum):
 
 
 class Destination(StrEnum):
-    """Finite outbound-network destinations (plan O2.1 item 3)."""
+    """Finite outbound-network destinations."""
 
     ANTHROPIC = "anthropic"
     OPENROUTER = "openrouter"
@@ -214,7 +216,7 @@ def normalize_enum[E: Enum](value: object, enum: type[E], default: E) -> E:
 
 
 # --------------------------------------------------------------------------
-# HTTP route policy manifest (plan O0.1 item 2)
+# HTTP route policy manifest
 # --------------------------------------------------------------------------
 
 
@@ -223,9 +225,9 @@ class RoutePolicy:
     """One FastAPI operation and its broad-plane policy.
 
     `broad_traced` — whether the route emits a broad HTTP server span
-    (liveness/static shell traffic is excluded per plan O2.1 item 2).
+    (liveness/static shell traffic is excluded).
     `mutation_audit` — destructive/research/data operations that emit a
-    minimal content-free audit event (plan O3.1).
+    minimal content-free audit event.
     `test_only` — acceptance routes that must carry `test_mode=true` and
     alert outside explicit test deployments.
     """
@@ -241,7 +243,12 @@ class RoutePolicy:
 HTTP_ROUTE_MANIFEST: tuple[RoutePolicy, ...] = (
     RoutePolicy("GET", "/health", "health", broad_traced=False),
     RoutePolicy("GET", "/ready", "ready", broad_traced=False),
+    RoutePolicy("GET", "/api/version", "app_version"),
     RoutePolicy("POST", "/api/offer", "offer"),
+    RoutePolicy("POST", "/api/turn", "text_turn"),
+    RoutePolicy("POST", "/api/turn/displayed", "text_turn_displayed"),
+    RoutePolicy("POST", "/api/voice/candidate", "add_voice_candidate"),
+    RoutePolicy("POST", "/api/voice/turn-complete", "voice_turn_complete"),
     RoutePolicy("POST", "/api/voice/disconnect", "disconnect_voice"),
     RoutePolicy("GET", "/api/ice-config", "ice_config"),
     RoutePolicy("GET", "/api/resumable", "resumable"),
@@ -250,7 +257,16 @@ HTTP_ROUTE_MANIFEST: tuple[RoutePolicy, ...] = (
     RoutePolicy(
         "GET", "/api/sessions/{session_id}/turns/{turn_id}/audio", "turn_audio"
     ),
+    RoutePolicy(
+        "GET", "/api/sessions/{session_id}/turns/merged-audio", "merged_turn_audio"
+    ),
     RoutePolicy("PATCH", "/api/sessions/{session_id}", "rename_session"),
+    RoutePolicy("POST", "/api/sessions/{session_id}/pin", "pin_session"),
+    RoutePolicy("POST", "/api/sessions/{session_id}/finalize", "finalize_session"),
+    RoutePolicy("POST", "/api/sessions/{session_id}/voice-retry", "retry_voice_intake"),
+    RoutePolicy(
+        "POST", "/api/sessions/{session_id}/voice-turns/{turn_id}", "deliver_voice_turn"
+    ),
     RoutePolicy(
         "DELETE", "/api/sessions/{session_id}", "delete_session", mutation_audit=True
     ),
@@ -300,8 +316,21 @@ HTTP_ROUTE_MANIFEST: tuple[RoutePolicy, ...] = (
         "DELETE", "/api/research/{document_id}", "delete_research", mutation_audit=True
     ),
     RoutePolicy("GET", "/api/proactivity", "proactivity_settings"),
+    # Not `mutation_audit`: it writes an IANA zone the browser already knew,
+    # and it is deliberately unable to overwrite a zone the owner set by hand.
+    # Nothing destructive, nothing the owner did not already possess.
+    RoutePolicy("POST", "/api/timezone", "report_timezone"),
     RoutePolicy("PUT", "/api/proactivity/{channel}", "update_proactivity"),
     RoutePolicy("GET", "/api/proactivity/jobs", "proactivity_jobs"),
+    RoutePolicy(
+        "POST", "/api/proactivity/jobs/{job_id}/suppress", "suppress_proactivity_job"
+    ),
+    RoutePolicy(
+        "POST", "/api/proactivity/jobs/{job_id}/opened", "mark_proactivity_job_opened"
+    ),
+    RoutePolicy(
+        "POST", "/api/proactivity/topics/suppress", "suppress_proactivity_topic"
+    ),
     RoutePolicy("GET", "/api/push/public-key", "push_public_key"),
     RoutePolicy("POST", "/api/push/subscriptions", "add_push_subscription"),
     RoutePolicy(
@@ -327,17 +356,22 @@ HTTP_ROUTE_MANIFEST: tuple[RoutePolicy, ...] = (
         "POST", "/api/telemetry/client", "client_telemetry", broad_traced=False
     ),
     RoutePolicy("GET", "/api/crisis-resources", "crisis_resources_config"),
+    RoutePolicy("PUT", "/api/crisis-resources", "set_crisis_country"),
+    RoutePolicy("GET", "/api/preferences", "preferences"),
+    RoutePolicy(
+        "PUT", "/api/preferences/conversation-style", "set_conversation_style"
+    ),
     RoutePolicy("GET", "/", "index", broad_traced=False),
 )
 
 
 # --------------------------------------------------------------------------
-# LLM boundary manifest (plan O0.1 item 3)
+# LLM boundary manifest
 # --------------------------------------------------------------------------
 
 
 class FailPolicy(StrEnum):
-    """What an LLM boundary does when pre-dispatch capture fails (§5.3)."""
+    """What an LLM boundary does when pre-dispatch capture fails."""
 
     #: Runtime mode: continue after the documented safety/availability
     #: exception, returning a visible capture gap.
@@ -444,6 +478,17 @@ LLM_BOUNDARY_MANIFEST: tuple[LLMBoundary, ...] = (
 )
 
 
+#: Routes added only when accounts are required at process start.
+ACCOUNT_ROUTE_MANIFEST: tuple[RoutePolicy, ...] = (
+    RoutePolicy(
+        "DELETE",
+        "/api/auth/accounts/{account_id}",
+        "remove_account",
+        mutation_audit=True,
+    ),
+)
+
+
 def route_manifest_json() -> list[dict[str, object]]:
     """Machine-readable route manifest (scripts/report tooling)."""
     return [
@@ -475,7 +520,168 @@ def llm_boundary_manifest_json() -> list[dict[str, object]]:
 
 
 # --------------------------------------------------------------------------
-# Retrieval and tool boundary manifest (plan O3 gate)
+# Voice stage manifest
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class VoiceStage:
+    """One traced stage of the live voice path.
+
+    The voice component spans two layers, and only one of them was ever
+    traced. Signaling and pipeline lifecycle — `runtime.py`, everything up
+    to and including "a pipeline is running" — had spans from the start. The
+    conversation itself, everything that happens once the user begins speaking,
+    had none: decode, turn boundary, data channel, resume, finalization. So a
+    reader who checked whether the voice path was instrumented saw spans and
+    stopped, which is why it stayed that way. Connecting was observable;
+    talking was not.
+
+    Nothing required a stage to be traced, so this manifest is that
+    requirement. `test_observability_model` matches it against the `broad_span`
+    call sites in the source, so a new stage cannot ship untraced and an entry
+    cannot rot into fiction once its span is deleted.
+
+    Entries are stages, not call sites: `voice.turn_boundary` is raised from
+    two processors and `voice.connection` from two branches of the same
+    decision, because what a reader wants to find in Tempo is the boundary, not
+    the line of code that noticed it. Ordered by session lifecycle.
+    """
+
+    #: Span name, and the key the call-site gate matches on.
+    name: str
+    #: Always `voice` — the manifest is scoped to that component by definition,
+    #: and the gate rejects an entry that says otherwise rather than silently
+    #: covering a stage this manifest does not actually govern.
+    component: str
+    #: The `operation` attribute spans of this stage carry.
+    operation: str
+    module: str  # dotted module containing the call site
+    entrypoint: str
+    #: What the owner experiences when this stage fails. A stage that cannot be
+    #: described this way does not belong here — it is not on the voice path.
+    symptom: str
+
+
+VOICE_STAGE_MANIFEST: tuple[VoiceStage, ...] = (
+    # Signaling and lifecycle — traced since O1.
+    VoiceStage(
+        name="voice.signaling",
+        component="voice",
+        operation="negotiate",
+        module="therapy.integrations.pipecat.runtime",
+        entrypoint="PipecatVoiceGateway._negotiate_inner",
+        symptom="The microphone button never connects.",
+    ),
+    VoiceStage(
+        name="voice.map_answer",
+        component="voice",
+        operation="negotiate",
+        module="therapy.integrations.pipecat.runtime",
+        entrypoint="PipecatVoiceGateway._negotiate_inner",
+        symptom="Negotiation succeeds and no media ever flows.",
+    ),
+    VoiceStage(
+        name="voice.start",
+        component="voice",
+        operation="start",
+        module="therapy.integrations.pipecat.runtime",
+        entrypoint="PipecatVoiceGateway._build_pipeline_unlocked",
+        symptom="A reconnect hangs behind a prior pipeline that will not drain.",
+    ),
+    # The two halves of stopping a pipeline. `voice.start` above says only that a
+    # reconnect is stuck behind the previous one; these say which half is holding
+    # it, which is the difference between a teardown that wants fixing and one
+    # that wants moving off the request path.
+    VoiceStage(
+        name="voice.stop.peer_close",
+        component="voice",
+        operation="stop",
+        module="therapy.integrations.pipecat.runtime",
+        entrypoint="PipecatVoiceGateway._stop_pipeline",
+        symptom="A departing conversation's peer refuses to close and blocks the "
+        "next one.",
+    ),
+    VoiceStage(
+        name="voice.stop.unwind",
+        component="voice",
+        operation="stop",
+        module="therapy.integrations.pipecat.runtime",
+        entrypoint="PipecatVoiceGateway._stop_pipeline",
+        symptom="A cancelled pipeline keeps running long after the owner left it.",
+    ),
+    # The conversation — untraced until the voice stages were filled in.
+    VoiceStage(
+        name="voice.connection",
+        component="voice",
+        operation="resume",
+        module="therapy.integrations.pipecat.pipeline",
+        entrypoint="run_bot",
+        symptom="A reconnect opens an amnesiac session instead of resuming the "
+        "interrupted one.",
+    ),
+    VoiceStage(
+        name="voice.stt_decode",
+        component="voice",
+        operation="stt",
+        module="therapy.integrations.pipecat.pipeline",
+        entrypoint="MultilingualWhisperSTTService.run_stt",
+        symptom="A turn is transcribed as silence, as the wrong language, "
+        "or not at all.",
+    ),
+    VoiceStage(
+        name="voice.turn_boundary",
+        component="voice",
+        operation="turn",
+        module="therapy.integrations.pipecat.pipeline",
+        entrypoint="TTFAMonitor.process_frame, TurnHoldLease._expire",
+        symptom="The reply lands on top of the user, or arrives after a long silence.",
+    ),
+    VoiceStage(
+        name="voice.data_channel",
+        component="voice",
+        operation="app_message",
+        module="therapy.integrations.pipecat.pipeline",
+        entrypoint="_on_app_message",
+        symptom="A typed turn or a client setting is accepted by the UI and "
+        "silently dropped.",
+    ),
+    VoiceStage(
+        name="voice.finalize",
+        component="voice",
+        operation="summary|distill|recap|title",
+        module="therapy.integrations.pipecat.pipeline",
+        entrypoint="generate_session_artifacts",
+        symptom="A session ends with no summary, title, recap, or distilled memory.",
+    ),
+    VoiceStage(
+        name="voice.abort",
+        component="voice",
+        operation="abort",
+        module="therapy.integrations.pipecat.runtime",
+        entrypoint="PipecatVoiceGateway._abort_started_connection",
+        symptom="A failed connection leaves a pipeline running behind it.",
+    ),
+)
+
+
+def voice_stage_manifest_json() -> list[dict[str, object]]:
+    """Machine-readable voice-stage manifest (scripts/report tooling)."""
+    return [
+        {
+            "name": stage.name,
+            "component": stage.component,
+            "operation": stage.operation,
+            "module": stage.module,
+            "entrypoint": stage.entrypoint,
+            "symptom": stage.symptom,
+        }
+        for stage in VOICE_STAGE_MANIFEST
+    ]
+
+
+# --------------------------------------------------------------------------
+# Retrieval and tool boundary manifest
 # --------------------------------------------------------------------------
 
 type RetrievalToolBoundaryKind = Literal["retrieval", "tool"]
@@ -556,7 +762,7 @@ def retrieval_tool_boundary_manifest_json() -> list[dict[str, str]]:
     ]
 
 
-#: Frozen bounded bucket vocabularies (plan O3.1/O3.3): raw counts and byte
+#: Frozen bounded bucket vocabularies: raw counts and byte
 #: sizes never become labels — only these enumerated buckets do.
 COUNT_BUCKETS: tuple[str, ...] = ("0", "1-9", "10-99", "100-999", "1000+")
 BYTE_BUCKETS: tuple[str, ...] = ("0", "<4k", "<64k", "<1m", "<16m", "16m+")

@@ -1,12 +1,12 @@
 """Proactivity engine: assistant-initiated contact within user boundaries.
 
-Framework-free (SPEC dependency boundary). Four channels (SPEC §3), each
+Framework-free, by the dependency rule. Four channels, each
 individually configurable and each honoring quiet hours: PWA **push**, in-app
 **greeting**, scheduled **check-in**, and a written **digest**. Every outreach
 consults the user model's `never_initiate` boundaries first.
 
 This serves reflection, never engagement: there are deliberately no streaks,
-no guilt nudges, no "you haven't talked to me in N days" mechanics (SPEC §4).
+no guilt nudges, no "you haven't talked to me in N days" mechanics.
 The scheduler decides *whether* a channel may fire right now; composing the
 actual message is the caller's job.
 """
@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 
-# The four channels (SPEC §3). Kept as plain strings so config/JSON round-trips
+# The four channels. Kept as plain strings so config/JSON round-trips
 # without an enum import at every call site.
 PUSH = "push"
 GREETING = "greeting"
@@ -71,9 +71,7 @@ class ProactivityConfig:
         return self.channels.get(channel, ChannelConfig(enabled=False))
 
 
-def within_quiet_hours(
-    channel: str, config: ProactivityConfig, when: datetime
-) -> bool:
+def within_quiet_hours(channel: str, config: ProactivityConfig, when: datetime) -> bool:
     """Whether `when` is inside the channel's quiet window."""
     return config.for_channel(channel).quiet_hours.contains(when)
 

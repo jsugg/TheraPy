@@ -1,0 +1,6 @@
+import numpy as np
+from numpy.typing import NDArray
+
+class SileroVADModel:
+    def __init__(self, path: str) -> None: ...
+    def __call__(self, audio: NDArray[np.float32]) -> NDArray[np.float32]: ...

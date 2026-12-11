@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Literal, TypedDict, cast
 from uuid import uuid4
 
+from therapy.database import open_database_path
 from therapy.knowledge.user_model import (
     GRADUATION_MIN_SESSIONS,
     ClaimKind,
@@ -26,6 +27,7 @@ from therapy.knowledge.user_model import (
 from therapy.memory.summarizer import complete, render_transcript
 from therapy.observability.model import InteractionOperation
 from therapy.server.data_marker import confined_sqlite_path
+from therapy.write_fence import FencedConnection
 
 type Recapper = Callable[[str], Awaitable[str]]
 type InsightState = Literal[
@@ -46,9 +48,7 @@ def _record_transition(state: InsightMetricState) -> None:
     """Record one content-free insight state transition."""
     from therapy.observability import telemetry
 
-    telemetry.record_metric(
-        "therapy_insight_transitions_total", 1, {"state": state}
-    )
+    telemetry.record_metric("therapy_insight_transitions_total", 1, {"state": state})
 
 
 class InsightRecord(TypedDict):
@@ -147,9 +147,7 @@ def cross_session_patterns(model: UserModel) -> list[dict[str, object]]:
     recurring.sort(
         key=lambda node: (
             _required_int(node["n_auditable_sessions"], "auditable_sessions"),
-            _required_int(
-                node["n_auditable_occurrences"], "auditable_occurrences"
-            ),
+            _required_int(node["n_auditable_occurrences"], "auditable_occurrences"),
         ),
         reverse=True,
     )
@@ -162,11 +160,13 @@ class InsightService:
     def __init__(self, model: UserModel, data_dir: Path | None = None) -> None:
         self.model = model
         self.data_dir = data_dir or model.data_dir
-        self._db_path = self.data_dir / "therapy.db"
+        self._db_path = open_database_path(self.data_dir)
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
-        connection = sqlite3.connect(confined_sqlite_path(self._db_path), timeout=30.0)
+        connection = sqlite3.connect(
+            confined_sqlite_path(self._db_path), timeout=30.0, factory=FencedConnection
+        )
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA foreign_keys=ON")
@@ -276,6 +276,7 @@ class InsightService:
         session_id: str,
         *,
         adjacent_claim_ids: set[int] | None = None,
+        require_stored_session: bool = False,
     ) -> DeliveredInsight | None:
         """Deliver one adjacent queued proposal, never a second unresolved one."""
         if not topic.strip() or not session_id:
@@ -308,6 +309,10 @@ class InsightService:
             return None
         token = uuid4().hex
         now = _utc_now()
+        session_check = (
+            " AND EXISTS (SELECT 1 FROM sessions WHERE id = ?)"
+            if require_stored_session else ""
+        )
         with self._connect() as connection:
             with connection:
                 cursor = connection.execute(
@@ -316,8 +321,9 @@ class InsightService:
                         delivery_token = ?, delivery_session_id = ?,
                         delivered_at = ?, updated_at = ?
                     WHERE id = ? AND state = 'queued'
-                    """,
-                    (token, session_id, now, now, selected["id"]),
+                    """ + session_check,
+                    (token, session_id, now, now, selected["id"],
+                     *((session_id,) if require_stored_session else ())),
                 )
                 if cursor.rowcount != 1:
                     return None

@@ -1,0 +1,194 @@
+{
+  "base": "a229adc0",
+  "verdict": "FAIL",
+  "files": [
+    {
+      "file": "tests/suites/dom/render_relay.py",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "4c89876c7cd3465b7350fe4b341a741e5efce2cbb257f7df034582600e701dfd",
+      "afterFileSha256": "97205b92e208cd4fff692ffaf33ade671526ba936ca6d12123b5e62167f1df3e"
+    },
+    {
+      "file": "tests/suites/dom/test_capture_v62_a_released_turn_drains_only_on_proof.py",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 67,
+          "after": 67,
+          "removedOrChanged": 0,
+          "beforeSha256": "a0dbc3309efa9dd4b88fbe26a489dda5eedb85bdcd1f6d529f9c96b5ee86e897",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 23,
+          "after": 23,
+          "removedOrChanged": 1,
+          "beforeSha256": "0529d11478678e15b40190587d4c6a7ebe13a39284b674278a3c070bcc5b7e9d",
+          "missingSha256": [
+            "c6f7f589b204e319dbbb1de20615193785f1142c650982562bc4e01d91df7ad2"
+          ]
+        },
+        "waits": {
+          "before": 30,
+          "after": 30,
+          "removedOrChanged": 0,
+          "beforeSha256": "a3a56e0ac1e575a5790b410b7b1fe8165c140470ad2ffbaba579932195c5b19b",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "8e89e63223af982126ac8ef97ba70a2e393d3711edde7a99d151080b39530d25",
+      "afterFileSha256": "ab586d3fa249f232d3f67bf047d9e9ca504490570899d22872967d47aaa3ca51"
+    },
+    {
+      "file": "tests/suites/dom/test_capture_v62_timed_render_stop.py",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 16,
+          "after": 16,
+          "removedOrChanged": 0,
+          "beforeSha256": "a61663fe4174ee23b307063e34ee1cf3d9ab5f42eacc755fe12b2aa56e0954db",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 2,
+          "after": 2,
+          "removedOrChanged": 0,
+          "beforeSha256": "9b5caeb35f2f3a7d9cb8a024eab8eb541e317b4aaa085d3f3e8125154df135c3",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 13,
+          "after": 13,
+          "removedOrChanged": 0,
+          "beforeSha256": "ef88f39e388f48d70ccf7d6803f6e29859ef9f0f939d39a2c7c65885e6b110de",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "1bb5657c0c959e77c114b2a23fdb8de7b9aeef456c350f3828e0cbaaf180d7cf",
+      "afterFileSha256": "ff6850e6b42b9287e239dff177f83ee290b3282945eb901561056061fc1a1070"
+    },
+    {
+      "file": "tests/suites/dom/test_capture_v62_a_composer_draft.py",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 66,
+          "after": 66,
+          "removedOrChanged": 0,
+          "beforeSha256": "af6d9d82df1807d57f3cccf4698c02d604559d8e2002d96d14da6b7e08f39d58",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 17,
+          "after": 17,
+          "removedOrChanged": 0,
+          "beforeSha256": "052246025fe11433e81d7af578a3a7a6f12b5288707cba908e4aa25b9e486538",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 25,
+          "after": 25,
+          "removedOrChanged": 0,
+          "beforeSha256": "edafc3d5186382a4c7bfbe273cf17d469c7fffac0c248ad576368c2f8d9830c7",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "b960fc8917039f4a4270ebf46dd786ad170b2f6960e893a3a6e9206e3adc992f",
+      "afterFileSha256": "49564e069af295a6bb24c87538e07f1641ea014aa67691b674abd6cfdde58da2"
+    },
+    {
+      "file": "tests/suites/dom/resolved_frame_mapping.js",
+      "newFixtureFile": true,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "afterFileSha256": "a3bae3d1cc45c45318825e0427aaf8f2318a5a452423b2aa2012aa6d565f9440"
+    },
+    {
+      "file": "tests/suites/dom/test_resolved_frame_mapping.mjs",
+      "newFixtureFile": true,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 0,
+          "after": 9,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 0,
+          "after": 0,
+          "removedOrChanged": 0,
+          "beforeSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "afterFileSha256": "cf3f2d179f789680f0ab1188fe427bcbbbb0654f68b190e8f6444fcf88fcfd9e"
+    }
+  ]
+}

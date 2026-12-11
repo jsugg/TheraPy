@@ -1,0 +1,870 @@
+{
+  "machine": "reference-host",
+  "base": "51b3fbc59b80180b1c71114268a56783b1e7d682",
+  "testSha256": "0d3177482105d804ded6084ed4b8d25faf7cd2c1287a696f7b9f65d5603eb128",
+  "families": {
+    "hangup20": [
+      {
+        "run": 1,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 2,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 3,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 4,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 5,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 6,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 7,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 8,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 9,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 10,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 11,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 12,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 13,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 14,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 15,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 16,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 17,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 18,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 19,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 20,
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      }
+    ],
+    "consecutive20": [
+      {
+        "run": 1,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 2,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 3,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 4,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 5,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 6,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 7,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 8,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 9,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 10,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 11,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 12,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 13,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 14,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 15,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 16,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 17,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 18,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 19,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 20,
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      }
+    ],
+    "listen20": [
+      {
+        "run": 1,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 2,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 3,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 4,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 5,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 6,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 7,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 8,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 9,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 10,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 11,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 12,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 13,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 14,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 15,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 16,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 17,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 18,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 19,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "run": 20,
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      }
+    ]
+  },
+  "controls": {
+    "base-delay": [
+      {
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "red",
+        "message": "playwright._impl._errors.Error: Page.evaluate: TypeError: Cannot destructure property 'source' of 'window.__rampAnchors.get(...)' as it is undefined.\n    at window.__fixtureDetectorEdge (eval at evaluate (:303:30), <anonymous>:9:20)\n    at start (eva"
+      }
+    ],
+    "head-delay": [
+      {
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      }
+    ],
+    "head-suppress": [
+      {
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "red",
+        "message": "playwright._impl._errors.Error: Page.evaluate: Error: fixture detector ramp anchor did not arrive\n    at window.__waitForFixtureDetectorAnchor (eval at evaluate (:303:30), <anonymous>:12:56)\n    at async eval (eval at evaluate (:303:30), <anonymous>:"
+      }
+    ],
+    "head-drop-draft": [
+      {
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "red",
+        "message": "playwright._impl._errors.TimeoutError: Page.wait_for_function: Timeout 8000ms exceeded."
+      },
+      {
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "red",
+        "message": "failed on teardown with \"AssertionError: the client raised during the test: ['signal timed out']\nassert not ['signal timed out']\""
+      }
+    ]
+  },
+  "fileComparison": {
+    "before": [
+      {
+        "id": "test_a_press_just_after_a_cancel_sends_its_turn_whole[0]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_re_press_under_worker_lag_keeps_both_turns_whole",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_cancelling_the_next_gesture_keeps_the_turn_still_stopping",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_press_just_after_a_cancel_sends_its_turn_whole[10]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_two_turns_still_stopping_both_reach_the_wire_when_the_page_goes_away[mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_re_press_on_a_fresh_worker_keeps_both_turns_whole",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_press_just_after_a_cancel_sends_its_turn_whole[50]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_reconnect_while_a_turn_is_stopping_resends_it_before_the_next[mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_press_just_after_a_release_sends_both_turns_whole",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_superseded_reconnect_after_a_re_touch_keeps_the_stopping_turn_whole",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_done_that_never_comes_does_not_hold_back_the_next_turn[mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_done_that_never_comes_does_not_hold_back_the_next_turn[worklet]",
+        "status": "red",
+        "message": "AssertionError: {'first': (1665, 17920, True), 'marks': {'press1': 1664, 'press2': 20224, 'press2At': 1734.699999988079, 'release1': 16128, ...}, 'order': ['a55a825a-a34d-4b8f-aca5-678e2998fffe', 'c39982ea-2fd6-466a-885d-414ab69cdd5b'], 'second': (20"
+      },
+      {
+        "id": "test_two_turns_still_stopping_both_reach_the_wire_when_the_page_goes_away[worklet]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_a_re_press_on_the_worklet_keeps_its_existing_bound",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_a_reconnect_while_a_turn_is_stopping_resends_it_before_the_next[worklet]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_hanging_up_right_after_a_release_names_the_turn_still_stopping[mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_hanging_up_right_after_a_release_names_the_turn_still_stopping[worklet]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_press_while_a_hang_up_waits_for_a_stop_is_refused[mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_press_while_a_hang_up_waits_for_a_stop_is_refused[worklet]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_a_later_turns_done_handled_first_still_puts_both_turns_on_the_wire",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_failed_attempt_with_no_successor_releases_the_recorder_after_the_stop[mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_press_after_the_hang_up_is_posted_is_refused[hold-worklet]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_a_failed_attempt_with_no_successor_releases_the_recorder_after_the_stop[worklet]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_a_press_after_the_hang_up_is_posted_is_refused[hands-free-mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_turn_still_recording_at_a_hang_up_is_kept_as_a_draft",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_new_conversation_during_an_old_hang_up_admits_presses[mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_new_conversation_during_an_old_hang_up_admits_presses[worklet]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_a_hang_up_whose_request_never_answers_still_ends[mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_hang_up_whose_request_never_answers_still_ends[worklet]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_a_press_after_the_hang_up_is_posted_is_refused[hold-mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_worklet_re_press_on_a_fresh_worker_keeps_both_turns_whole",
+        "status": "red",
+        "message": "AssertionError: ('recording end outside the release and render tail', 16000, 1665, 17792, 1600)"
+      },
+      {
+        "id": "test_a_press_after_the_hang_up_is_posted_is_refused[hands-free-worklet]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_worklet_press_just_after_release_sends_both_turns_whole",
+        "status": "red",
+        "message": "AssertionError: ('recording end differs from the inclusive input end', 16000, 1665, 16640, {'proved': True, 'actual': 18432, 'actualFirst': 3328, 'pressFirst': 3328, 'expected': 19584, 'source': 1, 'epoch': 'c488b104-33b0-4926-b979-9401f4f9ad8e', 'wi"
+      },
+      {
+        "id": "test_worklet_later_turn_ready_first_still_sends_both_in_order",
+        "status": "red",
+        "message": "AssertionError: ('recording end outside the release and render tail', 16000, 1665, 17792, 1600)"
+      },
+      {
+        "id": "test_worklet_press_just_after_cancel_sends_its_turn_whole[0]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_worklet_re_press_under_worker_lag_keeps_both_turns_whole",
+        "status": "red",
+        "message": "AssertionError: ('recording end differs from the inclusive input end', 16000, 1537, 16640, {'proved': True, 'actual': 18816, 'actualFirst': 3584, 'pressFirst': 3584, 'expected': 19968, 'source': 1, 'epoch': '102687a2-72b3-4239-9994-9dbd152a0f7f', 'wi"
+      },
+      {
+        "id": "test_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_worklet_press_just_after_cancel_sends_its_turn_whole[10]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_worklet_press_just_after_cancel_sends_its_turn_whole[50]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_worklet_cancelling_the_next_gesture_keeps_the_turn_still_stopping",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_worklet_superseded_reconnect_after_re_touch_keeps_the_stopping_turn_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      }
+    ],
+    "after": [
+      {
+        "id": "test_a_press_just_after_a_cancel_sends_its_turn_whole[0]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_cancelling_the_next_gesture_keeps_the_turn_still_stopping",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_re_press_under_worker_lag_keeps_both_turns_whole",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_press_just_after_a_cancel_sends_its_turn_whole[10]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_press_just_after_a_cancel_sends_its_turn_whole[50]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_press_just_after_a_release_sends_both_turns_whole",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_reconnect_while_a_turn_is_stopping_resends_it_before_the_next[mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_re_press_on_a_fresh_worker_keeps_both_turns_whole",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_two_turns_still_stopping_both_reach_the_wire_when_the_page_goes_away[mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_superseded_reconnect_after_a_re_touch_keeps_the_stopping_turn_whole",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_done_that_never_comes_does_not_hold_back_the_next_turn[mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_hanging_up_right_after_a_release_names_the_turn_still_stopping[mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_hanging_up_right_after_a_release_names_the_turn_still_stopping[worklet]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_a_reconnect_while_a_turn_is_stopping_resends_it_before_the_next[worklet]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_two_turns_still_stopping_both_reach_the_wire_when_the_page_goes_away[worklet]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_a_re_press_on_the_worklet_keeps_its_existing_bound",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_a_failed_attempt_with_no_successor_releases_the_recorder_after_the_stop[mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_failed_attempt_with_no_successor_releases_the_recorder_after_the_stop[worklet]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_a_done_that_never_comes_does_not_hold_back_the_next_turn[worklet]",
+        "status": "red",
+        "message": "AssertionError: {'first': (1665, 17920, True), 'marks': {'press1': 1664, 'press2': 20224, 'press2At': 1568.5999999940395, 'release1': 16128, ...}, 'order': ['eaafbfde-62b5-4eac-a83b-a3cc02863ed0', '382e3584-8dd9-4c8a-9a6e-16c1147f89c4'], 'second': (2"
+      },
+      {
+        "id": "test_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_press_while_a_hang_up_waits_for_a_stop_is_refused[worklet]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_a_later_turns_done_handled_first_still_puts_both_turns_on_the_wire",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_press_after_the_hang_up_is_posted_is_refused[hold-worklet]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_a_press_after_the_hang_up_is_posted_is_refused[hands-free-mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_press_after_the_hang_up_is_posted_is_refused[hands-free-worklet]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_a_turn_still_recording_at_a_hang_up_is_kept_as_a_draft",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_new_conversation_during_an_old_hang_up_admits_presses[mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_press_while_a_hang_up_waits_for_a_stop_is_refused[mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_new_conversation_during_an_old_hang_up_admits_presses[worklet]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_a_hang_up_whose_request_never_answers_still_ends[worklet]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_a_hang_up_whose_request_never_answers_still_ends[mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_a_press_after_the_hang_up_is_posted_is_refused[hold-mstp]",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_worklet_re_press_on_a_fresh_worker_keeps_both_turns_whole",
+        "status": "red",
+        "message": "AssertionError: ('recording end outside the release and render tail', 16256, 1793, 18048, 1600)"
+      },
+      {
+        "id": "test_worklet_press_just_after_release_sends_both_turns_whole",
+        "status": "red",
+        "message": "AssertionError: ('recording end differs from the inclusive input end', 16000, 1537, 16640, {'proved': True, 'actual': 18944, 'actualFirst': 3712, 'pressFirst': 3712, 'expected': 20096, 'source': 1, 'epoch': 'ce7602ca-a0dc-4dd6-b9f6-7071adb85fc7', 'wi"
+      },
+      {
+        "id": "test_worklet_later_turn_ready_first_still_sends_both_in_order",
+        "status": "red",
+        "message": "AssertionError: ('recording end outside the release and render tail', 16000, 1665, 18048, 1600)"
+      },
+      {
+        "id": "test_worklet_press_just_after_cancel_sends_its_turn_whole[0]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_worklet_re_press_under_worker_lag_keeps_both_turns_whole",
+        "status": "red",
+        "message": "AssertionError: ('recording end differs from the inclusive input end', 16000, 1537, 16640, {'proved': True, 'actual': 18944, 'actualFirst': 3712, 'pressFirst': 3712, 'expected': 20096, 'source': 1, 'epoch': 'ee32e2f4-a1ef-4461-b321-8ad7d7718b42', 'wi"
+      },
+      {
+        "id": "test_worklet_press_just_after_cancel_sends_its_turn_whole[50]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_worklet_press_just_after_cancel_sends_its_turn_whole[10]",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_worklet_cancelling_the_next_gesture_keeps_the_turn_still_stopping",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "skip",
+        "message": ""
+      },
+      {
+        "id": "test_worklet_turn_still_recording_at_hang_up_is_kept_as_draft",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_worklet_superseded_reconnect_after_re_touch_keeps_the_stopping_turn_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_worklet_consecutive_hands_free_turns_under_lag_stay_whole",
+        "status": "pass",
+        "message": ""
+      },
+      {
+        "id": "test_worklet_hands_free_listens_on_from_where_a_lagging_turn_ended",
+        "status": "pass",
+        "message": ""
+      }
+    ],
+    "changedIds": [],
+    "counts": {
+      "pass": 18,
+      "red": 5,
+      "skip": 22
+    }
+  }
+}

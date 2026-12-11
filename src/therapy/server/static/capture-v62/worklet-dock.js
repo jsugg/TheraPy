@@ -1,0 +1,395 @@
+(() => {
+  "use strict";
+
+  const HOLD_MS = 200;
+  const CANCEL_DISTANCE_PX = 48;
+  const VOICE_THRESHOLD = 0.045;
+  const ENDPOINT_TIMINGS = Object.freeze({ quick: 700, normal: 1200, patient: 2500 });
+  const state = {
+    pointerId: null,
+    startY: 0,
+    phase: "idle",
+    pressAt: null,
+    holdTimer: null,
+    tapListening: false,
+    handsFree: false,
+    handsFreeTurn: false,
+    refusedTurn: false,
+    heardVoice: false,
+    lastVoiceAt: 0,
+    contact: 0,
+    endpoint: readEndpoint(),
+  };
+  const elements = {};
+
+  window.VoiceDock = Object.freeze({
+    init,
+    setMicLevel,
+    startTyping,
+    endpoint: () => state.endpoint,
+    setEndpoint,
+    // The page's lifecycle is no longer read here. `app.js` owns the single
+    // `visibilitychange` listener because it also decides when the recording is
+    // released, and while both files listened, which of those two happened first
+    // was decided by registration order — module evaluation against
+    // `DOMContentLoaded`. In the order a `defer`, a bundler, or a dynamic import
+    // would have produced, capture was released before the gesture ended and the
+    // turn was reported as one that never recorded. So app.js calls this, in the
+    // order it has written down, instead of racing it.
+    endGestureForLifecycle,
+  });
+
+  function init() {
+    if (elements.dock) return;
+    elements.dock = document.getElementById("composer");
+    elements.row = document.getElementById("controls");
+    elements.halo = document.getElementById("mic");
+    elements.handsFree = document.getElementById("hands-free");
+    elements.textToggle = document.getElementById("text-toggle");
+    elements.input = document.getElementById("text");
+    elements.send = document.getElementById("send");
+    if (!elements.dock || !elements.halo || !elements.handsFree) return;
+
+    wireHalo();
+    wireText();
+    wireHandsFree();
+  }
+
+  function wireHalo() {
+    const halo = elements.halo;
+    halo.addEventListener("contextmenu", prevent);
+    halo.addEventListener("selectstart", prevent);
+    halo.addEventListener("pointerdown", pointerDown);
+    halo.addEventListener("pointermove", pointerMove);
+    halo.addEventListener("pointerup", pointerUp);
+    halo.addEventListener("pointercancel", cancelGesture);
+    halo.addEventListener("lostpointercapture", lostCapture);
+    halo.addEventListener("keydown", keyDown);
+    halo.addEventListener("keyup", keyUp);
+    halo.addEventListener("blur", keyFocusLost);
+  }
+
+  function pointerDown(event) {
+    if (!event.isPrimary || event.button !== 0 || state.pointerId !== null) return;
+    prevent(event);
+    state.contact += 1;
+    state.pointerId = event.pointerId;
+    state.startY = event.clientY;
+    state.phase = "pending";
+    state.pressAt = performance.timeOrigin + performance.now();
+    state.heardVoice = false;
+    clearGestureTimers();
+    state.holdTimer = window.setTimeout(startHeld, HOLD_MS);
+    // From here the gesture is unreadable for HOLD_MS — tap and press-and-hold
+    // look identical until one of them runs out of time. The owner is talking
+    // through that wait, so recording starts at the touch and whichever turn
+    // this becomes opens with it. A touch that becomes no turn is disarmed
+    // below and nothing it heard is kept.
+    dispatch("therapy:voice-arm", {});
+    try { elements.halo.setPointerCapture(event.pointerId); } catch { /* no-op */ }
+  }
+
+  function pointerMove(event) {
+    if (event.pointerId !== state.pointerId) return;
+    if (state.startY - event.clientY <= CANCEL_DISTANCE_PX) return;
+    if (state.phase === "held" || state.tapListening) emitStop(true);
+    else dispatch("therapy:voice-disarm", {}); // armed, but never became a turn
+    state.phase = "cancelled";
+    state.tapListening = false;
+    clearGestureTimers();
+    renderListening();
+    // A cancel is the one buzz cues.js will not fire: it announces turns, and a
+    // cancel took nothing to become one. So this "discarded" pattern stays here.
+    vibrate([12, 35, 12]);
+  }
+
+  function pointerUp(event) {
+    if (event.pointerId !== state.pointerId) return;
+    prevent(event);
+    const phase = state.phase;
+    clearGestureTimers();
+
+    if (phase === "cancelled") {
+      dispatch("therapy:voice-disarm", {});
+      return resetGesture();
+    }
+    if (phase === "held") {
+      emitStop(false);
+      resetGesture();
+      renderListening();
+      return;
+    }
+
+    if (state.tapListening) {
+      state.tapListening = false;
+      emitStop(false);
+    } else {
+      state.tapListening = true;
+      state.heardVoice = false;
+      emitStart("tap");
+    }
+    resetGesture();
+    renderListening();
+  }
+
+  function startHeld() {
+    if (state.phase !== "pending") return;
+    state.phase = "held";
+    emitStart("hold");
+  }
+
+  function cancelGesture(event) {
+    if (event?.pointerId !== undefined && event.pointerId !== state.pointerId) return;
+    if (state.phase === "held" || state.tapListening) emitStop(true);
+    else if (["pending", "pending-key"].includes(state.phase)) {
+      dispatch("therapy:voice-disarm", {});
+    }
+    clearGestureTimers();
+    state.tapListening = false;
+    resetGesture();
+    renderListening();
+  }
+
+  function endGestureForLifecycle() {
+    // Callable from the moment the script runs, so it cannot assume the halo it
+    // renders through exists: nothing wired is also nothing being held.
+    if (!elements.halo) return;
+    if (
+      ["held", "held-key"].includes(state.phase)
+      || state.tapListening
+      || state.handsFreeTurn
+    ) emitStop(false, true);
+    clearGestureTimers();
+    state.tapListening = false;
+    state.handsFreeTurn = false;
+    state.refusedTurn = false;
+    resetGesture();
+    renderListening();
+  }
+
+  function lostCapture(event) {
+    if (event.pointerId === state.pointerId && state.phase !== "idle") cancelGesture(event);
+  }
+
+  function keyDown(event) {
+    if (![' ', "Enter"].includes(event.key) || event.repeat || state.phase !== "idle") return;
+    prevent(event);
+    state.contact += 1;
+    state.phase = "pending-key";
+    state.pressAt = performance.timeOrigin + performance.now();
+    dispatch("therapy:voice-arm", {});
+    state.holdTimer = window.setTimeout(() => {
+      if (state.phase !== "pending-key") return;
+      state.phase = "held-key";
+      if (!state.tapListening) emitStart("hold");
+    }, HOLD_MS);
+  }
+
+  // Keyup goes wherever focus went, so a key hold cannot outlive Talk's focus:
+  // what it recorded is kept as a draft, and an unpromoted press is disarmed.
+  function keyFocusLost() {
+    if (state.phase === "held-key" || (state.phase === "pending-key" && state.tapListening)) {
+      endGestureForLifecycle();
+    } else if (state.phase === "pending-key") cancelGesture();
+  }
+
+  function keyUp(event) {
+    if (![' ', "Enter"].includes(event.key)) return;
+    prevent(event);
+    if (!["pending-key", "held-key"].includes(state.phase)) return;
+    const held = state.phase === "held-key";
+    clearGestureTimers();
+    if (held) emitStop(false);
+    else if (state.tapListening) {
+      state.tapListening = false;
+      emitStop(false);
+    } else {
+      state.tapListening = true;
+      emitStart("tap");
+    }
+    resetGesture();
+    renderListening();
+  }
+
+  /* Open the composer, from the toggle or from anywhere else that has reason
+   * to — an outage that has taken voice away still leaves this working, and
+   * the dock is the only thing that should be touching its own classes. */
+  function startTyping({ focus = true } = {}) {
+    if (!elements.dock || !elements.input) return;
+    elements.dock.classList.add("typing");
+    if (focus) elements.input.focus();
+  }
+
+  function wireText() {
+    elements.textToggle.addEventListener("click", () => startTyping());
+    elements.input.addEventListener("blur", () => {
+      window.setTimeout(() => {
+        if (!elements.input.value.trim() && document.activeElement !== elements.send) {
+          elements.dock.classList.remove("typing");
+        }
+      }, 0);
+    });
+    elements.input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") submitText();
+    });
+    elements.send.addEventListener("click", submitText);
+  }
+
+  function submitText() {
+    const text = elements.input.value.trim();
+    if (!text) return;
+    dispatch("therapy:text-submit", { text });
+    elements.input.value = "";
+    elements.dock.classList.remove("typing");
+  }
+
+  function wireHandsFree() {
+    elements.handsFree.addEventListener("click", () => {
+      state.handsFree = !state.handsFree;
+      // Leaving either mode abandons whatever turn it had open — a latched tap,
+      // a held gesture, or a hands-free turn the voice detector had started.
+      if (state.tapListening || state.handsFreeTurn
+          || ["held", "held-key"].includes(state.phase)) emitStop(true);
+      else if (["pending", "pending-key"].includes(state.phase)) {
+        dispatch("therapy:voice-disarm", {});
+      }
+      state.tapListening = false;
+      state.handsFreeTurn = false;
+      state.heardVoice = false;
+      endRefusedTurn();
+      resetGesture();
+      elements.handsFree.setAttribute("aria-pressed", String(state.handsFree));
+      elements.halo.classList.toggle("hands-free", state.handsFree);
+      dispatch("therapy:hands-free", { enabled: state.handsFree });
+      renderListening();
+    });
+  }
+
+  function readEndpoint() {
+    try {
+      const value = window.localStorage.getItem("voiceEndpoint") || "normal";
+      return Object.hasOwn(ENDPOINT_TIMINGS, value) ? value : "normal";
+    } catch {
+      return "normal";
+    }
+  }
+
+  function setEndpoint(value) {
+    if (!Object.hasOwn(ENDPOINT_TIMINGS, value)) return false;
+    state.endpoint = value;
+    try { window.localStorage.setItem("voiceEndpoint", value); } catch { /* no-op */ }
+    return true;
+  }
+
+  function setMicLevel(level) {
+    const normalized = Number.isFinite(level) ? Math.min(1, Math.max(0, level)) : 0;
+    elements.halo?.style.setProperty("--mic-level", normalized.toFixed(3));
+
+    if (normalized >= VOICE_THRESHOLD) {
+      // Hands-free has no gesture to open a turn, so voice itself does — on the
+      // rising edge only, so speech mid-turn does not keep restarting it.
+      if (state.handsFree && !state.handsFreeTurn && !state.refusedTurn) {
+        state.handsFreeTurn = true;
+        emitStart("hands-free");
+      }
+      state.heardVoice = true;
+      state.lastVoiceAt = performance.now();
+      return;
+    }
+
+    // Silence closes a turn only once it has heard voice and then held quiet past
+    // the endpoint window — one rule for a latched tap and a hands-free turn.
+    if (!state.heardVoice) return;
+    if (performance.now() - state.lastVoiceAt < ENDPOINT_TIMINGS[state.endpoint]) return;
+    if (state.refusedTurn) {
+      state.heardVoice = false;
+      endRefusedTurn();
+    } else if (state.handsFree && state.handsFreeTurn) {
+      state.handsFreeTurn = false;
+      state.heardVoice = false;
+      emitStop(false);
+    } else if (state.tapListening && !state.handsFree) {
+      state.tapListening = false;
+      state.heardVoice = false;
+      emitStop(false);
+    }
+  }
+
+  function emitStart(mode) {
+    const contact = state.contact;
+    const event = dispatch("therapy:voice-start", {
+      mode, pressAt: mode === "hands-free" ? null : state.pressAt,
+    });
+    void Promise.resolve(event.detail?.admission ?? !event.defaultPrevented)
+      .then((admitted) => {
+        if (admitted && !event.defaultPrevented) return;
+        // The refused utterance must end at its own quiet endpoint, or the
+        // next loud frame would open a turn halfway through it.
+        if (event.detail?.refusedUntilQuiet) state.refusedTurn = true;
+        // A later contact, or a stop, owns the dock now; this refusal is not its.
+        if (contact !== state.contact) return;
+        state.tapListening = false;
+        state.handsFreeTurn = false;
+        resetGesture();
+        renderListening();
+      });
+    renderListening();
+  }
+
+  function endRefusedTurn() {
+    if (!state.refusedTurn) return;
+    state.refusedTurn = false;
+    dispatch("therapy:refused-utterance-ended", {});
+  }
+
+  function emitStop(cancelled, lifecycle = false) {
+    state.contact += 1;
+    dispatch("therapy:voice-end", { cancelled, lifecycle });
+    renderListening();
+  }
+
+  function renderListening() {
+    const listening = state.handsFree || state.tapListening
+      || state.phase === "held" || state.phase === "held-key";
+    elements.halo.setAttribute("aria-pressed", String(listening));
+    elements.halo.classList.toggle("armed", listening);
+  }
+
+  function resetGesture() {
+    state.pointerId = null;
+    state.phase = "idle";
+    state.pressAt = null;
+    state.startY = 0;
+  }
+
+  function clearGestureTimers() {
+    if (state.holdTimer !== null) window.clearTimeout(state.holdTimer);
+    state.holdTimer = null;
+  }
+
+  function dispatch(name, detail) {
+    const event = new CustomEvent(name, { detail, cancelable: true });
+    document.dispatchEvent(event);
+    return event;
+  }
+
+  function prevent(event) {
+    if (event?.cancelable) event.preventDefault();
+  }
+
+  function vibrate(pattern) {
+    // A vibration is motion; declining motion declines it too.
+    if (window.Cues?.haptic !== true || prefersReducedMotion()) return;
+    try { navigator.vibrate?.(pattern); } catch { /* no-op */ }
+  }
+
+  function prefersReducedMotion() {
+    return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init, { once: true });
+  } else {
+    init();
+  }
+})();

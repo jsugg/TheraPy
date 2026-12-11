@@ -4,13 +4,10 @@ from PIL.Image import Image
 
 class TesseractError(RuntimeError): ...
 
-
 class _Output:
     DICT: Final[Literal["dict"]]
 
-
 Output: Final[_Output]
-
 
 class OCRData(TypedDict):
     text: list[str]
@@ -22,7 +19,6 @@ class OCRData(TypedDict):
     top: list[int | str]
     width: list[int | str]
     height: list[int | str]
-
 
 def get_languages(*, config: str = ...) -> list[str]: ...
 def get_tesseract_version() -> object: ...

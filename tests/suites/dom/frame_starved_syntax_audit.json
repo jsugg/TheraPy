@@ -1,0 +1,41 @@
+{
+  "base": "2f420f5b",
+  "verdict": "FAIL",
+  "files": [
+    {
+      "file": "tests/suites/dom/test_a_stop_is_placed_from_data_unless_the_microphone_stops_delivering.py",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 28,
+          "after": 43,
+          "removedOrChanged": 1,
+          "beforeSha256": "1fdc95ec4a798c31ed128381a7fff2d9873a02d918fa6e653bd212d716c398c8",
+          "missingSha256": [
+            "cc8e62ca5f299453009f50d84767a07122626fe20c784783527d2be1df5c3231"
+          ]
+        },
+        "expected": {
+          "before": 7,
+          "after": 9,
+          "removedOrChanged": 1,
+          "beforeSha256": "be06dda9647b5babde87dc47b8005ff4ff491f9e06d4b53235a166ebb80cf3cd",
+          "missingSha256": [
+            "c5c2b1dc4682d0500b4e7faaf49f3da568e24e6b6698f7a1045dcd95428ac463"
+          ]
+        },
+        "waits": {
+          "before": 15,
+          "after": 15,
+          "removedOrChanged": 0,
+          "beforeSha256": "8d0e53554ee6f2dd267a890c7cc4aacdb70d27b4f90a49f1bf7ad2fd6ada83f9",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "8e0925facc4b2d9288e39b896034f22d90d1ad7b5b55c49dfdbb72ae7ebc7d03",
+      "afterFileSha256": "9cc6eb2e2a678285c4a79aa797824d435c5263c04803420fe4657f6d88a81292"
+    }
+  ]
+}

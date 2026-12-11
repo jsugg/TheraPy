@@ -537,7 +537,7 @@ def build_backup(
     signing_key: Ed25519PrivateKey | None = None,
 ) -> dict[str, object]:
     require_recipient_proof(recipient, recipient_proof)
-    if journal is None or journal.resolve() == (data_dir / "therapy.db").resolve():
+    if journal is None or journal.resolve() == (data_dir / "therapy-v2.db").resolve():
         raise BackupError("verified separate diagnostics journal path is required")
     check_source_budget(data_dir)
     started = time.time()
@@ -573,7 +573,7 @@ def ssh_command(destination: str, identity: Path, known_hosts: Path) -> list[str
     user, separator, host = destination.partition("@")
     if not separator or not re.fullmatch(r"[a-zA-Z0-9_.-]+", user):
         raise BackupError("use an explicit tailnet SSH destination")
-    if not re.fullmatch(r"[a-zA-Z0-9-]+\.tail968b9c\.ts\.net", host):
+    if not re.fullmatch(r"[a-zA-Z0-9-]+\.[a-zA-Z0-9-]+\.ts\.net", host):
         try:
             address = ipaddress.ip_address(host)
         except ValueError as error:
@@ -912,7 +912,7 @@ def _restore_view(snapshot: dict[str, object]) -> dict[str, object]:
             relative = row.get(column)
             if relative is not None:
                 row[column] = payloads[cast(str, relative)]
-    for row in tables.get("voice_intake", []):
+    for row in tables["voice_intake"]:
         if row.get("state") == "transcribing":
             row["state"] = "pending_transcription"
             row["recovery_phase"] = "placement"
@@ -971,10 +971,14 @@ def drill(
 
         service = DataSovereignty(scratch / "restored")
         archive = cast(dict[str, object], saved)
-        service.restore_snapshot(archive)
-        restored = service.export_snapshot()
-        if _restore_view(archive) != _restore_view(restored):
-            raise BackupError("restored owner rows or file bytes differ")
+        try:
+            service.restore_snapshot(archive)
+            restored = service.export_snapshot()
+            if _restore_view(archive) != _restore_view(restored):
+                raise BackupError("restored owner rows or file bytes differ")
+        finally:
+            service.store.invalidate_connections()
+            service.model.invalidate_connections()
         return {
             "ok": True,
             "tables": len(cast(dict[str, object], restored["tables"])),

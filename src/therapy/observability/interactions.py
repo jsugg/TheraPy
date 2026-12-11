@@ -1,4 +1,4 @@
-"""Canonical interaction record: frozen, typed, exactly serialized (§5.2).
+"""Canonical interaction record: frozen, typed, exactly serialized.
 
 The `json-v1` wire shape is produced by `to_json_dict()` with explicit
 boundary validation — `dict[str, Any]` is never the public interface.
@@ -39,13 +39,15 @@ def canonical_json(payload: dict[str, JsonValue]) -> str:
 
 def checksum(payload: dict[str, JsonValue]) -> str:
     """SHA-256 over canonical UTF-8 bytes; corruption/dedup detection only,
-    never a substitute for the content itself (§5.3)."""
+    never a substitute for the content itself."""
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
 def _require_json_value(value: object, where: str) -> JsonValue:
     """Boundary validation: reject anything not exactly JSON-shaped."""
-    if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+    if isinstance(value, float) and (
+        value != value or value in (float("inf"), float("-inf"))
+    ):
         raise TypeError(f"{where}: non-finite float is not valid JSON")
     if value is None or isinstance(value, str | int | float | bool):
         return value
@@ -161,7 +163,7 @@ class StreamEvent:
 @dataclass(frozen=True, slots=True)
 class InteractionError:
     """Exact provider failure evidence. Only explicitly parsed fields ever
-    cross the provider boundary — raw headers remain forbidden (§5.2)."""
+    cross the provider boundary — raw headers remain forbidden."""
 
     http_status: int | None
     provider_type: str | None
@@ -184,7 +186,7 @@ class ProviderNative:
 
 @dataclass(frozen=True, slots=True)
 class InteractionRecord:
-    """One provider attempt (§5.2 `json-v1`)."""
+    """One provider attempt (`json-v1`)."""
 
     interaction_id: str
     trace_id: str
@@ -223,7 +225,7 @@ class InteractionRecord:
             raise ValueError("stream sequences must be strictly increasing")
 
     def to_json_dict(self) -> dict[str, JsonValue]:
-        """The validated `json-v1` shape (§5.2)."""
+        """The validated `json-v1` shape."""
         payload = cast(dict[str, object], asdict(self))
         payload["operation"] = self.operation.value
         payload["provider"] = self.provider.value

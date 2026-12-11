@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 from therapy.dialogue.policy import build_system_prompt
+from therapy.dialogue.styles import DEFAULT_CONVERSATION_STYLE, ConversationStyle
 from therapy.perception.emotion_adapter import TurnEmotion
 from therapy.perception.emotion_mapping import EmotionMapping
 from therapy.session.emotion_timeline import SessionTurn
@@ -192,10 +193,14 @@ class RehearsalSession:
     def __init__(
         self,
         *,
-        prompt_builder: Callable[[], str] = build_system_prompt,
+        prompt_builder: Callable[[], str] | None = None,
+        persona: str | None = None,
         mapping: EmotionMapping | None = None,
+        style: ConversationStyle = DEFAULT_CONVERSATION_STYLE,
     ) -> None:
         self._prompt_builder = prompt_builder
+        self._persona = persona
+        self._style: ConversationStyle = style
         self._mapping = mapping if mapping is not None else EmotionMapping.load()
         self._state = RehearsalState()
 
@@ -223,7 +228,11 @@ class RehearsalSession:
         return scenario_for(self._state.scenario_id)
 
     def build_prompt(self) -> str:
-        base = self._prompt_builder()
+        base = (
+            self._prompt_builder()
+            if self._prompt_builder is not None
+            else build_system_prompt(self._persona, style=self._style)
+        )
         if self._state.status != "active":
             return base
         scenario = self._active_scenario()

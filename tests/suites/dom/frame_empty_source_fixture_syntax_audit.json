@@ -1,0 +1,37 @@
+{
+  "base": "51b3fbc5",
+  "verdict": "PASS",
+  "files": [
+    {
+      "file": "tests/suites/dom/test_mic_capture_recovery_app.py",
+      "newFixtureFile": false,
+      "acorn": "8.15.0",
+      "checks": {
+        "assertions": {
+          "before": 98,
+          "after": 130,
+          "removedOrChanged": 0,
+          "beforeSha256": "7fb12bf2eb70caf7305fa5babde68179f90ae691509739136ef2eff2c45e6402",
+          "missingSha256": []
+        },
+        "expected": {
+          "before": 32,
+          "after": 39,
+          "removedOrChanged": 0,
+          "beforeSha256": "459fedb0a44b0a3d94265646cae6f5d80798a7d8d2297cbdf7e6ec0c4235d1a0",
+          "missingSha256": []
+        },
+        "waits": {
+          "before": 35,
+          "after": 47,
+          "removedOrChanged": 0,
+          "beforeSha256": "5467b7a5c6d1a6442d9783c3e108fa61ccf85ab40e92f36735d81246abccbfa7",
+          "missingSha256": []
+        }
+      },
+      "changedUnparsedRelevantFragments": 0,
+      "beforeFileSha256": "8c56dc8dc8d2edf5a2974d6684832abecaee1dd40ac25bd4c73c91cbbeca94fc",
+      "afterFileSha256": "1510e1d3022f0eedbd1511b6408d30d1ad1b1c2db1b7ae8c1d42d2ed2b5502ad"
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-"""Strict client telemetry endpoint (plan O4.1; O4 gate schema tests)."""
+"""Strict client telemetry endpoint."""
 
 import random
 import time
@@ -14,7 +14,8 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
     InMemorySpanExporter,
 )
 
-from tests.type_contracts import HttpTestClient
+from tests.utils.broad_log import capture_broad_log
+from tests.utils.type_contracts import HttpTestClient
 
 
 @pytest.fixture
@@ -22,7 +23,7 @@ def enabled(
     client: HttpTestClient, monkeypatch: pytest.MonkeyPatch
 ) -> pytest.MonkeyPatch:
     monkeypatch.setenv("THERAPY_CLIENT_TELEMETRY", "1")
-    # Same-origin is mandatory (O4 audit F-03): the shared test client
+    # Same-origin is mandatory: the shared test client
     # presents its own origin so accept-path tests exercise the happy path.
     client.headers["Origin"] = "http://testserver"
     _set_client_tokens(60.0)
@@ -90,14 +91,316 @@ def test_valid_batch_accepted(
                     "packet_loss_ratio": 0.01,
                     "candidate_type": "relay",
                 },
-                {"name": "data_channel_state", "outcome": "connected",
-                 "duration_ms": 350},
+                {
+                    "name": "data_channel_state",
+                    "outcome": "connected",
+                    "duration_ms": 350,
+                },
                 {"name": "cache_fallback", "outcome": "fallback"},
             ]
         ),
     )
     assert response.status_code == 200
     assert response.json() == {"status": "accepted"}
+
+
+def test_audio_turn_liveness_outcomes_are_accepted_and_recorded(
+    client: HttpTestClient,
+    enabled: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All three ways a turn goes undelivered stay inside the finite manifest.
+
+    There are three, and this test knew about two of them for weeks: a turn can
+    time out, it can fail, or it can never have been recorded at all. The third
+    was undeclared everywhere — client set, schema, metrics manifest — so the
+    client rewrote it to "success" and the loss was counted as its opposite.
+    Enumerating them here is what would have caught that, so the enumeration is
+    the point rather than an incidental fixture.
+    """
+    from therapy.observability import telemetry
+
+    recorded: list[tuple[str, float, dict[str, str]]] = []
+
+    def _record_metric(
+        name: str, value: float, attrs: dict[str, str] | None = None
+    ) -> None:
+        recorded.append((name, value, attrs or {}))
+
+    monkeypatch.setattr(telemetry, "record_metric", _record_metric)
+    response = client.post(
+        "/api/telemetry/client",
+        json=_batch(
+            [
+                {"name": "audio_turn_undelivered", "outcome": "timeout"},
+                {"name": "audio_turn_undelivered", "outcome": "failed"},
+                {"name": "audio_turn_undelivered", "outcome": "not_recorded"},
+            ]
+        ),
+    )
+
+    assert response.status_code == 200
+    assert [
+        event for event in recorded if event[0] == "therapy_client_events_total"
+    ] == [
+        (
+            "therapy_client_events_total",
+            1,
+            {"name": "audio_turn_undelivered", "outcome": "timeout"},
+        ),
+        (
+            "therapy_client_events_total",
+            1,
+            {"name": "audio_turn_undelivered", "outcome": "failed"},
+        ),
+        (
+            "therapy_client_events_total",
+            1,
+            {"name": "audio_turn_undelivered", "outcome": "not_recorded"},
+        ),
+    ]
+
+
+def test_only_a_reply_that_was_heard_lands_in_the_client_ttfa_histogram(
+    client: HttpTestClient,
+    enabled: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wait that ran out is counted, but it is not a latency measurement.
+
+    This is the SLI the owner actually experiences — the server's own TTFA is
+    stamped before the last processors and the transport, so it is a lower
+    bound on it. Which makes the failure mode here specific and nasty: if a
+    turn that was never answered were recorded with the budget as its duration,
+    or worse, dropped from the counter as well, then the app getting *worse*
+    would make this histogram look *better*, because the slowest waits are
+    exactly the ones that time out. So the timeout is counted as an event and
+    contributes no observation.
+    """
+    from therapy.observability import telemetry
+
+    recorded: list[tuple[str, float, dict[str, str]]] = []
+
+    def _record_metric(
+        name: str, value: float, attrs: dict[str, str] | None = None
+    ) -> None:
+        recorded.append((name, value, attrs or {}))
+
+    monkeypatch.setattr(telemetry, "record_metric", _record_metric)
+    response = client.post(
+        "/api/telemetry/client",
+        json=_batch(
+            [
+                {"name": "client_ttfa", "outcome": "success", "duration_ms": 2500},
+                {"name": "client_ttfa", "outcome": "timeout"},
+            ]
+        ),
+    )
+
+    assert response.status_code == 200
+    assert [
+        (value, attrs)
+        for name, value, attrs in recorded
+        if name == "therapy_client_turn_ttfa_seconds"
+    ] == [(2.5, {})], "the wait that timed out must contribute no observation"
+    # Both still exist as events, so "how often is a reply never heard at all"
+    # remains answerable — it just is not answered by the latency histogram.
+    assert [
+        attrs
+        for name, _, attrs in recorded
+        if name == "therapy_client_events_total" and attrs["name"] == "client_ttfa"
+    ] == [
+        {"name": "client_ttfa", "outcome": "success"},
+        {"name": "client_ttfa", "outcome": "timeout"},
+    ]
+
+
+def test_transport_probe_labels_are_accepted_and_recorded(
+    client: HttpTestClient,
+    enabled: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A probe is exported as the layer that failed, not as four raw states.
+
+    The four states are still accepted and still validated against closed
+    sets — the test below this one holds that line — but they reach the metric
+    only as the one name that answers the question the counter is asked:
+    which layer stopped working. Here ICE and DTLS are up and SCTP never got
+    past `connecting`, so the data channel is stuck as a consequence of SCTP
+    rather than a cause of its own, and `sctp` is the only right answer.
+    """
+    from therapy.observability import telemetry
+
+    recorded: list[tuple[str, float, dict[str, str]]] = []
+
+    def _record_metric(
+        name: str, value: float, attrs: dict[str, str] | None = None
+    ) -> None:
+        recorded.append((name, value, attrs or {}))
+
+    monkeypatch.setattr(telemetry, "record_metric", _record_metric)
+    probe = {
+        "name": "transport_probe",
+        "outcome": "failed",
+        "ice_state": "connected",
+        "dtls_state": "connected",
+        "sctp_state": "connecting",
+        "data_channel_state": "connecting",
+        "local_candidate_type": "relay",
+        "relay_protocol": "tcp",
+    }
+    response = client.post(
+        "/api/telemetry/client",
+        json=_batch([probe]),
+    )
+
+    assert response.status_code == 200
+    assert (
+        "therapy_transport_probe_total",
+        1,
+        {
+            "outcome": "failed",
+            "failed_layer": "sctp",
+            "relay_protocol": "tcp",
+        },
+    ) in recorded
+
+
+@pytest.mark.parametrize(
+    ("states", "outcome", "expected_layer"),
+    [
+        # Everything up: there is no failed layer to name.
+        (("connected", "connected", "connected", "open"), "healthy", "none"),
+        # `completed` is ICE's other healthy terminal state, and a probe that
+        # reports it must not be read as a failure.
+        (("completed", "connected", "connected", "open"), "healthy", "none"),
+        # ICE never connected, so nothing above it could have. Reporting any
+        # of the three consequences would point at the wrong layer.
+        (("failed", "new", "connecting", "connecting"), "failed", "ice"),
+        (("connected", "failed", "connecting", "connecting"), "failed", "dtls"),
+        (("connected", "connected", "closed", "closed"), "failed", "sctp"),
+        # Only the top layer is down: everything under it carried the traffic
+        # and the channel itself is what never opened.
+        (
+            ("connected", "connected", "connected", "closing"),
+            "failed",
+            "data_channel",
+        ),
+        # `none` and `other` are not states. The browser substitutes them when
+        # the stat was absent and when it held something unrecognised, so
+        # neither says the layer failed and neither leaves the layers above it
+        # attributable. A DTLS reading of `none` is what a probe taken a moment
+        # after the offer sees on a connection that goes on to work perfectly.
+        (("connected", "none", "connecting", "connecting"), "failed", "unknown"),
+        (("other", "connected", "connected", "open"), "healthy", "unknown"),
+        (("connected", "connected", "none", "none"), "failed", "unknown"),
+        (("connected", "connected", "connected", "other"), "failed", "unknown"),
+        # A layer that really is down still wins over a sentinel above it: the
+        # walk stops at the first definite answer, and ICE failing explains
+        # every unreported layer that follows.
+        (("failed", "none", "none", "none"), "failed", "ice"),
+    ],
+)
+def test_a_probe_is_named_for_the_lowest_layer_that_is_not_working(
+    client: HttpTestClient,
+    enabled: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch,
+    states: tuple[str, str, str, str],
+    expected_layer: str,
+    outcome: str,
+) -> None:
+    """The reported layer is the cause, never one of its consequences.
+
+    A connection is built bottom-up — ICE, then DTLS, then SCTP, then the data
+    channel — so when a lower layer is down every layer above it is down too,
+    and a counter that named any of those would send whoever reads it to a
+    layer that was working fine. Only the lowest broken one is a finding.
+
+    And when the lowest layer's state was never really reported, the answer is
+    `unknown` rather than a guess: an unproven layer cannot be cleared, so
+    nothing above it can be blamed either.
+    """
+    from therapy.observability import telemetry
+
+    recorded: list[tuple[str, float, dict[str, str]]] = []
+
+    def _record_metric(
+        name: str, value: float, attrs: dict[str, str] | None = None
+    ) -> None:
+        recorded.append((name, value, attrs or {}))
+
+    monkeypatch.setattr(telemetry, "record_metric", _record_metric)
+    ice, dtls, sctp, channel = states
+    response = client.post(
+        "/api/telemetry/client",
+        json=_batch(
+            [
+                {
+                    "name": "transport_probe",
+                    "outcome": outcome,
+                    "ice_state": ice,
+                    "dtls_state": dtls,
+                    "sctp_state": sctp,
+                    "data_channel_state": channel,
+                    "local_candidate_type": "relay",
+                    "relay_protocol": "udp",
+                }
+            ]
+        ),
+    )
+
+    assert response.status_code == 200
+    probes = [
+        attrs for name, _, attrs in recorded if name == "therapy_transport_probe_total"
+    ]
+    assert probes == [
+        {
+            "outcome": outcome,
+            "failed_layer": expected_layer,
+            "relay_protocol": "udp",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("outcome", "blocked by 203.0.113.1"),
+        ("outcome", "success"),
+        ("ice_state", "future-ice"),
+        ("dtls_state", "future-dtls"),
+        ("sctp_state", "future-sctp"),
+        ("data_channel_state", "future-channel"),
+        ("local_candidate_type", "relay:203.0.113.1:49170"),
+        ("relay_protocol", "quic"),
+        ("relay_protocol", None),
+    ],
+)
+def test_transport_probe_rejects_out_of_manifest_labels(
+    client: HttpTestClient,
+    enabled: pytest.MonkeyPatch,
+    field: str,
+    value: str | None,
+) -> None:
+    """No transport value outside the finite manifest crosses the endpoint."""
+    probe: dict[str, object] = {
+        "name": "transport_probe",
+        "outcome": "healthy",
+        "ice_state": "connected",
+        "dtls_state": "connected",
+        "sctp_state": "connected",
+        "data_channel_state": "open",
+        "local_candidate_type": "relay",
+        "relay_protocol": "udp",
+    }
+    probe[field] = value
+
+    response = client.post(
+        "/api/telemetry/client",
+        json=_batch([probe]),
+    )
+
+    assert response.status_code == 422
 
 
 def test_valid_and_malformed_traceparents_control_owned_broad_span(
@@ -166,6 +469,8 @@ def test_offer_fastapi_instrumentation_extracts_traceparent(
     monkeypatch: pytest.MonkeyPatch,
     otel_spans: tuple[TracerProvider, InMemorySpanExporter],
 ) -> None:
+    # The warming gate releases asynchronously after the voice-stack import;
+    # this test drives a bare app without the lifespan that flips it (m37 race).
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
@@ -173,15 +478,24 @@ def test_offer_fastapi_instrumentation_extracts_traceparent(
 
     from therapy.server import app as app_mod
     from therapy.voice.contracts import (
+        OfferOrderingToken,
         SessionTarget,
         WebRTCAnswer,
         WebRTCOffer,
     )
 
+    # The warming gate releases asynchronously after the voice-stack import;
+    # this test drives a bare app without the lifespan that flips it (m37 race).
+    monkeypatch.setattr(app_mod, "_prewarm_done", True)
+
     class FakeGateway:
         async def negotiate(
-            self, offer: WebRTCOffer, target: SessionTarget
+            self,
+            offer: WebRTCOffer,
+            target: SessionTarget,
+            ordering: OfferOrderingToken | None = None,
         ) -> WebRTCAnswer:
+            del ordering
             return WebRTCAnswer(sdp="answer-sdp", type="answer", pc_id="peer-1")
 
     provider, exporter = otel_spans
@@ -247,6 +561,7 @@ def test_offer_fastapi_instrumentation_extracts_traceparent(
         {"name": "webrtc_sample", "rtt_ms": 999_999_999},  # out of range
         {"name": "webrtc_sample", "candidate_type": "prflx-with-ip"},  # unlisted
         {"name": "disconnect", "outcome": "because my mic broke"},  # free text
+        {"name": "shell_fetch", "outcome": "healthy"},  # probe-only outcome
         {"name": "webrtc_sample", "packet_loss_ratio": 1.5},
     ],
 )
@@ -262,16 +577,11 @@ def test_free_text_identifiers_and_ranges_rejected(
 def test_batch_bounds(client: HttpTestClient, enabled: pytest.MonkeyPatch) -> None:
     too_many = [{"name": "shell_fetch"}] * 21
     assert (
-        client.post("/api/telemetry/client", json=_batch(too_many)).status_code
-        == 422
+        client.post("/api/telemetry/client", json=_batch(too_many)).status_code == 422
     )
-    assert (
-        client.post("/api/telemetry/client", json=_batch([])).status_code == 422
-    )
+    assert client.post("/api/telemetry/client", json=_batch([])).status_code == 422
     wrong_version = {"schema_version": 2, "events": [{"name": "shell_fetch"}]}
-    assert (
-        client.post("/api/telemetry/client", json=wrong_version).status_code == 422
-    )
+    assert client.post("/api/telemetry/client", json=wrong_version).status_code == 422
 
 
 def test_oversize_body_rejected(
@@ -302,7 +612,7 @@ def test_cross_origin_rejected(
 @pytest.mark.parametrize(
     "headers",
     [
-        {},  # Origin is required, not optional (O4 audit probe)
+        {},  # Origin is required, not optional
         {"Origin": "null"},  # opaque origin
         {"Origin": "::::"},  # malformed origin
         {"Origin": "https://testserver"},  # same netloc, wrong scheme
@@ -392,41 +702,46 @@ def test_malformed_content_length_is_controlled_client_error(
 def test_rejections_emit_fixed_schema_event_without_payload_values(
     client: HttpTestClient, enabled: pytest.MonkeyPatch
 ) -> None:
-    import io
     import json
-    import logging
 
-    from therapy.observability.logging import BroadJsonFormatter
-
-    stream = io.StringIO()
-    handler = logging.StreamHandler(stream)
-    handler.setFormatter(
-        BroadJsonFormatter(service_version="0.1.0", environment="test")
-    )
-    logger = logging.getLogger("therapy.broad")
-    previous_handlers = logger.handlers
-    logger.handlers = [handler]
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-    try:
+    with capture_broad_log() as stream:
         marker = "sk-secret-payload-value"
         response = client.post(
             "/api/telemetry/client",
             json=_batch([{"name": "webrtc_sample", "url": marker}]),
         )
-    finally:
-        logger.handlers = previous_handlers
     assert response.status_code == 422
     assert response.json() == {"detail": "invalid telemetry batch"}
     lines = stream.getvalue().splitlines()
     from therapy.observability.interactions import require_json_object
 
-    events = [
-        require_json_object(json.loads(line), "test.log.event") for line in lines
-    ]
+    events = [require_json_object(json.loads(line), "test.log.event") for line in lines]
     rejected = [e for e in events if e["event.name"] == "client_telemetry_rejected"]
     assert [e["outcome"] for e in rejected] == ["schema_error"]
     assert marker not in stream.getvalue()
+
+
+def test_oversize_streamed_telemetry_logs_one_bounded_rejection(
+    client: HttpTestClient, enabled: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from therapy.observability.interactions import require_json_object
+
+    with capture_broad_log() as stream:
+        response = client.post(
+            "/api/telemetry/client",
+            content=iter((b"x" * (16 * 1024), b"x")),
+            headers={"Content-Type": "application/json"},
+        )
+
+    assert response.status_code == 413
+    assert response.json() == {"detail": "telemetry batch too large"}
+    events = [require_json_object(json.loads(line), "test.log.event")
+              for line in stream.getvalue().splitlines()]
+    rejected = [event["outcome"] for event in events
+                if event["event.name"] == "client_telemetry_rejected"]
+    assert rejected == ["too_large"]
 
 
 def test_all_accepted_webrtc_fields_feed_metrics(
@@ -434,7 +749,7 @@ def test_all_accepted_webrtc_fields_feed_metrics(
     enabled: pytest.MonkeyPatch,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """O4 audit F-06: accepted diagnostics must never be silently discarded."""
+    """Accepted diagnostics must never be silently discarded."""
     from therapy.observability import telemetry
 
     recorded: list[tuple[str, float, dict[str, str]]] = []
@@ -481,9 +796,7 @@ def test_rate_limit_is_process_wide_not_ip_keyed(
     client: HttpTestClient, enabled: pytest.MonkeyPatch
 ) -> None:
     _set_client_tokens(1.0)
-    ok = client.post(
-        "/api/telemetry/client", json=_batch([{"name": "shell_fetch"}])
-    )
+    ok = client.post("/api/telemetry/client", json=_batch([{"name": "shell_fetch"}]))
     assert ok.status_code == 200
     limited = client.post(
         "/api/telemetry/client", json=_batch([{"name": "shell_fetch"}])
@@ -498,14 +811,22 @@ def test_fuzz_random_payloads_never_pass_schema(
     422, never accepted or a 500."""
     rng = random.Random(20260716)
     fragments = [
-        "session-1234", "https://x.test/?q=1", "v=0\\no=- 46117", "sk-abc",
-        {"nested": {"deep": True}}, ["a", 1], 1e308, -5, "shell_fetch",
+        "session-1234",
+        "https://x.test/?q=1",
+        "v=0\\no=- 46117",
+        "sk-abc",
+        {"nested": {"deep": True}},
+        ["a", 1],
+        1e308,
+        -5,
+        "shell_fetch",
     ]
     for _ in range(100):
         _set_client_tokens(60.0)  # isolate schema behavior
         event = {
-            rng.choice(["name", "outcome", "rtt_ms", "extra", "url", "id"]):
-                rng.choice(fragments)
+            rng.choice(["name", "outcome", "rtt_ms", "extra", "url", "id"]): rng.choice(
+                fragments
+            )
             for _ in range(rng.randint(1, 4))
         }
         response = client.post("/api/telemetry/client", json=_batch([event]))
@@ -514,3 +835,84 @@ def test_fuzz_random_payloads_never_pass_schema(
             # only possible when the random draw formed a fully valid event
             assert event.get("name") == "shell_fetch"
             assert set(event) <= {"name", "outcome", "rtt_ms"}
+
+
+def test_capture_backend_telemetry_carries_bounded_rates_and_fallback_reason(
+    client: HttpTestClient, enabled: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    event = {
+        "name": "audio_capture_backend",
+        "outcome": "fallback",
+        "capture_producer": "native-marked",
+        "capture_reason": "attach_failed",
+        "track_rate_hz": 48_000,
+        "context_rate_hz": 16_000,
+        "capture_ua_ch": "missing",
+    }
+    with capture_broad_log() as stream:
+        response = client.post("/api/telemetry/client", json=_batch([event]))
+    assert response.status_code == 200
+    logged = [
+        record
+        for line in stream.getvalue().splitlines()
+        if (record := json.loads(line))["event.name"] == "client_audio_capture_backend"
+    ]
+    assert len(logged) == 1
+    assert {key: logged[0][key] for key in event if key != "name"} == {
+        key: value for key, value in event.items() if key != "name"
+    }
+    for bad in [
+        {"track_rate_hz": 192_001},
+        {"context_rate_hz": 16_000.5},
+        {"capture_reason": "arbitrary error text"},
+        {"capture_producer": "other"},
+        {"capture_ua_ch": "arbitrary brand"},
+        {"pcm": [1, 2]},
+    ]:
+        assert (
+            client.post(
+                "/api/telemetry/client", json=_batch([{**event, **bad}])
+            ).status_code
+            == 422
+        ), bad
+
+
+def test_client_fallback_dropout_observation_counts_each_packet(
+    client: HttpTestClient, enabled: pytest.MonkeyPatch
+) -> None:
+    from therapy.observability import telemetry
+
+    recorded: list[tuple[str, float]] = []
+
+    def _record_metric(
+        name: str, value: float, attrs: dict[str, str] | None = None
+    ) -> None:
+        recorded.append((name, value))
+
+    enabled.setattr(telemetry, "record_metric", _record_metric)
+    event = {"name": "audio_capture_dropout", "outcome": "success", "dropout_count": 2}
+    response = client.post("/api/telemetry/client", json=_batch([event]))
+    assert response.status_code == 200, response.text
+    metric = "therapy_client_capture_dropout_packets_total"
+    assert [value for name, value in recorded if name == metric] == [2]
+
+    for invalid in (
+        {"dropout_count": 0},
+        {"dropout_count": 10_001},
+        {"dropout_count": True},
+        {"dropout_count": 1.5},
+        {"dropout_count": "2"},
+        {"dropout_count": None},
+        {"name": "audio_capture_backend"},
+        {"outcome": "failed"},
+        {"pcm": [1, 2]},
+    ):
+        assert (
+            client.post(
+                "/api/telemetry/client", json=_batch([{**event, **invalid}])
+            ).status_code
+            == 422
+        ), invalid
+    assert [value for name, value in recorded if name == metric] == [2]

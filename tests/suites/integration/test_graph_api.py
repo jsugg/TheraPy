@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 
-from tests.type_contracts import HttpTestClient
+from tests.utils.broad_log import capture_broad_log
+from tests.utils.type_contracts import HttpTestClient
 from therapy.knowledge.embeddings import EmbeddingMetadata
 from therapy.knowledge.research import IngestResult, ResearchKB
 from therapy.knowledge.research_ingest import OCRBackend, OCRBlock
@@ -28,7 +29,10 @@ class APIEmbedder:
     def _vector(text: str) -> np.ndarray:
         folded = text.casefold()
         vector = np.asarray(
-            [float(any(word in folded for word in ("task", "start", "initiation"))), 0.1],
+            [
+                float(any(word in folded for word in ("task", "start", "initiation"))),
+                0.1,
+            ],
             dtype=np.float32,
         )
         return vector / np.linalg.norm(vector)
@@ -139,13 +143,19 @@ def test_observation_confirmation_conflicts_but_proposal_can_confirm_edit_and_de
     assert confirmed.status_code == 200
     assert confirmed.json()["node"]["status"] == "confirmed"
     queue = client.get("/api/graph/pending").json()["pending_insights"]
-    assert next(item for item in queue if item["claim_id"] == node_id)["state"] == "confirmed"
+    assert (
+        next(item for item in queue if item["claim_id"] == node_id)["state"]
+        == "confirmed"
+    )
     edited = client.patch(
         f"/api/graph/nodes/{node_id}", json={"statement": "Runs on Wednesdays."}
     ).json()
     assert edited["node"]["statement"] == "Runs on Wednesdays."
     assert edited["node"]["user_edited"] is True
-    assert client.patch(f"/api/graph/nodes/{node_id}", json={"extra": 1}).status_code == 422
+    assert (
+        client.patch(f"/api/graph/nodes/{node_id}", json={"extra": 1}).status_code
+        == 422
+    )
 
     detail = client.get(f"/api/graph/nodes/{node_id}").json()
     assert len(detail["evidence"]) == 5
@@ -162,7 +172,10 @@ def test_edge_has_equal_edit_confirm_reject_delete_and_audit_api(
     confirmed = client.post(f"/api/graph/edges/{edge_id}/confirm").json()
     assert confirmed["edge"]["status"] == "confirmed"
     queue = client.get("/api/graph/pending").json()["pending_insights"]
-    assert next(item for item in queue if item["claim_id"] == edge_id)["state"] == "confirmed"
+    assert (
+        next(item for item in queue if item["claim_id"] == edge_id)["state"]
+        == "confirmed"
+    )
     edited = client.patch(
         f"/api/graph/edges/{edge_id}",
         json={"statement": "Long late meetings reliably drain energy."},
@@ -196,14 +209,18 @@ def test_pending_insight_queue_resolves_exact_selected_claim(
     assert history[-1]["event_type"] == "confirmed"
 
     edited_id = _proposed_node(model, "Starts planning with a visible first step.")
-    assert client.patch(
-        f"/api/graph/nodes/{edited_id}",
-        json={"statement": "Starts planning from one visible step."},
-    ).status_code == 200
+    assert (
+        client.patch(
+            f"/api/graph/nodes/{edited_id}",
+            json={"statement": "Starts planning from one visible step."},
+        ).status_code
+        == 200
+    )
     edited_queue = client.get("/api/graph/pending").json()["pending_insights"]
-    assert next(item for item in edited_queue if item["claim_id"] == edited_id)[
-        "state"
-    ] == "dismissed"
+    assert (
+        next(item for item in edited_queue if item["claim_id"] == edited_id)["state"]
+        == "dismissed"
+    )
 
 
 def test_boundaries_are_strictly_validated_and_removable(
@@ -213,9 +230,12 @@ def test_boundaries_are_strictly_validated_and_removable(
         "/api/graph/boundaries", json={"kind": "never_store", "value": "salary"}
     )
     assert added.status_code == 200
-    assert client.post(
-        "/api/graph/boundaries", json={"kind": "made_up", "value": "x"}
-    ).status_code == 422
+    assert (
+        client.post(
+            "/api/graph/boundaries", json={"kind": "made_up", "value": "x"}
+        ).status_code
+        == 422
+    )
     removed = client.request(
         "DELETE",
         "/api/graph/boundaries",
@@ -234,7 +254,13 @@ def test_research_upload_query_preview_reindex_and_delete(
     monkeypatch.setattr(app_module, "_research", lambda: kb)
     uploaded = client.post(
         "/api/research/ingest",
-        files={"file": ("guide.md", b"# Starting\n\nA visible step supports task initiation.", "text/markdown")},
+        files={
+            "file": (
+                "guide.md",
+                b"# Starting\n\nA visible step supports task initiation.",
+                "text/markdown",
+            )
+        },
         data={"source_title": "Starting guide", "source_ref": "Brown 2026"},
     )
     assert uploaded.status_code == 200
@@ -246,7 +272,9 @@ def test_research_upload_query_preview_reindex_and_delete(
     detail = client.get(f"/api/research/{document_id}").json()["document"]
     assert detail["blocks"][0]["heading"] == "Starting"
     assert client.post(f"/api/research/{document_id}/reindex").status_code == 200
-    assert client.delete(f"/api/research/{document_id}").json() == {"deleted": document_id}
+    assert client.delete(f"/api/research/{document_id}").json() == {
+        "deleted": document_id
+    }
 
 
 def test_research_api_accepts_full_source_matrix_with_ocr_review_and_citations(
@@ -265,7 +293,12 @@ def test_research_api_accepts_full_source_matrix_with_ocr_review_and_citations(
     pdf_payload = pdf.tobytes()
     pdf.close()
     sources = (
-        ("notes.txt", b"A visible first step supports task initiation.", "text/plain", "text"),
+        (
+            "notes.txt",
+            b"A visible first step supports task initiation.",
+            "text/plain",
+            "text",
+        ),
         (
             "guide.md",
             b"# Starting tasks\n\nA visible first step supports task initiation.",
@@ -309,7 +342,9 @@ def test_research_api_accepts_full_source_matrix_with_ocr_review_and_citations(
     image_document = client.get(f"/api/research/{document_ids[-1]}").json()["document"]
     assert image_document["status"] == "review_required"
     assert image_document["ocr_metadata"]["engine"] == "api-local"
-    review_block = next(block for block in image_document["blocks"] if block["needs_review"])
+    review_block = next(
+        block for block in image_document["blocks"] if block["needs_review"]
+    )
     corrected = client.patch(
         f"/api/research/{document_ids[-1]}/blocks/{review_block['anchor']}",
         json={"text": "A planning checklist supports task initiation."},
@@ -357,35 +392,25 @@ def test_crisis_resources_config_endpoint(
 def test_owner_audit_emits_terminal_bounded_outcomes(
     client: HttpTestClient,
 ) -> None:
-    """O3 audit: rejected destructive calls must never be audited as success."""
-    import io
+    """Rejected destructive calls must never be audited as success."""
     import json
-    import logging
 
-    from therapy.observability.logging import BroadJsonFormatter
-
-    stream = io.StringIO()
-    handler = logging.StreamHandler(stream)
-    handler.setFormatter(
-        BroadJsonFormatter(service_version="0.1.0", environment="test")
-    )
-    logger = logging.getLogger("therapy.broad")
-    previous_handlers = logger.handlers
-    logger.handlers = [handler]
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-    try:
+    with capture_broad_log() as stream:
         assert client.delete("/api/graph/nodes/999999").status_code == 404
-        assert client.post(
-            "/api/graph/boundaries", json={"kind": "never_store", "value": "probe"}
-        ).status_code == 200
-        assert client.request(
-            "DELETE",
-            "/api/graph/boundaries",
-            json={"kind": "never_store", "value": "probe"},
-        ).status_code == 200
-    finally:
-        logger.handlers = previous_handlers
+        assert (
+            client.post(
+                "/api/graph/boundaries", json={"kind": "never_store", "value": "probe"}
+            ).status_code
+            == 200
+        )
+        assert (
+            client.request(
+                "DELETE",
+                "/api/graph/boundaries",
+                json={"kind": "never_store", "value": "probe"},
+            ).status_code
+            == 200
+        )
 
     audits = [
         event

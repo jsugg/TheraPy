@@ -1,9 +1,9 @@
 """Single reproducible hash over the committed observability fixture corpus.
 
-The O0.3 backend spike must run *identical* fixtures through every candidate
-(plan O0.3); this digest is the identity recorded in the decision record.
+The backend spike must run *identical* fixtures through every candidate
+This digest is the identity recorded in the decision record.
 
-Usage: .venv/bin/python scripts/observability/fixture_hash.py
+Usage: uv run --locked python scripts/observability/fixture_hash.py
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from pathlib import Path
 REPO_ROOT = next(
     p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").exists()
 )
-FIXTURE_ROOT = REPO_ROOT / "tests/fixtures/observability"
+FIXTURE_ROOT = REPO_ROOT / "tests/data/observability"
 
 
 def fixture_hash(root: Path = FIXTURE_ROOT) -> str:
@@ -32,7 +32,14 @@ def fixture_hash(root: Path = FIXTURE_ROOT) -> str:
 
 
 def main() -> int:
-    print(json.dumps({"fixture_root": str(FIXTURE_ROOT.relative_to(REPO_ROOT)), "sha256": fixture_hash()}))
+    print(
+        json.dumps(
+            {
+                "fixture_root": str(FIXTURE_ROOT.relative_to(REPO_ROOT)),
+                "sha256": fixture_hash(),
+            }
+        )
+    )
     return 0
 
 

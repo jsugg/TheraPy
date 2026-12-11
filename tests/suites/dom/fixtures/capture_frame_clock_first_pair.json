@@ -1,0 +1,149 @@
+{
+  "test": "tests/suites/dom/test_capture_v62_timed_render_stop.py::test_natural_worklet_hides_reach_their_rendered_tail[repeat-5-18]",
+  "unexpected": [
+    {
+      "type": "microphone-delivery",
+      "id": null,
+      "epoch": "76d7bc44-994a-4df6-be53-225649c5b873",
+      "sourceEpoch": "e455e3dd-b86c-442d-872a-abc07aa19279",
+      "markId": "76d7bc44-994a-4df6-be53-225649c5b873:mark:18",
+      "rate": 16000,
+      "blockFrames": 128,
+      "observationPeriodMs": 8,
+      "mappingValid": false,
+      "frameLow": 1920,
+      "lowerKnown": true,
+      "mappingPending": false,
+      "reason": "frame-pair-inconsistent",
+      "waitMs": 9.100000143051147,
+      "postedMs": 697.5999999046326,
+      "replyMs": 706.7000000476837
+    }
+  ],
+  "raw": [
+    {
+      "stage": "map",
+      "epoch": "76d7bc44-994a-4df6-be53-225649c5b873",
+      "eventMs": 694.60009765625,
+      "receipt": {
+        "markId": "76d7bc44-994a-4df6-be53-225649c5b873:mark:18",
+        "sourceEpoch": "e455e3dd-b86c-442d-872a-abc07aa19279",
+        "frame": 1664,
+        "arrivedMs": 706.7000000476837
+      },
+      "invalid": false,
+      "sequence": 19,
+      "observations": [
+        {
+          "beforeMs": 552.7000000476837,
+          "afterMs": 552.7000000476837,
+          "frame": 0,
+          "sequence": 1
+        },
+        {
+          "beforeMs": 563.7000000476837,
+          "afterMs": 563.7000000476837,
+          "frame": 0,
+          "sequence": 2
+        },
+        {
+          "beforeMs": 571.0999999046326,
+          "afterMs": 571.2000000476837,
+          "frame": 384,
+          "sequence": 3
+        },
+        {
+          "beforeMs": 578.2000000476837,
+          "afterMs": 578.2000000476837,
+          "frame": 512,
+          "sequence": 4
+        },
+        {
+          "beforeMs": 585.2999999523163,
+          "afterMs": 585.2999999523163,
+          "frame": 512,
+          "sequence": 5
+        },
+        {
+          "beforeMs": 593.5999999046326,
+          "afterMs": 593.5999999046326,
+          "frame": 640,
+          "sequence": 6
+        },
+        {
+          "beforeMs": 601.5,
+          "afterMs": 601.5,
+          "frame": 896,
+          "sequence": 7
+        },
+        {
+          "beforeMs": 608.9000000953674,
+          "afterMs": 609,
+          "frame": 1024,
+          "sequence": 8
+        },
+        {
+          "beforeMs": 617.0999999046326,
+          "afterMs": 617.0999999046326,
+          "frame": 1152,
+          "sequence": 9
+        },
+        {
+          "beforeMs": 632.4000000953674,
+          "afterMs": 632.4000000953674,
+          "frame": 1280,
+          "sequence": 10
+        },
+        {
+          "beforeMs": 640.5,
+          "afterMs": 640.5,
+          "frame": 1536,
+          "sequence": 11
+        },
+        {
+          "beforeMs": 654.7999999523163,
+          "afterMs": 654.7999999523163,
+          "frame": 1664,
+          "sequence": 12
+        },
+        {
+          "beforeMs": 664.2999999523163,
+          "afterMs": 664.2999999523163,
+          "frame": 1792,
+          "sequence": 13
+        },
+        {
+          "beforeMs": 665.0999999046326,
+          "afterMs": 665.0999999046326,
+          "frame": 1792,
+          "sequence": 14
+        },
+        {
+          "beforeMs": 673,
+          "afterMs": 673,
+          "frame": 1920,
+          "sequence": 15
+        },
+        {
+          "beforeMs": 681.2000000476837,
+          "afterMs": 681.2000000476837,
+          "frame": 1920,
+          "sequence": 16
+        },
+        {
+          "beforeMs": 696.7000000476837,
+          "afterMs": 696.7000000476837,
+          "frame": 1920,
+          "sequence": 17
+        },
+        {
+          "beforeMs": 703.5,
+          "afterMs": 703.5,
+          "frame": 2432,
+          "sequence": 19
+        }
+      ],
+      "blocks": []
+    }
+  ]
+}

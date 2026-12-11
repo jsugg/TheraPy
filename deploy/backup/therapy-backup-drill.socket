@@ -3,7 +3,7 @@ Description=Owner terminal connection for TheraPy restore drill
 
 [Socket]
 ListenStream=/run/therapy-backup-drill.socket
-SocketUser=juan
+SocketUser=OWNER_USER
 SocketMode=0600
 Accept=yes
 MaxConnections=1

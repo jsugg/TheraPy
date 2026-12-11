@@ -1,4 +1,4 @@
-"""Emitted Pipecat telemetry vs. the audited routing sets (audit F-08).
+"""Emitted Pipecat telemetry vs. the audited routing sets.
 
 Runs a REAL PipelineWorker with `enable_tracing`/`enable_turn_tracking` against
 the deterministic LLM boundary and snapshots the spans Pipecat actually
@@ -14,49 +14,40 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-
-pytest.importorskip("pipecat")
-
-from opentelemetry import trace as trace_api  # noqa: E402
-from opentelemetry.sdk.trace import (  # noqa: E402
-    ReadableSpan,
-    TracerProvider,
-)
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor  # noqa: E402
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E402
-    InMemorySpanExporter,
-)
-from pipecat.frames.frames import EndFrame, LLMContextFrame, LLMRunFrame  # noqa: E402
-from pipecat.pipeline.pipeline import Pipeline  # noqa: E402
-from pipecat.pipeline.runner import WorkerRunner  # noqa: E402
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker  # noqa: E402
-from pipecat.processors.aggregators.llm_context import LLMContext  # noqa: E402
-from pipecat.processors.aggregators.llm_response_universal import (  # noqa: E402
+from opentelemetry.sdk.trace import ReadableSpan
+from pipecat.frames.frames import EndFrame, LLMContextFrame, LLMRunFrame
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.runner import WorkerRunner
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
 )
 
-from therapy.integrations.pipecat.pipeline import DeterministicTestLLM  # noqa: E402
-from therapy.observability.interactions import require_json_object  # noqa: E402
-from therapy.observability.model import TelemetryPlane  # noqa: E402
-from therapy.observability.routing import (  # noqa: E402
+from tests.utils import otel
+from therapy.integrations.pipecat.pipeline import DeterministicTestLLM
+from therapy.observability.interactions import require_json_object
+from therapy.observability.model import TelemetryPlane
+from therapy.observability.routing import (
     CONTENT_ATTRIBUTE_KEYS,
     classify_scope,
 )
 
 SNAPSHOT = (
     Path(__file__).resolve().parents[2]
-    / "fixtures/observability/pipecat/snapshot-1.5.0.json"
+    / "data/observability/pipecat/snapshot-1.5.0.json"
 )
 
 
 @pytest.fixture(scope="module")
 def emitted_spans() -> tuple[ReadableSpan, ...]:
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    # Pipecat's is_tracing_available() checks the GLOBAL provider; install
-    # ours exactly the way the owned bootstrap would.
-    trace_api.set_tracer_provider(provider)
+    # Pipecat's is_tracing_available() checks the GLOBAL provider, and that
+    # global is write-once per process. Installing one here raced the telemetry
+    # bootstrap test for it: the loser's exporter silently collected nothing,
+    # so whichever ran second failed. Read from the one shared provider instead
+    # (tests/otel.py owns it).
+    exporter = otel.exporter()
+    exporter.clear()
 
     async def run() -> None:
         llm = DeterministicTestLLM()
@@ -124,6 +115,11 @@ def test_emitted_content_attribute_keys_are_denylisted(
         raw_keys = cast(list[object], keys_value)
         assert all(isinstance(key, str) for key in raw_keys)
         known_keys.update(cast(list[str], raw_keys))
+
+    # Non-emptiness FIRST: "nothing observed is forbidden" is trivially true
+    # over an empty set, so without this the gate can pass by collecting no
+    # spans at all rather than by the code being clean.
+    assert emitted_spans, "tracing was enabled but nothing was emitted"
 
     observed_content: set[str] = set()
     for span in emitted_spans:

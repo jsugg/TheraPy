@@ -32,7 +32,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libatomic1 libgl1 libglib2.0-0t64 libxcb1 \
-            tesseract-ocr tesseract-ocr-eng tesseract-ocr-spa tesseract-ocr-por
+            tesseract-ocr tesseract-ocr-eng tesseract-ocr-spa tesseract-ocr-por age ffmpeg
 
       - name: Sync locked dependencies
         run: uv sync --locked
@@ -49,4 +49,6 @@ jobs:
       - name: Unit and integration coverage
         env:
           THERAPY_DATA_DIR: ${{ runner.temp }}/therapy-data
-        run: make coverage RUN='uv run --locked' ARGS=-rs
+          # A fresh runner downloads the pinned model weights during the run.
+          THERAPY_TESTS_ALLOW_NETWORK: "1"
+        run: make coverage RUN='uv run --locked' ARGS='tests/suites/unit tests/suites/integration -rs'

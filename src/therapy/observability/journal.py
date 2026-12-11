@@ -1,4 +1,4 @@
-"""Dedicated SQLite interaction journal (plan §5.3).
+"""Dedicated SQLite interaction journal.
 
 Source of truth for every LLM attempt. Design points:
 
@@ -24,14 +24,19 @@ import json
 import os
 import sqlite3
 import stat
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import wraps
 from pathlib import Path
 from types import TracebackType
-from typing import TypedDict
+from typing import Concatenate, TypedDict
 
+from therapy.accounts.scope import auth_required
+from therapy.control_format import check_compatibility
+from therapy.observability import clock
 from therapy.observability.interactions import (
     InteractionRecord,
     JsonValue,
@@ -122,7 +127,8 @@ def _row_optional_bytes(row: sqlite3.Row, key: str) -> bytes | None:
         raise JournalError(f"journal column {key!r} is not nullable bytes")
     return value
 
-#: v2 (2026-07-16): `canonical_record_json` persists the COMPLETE §5.2
+
+#: v2 (2026-07-16): `canonical_record_json` persists the COMPLETE
 #: pre-dispatch envelope so exact reconstruction never depends on scattered
 #: columns; the row checksum covers it plus the terminal.
 
@@ -147,7 +153,8 @@ CREATE TABLE IF NOT EXISTS interactions(
   checksum TEXT NOT NULL,
   next_sequence INTEGER NOT NULL,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  incarnation TEXT NULL
 );
 
 CREATE TABLE IF NOT EXISTS interaction_events(
@@ -182,12 +189,19 @@ CREATE INDEX IF NOT EXISTS idx_interactions_status
 """
 
 
+_ERASE_CHECKPOINT_TRIES = 3
+
+
 class JournalError(RuntimeError):
     """Journal unavailable or corrupt; capture policy decides what happens."""
 
 
 class JournalConflict(JournalError):
-    """A conflicting duplicate write — visible by design (§5.3)."""
+    """A conflicting duplicate write — visible by design."""
+
+
+class JournalPartialErase(JournalError):
+    """Rows are gone, but earlier copies of their bytes may still be on disk."""
 
 
 def _utcnow() -> str:
@@ -196,7 +210,7 @@ def _utcnow() -> str:
 
 @dataclass(frozen=True, slots=True)
 class JournalHealth:
-    """Content-free capture-health snapshot (plan O1.2 item 3)."""
+    """Content-free capture-health snapshot."""
 
     total_records: int
     nonterminal_records: int
@@ -208,17 +222,42 @@ class JournalHealth:
     db_bytes: int
 
 
+def _serialized[**P, R](
+    method: Callable[Concatenate[JournalStore, P], R],
+) -> Callable[Concatenate[JournalStore, P], R]:
+    """Run a store method while it alone uses the shared connection."""
+
+    @wraps(method)
+    def locked(store: JournalStore, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        with store._lock:  # pyright: ignore[reportPrivateUsage]
+            return method(store, *args, **kwargs)
+
+    return locked
+
+
 class JournalStore:
     """Synchronous core; always driven by the single async writer or tests."""
 
-    def __init__(self, path: Path, *, busy_timeout_ms: int = 5000) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        busy_timeout_ms: int = 5000,
+        incarnation: str | None = None,
+    ) -> None:
         path = confined_sqlite_path(path)
+        check_compatibility()
+        check_compatibility(path.parent)
         self.path = path
         self._busy_timeout_ms = busy_timeout_ms
+        #: The worker these attempts are a process's, for main to close at T14.
+        self._incarnation = incarnation
         self._last_checkpoint_at: str | None = None
         path.parent.mkdir(parents=True, exist_ok=True)
         self._restrict_permissions(path.parent, directory=True)
-        # check_same_thread=False: one async writer serializes thread-pool access.
+        # The writer, the maintenance loop and the exporter each reach this one
+        # connection from their own worker threads; every method holds the lock.
+        self._lock = threading.RLock()
         self._conn = sqlite3.connect(
             path,
             isolation_level=None,
@@ -250,6 +289,23 @@ class JournalStore:
         # short-transaction helper (the connection is in autocommit mode).
         self._conn.executescript(_DDL)
         with self._tx():
+            columns = {
+                r[1]
+                for r in self._conn.execute(
+                    "PRAGMA table_info(interactions)"
+                ).fetchall()
+            }
+            # Which worker wrote an attempt, so main can close a dead incarnation's.
+            # NULL is main's own, and every earlier row. Nothing reads it to decode.
+            if "incarnation" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE interactions ADD COLUMN incarnation TEXT NULL"
+                )
+            # The invited account whose words a row holds; NULL is the owner's.
+            # Added only with accounts on: off, the journal stays as it was.
+            self._has_account_column = "account_id" in columns
+            if auth_required():
+                self._add_account_column()
             row = self._conn.execute(
                 "SELECT value FROM journal_metadata WHERE key='schema_version'"
             ).fetchone()
@@ -262,21 +318,14 @@ class JournalStore:
             stored = int(row["value"])
             if stored > JOURNAL_SCHEMA_VERSION:
                 raise JournalError("journal schema is newer than this build")
-            if stored < 2:
+            if stored < 2 and "canonical_record_json" not in columns:
                 # v1 -> v2: add the complete-envelope column. v1 rows keep
                 # an empty envelope and are reported as legacy by
                 # `reconstruct()`; they were all synthetic dev records.
-                columns = {
-                    r[1]
-                    for r in self._conn.execute(
-                        "PRAGMA table_info(interactions)"
-                    ).fetchall()
-                }
-                if "canonical_record_json" not in columns:
-                    self._conn.execute(
-                        "ALTER TABLE interactions ADD COLUMN "
-                        "canonical_record_json TEXT NOT NULL DEFAULT ''"
-                    )
+                self._conn.execute(
+                    "ALTER TABLE interactions ADD COLUMN "
+                    "canonical_record_json TEXT NOT NULL DEFAULT ''"
+                )
             self._conn.execute(
                 "UPDATE journal_metadata SET value=? WHERE key='schema_version'",
                 (str(JOURNAL_SCHEMA_VERSION),),
@@ -287,8 +336,11 @@ class JournalStore:
 
     # -- lifecycle ---------------------------------------------------------
 
-    def start_attempt(self, record: InteractionRecord) -> None:
-        """Immediate durable pre-dispatch commit (§5.3)."""
+    @_serialized
+    def start_attempt(
+        self, record: InteractionRecord, *, account_id: str | None = None
+    ) -> None:
+        """Immediate durable pre-dispatch commit."""
         if record.status is not InteractionStatus.STARTED:
             raise JournalConflict("start_attempt requires status=started")
         payload = record.to_json_dict()
@@ -306,6 +358,13 @@ class JournalStore:
         now = _utcnow()
         try:
             with self._tx():
+                if account_id is not None:
+                    self._add_account_column()
+                    if self._conn.execute(
+                        "SELECT 1 FROM erased_accounts WHERE account_id=?",
+                        (account_id,),
+                    ).fetchone():
+                        raise JournalError("this account's journal was erased")
                 self._conn.execute(
                     """
                     INSERT INTO interactions(
@@ -315,8 +374,8 @@ class JournalStore:
                       canonical_request_json, canonical_record_json,
                       provider_request_json,
                       terminal_json, checksum, next_sequence,
-                      created_at, updated_at
-                    ) VALUES (?,?,?,NULL,NULL,?,?,?,?,?,?,NULL,?,?,?,NULL,?,0,?,?)
+                      created_at, updated_at, incarnation
+                    ) VALUES (?,?,?,NULL,NULL,?,?,?,?,?,?,NULL,?,?,?,NULL,?,0,?,?,?)
                     """,
                     (
                         record.interaction_id,
@@ -334,8 +393,15 @@ class JournalStore:
                         digest,
                         now,
                         now,
+                        self._incarnation,
                     ),
                 )
+                if account_id is not None:
+                    self._add_account_column()
+                    self._conn.execute(
+                        "UPDATE interactions SET account_id=? WHERE interaction_id=?",
+                        (account_id, record.interaction_id),
+                    )
         except sqlite3.IntegrityError:
             existing = self._conn.execute(
                 "SELECT checksum FROM interactions WHERE interaction_id=?",
@@ -347,6 +413,7 @@ class JournalStore:
                 f"conflicting duplicate start for {record.interaction_id}"
             ) from None
 
+    @_serialized
     def append_stream_event(
         self,
         interaction_id: str,
@@ -358,11 +425,12 @@ class JournalStore:
         with self._tx():
             self._append_one(interaction_id, sequence, kind, observed_at, payload)
 
+    @_serialized
     def append_stream_events(
         self,
         items: list[tuple[str, int, InteractionEventKind, str, dict[str, JsonValue]]],
     ) -> None:
-        """True group commit (§5.3): one transaction for the whole batch.
+        """True group commit: one transaction for the whole batch.
 
         A conflict anywhere rolls the batch back and surfaces to every
         member — a partially persisted group is never reported as success.
@@ -400,7 +468,14 @@ class JournalStore:
                   payload_json, checksum
                 ) VALUES (?,?,?,?,?,?)
                 """,
-                (interaction_id, sequence, kind.value, observed_at, payload_text, digest),
+                (
+                    interaction_id,
+                    sequence,
+                    kind.value,
+                    observed_at,
+                    payload_text,
+                    digest,
+                ),
             )
         except sqlite3.IntegrityError:
             existing = self._conn.execute(
@@ -466,6 +541,7 @@ class JournalStore:
                 ),
             )
 
+    @_serialized
     def finish_success(
         self,
         interaction_id: str,
@@ -479,6 +555,7 @@ class JournalStore:
             completed_at or _utcnow(),
         )
 
+    @_serialized
     def finish_error(
         self,
         interaction_id: str,
@@ -493,33 +570,53 @@ class JournalStore:
             completed_at or _utcnow(),
         )
 
+    @_serialized
     def mark_incomplete(
         self,
         interaction_id: str,
         reason: str,
         completed_at: str | None = None,
+        *,
+        terminal: dict[str, JsonValue] | None = None,
     ) -> None:
-        """Explicit terminal gap — never silent (§5.3)."""
+        """Close a gap, retaining any partial response and provider evidence."""
         self._finish(
             interaction_id,
             InteractionStatus.INCOMPLETE,
-            {"kind": "incomplete", "reason": reason},
+            {**(terminal or {}), "kind": "incomplete", "reason": reason},
             completed_at or _utcnow(),
         )
 
     # -- recovery / maintenance --------------------------------------------
 
+    @_serialized
     def recover(self) -> int:
         """Mark nonterminal rows from a previous process `incomplete`.
 
         Checks persisted events first so the terminal record reflects how
         far the stream truly got; never invents success.
         """
-        recovered = 0
         rows = self._conn.execute(
             "SELECT interaction_id FROM interactions WHERE status IN (?, ?)",
             (InteractionStatus.STARTED.value, InteractionStatus.STREAMING.value),
         ).fetchall()
+        return self._mark_open_incomplete(rows, "recovered_after_restart")
+
+    @_serialized
+    def close_attempts_of(self, incarnation: str) -> int:
+        """`recover`, for one dead worker's attempts: others' are still running (T14)."""
+        rows = self._conn.execute(
+            "SELECT interaction_id FROM interactions "
+            "WHERE status IN (?, ?) AND incarnation=?",
+            (
+                InteractionStatus.STARTED.value,
+                InteractionStatus.STREAMING.value,
+                incarnation,
+            ),
+        ).fetchall()
+        return self._mark_open_incomplete(rows, "worker_died")
+
+    def _mark_open_incomplete(self, rows: list[sqlite3.Row], why: str) -> int:
         for row in rows:
             interaction_id = row["interaction_id"]
             last = self._conn.execute(
@@ -530,13 +627,13 @@ class JournalStore:
             self.mark_incomplete(
                 interaction_id,
                 reason=(
-                    f"recovered_after_restart:persisted_events={last['events']}"
+                    f"{why}:persisted_events={last['events']}"
                     f":last_sequence={last['last_seq'] if last['last_seq'] is not None else 'none'}"
                 ),
             )
-            recovered += 1
-        return recovered
+        return len(rows)
 
+    @_serialized
     def checkpoint(self, *, wal_escalation_bytes: int = 16 * 1024 * 1024) -> None:
         """Passive checkpoint; one bounded TRUNCATE escalation when the WAL
         has grown past the threshold."""
@@ -545,14 +642,82 @@ class JournalStore:
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self._last_checkpoint_at = _utcnow()
 
+    @_serialized
     def integrity_check(self) -> bool:
         row = self._conn.execute("PRAGMA integrity_check").fetchone()
         return bool(row) and row[0] == "ok"
 
+    def _add_account_column(self) -> None:
+        if not self._has_account_column:
+            if self._conn.in_transaction:
+                self._add_account_column_once()
+            else:
+                # Looking and adding under one write lock: another store on
+                # this file may be adding it at the same moment.
+                with self._tx():
+                    self._add_account_column_once()
+            self._has_account_column = True
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS interactions_account ON interactions(account_id)"
+        )
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS erased_accounts (account_id TEXT PRIMARY KEY)"
+        )
+
+    def _add_account_column_once(self) -> None:
+        # Another store on this file may have added it since this one opened.
+        if not any(
+            row[1] == "account_id"
+            for row in self._conn.execute("PRAGMA table_info(interactions)")
+        ):
+            self._conn.execute("ALTER TABLE interactions ADD COLUMN account_id TEXT NULL")
+
+    @_serialized
+    def account_of(self, interaction_id: str) -> str | None:
+        self._add_account_column()
+        row = self._conn.execute(
+            "SELECT account_id FROM interactions WHERE interaction_id=?",
+            (interaction_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(interaction_id)
+        return row["account_id"]
+
+    @_serialized
+    def purge_account(self, account_id: str | None) -> int:
+        """Erase every row of one account (``None``: the owner's), bytes included."""
+        self._add_account_column()
+        (was,) = self._conn.execute("PRAGMA secure_delete").fetchone()
+        self._conn.execute("PRAGMA secure_delete=ON")
+        try:
+            with self._tx():
+                if account_id is not None:
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO erased_accounts VALUES (?)", (account_id,)
+                    )
+                cursor = self._conn.execute(
+                    "DELETE FROM interactions WHERE account_id IS ?", (account_id,)
+                )
+        finally:
+            self._conn.execute(f"PRAGMA secure_delete={int(was)}")
+        try:
+            self._conn.execute("VACUUM")
+        except sqlite3.OperationalError as exc:
+            raise JournalPartialErase("the journal could not be rewritten") from exc
+        for attempt in range(_ERASE_CHECKPOINT_TRIES):
+            (busy, _, _) = self._conn.execute(
+                "PRAGMA wal_checkpoint(TRUNCATE)"
+            ).fetchone()
+            if not busy:
+                return cursor.rowcount
+            time.sleep(0.05 * (attempt + 1))
+        raise JournalPartialErase("a reader still holds earlier journal pages")
+
+    @_serialized
     def apply_retention(
         self, retention_days: int, *, require_ack_backend: str | None
     ) -> int:
-        """Delete expired records; unacknowledged rows ignore expiry (§4)."""
+        """Delete expired records; unacknowledged rows ignore expiry."""
         cutoff = (datetime.now(UTC) - timedelta(days=retention_days)).isoformat()
         with self._tx():
             if require_ack_backend is None:
@@ -581,6 +746,7 @@ class JournalStore:
 
     # -- export/replay ------------------------------------------------------
 
+    @_serialized
     def pending_exports(self, backend: str, limit: int = 32) -> list[str]:
         """Terminal interactions not yet acknowledged by `backend`."""
         now = _utcnow()
@@ -604,6 +770,7 @@ class JournalStore:
         ).fetchall()
         return [row["interaction_id"] for row in rows]
 
+    @_serialized
     def record_export_attempt(
         self,
         interaction_id: str,
@@ -665,6 +832,7 @@ class JournalStore:
                     ),
                 )
 
+    @_serialized
     def export_attempts(self, interaction_id: str, backend: str) -> int:
         """Return the durable attempt count for one backend export."""
         row = self._conn.execute(
@@ -681,6 +849,7 @@ class JournalStore:
 
     # -- read/replay ----------------------------------------------------------
 
+    @_serialized
     def load(self, interaction_id: str) -> LoadedInteraction | None:
         """Load and validate one interaction plus its ordered events."""
         row = self._conn.execute(
@@ -727,6 +896,7 @@ class JournalStore:
         ]
         return LoadedInteraction(interaction=interaction, events=loaded_events)
 
+    @_serialized
     def verify_checksums(self, interaction_id: str) -> bool:
         """Corruption check over the WHOLE row: the pre-dispatch canonical
         envelope, the chained terminal digest, and every event payload."""
@@ -759,8 +929,9 @@ class JournalStore:
                 return False
         return True
 
+    @_serialized
     def reconstruct(self, interaction_id: str) -> dict[str, JsonValue] | None:
-        """Exact §5.2 reconstruction: the pre-dispatch canonical envelope
+        """Exact reconstruction: the pre-dispatch canonical envelope
         with the persisted stream and terminal folded back in.
 
         Returns None for unknown IDs; raises `JournalError` for legacy v1
@@ -815,12 +986,16 @@ class JournalStore:
                 envelope["error"] = error
         return envelope
 
+    @_serialized
     def iter_interaction_ids(self) -> Iterator[str]:
-        for row in self._conn.execute(
+        # Materialized: a cursor left open across yields would hold a read on
+        # the shared connection outside the lock.
+        rows = self._conn.execute(
             "SELECT interaction_id FROM interactions ORDER BY started_at"
-        ):
-            yield row["interaction_id"]
+        ).fetchall()
+        return iter([row["interaction_id"] for row in rows])
 
+    @_serialized
     def health(self) -> JournalHealth:
         total = self._conn.execute("SELECT COUNT(*) FROM interactions").fetchone()[0]
         nonterminal = self._conn.execute(
@@ -859,6 +1034,7 @@ class JournalStore:
         except OSError:
             return 0
 
+    @_serialized
     def close(self) -> None:
         self._conn.close()
 
@@ -899,13 +1075,19 @@ class _WriteOp:
     #: durable ops complete their future only after commit; grouped ops
     #: (stream deltas) may resolve on enqueue-flush.
     durable: bool
-    stream_item: tuple[
-        str, int, InteractionEventKind, str, dict[str, JsonValue]
-    ] | None = None
+    stream_item: (
+        tuple[str, int, InteractionEventKind, str, dict[str, JsonValue]] | None
+    ) = None
+
+
+def _appended_in(started: float) -> float | None:
+    """Milliseconds since `started`, or None when the clock cannot say."""
+    elapsed = clock.measure(started)
+    return None if elapsed is None else elapsed * 1000
 
 
 class AsyncJournalWriter:
-    """The single bounded writer task (§5.3).
+    """The single bounded writer task.
 
     `start_attempt`, `finish_success`, `finish_error`, and `mark_incomplete`
     await the durable commit. `append_stream_event` participates in bounded
@@ -938,9 +1120,9 @@ class AsyncJournalWriter:
             batch = [op]
             if not op.durable:
                 # gather more grouped ops for one commit window
-                deadline = time.monotonic() + self._group_commit_s
+                deadline = clock.now() + self._group_commit_s
                 while True:
-                    remaining = deadline - time.monotonic()
+                    remaining = deadline - clock.now()
                     if remaining <= 0 or len(batch) >= 64:
                         break
                     try:
@@ -959,13 +1141,13 @@ class AsyncJournalWriter:
         from therapy.observability.model import WorkloadClass
         from therapy.observability.telemetry import run_in_thread
 
-        batch_started = time.monotonic()
+        batch_started = clock.now()
         batch_failed = False
         batch_bytes = sum(self._operation_bytes(op) for op in batch)
         index = 0
         while index < len(batch):
             op = batch[index]
-            # consecutive stream appends commit as ONE transaction (§5.3)
+            # consecutive stream appends commit as ONE transaction
             if op.method == "append_stream_event":
                 run = [op]
                 while (
@@ -980,21 +1162,17 @@ class AsyncJournalWriter:
                 ]
                 if len(items) != len(run):
                     raise JournalError("stream append operation lacks typed payload")
-                started = time.monotonic()
+                started = clock.now()
                 try:
                     await run_in_thread(
                         WorkloadClass.BACKGROUND,
                         self._store.append_stream_events,
                         items,
                     )
-                    self._observe_append(
-                        (time.monotonic() - started) * 1000, "success"
-                    )
+                    self._observe_append(_appended_in(started), "success")
                 except Exception as exc:
                     batch_failed = True
-                    self._observe_append(
-                        (time.monotonic() - started) * 1000, "error"
-                    )
+                    self._observe_append(_appended_in(started), "error")
                     for member in run:
                         if not member.future.done():
                             member.future.set_exception(exc)
@@ -1004,7 +1182,7 @@ class AsyncJournalWriter:
                             member.future.set_result(None)
                 index += len(run)
                 continue
-            started = time.monotonic()
+            started = clock.now()
             try:
                 await run_in_thread(
                     WorkloadClass.BACKGROUND,
@@ -1012,10 +1190,10 @@ class AsyncJournalWriter:
                     *op.args,
                     **op.kwargs,
                 )
-                self._observe_append((time.monotonic() - started) * 1000, "success")
+                self._observe_append(_appended_in(started), "success")
             except Exception as exc:  # propagate to the caller, keep writing
                 batch_failed = True
-                self._observe_append((time.monotonic() - started) * 1000, "error")
+                self._observe_append(_appended_in(started), "error")
                 if not op.future.done():
                     op.future.set_exception(exc)
             else:
@@ -1028,11 +1206,17 @@ class AsyncJournalWriter:
         record_metric(
             "therapy_llm_capture_group_commits_total", 1, {"outcome": outcome}
         )
-        record_metric(
-            "therapy_llm_capture_group_commit_seconds",
-            time.monotonic() - batch_started,
-            {"outcome": outcome},
-        )
+        committed_in = clock.measure(batch_started)
+        if committed_in is None:
+            # The commit and its outcome are counted above and stand; only how
+            # long the batch took is gone with the reading.
+            clock.record_clock_refusal()
+        else:
+            record_metric(
+                "therapy_llm_capture_group_commit_seconds",
+                committed_in,
+                {"outcome": outcome},
+            )
         record_metric("therapy_llm_capture_group_commit_records", len(batch))
         record_metric("therapy_llm_capture_append_bytes", batch_bytes)
         record_metric("therapy_llm_capture_queue_depth", self._queue.qsize())
@@ -1047,25 +1231,40 @@ class AsyncJournalWriter:
         if op.method == "append_stream_event" and len(op.args) >= 5:
             return len(
                 json.dumps(
-                    op.args[4], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                    op.args[4],
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
                 ).encode("utf-8")
             )
-        if op.method in {
-            "finish_success",
-            "finish_error",
-            "mark_incomplete",
-        } and len(op.args) >= 2:
+        if (
+            op.method
+            in {
+                "finish_success",
+                "finish_error",
+                "mark_incomplete",
+            }
+            and len(op.args) >= 2
+        ):
             return len(
                 json.dumps(
-                    op.args[1], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                    op.args[1],
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
                 ).encode("utf-8")
             )
         return 0
 
     @staticmethod
-    def _observe_append(duration_ms: float, outcome: str) -> None:
+    def _observe_append(duration_ms: float | None, outcome: str) -> None:
         from therapy.observability.telemetry import record_metric
 
+        # This instrument is the append's duration and nothing else, so an
+        # interval the clock cannot vouch for is counted rather than published.
+        if duration_ms is None:
+            clock.record_clock_refusal()
+            return
         record_metric(
             "therapy_llm_capture_append_seconds",
             duration_ms / 1000,
@@ -1077,9 +1276,7 @@ class AsyncJournalWriter:
         method: str,
         *args: object,
         durable: bool,
-        stream_item: tuple[
-            str, int, InteractionEventKind, str, dict[str, JsonValue]
-        ]
+        stream_item: tuple[str, int, InteractionEventKind, str, dict[str, JsonValue]]
         | None = None,
         **kwargs: object,
     ) -> None:
@@ -1095,8 +1292,10 @@ class AsyncJournalWriter:
         record_metric("therapy_llm_capture_queue_depth", self._queue.qsize())
         await future
 
-    async def start_attempt(self, record: InteractionRecord) -> None:
-        await self._submit("start_attempt", record, durable=True)
+    async def start_attempt(
+        self, record: InteractionRecord, *, account_id: str | None = None
+    ) -> None:
+        await self._submit("start_attempt", record, durable=True, account_id=account_id)
 
     async def append_stream_event(
         self,

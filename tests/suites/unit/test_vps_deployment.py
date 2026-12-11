@@ -309,11 +309,13 @@ def test_rootless_hostwatch_uses_compose_without_macos_commands(
     assert len(watchers) == 1
     assert watchers[0].provider_restart_cmds == []
     assert watchers[0].container_cmd == [
+        sys.executable,
+        str(ROOT / "scripts/ensure_turn_password.py"),
+        "recover-existing",
+        "therapy",
         "docker",
         "compose",
         "--project-name",
-        "therapy",
-        "restart",
         "therapy",
     ]
     assert watchers[0].post_restart_cmd == watchers[0].container_cmd
@@ -571,7 +573,19 @@ def test_r130_rootless_daemon_failure_never_recreates_service(
     assert watcher.recover() == "provider"
     assert calls == [
         (watcher.daemon_check_cmd, 15),
-        (["docker", "compose", "--project-name", "therapy", "restart", "therapy"], 300),
+        (
+            [
+                sys.executable,
+                str(ROOT / "scripts/ensure_turn_password.py"),
+                "recover-existing",
+                "therapy",
+                "docker",
+                "compose",
+                "--project-name",
+                "therapy",
+            ],
+            300,
+        ),
     ]
 
 

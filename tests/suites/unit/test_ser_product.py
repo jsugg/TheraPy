@@ -431,7 +431,13 @@ def test_oversized_backend_scores_are_unusable(field: str, via_backend: bool) ->
 
 
 @pytest.mark.parametrize("via_backend", [False, True])
-def test_excessively_nested_native_records_are_unusable(via_backend: bool) -> None:
+def test_excessively_nested_native_records_are_unusable(
+    via_backend: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def reject_copy(_value: object) -> None:
+        pytest.fail("unusable nesting reached the recursive copy")
+
+    monkeypatch.setattr(emotion_adapter, "deepcopy", reject_copy)
     nested: object = None
     for _ in range(sys.getrecursionlimit()):
         nested = [nested]

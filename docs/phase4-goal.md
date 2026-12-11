@@ -94,7 +94,7 @@ The SPEC's **north-star test, text-only variant**: after regular dogfooding, the
 - A claim reaches `confirmed` **only** via explicit user validation; the graduation floor blocks single-session minting.
 - Context assembly demonstrably uses the graph walk and respects `never_initiate`.
 - A scripted longitudinal-loop verification
-  (`scripts/verify_longitudinal_loop.py`, exposed as
+  (`tests/scripts/verify_longitudinal_loop.py`, exposed as
   `make verify-longitudinal-loop`): seed multi-session data → a pattern
   graduates → it's reflected back → user confirmation flips status.
 - ≥1 proactive channel fires within boundaries + quiet hours, gated by `never_initiate`.

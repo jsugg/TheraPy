@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0B0F0E">
+  <meta name="referrer" content="no-referrer">
+  <title>TheraPy</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/ui/tokens.css">
+  <style>
+    body {
+      margin: 0;
+      box-sizing: border-box;
+      min-height: 100vh;
+      min-height: 100dvh;
+      padding: calc(1.5rem + var(--safe-t)) var(--safe-r) calc(1.5rem + var(--safe-b)) var(--safe-l);
+      display: grid;
+      place-items: center;
+      background: var(--ink-000);
+      color: var(--text-hi);
+      font: var(--t-body)/1.55 var(--font-body);
+    }
+    main {
+      width: min(22rem, calc(100vw - 3rem));
+      display: grid;
+      gap: 1.25rem;
+      text-align: center;
+    }
+    h1 { margin: 0 0 -0.75rem; font: 400 2rem/1.2 var(--font-display); text-wrap: balance; }
+    #status { margin: 0; color: var(--text-mid); min-height: 1.5em; text-wrap: balance; }
+    #status:empty { display: none; }
+    /* An invitation already says "create your account", and a sent link says what happened;
+       the heading stays for screen readers. */
+    #status[data-state="invited"] ~ #credentials h2,
+    #credentials[data-mode="reset-sent"] h2 {
+      position: absolute; width: 1px; height: 1px; overflow: hidden;
+      clip: rect(0 0 0 0); white-space: nowrap;
+    }
+    #status[data-state^="invitation_"], #status[data-state="not_invited"],
+    #status[data-state="account_disabled"],
+    #status[data-state^="reset_"]:not([data-state="reset_hint"]),
+    #status[data-state="sign_in_failed"] { color: var(--warn); }
+    form { margin: 0; }
+    #google {
+      display: block;
+      width: 100%;
+      border: 1px solid var(--accent);
+      font: inherit;
+      cursor: pointer;
+      padding: 0.9rem 1rem;
+      border-radius: 999px;
+      background: transparent;
+      color: var(--text-hi);
+      text-decoration: none;
+      font-weight: 600;
+    }
+    #google[hidden] { display: none; }
+    #credentials { display: grid; gap: 0.9rem; text-align: left; }
+    #credentials[hidden], #credentials [hidden] { display: none; }
+    #credentials h2 {
+      margin: 0;
+      font-size: var(--t-lead, 1.1rem);
+      font-weight: 600;
+      text-align: center;
+    }
+    .field { display: grid; gap: 0.35rem; min-width: 0; }
+    /* Two passwords typed blind are hard to match; this shows both. */
+    #reveal {
+      justify-self: start;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      min-height: 2.75rem;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      color: var(--text-mid);
+      font: inherit;
+      font-size: 0.95rem;
+      cursor: pointer;
+    }
+    /* A box that fills when on, so the state is not colour alone. */
+    #reveal::before {
+      content: "";
+      width: 1.125rem;
+      height: 1.125rem;
+      border: 1px solid var(--field-edge);
+      border-radius: 0.3rem;
+      background: var(--ink-100);
+    }
+    #reveal:hover { color: var(--text-hi); }
+    #reveal[aria-pressed="true"] { color: var(--text-hi); }
+    #reveal[aria-pressed="true"]::before {
+      border-color: var(--accent);
+      background: var(--accent);
+      box-shadow: inset 0 0 0 0.2rem var(--ink-100);
+    }
+    #reveal:focus-visible { outline: 2px solid var(--accent-glow); outline-offset: 2px; }
+    #forgot, #back {
+      justify-self: center;
+      min-height: 2.75rem;
+      padding: 0 0.75rem;
+      border: 0;
+      background: transparent;
+      color: var(--text-mid);
+      font: inherit;
+      font-size: 0.95rem;
+      text-decoration: underline;
+      text-underline-offset: 0.2em;
+      cursor: pointer;
+    }
+    #forgot:hover, #back:hover { color: var(--text-hi); }
+    #forgot:focus-visible, #back:focus-visible {
+      outline: 2px solid var(--accent-glow);
+      outline-offset: 2px;
+      border-radius: 0.5rem;
+    }
+    .field label { color: var(--text-mid); font-size: 0.95rem; }
+    .field input {
+      box-sizing: border-box;
+      width: 100%;
+      min-width: 0;
+      font: inherit;
+      font-size: max(16px, 1rem);
+      padding: 0.75rem 0.9rem;
+      border-radius: 0.75rem;
+      border: 1px solid var(--field-edge);
+      background: var(--ink-100);
+      color: var(--text-hi);
+    }
+    .field input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .field input[aria-invalid="true"] { border-color: var(--warn); }
+    .field input[aria-invalid="true"]:focus-visible { outline-color: var(--warn); }
+    #form-error { margin: 0; color: var(--warn); min-height: 0; }
+    #form-error:empty { display: none; }
+    #submit {
+      width: 100%;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 0.9rem 1rem;
+      border-radius: 999px;
+      border: 1px solid transparent;
+      background: var(--accent);
+      color: var(--accent-ink);
+    }
+    #submit:disabled { opacity: 0.6; cursor: progress; }
+    #submit:hover:not(:disabled) { filter: brightness(1.08); }
+    #google:hover { background: var(--ink-100); }
+    #submit:focus-visible, #google:focus-visible {
+      outline: 2px solid var(--accent-glow);
+      outline-offset: 2px;
+    }
+    :is(button, a, [role="button"], summary, label, input, select, textarea) { -webkit-tap-highlight-color: transparent; }
+    #submit, #google {
+      touch-action: manipulation;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+      transition: transform 90ms ease, filter 90ms ease;
+    }
+    #submit:active:not(:disabled), #google:active:not(:disabled) { transform: scale(0.975); filter: brightness(0.93); }
+    @media (prefers-reduced-motion: reduce) {
+      #submit:active:not(:disabled), #google:active:not(:disabled) { transform: none; }
+    }
+    #or {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      margin: 0;
+      color: var(--text-low);
+      font-size: var(--t-meta);
+    }
+    #or::before, #or::after { content: ""; flex: 1; height: 1px; background: var(--ink-300); }
+    #or[hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>TheraPy</h1>
+    <p id="status" role="status" aria-live="polite"></p>
+    <form id="credentials" hidden novalidate>
+      <h2 id="credentials-title"></h2>
+      <div class="field" id="email-field">
+        <label for="email" id="email-label"></label>
+        <input id="email" name="email" type="email" autocomplete="email"
+               autocapitalize="off" spellcheck="false" inputmode="email" maxlength="254" required>
+      </div>
+      <div class="field" id="password-field">
+        <label for="password" id="password-label"></label>
+        <input id="password" name="password" type="password" autocomplete="current-password"
+               required>
+      </div>
+      <div class="field" id="confirm-field" hidden>
+        <label for="confirm" id="confirm-label"></label>
+        <input id="confirm" name="confirm" type="password" autocomplete="new-password">
+      </div>
+      <p id="form-error" role="alert"></p>
+      <button id="reveal" type="button" aria-pressed="false" hidden></button>
+      <button id="submit" type="submit"></button>
+      <button id="forgot" type="button" hidden></button>
+      <button id="back" type="button" hidden></button>
+    </form>
+    <p id="or" hidden></p>
+    <form method="post" action="/api/auth/google/start">
+      <input type="hidden" name="return_to" value="/">
+      <button id="google" type="submit" hidden></button>
+    </form>
+  </main>
+  <script src="/ui/signin.js"></script>
+</body>
+</html>

@@ -17,9 +17,10 @@ from typing import Any, Literal, TypedDict
 
 import numpy as np
 
+from therapy.database import open_database_path
 from therapy.knowledge.embeddings import (
     EmbeddingBackend,
-    FastEmbedBackend,
+    backend_for,
     cosine_similarity,
 )
 from therapy.knowledge.insight import DeliveredInsight, InsightRecord, InsightService
@@ -34,6 +35,7 @@ from therapy.knowledge.user_model import (
 )
 from therapy.memory.store import MemoryStore, RowDict
 from therapy.server.data_marker import confined_sqlite_path
+from therapy.write_fence import FencedConnection
 
 type ContextStage = Literal["graph", "episode", "insight", "research", "embed"]
 
@@ -41,11 +43,10 @@ type ContextStage = Literal["graph", "episode", "insight", "research", "embed"]
 @contextmanager
 def _context_stage(stage: ContextStage) -> Generator[None, None, None]:
     """Time one bounded context-assembly stage without selected content."""
-    import time
-
+    from therapy.observability import clock
     from therapy.observability.telemetry import record_metric
 
-    started = time.monotonic()
+    started = clock.now()
     outcome = "success"
     try:
         yield
@@ -53,13 +54,24 @@ def _context_stage(stage: ContextStage) -> Generator[None, None, None]:
         outcome = "error"
         raise
     finally:
-        record_metric(
-            "therapy_context_stage_seconds",
-            time.monotonic() - started,
-            {"stage": stage, "outcome": outcome},
-        )
+        # The stage's duration is the whole of this instrument, so a reading
+        # the clock cannot stand behind is counted rather than published.
+        elapsed = clock.measure(started)
+        if elapsed is None:
+            clock.record_clock_refusal()
+        else:
+            record_metric(
+                "therapy_context_stage_seconds",
+                elapsed,
+                {"stage": stage, "outcome": outcome},
+            )
+
 
 MEMORY_MARKER = "# Longitudinal context (refreshed per turn)"
+#: Missing vectors are embedded and kept this many at a time. Recall is bounded
+#: for the reply it serves, and live recall is the only place they are filled
+#: in, so a recall that runs out of time must keep what it finished.
+_BACKFILL_CHUNK = 32
 
 
 class EpisodicContext(TypedDict):
@@ -127,15 +139,17 @@ class ContextAssembler:
     ) -> None:
         self.model = model
         self.store = store
-        self.embedder = embedder or FastEmbedBackend(model.data_dir)
+        self.embedder = embedder or backend_for(model.data_dir)
         self.budget = budget or ContextBudget()
         self.insights = insight_service or InsightService(model)
         self.research = research or ResearchKB(model.data_dir, embedder=self.embedder)
-        self._db_path = model.data_dir / "therapy.db"
+        self._db_path = open_database_path(model.data_dir)
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
-        connection = sqlite3.connect(confined_sqlite_path(self._db_path), timeout=30.0)
+        connection = sqlite3.connect(
+            confined_sqlite_path(self._db_path), timeout=30.0, factory=FencedConnection
+        )
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA foreign_keys=ON")
@@ -173,16 +187,15 @@ class ContextAssembler:
                     missing.append((entity_id, content))
                     continue
                 result[entity_id] = vector
-        if missing:
-            embedded = self.embedder.embed_documents(
-                [content for _, content in missing]
-            )
-            if len(embedded) != len(missing):
+        for start in range(0, len(missing), _BACKFILL_CHUNK):
+            chunk = missing[start : start + _BACKFILL_CHUNK]
+            embedded = self.embedder.embed_documents([content for _, content in chunk])
+            if len(embedded) != len(chunk):
                 raise RuntimeError("embedding backend returned wrong batch length")
             with self._connect() as connection:
                 with connection:
                     for (entity_id, content), vector in zip(
-                        missing, embedded, strict=True
+                        chunk, embedded, strict=True
                     ):
                         if vector.shape != (metadata.dimension,):
                             raise RuntimeError("embedding backend dimension mismatch")
@@ -217,7 +230,7 @@ class ContextAssembler:
 
     @staticmethod
     def _record_items(source: str, count: int) -> None:
-        """Bounded per-source context evidence (plan O3.2): count buckets
+        """Bounded per-source context evidence: count buckets
         only; exact selected/rendered context stays restricted."""
         from therapy.observability.model import count_bucket
         from therapy.observability.telemetry import record_metric
@@ -227,9 +240,7 @@ class ContextAssembler:
             1,
             {"source": source, "bucket": count_bucket(count)},
         )
-        record_metric(
-            "therapy_context_selected_items", count, {"source": source}
-        )
+        record_metric("therapy_context_selected_items", count, {"source": source})
 
     @staticmethod
     def _record_filtered(source: str, reason: str, count: int) -> None:
@@ -244,7 +255,9 @@ class ContextAssembler:
             {"source": source, "reason": reason},
         )
 
-    def assemble(self, topic: str, session_id: str) -> TurnContext:
+    def assemble(
+        self, topic: str, session_id: str, *, require_stored_session: bool = False
+    ) -> TurnContext:
         """Refresh semantic/episodic memory and adjacent insight for one turn."""
         import time as time_module
 
@@ -302,7 +315,8 @@ class ContextAssembler:
                     None
                     if resolution is not None
                     else self.insights.next_for_topic(
-                        topic, session_id, adjacent_claim_ids=adjacent_claim_ids
+                        topic, session_id, adjacent_claim_ids=adjacent_claim_ids,
+                        require_stored_session=require_stored_session,
                     )
                 )
             with _context_stage("research"):
@@ -376,9 +390,7 @@ class ContextAssembler:
             for similarity, node in scored
             if self._allows_node(node, topic, similarity)
         }
-        self._record_filtered(
-            "graph", "boundary", len(candidates) - len(allowed_ids)
-        )
+        self._record_filtered("graph", "boundary", len(candidates) - len(allowed_ids))
         candidates = [node for node in candidates if node["id"] in allowed_ids]
         semantic = [
             node
@@ -436,9 +448,7 @@ class ContextAssembler:
         standing_ids = {
             node["id"] for node in (*identity, *preferences, *goals, *threads)
         }
-        self._record_filtered(
-            "graph", "selection", len(allowed_ids - selected_ids)
-        )
+        self._record_filtered("graph", "selection", len(allowed_ids - selected_ids))
         return {
             "identity": identity,
             "preferences": preferences,
@@ -565,7 +575,20 @@ class ContextAssembler:
 def replace_longitudinal_context(
     messages: list[dict[str, Any]], note: str | None
 ) -> list[dict[str, Any]]:
-    """Replace prior memory block while preserving system prompt and dialogue."""
+    """Replace prior memory block while preserving system prompt and dialogue.
+
+    The block goes behind the conversation, immediately before the newest thing
+    the owner said, and its position is the whole cost of this function. A local
+    model keeps what it has already read and resumes at the first word that
+    differs from last time; this block is rebuilt every turn, so it is always
+    that word. Ahead of the dialogue it made the model re-read the entire
+    conversation before answering — a cost that grew with the conversation,
+    paid out of the silence the owner sits in. Behind it, only the block and
+    the newest message are ever new.
+
+    Reading it there is no worse for the answer: what is recalled arrives
+    directly in front of what it was recalled for.
+    """
     filtered = [
         message
         for message in messages
@@ -577,7 +600,14 @@ def replace_longitudinal_context(
     ]
     if note is None:
         return filtered
-    insertion = 1 if filtered and filtered[0].get("role") == "system" else 0
+    insertion = next(
+        (
+            index
+            for index in range(len(filtered) - 1, -1, -1)
+            if filtered[index].get("role") == "user"
+        ),
+        len(filtered),
+    )
     return [
         *filtered[:insertion],
         {"role": "system", "content": note},

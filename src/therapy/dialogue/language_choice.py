@@ -1,4 +1,4 @@
-"""Reply-language choice (SPEC §7): Auto · ES · EN · PT.
+"""Reply-language choice: Auto · ES · EN · PT.
 
 Framework-free. The user picks the reply language in the PWA; the choice
 arrives over the data channel as a `reply_language` override (`null` = auto)
@@ -15,7 +15,9 @@ and lives here as server-authoritative state.
   keeps tracking the user underneath, so unpinning restores it.
 """
 
-from lingua import Language, LanguageDetectorBuilder
+import re
+
+from lingua import Language, LanguageDetector, LanguageDetectorBuilder
 
 from therapy.dialogue.policy import language_pin_note
 from therapy.perception.stt import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES
@@ -29,11 +31,28 @@ _LINGUA_TO_CODE = {
 _detector = None
 
 
+def _build_detector() -> "LanguageDetector":
+    """Build the 3-language reply detector with its models already in memory.
+
+    `with_preloaded_language_models` reads the n-gram data off disk at build
+    time rather than lazily on the first detect — that lazy read is what put a
+    5 s disk hold on the event loop during a reply (`language_choice.label_language`
+    is the single most-named on-loop stall in the AC-1 corpus). Building here,
+    off the loop during prewarm, makes every later detect a pure in-memory
+    computation.
+    """
+    return (
+        LanguageDetectorBuilder.from_languages(*_LINGUA_TO_CODE)
+        .with_preloaded_language_models()
+        .build()
+    )
+
+
 def _detector_instance():
-    """Lazy singleton — the detector loads per-language models on demand."""
+    """Lazy singleton — built with preloaded models on first use."""
     global _detector
     if _detector is None:
-        _detector = LanguageDetectorBuilder.from_languages(*_LINGUA_TO_CODE).build()
+        _detector = _build_detector()
     return _detector
 
 
@@ -41,7 +60,8 @@ def word_language_counts(text: str) -> dict[str, int]:
     """Word counts per supported language for a (possibly code-switched) phrase.
 
     lingua segments the text into contiguous same-language sections; summing
-    each section's word count gives the word-level majority SPEC §7 asks for
+    each section's word count gives the word-level majority the reply-language
+    rule asks for
     without classifying single words out of context (hopeless for es/pt).
     """
     counts: dict[str, int] = {}
@@ -52,22 +72,57 @@ def word_language_counts(text: str) -> dict[str, int]:
     return counts
 
 
+def utterance_language(text: str) -> tuple[str | None, float]:
+    """The es/en/pt language of a transcript as a whole, and its confidence.
+
+    The stand-in for Whisper's per-utterance language ID when the recogniser
+    has none (Parakeet): one label per utterance, as Whisper gives.
+    """
+    confidences = _detector_instance().compute_language_confidence_values(text)
+    if not confidences or confidences[0].value <= 0.0:
+        return None, 0.0
+    best = confidences[0]
+    return _LINGUA_TO_CODE.get(best.language), best.value
+
+
 def dominant_language(text: str, current: str) -> str:
-    """Dominant language of a phrase; ties and no-detection keep `current`."""
+    """Dominant language; ties, shared acknowledgements and uncertainty keep `current`."""
+    words = re.findall(r"[^\W\d_]+", text.casefold())
+    if len(words) == 1 and words[0] in {"ok", "okay"}:
+        return current
     counts = word_language_counts(text)
     if not counts:
         return current
-    best = max(counts.values())
-    winners = [code for code, count in counts.items() if count == best]
-    if len(winners) == 1:
-        return winners[0]
-    return current
+    # The segmenter only splits reliably between lexically distinct languages.
+    # Between es and pt it cuts monolingual speech at shared cognates ("Não,
+    # acho que vai-- ela vai instalar" came back as Spanish inside a pt 0.94
+    # utterance), so their sections count as one bloc against English and the
+    # whole utterance decides which of the two it is.
+    english = counts.get("en", 0)
+    iberian = counts.get("es", 0) + counts.get("pt", 0)
+    if english and iberian:
+        if english == iberian:
+            return current
+        if english > iberian:
+            return "en"
+    confidences = _detector_instance().compute_language_confidence_values(text)
+    if not confidences or (len(words) == 1 and confidences[0].value < 0.70):
+        return current
+    if english and iberian:
+        return next(
+            code
+            for code in (_LINGUA_TO_CODE[c.language] for c in confidences)
+            if code != "en"
+        )
+    return _LINGUA_TO_CODE.get(confidences[0].language, current)
 
 
 class ReplyLanguage:
     """Server-authoritative reply-language state: auto tracking + user pin."""
 
-    def __init__(self, initial: str = DEFAULT_LANGUAGE, established: bool = False) -> None:
+    def __init__(
+        self, initial: str = DEFAULT_LANGUAGE, established: bool = False
+    ) -> None:
         """Args:
         initial: Reply language before the user has said anything.
         established: Whether `initial` reflects actual conversation history
@@ -77,6 +132,15 @@ class ReplyLanguage:
         self._auto = initial
         self._pin: str | None = None
         self._established = established
+        self._last_reply: str | None = None
+
+    def note_reply(self, language: str) -> None:
+        """Record the language the last reply actually came back in."""
+        self._last_reply = language
+
+    def drifted(self, expected: str) -> bool:
+        """Whether the last reply came back in a language other than `expected`."""
+        return self._last_reply not in (None, expected)
 
     @property
     def language(self) -> str:
@@ -89,7 +153,7 @@ class ReplyLanguage:
 
     @staticmethod
     def _transition(outcome: str) -> None:
-        """Finite reply-language transition evidence (plan O3.2) — only on
+        """Finite reply-language transition evidence — only on
         state change, never the language code itself as a free value."""
         from therapy.observability.telemetry import record_metric
 
@@ -112,7 +176,7 @@ class ReplyLanguage:
     # A quoted foreign fragment ("what I said was 'muriendo de sueño'") or a
     # VAD-clipped shard must not flip the conversation language. Phrases
     # shorter than this keep the current language — deliberate switches are
-    # full sentences (both SPEC §7 normative examples are 6+ words).
+    # full sentences (both normative examples are 6+ words).
     MIN_WORDS_TO_SWITCH = 4
 
     def note_phrase(self, text: str) -> str:
@@ -129,8 +193,11 @@ class ReplyLanguage:
         counts = word_language_counts(text)
         total = sum(counts.values())
         if total and (not self._established or total >= self.MIN_WORDS_TO_SWITCH):
+            detected = dominant_language(text, current="")
+            if not detected:
+                return self.language
             previous = self._auto
-            self._auto = dominant_language(text, self._auto)
+            self._auto = detected
             self._established = True
             if self._auto != previous:
                 self._transition("changed")
@@ -140,7 +207,7 @@ class ReplyLanguage:
 def reply_language_override_effect(
     code: str | None, reply: str, relay_language: str | None
 ) -> tuple[str | None, str | None]:
-    """Effect of a client `reply_language` override (SPEC §7) on the pipeline.
+    """Effect of a client `reply_language` override on the pipeline.
 
     The PWA replays its selector on every connect and on every change. This
     returns `(tts_language, note)`: re-voice the TTS to `tts_language` when it
@@ -172,16 +239,44 @@ _LABEL_TO_CODE = {
     Language.GERMAN: "de",
     Language.FRENCH: "fr",
     Language.ITALIAN: "it",
+    Language.ARABIC: "ar",
 }
 
 _label_detector = None
 
 
+def _build_label_detector() -> "LanguageDetector":
+    """Build the 7-language display-tag detector with models preloaded.
+
+    Same rationale as `_build_detector`: the per-language n-gram read is moved
+    to build time, so `label_language` never pays it on the reply/transcript
+    path. The 7-language set is deliberately broader than the reply set — it
+    backs only the honest display tag, never which language a reply is written
+    in.
+    """
+    return (
+        LanguageDetectorBuilder.from_languages(*_LABEL_TO_CODE)
+        .with_preloaded_language_models()
+        .build()
+    )
+
+
 def _label_detector_instance():
     global _label_detector
     if _label_detector is None:
-        _label_detector = LanguageDetectorBuilder.from_languages(*_LABEL_TO_CODE).build()
+        _label_detector = _build_label_detector()
     return _label_detector
+
+
+def preload_language_models() -> None:
+    """Build both detectors with models in memory, off the reply path.
+
+    The preloaded builds read every n-gram model off disk here, so the first
+    reply/transcript never pays that cost on the event loop (it previously
+    caused a 5 s on-loop stall). Call from the prewarm worker thread.
+    """
+    _detector_instance()
+    _label_detector_instance()
 
 
 def label_language(text: str, fallback: str, min_confidence: float = 0.70) -> str:
@@ -192,11 +287,20 @@ def label_language(text: str, fallback: str, min_confidence: float = 0.70) -> st
     broader detector over the transcript names it correctly for the tag only.
     Short or low-confidence text keeps `fallback`, so labels don't flap on a
     stray word; the reply language is never affected.
+
+    The reply gate reuses this same detector (see pipeline `_language_of`):
+    routing the gate to the narrower 3-language detector would let an
+    out-of-scope reply — e.g. an LLM that emits German in an auto-EN session —
+    fall back to the expected language and slip past the withhold check. The
+    regression `test_regression_german_reply_never_reaches_transcript_or_tts`
+    pins that guard, so the broader detector stays on the reply path.
     """
     stripped = text.strip() if text else ""
     if not stripped:
         return fallback
-    confidences = _label_detector_instance().compute_language_confidence_values(stripped)
+    confidences = _label_detector_instance().compute_language_confidence_values(
+        stripped
+    )
     if confidences:
         best = confidences[0]
         code = _LABEL_TO_CODE.get(best.language)

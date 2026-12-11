@@ -1,0 +1,132 @@
+/* Design tokens — the single source of truth for colour, type and motion.
+ *
+ * Ground is twilight ink, tuned so the portrait art (which is rendered on
+ * ~#171D1B) dissolves into the page with no visible seam. Accent is
+ * persona-owned and set by [data-persona]; semantic colours (warn/danger/
+ * offline) are deliberately persona-INDEPENDENT so a status never changes
+ * meaning when the companion changes.
+ *
+ * Accent budget: one accent-filled element per screen. Persona names and
+ * session titles use --text-hi, not accent.
+ */
+
+/* Self-hosted so the offline shell stays offline and no third party sees a
+ * request on every launch — this app's whole posture is local-first. Variable
+ * fonts, subset by unicode-range: ES/PT diacritics live in the `latin` file, so
+ * `latin-ext` only downloads if a document actually needs it. */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("fonts/inter-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
+    U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+    U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("fonts/inter-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF,
+    U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020,
+    U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Newsreader";
+  font-style: normal;
+  font-weight: 400 500;
+  font-display: swap;
+  src: url("fonts/newsreader-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
+    U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+    U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Newsreader";
+  font-style: normal;
+  font-weight: 400 500;
+  font-display: swap;
+  src: url("fonts/newsreader-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF,
+    U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020,
+    U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+:root {
+  --ink-000: #0B0F0E;
+  --ink-100: #141B19;
+  --ink-200: #1C2523;
+  --ink-300: #26312E;
+  --ink-400: #33403D;
+  /* A field's edge: 3:1 on the page, a card and a raised or hovered surface (WCAG 1.4.11). */
+  --field-edge: #64716E;
+
+  --text-hi: #E8EDEB;
+  --text-mid: #A7B4B1;
+  --text-low: #859592;
+
+  --warn: #D9A441;
+  --danger: #D9736B;
+  --offline: #5A6664;
+  /* Affirmative actions (Confirm) are filled in this, not in --accent: the
+     accent budget above is one filled element per screen and the memory tab
+     already spends it. Greener and more saturated than any persona accent so
+     it reads as a status, not as a skin. */
+  --positive: #5FB283;
+  --positive-ink: #0B0F0E;
+
+  /* Elevation is borders, not shadows: a drop shadow is near-invisible on a
+     near-black ground. Only true overlays (sheet, slide-over) earn a shadow. */
+  --edge-1: inset 0 0 0 1px rgb(255 255 255 / .04);
+  --edge-2: inset 0 0 0 1px rgb(255 255 255 / .08);
+
+  --font-display: "Newsreader", Georgia, "Times New Roman", serif;
+  --font-body: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+
+  --t-display: clamp(1.75rem, 6vw, 2rem);
+  --t-title: 1.25rem;
+  --t-lead: 1.0625rem;
+  --t-body: .9375rem;
+  --t-meta: .8125rem;
+  --t-micro: .75rem;
+
+  --safe-t: env(safe-area-inset-top, 0px);
+  --safe-b: env(safe-area-inset-bottom, 0px);
+  --safe-l: env(safe-area-inset-left, 0px);
+  --safe-r: env(safe-area-inset-right, 0px);
+
+  --dur: .42s;
+  --ease: cubic-bezier(.2, .8, .2, 1);
+
+  /* Fallback ramp for a persona with no entry below; keeps an unknown skin
+     legible instead of unstyled. */
+  --accent: #7FB8AE;
+  --accent-dim: #3E625C;
+  --accent-glow: #B6E0D8;
+  --accent-ink: #08110F;
+
+  color-scheme: dark;
+}
+
+:root[data-persona="luna"] {
+  --accent: #7FB8AE;
+  --accent-dim: #3E625C;
+  --accent-glow: #B6E0D8;
+  --accent-ink: #08110F;
+}
+
+/* Alder's accent is drawn from his own fur and berries, not the old spring
+   green — two personas must not share one colour. */
+:root[data-persona="alder"] {
+  --accent: #C08457;
+  --accent-dim: #5E4433;
+  --accent-glow: #E3B48D;
+  --accent-ink: #120C08;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --dur: .001s; }
+}

@@ -24,7 +24,7 @@ the gate and deployment. This script does not export them or start Compose.
 
 | Setting | Requirement |
 | --- | --- |
-| `THERAPY_AUTH` | `required`. The deployed revision must include account middleware that enforces this setting. |
+| `THERAPY_AUTH` | `required`, using the existing account middleware |
 | `THERAPY_GOOGLE_CLIENT_ID` | Nonempty Google OIDC client ID |
 | `THERAPY_GOOGLE_CLIENT_SECRET_FILE` | Nonempty UTF-8 secret file, private to its owner |
 | `THERAPY_GOOGLE_ISSUER` | If set, `https://accounts.google.com` |
@@ -53,7 +53,9 @@ and its reboot/unlock procedure remain separate deployment prerequisites.
 ## Hostwatch service
 
 Install the checkout at `/opt/therapy` with its Python 3.12+ virtual environment
-and Docker Compose CLI plugin. The interpreter must live outside `/home` and
+and Docker Compose CLI plugin 2.24.0 or later. Compose supports
+`COMPOSE_ENV_FILES` from 2.23.0, and the shipped model also uses optional
+`env_file` entries that require 2.24.0. The interpreter must live outside `/home` and
 `/root`, which the unit hides. Create a dedicated non-root `therapy` account and
 group. Provision a dedicated rootless Docker daemon with its socket at
 `/run/therapy-docker/docker.sock`, accessible to that account, and its own service
@@ -63,8 +65,10 @@ socket would defeat the unit's privilege boundary.
 Install `deploy/systemd/therapy-hostwatch.service` only after those prerequisites
 are ready. Systemd creates the private `/var/lib/therapy-hostwatch` state directory.
 Keep `/opt/therapy` and `/etc/therapy/docker` read-only to the supervisor. Hostwatch
-needs no provider credentials in its unit. It probes loopback port 8000 and runs
-`docker compose --project-name therapy restart therapy` on the dedicated daemon.
+uses `COMPOSE_ENV_FILES=/etc/therapy/vps.env` to read the same file as the VPS
+validator. Make that file readable to the `therapy` account. Hostwatch probes
+loopback port 8000 and runs `docker compose --project-name therapy restart therapy`
+on the dedicated daemon.
 The same restart command runs if the daemon initially fails its health check.
 Recovery only restarts existing containers and never creates or recreates them
 from the checkout's development configuration. Align the production Compose

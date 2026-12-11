@@ -1,4 +1,4 @@
-"""Evaluate fixture STT hypotheses with reviewed-only JiWER metrics (plan O3.4).
+"""Evaluate fixture STT hypotheses with reviewed-only JiWER metrics.
 
 Normalization is explicit and versioned: lowercase Unicode text, replace every
 Unicode punctuation character with a space, then collapse whitespace. Accents
@@ -29,7 +29,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from scripts.observability.fixture_hash import fixture_hash  # noqa: E402
 from scripts.observability.report_io import write_restricted_report  # noqa: E402
 
-SPEECH_FIXTURE_ROOT = REPO_ROOT / "tests/fixtures/observability/speech"
+SPEECH_FIXTURE_ROOT = REPO_ROOT / "tests/data/observability/speech"
 SPEECH_FIXTURE_PATH = SPEECH_FIXTURE_ROOT / "cases.json"
 DEFAULT_OUTPUT_PATH = REPO_ROOT / ".local/obs-eval/speech-report.json"
 NORMALIZATION_ID = "lowercase-strip-unicode-punctuation-v1"

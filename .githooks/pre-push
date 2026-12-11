@@ -69,7 +69,7 @@ fi
 make lint
 
 # Types + suite + coverage need the running stack.
-if ! docker compose ps --status running --format '{{.Service}}' 2>/dev/null | grep -qx therapy; then
+if ! python3 tests/scripts/compose_test_env.py docker compose ps --status running --format '{{.Service}}' 2>/dev/null | grep -qx therapy; then
   echo "pre-push: 'therapy' container is not running — run 'make up' first." >&2
   echo "          (pre-push runs the container test bed; a host-only run would" >&2
   echo "           skip the live-voice pipecat suites — the least-covered code.)" >&2

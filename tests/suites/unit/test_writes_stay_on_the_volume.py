@@ -11,7 +11,7 @@ from typing import cast
 
 import pytest
 
-from tests.type_contracts import HttpTestClient
+from tests.utils.type_contracts import HttpTestClient
 from therapy.memory.__main__ import main as memory_main
 from therapy.server.data_marker import MARKER_NAME
 
@@ -125,7 +125,7 @@ def test_guarded_export_requires_output_before_opening_storage(
     assert list(required.iterdir()) == [required / MARKER_NAME]
 
 
-@pytest.mark.parametrize("name", ["therapy.db", "therapy.db-wal", "therapy.db-shm"])
+@pytest.mark.parametrize("name", ["therapy-v2.db", "therapy-v2.db-wal", "therapy-v2.db-shm"])
 def test_guarded_export_refuses_database_links(
     required: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
 ) -> None:
@@ -254,7 +254,7 @@ def test_guarded_commands_refuse_a_missing_data_directory(
     assert "Verify the volume is mounted" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("path", ["therapy.db", "therapy.db-wal", "therapy.db-shm", "audio/capture.json", ".encrypted-volume"])
+@pytest.mark.parametrize("path", ["therapy-v2.db", "therapy-v2.db-wal", "therapy-v2.db-shm", "audio/capture.json", ".encrypted-volume"])
 @pytest.mark.parametrize("setting", ["0", "1"])
 def test_export_refuses_live_storage(
     volume: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
@@ -274,8 +274,10 @@ def test_export_refuses_a_hard_link_to_live_database(
     from therapy.memory import MemoryStore
 
     monkeypatch.setenv("THERAPY_REQUIRE_DATA_MARKER", setting)
-    MemoryStore(volume).create_session()
-    database = volume / "therapy.db"
+    store = MemoryStore(volume)
+    store.create_session()
+    store.invalidate_connections()
+    database = volume / "therapy-v2.db"
     before = database.read_bytes()
     output = volume / "exports" / "alias.json"
     output.parent.mkdir()

@@ -1,19 +1,30 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import cast
+from importlib.util import find_spec
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
-from therapy.dialogue.register import AdaptiveRegister, Register, register_profile
+from therapy.dialogue.policy import build_system_prompt
 from therapy.perception.emotion import EmotionFrame
 from therapy.perception.emotion_adapter import TurnEmotion, from_record
 from therapy.perception.emotion_mapping import LABEL_SET_8, EmotionMapping
+from therapy.voice import protocol
+
+if TYPE_CHECKING:
+    from therapy.dialogue.register import AdaptiveRegister, Register
+
 
 LABELS = ("angry", "calm", "disgust", "fearful", "happy", "neutral", "sad", "surprised")
 
 
 def service() -> AdaptiveRegister:
+    assert find_spec("therapy.dialogue.register") is not None, (
+        "register service missing"
+    )
+    from therapy.dialogue.register import AdaptiveRegister
+
     return AdaptiveRegister(EmotionMapping.load())
 
 
@@ -200,12 +211,15 @@ def test_negated_or_third_person_words_are_not_self_reports(text: str) -> None:
         ("direct", "brisk", "moderate", "engaged"),
     ],
 )
-def test_register_profiles_define_instructions_and_avatar_state(
+def test_prompt_and_avatar_share_register_without_changing_persona(
     register: Register,
     pace: str,
     challenge: str,
     avatar: str,
 ) -> None:
+    service()
+    from therapy.dialogue.register import register_profile
+
     profile = register_profile(register)
     assert profile.pace == pace
     assert profile.challenge == challenge
@@ -215,7 +229,31 @@ def test_register_profiles_define_instructions_and_avatar_state(
         assert "do not challenge or confront" in profile.instruction
     elif challenge == "moderate":
         assert "moderate challenge tied to the user's own goals" in profile.instruction
+    prompt = build_system_prompt("alder", register=register)
+    assert profile.instruction in prompt
+    assert "You are Alder." in prompt
+    assert "Luna" not in prompt
+    assert "never diagnose" in prompt
+    assert "stop all coaching immediately" in prompt
+    assert "Never use Markdown syntax" in prompt
+    assert "Spanish, English, and Portuguese" in prompt
     assert "uncertain" in profile.instruction
+    assert protocol.register_message(register) == {
+        "type": "register",
+        "register": register,
+        "avatar_state": avatar,
+    }
+    assert protocol.presence_message("thinking") == {
+        "type": "presence",
+        "state": "thinking",
+    }
+
+
+def test_default_prompt_uses_neutral_register() -> None:
+    service()
+    from therapy.dialogue.register import register_profile
+
+    assert register_profile("neutral").instruction in build_system_prompt()
 
 
 @pytest.mark.parametrize(

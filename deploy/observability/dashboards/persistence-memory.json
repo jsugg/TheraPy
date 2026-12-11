@@ -20,6 +20,7 @@
         "x": 0,
         "y": 0
       },
+      "id": 1,
       "targets": [
         {
           "datasource": {
@@ -50,6 +51,7 @@
         "x": 12,
         "y": 0
       },
+      "id": 2,
       "targets": [
         {
           "datasource": {
@@ -80,6 +82,7 @@
         "x": 0,
         "y": 8
       },
+      "id": 3,
       "targets": [
         {
           "datasource": {
@@ -110,6 +113,7 @@
         "x": 6,
         "y": 8
       },
+      "id": 4,
       "targets": [
         {
           "datasource": {
@@ -140,6 +144,7 @@
         "x": 12,
         "y": 8
       },
+      "id": 5,
       "targets": [
         {
           "datasource": {
@@ -170,6 +175,7 @@
         "x": 0,
         "y": 16
       },
+      "id": 6,
       "targets": [
         {
           "datasource": {
@@ -200,6 +206,7 @@
         "x": 12,
         "y": 16
       },
+      "id": 7,
       "targets": [
         {
           "datasource": {

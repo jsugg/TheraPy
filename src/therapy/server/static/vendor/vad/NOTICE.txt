@@ -1,0 +1,11 @@
+ort.wasm.min.mjs, ort-wasm-simd-threaded.mjs, ort-wasm-simd-threaded.wasm
+  onnxruntime-web 1.31.1, unmodified from the npm package. MIT License, Copyright (c) Microsoft Corporation.
+
+silero_vad_v6.onnx
+  Silero VAD v6, the file faster-whisper 1.2.1 ships. MIT License, Copyright (c) 2020-present Silero Team.
+
+sha256
+  c21d9c326d453a4a61398270c804d5979e118540597cb0c07f7b3d64e6098234  ort.wasm.min.mjs
+  30ed0b5cd1182ede931fea448afb567d4dc705ec957af09f108a2be5f770dac3  ort-wasm-simd-threaded.mjs
+  4b884c203b0fa48d057be3332c65513ff85aa3c5bddd6946acc0fab7ecda001d  ort-wasm-simd-threaded.wasm
+  4cbf549b8326f60f80f2536d9eefeb450a9abe83365a098031c89719f1be17d2  silero_vad_v6.onnx

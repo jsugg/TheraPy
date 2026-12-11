@@ -1,7 +1,7 @@
 {
   "id": "luna",
   "name": "Luna",
-  "tagline": "Your wise companion",
-  "light": { "accent": "#2f5d62", "accentSoft": "#d6e6e4" },
-  "dark":  { "accent": "#7fc6c0", "accentSoft": "#20302f" }
+  "tagline": "Steady, curious, unhurried",
+  "light": { "accent": "#3E625C", "accentSoft": "#D6E6E4" },
+  "dark":  { "accent": "#7FB8AE", "accentSoft": "#3E625C" }
 }

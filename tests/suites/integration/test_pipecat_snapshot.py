@@ -1,4 +1,4 @@
-"""Installed-Pipecat telemetry surface vs. the committed snapshot (plan O0.1).
+"""Installed-Pipecat telemetry surface vs. the committed snapshot.
 
 Runs only where Pipecat is installed (the therapy container). An upgrade that
 changes emitted span attributes, tracer scopes, or MetricsFrame payloads must
@@ -13,11 +13,9 @@ import pytest
 
 from therapy.observability.interactions import JsonValue, require_json_object
 
-pipecat = pytest.importorskip("pipecat")
-
 SNAPSHOT = (
     Path(__file__).resolve().parents[2]
-    / "fixtures/observability/pipecat/snapshot-1.5.0.json"
+    / "data/observability/pipecat/snapshot-1.5.0.json"
 )
 
 

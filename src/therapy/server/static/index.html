@@ -3,219 +3,530 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#1b4332">
+  <meta name="theme-color" content="#0B0F0E">
+  <meta name="therapy-shell-version" content="therapy-shell-v99">
   <title>TheraPy</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
-  <link rel="apple-touch-icon" href="/icon-192.png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="stylesheet" href="/ui/tokens.css">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="preload" href="/ui/fonts/inter-latin.woff2" as="font"
+        type="font/woff2" crossorigin>
+  <link rel="preload" href="/ui/fonts/newsreader-latin.woff2" as="font"
+        type="font/woff2" crossorigin>
 </head>
 <body>
+  <!-- Inlined so currentColor resolves against each labelled button. -->
+  <svg width="0" height="0" aria-hidden="true" focusable="false"
+       style="position:absolute">
+    <symbol id="i-threads" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round">
+      <circle cx="5" cy="7" r="1.3"/><line x1="9" y1="7" x2="19" y2="7"/>
+      <circle cx="5" cy="12" r="1.3"/><line x1="9" y1="12" x2="16" y2="12"/>
+      <circle cx="5" cy="17" r="1.3"/><line x1="9" y1="17" x2="18" y2="17"/>
+    </symbol>
+    <symbol id="i-more" viewBox="0 0 24 24" fill="currentColor">
+      <circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/>
+      <circle cx="19" cy="12" r="1.6"/>
+    </symbol>
+    <symbol id="i-mute" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 9v6h4l5 4V5L8 9H4z"/><line x1="17" y1="9" x2="21" y2="15"/>
+      <line x1="21" y1="9" x2="17" y2="15"/>
+    </symbol>
+    <symbol id="i-speaker" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16 9a4 4 0 010 6"/>
+      <path d="M18.5 7a7 7 0 010 10"/>
+    </symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="6 9 12 15 18 9"/>
+    </symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="9" y="3" width="6" height="11" rx="3"/>
+      <path d="M6 11a6 6 0 0012 0"/><line x1="12" y1="17" x2="12" y2="21"/>
+    </symbol>
+    <symbol id="i-aa" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="2.5" y="6" width="19" height="12" rx="2"/>
+      <path d="M6 10h.01M9 10h.01M12 10h.01M15 10h.01M18 10h.01M8 14h8"/>
+    </symbol>
+    <symbol id="i-loop" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M17 8a4 4 0 010 8c-2.5 0-4-2-5-4s-2.5-4-5-4a4 4 0 000 8c2.5 0
+               4-2 5-4s2.5-4 5-4z"/>
+    </symbol>
+    <symbol id="i-send" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 12l16-8-6 16-2.5-6.5L4 12z"/>
+    </symbol>
+    <symbol id="i-play" viewBox="0 0 24 24" fill="currentColor">
+      <path d="M8 5v14l11-7z"/>
+    </symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24" fill="currentColor">
+      <rect x="7" y="5" width="3.5" height="14" rx="1"/>
+      <rect x="13.5" y="5" width="3.5" height="14" rx="1"/>
+    </symbol>
+    <symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.7" stroke-linecap="round">
+      <line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/>
+    </symbol>
+    <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round">
+      <circle cx="11" cy="11" r="6"/><line x1="15.5" y1="15.5" x2="20" y2="20"/>
+    </symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.8" stroke-linecap="round">
+      <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
+    </symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5 7h14M10 7V5h4v2M6 7l1 12h10l1-12"/>
+    </symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="4" y="5" width="16" height="4" rx="1"/>
+      <path d="M5 9v9a1 1 0 001 1h12a1 1 0 001-1V9"/>
+      <line x1="10" y1="13" x2="14" y2="13"/>
+    </symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <line x1="12" y1="14" x2="12" y2="21"/>
+      <path d="M9 3h6l-1 7 3 2v2H7v-2l3-2z"/>
+    </symbol>
+    <symbol id="i-back" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="14 6 8 12 14 18"/>
+    </symbol>
+    <symbol id="i-end" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="8"/><rect x="9" y="9" width="6" height="6" rx="1"/>
+    </symbol>
+    <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="5 12 10 17 19 7"/>
+    </symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 20h4L19 9a2.1 2.1 0 00-3-3L5 17z"/>
+    </symbol>
+  </svg>
+
+  <!-- An installed launch: the mark the OS splash just showed, fading into
+       the shell. Its paths are icon.svg's #mark. -->
+  <div class="launch" aria-hidden="true">
+    <svg class="launch-mark" viewBox="96 96 320 320" focusable="false">
+      <defs>
+        <linearGradient id="launch-moonlight" x1="110" y1="130" x2="350" y2="390" gradientUnits="userSpaceOnUse" gradientTransform="matrix(0.95 0 0 0.95 12.8 12.8)">
+        <stop offset="0" stop-color="#F8F5EB"/><stop offset=".5" stop-color="#DAEAE1"/><stop offset="1" stop-color="#8FC1B2"/>
+        </linearGradient>
+        <radialGradient id="launch-terminator" cx="304" cy="204" r="150" gradientUnits="userSpaceOnUse" gradientTransform="matrix(0.95 0 0 0.95 12.8 12.8)">
+        <stop offset=".55" stop-color="#6E9F91" stop-opacity=".55"/><stop offset=".72" stop-color="#8FC1B2" stop-opacity="0"/>
+        </radialGradient>
+        <linearGradient id="launch-leaf-lit" x1="280" y1="310" x2="400" y2="110" gradientUnits="userSpaceOnUse" gradientTransform="matrix(0.95 0 0 0.95 12.8 12.8)">
+        <stop offset="0" stop-color="#C47F4D"/><stop offset=".55" stop-color="#E2AB76"/><stop offset="1" stop-color="#F2D0A0"/>
+        </linearGradient>
+        <linearGradient id="launch-leaf-shade" x1="280" y1="310" x2="400" y2="110" gradientUnits="userSpaceOnUse" gradientTransform="matrix(0.95 0 0 0.95 12.8 12.8)">
+        <stop offset="0" stop-color="#8A4E2E"/><stop offset=".55" stop-color="#AD6E41"/><stop offset="1" stop-color="#C98D58"/>
+        </linearGradient>
+        <linearGradient id="launch-bud-lit" x1="330" y1="260" x2="400" y2="220" gradientUnits="userSpaceOnUse" gradientTransform="matrix(0.95 0 0 0.95 12.8 12.8)">
+        <stop offset="0" stop-color="#D59A63"/><stop offset="1" stop-color="#F0D19A"/>
+        </linearGradient>
+        <linearGradient id="launch-bud-shade" x1="330" y1="260" x2="400" y2="220" gradientUnits="userSpaceOnUse" gradientTransform="matrix(0.95 0 0 0.95 12.8 12.8)">
+        <stop offset="0" stop-color="#A2653A"/><stop offset="1" stop-color="#CC9A5E"/>
+        </linearGradient>
+        <radialGradient id="launch-halo" cx="242" cy="252" r="160" gradientUnits="userSpaceOnUse" gradientTransform="matrix(0.95 0 0 0.95 12.8 12.8)">
+        <stop offset=".5" stop-color="#9CC8BB" stop-opacity=".07"/><stop offset=".9" stop-color="#9CC8BB" stop-opacity=".04"/>
+        <stop offset="1" stop-color="#9CC8BB" stop-opacity="0"/>
+        </radialGradient>
+        <filter id="launch-glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="18"/></filter>
+        <filter id="launch-paint" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency=".016 .028" numOctaves="3" seed="5" result="mottle"/>
+        <feColorMatrix in="mottle" values=".95 0 0 0 .03 .95 0 0 0 .03 .95 0 0 0 .03 0 0 0 0 1" result="m"/>
+        <feTurbulence type="fractalNoise" baseFrequency=".8" seed="2" result="grain"/>
+        <feColorMatrix in="grain" values=".34 0 0 0 .33 .34 0 0 0 .33 .34 0 0 0 .33 0 0 0 0 1" result="g"/>
+        <feBlend in="g" in2="m" mode="overlay" result="tex"/>
+        <feBlend in="tex" in2="SourceGraphic" mode="soft-light" result="lit"/>
+        <feComposite in="lit" in2="SourceGraphic" operator="in"/>
+        </filter>
+      </defs>
+      <circle class="aura" cx="242.7" cy="252.2" r="152" fill="url(#launch-halo)"/>
+      <use class="aura" href="#launch-moon" opacity=".3" filter="url(#launch-glow)"/>
+      <g filter="url(#launch-paint)">
+        <g>
+          <path d="M295.3 348.1C296.1 347 297.6 346 299.9 342C302.3 337.9 306.5 331.5 309.3 323.9C312.1 316.3 314.4 306.3 316.5 296.3C318.6 286.2 319.6 274.3 321.8 263.8C324 253.3 326.8 241.9 329.7 233.2C332.7 224.5 337 216.3 339.5 211.3C341.9 206.3 343.4 204.7 344.2 203.4A0.9 0.9 0 0 1 342.6 202.2C341.7 203.6 340.1 205.1 337.3 210C334.7 215 329.7 223.1 326.3 232C322.9 240.7 319.6 252.3 316.9 262.8C314.2 273.3 312.7 285.3 310.2 294.9C307.9 304.7 305.1 314 302.3 321.1C299.4 328.1 295.4 333.6 293.1 337.1C291 340.7 289.5 341.6 288.9 342.5A4.3 4.3 0 0 1 295.3 348.1Z" class="stem" fill="#97603A"/>
+          <path d="M213.6 150.8C213.1 150.6 212.5 150.1 210.1 149.7C207.8 149.3 204.3 148.4 199.6 148.4C194.7 148.5 188.6 148.3 181.5 150C174.5 151.7 165.8 153.9 157.4 158.7C148.9 163.6 139.1 170.1 131.1 179C123.1 187.9 114.8 199.5 109.7 212.1C104.5 224.8 100.6 240.1 100 255.1C99.4 270.1 101.2 286.8 106.2 301.9C111.1 317 119.1 332.9 129.6 345.6C139.9 358.3 154 370.5 168.3 378.4C182.7 386.2 200.2 391.4 215.5 393.1C230.9 394.8 247.3 392.3 260.6 388.7C273.9 385 285.7 377.9 295.2 371.1C304.7 364.5 311.9 355.9 317.6 348.7C323.3 341.4 326.7 333.8 329.5 327.5C332.3 321.3 333.4 315.6 334.5 311.1C335.5 306.7 335.6 303.3 335.8 301C336.1 298.8 335.8 298.2 335.8 297.6L335.8 297.6C335.4 298 334.9 298.5 333.4 300C331.9 301.6 329.7 304.2 326.6 306.8C323.5 309.6 319.6 313.2 314.9 316.4C310.1 319.6 304.4 323.4 297.9 326.3C291.5 329.1 283.9 331.9 276.2 333.4C268.5 334.9 260 335.8 251.8 335.2C243.7 334.7 235 332.9 227.3 330.1C219.5 327.2 211.9 323.2 205.3 318.1C198.6 313.1 192.5 306.9 187.4 300.2C182.3 293.4 178 285.6 174.7 277.8C171.4 270 169 261.4 167.6 253.2C166.1 244.9 165.7 236.2 166.1 228.2C166.6 220.1 168.2 212 170.4 204.7C172.7 197.5 176 190.4 179.5 184.6C183 178.7 187.5 173.4 191.3 169.2C195.2 164.9 199.5 161.6 202.7 158.9C205.9 156.2 209 154.4 210.8 153C212.6 151.7 213.2 151.2 213.6 150.8Z" id="launch-moon" fill="url(#launch-moonlight)"/>
+          <path d="M213.6 150.8C213.1 150.6 212.5 150.1 210.1 149.7C207.8 149.3 204.3 148.4 199.6 148.4C194.7 148.5 188.6 148.3 181.5 150C174.5 151.7 165.8 153.9 157.4 158.7C148.9 163.6 139.1 170.1 131.1 179C123.1 187.9 114.8 199.5 109.7 212.1C104.5 224.8 100.6 240.1 100 255.1C99.4 270.1 101.2 286.8 106.2 301.9C111.1 317 119.1 332.9 129.6 345.6C139.9 358.3 154 370.5 168.3 378.4C182.7 386.2 200.2 391.4 215.5 393.1C230.9 394.8 247.3 392.3 260.6 388.7C273.9 385 285.7 377.9 295.2 371.1C304.7 364.5 311.9 355.9 317.6 348.7C323.3 341.4 326.7 333.8 329.5 327.5C332.3 321.3 333.4 315.6 334.5 311.1C335.5 306.7 335.6 303.3 335.8 301C336.1 298.8 335.8 298.2 335.8 297.6L335.8 297.6C335.4 298 334.9 298.5 333.4 300C331.9 301.6 329.7 304.2 326.6 306.8C323.5 309.6 319.6 313.2 314.9 316.4C310.1 319.6 304.4 323.4 297.9 326.3C291.5 329.1 283.9 331.9 276.2 333.4C268.5 334.9 260 335.8 251.8 335.2C243.7 334.7 235 332.9 227.3 330.1C219.5 327.2 211.9 323.2 205.3 318.1C198.6 313.1 192.5 306.9 187.4 300.2C182.3 293.4 178 285.6 174.7 277.8C171.4 270 169 261.4 167.6 253.2C166.1 244.9 165.7 236.2 166.1 228.2C166.6 220.1 168.2 212 170.4 204.7C172.7 197.5 176 190.4 179.5 184.6C183 178.7 187.5 173.4 191.3 169.2C195.2 164.9 199.5 161.6 202.7 158.9C205.9 156.2 209 154.4 210.8 153C212.6 151.7 213.2 151.2 213.6 150.8Z" fill="url(#launch-terminator)"/>
+          <path d="M316.8 276.8C316.8 276.2 316.9 275.8 316.7 273.5C316.5 271.2 316.9 267.5 315.8 263.4C314.6 259.3 312.9 253.3 309.7 249.2C306.4 245 301.1 240.7 296.3 238.4C291.4 236.1 285.5 235.6 280.6 235.2C275.8 234.7 271 235.4 266.9 235.8C262.7 236.1 259 236.9 255.8 237.3C252.7 237.7 249.7 237.9 247.9 238C246 238.2 245.3 238.4 244.7 238.5C245.1 238.7 245.4 239.1 246.8 239.8C248.1 240.7 250.2 242 253 243.3C255.7 244.5 259.2 246 263.1 247.3C267 248.6 271.8 249.7 276.2 251.1C280.7 252.4 285.7 253.6 290 255.3C294.4 257 298.7 258.9 302.1 261.1C305.5 263.3 308.4 266 310.6 268.2C312.8 270.4 314.3 272.9 315.4 274.3C316.4 275.8 316.6 276.4 316.8 276.8Z" class="leaf" fill="url(#launch-leaf-lit)"/>
+          <path d="M316.8 276.8C316.3 276.6 315.8 275.9 313.7 275.4C311.7 274.9 307.9 274 304.4 274C300.9 274.1 296.5 275.4 292.9 275.7C289.2 275.9 286.1 276.7 282.5 275.9C278.8 274.9 274.9 272.7 270.9 270.3C266.9 267.9 262.2 264.6 258.7 261.2C255.1 258 251.7 253.8 249.4 250.7C247.3 247.4 246.1 244.1 245.4 242C244.5 240 244.8 239.1 244.7 238.5C245.1 238.7 245.4 239.1 246.8 239.8C248.1 240.7 250.2 242 253 243.3C255.7 244.5 259.2 246 263.1 247.3C267 248.6 271.8 249.7 276.2 251.1C280.7 252.4 285.7 253.6 290 255.3C294.4 257 298.7 258.9 302.1 261.1C305.5 263.3 308.4 266 310.6 268.2C312.8 270.4 314.3 272.9 315.4 274.3C316.4 275.8 316.6 276.4 316.8 276.8Z" class="leaf" fill="url(#launch-leaf-shade)"/>
+          <path d="M315.9 272.9C315.3 272.2 314.9 270.9 312.6 268.8C310.4 266.7 306.9 262.9 302.6 260.4C298.2 257.8 292.1 255.3 286.6 253.4C281.1 251.4 274.5 250.2 269.7 248.8C264.8 247.4 260.3 245.9 257.5 245C254.8 244.1 254 243.6 253.2 243.3L253.1 243.6C253.8 243.9 254.6 244.5 257.3 245.5C260.1 246.5 264.6 248.1 269.4 249.6C274.2 251.2 280.8 252.7 286.2 254.7C291.5 256.8 297.4 259.3 301.6 261.9C305.7 264.6 308.9 268.3 311 270.2C313 272.3 313.4 273.6 313.9 274.2A1.1 1.1 0 0 1 315.9 272.9Z" class="fine" fill="#F7E3C3" opacity=".45"/>
+          <path d="M302.7 261.6Q297.4 266.5 287.4 265.7M302.7 261.6Q305.6 253.2 299.7 242.7M284 253.3Q280.1 259.8 270 261.8M284 253.3Q284.5 244.1 275.6 235.3M264 247.5Q262.2 250.5 257.5 251.2M264 247.5Q264.2 243.4 260.3 239.3" class="fine" fill="none" stroke="#F7E3C3" stroke-opacity=".38" stroke-width="1.3" stroke-linecap="round"/>
+          <path d="M325.7 239.1C326 239 326.4 238.8 327.7 238.9C329 239 331.2 239.1 333.3 239.7C335.4 240.2 338 241.7 340.4 242.2C342.7 242.8 345 243.6 347.6 243.3C350.2 243 353.2 241.9 356 240.6C358.8 239.4 362.1 237.5 364.6 235.6C367 233.6 369.2 231 370.7 229.1C372.2 227.1 372.9 225 373.4 223.8C374 222.5 373.8 221.9 373.9 221.5C373.7 221.7 373.4 221.9 372.6 222.5C371.7 222.9 370.4 223.9 368.7 224.7C366.9 225.3 364.7 226.3 362.2 226.9C359.7 227.6 356.8 228.1 353.9 228.6C351.1 229.2 347.9 229.6 345 230.2C342.2 230.8 339.3 231.5 336.8 232.3C334.5 233.2 332.4 234.3 330.7 235.2C329.1 236.1 327.7 237.3 327 237.9C326.1 238.6 325.9 238.9 325.7 239.1Z" class="leaf" fill="url(#launch-bud-lit)"/>
+          <path d="M325.7 239.1C325.8 238.7 325.8 238.4 326.3 237.2C326.7 235.9 327.2 233.7 328.4 231.5C329.6 229.2 331.5 226 333.9 223.9C336.3 221.8 339.8 219.9 342.8 219C345.9 218.1 349.3 218.3 352.1 218.4C355.1 218.5 357.7 219.1 360.2 219.5C362.7 219.9 364.9 220.5 366.9 220.8C368.8 221 370.7 221.1 371.8 221.3C373 221.4 373.5 221.5 373.9 221.5C373.7 221.7 373.4 221.9 372.6 222.5C371.7 222.9 370.4 223.9 368.7 224.7C366.9 225.3 364.7 226.3 362.2 226.9C359.7 227.6 356.8 228.1 353.9 228.6C351.1 229.2 347.9 229.6 345 230.2C342.2 230.8 339.3 231.5 336.8 232.3C334.5 233.2 332.4 234.3 330.7 235.2C329.1 236.1 327.7 237.3 327 237.9C326.1 238.6 325.9 238.9 325.7 239.1Z" class="leaf" fill="url(#launch-bud-shade)"/>
+          <path d="M327.9 238.3C328.3 238 328.7 237.4 330.2 236.5C331.8 235.7 334.3 234.1 337.1 233C340 232 344 231.1 347.5 230.3C351 229.5 355.2 228.9 358.2 228.3C361.4 227.5 364.2 226.6 365.9 226C367.6 225.4 368.1 225 368.6 224.8L368.4 224.6C368 224.7 367.4 225 365.7 225.5C364 226.1 361.2 226.9 358.1 227.5C355.1 228.1 350.9 228.5 347.3 229.2C343.8 229.9 339.6 230.6 336.7 231.7C333.6 232.6 331 234.2 329.2 235.1C327.6 236 327.2 236.6 326.8 236.9A0.9 0.9 0 0 1 327.9 238.3Z" class="fine" fill="#F7E3C3" opacity=".45"/>
+          <path d="M336.4 232.5Q335.9 227.2 340.8 221.7M336.4 232.5Q338.9 236.3 345.2 237.2M361.7 227Q361.6 224.6 364.2 222.2M361.7 227Q362.8 228.9 365.6 229.6" class="fine" fill="none" stroke="#F7E3C3" stroke-opacity=".38" stroke-width="1.3" stroke-linecap="round"/>
+          <path d="M343.4 202.8C343.9 202.4 344.2 201.6 346.2 200.2C348.3 198.9 351.9 196.6 355.8 194.9C359.6 193.2 365.1 192.1 369.3 189.9C373.7 187.8 378 185.8 381.5 182.1C385.1 178.5 388.1 173.4 390.8 168C393.4 162.8 395.8 156.2 397.3 150.6C398.6 144.9 399 138.7 399.1 134.1C399.1 129.5 397.9 125.5 397.5 122.9C396.9 120.4 396 119.7 395.7 119C395.6 119.5 395.5 120.1 394.7 121.9C393.9 123.7 392.8 126.5 391 129.7C389.2 132.8 386.7 136.8 383.9 140.7C381 144.7 377.2 149 373.6 153.3C370.1 157.7 365.8 162.1 362.4 166.5C358.9 170.9 355.5 175.4 352.9 179.6C350.2 183.7 348.2 188 346.8 191.3C345.4 194.6 344.6 197.8 344.1 199.8C343.5 201.7 343.5 202.3 343.4 202.8Z" class="leaf" fill="url(#launch-leaf-lit)"/>
+          <path d="M343.4 202.8C343.2 202.2 343 201.7 342.4 199.3C341.9 196.9 340.4 193.1 340 188.6C339.6 183.9 338.9 177.3 340.2 171.6C341.5 166 344.3 159.5 347.7 154.5C351.1 149.6 356.1 145.6 360.5 142C364.8 138.5 369.5 135.7 373.6 133.2C377.7 130.5 381.7 128.3 384.8 126.3C388 124.2 390.8 122.2 392.6 121C394.4 119.8 395.3 119.4 395.7 119C395.6 119.5 395.5 120.1 394.7 121.9C393.9 123.7 392.8 126.5 391 129.7C389.2 132.8 386.7 136.8 383.9 140.7C381 144.7 377.2 149 373.6 153.3C370.1 157.7 365.8 162.1 362.4 166.5C358.9 170.9 355.5 175.4 352.9 179.6C350.2 183.7 348.2 188 346.8 191.3C345.4 194.6 344.6 197.8 344.1 199.8C343.5 201.7 343.5 202.3 343.4 202.8Z" class="leaf" fill="url(#launch-leaf-shade)"/>
+          <path d="M345.9 199.1C346.1 198.2 346.1 196.9 347.5 193.8C348.8 190.6 350.8 185.3 353.9 180.2C357 175.2 361.8 169 366 163.5C370.3 158.1 375.7 152.1 379.4 147.3C383.1 142.6 386.3 137.7 388.2 134.9C390.1 132 390.5 130.8 391 130L390.7 129.8C390.2 130.6 389.8 131.7 387.8 134.6C385.8 137.3 382.4 142 378.6 146.7C374.8 151.3 369.1 157 364.7 162.4C360.2 167.7 355.2 173.9 351.9 179C348.5 184 346.2 189.5 344.7 192.7C343.2 196 343.1 197.4 342.8 198.3A1.5 1.5 0 0 1 345.9 199.1Z" class="fine" fill="#F7E3C3" opacity=".45"/>
+          <path d="M352.3 180.5Q345.4 173.4 346.2 159.7M352.3 180.5Q359.6 182.8 368.8 177.4M367.3 160.6Q361.4 152.3 364.5 138.3M367.3 160.6Q374.5 164.2 384.6 160.2M383.3 141.5Q380.4 137.9 381.3 131.6M383.3 141.5Q386.6 142.9 391.1 140.8" class="fine" fill="none" stroke="#F7E3C3" stroke-opacity=".38" stroke-width="1.3" stroke-linecap="round"/>
+          <path d="M157.2 112.6Q158.3 127.6 169.6 128.7Q158.3 129.8 157.2 144.8Q156.1 129.8 144.9 128.7Q156.1 127.6 157.2 112.6Z" class="fine" fill="#F3E2C2"/>
+        </g>
+      </g>
+    </svg>
+    <p class="launch-name">TheraPy</p>
+  </div>
+
   <div class="app-shell">
-    <header class="app-header" aria-label="Companion header">
-      <div class="header-left">
-        <button id="history" class="icon-button toggle" type="button"
-                aria-label="Conversation history" aria-pressed="false" title="History">📖</button>
-        <button id="model-workspace-button" class="icon-button toggle" type="button"
-                aria-label="Your model and research" aria-pressed="false"
-                title="Your model">🧭</button>
+    <header class="app-header" data-i18n-aria="companionHeader">
+      <button id="history" class="icon-button" type="button"
+              data-i18n-aria="conversations" data-i18n-title="conversations">
+        <svg class="icon" aria-hidden="true"><use href="#i-threads"/></svg>
+      </button>
+      <button id="avatar-pick" class="persona-chip" type="button"
+              aria-haspopup="dialog" data-i18n-aria="chooseCompanion">
+        <span id="avatar-chip-frame" class="avatar-chip-frame" data-presence="offline">
+          <span class="breath-ring" aria-hidden="true"></span>
+          <img id="avatar-chip" src="/avatars/luna/portrait-sm.webp" alt="" width="48" height="48">
+        </span>
+        <span id="avatar-name">Luna</span>
+        <svg class="icon persona-chev" aria-hidden="true"><use href="#i-chev"/></svg>
+      </button>
+      <button id="speaker" class="icon-button toggle" type="button"
+              aria-label="Voice replies" aria-pressed="true" title="Voice replies"
+              data-i18n-aria="voiceReplies" data-i18n-title="voiceReplies">
+        <svg class="icon" aria-hidden="true"><use href="#i-speaker"/></svg>
+      </button>
+      <button id="more" class="icon-button" type="button" aria-haspopup="dialog"
+              data-i18n-aria="more">
+        <svg class="icon" aria-hidden="true"><use href="#i-more"/></svg>
+      </button>
+      <div id="presence" class="presence-pill sr-only" data-presence="offline"
+           aria-live="polite" aria-atomic="true">
+        <span id="presence-dot" aria-hidden="true"></span>
+        <span id="presence-label" data-i18n="presenceReady">Ready</span>
       </div>
-
-      <div class="companion-heading">
-        <h1 id="avatar-name">Rowan</h1>
-        <div id="presence" class="presence-pill" data-presence="offline"
-             aria-live="polite" aria-atomic="true">
-          <span id="presence-dot" aria-hidden="true"></span>
-          <span id="presence-label">Offline</span>
-        </div>
-        <span id="status" class="sr-only" data-state="idle">idle</span>
-      </div>
-
-      <div id="header-controls">
-        <button id="avatar-pick" class="icon-button" type="button"
-                aria-label="Choose companion" aria-haspopup="menu"
-                aria-expanded="false" title="Choose companion">🐾</button>
-        <div id="avatar-picker" class="avatar-picker" role="menu" hidden></div>
-      </div>
+      <span id="status" class="sr-only" data-state="idle">idle</span>
     </header>
 
-    <section class="companion-portrait" aria-label="Companion presence">
+    <section class="companion-portrait" data-i18n-aria="companionPresence">
       <div id="avatar-frame" class="avatar-frame" data-presence="offline"
-           role="button" tabindex="0" aria-label="Open focus mode">
-        <img id="avatar" src="/avatars/rowan/portrait.webp"
-             srcset="/avatars/rowan/portrait-sm.webp 96w, /avatars/rowan/portrait.webp 512w"
-             sizes="(max-width: 520px) 136px, 150px"
-             alt="Rowan companion portrait" width="150" height="150" decoding="async">
+           role="button" tabindex="0" data-i18n-aria="openFocusMode">
+        <span class="breath-ring" aria-hidden="true"></span>
+        <img id="avatar" src="/avatars/luna/portrait.webp"
+             srcset="/avatars/luna/portrait-sm.webp 96w, /avatars/luna/portrait.webp 512w"
+             sizes="(max-width: 520px) 56vw, 220px"
+             alt="Companion portrait" width="220" height="220" decoding="async">
       </div>
-      <p id="avatar-tagline">Your wise companion</p>
+      <p id="avatar-tagline" data-i18n="lunaStyle">Calm, reflective</p>
     </section>
-
-    <div class="content-shell">
-      <section id="history-view" aria-label="Conversation history" hidden>
-        <div id="session-list-view">
-          <button id="session-new" class="primary" type="button">＋ New conversation</button>
-          <div id="session-list"></div>
-        </div>
-        <div id="session-detail" hidden>
-          <div id="session-actions">
-            <button id="history-back" type="button">← Sessions</button>
-            <button id="session-resume" type="button">▶ Continue</button>
-            <button id="session-rename" class="icon-button" type="button"
-                    aria-label="Rename this conversation" title="Rename this conversation">✏️</button>
-            <button id="session-delete" class="icon-button danger" type="button"
-                    aria-label="Delete this conversation" title="Delete this conversation">🗑</button>
-          </div>
-          <h2 id="session-title"></h2>
-          <div id="session-turns"></div>
-        </div>
-      </section>
-
-      <section id="model-workspace" class="workspace" aria-label="Your model" hidden>
-        <header class="workspace-header">
-          <div>
-            <p class="eyebrow">Owner workspace</p>
-            <h2>Your model</h2>
-            <p>Inspect, correct, confirm, or erase anything Rowan has learned.</p>
-          </div>
-          <button id="model-close" type="button" aria-label="Close your model">×</button>
-        </header>
-
-        <form id="graph-filters" class="filter-row" aria-label="Graph filters">
-          <label>Type <select id="graph-type"><option value="">All</option></select></label>
-          <label>Status
-            <select id="graph-status">
-              <option value="">All</option><option>observation</option>
-              <option>proposed</option><option>confirmed</option>
-              <option>rejected</option><option>needs_revalidation</option>
-            </select>
-          </label>
-          <label>Source
-            <select id="graph-source">
-              <option value="">All</option><option>conversation</option>
-              <option>distilled</option><option>user-stated</option><option>inferred</option>
-            </select>
-          </label>
-          <button type="submit">Apply</button>
-        </form>
-
-        <section class="workspace-card" aria-labelledby="graph-heading">
-          <div class="card-heading">
-            <h3 id="graph-heading">Knowledge graph</h3>
-            <button id="graph-view-toggle" type="button" aria-pressed="false">Show graph</button>
-          </div>
-          <svg id="model-graph" class="model-graph" viewBox="0 0 720 300"
-               role="img" aria-label="Knowledge relationship graph" hidden></svg>
-          <div id="model-list" class="model-columns">
-            <section><h4>Claims</h4><div id="model-nodes"></div></section>
-            <section><h4>Relationships</h4><div id="model-edges"></div></section>
-          </div>
-        </section>
-
-        <section class="workspace-card" aria-labelledby="insights-heading">
-          <h3 id="insights-heading">Pending reflections</h3>
-          <div id="pending-insights"></div>
-        </section>
-
-        <section class="workspace-card" aria-labelledby="boundaries-heading">
-          <h3 id="boundaries-heading">Privacy boundaries</h3>
-          <form id="boundary-form" class="filter-row">
-            <label>Rule <select id="boundary-kind"><option>never_store</option><option>never_initiate</option></select></label>
-            <label>Topic or phrase <input id="boundary-value" maxlength="500" required></label>
-            <button type="submit">Add boundary</button>
-          </form>
-          <div id="boundary-list"></div>
-        </section>
-
-        <section class="workspace-card" aria-labelledby="research-heading">
-          <h3 id="research-heading">Research corpus</h3>
-          <form id="research-upload" class="filter-row">
-            <label>Local source <input id="research-file" type="file"
-              accept=".pdf,.png,.jpg,.jpeg,.webp,.html,.htm,.md,.txt" required></label>
-            <button type="submit">Import locally</button>
-          </form>
-          <div id="research-documents"></div>
-        </section>
-
-        <section class="workspace-card" aria-labelledby="proactivity-heading">
-          <h3 id="proactivity-heading">Proactive reflections</h3>
-          <p>Every channel is off until you opt in. Times use your saved timezone.</p>
-          <div id="proactivity-channels"></div>
-          <button id="push-subscribe" type="button">Enable this browser for encrypted push</button>
-          <div id="in-app-outreach" aria-live="polite"></div>
-          <div id="digest-list"></div>
-        </section>
-
-        <section class="workspace-card danger-zone" aria-labelledby="data-heading">
-          <h3 id="data-heading">Your data</h3>
-          <button id="data-export" type="button">Export everything</button>
-          <label>Restore a complete export
-            <input id="data-restore-file" type="file" accept="application/json,.json">
-          </label>
-          <button id="data-restore" type="button">Restore everything</button>
-          <button id="data-delete" class="danger" type="button">Delete everything</button>
-        </section>
-      </section>
-
-      <main id="chat" aria-live="polite" aria-label="Conversation"></main>
+    <div id="network-banner" class="network-banner" role="status" hidden>
+      <span id="network-banner-text"></span>
+      <button id="transport-retry" class="banner-action" type="button"
+              data-i18n="tryAgainNow" hidden>Try again</button>
+      <button id="transport-permission-help" class="banner-action" type="button"
+              data-i18n="whereToAllow" hidden>Where to allow it</button>
+      <button id="transport-text-only" class="banner-action" type="button"
+              data-i18n="keepTyping" hidden>Keep typing</button>
+    </div>
+    <div class="turn-banner" role="status">
+      <span id="turn-status"></span>
+      <button id="turn-retry" class="banner-action" type="button"
+              data-i18n="sayItAgain" hidden>Say it again</button>
     </div>
 
-    <footer id="composer" class="composer" aria-label="Message composer">
-      <button id="connect" class="primary" type="button">Start conversation</button>
-      <div id="controls" hidden>
-        <div class="composer-row">
-          <button id="mic" class="icon-button toggle" type="button"
-                  aria-label="Microphone" aria-pressed="true" title="Microphone">🎙️</button>
-          <input id="text" type="text" placeholder="Type a message…"
-                 autocomplete="off" enterkeyhint="send" aria-label="Message text">
-          <button id="send" class="send-button" type="button"
-                  aria-label="Send message" title="Send">➤</button>
-          <button id="speaker" class="icon-button toggle" type="button"
-                  aria-label="Voice replies" aria-pressed="true" title="Voice replies">🔊</button>
-        </div>
-        <div class="voice-row">
-          <label class="lang-chip" aria-label="Reply language">
-            <span aria-hidden="true">🌐</span>
-            <select id="lang" title="Reply language">
-              <option value="">Auto</option>
-              <option value="es">ES</option>
-              <option value="en">EN</option>
-              <option value="pt">PT</option>
-            </select>
-          </label>
-          <span class="voice-row-actions">
-            <button id="talk" class="hold-button" type="button"
-                    aria-label="Hold to talk" aria-pressed="false" hidden>Hold to talk</button>
-            <button id="mic-mode" class="mode-button" type="button"
-                    aria-label="Switch microphone mode" aria-pressed="false">Open mic</button>
-          </span>
-        </div>
+    <div class="content-shell">
+      <section id="model-workspace" class="workspace" data-i18n-aria="memory" hidden>
+        <header class="workspace-header">
+          <button id="model-close" class="icon-button" type="button" data-i18n-aria="closeMemory">
+            <svg class="icon" aria-hidden="true"><use href="#i-back"/></svg>
+          </button>
+          <h2 data-i18n="memory">Memory</h2>
+        </header>
+        <p id="model-subtitle" class="memory-stat" aria-live="polite"></p>
+
+        <nav id="memory-tabs" class="memory-tabs" role="tablist" data-i18n-aria="memorySections">
+          <button id="memory-tab-memories" type="button" role="tab" aria-selected="true"
+                  aria-controls="memory-panel-memories" data-memory-tab="memories" data-i18n="memories">Memories</button>
+          <button id="memory-tab-outreach" type="button" role="tab" aria-selected="false"
+                  aria-controls="memory-panel-outreach" data-memory-tab="outreach" data-i18n="reachingOut">Check-ins</button>
+          <button id="memory-tab-data" type="button" role="tab" aria-selected="false"
+                  aria-controls="memory-panel-data" data-memory-tab="data" data-i18n="yourData">Your data</button>
+        </nav>
+
+        <section id="memory-panel-memories" class="memory-panel" role="tabpanel"
+                 aria-labelledby="memory-tab-memories" data-memory-panel="memories">
+          <p id="memory-note" class="memory-note" hidden>
+            <span data-i18n="sharedMemorySubtitle">Luna and Alder share one memory.</span>
+            <button id="memory-note-dismiss" class="icon-button" type="button" data-i18n-aria="dismiss">
+              <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+            </button>
+          </p>
+          <section class="constellation-card" aria-labelledby="graph-heading">
+            <h3 id="graph-heading" class="sr-only" data-i18n="sharedMemoryConstellation">Shared memory constellation</h3>
+            <svg id="model-graph" class="model-graph" viewBox="0 0 720 300"
+                 role="img" data-i18n-aria="sharedMemoryConstellation"></svg>
+            <p id="graph-hint" class="graph-hint" data-i18n="tapStarToFilter">Choose a type to filter</p>
+          </section>
+
+          <!-- The page's highest-value action: expands in place to confirm or
+               reject, instead of sending you off to re-filter the list. -->
+          <div id="review-queue-wrap" class="review-queue-wrap" hidden>
+            <button id="review-queue" class="review-queue" type="button"
+                    aria-expanded="false" aria-controls="review-queue-list"></button>
+            <div id="review-queue-list" class="review-queue-list" hidden></div>
+          </div>
+
+          <form id="graph-filters" class="filter-row" data-i18n-aria="memoryFilters">
+            <select id="graph-type" class="sr-only" aria-hidden="true" tabindex="-1"><option value="">All</option></select>
+            <select id="graph-status" class="sr-only" aria-hidden="true" tabindex="-1"><option value="">All</option></select>
+            <div id="graph-type-active" class="active-filter" hidden></div>
+            <div id="graph-status-chips" class="filter-chips" role="group" data-i18n-aria="status"></div>
+          </form>
+
+          <div id="model-list" class="model-columns">
+            <section><h3 data-i18n="claims">Memories</h3><div id="model-nodes"></div></section>
+            <section><h3 data-i18n="relationships">Relationships</h3><div id="model-edges"></div></section>
+          </div>
+
+          <section class="workspace-card" aria-labelledby="insights-heading">
+            <h3 id="insights-heading" data-i18n="pendingReflections">Pending reflections</h3>
+            <div id="pending-insights"></div>
+          </section>
+
+        </section>
+
+        <section id="memory-panel-outreach" class="memory-panel" role="tabpanel"
+                 aria-labelledby="memory-tab-outreach" data-memory-panel="outreach" hidden>
+          <p id="check-ins-intro" class="panel-intro" data-i18n="checkInsIntro">Sometimes the companion reaches out first. You decide when, and how often.</p>
+          <section class="workspace-card" aria-labelledby="proactivity-heading">
+            <h3 id="proactivity-heading" data-i18n="proactiveReflections">Proactive reflections</h3>
+            <p data-i18n="proactivityPrivacy">Each channel stays off until you turn it on. Times use your saved timezone.</p>
+            <div id="push-panel" class="push-panel" data-state="off">
+              <div class="push-head">
+                <h4 data-i18n="pushTitle">Push notifications</h4>
+                <span id="push-state" class="state-pill" data-i18n="pushStateOff">Off</span>
+              </div>
+              <p id="push-consequence" class="consequence" data-i18n="pushOffConsequence">Push is off, so check-ins wait until you open the app.</p>
+              <div class="push-actions">
+                <button id="push-subscribe" type="button" data-i18n="enablePush">Turn on push notifications</button>
+                <button id="push-unsubscribe" type="button" data-i18n="pushTurnOff" hidden>Turn off</button>
+                <button id="push-recheck" type="button" data-i18n="pushCheckAgain" hidden>Check again</button>
+              </div>
+            </div>
+            <div id="proactivity-channels"></div>
+            <div id="in-app-outreach" aria-live="polite"></div>
+            <div id="digest-list"></div>
+          </section>
+          <section class="workspace-card" aria-labelledby="upcoming-check-in-heading">
+            <h3 id="upcoming-check-in-heading" data-i18n="upcomingCheckIn">Coming up</h3>
+            <div id="upcoming-check-in" aria-live="polite"></div>
+          </section>
+          <section class="workspace-card" aria-labelledby="past-check-ins-heading">
+            <h3 id="past-check-ins-heading" data-i18n="pastCheckIns">What's been sent</h3>
+            <div id="past-check-ins"></div>
+          </section>
+        </section>
+
+        <section id="memory-panel-data" class="memory-panel" role="tabpanel"
+                 aria-labelledby="memory-tab-data" data-memory-panel="data" hidden>
+          <section class="workspace-card" id="stored-summary" aria-labelledby="stored-heading">
+            <h3 id="stored-heading" data-i18n="whatsStored">What's stored</h3>
+            <p data-i18n="whatsStoredDesc">A plain count of what's kept here. Open any of them to see it.</p>
+            <div id="stored-counts" class="stored-counts"></div>
+          </section>
+
+          <section class="workspace-card" aria-labelledby="research-heading">
+            <h3 id="research-heading" data-i18n="researchCorpus">Research corpus</h3>
+            <form id="research-upload" class="filter-row">
+              <label><span data-i18n="localSource">Local source</span> <input id="research-file" type="file"
+                accept=".pdf,.png,.jpg,.jpeg,.webp,.html,.htm,.md,.txt" required></label>
+              <button type="submit" data-i18n="importLocally" disabled>Import locally</button>
+            </form>
+            <div id="research-documents"></div>
+          </section>
+
+          <section class="workspace-card" aria-labelledby="boundaries-heading">
+            <h3 id="boundaries-heading" data-i18n="limitsTitle">Limits</h3>
+            <p data-i18n="limitsDesc">Rules the companion keeps. Add a topic to never store, or one to never raise first.</p>
+            <form id="boundary-form" class="filter-row">
+              <label><span data-i18n="rule">Rule</span>
+                <select id="boundary-kind">
+                  <option value="never_store" data-i18n="boundaryKindNeverStore">Never store a topic</option>
+                  <option value="never_initiate" data-i18n="boundaryKindNeverInitiate">Never raise a topic first</option>
+                </select></label>
+              <label><span data-i18n="topicOrPhrase">Topic or phrase</span> <input id="boundary-value" maxlength="500" required data-i18n-placeholder="boundaryExample" placeholder="For example: work"></label>
+              <button type="submit" data-i18n="addBoundary">Add boundary</button>
+            </form>
+            <div id="boundary-list"></div>
+          </section>
+
+          <section class="workspace-card" aria-labelledby="export-heading">
+            <h3 id="export-heading" data-i18n="exportTitle">Export</h3>
+            <p data-i18n="exportDesc">Downloads everything above as one JSON file you can keep or move to another device.</p>
+            <button id="data-export" type="button" data-i18n="exportEverything">Export everything</button>
+          </section>
+
+          <section class="workspace-card" aria-labelledby="import-heading">
+            <h3 id="import-heading" data-i18n="importTitle">Import</h3>
+            <p data-i18n="importDesc">Loads a previous export, replacing what's here now — it swaps your data, it does not merge.</p>
+            <div class="filter-row">
+              <label><span data-i18n="restoreCompleteExport">Restore a complete export</span>
+                <input id="data-restore-file" type="file" accept="application/json,.json">
+              </label>
+              <button id="data-restore" type="button" data-i18n="restoreEverything" disabled>Restore everything</button>
+            </div>
+          </section>
+
+          <section class="workspace-card danger-zone" id="delete-card" aria-labelledby="data-heading">
+            <h3 id="data-heading" data-i18n="deleteTitle">Delete</h3>
+            <p data-i18n="deleteDesc">Erases it all — everything learned, every conversation, every limit and note. Nothing is exported first, and it cannot be undone.</p>
+            <button id="data-delete" class="danger-outline" type="button" data-i18n="deleteEverything">Delete everything</button>
+          </section>
+        </section>
+      </section>
+
+      <!-- Which conversation this is. Outside the transcript's live region, or
+           opening one would announce its name as if it had just been said. -->
+      <h2 id="session-title" class="session-heading" hidden></h2>
+      <main id="chat" aria-live="polite" data-i18n-aria="conversation"></main>
+      <p id="talk-hint" class="talk-hint" data-i18n="talk" aria-hidden="true">Press or hold to talk</p>
+      <!-- `aria-busy` on the transcript silences its own live region while the
+           skeletons are up, so the one polite load message goes out here. -->
+      <p id="transcript-status" class="sr-only" role="status" aria-live="polite"></p>
+      <p id="voice-cue-status" class="sr-only" role="status" aria-live="polite"></p>
+    </div>
+
+    <footer id="composer" class="composer dock" aria-label="Message composer"
+            data-i18n-aria="messageComposer">
+      <button id="connect" class="sr-only" type="button" hidden data-i18n="startConversationLabel">Start conversation</button>
+      <div id="recording-cue" class="recording-cue" aria-hidden="true" hidden>
+        <span class="rec-dot"></span>
       </div>
+      <div id="controls" class="dock-row">
+        <button id="text-toggle" class="aux" type="button" data-i18n-aria="typeMessage"
+                data-i18n-title="typeMessage">
+          <svg class="icon" aria-hidden="true"><use href="#i-aa"/></svg>
+        </button>
+        <div id="textfield" class="textfield">
+          <input id="text" type="text" autocomplete="off" enterkeyhint="send"
+                 data-i18n-placeholder="typeMessage" data-i18n-aria="messageText">
+          <button id="send" class="send-button" type="button" data-i18n-aria="send">
+            <svg class="icon" aria-hidden="true"><use href="#i-send"/></svg>
+          </button>
+        </div>
+        <button id="mic" class="halo" type="button" aria-pressed="false"
+                data-i18n-aria="talk">
+          <span class="halo-level" aria-hidden="true"></span>
+          <svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg>
+        </button>
+        <button id="hands-free" class="aux" type="button" aria-pressed="false"
+                data-i18n-title="handsFree"
+                data-i18n-aria="handsFree">
+          <svg class="icon" aria-hidden="true"><use href="#i-loop"/></svg>
+        </button>
+      </div>
+      <select id="lang" hidden aria-hidden="true" tabindex="-1">
+        <option value="" data-i18n="automatic">Auto</option><option value="es">ES</option>
+        <option value="en">EN</option><option value="pt">PT</option>
+      </select>
     </footer>
   </div>
 
+  <div id="sessions-scrim" class="sessions-scrim" hidden></div>
+  <aside id="sessions-panel" class="sessions-panel" aria-hidden="true"
+         aria-labelledby="sessions-title" tabindex="-1" hidden>
+    <header class="sessions-head">
+      <h2 id="sessions-title" data-i18n="conversations">Conversations</h2>
+      <button id="sessions-close" class="icon-button" type="button" data-i18n-aria="close">
+        <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </header>
+    <label class="sessions-search">
+      <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+      <input id="session-search" type="search" enterkeyhint="search" autocomplete="off"
+             autocorrect="off" spellcheck="false"
+             data-i18n-placeholder="searchConversations"
+             data-i18n-aria="searchConversations">
+      <span id="session-count" class="sessions-count" role="status" aria-live="polite" hidden></span>
+      <button id="session-search-clear" class="sessions-search-clear" type="button"
+              data-i18n-aria="clearSearch" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </label>
+    <button id="session-new" class="sessions-new" type="button">
+      <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>
+      <span data-i18n="newConversation">New conversation</span>
+    </button>
+    <div id="session-list" class="sessions-list"></div>
+  </aside>
+
   <section id="focus-mode" class="focus-mode" hidden aria-hidden="true"
-           role="dialog" aria-modal="true" aria-label="Focus mode"
+           role="dialog" aria-modal="true" data-i18n-aria="focusMode"
            aria-describedby="focus-hint">
-    <button id="focus-exit" type="button" aria-label="Exit focus mode">
-      <span aria-hidden="true">×</span>
+    <button id="focus-exit" type="button" data-i18n-aria="exitFocusMode">
+      <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
     </button>
     <div class="focus-mode__content">
       <div id="focus-avatar-frame" data-presence="offline">
-        <img id="focus-avatar" src="/avatars/rowan/portrait.webp"
-             alt="Rowan companion portrait" decoding="async">
+        <img id="focus-avatar" src="/avatars/luna/portrait.webp"
+             alt="Companion portrait" decoding="async">
       </div>
-      <p id="focus-presence" aria-live="polite" aria-atomic="true">Offline</p>
-      <p id="focus-hint">Just speak to talk — tap × to leave focus</p>
+      <p id="focus-presence" aria-live="polite" aria-atomic="true" data-i18n="presenceReady">Ready</p>
+      <p id="focus-hint" data-i18n="focusHint">Just speak to talk; use the close button to leave focus</p>
     </div>
   </section>
 
   <audio id="bot-audio" autoplay playsinline></audio>
   <dialog id="model-detail" aria-labelledby="model-detail-title">
-    <form method="dialog"><button class="dialog-close" aria-label="Close">×</button></form>
-    <h2 id="model-detail-title">Claim detail</h2>
+    <form method="dialog">
+      <button class="dialog-close icon-button" data-i18n-aria="close">
+        <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </form>
+    <h2 id="model-detail-title" data-i18n="claimDetail">Memory detail</h2>
     <div id="model-detail-body"></div>
   </dialog>
+  <dialog id="crisis-resources" aria-labelledby="crisis-heading">
+    <form method="dialog">
+      <button class="dialog-close icon-button" aria-label="Close" data-i18n-aria="close">
+        <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </form>
+    <h2 id="crisis-heading" data-i18n="crisisResources">Crisis resources</h2>
+    <ul id="crisis-contacts"></ul>
+    <p id="crisis-deployment-text"></p>
+    <p id="crisis-fallback">
+      <span id="crisis-local-emergency" data-i18n="crisisLocalEmergency">For immediate danger, call your local emergency number.</span>
+      <span id="crisis-regional-emergency"></span>
+      <a href="https://findahelpline.com/" rel="noreferrer">Find a Helpline</a>
+    </p>
+    <div id="crisis-country-settings" hidden>
+      <label for="crisis-country" data-i18n="crisisCountry">Country for crisis contacts</label>
+      <select id="crisis-country" disabled>
+        <option value="" data-i18n="crisisCountryAuto">Automatic</option>
+      </select>
+      <p id="crisis-country-status" role="status"></p>
+    </div>
+  </dialog>
+  <script src="/capture-v62/i18n.js"></script>
+  <script id="crisis-resources-script" src="/ui/crisis-resources.js" async></script>
+  <script src="/ui/transport.js"></script>
+  <script src="/ui/reconnect.js"></script>
+  <script src="/capture-v62/turn.js"></script>
+  <script src="/ui/dates.js"></script>
+  <script src="/ui/sheet.js"></script>
+  <script src="/ui/toast.js"></script>
+  <script src="/ui/app-update.js"></script>
+  <script src="/ui/sessions.js"></script>
+  <script src="/ui/memory.js"></script>
+  <script src="/ui/constellation.js"></script>
+  <script src="/ui/voice-wave.js"></script>
+  <script src="/ui/cues.js"></script>
   <script src="/companion.js"></script>
-  <script src="/app.js"></script>
+  <script src="/ui/answer-ownership.js"></script>
+  <script type="module" src="/capture-v62/bootstrap.js"></script>
 </body>
 </html>

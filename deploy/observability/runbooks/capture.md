@@ -17,7 +17,11 @@ violation is a hard release-gate failure.
 
 - `sum(increase(therapy_llm_capture_records_total[15m])) by (status)`
 - `time() - therapy_llm_capture_oldest_unexported_unixtime_seconds`
-- `sum(increase(therapy_broad_span_drops_total[5m])) by (reason)`
+- `sum(increase(therapy_broad_span_attribute_drops_total{scope="therapy.broad"}[5m])) by (reason)`
+  — a forbidden key on a span we own. Drop the scope filter and this is dominated
+  by vendor instrumentation shedding `url.path`, which is the guard working.
+- `sum(increase(therapy_broad_spans_dropped_total[5m])) by (scope, reason)`
+  — whole spans lost. This is the one that means telemetry is missing.
 - Dashboard 6 (telemetry health) and dashboard 5 (§9 SLI row).
 
 ## First three commands

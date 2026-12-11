@@ -20,7 +20,7 @@ def test_webpush_sender_forwards_ttl_urgency_topic_and_vapid_claims(
         return SimpleNamespace(status_code=201)
 
     keys = VapidKeys(tmp_path)
-    monkeypatch.setattr(keys, "ensure", lambda: None)
+    monkeypatch.setattr(keys, "ensure", lambda: tmp_path / "private.pem")
     monkeypatch.setenv("THERAPY_VAPID_SUBJECT", "mailto:owner@example.test")
     monkeypatch.setattr(pywebpush, "webpush", capture_webpush)
     sender = WebPushSender(keys)
@@ -40,7 +40,7 @@ def test_webpush_sender_forwards_ttl_urgency_topic_and_vapid_claims(
     assert sent["ttl"] == 3_600
     assert sent["headers"] == {"Urgency": "high", "Topic": "session-42"}
     assert sent["vapid_claims"] == {"sub": "mailto:owner@example.test"}
-    assert sent["vapid_private_key"] == str(keys.path)
+    assert sent["vapid_private_key"] == str(tmp_path / "private.pem")
 
 
 def test_webpush_sender_defaults_to_normal_urgency_without_topic(
@@ -55,7 +55,7 @@ def test_webpush_sender_defaults_to_normal_urgency_without_topic(
         return SimpleNamespace(status_code=201)
 
     keys = VapidKeys(tmp_path)
-    monkeypatch.setattr(keys, "ensure", lambda: None)
+    monkeypatch.setattr(keys, "ensure", lambda: tmp_path / "private.pem")
     monkeypatch.setattr(pywebpush, "webpush", capture_webpush)
     sender = WebPushSender(keys)
 
@@ -76,7 +76,7 @@ def test_webpush_sender_rejects_invalid_topic(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_topic: str
 ) -> None:
     keys = VapidKeys(tmp_path)
-    monkeypatch.setattr(keys, "ensure", lambda: None)
+    monkeypatch.setattr(keys, "ensure", lambda: tmp_path / "private.pem")
     sender = WebPushSender(keys)
 
     with pytest.raises(ValueError, match="1-32 URL-safe characters"):

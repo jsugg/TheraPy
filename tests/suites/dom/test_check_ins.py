@@ -1,0 +1,861 @@
+"""Check-ins is where the app asks to break the silence, so it is the section
+that can least afford to read like a settings dump — and it used to be one.
+
+The panel was a raw per-channel form (enabled, timezone, quiet-from, quiet-until,
+delivery time, day, frequency, topic) with a bare "Enable push" button and no
+word of what any of it was for. Two of the four channel headings rendered as
+their raw constant — ``channel_push`` and ``channel_check_in`` had no
+translation, so ``t()`` returned the key — and the ledger of what was actually
+sent, which the server already keeps and serves at ``/api/proactivity/jobs``,
+was not shown at all. For a feature where the app initiates contact, that was
+the wrong amount of clarity.
+
+The honest rebuild frames it: a permanent line saying what check-ins are, every
+channel named in words, the push toggle stated as a consequence, and a real
+history of what was sent — grouped by the same recency rule every dated list in
+the app shares. These pin that page now that it exists.
+
+The parts that stay owner-blocked are deliberately not asserted here: the
+four-level cadence has no backend to stand on (the server models only
+``enabled`` plus ``frequency`` of daily/weekly), per-check-in *Skip* and *Not
+this topic* have no endpoint, and *whether it was opened* has no field on the
+job. Those are flagged in the spec, not faked in a test.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from datetime import datetime
+
+import pytest
+from playwright.sync_api import expect
+
+from tests.suites.dom.harness import AppHarness
+
+pytestmark = pytest.mark.dom
+
+OUTREACH_PANEL = "[data-memory-panel='outreach']"
+# The workspace scrolls inside its own box, so these cards sit below the fold; a
+# shot has to be scoped to them or it frames the panel top instead of the block.
+_CHANNEL_CARD = f"{OUTREACH_PANEL} .channel-settings"
+_UPCOMING_CARD = (
+    f"{OUTREACH_PANEL} section[aria-labelledby='upcoming-check-in-heading']"
+)
+_PAST_CARD = f"{OUTREACH_PANEL} section[aria-labelledby='past-check-ins-heading']"
+
+# A snake_case identifier of the kind a constant leaks: two lowercase runs
+# joined by an underscore. `channel_check_in`, `never_store`, `delivered_at` all
+# match; an ordinary hyphenated or spaced phrase does not.
+SNAKE_CASE = re.compile(r"[a-z]+_[a-z]+")
+
+
+def _channel(**overrides: object) -> dict[str, object]:
+    """One channel's settings, complete enough that `renderProactivity` renders.
+
+    The form reads every field; a missing one throws mid-render and the failure
+    reads as a fixture bug rather than the finding under test.
+    """
+    base: dict[str, object] = {
+        "channel": "check_in",
+        "enabled": False,
+        "timezone": "UTC",
+        "timezone_source": "auto",
+        "timezone_declined": None,
+        "quiet_start": "22:00",
+        "quiet_end": "07:00",
+        "schedule_time": "18:00",
+        "schedule_day": 3,
+        "frequency": "weekly",
+        "topic": None,
+        "updated_at": "2026-07-20T00:00",
+    }
+    base.update(overrides)
+    return base
+
+
+def _job(**overrides: object) -> dict[str, object]:
+    """One decoded job ledger record, as `/api/proactivity/jobs` returns it."""
+    base: dict[str, object] = {
+        "id": "j1",
+        "channel": "check_in",
+        "due_at": "2026-07-20T18:00",
+        "idempotency_key": "k1",
+        "topic": None,
+        "payload": {},
+        "state": "delivered",
+        "attempt_count": 1,
+        "next_attempt_at": None,
+        "result": {"in_app": 1},
+        "created_at": "2026-07-20T18:00",
+        "updated_at": "2026-07-20T18:00",
+        "delivered_at": "2026-07-20T18:00",
+        "opened_at": None,
+    }
+    base.update(overrides)
+    return base
+
+
+def stub_check_ins(
+    app: AppHarness,
+    *,
+    channels: list[dict[str, object]] | None = None,
+    jobs: list[dict[str, object]] | None = None,
+) -> None:
+    """Answer every endpoint the workspace loads, so the panel reaches render.
+
+    `loadWorkspace` fans out across the graph, the corpus, the sessions and
+    proactivity; proactivity itself now fans out across settings, in-app
+    messages, digests and the job ledger. Any one unanswered is a 404 that
+    aborts the render before the assertion is reached.
+    """
+    app.api["/api/graph"] = {
+        "nodes": [],
+        "edges": [],
+        "boundaries": [],
+        "pending_insights": [],
+    }
+    app.api["/api/research"] = {"documents": []}
+    app.api["/api/sessions"] = {"sessions": []}
+    app.api["/api/proactivity"] = {
+        "channels": channels if channels is not None else [_channel()],
+    }
+    app.api["/api/proactivity/in-app"] = {"messages": []}
+    app.api["/api/proactivity/digests"] = {"digests": []}
+    app.api["/api/proactivity/jobs"] = {"jobs": jobs or []}
+
+
+def open_check_ins(app: AppHarness) -> None:
+    """Open the workspace and show its check-ins tab, settled enough to read.
+
+    `setWorkspaceVisible` fires `loadWorkspace` and forgets it. Unhiding the
+    panel is synchronous, so waiting only on that returns while the fan-out is
+    still in flight, and everything the fan-out draws — the channel forms, the
+    upcoming block, the history — is absent for as long as the slowest of four
+    parallel requests takes. `locator.count()` does not wait, so every count
+    read after this helper was reading a mid-render DOM and passing only because
+    a stubbed request usually answers faster than the next statement runs.
+
+    The second wait is on the app's own readiness signal rather than on any one
+    element: `loadWorkspace` marks the model lists `aria-busy` before its first
+    `await` and clears it in `finally` when the last load in flight is done, and
+    `renderProactivity` has run by then. Waiting on the presence of a specific
+    element would be the wrong window — the tests that assert something is
+    *absent* would pass while the render that would have produced it was still
+    on its way.
+    """
+    app.page.evaluate("() => setWorkspaceVisible(true)")
+    app.page.evaluate("() => window.MemorySurface.select('outreach')")
+    app.page.wait_for_selector(f"{OUTREACH_PANEL}:not([hidden])")
+    # `state="attached"`: the model lists carry the signal but belong to another
+    # tab, so on the check-ins tab they are present and hidden. The default
+    # `state="visible"` waits for a visibility this panel never grants.
+    app.page.wait_for_selector(
+        "#model-nodes:not([aria-busy])", state="attached", timeout=6000
+    )
+
+
+def _panel_text(app: AppHarness) -> str:
+    """Everything the check-ins panel says, whether or not it is on screen."""
+    return app.page.locator(OUTREACH_PANEL).text_content() or ""
+
+
+def test_check_ins_open_with_a_permanent_definition(app: AppHarness) -> None:
+    """A pin: the page says what a check-in is and who starts it.
+
+    The one thing this section owes a person, before any control, is what it
+    does — that the app sometimes reaches out first, and that they decide the
+    terms. Present even with no channels configured, since it is chrome.
+    """
+    stub_check_ins(app, channels=[])
+    open_check_ins(app)
+
+    intro = app.page.locator("#check-ins-intro")
+    assert intro.count() == 1, "the check-ins page has no definition line"
+    text = intro.text_content() or ""
+    assert len(text.strip()) > 30, f"the definition line says too little: {text!r}"
+    app.screenshot("check-ins-overview")
+
+
+def test_every_channel_is_named_in_words_not_a_raw_key(app: AppHarness) -> None:
+    """A pin: channel headings read as words, not the raw ``channel_*`` key.
+
+    `t()` returns the key when a string is missing, and those two are missing, so
+    the constant reaches the surface. A person reading their check-in settings
+    should never see the column the server files them under.
+    """
+    stub_check_ins(
+        app,
+        channels=[_channel(channel="push"), _channel(channel="check_in")],
+    )
+    open_check_ins(app)
+
+    headings = app.page.evaluate(
+        """() => [...document.querySelectorAll(
+            "[data-memory-panel='outreach'] .channel-settings h4")]
+            .map((h) => h.textContent || "")""",
+    )
+    assert headings, "the channels rendered no headings"
+    for heading in headings:
+        assert "channel_" not in heading, f"a raw key reached the page: {heading!r}"
+        assert not SNAKE_CASE.search(heading), (
+            f"a raw key reached the page: {heading!r}"
+        )
+
+
+def test_push_reads_as_a_consequence_not_a_bare_toggle(app: AppHarness) -> None:
+    """A pin: push states what it changes, not a bare "Enable push" toggle.
+
+    A toggle with no consequence is the reason people leave notifications off:
+    they cannot tell what turning it on, or leaving it off, will do. Off, the
+    page must say that check-ins wait until the app is opened.
+    """
+    stub_check_ins(app)
+    open_check_ins(app)
+
+    consequence = app.page.locator("#push-consequence")
+    assert consequence.count() == 1, "push has no stated consequence"
+    text = consequence.text_content() or ""
+    assert len(text.strip()) > 20, f"the push consequence says too little: {text!r}"
+    # A sentence, not a label: more than two words.
+    assert len(text.split()) > 2, f"the push consequence is not a sentence: {text!r}"
+
+
+def _fake_push_subscription(app: AppHarness, *, subscribed: bool) -> None:
+    """Put a live (or absent) push subscription behind the service worker, so the
+    push state paints without a real Push service. Set before the panel opens —
+    the load-time render reads `getSubscription` once."""
+    app.page.evaluate(
+        """(subscribed) => {
+            navigator.serviceWorker.getRegistration = async () => ({
+                pushManager: {
+                    getSubscription: async () =>
+                        subscribed ? { endpoint: "https://example.test/x" } : null,
+                },
+            });
+        }""",
+        subscribed,
+    )
+
+
+def _push_labels(app: AppHarness) -> dict[str, object]:
+    """The push button and its consequence line, each resolved to on/off by the
+    words actually on screen — the two the owner watched disagree."""
+    return app.page.evaluate(
+        """() => {
+            const t = (k) => window.I18n.t(k);
+            const button = (document.getElementById("push-subscribe").textContent || "").trim();
+            const caption = (document.getElementById("push-consequence").textContent || "").trim();
+            return {
+                button, caption,
+                buttonOn: button === t("pushEnabled"),
+                buttonOff: button === t("enablePush"),
+                captionOn: caption === t("pushOnConsequence"),
+                captionOff: caption === t("pushOffConsequence"),
+            };
+        }"""
+    )
+
+
+def test_push_button_and_caption_agree_when_a_subscription_exists(
+    app: AppHarness,
+) -> None:
+    """A pin: the push button and its caption agree on one on/off state.
+
+    The button and its consequence line are one state. With a live subscription
+    both must say on; the bug painted the caption on load and the button only on
+    click, so opening check-ins with push already granted showed "Enable push"
+    over "Push is on" (and, just after granting, "enabled" over "Push is off").
+    """
+    stub_check_ins(app)
+    _fake_push_subscription(app, subscribed=True)
+    open_check_ins(app)
+
+    # The caption reaches "on" in either version; the button is what regressed.
+    app.page.wait_for_function(
+        """() => (document.getElementById("push-consequence").textContent || "").trim()
+            === window.I18n.t("pushOnConsequence")"""
+    )
+    labels = _push_labels(app)
+    assert labels["buttonOn"], (
+        f"push is subscribed and the caption says on, but the button still reads "
+        f"{labels['button']!r} — control and caption disagree"
+    )
+    assert labels["captionOn"], labels
+    assert labels["buttonOn"], labels
+    app.screenshot("push-on-button-and-caption-agree")
+
+
+def test_push_button_and_caption_agree_when_no_subscription_exists(
+    app: AppHarness,
+) -> None:
+    """The off polarity: with no subscription both the button and the caption read
+    off, so the two never contradict each other."""
+    stub_check_ins(app)
+    _fake_push_subscription(app, subscribed=False)
+    open_check_ins(app)
+
+    app.page.wait_for_function(
+        """() => (document.getElementById("push-consequence").textContent || "").trim()
+            === window.I18n.t("pushOffConsequence")"""
+    )
+    labels = _push_labels(app)
+    assert labels["buttonOff"], (
+        f"with no push subscription the button should read off, got {labels!r}"
+    )
+    assert labels["captionOff"], (
+        f"with no push subscription the caption should read off, got {labels!r}"
+    )
+    app.screenshot("push-off-button-and-caption-agree")
+
+
+def test_turn_off_deletes_the_subscription_and_says_push_is_off(
+    app: AppHarness,
+) -> None:
+    """With push on, Turn off removes the server's row for this endpoint (filed
+    under the SHA-256 of the endpoint), unsubscribes the browser, and repaints off."""
+    endpoint = "https://example.test/x"
+    subscription_id = hashlib.sha256(endpoint.encode()).hexdigest()
+    stub_check_ins(app)
+    app.api[f"/api/push/subscriptions/{subscription_id}"] = {"deleted": subscription_id}
+    app.page.evaluate(
+        """(endpoint) => {
+            window.__subscribed = true;
+            const subscription = { endpoint, unsubscribe: async () => {
+                window.__subscribed = false; return true; } };
+            navigator.serviceWorker.getRegistration = async () => ({
+                pushManager: { getSubscription: async () => (window.__subscribed ? subscription : null) },
+            });
+        }""",
+        endpoint,
+    )
+    open_check_ins(app)
+    turn_off = app.page.locator("#push-unsubscribe")
+    expect(turn_off).to_be_visible()
+
+    with app.page.expect_request(
+        lambda request: (
+            request.method == "DELETE"
+            and request.url.endswith(f"/api/push/subscriptions/{subscription_id}")
+        )
+    ):
+        turn_off.click()
+
+    expect(turn_off).to_be_hidden()
+    assert app.page.evaluate("() => window.__subscribed") is False
+    labels = _push_labels(app)
+    assert labels["buttonOff"], labels
+    assert labels["captionOff"], labels
+
+
+def test_past_check_ins_are_grouped_by_recency_and_name_what_was_sent(
+    app: AppHarness,
+) -> None:
+    """A pin: the ledger the server keeps is shown, grouped by recency.
+
+    ``/api/proactivity/jobs`` already records every delivered contact; the page
+    ignores it. A person deciding whether the companion reaches out too much has
+    nothing to look at. The history groups by the shared recency rule and names
+    the topic of each.
+    """
+    stub_check_ins(
+        app,
+        jobs=[
+            _job(id="a", topic="work stress", delivered_at="2026-07-20T18:00"),
+            _job(id="b", topic="sleep", delivered_at="2026-07-13T18:00"),
+            # A job that never landed is not part of the history of what was sent.
+            _job(id="c", topic="ignored", state="pending", delivered_at=None),
+        ],
+    )
+    open_check_ins(app)
+    app.page.wait_for_function(
+        "() => document.querySelectorAll('#past-check-ins .check-in-entry').length >= 2",
+    )
+
+    history = app.page.locator("#past-check-ins").text_content() or ""
+    assert "work stress" in history, f"a sent check-in's topic is missing: {history!r}"
+    assert "sleep" in history, f"a sent check-in's topic is missing: {history!r}"
+    assert "ignored" not in history, "an undelivered job leaked into the history"
+
+    # Grouped, not a flat dump: at least one recency heading is present.
+    groups = app.page.locator("#past-check-ins .check-in-group h4")
+    assert groups.count() >= 1, "the history is not grouped by recency"
+
+
+def test_a_delivered_check_in_shows_its_topic_not_its_state_enum(
+    app: AppHarness,
+) -> None:
+    """The inverse: the history speaks in words, not the job's state machine.
+
+    This is what fails if the rebuild renders the job dict raw — the `delivered`
+    / `pending` states and the `snake_case` fields would ride along with the
+    topic they were meant to replace.
+    """
+    stub_check_ins(
+        app,
+        jobs=[_job(topic="my week", delivered_at="2026-07-20T18:00")],
+    )
+    open_check_ins(app)
+    app.page.wait_for_function(
+        "() => document.querySelectorAll('#past-check-ins .check-in-entry').length >= 1",
+    )
+
+    history = app.page.locator("#past-check-ins").text_content() or ""
+    assert "my week" in history, f"the topic is missing: {history!r}"
+    assert "delivered" not in history, "the raw job state leaked into the history"
+    leak = SNAKE_CASE.search(history)
+    assert leak is None, f"the history leaked a schema token: {leak.group(0)!r}"
+
+
+def test_the_check_ins_page_speaks_in_sentences_not_raw_schema(
+    app: AppHarness,
+) -> None:
+    """A pin: the panel speaks in sentences, never a raw ``channel_check_in`` key.
+
+    The contract for the whole surface in one assertion: no raw key, no
+    snake_case anywhere a person deciding how the app contacts them can read it.
+    Guards the once-leaking channel heading and any future leak.
+    """
+    stub_check_ins(
+        app,
+        channels=[_channel(channel="push"), _channel(channel="check_in")],
+        jobs=[_job(topic="a plain topic", delivered_at="2026-07-20T18:00")],
+    )
+    open_check_ins(app)
+    app.page.wait_for_function(
+        "() => document.querySelectorAll('#past-check-ins .check-in-entry').length >= 1",
+    )
+
+    app.screenshot("check-ins-populated", _PAST_CARD)
+
+    text = _panel_text(app)
+    leak = SNAKE_CASE.search(text)
+    assert leak is None, f"the check-ins page leaked a schema token: {leak.group(0)!r}"
+
+
+_CADENCE_CHIPS = f"{OUTREACH_PANEL} .channel-settings .filter-chip[data-cadence]"
+
+
+def test_cadence_is_one_three_state_control_not_a_checkbox_and_a_dropdown(
+    app: AppHarness,
+) -> None:
+    """A pin: cadence is one Off/Weekly/Daily chip group, not checkbox + dropdown.
+
+    Two disconnected controls can say "off, but daily" — a state that means
+    nothing, since a disabled channel has no cadence. The honest control is one
+    Off / Weekly / Daily chip group; the stored state selects the chip, and the
+    two controls it replaces are gone.
+    """
+    stub_check_ins(
+        app,
+        channels=[_channel(channel="check_in", enabled=True, frequency="weekly")],
+    )
+    open_check_ins(app)
+
+    chips = app.page.locator(_CADENCE_CHIPS)
+    assert chips.count() == 3, "the cadence control is not a three-chip group"
+    pressed = app.page.locator(f"{_CADENCE_CHIPS}[aria-pressed='true']")
+    assert pressed.count() == 1, "exactly one cadence chip is the current state"
+    assert pressed.get_attribute("data-cadence") == "weekly", (
+        "the stored cadence did not select its chip"
+    )
+
+    settings = f"{OUTREACH_PANEL} .channel-settings"
+    assert app.page.locator(f"{settings} input[type='checkbox']").count() == 0, (
+        "the enabled checkbox the chips replace is still on the form"
+    )
+    # Updated for the timezone select: the form now holds exactly two selects,
+    # the day and the timezone, and neither offers a frequency.
+    selects = app.page.eval_on_selector_all(
+        f"{settings} select",
+        "els => els.map((el) => [...el.options].map((o) => o.value))",
+    )
+    assert len(selects) == 2, (
+        "the frequency dropdown is gone; only the day and timezone selects stay, "
+        f"found {len(selects)}"
+    )
+    for values in selects:
+        assert not {"daily", "weekly"} & set(values), (
+            "a frequency dropdown is back beside the cadence chips"
+        )
+    app.screenshot("check-ins-cadence-chips", _CHANNEL_CARD)
+
+
+@pytest.mark.parametrize(
+    ("cadence", "enabled", "frequency"),
+    [("off", False, "weekly"), ("weekly", True, "weekly"), ("daily", True, "daily")],
+)
+def test_a_chosen_cadence_persists_as_enabled_and_frequency(
+    app: AppHarness, cadence: str, enabled: bool, frequency: str
+) -> None:
+    """A pin: the cadence chip maps its choice onto ``enabled`` and ``frequency``.
+
+    Off clears ``enabled`` and keeps the last frequency rather than fabricating
+    one; Weekly and Daily enable the channel at that cadence. No nonsense state
+    can leave the form.
+    """
+    stub_check_ins(
+        app,
+        channels=[_channel(channel="check_in", enabled=True, frequency="weekly")],
+    )
+    app.api["/api/proactivity/check_in"] = {"ok": True}
+    open_check_ins(app)
+
+    # Updated for autosave: the chip tap itself sends the save; there is no
+    # Save channel button to press.
+    with app.page.expect_request("**/api/proactivity/check_in") as captured:
+        app.page.locator(f"{_CADENCE_CHIPS}[data-cadence='{cadence}']").click()
+
+    body = captured.value.post_data_json
+    assert body is not None, "the save sent no JSON body"
+    assert body["enabled"] is enabled, body
+    assert body["frequency"] == frequency, body
+
+
+@pytest.mark.parametrize("width", [360, 390, 768, 1024])
+def test_a_channel_form_fits_its_card_at_every_width(
+    app: AppHarness, width: int
+) -> None:
+    """A pin: the channel fields shrink to the card at every width, no overflow.
+
+    Native inputs and selects keep an intrinsic min width, so a two-up grid on a
+    narrow screen cannot shrink them: the timezone spills past the card edge and
+    Save is drawn over the topic. Every control has to shrink to its own cell.
+    Checked wide and narrow so a fix for the phone cannot break the desktop grid.
+    """
+    app.page.set_viewport_size({"width": width, "height": 900})
+    stub_check_ins(
+        app,
+        channels=[
+            _channel(channel="check_in", enabled=True, timezone="America/Sao_Paulo"),
+        ],
+    )
+    open_check_ins(app)
+
+    overflow = app.page.eval_on_selector(
+        f"{OUTREACH_PANEL} .channel-settings",
+        "el => el.scrollWidth - el.clientWidth",
+    )
+    app.screenshot(f"check-ins-form-{width}px", _CHANNEL_CARD)
+    assert overflow <= 1, (
+        f"the channel form overflows its card by {overflow}px at {width}px"
+    )
+
+
+@pytest.mark.parametrize("width", [360, 390, 768, 1024])
+def test_all_three_cadence_chips_stay_visible_at_every_width(
+    app: AppHarness, width: int
+) -> None:
+    """A pin: all three cadence chips stay visible at every width, none clipped.
+
+    A pick-one-of-three control whose third option is clipped is a control that
+    hides a choice. The chip row must fit without a scroll at any width.
+    """
+    app.page.set_viewport_size({"width": width, "height": 900})
+    stub_check_ins(
+        app,
+        channels=[_channel(channel="check_in", enabled=True)],
+    )
+    open_check_ins(app)
+
+    clipped = app.page.eval_on_selector(
+        f"{OUTREACH_PANEL} .cadence-field .filter-chips",
+        "el => el.scrollWidth - el.clientWidth",
+    )
+    assert clipped <= 1, f"a cadence chip is clipped by {clipped}px at {width}px"
+
+
+def test_each_channel_keeps_its_own_quiet_hours(app: AppHarness) -> None:
+    """The four channels are presented separately, each with its own quiet window.
+
+    Quiet hours are stored per channel, and the decision is to show them that
+    way rather than collapse four windows into one global control. Four distinct
+    values, each bound to its own channel form, are what a single shared control
+    could not produce.
+    """
+    stub_check_ins(
+        app,
+        channels=[
+            _channel(channel="push", quiet_start="21:00"),
+            _channel(channel="greeting", quiet_start="22:00"),
+            _channel(channel="check_in", quiet_start="23:00"),
+            _channel(channel="digest", quiet_start="20:00"),
+        ],
+    )
+    open_check_ins(app)
+
+    forms = app.page.locator(f"{OUTREACH_PANEL} .channel-settings")
+    assert forms.count() == 4, "the four channels are not each presented separately"
+    quiet_starts = app.page.eval_on_selector_all(
+        f"{OUTREACH_PANEL} .channel-settings",
+        "forms => forms.map((f) => f.querySelector(\"input[type='time']\").value)",
+    )
+    assert sorted(quiet_starts) == ["20:00", "21:00", "22:00", "23:00"], quiet_starts
+
+
+_UPCOMING = f"{OUTREACH_PANEL} #upcoming-check-in"
+# Noon keeps the weekday stable across timezones, so the assertion does not turn
+# on where the test runs; the app humanizes in the stored zone.
+_SOON = "2026-07-23T12:00"
+
+
+def test_the_next_check_in_is_shown_in_words_with_its_controls(
+    app: AppHarness,
+) -> None:
+    """A pin: the next scheduled check-in renders in words, with its controls.
+
+    The section promises an Upcoming line that says *when* in words, with Skip
+    and Not-this-topic beside it. Without it a person can see what was sent but
+    has no way to see — or steer — what is coming. Only the nearest pending job
+    is the next one; a later one must not be shown in its place.
+    """
+    stub_check_ins(
+        app,
+        channels=[_channel(channel="check_in", enabled=True)],
+        jobs=[
+            _job(
+                id="soon",
+                state="pending",
+                topic="work stress",
+                due_at=_SOON,
+                delivered_at=None,
+            ),
+            _job(
+                id="later",
+                state="pending",
+                topic="sleep",
+                due_at="2026-07-30T12:00",
+                delivered_at=None,
+            ),
+        ],
+    )
+    open_check_ins(app)
+    app.page.wait_for_selector(f"{_UPCOMING} .upcoming-when", timeout=6000)
+
+    text = app.page.locator(_UPCOMING).text_content() or ""
+    expected_day = datetime.fromisoformat(_SOON).strftime("%A")
+    assert _SOON not in text, f"a raw timestamp reached the page: {text!r}"
+    assert expected_day in text, f"the next check-in is not named in words: {text!r}"
+    assert "work stress" in text, f"the next check-in's topic is missing: {text!r}"
+    assert "sleep" not in text, "a later job was shown instead of the next one"
+
+    skip = app.page.locator(f"{OUTREACH_PANEL} .upcoming-skip")
+    mute = app.page.locator(f"{OUTREACH_PANEL} .upcoming-mute")
+    assert skip.count() == 1, "the Skip control is missing"
+    assert mute.count() == 1, "the Not-this-topic control is missing"
+    app.screenshot("check-ins-upcoming", _UPCOMING_CARD)
+
+
+def test_skip_this_one_posts_a_job_suppress(app: AppHarness) -> None:
+    """A pin: Skip posts a job-suppress; the control exists and calls it."""
+    stub_check_ins(
+        app,
+        channels=[_channel(channel="check_in", enabled=True)],
+        jobs=[
+            _job(
+                id="soon",
+                state="pending",
+                topic="work stress",
+                due_at=_SOON,
+                delivered_at=None,
+            )
+        ],
+    )
+    app.api["/api/proactivity/jobs/soon/suppress"] = {
+        "job": _job(id="soon", state="suppressed"),
+    }
+    open_check_ins(app)
+    app.page.wait_for_selector(f"{OUTREACH_PANEL} .upcoming-skip", timeout=6000)
+
+    with app.page.expect_request("**/api/proactivity/jobs/soon/suppress") as captured:
+        app.page.locator(f"{OUTREACH_PANEL} .upcoming-skip").click()
+    assert captured.value.method == "POST", captured.value.method
+
+
+def test_not_this_topic_posts_a_topic_suppress(app: AppHarness) -> None:
+    """A pin: Not-this-topic posts a topic-suppress; the control calls it."""
+    stub_check_ins(
+        app,
+        channels=[_channel(channel="check_in", enabled=True)],
+        jobs=[
+            _job(
+                id="soon",
+                state="pending",
+                topic="work stress",
+                due_at=_SOON,
+                delivered_at=None,
+            )
+        ],
+    )
+    app.api["/api/proactivity/topics/suppress"] = {
+        "topic": "work stress",
+        "cancelled": 1,
+    }
+    open_check_ins(app)
+    app.page.wait_for_selector(f"{OUTREACH_PANEL} .upcoming-mute", timeout=6000)
+
+    with app.page.expect_request("**/api/proactivity/topics/suppress") as captured:
+        app.page.locator(f"{OUTREACH_PANEL} .upcoming-mute").click()
+    body = captured.value.post_data_json
+    assert body is not None, "the mute sent no JSON body"
+    assert body["topic"] == "work stress", body
+
+
+@pytest.mark.parametrize("width", [360, 390, 768, 1024])
+def test_the_upcoming_block_fits_every_width(app: AppHarness, width: int) -> None:
+    """A pin: a long topic plus its two buttons fit the card at every width.
+
+    The next-check-in line and its controls have to shrink to the card at every
+    width the app supports, the same bar the channel form is held to.
+    """
+    app.page.set_viewport_size({"width": width, "height": 900})
+    stub_check_ins(
+        app,
+        channels=[_channel(channel="check_in", enabled=True)],
+        jobs=[
+            _job(
+                id="soon",
+                state="pending",
+                topic="a fairly long standing topic about work stress and sleep",
+                due_at=_SOON,
+                delivered_at=None,
+            )
+        ],
+    )
+    open_check_ins(app)
+    app.page.wait_for_selector(f"{_UPCOMING} .upcoming-when", timeout=6000)
+
+    overflow = app.page.eval_on_selector(
+        _UPCOMING,
+        "el => el.scrollWidth - el.clientWidth",
+    )
+    app.screenshot(f"check-ins-upcoming-{width}px", _UPCOMING_CARD)
+    assert overflow <= 1, f"the upcoming block overflows by {overflow}px at {width}px"
+
+
+_PAST_STATUS = "#past-check-ins .check-in-status"
+
+
+def test_a_past_check_in_shows_whether_it_was_opened(app: AppHarness) -> None:
+    """A pin: history shows whether each contact was opened, not just that it was sent.
+
+    An opened contact and one still unopened are indistinguishable on the one
+    screen meant to tell the owner how the companion is landing. Each entry now
+    carries an honest opened/sent marker driven by a real open signal, never a
+    guessed ``seen``.
+    """
+    stub_check_ins(
+        app,
+        jobs=[
+            _job(
+                id="seen",
+                topic="work stress",
+                delivered_at="2026-07-20T18:00",
+                opened_at="2026-07-20T19:30",
+            ),
+            _job(
+                id="unseen",
+                topic="sleep",
+                delivered_at="2026-07-20T17:00",
+                opened_at=None,
+            ),
+        ],
+    )
+    open_check_ins(app)
+    app.page.wait_for_function(
+        "() => document.querySelectorAll('#past-check-ins .check-in-entry').length >= 2",
+        timeout=6000,
+    )
+
+    opened = app.page.locator(f"{_PAST_STATUS}[data-opened='true']")
+    sent = app.page.locator(f"{_PAST_STATUS}[data-opened='false']")
+    assert opened.count() == 1, "the opened contact has no opened marker"
+    assert sent.count() == 1, "the unopened contact has no sent marker"
+
+    # The marker reads in words, never the raw field the SNAKE_CASE guard forbids.
+    history = app.page.locator("#past-check-ins").text_content() or ""
+    leak = SNAKE_CASE.search(history)
+    assert leak is None, f"the history leaked a schema token: {history!r}"
+    app.screenshot("check-ins-opened", _PAST_CARD)
+
+
+@pytest.mark.parametrize("width", [360, 390, 768, 1024])
+def test_the_past_check_in_markers_fit_every_width(app: AppHarness, width: int) -> None:
+    """A pin: a long topic plus its opened marker fits the card at every width."""
+    app.page.set_viewport_size({"width": width, "height": 844})
+    stub_check_ins(
+        app,
+        jobs=[
+            _job(
+                id="seen",
+                topic="a fairly long standing topic about work stress and sleep",
+                delivered_at="2026-07-20T18:00",
+                opened_at="2026-07-20T19:30",
+            )
+        ],
+    )
+    open_check_ins(app)
+    app.page.wait_for_selector(f"{_PAST_STATUS}[data-opened='true']", timeout=6000)
+
+    overflow = app.page.eval_on_selector(
+        "#past-check-ins",
+        "el => el.scrollWidth - el.clientWidth",
+    )
+    app.screenshot(f"check-ins-opened-{width}px", _PAST_CARD)
+    assert overflow <= 1, f"past check-ins overflow by {overflow}px at {width}px"
+
+
+def test_clicking_the_cadence_caption_does_not_turn_check_ins_off(
+    app: AppHarness,
+) -> None:
+    """The caption names the chip group; a click on it must not pick a chip."""
+    stub_check_ins(
+        app,
+        channels=[_channel(channel="check_in", enabled=True, frequency="weekly")],
+    )
+    open_check_ins(app)
+
+    caption = app.page.locator(f"{OUTREACH_PANEL} .cadence-field").get_by_text(
+        "How often", exact=True
+    )
+    caption.click()
+    pressed = app.page.locator(f"{_CADENCE_CHIPS}[aria-pressed='true']")
+    assert pressed.get_attribute("data-cadence") == "weekly", (
+        "a click on the caption switched check-ins off"
+    )
+    assert app.page.get_by_role("group", name="How often").count() == 1, (
+        "the chip group lost its name"
+    )
+
+
+@pytest.mark.parametrize("width", [320, 360, 414, 1280])
+def test_quiet_hours_and_delivery_read_as_pairs(app: AppHarness, width: int) -> None:
+    """From and until sit side by side, as do the delivery time and its day."""
+    app.page.set_viewport_size({"width": width, "height": 900})
+    stub_check_ins(app, channels=[_channel(channel="check_in", enabled=True)])
+    open_check_ins(app)
+
+    tops = app.page.eval_on_selector(
+        f"{OUTREACH_PANEL} .channel-settings",
+        """form => Object.fromEntries([...form.querySelectorAll(':scope > label')].map((l) =>
+            [l.querySelector('span').textContent, Math.round(l.getBoundingClientRect().top)]))""",
+    )
+    assert tops["Quiet from"] == tops["Quiet until"], tops
+    assert tops["Delivery time"] == tops["Day"], tops
+
+
+def test_a_push_button_that_cannot_act_looks_it(app: AppHarness) -> None:
+    stub_check_ins(app, channels=[_channel(channel="check_in", enabled=True)])
+    open_check_ins(app)
+    app.page.evaluate(
+        """async () => { Object.defineProperty(Notification, 'permission', { get: () => 'denied' });
+          await renderPushState(); }"""
+    )
+    button = app.page.locator("#push-subscribe")
+    expect(button).to_be_disabled()
+    app.page.wait_for_timeout(600)
+    found = button.evaluate(
+        "el => [parseFloat(getComputedStyle(el).opacity), getComputedStyle(el).cursor]"
+    )
+    assert found[0] <= 0.6, f"a dead button looks live: {found}"
+    assert found[1] == "not-allowed", f"a dead button looks live: {found}"

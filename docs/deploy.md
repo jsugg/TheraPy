@@ -1,10 +1,9 @@
 # Deploying TheraPy
 
 Start with the [setup and access restrictions](../README.md#before-you-start).
-The app has no login. Compose publishes port 8000 on all interfaces by default;
-use `127.0.0.1:8000:8000` for local access through a host-side proxy, or restrict
-network access to your own devices. Tailscale Serve does not restrict the
-separate Docker port publication.
+Compose publishes the app's port 8000 on `127.0.0.1` only; reach it from other
+devices through a host-side proxy such as Tailscale Serve. The two TURN relays
+publish ports 3478 and 3479 on all interfaces.
 
 ## Running unattended
 
@@ -24,8 +23,8 @@ container used to run out of memory.
 
 **On the host.** For a wedged Docker VM, which nothing inside Docker can fix,
 `scripts/hostwatch.py` probes `/health`, restarts the container, and when the
-docker CLI itself is wedged restarts OrbStack, then runs
-`docker compose up -d`:
+docker CLI itself is wedged restarts OrbStack, then brings the stack back up
+through `scripts/ensure_turn_password.py`:
 
 ```sh
 python3 scripts/hostwatch.py
@@ -41,8 +40,8 @@ The PWA shell also degrades gracefully: service-worker fetches time out after
 ## Reverse-proxy deployments
 
 The server launcher (`python -m therapy.server`) leaves client IP forwarding to
-TheraPy's rate guard. On netcup, both public Caddy and owner-only Tailscale Serve
-reach the app from `172.18.0.1`. The default `THERAPY_TRUSTED_PROXIES=172.18.0.1/32`
+TheraPy's rate guard. When both a public Caddy and an owner-only Tailscale Serve
+reach the app from `172.18.0.1`, the default `THERAPY_TRUSTED_PROXIES=172.18.0.1/32`
 trusts that exact peer and uses the last address the proxy supplies in
 `X-Forwarded-For`. For another deployment, set the actual app-facing proxy IP
 or set `THERAPY_TRUSTED_PROXIES=` for direct-only serving. When launching Uvicorn
@@ -83,22 +82,16 @@ oversized declaration before reading the body.
 
 ## Phone voice relay
 
-The stack defines one coturn service, `turn`, publishing port 3478 over UDP
-and TCP. `make up` starts only `therapy`. Set `THERAPY_TURN_PASSWORD` in `.env`
-to a private value, keep the default username `therapy`, then run:
-
-```sh
-make up
-docker compose up -d turn
-```
-
-Repeat both commands after changing the password so the app and relay agree.
-Without a password override, both use the public fallback `therapy-local`.
-The app exposes the relay credentials to clients; a private TURN password
-does not replace restricting access to the app and relay.
+The stack defines two coturn services, `turn` and `turn2`, publishing ports
+3478 and 3479 over UDP and TCP. `make up` starts them with the app. The first
+time it runs, it writes a private `THERAPY_TURN_PASSWORD` to `.env`, replacing
+the sample fallback `therapy-local`; keep the default username `therapy`. Run
+`make up` once before any direct `docker compose` command, which fails without
+that password. The app exposes the relay credentials to clients; a private TURN
+password does not replace restricting access to the app and relays.
 
 The browser uses `turn:<page-host>:3478`; the pipeline reaches the allocated
-relay sockets on the Compose network. Allow access to host port 3478 only from your own devices,
+relay sockets on the Compose network. Allow access to host ports 3478 and 3479 only from your own devices,
 including your phone over Tailscale. The relay allocation ports 49160–49200
 stay inside the Compose network.
 

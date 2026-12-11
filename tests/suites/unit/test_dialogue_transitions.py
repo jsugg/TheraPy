@@ -1,4 +1,4 @@
-"""O3.2 finite transition evidence: reply language, modality, prompt builds,
+"""Finite transition evidence: reply language, modality, prompt builds,
 and the raw-audio LLM-boundary guard. Broad values are enums/buckets only."""
 
 from __future__ import annotations
@@ -8,27 +8,15 @@ from typing import Protocol, cast
 
 import pytest
 
-type MetricCall = tuple[str, float, dict[str, str]]
+from tests.utils.type_contracts import MetricCall
+
 type MetricCalls = list[MetricCall]
 
 
 class _RuntimeCompletion(Protocol):
-    def __call__(self, system: object, user: object) -> Coroutine[object, object, str]: ...
-
-
-@pytest.fixture
-def metric_calls(monkeypatch: pytest.MonkeyPatch) -> MetricCalls:
-    from therapy.observability import telemetry
-
-    calls: MetricCalls = []
-
-    def _record_metric(
-        name: str, value: float, attrs: dict[str, str] | None = None
-    ) -> None:
-        calls.append((name, value, attrs or {}))
-
-    monkeypatch.setattr(telemetry, "record_metric", _record_metric)
-    return calls
+    def __call__(
+        self, system: object, user: object
+    ) -> Coroutine[object, object, str]: ...
 
 
 def _transitions(calls: MetricCalls, kind: str) -> list[str]:

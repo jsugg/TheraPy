@@ -1,4 +1,4 @@
-# O0.3 backend acceptance spike runbook
+# Backend acceptance spike runbook
 
 Run from the repository root on the Intel Mac. The commands use only loopback,
 create disposable environments under `.local/obs-spike/`, retain results/logs,

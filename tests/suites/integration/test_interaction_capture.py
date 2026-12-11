@@ -1,4 +1,4 @@
-"""End-to-end LLM boundary capture through `complete()` (plan O1.3, O1 gate).
+"""End-to-end LLM boundary capture through `complete()`.
 
 A local fake OpenAI-style provider serves `/chat/completions`; the journal
 must hold the exact pre-dispatch request, ordered native evidence, and the
@@ -7,16 +7,18 @@ capture-unavailable policy per mode.
 """
 
 import asyncio
+import io
 import json
 import threading
 from collections.abc import Coroutine, Iterator
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
 import pytest
 
-from tests.type_contracts import FreePort, MetricCall, metric_recorder
+from tests.utils.type_contracts import FreePort, MetricCall, metric_recorder
 from therapy.memory.summarizer import complete
 from therapy.observability.capture import (
     CaptureService,
@@ -25,10 +27,79 @@ from therapy.observability.capture import (
     start_capture,
 )
 from therapy.observability.config import ObservabilityConfig
+from therapy.observability.context import TraceContext, trace_scope
+from therapy.observability.interactions import (
+    InteractionError,
+    InteractionRequest,
+    InteractionResponse,
+    require_json_object,
+)
 from therapy.observability.journal import JournalStore, LoadedInteraction
-from therapy.observability.model import CaptureMode, InteractionOperation
+from therapy.observability.model import CaptureMode, InteractionOperation, Provider
 
 COMPLETION_TEXT = "A captured synthetic completion."
+
+
+@pytest.mark.parametrize("outcome", ["success", "error", "incomplete"])
+def test_attempt_events_keep_client_uuid_and_record_trace_separate_from_turn_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    broad_log: io.StringIO,
+    outcome: str,
+) -> None:
+    from therapy.observability import capture
+
+    client_turn_id = "37a669fe-75ef-4983-8f96-304a5163875b"
+    recorded = TraceContext("a" * 32, "b" * 16)
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("THERAPY_INTERACTION_JOURNAL", raising=False)
+    monkeypatch.setattr(capture, "current_trace_context", lambda: recorded)
+
+    async def scenario() -> None:
+        runtime = await start_capture(
+            ObservabilityConfig.from_env(), build_version="test"
+        )
+        try:
+            with trace_scope(TraceContext("c" * 32, "d" * 16)):
+                handle = await runtime.service.start_attempt(
+                    operation=InteractionOperation.REPLY,
+                    provider=Provider.OLLAMA,
+                    requested_model="m",
+                    request=InteractionRequest(system_instructions="", messages=()),
+                    provider_request={},
+                    turn_id=17,
+                    client_turn_id=client_turn_id,
+                )
+            assert handle.record.turn_id == 17
+            assert handle.client_turn_id == client_turn_id
+            assert handle.record.to_json_dict()["turn_id"] == 17
+            with trace_scope(TraceContext("e" * 32, "f" * 16)):
+                if outcome == "success":
+                    await handle.succeed(InteractionResponse(), {})
+                elif outcome == "error":
+                    await handle.fail(
+                        InteractionError(None, "TestError", None, None, 0, None)
+                    )
+                else:
+                    await handle.incomplete("barge_in")
+        finally:
+            await runtime.close()
+
+    asyncio.run(scenario())
+    events = [
+        require_json_object(json.loads(line), "test.log.event")
+        for line in broad_log.getvalue().splitlines()
+    ]
+    attempts = [event for event in events if event.get("component") == "llm"]
+    assert [event["event.name"] for event in attempts] == [
+        "llm.attempt_started",
+        "llm.attempt",
+    ]
+    assert attempts[-1]["outcome"] == outcome
+    for event in attempts:
+        assert event["turn_id"] == client_turn_id
+        assert event["trace_id"] == recorded.trace_id
+        assert event["span_id"] == recorded.span_id
 
 
 class _FakeProvider(BaseHTTPRequestHandler):
@@ -77,7 +148,10 @@ class _FakeProvider(BaseHTTPRequestHandler):
                     "model": "fake-model",
                     "choices": [
                         {
-                            "message": {"role": "assistant", "content": COMPLETION_TEXT},
+                            "message": {
+                                "role": "assistant",
+                                "content": COMPLETION_TEXT,
+                            },
                             "finish_reason": "stop",
                         }
                     ],
@@ -93,7 +167,7 @@ class _FakeProvider(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+    def log_message(self, format: str, *args: object) -> None:
         return
 
 
@@ -124,8 +198,9 @@ def _loaded(store: JournalStore, interaction_id: str) -> LoadedInteraction:
     return loaded
 
 
-def test_capture_requires_running_loop_setup(provider: str, tmp_path: Path,
-                                             monkeypatch: pytest.MonkeyPatch) -> None:
+def test_capture_requires_running_loop_setup(
+    provider: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Success path: pre-dispatch request, native event, and terminal are
     exactly journaled; the return value is unchanged."""
     monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
@@ -196,7 +271,11 @@ def test_capture_requires_running_loop_setup(provider: str, tmp_path: Path,
             "outcome": "success",
         },
     ) in metric_calls
-    assert {attrs["direction"] for name, _, attrs in metric_calls if name == "therapy_outbound_bytes"} == {"request", "response"}
+    assert {
+        attrs["direction"]
+        for name, _, attrs in metric_calls
+        if name == "therapy_outbound_bytes"
+    } == {"request", "response"}
     assert "exact content" not in repr(metric_calls)
 
 
@@ -342,8 +421,12 @@ def test_transport_failure_is_terminal_error(
         try:
             with pytest.raises(httpx.HTTPError):
                 await complete(
-                    "sys", "user", provider="ollama", base_url=dead_endpoint,
-                    model="fake-model", operation=InteractionOperation.RECAP,
+                    "sys",
+                    "user",
+                    provider="ollama",
+                    base_url=dead_endpoint,
+                    model="fake-model",
+                    operation=InteractionOperation.RECAP,
                 )
             assert runtime.writer is not None
             await runtime.writer.flush()
@@ -373,6 +456,174 @@ def test_transport_failure_is_terminal_error(
         },
     ) in metric_calls
     assert dead_endpoint not in repr(metric_calls)
+
+
+@dataclass(frozen=True)
+class _HangingEndpoint:
+    base_url: str
+    arrived: threading.Event
+
+
+@pytest.fixture
+def hanging_provider() -> Iterator[_HangingEndpoint]:
+    """A provider that takes the request and never answers until teardown."""
+    arrived = threading.Event()
+    release = threading.Event()
+
+    class _Hang(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            arrived.set()
+            release.wait()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Hang)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield _HangingEndpoint(f"http://127.0.0.1:{server.server_port}/v1", arrived)
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+_OBSERVED_WITHIN_S = 30.0
+
+
+def _hanging_capture_env(
+    endpoint: _HangingEndpoint, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> ObservabilityConfig:
+    """Route both provider branches at `endpoint` and journal under `tmp_path`."""
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("THERAPY_INTERACTION_JOURNAL", raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-test-key")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", endpoint.base_url.removesuffix("/v1"))
+    return ObservabilityConfig.from_env()
+
+
+async def _in_flight_completion(
+    endpoint: _HangingEndpoint, provider_name: str
+) -> asyncio.Future[str]:
+    """A summary completion that the provider is holding open, not yet answered."""
+    call = asyncio.ensure_future(
+        complete(
+            "sys",
+            "user",
+            provider=provider_name,
+            base_url=endpoint.base_url,
+            model="fake-model",
+            operation=InteractionOperation.SUMMARY,
+        )
+    )
+    reached = await asyncio.to_thread(endpoint.arrived.wait, _OBSERVED_WITHIN_S)
+    assert reached, "the provider never received the completion request"
+    return call
+
+
+def _assert_attempt_closed_as_cancelled(
+    store: JournalStore | None, broad_log: io.StringIO
+) -> None:
+    """One journal row terminal `incomplete`, and its broad twin says the same."""
+    assert store is not None
+    ids = list(store.iter_interaction_ids())
+    assert len(ids) == 1
+    row = _loaded(store, ids[0])["interaction"]
+    assert row["status"] == "incomplete", "the cancelled attempt was left open"
+    terminal_json = row["terminal_json"]
+    assert terminal_json is not None
+    assert json.loads(terminal_json) == {"kind": "incomplete", "reason": "cancelled"}
+    events = [
+        require_json_object(json.loads(line), "test.log.event")
+        for line in broad_log.getvalue().splitlines()
+    ]
+    attempts = [
+        (event["event.name"], event["operation"], event["outcome"])
+        for event in events
+        if event.get("component") == "llm"
+    ]
+    assert attempts == [
+        ("llm.attempt_started", "summary", "started"),
+        ("llm.attempt", "summary", "incomplete"),
+    ]
+
+
+@pytest.mark.parametrize("provider_name", ["ollama", "anthropic"])
+def test_a_cancelled_completion_is_closed_as_incomplete(
+    hanging_provider: _HangingEndpoint,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    broad_log: io.StringIO,
+    provider_name: str,
+) -> None:
+    """Housekeeping given up part-way still ends its attempt on both planes.
+
+    The finalizer cancels an in-flight summary when the owner starts waiting.
+    An attempt with no terminal reads as a model call in flight forever.
+    """
+    config = _hanging_capture_env(hanging_provider, tmp_path, monkeypatch)
+
+    async def scenario() -> None:
+        runtime = await start_capture(config, build_version="test")
+        try:
+            call = await _in_flight_completion(hanging_provider, provider_name)
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await call
+            assert runtime.writer is not None
+            await runtime.writer.flush()
+            _assert_attempt_closed_as_cancelled(runtime.store, broad_log)
+        finally:
+            await runtime.close()
+
+    _run(scenario())
+
+
+def test_a_second_cancel_does_not_interrupt_closing_the_attempt(
+    hanging_provider: _HangingEndpoint,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    broad_log: io.StringIO,
+) -> None:
+    """A cancel landing while the attempt is being closed must not abort the close."""
+    config = _hanging_capture_env(hanging_provider, tmp_path, monkeypatch)
+
+    async def scenario() -> None:
+        runtime = await start_capture(config, build_version="test")
+        try:
+            writer = runtime.writer
+            assert writer is not None
+            closing = asyncio.Event()
+            proceed = asyncio.Event()
+            closed = asyncio.Event()
+            mark_incomplete = writer.mark_incomplete
+
+            async def gated_mark_incomplete(interaction_id: str, reason: str) -> None:
+                closing.set()
+                await proceed.wait()
+                await mark_incomplete(interaction_id, reason)
+                closed.set()
+
+            monkeypatch.setattr(writer, "mark_incomplete", gated_mark_incomplete)
+            call = await _in_flight_completion(hanging_provider, "ollama")
+            call.cancel()
+            async with asyncio.timeout(_OBSERVED_WITHIN_S):
+                await closing.wait()
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await call
+            proceed.set()
+            async with asyncio.timeout(_OBSERVED_WITHIN_S):
+                await closed.wait()
+            await writer.flush()
+            _assert_attempt_closed_as_cancelled(runtime.store, broad_log)
+        finally:
+            await runtime.close()
+
+    _run(scenario())
 
 
 def test_evaluation_mode_fails_closed_without_journal() -> None:
@@ -405,8 +656,12 @@ def test_runtime_mode_without_journal_is_visible_gap_not_crash(
     try:
         result = _run(
             complete(
-                "sys", "user", provider="ollama", base_url=provider,
-                model="fake-model", operation=InteractionOperation.SUMMARY,
+                "sys",
+                "user",
+                provider="ollama",
+                base_url=provider,
+                model="fake-model",
+                operation=InteractionOperation.SUMMARY,
             )
         )
         assert result == COMPLETION_TEXT

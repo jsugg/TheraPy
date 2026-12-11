@@ -1,0 +1,12 @@
+{
+  "verdict": "PASS",
+  "onlyChangedExistingFunction": "test_worklet_press_just_after_cancel_sends_its_turn_whole",
+  "changes": [
+    "collect input for all three worklet gaps",
+    "replace shared ramp oracle with exact own-input oracle"
+  ],
+  "originalTimelineAndOtherAssertionsIdentical": true,
+  "allNativeFunctionsIdentical": true,
+  "wrapperFileByteIdentical": true,
+  "allSixCasesUseOneSharedHelper": true
+}

@@ -1,4 +1,4 @@
-"""Plane classification, denylist, and canary scanning (plan §5.5, O0.2).
+"""Plane classification, denylist, and canary scanning.
 
 Framework-free: the OTel `PlaneRoutingSpanProcessor` in `telemetry.py` wraps
 `classify_scope()`; tests and scripts use the scanner directly.
@@ -15,7 +15,7 @@ from therapy.observability.model import TelemetryPlane
 
 #: Audited scopes whose spans may carry exact content (restricted plane only).
 #: `pipecat`/`pipecat.turn` come from the pinned 1.5.0 snapshot
-#: (tests/fixtures/observability/pipecat/snapshot-1.5.0.json).
+#: (tests/data/observability/pipecat/snapshot-1.5.0.json).
 RESTRICTED_SCOPES: frozenset[str] = frozenset(
     {
         "pipecat",
@@ -47,8 +47,7 @@ def classify_scope(scope_name: str | None) -> TelemetryPlane | None:
     return None
 
 
-#: Span attribute keys that may NEVER appear on a broad span (plan O2.1 and
-#: §1 forbidden list). Exact keys plus prefix rules below.
+#: Span attribute keys that may NEVER appear on a broad span (the forbidden list). Exact keys plus prefix rules below.
 BROAD_DENYLIST_KEYS: frozenset[str] = frozenset(
     {
         "url.query",
@@ -66,6 +65,29 @@ BROAD_DENYLIST_KEYS: frozenset[str] = frozenset(
         "db.statement",
         "db.query.text",
         "exception.message",
+        "api_key",
+        "authorization",
+        "cookie",
+        "sdp",
+        "ice_candidates",
+        "authorization_header",
+        "cookie_header",
+        "db_path",
+        "device_id",
+        "environment_dump",
+        "exception_repr",
+        "ip_address",
+        "provider_request_headers",
+        "provider_response_headers",
+        "signing_key",
+        "sql_statement",
+        "ssh_key",
+        "ssrc",
+        "tls_key",
+        "turn_secret",
+        "url_query",
+        "user_agent",
+        "vapid_private_key",
     }
 )
 
@@ -74,8 +96,8 @@ BROAD_DENYLIST_PREFIXES: tuple[str, ...] = (
     "http.response.header",
 )
 
-#: Content-bearing attribute keys observed in the pinned Pipecat snapshot;
-#: they exist only on restricted spans and must never survive a broad scrub.
+#: Content fields from the canonical interaction record and pinned Pipecat snapshot.
+#: They belong only on restricted spans and must never survive a broad scrub.
 CONTENT_ATTRIBUTE_KEYS: frozenset[str] = frozenset(
     {
         "transcript",
@@ -96,6 +118,36 @@ CONTENT_ATTRIBUTE_KEYS: frozenset[str] = frozenset(
         "gen_ai.completion",
         "input.value",
         "output.value",
+        "request.transcript",
+        "gen_ai.input.messages",
+        "gen_ai.output.messages",
+        "raw_audio",
+        "audio.data",
+        "audio.samples",
+        "audio.base64",
+        "actual_model",
+        "error.provider_code",
+        "error.provider_error_body",
+        "error.provider_request_id",
+        "error.provider_type",
+        "provider_native",
+        "request.context_order",
+        "request.memory_notes",
+        "request.messages",
+        "request.parameters",
+        "request.response_schema",
+        "request.retrieved_documents",
+        "request.system_instructions",
+        "request.tools",
+        "request.truncation",
+        "response.completion",
+        "response.finish_reason",
+        "response.messages",
+        "response.tool_calls",
+        "response.tool_results",
+        "session_id",
+        "stream",
+        "turn_id",
     }
 )
 

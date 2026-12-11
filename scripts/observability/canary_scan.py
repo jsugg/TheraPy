@@ -1,4 +1,4 @@
-"""Routing/secret canary scanner (plan O0.2, §11).
+"""Routing/secret canary scanner.
 
 Reusable gate logic: content canaries must appear in restricted evidence
 only; forbidden (credential/infrastructure) canaries must appear nowhere.
@@ -15,8 +15,8 @@ Two entry points:
 Exit code 0 = gate passed; 1 = violations (printed one per line).
 
 Usage:
-    .venv/bin/python scripts/observability/canary_scan.py fixtures
-    .venv/bin/python scripts/observability/canary_scan.py artifacts PATH...
+    uv run --locked python scripts/observability/canary_scan.py fixtures
+    uv run --locked python scripts/observability/canary_scan.py artifacts PATH...
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from pathlib import Path
 REPO_ROOT = next(
     p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").exists()
 )
-FIXTURE_ROOT = REPO_ROOT / "tests/fixtures/observability"
+FIXTURE_ROOT = REPO_ROOT / "tests/data/observability"
 
 
 def load_canaries(root: Path = FIXTURE_ROOT) -> tuple[dict[str, str], dict[str, str]]:

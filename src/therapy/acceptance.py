@@ -1,5 +1,3 @@
-"""Deterministic agent double that exercises production Phase 4 orchestration."""
-
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -59,7 +57,9 @@ class ScriptedLLM:
     """Deterministic extraction/judgment/response double, never used in production."""
 
     @staticmethod
-    async def extract(_transcript: str, observations: list[str]) -> list[dict[str, object]]:
+    async def extract(
+        _transcript: str, observations: list[str]
+    ) -> list[dict[str, object]]:
         if not observations:
             return []
         text = observations[-1]
@@ -157,11 +157,20 @@ class AcceptanceAgent:
         active_session = session_id or self.store.create_session()
         if not self.store.has_session(active_session):
             raise KeyError(active_session)
-        self.store.add_turn(active_session, "user", "text", language, text)
+        user_turn_id = self.store.add_turn(
+            active_session, "user", "text", language, text
+        )
         self.model.add_observation(text, session_id=active_session, language=language)
-        context = self.context.assemble(text, active_session)
+        from therapy.observability.model import WorkloadClass
+        from therapy.observability.telemetry import run_in_thread
+
+        context = await run_in_thread(
+            WorkloadClass.REALTIME, self.context.assemble, text, active_session
+        )
         reply = self.llm.respond(text, context)
-        self.store.add_turn(active_session, "assistant", "text", language, reply)
+        reply = self.store.commit_answer(
+            active_session, user_turn_id, "text", language, reply
+        ).text
         distilled: DistillResult | None = None
         if finalize:
             summary = f"The user said: {text}"
@@ -175,7 +184,7 @@ class AcceptanceAgent:
                 judger=self.llm.judge,
                 extractor_version="acceptance-script-v1",
             )
-            self.store.ensure_title(active_session, "Acceptance conversation")
+            self.store.set_auto_title(active_session, "Acceptance conversation")
         insight = context["insight"]
         resolution = context["resolution"]
         return AgentTurnResult(

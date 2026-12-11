@@ -10,7 +10,6 @@ import os
 import re
 import shutil
 import sqlite3
-import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -20,7 +19,10 @@ from uuid import uuid4
 
 import numpy as np
 
-from therapy.knowledge.embeddings import EmbeddingBackend, FastEmbedBackend
+from therapy import write_fence
+from therapy.control_format import check_compatibility
+from therapy.database import open_database_path
+from therapy.knowledge.embeddings import EmbeddingBackend, backend_for
 from therapy.knowledge.research_ingest import (
     SUPPORTED_EXTENSIONS,
     ExtractedSource,
@@ -31,7 +33,9 @@ from therapy.knowledge.research_ingest import (
 )
 from therapy.knowledge.schema import migrate_database
 from therapy.knowledge.user_model import UserModel
+from therapy.observability import clock
 from therapy.server.data_marker import confined_data_path, confined_sqlite_path
+from therapy.write_fence import FencedConnection
 
 CHUNK_POLICY_VERSION = "research-blocks-v2-800"
 DEFAULT_RELEVANCE_THRESHOLD = 0.28
@@ -70,7 +74,7 @@ def _exception_outcome(error: BaseException) -> ResearchOutcome:
 @contextmanager
 def _research_stage(stage: ResearchStage) -> Generator[None, None, None]:
     """Time one content-free research stage with a finite outcome."""
-    started = time.monotonic()
+    started = clock.now()
     outcome: ResearchOutcome = "success"
     try:
         yield
@@ -78,11 +82,15 @@ def _research_stage(stage: ResearchStage) -> Generator[None, None, None]:
         outcome = _exception_outcome(error)
         raise
     finally:
-        _record_metric(
-            "therapy_research_stage_seconds",
-            time.monotonic() - started,
-            {"stage": stage, "outcome": outcome},
-        )
+        elapsed = clock.measure(started)
+        if elapsed is None:
+            clock.record_clock_refusal()
+        else:
+            _record_metric(
+                "therapy_research_stage_seconds",
+                elapsed,
+                {"stage": stage, "outcome": outcome},
+            )
 
 
 def _source_format(filename: str) -> str:
@@ -116,7 +124,7 @@ def _record_divergence(
 def _traced_storage(
     component: str, operation: str
 ) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
-    """Bounded db.operation instrumentation (obs plan O3.3); no SQL/paths."""
+    """Bounded db.operation instrumentation; no SQL/paths."""
     import functools
 
     def decorate(func: Callable[_P, _R]) -> Callable[_P, _R]:
@@ -220,16 +228,19 @@ class ResearchKB:
         embedder: EmbeddingBackend | None = None,
     ) -> None:
         self.data_dir = Path(data_dir or os.environ.get("THERAPY_DATA_DIR", "./data"))
+        check_compatibility(self.data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.db_path = self.data_dir / "therapy.db"
+        self.db_path = open_database_path(self.data_dir)
         migrate_database(self.db_path)
         self.artifact_dir = confined_data_path(self.data_dir / "research" / "sources")
         self.artifact_dir.mkdir(parents=True, exist_ok=True)
-        self.embedder = embedder or FastEmbedBackend(self.data_dir)
+        self.embedder = embedder or backend_for(self.data_dir)
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
-        connection = sqlite3.connect(confined_sqlite_path(self.db_path), timeout=30.0)
+        connection = sqlite3.connect(
+            confined_sqlite_path(self.db_path), timeout=30.0, factory=FencedConnection
+        )
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA foreign_keys=ON")
@@ -265,7 +276,8 @@ class ResearchKB:
                     handle.write(data)
                     handle.flush()
                     os.fsync(handle.fileno())
-                temporary.replace(destination)
+                with write_fence.durable():
+                    temporary.replace(destination)
             finally:
                 temporary.unlink(missing_ok=True)
             return destination
@@ -295,7 +307,7 @@ class ResearchKB:
         ocr_backend: OCRBackend | None = None,
     ) -> IngestResult:
         """Validate, extract/OCR, preserve, and semantically index one source."""
-        started = time.monotonic()
+        started = clock.now()
         outcome: ResearchOutcome = "success"
         deduplicated = False
         result: IngestResult | None = None
@@ -325,11 +337,17 @@ class ResearchKB:
                     "deduplicated": str(deduplicated).lower(),
                 },
             )
-            _record_metric(
-                "therapy_research_ingest_seconds",
-                time.monotonic() - started,
-                {"format": source_format, "outcome": outcome},
-            )
+            ingested_in = clock.measure(started)
+            if ingested_in is None:
+                # The ingest and its outcome are already recorded above and
+                # remain true; only its duration is unknown.
+                clock.record_clock_refusal()
+            else:
+                _record_metric(
+                    "therapy_research_ingest_seconds",
+                    ingested_in,
+                    {"format": source_format, "outcome": outcome},
+                )
             _record_metric(
                 "therapy_research_source_bytes", len(data), {"format": source_format}
             )
@@ -709,7 +727,7 @@ class ResearchKB:
         threshold: float = DEFAULT_RELEVANCE_THRESHOLD,
     ) -> list[SearchResult]:
         """Return bounded multilingual semantic results above relevance floor."""
-        started = time.monotonic()
+        started = clock.now()
         outcome = "error"
         try:
             results = self._query(text, k, threshold=threshold)
@@ -717,11 +735,15 @@ class ResearchKB:
             return results
         finally:
             _record_metric("therapy_research_queries_total", 1, {"outcome": outcome})
-            _record_metric(
-                "therapy_research_query_seconds",
-                time.monotonic() - started,
-                {"outcome": outcome},
-            )
+            queried_in = clock.measure(started)
+            if queried_in is None:
+                clock.record_clock_refusal()
+            else:
+                _record_metric(
+                    "therapy_research_query_seconds",
+                    queried_in,
+                    {"outcome": outcome},
+                )
 
     def _query(
         self,

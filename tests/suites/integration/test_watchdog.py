@@ -12,11 +12,12 @@ import pytest
 
 import scripts.watchdog as watchdog_module
 from scripts.watchdog import Watchdog, probe
-from tests.type_contracts import FreePort, WaitUntil
+from tests.utils.type_contracts import FreePort, WaitUntil
 
 
 class _WatchdogLogger(Protocol):
     def __call__(self, event_name: str, **fields: object) -> None: ...
+
 
 ALLOWED_LOG_FIELDS = frozenset(
     {
@@ -162,9 +163,11 @@ def test_watchdog_restarts_hung_child_and_kills_original_pid(
         original_pid = original_child.pid
 
         wait_until(
-            lambda: watchdog.restart_count >= 1
-            and watchdog.child is not None
-            and watchdog.child.pid != original_pid,
+            lambda: (
+                watchdog.restart_count >= 1
+                and watchdog.child is not None
+                and watchdog.child.pid != original_pid
+            ),
             timeout=4.0,
         )
     finally:
@@ -215,9 +218,7 @@ def test_watchdog_stdout_uses_only_broad_schema_and_hides_child_command(
     assert all(record.keys() <= ALLOWED_LOG_FIELDS for record in records)
     assert all(record["component"] == "watchdog" for record in records)
     probe_failure = next(
-        record
-        for record in records
-        if record["event.name"] == "watchdog.probe.failed"
+        record for record in records if record["event.name"] == "watchdog.probe.failed"
     )
     assert probe_failure["count"] == 1
 

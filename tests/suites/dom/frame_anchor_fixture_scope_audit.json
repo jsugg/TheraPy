@@ -1,0 +1,12 @@
+{
+  "verdict": "PASS",
+  "changedPythonFunctions": [
+    "_open_worklet_overlap"
+  ],
+  "allExistingAssertTreesIdentical": true,
+  "changedJSConstants": [
+    "_TIMELINE",
+    "_HANG_UP_DURING_A_HANDS_FREE_TURN"
+  ],
+  "nativeSetupUnchanged": true
+}

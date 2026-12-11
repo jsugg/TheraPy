@@ -1,4 +1,4 @@
-"""SQLite session/episodic memory and local audio archive (SPEC §8).
+"""SQLite session/episodic memory and local audio archive.
 
 This module is framework-free storage for the local-first privacy model:
 session transcripts and summaries stay in SQLite, while raw
@@ -9,23 +9,912 @@ callbacks do not share connections across threads.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
+import math
 import os
 import shutil
 import sqlite3
+import stat
+import struct
+import sys
+import threading
+import time
 import uuid
 import wave
-from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from array import array
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import lru_cache
+from io import BufferedReader, BytesIO
 from pathlib import Path
-from typing import ParamSpec, TypeVar, cast
+from time import time as _display_wall_time
+from typing import Final, Literal, NamedTuple, ParamSpec, TypeVar, cast
 
+from therapy import write_fence
+from therapy.accounts.catalog import deployment_root
+from therapy.control_format import check_compatibility
+from therapy.database import open_database_path, owner_generation
+from therapy.dialogue.persona import persona_for
+from therapy.dialogue.styles import (
+    CONVERSATION_STYLES,
+    ConversationStyle,
+    resolve_conversation_style,
+)
+from therapy.memory.display_lease import publisher_alive, publisher_identity
+from therapy.memory.lease import SessionStanding
+from therapy.memory.search import (
+    MATCH_CLOSE,
+    MATCH_OPEN,
+    SNIPPET_ELLIPSIS,
+    SNIPPET_TOKENS,
+    Snippet,
+    match_expression,
+    snippet_from_marked,
+)
+from therapy.observability.audio_quality import observe_archived_audio
 from therapy.server.data_marker import confined_data_path, confined_sqlite_path
+from therapy.voice.departure import (
+    DepartureClaim,
+    VoiceGeneration,
+    current_departure_claim,
+)
+from therapy.voice.recovery_policy import (
+    VOICE_RECOVERY_ATTEMPTS,
+    VOICE_REPLY_OUTER_BOUND_S,
+    VOICE_SYNTHESIS_ATTEMPTS,
+    RecoveryProgress,
+    recovery_placement_budget_s,
+    voice_commit_wait_s,
+)
+from therapy.write_fence import FencedConnection
+
+_track_display_delivery: ContextVar[bool] = ContextVar("track_display_delivery", default=False)
+type DisplayReservation = Literal["legacy", "wait", "reserved", "delivered", "deferred"]
+
+
+@contextmanager
+def track_display_delivery(enabled: bool = True) -> Generator[None]:
+    """Include the reply's display event in its writer's existing transaction."""
+    token = _track_display_delivery.set(enabled)
+    try:
+        yield
+    finally:
+        _track_display_delivery.reset(token)
+
 
 JsonScalar = str | int | None
 RowDict = dict[str, JsonScalar]
 P = ParamSpec("P")
 R = TypeVar("R")
+
+
+@dataclass(frozen=True, slots=True)
+class EmotionRecording:
+    """The accepted audio and the claim that owns its decode."""
+
+    session_id: str
+    client_turn_id: str
+    generation: str
+    claim: str
+    sample_rate: int
+    sample_count: int
+    sha256: str
+
+    def audio_from(self, decoded_pcm: bytes, sample_rate: int) -> bytes | None:
+        # Pipecat segments can include zero-filled pre-roll before held audio.
+        # Exclude that padding while requiring the complete accepted recording.
+        size = self.sample_count * 2
+        if sample_rate != self.sample_rate or not size or len(decoded_pcm) < size:
+            return None
+        recording = decoded_pcm[-size:]
+        if any(decoded_pcm[:-size]) or hashlib.sha256(recording).hexdigest() != self.sha256:
+            return None
+        return recording
+
+
+@dataclass(frozen=True, slots=True)
+class EmotionAnchor:
+    """The user message a voice-tone reading was made for, as it was when bound.
+
+    A store generation changes at every restore and a session id is never
+    reused, so a later message that took the same turn id does not match.
+    """
+
+    turn_id: int
+    session_id: str
+    ts: str
+    client_turn_id: str | None
+    generation: str
+    words: str
+    recording: EmotionRecording | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryWork:
+    """One currently placeable member and its observed durable placement epoch."""
+
+    turn: str
+    epoch: str
+    retired: bool
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryPlacement:
+    """A session's currently placeable work from one SQLite snapshot."""
+
+    work: frozenset[RecoveryWork] = frozenset()
+
+    @property
+    def turns(self) -> frozenset[str]:
+        return frozenset(member.turn for member in self.work)
+
+    @property
+    def retired_epochs(self) -> tuple[str, ...]:
+        return tuple(sorted(member.epoch for member in self.work if member.retired))
+
+
+_recovery_filter: ContextVar[tuple[str, tuple[str, ...]] | None] = ContextVar("recovery_filter", default=None)
+
+
+@contextmanager
+def place_fenced_voice_work(session_id: str, epochs: tuple[str, ...] | None) -> Generator[None]:
+    """An assigned headless job beside a live peer may take only its named fences."""
+    token = _recovery_filter.set(None if epochs is None else (session_id, epochs))
+    try:
+        yield
+    finally:
+        _recovery_filter.reset(token)
+
+
+@dataclass(frozen=True, slots=True)
+class TurnWriteResult:
+    """The durable turn identity and whether this call created it."""
+
+    turn_id: int
+    inserted: bool
+    emotion_anchor: EmotionAnchor | None = None
+
+
+#: A write that answers a user turn either holds the stored answer or lost to it.
+type AnswerVerdict = Literal["won", "lost"]
+
+
+@dataclass(frozen=True, slots=True)
+class VoiceReplyWriteResult:
+    """The one stored answer to a user turn, and the verdict of a write answering it.
+
+    `won`: the answer is this write's to publish, stored now (`inserted`) or earlier
+    under the claims it holds (its replay, or a recovery voicing it). `lost`: another
+    answer to the turn is the stored one, named by `turn_id`; this write stored nothing,
+    and what it held of the turn's intakes now belongs to that answer. The words,
+    modality, language and voice (`has_audio`) are always the stored answer's.
+    """
+
+    turn_id: int
+    inserted: bool
+    modality: str
+    language: str
+    text: str
+    verdict: AnswerVerdict
+    has_audio: bool
+
+
+@dataclass(frozen=True, slots=True)
+class StoredClientTurn:
+    """Observation inputs recoverable for a durably delivered client turn."""
+
+    session_id: str
+    text: str
+    language: str
+
+
+type VoiceIntakeState = Literal[
+    "pending_transcription",
+    "transcribing",
+    "transcribed",
+    "completed",
+    "unheard",
+    "failed",
+]
+type VoiceIntakeTerminalState = Literal["completed", "unheard", "failed"]
+
+
+@dataclass(frozen=True, slots=True)
+class VoiceIntakeRecord:
+    """Durable raw-audio work owned by the server."""
+
+    client_turn_id: str
+    session_id: str
+    session_ordinal: int
+    pcm: bytes | None
+    sample_rate: int
+    sample_count: int
+    sha256: str
+    state: VoiceIntakeState
+    attempts: int
+    synthesis_attempts: int
+    created_at: str
+    updated_at: str
+    outcome: str | None
+    claim_token: str | None
+    claim_expires_at: float | None
+    assistant_turn_id: int | None
+    revision: int
+    generation: str | None = None
+
+    def emotion_recording(self) -> EmotionRecording | None:
+        if self.generation is None or self.claim_token is None:
+            return None
+        return EmotionRecording(
+            self.session_id, self.client_turn_id, self.generation, self.claim_token,
+            self.sample_rate, self.sample_count, self.sha256,
+        )
+
+    @property
+    def status(
+        self,
+    ) -> Literal["processing", "completed", "unheard", "failed", "audio_failed"]:
+        """Project the one canonical client-visible outcome for this intake."""
+        if self.state == "failed" and self.assistant_turn_id is not None:
+            return "audio_failed"
+        if self.state == "completed":
+            return "completed"
+        if self.state == "unheard":
+            return "unheard"
+        if self.state == "failed":
+            return "failed"
+        return "processing"
+
+
+@dataclass(frozen=True, slots=True)
+class VoiceReplyRecovery:
+    """A claimed canonical reply whose voice artifact still needs synthesis."""
+
+    assistant_turn_id: int
+    session_id: str
+    client_turn_ids: tuple[str, ...]
+    claim_token: str
+    synthesis_attempts: int
+    language: str
+    text: str
+
+    @property
+    def generation(self) -> VoiceGeneration:
+        """The identity that must survive claim commit and scheduler registration."""
+        return VoiceGeneration(self.assistant_turn_id, self.claim_token, self.synthesis_attempts, self.client_turn_ids)
+
+
+@dataclass(slots=True)
+class _RecoveryReceiptGroup:
+    """Provisional receipts coupled by the same durable generation."""
+
+    commit_by: float
+    receipts: list[tuple[int, RecoveryProgress]]
+    replies: set[tuple[str, int]]
+    inherited: list[RecoveryProgress]
+
+    def writes(self) -> Generator[RecoveryProgress]:
+        """Include inherited writes without acknowledging unsent observations."""
+        yield from (item for _, item in self.receipts)
+        yield from self.inherited
+
+
+@dataclass(frozen=True, slots=True)
+class VoiceReplyPublication:
+    """One answer the store holds as published: complete, with the turns it answers.
+
+    Recorded in the transaction that completes those turns' intakes (C3 Part 7), so it
+    outlives the worker that published it. `published_by` is the claimant whose claim
+    completed it; None when an online or startup repair did.
+    """
+
+    assistant_turn_id: int
+    session_id: str
+    client_turn_ids: tuple[str, ...]
+    published_at: str
+    published_by: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class PushEligibleReply:
+    """One durable assistant reply main can discover for answer push."""
+
+    assistant_turn_id: int
+    session_id: str
+    client_turn_ids: tuple[str, ...]
+    eligible_at: str
+    publisher: str | None = None
+
+    @property
+    def cursor(self) -> tuple[str, int]:
+        """Stable total-order cursor for the next bounded scan page."""
+        return self.eligible_at, self.assistant_turn_id
+
+
+class AnswerMemberWriteError(sqlite3.IntegrityError):
+    """A shared write failed at the identified secondary member."""
+
+    def __init__(self, member: int) -> None:
+        super().__init__("shared answer member could not be written")
+        self.member = member
+
+
+class AnswerMembershipConflict(RuntimeError):
+    """A proposed shared answer has a member the write cannot settle."""
+
+
+class StaleTranscriptGenerationError(RuntimeError):
+    """A request lost ownership when the owner adopted another transcript."""
+
+
+class StaleVoiceIntakeClaimError(RuntimeError):
+    """A worker tried to commit after losing durable intake ownership."""
+
+
+class VoiceReplyOutOfOrderError(StaleVoiceIntakeClaimError):
+    """A reply would answer a later recording while an earlier one of the session,
+    recognized and outside its claims, is still unanswered."""
+
+
+class VoiceIntakeCapacityError(RuntimeError):
+    """Durable voice-intake storage has reached its admission limit."""
+
+
+class SessionDeletedError(RuntimeError):
+    """The owner deleted this conversation; nothing may land in it again."""
+
+
+#: How long one statement waits on the database's write lock before it fails.
+CONNECT_TIMEOUT_S = 30.0
+# One incumbent receipt may settle using the existing storage commit allowance.
+_RECOVERY_RECEIPT_SETTLEMENT_S: Final = voice_commit_wait_s(CONNECT_TIMEOUT_S)
+
+#: How long a voice intake claim lives unrenewed. Every intake scheduler pass renews each
+#: claim a hold of work in flight names, to a whole lease from when the renewal holds the
+#: write lock (`renew_voice_intake_claims`), and a hold renews only until its phase's
+#: deadline; so a claim nothing holds lapses within one lease of its last renewal, and
+#: the expiry gives it back to be taken up again (C3 R3 follow-through 4).
+#: Derived, bounded by 60 s: a renewal that fails at the write lock's whole wait
+#: (`CONNECT_TIMEOUT_S`, 30 s) must leave the claim alive to the next pass's renewal,
+#: which follows within the longest gap between two passes (1.97 s over 745 gaps in 18
+#: e2e carrier runs, C3 R3 follow-through 3; p50 1.01 s, the pass's 1 s wait) and the
+#: longest event-loop stall measured there (4.1 s): about 36 s, inside the 60 s cap,
+#: which leaves about a lease minus that 30 s after one such failure.
+VOICE_INTAKE_CLAIM_LEASE_S: Final[float] = 60.0
+
+
+def _recovery_placement_s() -> float:
+    return recovery_placement_budget_s(VOICE_INTAKE_CLAIM_LEASE_S)
+
+
+def _claim_lease(lease_seconds: float | None) -> float:
+    """A claim's lease: the one named, else the claim lease as it stands now."""
+    return VOICE_INTAKE_CLAIM_LEASE_S if lease_seconds is None else lease_seconds
+
+
+#: Bumped when `_SEARCH_SCHEMA` changes in a way an existing index must follow.
+_SCHEMA_VERSION = 1
+
+#: Two full-text indexes over what is already stored — `content=` means the text
+#: is not copied, only indexed — kept current by triggers rather than by every
+#: call site remembering to. `remove_diacritics 2` is deliberate: version 1
+#: misses codepoints that need more than one substitution, which is the
+#: `guitarra`/`guitarrá` class this exists to handle.
+#:
+#: Turn deletion arrives by foreign-key cascade from `sessions`, never as a
+#: direct `DELETE FROM turns`, and the trigger fires either way. An index that
+#: outlived its rows would not be a stale cache here — it would be the deleted
+#: conversation, still quotable in a snippet.
+_SEARCH_SCHEMA = f"""
+CREATE VIRTUAL TABLE IF NOT EXISTS turn_search USING fts5(
+    text,
+    content='turns',
+    content_rowid='id',
+    tokenize="unicode61 remove_diacritics 2"
+);
+
+CREATE TRIGGER IF NOT EXISTS turns_search_insert AFTER INSERT ON turns BEGIN
+    INSERT INTO turn_search(rowid, text) VALUES (new.id, new.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS turns_search_delete AFTER DELETE ON turns BEGIN
+    INSERT INTO turn_search(turn_search, rowid, text)
+    VALUES ('delete', old.id, old.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS turns_search_update AFTER UPDATE OF text ON turns BEGIN
+    INSERT INTO turn_search(turn_search, rowid, text)
+    VALUES ('delete', old.id, old.text);
+    INSERT INTO turn_search(rowid, text) VALUES (new.id, new.text);
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS session_search USING fts5(
+    title,
+    content='sessions',
+    tokenize="unicode61 remove_diacritics 2"
+);
+
+CREATE TRIGGER IF NOT EXISTS sessions_search_insert AFTER INSERT ON sessions BEGIN
+    INSERT INTO session_search(rowid, title) VALUES (new.rowid, new.title);
+END;
+
+CREATE TRIGGER IF NOT EXISTS sessions_search_delete AFTER DELETE ON sessions BEGIN
+    INSERT INTO session_search(session_search, rowid, title)
+    VALUES ('delete', old.rowid, old.title);
+END;
+
+CREATE TRIGGER IF NOT EXISTS sessions_search_update
+AFTER UPDATE OF title ON sessions BEGIN
+    INSERT INTO session_search(session_search, rowid, title)
+    VALUES ('delete', old.rowid, old.title);
+    INSERT INTO session_search(rowid, title) VALUES (new.rowid, new.title);
+END;
+
+INSERT INTO turn_search(turn_search) VALUES('rebuild');
+INSERT INTO session_search(session_search) VALUES('rebuild');
+PRAGMA user_version = {_SCHEMA_VERSION};
+"""
+
+#: Best-matching line per conversation. `bm25` is negative and ascending puts
+#: the strongest match first, so the first row seen for a session is its best.
+_SEARCH_TURNS = """
+    SELECT turns.session_id AS session_id,
+           turns.role AS role,
+           snippet(turn_search, 0, ?, ?, ?, ?) AS marked
+    FROM turn_search
+    JOIN turns ON turns.id = turn_search.rowid
+    WHERE turn_search MATCH ?
+    ORDER BY bm25(turn_search)
+"""
+
+_SEARCH_TITLES = """
+    SELECT sessions.id AS session_id
+    FROM session_search
+    JOIN sessions ON sessions.rowid = session_search.rowid
+    WHERE session_search MATCH ?
+    ORDER BY bm25(session_search)
+"""
+
+
+_SESSION_TURNS_PROJECTION = """
+    SELECT id, session_id, ts, role, modality, language, text,
+           audio_path, peaks, client_turn_id
+    FROM turns
+    WHERE session_id = ?
+"""
+_SESSION_TURNS_BY_INSERTION = _SESSION_TURNS_PROJECTION + "ORDER BY id ASC"
+_SESSION_PRESENTATION_WITH_RETRY = """
+    SELECT turns.id, turns.session_id, turns.ts, turns.role, turns.modality,
+           turns.language, turns.text, turns.audio_path, turns.peaks, turns.client_turn_id,
+           turns.presentation_seq, retryable.id AS retry_user_turn_id, turns.covered_by_reply
+    FROM turns LEFT JOIN turns AS retryable
+      ON retryable.session_id = ? AND retryable.reconnect_failure_turn = turns.id
+    WHERE turns.session_id = ?
+"""
+_SESSION_TURNS_BY_PRESENTATION = (
+    _SESSION_PRESENTATION_WITH_RETRY + "ORDER BY turns.presentation_seq ASC, turns.id ASC"
+)
+_RECENT_SESSION_TURNS_BY_PRESENTATION = (
+    _SESSION_PRESENTATION_WITH_RETRY + "ORDER BY turns.presentation_seq DESC, turns.id DESC LIMIT ?"
+)
+
+#: Each session's highest position, across both tables that hold one.
+_PLACED_SESSIONS = """
+    SELECT session_id, MAX(presentation_seq) AS last_seq
+    FROM (
+        SELECT session_id, presentation_seq FROM turns
+        UNION ALL
+        SELECT session_id, presentation_seq FROM voice_intake
+    )
+    GROUP BY session_id
+"""
+
+_UNPLACED_TURNS = f"""
+    SELECT COALESCE(placed.last_seq, 0) + ROW_NUMBER() OVER (
+               PARTITION BY unplaced.session_id ORDER BY unplaced.id
+           ),
+           unplaced.id
+    FROM turns AS unplaced
+    LEFT JOIN ({_PLACED_SESSIONS}) AS placed USING (session_id)
+    WHERE unplaced.presentation_seq IS NULL
+"""  # noqa: S608 - fixed SQL fragments, no caller input
+
+_PLACE_INTAKES_WITH_THEIR_TURNS = """
+    UPDATE voice_intake
+    SET presentation_seq = turns.presentation_seq
+    FROM turns
+    WHERE turns.client_turn_id = voice_intake.client_turn_id
+      AND turns.session_id = voice_intake.session_id
+      AND voice_intake.presentation_seq IS NULL
+"""
+
+_UNPLACED_INTAKES = f"""
+    SELECT COALESCE(placed.last_seq, 0) + ROW_NUMBER() OVER (
+               PARTITION BY unplaced.session_id ORDER BY unplaced.session_ordinal
+           ),
+           unplaced.client_turn_id
+    FROM voice_intake AS unplaced
+    LEFT JOIN ({_PLACED_SESSIONS}) AS placed USING (session_id)
+    WHERE unplaced.presentation_seq IS NULL
+"""  # noqa: S608 - fixed SQL fragments, no caller input
+
+_VIABLE_VOICE_INTAKE_PREDICATE = """(
+    voice_intake.state NOT IN ('unheard', 'failed')
+    OR (voice_intake.state = 'failed' AND length(voice_intake.pcm) > 0)
+)"""
+_RESUME_MEMBERSHIP = f"""(
+    EXISTS (SELECT 1 FROM turns WHERE turns.session_id = sessions.id)
+    OR EXISTS (
+        SELECT 1 FROM voice_intake
+        WHERE voice_intake.session_id = sessions.id AND {_VIABLE_VOICE_INTAKE_PREDICATE}
+    )
+)"""
+#: Accepted voice work the intake scheduler takes up, every unfinished state: a
+#: recording to decode, a recognition with no reply, a voice reply with no voice, and
+#: a voice reply published before its intake's completion (a legacy split, which the
+#: scheduler completes from the store, `complete_published_voice_replies`). A reply's
+#: own publication completes its intakes in one transaction, so no live write leaves
+#: that last state behind (C3 Part 7).
+_OWED_VOICE_WORK = """
+    intake.state IN ('pending_transcription', 'transcribing', 'transcribed')
+"""
+
+
+def _voice_claim_until(prefix: str = "") -> str:
+    """SQL boundary for incumbent authority; a receipt never extends the raw lease."""
+    lease = f"{prefix}claim_expires_at"
+    receipt = f"{prefix}recovery_due + {_RECOVERY_RECEIPT_SETTLEMENT_S!r}"
+    return f"COALESCE(MIN({lease}, {receipt}), {lease}, {receipt}, 0.0)"
+
+
+_CLAIM_UNTIL: Final = _voice_claim_until()
+_INTAKE_CLAIM_UNTIL: Final = _voice_claim_until("intake.")
+_EXPIRED_CLAIM: Final = f"intake.claim_token IS NOT NULL AND {_INTAKE_CLAIM_UNTIL} <= :now"
+
+
+@contextmanager
+def _voice_write(connection: sqlite3.Connection, *, enforce_process: bool = True) -> Generator[None]:
+    """Hold SQLite before the process fence; consult claim clocks only inside."""
+    with ExitStack() as process, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if enforce_process:
+            process.enter_context(write_fence.durable())
+        yield
+
+
+
+#: ...that a claimer could take up now, once retirement has been committed.
+#: A reply waiting out its synthesis backoff (no claim, a future expiry) is not yet.
+_CLAIMABLE_NOW = """
+    intake.claim_token IS NULL
+    AND (intake.claim_expires_at IS NULL OR intake.claim_expires_at <= :now)
+"""
+def _ordinal_blocker(prefix: str = "") -> str:
+    """The shared index, placement and claimant predicate for an ordinal blocker."""
+    return (
+        f"{prefix}state IN ('pending_transcription', 'transcribing') OR "
+        f"({prefix}state = 'transcribed' AND {prefix}assistant_turn_id IS NULL)"
+    )
+
+
+_ORDINAL_HEAD: Final = f"""
+    SELECT head.client_turn_id FROM voice_intake AS head
+    WHERE head.session_id = :session AND ({_ordinal_blocker("head.")})
+    ORDER BY head.session_ordinal LIMIT 1
+"""
+# A bound reply can be re-voiced in any order; only recordings and unbound recognition queue.
+_NEXT_IN_SESSION: Final = f"""
+    (intake.state = 'transcribed' AND intake.assistant_turn_id IS NOT NULL)
+    OR NOT EXISTS (
+        SELECT 1 FROM voice_intake AS earlier
+        WHERE earlier.session_id = intake.session_id
+          AND earlier.session_ordinal < intake.session_ordinal
+          AND ({_ordinal_blocker("earlier.")})
+    )
+"""
+#: Which of a reply's `transcribed` intakes a completion takes: those under one claim,
+#: those a claimer could take up now (an online repair never revokes a living claim),
+#: or all of them (startup, and a caller naming no claim).
+_UNDER_THE_CLAIM: Final = "intake.claim_token = :claim"
+_UNCLAIMED_NOW: Final = f"({_CLAIMABLE_NOW}) OR ({_EXPIRED_CLAIM})"
+_ANY_CLAIM: Final = "1"
+
+_RECOVERY_COLUMNS: Final = {
+    "recovery_phase": "TEXT NOT NULL DEFAULT 'admission'",
+    "recovery_seq": "INTEGER NOT NULL DEFAULT 0",
+    "recovery_observed_at": "REAL",
+    "recovery_due": "REAL",
+    "recovery_admit_until": "REAL",
+    "recovery_placement_paused_at": "REAL",
+    "recovery_outage_until": "REAL",
+    "recovery_voice_claims": "INTEGER NOT NULL DEFAULT 0",
+    "recovery_fenced_headless_token": "TEXT",
+}
+
+# Only one headless generation per session can own a slot before it reports peer_over.
+_REMEMBER_HEADLESS_FENCE: Final = """
+    CASE WHEN claim_token GLOB 'recovery-*:*' THEN claim_token
+         ELSE recovery_fenced_headless_token END
+"""
+
+_MEMBER_BUDGET_SPENT: Final = f"""
+    EXISTS (
+        SELECT 1 FROM voice_intake AS history
+        WHERE history.assistant_turn_id = intake.assistant_turn_id
+          AND MAX(history.synthesis_attempts, history.recovery_voice_claims) >= {VOICE_SYNTHESIS_ATTEMPTS}
+    )
+"""
+
+_LIVE_REPLY_MEMBER: Final = f"""
+    EXISTS (
+        SELECT 1 FROM voice_intake AS live
+        WHERE live.assistant_turn_id = intake.assistant_turn_id AND live.state = 'transcribed'
+          AND live.claim_token IS NOT NULL AND {_voice_claim_until("live.")} > :now
+    )
+"""
+
+
+def _placement_cutoff(prefix: str = "") -> str:
+    """SQL cutoff for unclaimed work, including a carried placement remainder."""
+    return f"COALESCE({prefix}recovery_due, {prefix}recovery_admit_until)"
+
+
+def _placement_epoch(alias: str) -> str:
+    """Existing writer facts; ordinals are immutable within the job's session."""
+    return f"""
+        json_array({alias}.session_ordinal, {alias}.state, {alias}.assistant_turn_id,
+                   {alias}.revision, {alias}.attempts, {alias}.synthesis_attempts,
+                   {alias}.recovery_voice_claims, {alias}.updated_at, {alias}.recovery_due)
+    """
+
+
+def _within_recovery_job(alias: str, *, include_reply: bool = False) -> tuple[str, tuple[str, ...]]:
+    scope = _recovery_filter.get()
+    if scope is None:
+        return "1", ()
+    session_id, epochs = scope
+    encoded = json.dumps(epochs)
+    own = f"""
+        {alias}.recovery_phase = 'retired' AND {alias}.claim_token IS NULL
+        AND {_placement_epoch(alias)} IN (SELECT value FROM json_each(?))
+    """
+    within = f"{alias}.session_id = ? AND"
+    if not include_reply:
+        return f"{within} ({own})", (session_id, encoded)
+    return f"""
+        {within} (({own}) OR EXISTS (
+            SELECT 1 FROM voice_intake AS fenced INDEXED BY voice_intake_answer_idx
+            WHERE fenced.assistant_turn_id = {alias}.assistant_turn_id
+              AND fenced.session_id = {alias}.session_id AND fenced.state = 'transcribed'
+              AND fenced.recovery_phase = 'retired' AND fenced.claim_token IS NULL
+              AND {_placement_epoch("fenced")} IN (SELECT value FROM json_each(?))
+        ))
+    """, (session_id, encoded, encoded)
+
+
+_RECOVERY_ACTIONABLE: Final = f"""
+    ({_EXPIRED_CLAIM})
+    OR (intake.claim_token IS NULL AND (
+        (({_NEXT_IN_SESSION}) AND {_placement_cutoff("intake.")} <= :now)
+        OR CASE WHEN intake.assistant_turn_id IS NULL THEN intake.attempts >= :attempts
+                ELSE {_MEMBER_BUDGET_SPENT} END
+    ))
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class _SynthesisBudget:
+    """Canonical started attempts and placements, including failed member history."""
+
+    started: int
+    claimed: int
+
+    @property
+    def spent(self) -> bool:
+        return max(self.started, self.claimed) >= VOICE_SYNTHESIS_ATTEMPTS
+
+
+def _reply_budget(connection: sqlite3.Connection, answer_id: int) -> _SynthesisBudget:
+    row = connection.execute(
+        """
+        SELECT COALESCE(MAX(synthesis_attempts), 0), COALESCE(MAX(recovery_voice_claims), 0)
+        FROM voice_intake WHERE assistant_turn_id = ?
+        """,
+        (answer_id,),
+    ).fetchone()
+    assert row is not None
+    return _SynthesisBudget(cast(int, row[0]), cast(int, row[1]))
+
+
+def _owns_unfinished_reply(
+    connection: sqlite3.Connection, answer_id: int, token: str, now: float,
+) -> bool:
+    row = connection.execute(
+        f"""
+        SELECT COUNT(*), SUM(claim_token = ? AND {_CLAIM_UNTIL} > ?)
+        FROM voice_intake WHERE assistant_turn_id = ? AND state = 'transcribed'
+        """,
+        (token, now, answer_id),
+    ).fetchone()
+    return row is not None and cast(int, row[0]) > 0 and row[0] == row[1]
+
+
+def _recovery_scope(session: str | None, turn: str | None) -> str:
+    """Scope reconciliation to a session or turn without a full-table probe."""
+    return (
+        ("AND intake.session_id = :session" if session is not None else "")
+        + (" AND intake.client_turn_id = :turn" if turn is not None else "")
+    )
+
+
+def _pause_ordinal_placement(
+    connection: sqlite3.Connection, now: float, *, turn: str | None = None,
+) -> None:
+    """Pause an unclaimed turn's placement clock behind its own predecessor."""
+    connection.execute(
+        f"""
+        UPDATE voice_intake AS intake SET recovery_placement_paused_at = :now
+        WHERE ({_OWED_VOICE_WORK}) AND intake.claim_token IS NULL
+          AND NOT ({_NEXT_IN_SESSION})
+          {_recovery_scope(None, turn)}
+        """,  # noqa: S608 - fixed SQL predicates; values bound separately
+        {"turn": turn, "now": now},
+    )
+
+
+def _ordinal_head_among(
+    connection: sqlite3.Connection, session: str, members: Sequence[str],
+) -> str | None:
+    """Name the current head only when this write can remove it."""
+    if not members:
+        return None
+    row = connection.execute(_ORDINAL_HEAD, {"session": session}).fetchone()
+    return cast(str, row[0]) if row is not None and row[0] in members else None
+
+
+def _resume_ordinal_head(
+    connection: sqlite3.Connection, session: str, previous_head: str,
+) -> None:
+    """Restore the next intake's remaining placement allowance at the unblock write."""
+    connection.execute(
+        f"""
+        UPDATE voice_intake
+        SET recovery_due = {_placement_cutoff()}
+              + MAX(0.0, :now - recovery_placement_paused_at),
+            recovery_placement_paused_at = NULL
+        WHERE client_turn_id = ({_ORDINAL_HEAD}) AND claim_token IS NULL
+          AND recovery_placement_paused_at IS NOT NULL
+          AND session_ordinal > (
+              SELECT session_ordinal FROM voice_intake WHERE client_turn_id = :previous
+          )
+        """,  # noqa: S608 - fixed ordinal predicate
+        {"session": session, "now": time.time(), "previous": previous_head},
+    )
+
+
+def _settle_voice_recovery(
+    connection: sqlite3.Connection, now: float, *, session: str | None = None,
+    turn: str | None = None, limit: int = 1000, expired_only: bool = False,
+    claimant_pattern: str | None = None,
+) -> int:
+    """While holding the write lock, choose publication, retirement, or exhaustion."""
+    scopes = _recovery_scope(session, turn)
+    actionable = _EXPIRED_CLAIM if expired_only else _RECOVERY_ACTIONABLE
+    if claimant_pattern is not None:
+        scopes += " AND intake.claim_token LIKE :claimant ESCAPE '\\'"
+    elif turn is None:
+        # An exhausted group cannot settle until its final live member is done.
+        scopes += f" AND (reply.audio_path IS NOT NULL OR NOT ({_MEMBER_BUDGET_SPENT} AND {_LIVE_REPLY_MEMBER}))"
+    rows = connection.execute(
+        f"""
+        SELECT intake.client_turn_id, intake.session_id, intake.assistant_turn_id, intake.attempts,
+               intake.claim_token, reply.audio_path
+        FROM voice_intake AS intake
+        LEFT JOIN turns AS reply ON reply.id = intake.assistant_turn_id
+        WHERE ({_OWED_VOICE_WORK}) AND ({actionable})
+          {scopes}
+        LIMIT :limit
+        """,  # noqa: S608 - fixed SQL predicates; values bound separately
+        {"session": session, "turn": turn, "now": now, "limit": limit, "claimant": claimant_pattern,
+         "attempts": VOICE_RECOVERY_ATTEMPTS},
+    ).fetchall()
+    changed = 0
+    for row in rows:
+        reply = cast(int | None, row["assistant_turn_id"])
+        if reply is not None and row["audio_path"] is not None:
+            changed += len(_complete_published_reply(
+                connection, reply, _UNCLAIMED_NOW, now=now,
+            ))
+            continue
+        claim = cast(str | None, row["claim_token"])
+        spent = (
+            cast(int, row["attempts"]) >= VOICE_RECOVERY_ATTEMPTS
+            if reply is None else _reply_budget(connection, reply).spent
+        )
+        if reply is not None and spent and claimant_pattern is None and turn is None:
+            # A page may find one member; a canonical exhaustion verdict cannot split the answer.
+            changed += connection.execute(
+                f"""
+                UPDATE voice_intake AS intake
+                SET state = 'failed', outcome = 'failed', claim_token = NULL, claim_expires_at = NULL,
+                    recovery_fenced_headless_token = {_REMEMBER_HEADLESS_FENCE},
+                    recovery_phase = 'terminal', recovery_due = NULL,
+                    revision = revision + 1, updated_at = :updated
+                WHERE assistant_turn_id = :answer AND state = 'transcribed'
+                  AND NOT ({_LIVE_REPLY_MEMBER})
+                """,
+                {"updated": _utc_now(), "answer": reply, "now": now},
+            ).rowcount
+            continue
+        terminal = claim is None or spent
+        settled = connection.execute(
+            f"""
+            UPDATE voice_intake AS intake
+            SET state = CASE WHEN :terminal THEN 'failed'
+                             WHEN state = 'transcribing' THEN 'pending_transcription' ELSE state END,
+                outcome = CASE WHEN :terminal THEN 'failed' ELSE NULL END,
+                claim_token = NULL, claim_expires_at = NULL,
+                recovery_fenced_headless_token = {_REMEMBER_HEADLESS_FENCE},
+                recovery_phase = CASE WHEN :terminal THEN 'terminal' ELSE 'retired' END,
+                recovery_due = CASE WHEN :terminal THEN NULL ELSE :placement END,
+                recovery_placement_paused_at = CASE
+                    WHEN NOT :terminal AND NOT ({_NEXT_IN_SESSION}) THEN :now END,
+                revision = revision + :terminal, updated_at = :updated
+            WHERE client_turn_id = :turn AND claim_token IS :claim
+              AND state IN ('pending_transcription', 'transcribing', 'transcribed')
+            """,  # noqa: S608 - fixed fence expression; values bound separately
+            {"terminal": int(terminal), "turn": cast(str, row["client_turn_id"]),
+             "claim": claim, "placement": now + _recovery_placement_s(), "updated": _utc_now(), "now": now},
+        ).rowcount
+        changed += settled
+        if settled and terminal and reply is None:
+            _resume_ordinal_head(
+                connection, cast(str, row["session_id"]), cast(str, row["client_turn_id"]),
+            )
+    return changed
+
+
+def _none_of(column: str, turn_ids: Collection[str]) -> tuple[str, tuple[str, ...]]:
+    """A SQL condition that `column` names none of `turn_ids`, with its parameters: the
+    turns a claimant still holds work under, which it is not granted again until it has
+    let go of that work (C3 R3 follow-through 5 §3)."""
+    excluded = tuple(dict.fromkeys(turn_ids))
+    if not excluded:
+        return "1 = 1", ()
+    return f"{column} NOT IN ({', '.join('?' for _ in excluded)})", excluded
+
+
+def _behind_own_claims(
+    claims: Mapping[str, str] | None, *, claimant: str, now: float
+) -> tuple[str, tuple[object, ...]]:
+    """A SQL condition that `earlier` is a recognized, unanswered turn still held, under
+    a live lease, by one of `claims` (turn to claim) that `claimant` made: the open
+    request of the claimant asking, which a recording behind it may join. Never true
+    when none of `claims` is `claimant`'s."""
+    own = [(turn_id, token) for turn_id, token in (claims or {}).items() if token.startswith(f"{claimant}:")]
+    if not own:
+        return "0", ()
+    pairs = " OR ".join(
+        "(earlier.client_turn_id = ? AND earlier.claim_token = ?)" for _ in own
+    )
+    return (
+        "earlier.state = 'transcribed' AND earlier.assistant_turn_id IS NULL"
+        f" AND {_voice_claim_until('earlier.')} > ? AND ({pairs})",
+        (now, *(value for item in own for value in item)),
+    )
+
+
+def _within_departure(column: str, claim: DepartureClaim | None) -> tuple[str, tuple[str, ...]]:
+    """Restrict a pipeline's search without skipping older ordinal blockers."""
+    allowed = None if claim is None else claim.work.allowed()
+    if allowed is None:
+        return "1 = 1", ()
+    return f"{column} IN (SELECT value FROM json_each(?))", (json.dumps(sorted(allowed)),)
 
 
 def _utc_now() -> str:
@@ -49,11 +938,108 @@ def resume_window_secs() -> float:
     return float(os.environ.get("THERAPY_RESUME_WINDOW_SECS", "900"))
 
 
+#: Long enough to carry a thought, short enough for one line in the history
+#: list at 390px. Matches the cap the model titler is asked to respect.
+PROVISIONAL_TITLE_CHARS = 48
+
+#: Emotion readings of a user message: SER's record verbatim, with its identity
+#: and the thread setting it was computed with (scores drift slightly across them).
+#: Created on the first reading, so a database that never had one is as before.
+EMOTION_READINGS: Final = "turn_emotion_reading"
+EMOTION_READING_IDENTITY: Final = (
+    "status",
+    "schema_version",
+    "ser_version",
+    "model_id",
+    "model_sha256",
+    "label_set_id",
+)
+EMOTION_READING_COLUMNS: Final = (
+    "id",
+    "turn_id",
+    "created_at",
+    *EMOTION_READING_IDENTITY,
+    "max_threads",
+    "record",
+)
+EMOTION_READINGS_SCHEMA: Final = f"""
+CREATE TABLE IF NOT EXISTS {EMOTION_READINGS} (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    turn_id INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL,
+    schema_version TEXT NOT NULL,
+    ser_version TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    model_sha256 TEXT NOT NULL,
+    label_set_id TEXT NOT NULL,
+    max_threads INTEGER NOT NULL CHECK (max_threads > 0),
+    record TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_{EMOTION_READINGS}_turn ON {EMOTION_READINGS}(turn_id);
+"""
+
+EMOTION_REDACTION_TRIGGER: Final = f"""
+CREATE TRIGGER IF NOT EXISTS turns_emotion_redact AFTER UPDATE OF text ON turns
+WHEN old.text IS NOT new.text BEGIN
+    DELETE FROM {EMOTION_READINGS} WHERE turn_id = old.id;
+END
+"""
+
+
+_EARLIER_MAX_THREADS: Final = 2
+_SQL_WHITESPACE: Final = "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+PENDING_SER_DELETES: Final = "pending_ser_session_delete"
+
+
+
+def emotion_parent_words(text: object) -> bool:
+    return isinstance(text, str) and text.strip().lower() not in ("", "[redacted]")
+
+
+def emotion_readings_exist(connection: sqlite3.Connection) -> bool:
+    """Whether this database has the emotion readings table: it has ever stored a reading."""
+    return (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (EMOTION_READINGS,),
+        ).fetchone()
+        is not None
+    )
+
+
+
+
+def provisional_title(text: str) -> str | None:
+    """Name a conversation after its opening line; None if there is nothing to use.
+
+    Deterministic, instant, free, and it is the thing the person actually
+    said — which beats any generated title for the first minutes of a
+    conversation, when the history list is most likely to be consulted and
+    the model has nothing to summarise yet.
+
+    Cuts on a word boundary and appends nothing: a bare truncation reads as a
+    sentence someone stopped writing, and an ellipsis would collide with the
+    ellipsis the UI itself adds when the line still overflows.
+    """
+    collapsed = " ".join(text.split())
+    if not collapsed:
+        return None
+    if len(collapsed) <= PROVISIONAL_TITLE_CHARS:
+        return collapsed
+    window = collapsed[: PROVISIONAL_TITLE_CHARS + 1]
+    cut = window.rfind(" ")
+    # Single word longer than cap: hard slice is better than no title.
+    trimmed = (
+        window[:cut] if cut > 0 else collapsed[:PROVISIONAL_TITLE_CHARS]
+    ).rstrip()
+    return trimmed.rstrip(",;:—-") or None
+
 
 def _traced_storage(
     component: str, operation: str
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
-    """Bounded db.operation instrumentation (obs plan O3.3); no SQL/paths."""
+    """Bounded db.operation instrumentation; no SQL/paths."""
     import functools
 
     def decorate(func: Callable[P, R]) -> Callable[P, R]:
@@ -74,37 +1060,215 @@ def _traced_storage(
     return decorate
 
 
+def _catch_up_with_the_schema(connection: sqlite3.Connection) -> None:
+    """Read before `DELETE FROM sessions` on a connection that may be cached.
+
+    One older than a schema change made elsewhere, as opening the user model on a
+    new database is, gets `no such table: sessions` from that statement with
+    foreign keys on, and `turns` from its own delete. Any read of the table brings
+    the connection up to date.
+    """
+    connection.execute("SELECT 1 FROM sessions LIMIT 1").fetchone()
+
+
+def _detach_insight_deliveries(connection: sqlite3.Connection, session_id: str) -> None:
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pending_insights'"
+    ).fetchone() is None:
+        return
+    connection.execute(
+        """
+        UPDATE pending_insights
+        SET delivery_session_id = NULL, updated_at = ?
+        WHERE delivery_session_id = ?
+        """,
+        (_utc_now(), session_id),
+    )
+
+
+class _WaveArchive(NamedTuple):
+    path: str
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+    @classmethod
+    def from_stat(cls, path: str, metadata: os.stat_result) -> _WaveArchive:
+        return cls(
+            path, metadata.st_dev, metadata.st_ino, metadata.st_size,
+            metadata.st_mtime_ns, metadata.st_ctime_ns,
+        )
+
+
 class MemoryStore:
     """Persistent session transcripts, summaries, facts, and audio."""
 
-    def __init__(self, data_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        data_dir: Path | None = None,
+        *,
+        voice_intake_max_bytes: int | None = None,
+        voice_intake_max_turns: int | None = None,
+        _database_path: Path | None = None,
+    ) -> None:
         """Create the data directory and initialize the SQLite schema.
 
         Args:
             data_dir: Base directory for `therapy.db` and the audio archive. When
                 omitted, `THERAPY_DATA_DIR` is used, then `./data`.
+            voice_intake_max_bytes: Maximum unfinished or retryable PCM bytes admitted.
+            voice_intake_max_turns: Maximum unfinished or retryable intake rows admitted.
+
+        Raises:
+            ValueError: If either admission limit is not positive.
         """
         self.data_dir = data_dir or Path(os.environ.get("THERAPY_DATA_DIR", "./data"))
+        check_compatibility(self.data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self._db_path = self.data_dir / "therapy.db"
+        self._db_path = _database_path or open_database_path(self.data_dir)
         self._audio_dir = self.data_dir / "audio"
+        self._voice_intake_max_bytes = (
+            voice_intake_max_bytes
+            if voice_intake_max_bytes is not None
+            else int(
+                os.environ.get("THERAPY_VOICE_INTAKE_MAX_BYTES", str(512 * 1024 * 1024))
+            )
+        )
+        self._voice_intake_max_turns = (
+            voice_intake_max_turns
+            if voice_intake_max_turns is not None
+            else int(os.environ.get("THERAPY_VOICE_INTAKE_MAX_TURNS", "256"))
+        )
+        if self._voice_intake_max_bytes <= 0 or self._voice_intake_max_turns <= 0:
+            raise ValueError("voice intake admission limits must be positive")
+        self._thread_local = threading.local()
         self._init_schema()
+        self._quality_archive = (self._db_path.absolute(), self.data_dir.absolute())
+        self._quality_wake_root = deployment_root(self.data_dir)
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
-        """Open a configured SQLite connection for one method call."""
-        connection = sqlite3.connect(confined_sqlite_path(self._db_path), timeout=30.0)
-        connection.row_factory = sqlite3.Row
-        try:
-            connection.execute("PRAGMA journal_mode=WAL")
+        """Yield a per-thread SQLite connection, reused across calls.
+
+        AC-1 P1-a: one connection per worker thread instead of one per read.
+        `journal_mode=WAL` is declared once in `_init_schema`; the only
+        connection-scoped pragmas left here are `foreign_keys`,
+        `synchronous=FULL` (accepted-audio power-loss durability), and
+        `wal_autocheckpoint=0` — the last so no connect/close path ever `fsync`s
+        the WAL; the `MAINTENANCE` `checkpoint()` method truncates it instead.
+        A connection that raises is dropped so a corrupted or locked handle
+        cannot poison later calls on the same thread.
+        """
+        connection = getattr(self._thread_local, "conn", None)
+        if connection is None:
+            connection = sqlite3.connect(
+                confined_sqlite_path(self._db_path),
+                timeout=CONNECT_TIMEOUT_S,
+                factory=FencedConnection,
+            )
+            connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys=ON")
+            # Accepted audio is the server's only copy. FULL makes the commit
+            # survive an OS crash or power loss when the storage device honors
+            # flushes, rather than covering only process failure as NORMAL does.
+            connection.execute("PRAGMA synchronous=FULL")
+            # Disable auto-checkpoint; maintenance truncates the WAL explicitly.
+            connection.execute("PRAGMA wal_autocheckpoint=0")
+            self._thread_local.conn = connection
+        try:
             yield connection
-        finally:
-            connection.close()
+        except Exception:
+            self._invalidate_connection()
+            raise
+
+    def _invalidate_connection(self) -> None:
+        """Close and discard the current thread's cached connection."""
+        connection = getattr(self._thread_local, "conn", None)
+        if connection is not None:
+            self._thread_local.conn = None
+            with suppress(sqlite3.Error):
+                connection.close()
+
+    def invalidate_connections(self) -> None:
+        """Flush every cached per-thread connection to the product database.
+
+        AC-1 P1-a: after a validated owner-data restore replaces `therapy.db`
+        on disk, a handle cached on a live worker thread still points at the old
+        inode. Drop it so the next call reopens the restored file.
+        """
+        self._invalidate_connection()
+
+    @contextmanager
+    def read_snapshot(self) -> Generator[None, None, None]:
+        """Pin one WAL read view for the caller's read-only work on this thread."""
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            try:
+                yield
+            finally:
+                if getattr(self._thread_local, "conn", None) is connection:
+                    connection.rollback()
+
+    def durability_mode(self) -> int:
+        """Return this thread's SQLite synchronous mode for durability checks."""
+        with self._connect() as connection:
+            row = connection.execute("PRAGMA synchronous").fetchone()
+        if row is None or not isinstance(row[0], int):
+            raise RuntimeError("SQLite did not report its synchronous mode")
+        return row[0]
+
+    def durability_configuration(self) -> tuple[str, int]:
+        """Return the journal and synchronous modes used for accepted audio."""
+        with self._connect() as connection:
+            journal_row = connection.execute("PRAGMA journal_mode").fetchone()
+            sync_row = connection.execute("PRAGMA synchronous").fetchone()
+        if (
+            journal_row is None
+            or not isinstance(journal_row[0], str)
+            or sync_row is None
+            or not isinstance(sync_row[0], int)
+        ):
+            raise RuntimeError("SQLite did not report its durability configuration")
+        return journal_row[0].lower(), sync_row[0]
+
+    @staticmethod
+    def _add_column(
+        connection: sqlite3.Connection, table: str, column: str, definition: str
+    ) -> None:
+        """Add a column, treating "someone else just added it" as success.
+
+        Reading `PRAGMA table_info` and then altering is check-then-act, and a
+        cold start can race itself — historically the server built a store per
+        request, and two arriving together both read the
+        column as absent and both tried to add it. The loser raised `duplicate
+        column name` out of a request handler, which is how a cold start served
+        a 500 for `/api/resumable` and `/api/sessions` while the retry after it
+        succeeded. (`MemoryStore` is now a process singleton via `app._store`,
+        but the guard stays correct across processes — test workers and any
+        second process hit the same file.) SQLite has no `ADD COLUMN IF NOT EXISTS` and no lock that
+        would cover a check made before the transaction, so the race is settled
+        by letting the loser recognise its own error rather than by trying to
+        prevent it -- which also holds across processes, as a mutex would not.
+        """
+        try:
+            with connection:
+                # Explicit, so the DDL commits through the write fence (R31).
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {column} {definition}"  # noqa: S608 - fixed identifiers, no caller input
+                )
+        except sqlite3.OperationalError as error:
+            if "duplicate column name" not in str(error).lower():
+                raise
 
     def _init_schema(self) -> None:
         """Create storage tables if this is a new database."""
         with self._connect() as connection:
+            journal_mode = connection.execute("PRAGMA journal_mode=WAL").fetchone()
+            if journal_mode is None or str(journal_mode[0]).lower() != "wal":
+                raise RuntimeError("SQLite could not enable WAL journal mode")
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -113,7 +1277,41 @@ class MemoryStore:
                     ended_at TEXT,
                     summary TEXT,
                     title TEXT,
-                    recap TEXT
+                    recap TEXT,
+                    -- The character the conversation was opened as; bound once
+                    -- and never rewritten. 'luna' is the lineage every session
+                    -- before personas belonged to, so it is the backfill too.
+                    persona TEXT NOT NULL DEFAULT 'luna',
+                    -- Whether the owner pinned this conversation to the top of
+                    -- the list. 0 for every session that predates pinning.
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    -- The lease of the start that last committed to this
+                    -- session (C2 LD20); finalizer writes land only under it.
+                    -- 0 for every session no start has committed to since.
+                    lease_g INTEGER NOT NULL DEFAULT 0
+                );
+
+                -- One row: how many times a process has started minting leases
+                -- (C2 G6). Not owner data, so neither exported nor restored.
+                CREATE TABLE IF NOT EXISTS lease_clock (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    boot_epoch INTEGER NOT NULL
+                );
+
+                -- The id of every conversation the owner deleted, and nothing
+                -- of its content: a page or device that still holds work for
+                -- it can never open it or land a turn in it again.
+                CREATE TABLE IF NOT EXISTS session_deletions (
+                    id TEXT PRIMARY KEY
+                );
+
+                -- Account-wide settings the server reads, such as the
+                -- conversation style. Created here and never by a schema
+                -- version, so an older build simply ignores it.
+                CREATE TABLE IF NOT EXISTS account_preferences (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS turns (
@@ -125,77 +1323,2433 @@ class MemoryStore:
                     modality TEXT NOT NULL CHECK(modality IN ('voice','text')),
                     language TEXT NOT NULL,
                     text TEXT NOT NULL,
-                    audio_path TEXT
+                    audio_path TEXT,
+                    peaks TEXT,
+                    client_turn_id TEXT,
+                    voice_reply_id TEXT,
+                    -- Per-session position of when the turn entered the
+                    -- conversation, shared with voice_intake. An utterance
+                    -- takes its place at acceptance, not when it is decoded.
+                    presentation_seq INTEGER,
+                    -- The stored user turn this reply answers: one answer per
+                    -- user turn, whichever write path stored it.
+                    answers_turn_id INTEGER REFERENCES turns(id),
+                    reconnect_reply_deferred INTEGER NOT NULL DEFAULT 0,
+                    covered_by_reply INTEGER REFERENCES turns(id) DEFERRABLE INITIALLY DEFERRED
                 );
+
+                CREATE TABLE IF NOT EXISTS archived_audio_quality (
+                    turn_id INTEGER PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+                    state TEXT NOT NULL DEFAULT 'pending'
+                        CHECK(state IN ('pending', 'analyzed', 'failed'))
+                );
+                CREATE INDEX IF NOT EXISTS archived_audio_quality_pending
+                    ON archived_audio_quality(turn_id) WHERE state = 'pending';
+
+                CREATE TABLE IF NOT EXISTS archived_audio_quality_totals (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    committed INTEGER NOT NULL DEFAULT 0,
+                    analyzed INTEGER NOT NULL DEFAULT 0,
+                    failed INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT OR IGNORE INTO archived_audio_quality_totals(id) VALUES (1);
+
+                CREATE TRIGGER IF NOT EXISTS archived_audio_quality_committed
+                AFTER INSERT ON archived_audio_quality
+                BEGIN
+                    UPDATE archived_audio_quality_totals
+                    SET committed = committed + 1 WHERE id = 1;
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS archived_audio_quality_resolved
+                AFTER UPDATE OF state ON archived_audio_quality
+                WHEN OLD.state = 'pending' AND NEW.state <> 'pending'
+                BEGIN
+                    UPDATE archived_audio_quality_totals
+                    SET analyzed = analyzed + (NEW.state = 'analyzed'),
+                        failed = failed + (NEW.state = 'failed')
+                    WHERE id = 1;
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS archived_audio_quality_erased
+                AFTER DELETE ON archived_audio_quality
+                WHEN OLD.state = 'pending'
+                BEGIN
+                    UPDATE archived_audio_quality_totals
+                    SET failed = failed + 1 WHERE id = 1;
+                END;
+
+                CREATE TABLE IF NOT EXISTS answer_display_outbox (
+                    answer_id INTEGER PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+                    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    deadline REAL NOT NULL,
+                    token TEXT,
+                    publisher_owner TEXT,
+                    publisher_expires REAL,
+                    state TEXT NOT NULL DEFAULT 'pending'
+                        CHECK(state IN ('pending', 'delivered', 'deferred'))
+                );
+                CREATE INDEX IF NOT EXISTS answer_display_pending
+                    ON answer_display_outbox(session_id, answer_id)
+                    WHERE state = 'pending';
+
+                CREATE TABLE IF NOT EXISTS voice_intake (
+                    client_turn_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL
+                        REFERENCES sessions(id) ON DELETE CASCADE,
+                    session_ordinal INTEGER NOT NULL,
+                    pcm BLOB,
+                    sample_rate INTEGER NOT NULL CHECK(sample_rate > 0),
+                    sample_count INTEGER NOT NULL CHECK(sample_count > 0),
+                    sha256 TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN (
+                        'pending_transcription', 'transcribing', 'transcribed',
+                        'completed', 'unheard', 'failed'
+                    )),
+                    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+                    synthesis_attempts INTEGER NOT NULL DEFAULT 0
+                        CHECK(synthesis_attempts >= 0),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    outcome TEXT CHECK(outcome IN ('unheard', 'failed')),
+                    claim_token TEXT,
+                    claim_expires_at REAL,
+                    assistant_turn_id INTEGER REFERENCES turns(id),
+                    published_by TEXT,
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    presentation_seq INTEGER,
+                    UNIQUE(session_id, session_ordinal)
+                );
+
+                CREATE INDEX IF NOT EXISTS voice_intake_pending_idx
+                ON voice_intake(session_id, state, session_ordinal);
+
+                -- Keep original acceptance time available without loading PCM.
+                CREATE INDEX IF NOT EXISTS voice_intake_created_idx
+                ON voice_intake(created_at);
+
+                -- An answer published whole: written in the transaction that
+                -- completes the intakes it answers, so it survives the worker
+                -- that published it (C3 Part 7). Publication, not push intent.
+                CREATE TABLE IF NOT EXISTS voice_reply_publication (
+                    assistant_turn_id INTEGER PRIMARY KEY
+                        REFERENCES turns(id) ON DELETE CASCADE,
+                    session_id TEXT NOT NULL
+                        REFERENCES sessions(id) ON DELETE CASCADE,
+                    client_turn_ids TEXT NOT NULL,
+                    published_at TEXT NOT NULL,
+                    published_by TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS voice_reply_publication_scan_idx
+                ON voice_reply_publication(published_at, assistant_turn_id);
+
+                -- Main's scan of answers bound with no publication (C3 R4 §1).
+                CREATE INDEX IF NOT EXISTS voice_intake_settled_idx
+                ON voice_intake(state, updated_at);
 
                 """
             )
             # Databases created before titles existed (2026-07-10) lack the
             # column; CREATE TABLE IF NOT EXISTS won't add it.
             columns = {
-                row["name"]
-                for row in connection.execute("PRAGMA table_info(sessions)")
+                row["name"] for row in connection.execute("PRAGMA table_info(sessions)")
             }
             if "title" not in columns:
-                with connection:
-                    connection.execute("ALTER TABLE sessions ADD COLUMN title TEXT")
+                self._add_column(connection, "sessions", "title", "TEXT")
             if "recap" not in columns:
+                self._add_column(connection, "sessions", "recap", "TEXT")
+            # Which hand last named the session. 'user' is a latch: once a
+            # person renames a conversation, no generated title may replace
+            # it — not the provisional one, not the model's upgrade. Existing
+            # rows backfill to 'auto', which is what they were.
+            if "title_source" not in columns:
+                self._add_column(
+                    connection,
+                    "sessions",
+                    "title_source",
+                    "TEXT NOT NULL DEFAULT 'auto'",
+                )
+            # Databases created before personas existed (2026-07-21) have no
+            # persona; every conversation in them was the one hardcoded
+            # character, which the default backfills to.
+            if "persona" not in columns:
+                self._add_column(
+                    connection, "sessions", "persona", "TEXT NOT NULL DEFAULT 'luna'"
+                )
+            # Databases created before pinning (2026-07-21) have no pinned
+            # column; every conversation in them was unpinned, which the
+            # default backfills to.
+            if "pinned" not in columns:
+                self._add_column(
+                    connection, "sessions", "pinned", "INTEGER NOT NULL DEFAULT 0"
+                )
+            # Guarded here and never by `_SCHEMA_VERSION`, which would rebuild
+            # the whole search index for a column search never reads (C2 G7).
+            if "lease_g" not in columns:
+                self._add_column(
+                    connection, "sessions", "lease_g", "INTEGER NOT NULL DEFAULT 0"
+                )
+            turns_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(turns)")
+            }
+            if "peaks" not in turns_columns:
+                self._add_column(connection, "turns", "peaks", "TEXT")
+            # A client keeps a voice turn until its id is durably recognizable.
+            # Older databases have no such ids; NULL is their honest backfill.
+            if "client_turn_id" not in turns_columns:
+                self._add_column(connection, "turns", "client_turn_id", "TEXT")
+            if "voice_reply_id" not in turns_columns:
+                self._add_column(connection, "turns", "voice_reply_id", "TEXT")
+            if "presentation_seq" not in turns_columns:
+                self._add_column(connection, "turns", "presentation_seq", "INTEGER")
+            # Replies stored before it answered no turn by name; NULL is honest.
+            if "answers_turn_id" not in turns_columns:
+                self._add_column(
+                    connection,
+                    "turns",
+                    "answers_turn_id",
+                    "INTEGER REFERENCES turns(id)",
+                )
+            if "reconnect_reply_deferred" not in turns_columns:
+                self._add_column(
+                    connection, "turns", "reconnect_reply_deferred", "INTEGER NOT NULL DEFAULT 0"
+                )
+            if "covered_by_reply" not in turns_columns:
+                self._add_column(connection, "turns", "covered_by_reply", "INTEGER REFERENCES turns(id) DEFERRABLE INITIALLY DEFERRED")
+            for column, definition in (
+                ("reconnect_attempt_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("reconnect_attempt_token", "TEXT"),
+                ("reconnect_attempt_expires", "REAL"),
+                ("reconnect_refund_until", "REAL"),
+                ("reconnect_failure_turn", "INTEGER REFERENCES turns(id) DEFERRABLE INITIALLY DEFERRED"),
+            ):
+                if column not in turns_columns:
+                    self._add_column(connection, "turns", column, definition)
+            display_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(answer_display_outbox)")
+            }
+            for column, definition in (("publisher_owner", "TEXT"), ("publisher_expires", "REAL")):
+                if column not in display_columns:
+                    self._add_column(connection, "answer_display_outbox", column, definition)
+            if connection.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name = 'turns_reconnect_failure_idx'"
+            ).fetchone() is None:
+                with _voice_write(connection):
+                    connection.execute(
+                        "CREATE INDEX IF NOT EXISTS turns_reconnect_failure_idx "
+                        "ON turns(session_id, reconnect_failure_turn) "
+                        "WHERE reconnect_failure_turn IS NOT NULL"
+                    )
+            self._install_voice_reply_id_index(connection)
+            self._install_answers_turn_id_index(connection)
+            if "reconnect_history_settled" not in turns_columns:
+                self._settle_legacy_reconnect_history(connection)
+            intake_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(voice_intake)")
+            }
+            if "claim_expires_at" not in intake_columns:
+                self._add_column(connection, "voice_intake", "claim_expires_at", "REAL")
+            if "assistant_turn_id" not in intake_columns:
+                self._add_column(
+                    connection, "voice_intake", "assistant_turn_id", "INTEGER"
+                )
+            if "published_by" not in intake_columns:
+                self._add_column(connection, "voice_intake", "published_by", "TEXT")
+            if "revision" not in intake_columns:
+                self._add_column(
+                    connection,
+                    "voice_intake",
+                    "revision",
+                    "INTEGER NOT NULL DEFAULT 1",
+                )
+            if "synthesis_attempts" not in intake_columns:
+                self._add_column(
+                    connection,
+                    "voice_intake",
+                    "synthesis_attempts",
+                    "INTEGER NOT NULL DEFAULT 0",
+                )
+            if "presentation_seq" not in intake_columns:
+                self._add_column(
+                    connection, "voice_intake", "presentation_seq", "INTEGER"
+                )
+            for column, definition in _RECOVERY_COLUMNS.items():
+                if column not in intake_columns:
+                    self._add_column(connection, "voice_intake", column, definition)
+            # Last, so a new and an upgraded database list the columns in one order.
+            if "stream_provenance" not in intake_columns:
+                self._add_column(connection, "voice_intake", "stream_provenance", "TEXT")
+            self._install_voice_authority_indexes(connection)
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS voice_intake_headless_fence_idx "
+                "ON voice_intake(recovery_fenced_headless_token) "
+                "WHERE recovery_fenced_headless_token IS NOT NULL"
+            )
+            missing_recovery = """state IN ('pending_transcription', 'transcribing', 'transcribed')
+                AND recovery_admit_until IS NULL"""
+            if connection.execute(
+                f"SELECT 1 FROM voice_intake WHERE {missing_recovery} LIMIT 1"
+            ).fetchone() is not None:
                 with connection:
-                    connection.execute("ALTER TABLE sessions ADD COLUMN recap TEXT")
+                    connection.execute(
+                        f"""
+                        UPDATE voice_intake SET recovery_admit_until = ?,
+                            recovery_due = CASE WHEN claim_token IS NOT NULL THEN claim_expires_at END
+                        WHERE {missing_recovery}
+                        """,
+                        (time.time() + _recovery_placement_s(),),
+                    )
+            if "recovery_placement_paused_at" not in intake_columns:
+                with _voice_write(connection):
+                    _pause_ordinal_placement(connection, time.time())
+            self._install_client_turn_id_index(connection)
+            self._install_implicit_resume_indexes(connection)
+            self._install_presentation_order(connection)
+            self._install_search_index(connection)
+            self._upgrade_emotion_readings(connection)
+
+    @staticmethod
+    def _upgrade_emotion_readings(connection: sqlite3.Connection) -> None:
+        """Upgrade earlier readings and remove those without readable user words."""
+        if not emotion_readings_exist(connection):
+            return
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                f"DELETE FROM {EMOTION_READINGS} WHERE NOT EXISTS ("
+                f"SELECT 1 FROM turns WHERE id = {EMOTION_READINGS}.turn_id "
+                "AND role = 'user' AND lower(trim(text, ?)) NOT IN ('', '[redacted]'))",
+                (_SQL_WHITESPACE,),
+            )
+            if not any(
+                row[1] == "max_threads"
+                for row in connection.execute(f"PRAGMA table_info({EMOTION_READINGS})")
+            ):
+                earlier = f"{EMOTION_READINGS}_earlier"
+                kept = ", ".join(name for name in EMOTION_READING_COLUMNS if name != "max_threads")
+                connection.execute("DROP TRIGGER IF EXISTS turns_emotion_redact")
+                connection.execute(f"DROP INDEX IF EXISTS idx_{EMOTION_READINGS}_turn")
+                connection.execute(f"ALTER TABLE {EMOTION_READINGS} RENAME TO {earlier}")
+                for statement in EMOTION_READINGS_SCHEMA.split(";"):
+                    if statement.strip():
+                        connection.execute(statement)
+                connection.execute(
+                    f"INSERT INTO {EMOTION_READINGS} ({kept}, max_threads)"
+                    f" SELECT {kept}, ? FROM {earlier} ORDER BY id",
+                    (_EARLIER_MAX_THREADS,),
+                )
+                connection.execute(f"DROP TABLE {earlier}")
+            connection.execute(EMOTION_REDACTION_TRIGGER)
+
+    @staticmethod
+    def _settle_legacy_reconnect_history(connection: sqlite3.Connection) -> None:
+        """Preserve the old reconnect disposition without inventing answer keys."""
+        with _voice_write(connection):
+            # Column presence is the migration latch. Recheck after taking the
+            # writer lock so concurrent openers cannot sweep new rows.
+            if any(row["name"] == "reconnect_history_settled"
+                   for row in connection.execute("PRAGMA table_info(turns)")):
+                return
+            connection.execute(
+                "ALTER TABLE turns ADD COLUMN reconnect_history_settled "
+                "INTEGER NOT NULL DEFAULT 0 CHECK (reconnect_history_settled IN (0, 1))"
+            )
+            connection.execute(
+                """
+                UPDATE turns AS question SET reconnect_history_settled = 1
+                FROM (
+                    SELECT session_id, MAX(id) AS last_reply_id
+                    FROM turns WHERE role = 'assistant' GROUP BY session_id
+                ) AS history
+                WHERE question.session_id = history.session_id
+                  AND question.role = 'user' AND question.id < history.last_reply_id
+                  AND question.covered_by_reply IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = question.id)
+                """
+            )
+
+    @staticmethod
+    def _install_voice_authority_indexes(connection: sqlite3.Connection) -> None:
+        """Install private recovery indexes only after their legacy columns exist."""
+        indexes = {
+            "voice_intake_answer_idx": "ON voice_intake(assistant_turn_id) WHERE assistant_turn_id IS NOT NULL",
+            "voice_intake_ordinal_head_idx": (
+                f"ON voice_intake(session_id, session_ordinal) WHERE ({_ordinal_blocker()})"
+            ),
+        }
+        [count] = connection.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN (?, ?)",
+            tuple(indexes),
+        ).fetchone()
+        if count == len(indexes):
+            return
+        with _voice_write(connection):
+            for name, definition in indexes.items():
+                connection.execute(f"CREATE INDEX IF NOT EXISTS {name} {definition}")  # noqa: S608 - fixed definitions
+
+    @staticmethod
+    def _install_implicit_resume_indexes(connection: sqlite3.Connection) -> None:
+        """Install bounded activity seeks and migrate the indexed candidate set once."""
+        candidate_index = "sessions_eligible_resume_idx"
+        activity_indexes = {
+            "turns_implicit_resume_activity_idx": "ON turns(session_id, ts)",
+            "voice_intake_implicit_resume_activity_idx": (
+                "ON voice_intake(session_id, created_at) "
+                f"WHERE {_VIABLE_VOICE_INTAKE_PREDICATE}"
+            ),
+        }
+        installed = connection.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN (?, ?, ?)",
+            (*activity_indexes, candidate_index),
+        ).fetchone()[0]
+        if installed == len(activity_indexes) + 1:
+            return
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for name, definition in activity_indexes.items():
+                connection.execute(f"CREATE INDEX IF NOT EXISTS {name} {definition}")  # noqa: S608 - fixed module SQL
+            # The index is the migration marker; check again after acquiring the writer.
+            if connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", (candidate_index,),
+            ).fetchone() is not None:
+                return
+            if not any(row[1] == "resume_eligible" for row in connection.execute("PRAGMA table_info(sessions)")):
+                connection.execute(
+                    "ALTER TABLE sessions ADD COLUMN resume_eligible "
+                    "INTEGER NOT NULL DEFAULT 0 CHECK (resume_eligible IN (0, 1))"
+                )
+            changes = (
+                ("insert", "AFTER INSERT", "id = NEW.session_id"),
+                ("delete", "AFTER DELETE", "id = OLD.session_id"),
+            )
+            for table, update_columns in (("turns", "session_id"), ("voice_intake", "session_id, state, pcm")):
+                for name, operation, scope in (
+                    *changes, ("update", f"AFTER UPDATE OF {update_columns}", "id IN (OLD.session_id, NEW.session_id)"),
+                ):
+                    connection.execute(
+                        f"""CREATE TRIGGER IF NOT EXISTS {table}_resume_membership_{name}
+                        {operation} ON {table} BEGIN
+                            UPDATE sessions SET resume_eligible = {_RESUME_MEMBERSHIP}
+                            WHERE {scope} AND resume_eligible <> {_RESUME_MEMBERSHIP};
+                        END"""
+                    )
+            connection.execute(f"UPDATE sessions SET resume_eligible = {_RESUME_MEMBERSHIP}")  # noqa: S608 - fixed SQL
+            connection.execute("DROP INDEX IF EXISTS sessions_implicit_resume_idx")
+            # Reverse order preserves the sessions table's implicit rowid tie-break.
+            connection.execute(
+                "CREATE INDEX sessions_eligible_resume_idx ON sessions(started_at) "
+                "WHERE ended_at IS NULL AND resume_eligible = 1"
+            )
+
+    @staticmethod
+    def _install_voice_reply_id_index(connection: sqlite3.Connection) -> None:
+        """One stored reply per voice reply id, enforced in a fenced transaction (R31).
+
+        Checked first, so a warm start never queues behind a live writer for it.
+        """
+        installed = connection.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type = 'index' AND name = 'turns_voice_reply_id_idx'"
+        ).fetchone()
+        if installed is not None:
+            return
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS turns_voice_reply_id_idx "
+                "ON turns(voice_reply_id) WHERE voice_reply_id IS NOT NULL"
+            )
+
+    @staticmethod
+    def _install_answers_turn_id_index(connection: sqlite3.Connection) -> None:
+        """One stored answer per user turn, enforced in a fenced transaction (R31).
+
+        Checked first, so a warm start never queues behind a live writer for it.
+        """
+        installed = connection.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type = 'index' AND name = 'turns_answers_turn_id_idx'"
+        ).fetchone()
+        if installed is not None:
+            return
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS turns_answers_turn_id_idx "
+                "ON turns(answers_turn_id) WHERE answers_turn_id IS NOT NULL"
+            )
+
+    @staticmethod
+    def _install_client_turn_id_index(connection: sqlite3.Connection) -> None:
+        """Migrate duplicate ids before enforcing durable uniqueness."""
+        index = next(
+            (
+                row
+                for row in connection.execute("PRAGMA index_list(turns)")
+                if row["name"] == "turns_client_turn_id_idx"
+            ),
+            None,
+        )
+        if index is not None and index["unique"] == 1 and index["partial"] == 1:
+            return
+
+        with connection:
+            # Explicit, so the migration's DDL commits through the write fence (R31).
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """
+                UPDATE turns
+                SET client_turn_id = NULL
+                WHERE id IN (
+                    SELECT duplicate.id
+                    FROM turns AS duplicate
+                    JOIN (
+                        SELECT client_turn_id, MIN(id) AS earliest_id
+                        FROM turns
+                        WHERE client_turn_id IS NOT NULL
+                        GROUP BY client_turn_id
+                    ) AS identities
+                    USING (client_turn_id)
+                    WHERE duplicate.id <> identities.earliest_id
+                )
+                """
+            )
+            connection.execute("DROP INDEX IF EXISTS turns_client_turn_id_idx")
+            connection.execute(
+                """
+                CREATE UNIQUE INDEX turns_client_turn_id_idx
+                ON turns(client_turn_id)
+                WHERE client_turn_id IS NOT NULL
+                """
+            )
+            # Index session lookups; startup installation covers existing databases.
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS turns_session_id_idx ON turns(session_id)"
+            )
+
+    @staticmethod
+    def _install_presentation_order(connection: sqlite3.Connection) -> None:
+        """Place rows written before presentation order existed, then enforce it.
+
+        History keeps the order it already read in: turns by `id`, never by
+        `ts`. An intake whose words were stored shares its turn's position; one
+        still in flight follows the session's history in ordinal order. Only
+        NULL positions are touched, so running on every start is idempotent,
+        and the immediate lock makes a concurrent cold start see the winner's
+        placement instead of placing the same rows twice.
+        """
+        # A warm start must not queue behind a live writer for nothing.
+        placed = connection.execute(
+            """
+            SELECT NOT EXISTS (SELECT 1 FROM turns WHERE presentation_seq IS NULL)
+               AND NOT EXISTS (
+                   SELECT 1 FROM voice_intake WHERE presentation_seq IS NULL
+               )
+               AND EXISTS (
+                   SELECT 1 FROM sqlite_master
+                   WHERE type = 'index' AND name = 'turns_presentation_seq_idx'
+               )
+               AND EXISTS (
+                   SELECT 1 FROM sqlite_master
+                   WHERE type = 'index' AND name = 'turns_recent_presentation_idx'
+               )
+            """
+        ).fetchone()
+        if placed is not None and placed[0] == 1:
+            return
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.executemany(
+                "UPDATE turns SET presentation_seq = ? WHERE id = ?",
+                connection.execute(_UNPLACED_TURNS).fetchall(),
+            )
+            connection.execute(_PLACE_INTAKES_WITH_THEIR_TURNS)
+            connection.executemany(
+                "UPDATE voice_intake SET presentation_seq = ? WHERE client_turn_id = ?",
+                connection.execute(_UNPLACED_INTAKES).fetchall(),
+            )
+            # Safe on any placed database: every allocation and backfill takes a
+            # position past the session's maximum, and only one turn can carry
+            # an intake's position because `client_turn_id` is unique on turns.
+            connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS turns_presentation_seq_idx "
+                "ON turns(session_id, presentation_seq) "
+                "WHERE presentation_seq IS NOT NULL"
+            )
+            # The partial unique index cannot serve a tail read that includes unplaced rows.
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS turns_recent_presentation_idx "
+                "ON turns(session_id, presentation_seq, id)"
+            )
+
+    def _install_search_index(self, connection: sqlite3.Connection) -> None:
+        """Build the search index and backfill it, once per database.
+
+        Every conversation the owner has already had predates the index, so
+        creating it without a backfill would leave search returning nothing for
+        all of them — a failure that reads as "search is broken" rather than as
+        "the index is empty". `rebuild` is how FTS5 fills itself from content it
+        does not own.
+
+        Guarded by `user_version` rather than by the tables existing, so a later
+        change to the tokenizer or the columns can rebuild an index that is
+        present but no longer right.
+        """
+        version = cast(int, connection.execute("PRAGMA user_version").fetchone()[0])
+        if version >= _SCHEMA_VERSION:
+            return
+        connection.executescript(_SEARCH_SCHEMA)
 
     @_traced_storage("memory", "create_session")
-    def create_session(self) -> str:
-        """Create a session row and return its UUID4 hex id."""
-        session_id = uuid.uuid4().hex
+    def create_session(self, persona: str | None = None) -> str:
+        """Create a session row and return its UUID4 hex id.
+
+        `persona` is the character the conversation opens as; it is resolved and
+        stored once here and never changes for this session.
+        """
+        while True:
+            session_id = uuid.uuid4().hex
+            try:
+                self.ensure_session(session_id, persona=persona)
+            except SessionDeletedError:
+                continue
+            return session_id
+
+    @_traced_storage("memory", "ensure_session")
+    def ensure_session(
+        self, session_id: str, persona: str | None = None, *, lease_g: int = 0
+    ) -> bool:
+        """Persist an internally generated session id once its first user turn arrives.
+
+        Args:
+            session_id: Canonical UUID hex generated by the voice pipeline.
+            persona: The character the conversation opened as, resolved to a
+                canonical id. Recorded only on the insert that creates the row,
+                so re-ensuring the same session at every later turn — with the
+                picker possibly since moved — leaves the first persona standing.
+            lease_g: The lease of the start that committed to this session,
+                recorded on the insert like `persona` (C2 G6): a row created
+                after the commit is already that start's.
+
+        Returns:
+            True when a row was inserted, False when it already existed.
+
+        Raises:
+            ValueError: If ``session_id`` is not canonical UUID hex.
+            SessionDeletedError: If the owner deleted a conversation under this id.
+        """
+        try:
+            canonical = uuid.UUID(hex=session_id).hex
+        except (AttributeError, ValueError) as exc:
+            raise ValueError("session_id must be canonical UUID hex") from exc
+        if canonical != session_id:
+            raise ValueError("session_id must be canonical UUID hex")
         with self._connect() as connection:
             with connection:
-                connection.execute(
-                    "INSERT INTO sessions (id, started_at) VALUES (?, ?)",
-                    (session_id, _utc_now()),
+                connection.execute("BEGIN IMMEDIATE")
+                if _session_deleted(connection, session_id):
+                    raise SessionDeletedError(session_id)
+                cursor = connection.execute(
+                    "INSERT OR IGNORE INTO sessions "
+                    "(id, started_at, persona, lease_g) VALUES (?, ?, ?, ?)",
+                    (session_id, _utc_now(), persona_for(persona).id, lease_g),
                 )
-        return session_id
+        return cursor.rowcount > 0
 
-    @_traced_storage("memory", "end_session")
-    def end_session(self, session_id: str, summary: str | None = None) -> None:
-        """Mark a session ended and store its summary."""
+    @_traced_storage("memory", "accept_voice_intake")
+    def accept_voice_intake(
+        self,
+        session_id: str,
+        client_turn_id: str,
+        pcm: bytes,
+        sample_rate: int,
+        *,
+        persona: str | None = None,
+        lease_g: int = 0,
+        capture_generation: bool = False,
+    ) -> VoiceIntakeRecord:
+        """Atomically materialize a session and accept its raw PCM work item.
+
+        A repeated identity returns the original row when its audio metadata
+        matches. Its original session remains immutable across reconnects.
+        Conflicting audio is rejected rather than silently acknowledged under
+        one dedupe key. A session this creates carries `lease_g`, as
+        `ensure_session` records it.
+
+        Raises:
+            ValueError: If identifiers or PCM metadata are invalid or conflict.
+        """
+        try:
+            canonical_session_id = uuid.UUID(hex=session_id).hex
+        except (AttributeError, ValueError) as exc:
+            raise ValueError("session_id must be canonical UUID hex") from exc
+        if canonical_session_id != session_id:
+            raise ValueError("session_id must be canonical UUID hex")
+        if not client_turn_id or len(client_turn_id) > 256:
+            raise ValueError("client_turn_id must contain 1..256 characters")
+        if sample_rate <= 0:
+            raise ValueError("sample_rate must be > 0")
+        if not pcm or len(pcm) % 2:
+            raise ValueError("pcm must be non-empty 16-bit mono audio")
+
+        digest = hashlib.sha256(pcm).hexdigest()
+        sample_count = len(pcm) // 2
+        now = _utc_now()
+        with self._connect() as connection:
+            # Serialize ordinal allocation and its placement clock.
+            with _voice_write(connection):
+                # Before quota and dedupe: a deleted conversation is said so.
+                if _session_deleted(connection, session_id):
+                    raise SessionDeletedError(session_id)
+                existing = connection.execute(
+                    "SELECT * FROM voice_intake WHERE client_turn_id = ?",
+                    (client_turn_id,),
+                ).fetchone()
+                if existing is None:
+                    usage = connection.execute(
+                        """
+                        SELECT COUNT(*) AS turn_count,
+                               COALESCE(SUM(length(pcm)), 0) AS byte_count
+                        FROM voice_intake
+                        WHERE state NOT IN ('completed', 'unheard', 'failed')
+                           OR (state = 'failed' AND length(pcm) > 0)
+                        """
+                    ).fetchone()
+                    assert usage is not None
+                    pending_count = cast(int, usage["turn_count"])
+                    pending_bytes = cast(int, usage["byte_count"])
+                    if (
+                        pending_count >= self._voice_intake_max_turns
+                        or pending_bytes + len(pcm) > self._voice_intake_max_bytes
+                    ):
+                        raise VoiceIntakeCapacityError(
+                            "durable voice intake storage is full"
+                        )
+                    connection.execute(
+                        "INSERT OR IGNORE INTO sessions "
+                        "(id, started_at, persona, lease_g) VALUES (?, ?, ?, ?)",
+                        (session_id, now, persona_for(persona).id, lease_g),
+                    )
+                    ordinal = cast(
+                        int,
+                        connection.execute(
+                            "SELECT COALESCE(MAX(session_ordinal), 0) + 1 "
+                            "FROM voice_intake WHERE session_id = ?",
+                            (session_id,),
+                        ).fetchone()[0],
+                    )
+                    # Placed at acceptance: an utterance enters the conversation
+                    # when it is sent, not when its words are decoded.
+                    position = _next_presentation_seq(connection, session_id)
+                    admitted_at = time.time()
+                    connection.execute(
+                        """
+                        INSERT INTO voice_intake (
+                            client_turn_id, session_id, session_ordinal, pcm,
+                            sample_rate, sample_count, sha256, state, attempts,
+                            created_at, updated_at, outcome, claim_token,
+                            claim_expires_at, assistant_turn_id, revision,
+                            presentation_seq, recovery_admit_until
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_transcription',
+                                  0, ?, ?, NULL, NULL, NULL, NULL, 1, ?, ?)
+                        """,
+                        (
+                            client_turn_id,
+                            session_id,
+                            ordinal,
+                            pcm,
+                            sample_rate,
+                            sample_count,
+                            digest,
+                            now,
+                            now,
+                            position,
+                            admitted_at + _recovery_placement_s(),
+                        ),
+                    )
+                    _pause_ordinal_placement(connection, admitted_at, turn=client_turn_id)
+                    existing = connection.execute(
+                        "SELECT * FROM voice_intake WHERE client_turn_id = ?",
+                        (client_turn_id,),
+                    ).fetchone()
+                assert existing is not None
+                record = _voice_intake_record(
+                    existing, owner_generation(connection) if capture_generation else None,
+                )
+                if (
+                    record.sample_rate != sample_rate
+                    or record.sample_count != sample_count
+                    or record.sha256 != digest
+                ):
+                    raise ValueError("client_turn_id conflicts with accepted audio")
+        return record
+
+    def record_stream_provenance(
+        self, session_id: str, client_turn_id: str, sha256: str, provenance: str
+    ) -> bool:
+        """Keep a streamed turn's capture records and marks (JSON) on its intake row.
+
+        Only on the row this turn's own session and audio stored, and only once.
+        """
+        with self._connect() as connection, connection:
+            cursor = connection.execute(
+                "UPDATE voice_intake SET stream_provenance = ? WHERE client_turn_id = ?"
+                " AND session_id = ? AND sha256 = ? AND stream_provenance IS NULL",
+                (provenance, client_turn_id, session_id, sha256),
+            )
+        return cursor.rowcount > 0
+
+    def voice_stream_provenance(self, client_turn_id: str) -> str | None:
+        """The capture records and timeline marks a streamed turn was stored with (JSON)."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT stream_provenance FROM voice_intake WHERE client_turn_id = ?",
+                (client_turn_id,),
+            ).fetchone()
+        return None if row is None else cast(str | None, row["stream_provenance"])
+
+    def voice_intake(
+        self, client_turn_id: str, *, include_pcm: bool = True
+    ) -> VoiceIntakeRecord | None:
+        """Return one durable audio intake row by client identity."""
+        columns = (
+            "*"
+            if include_pcm
+            else """
+            client_turn_id, session_id, session_ordinal, NULL AS pcm,
+            sample_rate, sample_count, sha256, state, attempts, created_at,
+            synthesis_attempts, updated_at, outcome, claim_token, claim_expires_at,
+            assistant_turn_id, revision
+        """
+        )
+        with self._connect() as connection:
+            row = connection.execute(
+                f"SELECT {columns} FROM voice_intake WHERE client_turn_id = ?",  # noqa: S608 - fixed projection
+                (client_turn_id,),
+            ).fetchone()
+        return None if row is None else _voice_intake_record(row)
+
+    @_traced_storage("memory", "claim_voice_intake")
+    def claim_pending_voice_intakes(
+        self,
+        session_id: str,
+        *,
+        claimant: str,
+        limit: int = 100,
+        max_bytes: int = 32 * 1024 * 1024,
+        lease_seconds: float | None = None,
+        excluding: Collection[str] = (),
+        capture_generation: bool = False,
+        allow_behind_claims: Mapping[str, str] | None = None,
+    ) -> list[VoiceIntakeRecord]:
+        """Fence and return pending rows for one session in ordinal order; none of the
+        turns `excluding` names (the claimant still holds work under an older claim of
+        it), which then holds back what follows it in the session. A recognized turn
+        still unanswered under a live claim `allow_behind_claims` names for it (turn to
+        claim: the caller's open request holds it) holds nothing back: what follows
+        joins that request's reply."""
+        if not claimant:
+            raise ValueError("claimant must not be empty")
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be positive")
+        lease_seconds = _claim_lease(lease_seconds)
+        if lease_seconds < 0:
+            raise ValueError("lease_seconds must not be negative")
+        claimed: list[VoiceIntakeRecord] = []
+        claimed_bytes = 0
+        held_back, held_back_ids = _none_of("candidate.client_turn_id", excluding)
+        departure = current_departure_claim()
+        with self._connect() as connection:
+            with _voice_write(connection):
+                now = time.time()
+                _settle_voice_recovery(connection, now, session=session_id)
+                within, within_ids = _within_departure("candidate.client_turn_id", departure)
+                permitted, epochs = _within_recovery_job("candidate")
+                behind, behind_params = _behind_own_claims(
+                    allow_behind_claims, claimant=claimant, now=now
+                )
+                rows = connection.execute(
+                    f"""
+                    SELECT candidate.client_turn_id, length(candidate.pcm) AS byte_count
+                    FROM voice_intake AS candidate
+                    WHERE candidate.session_id = ?
+                      AND candidate.state = 'pending_transcription'
+                      AND {_placement_cutoff("candidate.")} > ?
+                      AND {held_back}
+                      AND {within}
+                      AND ({permitted})
+                      AND NOT EXISTS (
+                          SELECT 1 FROM voice_intake AS earlier
+                          WHERE earlier.session_id = candidate.session_id
+                            AND earlier.session_ordinal < candidate.session_ordinal
+                            AND ({_ordinal_blocker("earlier.")})
+                            AND NOT COALESCE(({behind}), 0)
+                      )
+                    ORDER BY candidate.session_ordinal ASC
+                    LIMIT ?
+                    """,  # noqa: S608 - placeholders match the excluded turn ids
+                    (
+                        session_id, now, *held_back_ids, *within_ids, *epochs,
+                        *behind_params, limit,
+                    ),
+                ).fetchall()
+                generation = owner_generation(connection) if rows and capture_generation else None
+                for row in rows:
+                    turn_id = cast(str, row["client_turn_id"])
+                    byte_count = cast(int, row["byte_count"])
+                    if claimed_bytes + byte_count > max_bytes:
+                        break
+                    if departure is not None and not departure.reserve((turn_id,)):
+                        break
+                    claim_token = f"{claimant}:{uuid.uuid4().hex}"
+                    cursor = connection.execute(
+                        """
+                        UPDATE voice_intake
+                        SET state = 'transcribing', claim_token = ?,
+                            claim_expires_at = ?, attempts = attempts + 1,
+                            updated_at = ?, recovery_phase = 'claimed',
+                            recovery_placement_paused_at = NULL,
+                            recovery_seq = 0, recovery_observed_at = NULL, recovery_due = ?
+                        WHERE client_turn_id = ?
+                          AND state = 'pending_transcription'
+                          AND claim_token IS NULL AND attempts < ?
+                        """,
+                        (
+                            claim_token,
+                            now + lease_seconds,
+                            _utc_now(),
+                            now + lease_seconds,
+                            turn_id,
+                            VOICE_RECOVERY_ATTEMPTS,
+                        ),
+                    )
+                    if cursor.rowcount != 1:
+                        continue
+                    claimed_row = connection.execute(
+                        "SELECT * FROM voice_intake WHERE client_turn_id = ?",
+                        (turn_id,),
+                    ).fetchone()
+                    assert claimed_row is not None
+                    claimed.append(_voice_intake_record(claimed_row, generation))
+                    claimed_bytes += byte_count
+        return claimed
+
+    def claim_voice_intake(
+        self,
+        client_turn_id: str,
+        *,
+        claimant: str,
+        lease_seconds: float | None = None,
+    ) -> VoiceIntakeRecord | None:
+        """Fence one pending intake row for a processing connection."""
+        if not claimant:
+            raise ValueError("claimant must not be empty")
+        lease_seconds = _claim_lease(lease_seconds)
+        if lease_seconds < 0:
+            raise ValueError("lease_seconds must not be negative")
+        claim_token = f"{claimant}:{uuid.uuid4().hex}"
+        with self._connect() as connection:
+            with _voice_write(connection):
+                now = time.time()
+                _settle_voice_recovery(connection, now, turn=client_turn_id)
+                cursor = connection.execute(
+                    f"""
+                    UPDATE voice_intake
+                    SET state = 'transcribing', claim_token = ?,
+                        claim_expires_at = ?, attempts = attempts + 1,
+                        updated_at = ?, recovery_phase = 'claimed',
+                        recovery_placement_paused_at = NULL,
+                        recovery_seq = 0, recovery_observed_at = NULL, recovery_due = ?
+                    WHERE client_turn_id = ?
+                      AND state = 'pending_transcription'
+                      AND claim_token IS NULL AND attempts < ?
+                      AND {_placement_cutoff()} > ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM voice_intake AS earlier
+                          WHERE earlier.session_id = voice_intake.session_id
+                            AND earlier.session_ordinal < voice_intake.session_ordinal
+                            AND ({_ordinal_blocker("earlier.")})
+                      )
+                    """,
+                    (
+                        claim_token,
+                        now + lease_seconds,
+                        _utc_now(),
+                        now + lease_seconds,
+                        client_turn_id,
+                        VOICE_RECOVERY_ATTEMPTS,
+                        now,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    return None
+                row = connection.execute(
+                    "SELECT * FROM voice_intake WHERE client_turn_id = ?",
+                    (client_turn_id,),
+                ).fetchone()
+        assert row is not None
+        return _voice_intake_record(row)
+
+    @_traced_storage("memory", "recover_voice_intakes")
+    def recover_voice_intakes(self) -> int:
+        """Return work left in progress by a stopped process to pending."""
+        with self._connect() as connection:
+            with _voice_write(connection):
+                published = connection.execute(
+                    """
+                    SELECT DISTINCT intake.assistant_turn_id AS turn
+                    FROM voice_intake AS intake
+                    JOIN turns AS reply ON reply.id = intake.assistant_turn_id
+                    WHERE intake.state = 'transcribed' AND reply.audio_path IS NOT NULL
+                    """
+                ).fetchall()
+                # A legacy split: completed as the online repair completes it.
+                completed = sum(
+                    len(
+                        _complete_published_reply(
+                            connection, cast(int, row["turn"]), _ANY_CLAIM
+                        )
+                    )
+                    for row in published
+                )
+                return completed + _settle_voice_recovery(
+                    connection, time.time(), expired_only=True,
+                )
+
+    def release_expired_voice_intake_claims(self) -> int:
+        """Fence unfinished claims whose bounded processing lease expired."""
+        with self._connect() as connection:
+            with _voice_write(connection):
+                return _settle_voice_recovery(connection, time.time(), expired_only=True)
+
+    def fenced_headless_work(self, claimant: str) -> str | None:
+        """Return an involuntarily lost token for this exact recovery-slot generation."""
+        # Semicolon immediately follows colon in the index's binary ordering.
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT recovery_fenced_headless_token FROM voice_intake
+                WHERE recovery_fenced_headless_token >= ? AND recovery_fenced_headless_token < ?
+                LIMIT 1
+                """,
+                (f"{claimant}:", f"{claimant};"),
+            ).fetchone()
+        return None if row is None else cast(str, row[0])
+
+    def claim_pending_voice_replies(
+        self,
+        session_id: str,
+        *,
+        claimant: str,
+        lease_seconds: float | None = None,
+        excluding: Collection[str] = (),
+    ) -> list[VoiceReplyRecovery]:
+        """Claim the earliest committed voice reply that still lacks audio; none that
+        answers a turn `excluding` names (as `claim_pending_voice_intakes`)."""
+        if not claimant:
+            raise ValueError("claimant must not be empty")
+        lease_seconds = _claim_lease(lease_seconds)
+        if lease_seconds < 0:
+            raise ValueError("lease_seconds must not be negative")
+        held_back, held_back_ids = _none_of("held.client_turn_id", excluding)
+        departure = current_departure_claim()
+        with self._connect() as connection:
+            with _voice_write(connection):
+                now = time.time()
+                _settle_voice_recovery(connection, now, session=session_id)
+                within, within_ids = _within_departure("held.client_turn_id", departure)
+                permitted, epochs = _within_recovery_job("intake", include_reply=True)
+                row = connection.execute(
+                    f"""
+                    SELECT reply.id, reply.session_id, reply.language, reply.text
+                    FROM turns AS reply
+                    JOIN voice_intake AS intake
+                      ON intake.assistant_turn_id = reply.id
+                    WHERE intake.session_id = ?
+                      AND intake.state = 'transcribed'
+                      AND intake.claim_token IS NULL
+                      AND (intake.claim_expires_at IS NULL
+                           OR intake.claim_expires_at <= ?)
+                      AND reply.modality = 'voice'
+                      AND reply.audio_path IS NULL
+                      AND NOT ({_MEMBER_BUDGET_SPENT})
+                      AND ({permitted})
+                      AND NOT EXISTS (
+                          SELECT 1 FROM voice_intake AS held
+                          WHERE held.assistant_turn_id = reply.id
+                            AND (NOT ({held_back})
+                                 OR (held.state = 'transcribed' AND NOT ({within})))
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM voice_intake AS sibling
+                          WHERE sibling.assistant_turn_id = reply.id
+                            AND sibling.state = 'transcribed'
+                            AND (sibling.claim_token IS NOT NULL OR sibling.claim_expires_at > ?)
+                      )
+                    ORDER BY intake.session_ordinal ASC
+                    LIMIT 1
+                    """,  # noqa: S608 - placeholders match the excluded turn ids
+                    (session_id, now, *epochs, *held_back_ids, *within_ids, now),
+                ).fetchone()
+                if row is None:
+                    return []
+                assistant_turn_id = cast(int, row["id"])
+                budget = _reply_budget(connection, assistant_turn_id)
+                intake_rows = connection.execute(
+                    """
+                    SELECT client_turn_id
+                    FROM voice_intake
+                    WHERE assistant_turn_id = ? AND state = 'transcribed'
+                      AND claim_token IS NULL
+                    ORDER BY session_ordinal ASC
+                    """,
+                    (assistant_turn_id,),
+                ).fetchall()
+                if not intake_rows:
+                    return []
+                claim_token = f"{claimant}:{uuid.uuid4().hex}"
+                turn_ids = tuple(
+                    cast(str, item["client_turn_id"]) for item in intake_rows
+                )
+                recovery = VoiceReplyRecovery(
+                    assistant_turn_id=assistant_turn_id,
+                    session_id=cast(str, row["session_id"]),
+                    client_turn_ids=turn_ids,
+                    claim_token=claim_token,
+                    synthesis_attempts=budget.started,
+                    language=cast(str, row["language"]),
+                    text=cast(str, row["text"]),
+                )
+                if departure is not None and not departure.reserve_voice(recovery.generation, lease_until=now + lease_seconds):
+                    return []
+                placeholders = ", ".join("?" for _ in turn_ids)
+                claimed = connection.execute(
+                    f"""
+                    UPDATE voice_intake
+                    SET claim_token = ?, claim_expires_at = ?,
+                        updated_at = ?, recovery_phase = 'claimed',
+                        recovery_seq = 0, recovery_observed_at = NULL, recovery_due = ?,
+                        synthesis_attempts = ?, recovery_voice_claims = ?
+                    WHERE client_turn_id IN ({placeholders})
+                      AND state = 'transcribed' AND claim_token IS NULL
+                    """,  # noqa: S608 - placeholders match the selected ids
+                    (
+                        claim_token,
+                        now + lease_seconds,
+                        _utc_now(),
+                        now + lease_seconds,
+                        budget.started,
+                        max(budget.claimed, budget.started) + 1,
+                        *turn_ids,
+                    ),
+                )
+                if claimed.rowcount != len(turn_ids):
+                    connection.rollback()
+                    return []
+        if departure is not None:
+            departure.commit_voice(recovery.generation)
+        return [recovery]
+
+    def voice_reply_claim_is_current(self, recovery: VoiceReplyRecovery) -> bool:
+        """Verify the exact still-owed bound set when a claim returns for dispatch."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT client_turn_id, claim_token = ? AND {_CLAIM_UNTIL} > ? AS owned
+                FROM voice_intake
+                WHERE session_id = ? AND assistant_turn_id = ? AND state = 'transcribed'
+                """,
+                (recovery.claim_token, time.time(), recovery.session_id, recovery.assistant_turn_id),
+            ).fetchall()
+        return bool(rows) and all(row["owned"] for row in rows) and (
+            {row["client_turn_id"] for row in rows} == set(recovery.client_turn_ids)
+        )
+
+    def expire_voice_reply_recovery(
+        self,
+        assistant_turn_id: int,
+        *,
+        claim_token: str,
+        permanent: bool,
+        retry_delay: float,
+        count_unstarted: int | None = None,
+    ) -> bool:
+        """Release a synthesis generation or report permanent audio failure.
+
+        `count_unstarted` is the count an attempt that never started was
+        dispatched at: that attempt is spent, so the count is made at least one
+        more under the same claim fence, and a start that raced it counts once.
+        """
+        if retry_delay < 0:
+            raise ValueError("retry_delay must not be negative")
+        with self._connect() as connection:
+            with _voice_write(connection):
+                now = time.time()
+                if not _owns_unfinished_reply(connection, assistant_turn_id, claim_token, now):
+                    return False
+                budget = _reply_budget(connection, assistant_turn_id)
+                started = budget.started if count_unstarted is None else max(budget.started, count_unstarted + 1)
+                cursor = connection.execute(
+                    f"""
+                    UPDATE voice_intake
+                    SET state = CASE WHEN ? THEN 'failed' ELSE state END,
+                        outcome = CASE WHEN ? THEN 'failed' ELSE outcome END,
+                        claim_token = NULL,
+                        claim_expires_at = CASE WHEN ? THEN NULL ELSE ? END,
+                        recovery_phase = CASE WHEN ? THEN 'terminal' ELSE 'placement' END,
+                        recovery_due = CASE WHEN ? THEN NULL ELSE ? END,
+                        revision = CASE WHEN ? THEN revision + 1 ELSE revision END,
+                        synthesis_attempts = ?, recovery_voice_claims = ?,
+                        updated_at = ?
+                    WHERE assistant_turn_id = ?
+                      AND state = 'transcribed'
+                      AND claim_token = ?
+                      AND {_CLAIM_UNTIL} > ?
+                      AND EXISTS (
+                          SELECT 1 FROM turns
+                          WHERE turns.id = voice_intake.assistant_turn_id
+                            AND turns.audio_path IS NULL
+                      )
+                    """,
+                    (
+                        permanent,
+                        permanent,
+                        permanent,
+                        now + retry_delay,
+                        permanent,
+                        permanent,
+                        now + retry_delay + _recovery_placement_s(),
+                        permanent,
+                        started,
+                        max(budget.claimed, started),
+                        _utc_now(),
+                        assistant_turn_id,
+                        claim_token,
+                        now,
+                    ),
+                )
+        return cursor.rowcount > 0
+
+    def settle_barge_in_voice_reply(
+        self, session_id: str, assistant_turn_id: int, *, claim_token: str
+    ) -> bool:
+        """Settle as words a voice reply the owner talked over, under its live claim.
+
+        The one exception to C3 Part 6: what the owner did not hear is never voiced
+        again over what they say next. Its intakes complete and it is recorded
+        published, with no voice; its stored words are untouched. False, changing
+        nothing, when `claim_token` does not hold every intake it still owes or its
+        voice is already stored.
+        """
+        with self._connect() as connection:
+            with _voice_write(connection):
+                now = time.time()
+                reply = connection.execute(
+                    """
+                    SELECT 1 FROM turns
+                    WHERE id = ? AND session_id = ? AND role = 'assistant'
+                      AND modality = 'voice' AND audio_path IS NULL
+                    """,
+                    (assistant_turn_id, session_id),
+                ).fetchone()
+                if reply is None or not _owns_unfinished_reply(
+                    connection, assistant_turn_id, claim_token, now
+                ):
+                    return False
+                return bool(
+                    _complete_published_reply(
+                        connection, assistant_turn_id, _UNDER_THE_CLAIM,
+                        claim_token=claim_token, now=now,
+                    )
+                )
+
+    def begin_voice_reply_synthesis(
+        self, assistant_turn_id: int, *, claim_token: str
+    ) -> int | None:
+        """Count a synthesis only when its fenced execution starts."""
+        with self._connect() as connection:
+            with _voice_write(connection):
+                now = time.time()
+                budget = _reply_budget(connection, assistant_turn_id)
+                if budget.started >= VOICE_SYNTHESIS_ATTEMPTS or not _owns_unfinished_reply(
+                    connection, assistant_turn_id, claim_token, now,
+                ):
+                    return None
+                started = budget.started + 1
+                cursor = connection.execute(
+                    f"""
+                    UPDATE voice_intake
+                    SET synthesis_attempts = ?, recovery_voice_claims = ?,
+                        updated_at = ?
+                    WHERE assistant_turn_id = ?
+                      AND state = 'transcribed'
+                      AND claim_token = ?
+                      AND {_CLAIM_UNTIL} > ?
+                      AND EXISTS (
+                          SELECT 1 FROM turns
+                          WHERE turns.id = voice_intake.assistant_turn_id
+                            AND turns.modality = 'voice'
+                            AND turns.audio_path IS NULL
+                      )
+                    """,
+                    (started, max(started, budget.claimed), _utc_now(), assistant_turn_id, claim_token, now),
+                )
+                return started if cursor.rowcount else None
+
+    def claim_recognized_voice_intakes(
+        self,
+        session_id: str,
+        *,
+        claimant: str,
+        lease_seconds: float | None = None,
+        excluding: Collection[str] = (),
+    ) -> list[VoiceIntakeRecord]:
+        """Claim canonical recognition whose reply text has not been committed; none of
+        the turns `excluding` names (as `claim_pending_voice_intakes`)."""
+        if not claimant:
+            raise ValueError("claimant must not be empty")
+        lease_seconds = _claim_lease(lease_seconds)
+        if lease_seconds < 0:
+            raise ValueError("lease_seconds must not be negative")
+        held_back, held_back_ids = _none_of("candidate.client_turn_id", excluding)
+        departure = current_departure_claim()
+        with self._connect() as connection:
+            with _voice_write(connection):
+                now = time.time()
+                _settle_voice_recovery(connection, now, session=session_id)
+                within, within_ids = _within_departure("candidate.client_turn_id", departure)
+                permitted, epochs = _within_recovery_job("candidate")
+                row = connection.execute(
+                    f"""
+                    SELECT client_turn_id
+                    FROM voice_intake AS candidate
+                    WHERE candidate.session_id = ?
+                      AND candidate.state = 'transcribed'
+                      AND candidate.assistant_turn_id IS NULL
+                      AND candidate.claim_token IS NULL
+                      AND {_placement_cutoff("candidate.")} > ?
+                      AND (candidate.claim_expires_at IS NULL
+                           OR candidate.claim_expires_at <= ?)
+                      AND {held_back}
+                      AND {within}
+                      AND ({permitted})
+                      AND NOT EXISTS (
+                          SELECT 1 FROM voice_intake AS earlier
+                          WHERE earlier.session_id = candidate.session_id
+                            AND earlier.session_ordinal < candidate.session_ordinal
+                            AND ({_ordinal_blocker("earlier.")})
+                      )
+                    ORDER BY candidate.session_ordinal ASC
+                    LIMIT 1
+                    """,  # noqa: S608 - placeholders match the excluded turn ids
+                    (session_id, now, now, *held_back_ids, *within_ids, *epochs),
+                ).fetchone()
+                if row is None:
+                    return []
+                turn_id = cast(str, row["client_turn_id"])
+                if departure is not None and not departure.reserve((turn_id,)):
+                    return []
+                claim_token = f"{claimant}:{uuid.uuid4().hex}"
+                claimed = connection.execute(
+                    """
+                    UPDATE voice_intake
+                    SET claim_token = ?, claim_expires_at = ?,
+                        attempts = attempts + 1, updated_at = ?,
+                        recovery_placement_paused_at = NULL,
+                        recovery_phase = 'claimed', recovery_seq = 0,
+                        recovery_observed_at = NULL, recovery_due = ?
+                    WHERE client_turn_id = ? AND state = 'transcribed'
+                      AND assistant_turn_id IS NULL AND claim_token IS NULL
+                      AND attempts < ?
+                    """,
+                    (
+                        claim_token,
+                        now + lease_seconds,
+                        _utc_now(),
+                        now + lease_seconds,
+                        turn_id,
+                        VOICE_RECOVERY_ATTEMPTS,
+                    ),
+                )
+                if claimed.rowcount != 1:
+                    return []
+                claimed_row = connection.execute(
+                    """
+                    SELECT client_turn_id, session_id, session_ordinal, NULL AS pcm,
+                           sample_rate, sample_count, sha256, state, attempts,
+                           synthesis_attempts,
+                           created_at, updated_at, outcome, claim_token,
+                           claim_expires_at, assistant_turn_id, revision
+                    FROM voice_intake WHERE client_turn_id = ?
+                    """,
+                    (turn_id,),
+                ).fetchone()
+        assert claimed_row is not None
+        return [_voice_intake_record(claimed_row)]
+
+    @_traced_storage("memory", "claim_voice_intake")
+    def renew_voice_intake_claims(
+        self,
+        claim_tokens: Sequence[str],
+        *,
+        lease_seconds: float | None = None,
+    ) -> int:
+        """Extend the lease of every unfinished intake under these claims, the ones work
+        in flight holds, to a whole lease from now, so orphan recovery cannot steal live
+        work; the intakes renewed. Every other claim lapses and
+        `release_expired_voice_intake_claims` gives it back.
+
+        `now` is read once the write lock is held, so a renewal that waited for it still
+        grants a whole lease, and a lease is never shortened (F2).
+        """
+        lease_seconds = _claim_lease(lease_seconds)
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
+        if not claim_tokens:
+            return 0
+        if any(not token for token in claim_tokens):
+            raise ValueError("claim tokens must not be empty")
+        with self._connect() as connection:
+            with _voice_write(connection):
+                now = time.time()
+                cursor = connection.execute(
+                    f"""
+                    UPDATE voice_intake
+                    SET claim_expires_at = MAX(COALESCE(claim_expires_at, 0), ?),
+                        updated_at = ?
+                    WHERE claim_token IN ({", ".join("?" for _ in claim_tokens)})
+                      AND state IN ('transcribing', 'transcribed')
+                      AND {_CLAIM_UNTIL} > ?
+                      AND COALESCE(recovery_due, claim_expires_at) > ?
+                    """,  # noqa: S608 - placeholders match a bounded token list
+                    (now + lease_seconds, _utc_now(), *claim_tokens, now, now),
+                )
+        return cursor.rowcount
+
+    def live_voice_intake_claims(self, claim_tokens: Sequence[str]) -> frozenset[str]:
+        """Return the generations still entitled to finish or file timely receipts."""
+        tokens = tuple(dict.fromkeys(claim_tokens))
+        if not tokens:
+            return frozenset()
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT DISTINCT claim_token FROM voice_intake
+                WHERE claim_token IN ({", ".join("?" for _ in tokens)})
+                  AND state IN ('transcribing', 'transcribed')
+                  AND {_CLAIM_UNTIL} > ?
+                """,  # noqa: S608 - placeholders match a bounded token list
+                (*tokens, time.time()),
+            ).fetchall()
+        return frozenset(cast(str, row["claim_token"]) for row in rows)
+
+    def record_voice_recovery_progress(
+        self, observations: Sequence[RecoveryProgress],
+    ) -> tuple[RecoveryProgress, ...]:
+        """Persist continuous progress and return only the observations accepted."""
+        if not observations:
+            return ()
+        with self._connect() as connection:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                groups = self._plan_recovery_receipts(connection, observations, time.time())
+                if not groups:
+                    return ()
+                # Later cutoffs first: rollback of an expired suffix never gives up the writer lock.
+                for index, group in enumerate(groups):
+                    connection.execute(f"SAVEPOINT receipt_{index}")  # noqa: S608 - internal integer
+                    for item in group.writes():
+                        connection.execute(
+                            """
+                            UPDATE voice_intake SET recovery_phase = ?, recovery_seq = ?,
+                                recovery_due = ?, recovery_observed_at = ?
+                            WHERE client_turn_id = ? AND claim_token = ?
+                            """,
+                            (item.phase, item.sequence, item.deadline, item.observed_at,
+                             item.turn_id, item.claim),
+                        )
+                with write_fence.durable():
+                    committed = self._commit_recovery_receipts(connection, groups)
+        return tuple(item for _, item in sorted(committed, key=lambda indexed: indexed[0]))
+
+    @staticmethod
+    def _plan_recovery_receipts(
+        connection: sqlite3.Connection, observations: Sequence[RecoveryProgress], now: float,
+    ) -> list[_RecoveryReceiptGroup]:
+        """Group admissible observations by verified token, latest cutoff first."""
+        groups: dict[str, _RecoveryReceiptGroup] = {}
+        staged: dict[tuple[str, str], RecoveryProgress] = {}
+        for index, item in enumerate(observations):
+            start = item.observed_at if item.bridged_since is None else item.bridged_since
+            if not (
+                math.isfinite(start) and math.isfinite(item.deadline)
+                and start <= item.observed_at <= now < item.deadline
+            ):
+                continue
+            key = (item.turn_id, item.claim)
+            prior = staged.get(key)
+            if prior is not None and (
+                item.sequence <= prior.sequence or item.observed_at <= prior.observed_at
+                or start >= prior.deadline
+            ):
+                continue
+            current = connection.execute(
+                f"""
+                SELECT {_CLAIM_UNTIL} AS settle_by, session_id, assistant_turn_id
+                FROM voice_intake
+                WHERE client_turn_id = ? AND claim_token = ? AND recovery_seq < ?
+                  AND recovery_due > ? AND state IN ('transcribing', 'transcribed')
+                  AND (recovery_observed_at IS NULL OR recovery_observed_at < ?)
+                """,
+                (item.turn_id, item.claim, item.sequence, start, item.observed_at),
+            ).fetchone()
+            if current is None or (settle_by := cast(float, current[0])) <= now:
+                continue
+            staged[key] = item
+            cutoff = min(settle_by, item.deadline)
+            if (group := groups.get(item.claim)) is None:
+                group = groups[item.claim] = _RecoveryReceiptGroup(cutoff, [(index, item)], set(), [])
+            else:
+                group.commit_by = min(group.commit_by, cutoff)
+                group.receipts.append((index, item))
+            if current["assistant_turn_id"] is not None:
+                group.replies.add((cast(str, current["session_id"]), cast(int, current["assistant_turn_id"])))
+        complete: list[_RecoveryReceiptGroup] = []
+        for token, group in groups.items():
+            commit_by = MemoryStore._bound_receipt_commit_by(connection, token, group, now)
+            if commit_by is not None:
+                group.commit_by = commit_by
+                complete.append(group)
+        return sorted(complete, key=lambda group: group.commit_by, reverse=True)
+
+    @staticmethod
+    def _bound_receipt_commit_by(
+        connection: sqlite3.Connection, token: str, group: _RecoveryReceiptGroup, now: float,
+    ) -> float | None:
+        """Include every unfinished member of a touched reply in its commit fence."""
+        if not group.replies:
+            return group.commit_by
+        pending = {item.turn_id: item for _, item in group.receipts}
+        commit_by = group.commit_by
+        for session, reply in group.replies:
+            rows = connection.execute(
+                f"""
+                SELECT client_turn_id, claim_token, recovery_phase, recovery_seq,
+                       recovery_observed_at, recovery_due, {_CLAIM_UNTIL} AS settle_by
+                FROM voice_intake
+                WHERE session_id = ? AND state = 'transcribed' AND assistant_turn_id = ?
+                """,
+                (session, reply),
+            )
+            members = {cast(str, row["client_turn_id"]): row for row in rows}
+            latest = max(
+                (pending[turn_id] for turn_id in members if turn_id in pending),
+                key=lambda item: item.sequence, default=None,
+            )
+            if latest is None:
+                return None
+            epoch = (latest.phase, latest.sequence, latest.observed_at, latest.deadline)
+            audio = latest.reply_audio
+            inherited_from = (
+                _receipt_epoch(members[latest.turn_id])
+                if audio is not None and latest.phase == "voice" and audio.assistant_turn_id == reply
+                and latest.turn_id in audio.held_members and members.keys() >= set(audio.held_members)
+                else None
+            )
+            for turn_id, row in members.items():
+                settle_by = cast(float, row["settle_by"])
+                if row["claim_token"] != token or settle_by <= now:
+                    return None
+                if turn_id not in pending:
+                    durable = _receipt_epoch(row)
+                    if durable != epoch:
+                        # A late join copies the incumbent checkpoint; a missing original member cannot inherit.
+                        if audio is None or inherited_from != durable or turn_id in audio.held_members:
+                            return None
+                        group.inherited.append(replace(latest, turn_id=turn_id))
+                commit_by = min(commit_by, settle_by)
+        return commit_by
+
+    @staticmethod
+    def _commit_recovery_receipts(
+        connection: sqlite3.Connection, groups: Sequence[_RecoveryReceiptGroup],
+    ) -> list[tuple[int, RecoveryProgress]]:
+        """Under both fences, prune expired groups before the atomic SQLite commit."""
+        count = len(groups)
+        while count:
+            now = time.time()
+            surviving = count
+            while surviving and groups[surviving - 1].commit_by <= now:
+                surviving -= 1
+            if surviving == count:
+                connection.commit()
+                return [receipt for group in groups[:count] for receipt in group.receipts]
+            if not surviving:
+                break
+            connection.execute(f"ROLLBACK TO receipt_{surviving}")  # noqa: S608 - internal integer
+            count = surviving
+        connection.rollback()
+        return []
+
+    def begin_voice_recovery_outage(
+        self, client_turn_id: str, *, claim_token: str, deadline: float,
+    ) -> float | None:
+        """Keep the first outage horizon across replacements of the same recording."""
+        with self._connect() as connection:
+            with _voice_write(connection):
+                row = connection.execute(
+                    f"""
+                    UPDATE voice_intake
+                    SET recovery_outage_until = COALESCE(recovery_outage_until, ?)
+                    WHERE client_turn_id = ? AND claim_token = ? AND state = 'transcribing'
+                      AND {_CLAIM_UNTIL} > ?
+                    RETURNING recovery_outage_until
+                    """,
+                    (deadline, client_turn_id, claim_token, time.time()),
+                ).fetchone()
+        return None if row is None else cast(float, row[0])
+
+    def session_owes_voice_work(self, session_id: str) -> frozenset[str]:
+        """The session's accepted voice work a claimer could take up now, by turn id.
+
+        One question for main's recovery and a recovery job's end alike (C3): what the
+        intake scheduler's claims would take now, unclaimed or under a claim that
+        expired, and next in its session. Work a living claimant holds, and what waits
+        behind it, is that claimant's, not owed a claimer. Empty when none is.
+        """
+        permitted, epochs = _within_recovery_job("intake", include_reply=True)
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT intake.client_turn_id FROM voice_intake AS intake
+                WHERE intake.session_id = ?
+                  AND ({_OWED_VOICE_WORK})
+                  AND ({_CLAIMABLE_NOW.replace(":now", "?")})
+                  AND ({_NEXT_IN_SESSION})
+                  AND ({permitted})
+                """,  # noqa: S608 - module constants, values bound
+                (session_id, time.time(), *epochs),
+            ).fetchall()
+        return frozenset(cast(str, row["client_turn_id"]) for row in rows)
+
+    def voice_recovery_placement(self, session_id: str) -> RecoveryPlacement:
+        """Main's off-loop read at a placement opportunity."""
+        return self.voice_recovery_placements((session_id,)).get(session_id, RecoveryPlacement())
+
+    def voice_recovery_placements(self, sessions: Sequence[str]) -> dict[str, RecoveryPlacement]:
+        """Project a sweep page's current work, without PCM or any placement write."""
+        if not sessions:
+            return {}
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT intake.session_id, intake.client_turn_id,
+                       {_placement_epoch("intake")} AS epoch, intake.recovery_phase = 'retired' AS retired
+                FROM voice_intake AS intake
+                LEFT JOIN turns AS reply ON reply.id = intake.assistant_turn_id
+                WHERE intake.session_id IN (SELECT value FROM json_each(:sessions))
+                  AND ({_OWED_VOICE_WORK}) AND ({_CLAIMABLE_NOW}) AND ({_NEXT_IN_SESSION})
+                  AND (reply.audio_path IS NOT NULL OR (
+                      {_placement_cutoff("intake.")} > :now
+                      AND CASE WHEN reply.id IS NULL THEN intake.attempts < :attempts
+                               ELSE NOT ({_MEMBER_BUDGET_SPENT}) END
+                      AND NOT EXISTS (
+                          SELECT 1 FROM voice_intake AS busy
+                          WHERE busy.assistant_turn_id = intake.assistant_turn_id
+                            AND busy.state = 'transcribed'
+                            AND (busy.claim_token IS NOT NULL OR busy.claim_expires_at > :now)
+                      )
+                  ))
+                """,  # noqa: S608 - fixed projections; values bound
+                {"sessions": json.dumps(tuple(sessions)), "now": time.time(), "attempts": VOICE_RECOVERY_ATTEMPTS},
+            ).fetchall()
+        grouped: dict[str, set[RecoveryWork]] = {}
+        for row in rows:
+            grouped.setdefault(cast(str, row["session_id"]), set()).add(
+                RecoveryWork(cast(str, row["client_turn_id"]), cast(str, row["epoch"]), bool(row["retired"])),
+            )
+        return {session: RecoveryPlacement(frozenset(work)) for session, work in grouped.items()}
+
+    def sessions_owing_voice_work(
+        self, accepted_since: datetime, after: str | None, limit: int
+    ) -> list[str]:
+        """Reconcile stale phases, then page claimable sessions regardless of boot."""
+        del accepted_since  # Publication scanning still has its separate boot cursor.
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        with self._connect() as connection:
+            with _voice_write(connection):
+                now = time.time()
+                _settle_voice_recovery(connection, now, limit=limit)
+                rows = connection.execute(
+                f"""
+                SELECT DISTINCT intake.session_id FROM voice_intake AS intake
+                WHERE intake.session_id > :after AND ({_OWED_VOICE_WORK})
+                  AND ({_CLAIMABLE_NOW}) AND ({_NEXT_IN_SESSION})
+                ORDER BY intake.session_id ASC
+                LIMIT :limit
+                """,  # noqa: S608 - module constants, values bound
+                    {"after": after or "", "now": now, "limit": limit},
+                ).fetchall()
+        return [cast(str, row["session_id"]) for row in rows]
+
+    def sessions_with_retired_voice_claims(self, sessions: Sequence[str]) -> frozenset[str]:
+        """Within a discovery page, identify fenced work that may need a new worker."""
+        if not sessions:
+            return frozenset()
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT DISTINCT intake.session_id FROM voice_intake AS intake
+                WHERE intake.session_id IN ({', '.join('?' for _ in sessions)})
+                  AND intake.recovery_phase = 'retired' AND intake.claim_token IS NULL
+                  AND ({_OWED_VOICE_WORK}) AND ({_NEXT_IN_SESSION})
+                """,  # noqa: S608 - placeholders match the selected session page
+                tuple(sessions),
+            ).fetchall()
+        return frozenset(cast(str, row[0]) for row in rows)
+
+    def release_voice_intake_claims(self, claimant: str) -> int:
+        """Return one stopped pipeline's unfinished claims to pending."""
+        return len(self.release_voice_intake_claims_with_ids(claimant))
+
+    def release_voice_intake_claims_with_ids(self, claimant: str) -> tuple[str, ...]:
+        """Return the exact intake IDs released by this claimant's transaction."""
+        pattern = claimant.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + ":%"
+        with self._connect() as connection:
+            with _voice_write(connection):
+                now = time.time()
+                _settle_voice_recovery(connection, now, expired_only=True, claimant_pattern=pattern)
+                cursor = connection.execute(
+                    f"""
+                    UPDATE voice_intake AS intake
+                    SET state = CASE
+                            WHEN state = 'transcribing' THEN 'pending_transcription'
+                            ELSE state
+                        END,
+                        claim_token = NULL,
+                        claim_expires_at = NULL,
+                        recovery_phase = 'placement', recovery_due = :placement,
+                        recovery_placement_paused_at = CASE WHEN NOT ({_NEXT_IN_SESSION}) THEN :now END,
+                        updated_at = :updated
+                    WHERE claim_token LIKE :pattern ESCAPE '\\'
+                      AND state IN ('transcribing', 'transcribed')
+                      AND {_CLAIM_UNTIL} > :now
+                    RETURNING client_turn_id
+                    """,
+                    {"placement": now + _recovery_placement_s(), "updated": _utc_now(), "pattern": pattern, "now": now},
+                )
+                return tuple(str(row[0]) for row in cursor)
+
+    @_traced_storage("memory", "claim_voice_intake")
+    def release_voice_intake(
+        self, client_turn_id: str, *, claim_token: str, uncounted: bool = False
+    ) -> bool:
+        """Return one claimed, still undecoded intake to pending, under its claim.
+
+        For a decode the inference service failed: the recording is decoded
+        again from its durable PCM by whichever claim takes it next. A stale
+        claim changes nothing. `uncounted` gives back, in the same write, the
+        attempt this claim counted when it was taken: its decode was never handed
+        to a model, so nothing was tried.
+        """
+        with self._connect() as connection:
+            with _voice_write(connection):
+                now = time.time()
+                cursor = connection.execute(
+                    f"""
+                    UPDATE voice_intake AS intake
+                    SET state = 'pending_transcription', claim_token = NULL,
+                        claim_expires_at = NULL,
+                        recovery_phase = 'placement', recovery_due = :placement,
+                        recovery_placement_paused_at = CASE WHEN NOT ({_NEXT_IN_SESSION}) THEN :now END,
+                        attempts = MAX(attempts - CASE WHEN :uncounted AND recovery_outage_until > :now
+                            THEN 1 ELSE 0 END, 0), updated_at = :updated
+                    WHERE client_turn_id = :turn
+                      AND state = 'transcribing'
+                      AND claim_token = :claim
+                      AND {_CLAIM_UNTIL} > :now
+                    """,
+                    {"placement": now + _recovery_placement_s(), "uncounted": uncounted, "now": now,
+                     "updated": _utc_now(), "turn": client_turn_id, "claim": claim_token},
+                )
+        return cursor.rowcount == 1
+
+    @_traced_storage("memory", "finish_voice_intake")
+    def retry_voice_intake(self, client_turn_id: str, *, claim_token: str) -> bool:
+        """Release canonical recognition for reply-only recovery."""
+        with self._connect() as connection:
+            with _voice_write(connection):
+                now = time.time()
+                cursor = connection.execute(
+                    f"""
+                    UPDATE voice_intake AS intake
+                    SET claim_token = NULL,
+                        claim_expires_at = NULL, updated_at = :updated,
+                        recovery_phase = 'placement', recovery_due = :placement,
+                        recovery_placement_paused_at = CASE WHEN NOT ({_NEXT_IN_SESSION}) THEN :now END
+                    WHERE client_turn_id = :turn
+                      AND state = 'transcribed'
+                      AND assistant_turn_id IS NULL
+                      AND claim_token = :claim
+                      AND {_CLAIM_UNTIL} > :now
+                    """,
+                    {"placement": now + _recovery_placement_s(), "now": now,
+                     "updated": _utc_now(), "turn": client_turn_id, "claim": claim_token},
+                )
+        return cursor.rowcount == 1
+
+    @_traced_storage("memory", "finish_voice_intake")
+    def finish_voice_intake(
+        self,
+        client_turn_id: str,
+        terminal_state: VoiceIntakeTerminalState,
+        *,
+        claim_token: str,
+    ) -> bool:
+        """Terminalize a claimed intake once; stale workers change nothing."""
+        outcome = terminal_state if terminal_state in {"unheard", "failed"} else None
+        permitted_states = (
+            ("transcribing",)
+            if terminal_state == "unheard"
+            else ("transcribing", "transcribed")
+        )
+        placeholders = ", ".join("?" for _ in permitted_states)
+        with self._connect() as connection:
+            with _voice_write(connection):
+                finished = connection.execute(
+                    f"""
+                    UPDATE voice_intake
+                    SET state = ?, outcome = ?, claim_token = NULL,
+                        claim_expires_at = NULL, revision = revision + 1,
+                        pcm = CASE WHEN ? = 'failed' THEN pcm ELSE X'' END,
+                        recovery_phase = 'terminal', recovery_due = NULL,
+                        recovery_placement_paused_at = NULL, updated_at = ?
+                    WHERE client_turn_id = ?
+                      AND claim_token = ?
+                      AND {_CLAIM_UNTIL} > ?
+                      AND state IN ({placeholders})
+                    RETURNING session_id, assistant_turn_id
+                    """,  # noqa: S608 - placeholders generated from a fixed tuple
+                    (
+                        terminal_state,
+                        outcome,
+                        terminal_state,
+                        _utc_now(),
+                        client_turn_id,
+                        claim_token,
+                        time.time(),
+                        *permitted_states,
+                    ),
+                ).fetchone()
+                if finished is not None and finished["assistant_turn_id"] is None:
+                    _resume_ordinal_head(connection, cast(str, finished["session_id"]), client_turn_id)
+        return finished is not None
+
+    def retry_failed_voice_intake(
+        self, session_id: str, client_turn_id: str, *, revision: int,
+    ) -> Literal["queued", "already_queued", "missing", "conflict"]:
+        """Idempotently requeue retained input, without rebinding an existing answer."""
+        with self._connect() as connection:
+            with _voice_write(connection):
+                row = connection.execute(
+                    """
+                    SELECT state, revision, assistant_turn_id, length(pcm) AS bytes
+                    FROM voice_intake WHERE session_id = ? AND client_turn_id = ?
+                    """,
+                    (session_id, client_turn_id),
+                ).fetchone()
+                if row is None:
+                    return "missing"
+                if row["state"] in {"pending_transcription", "transcribing", "transcribed"}:
+                    return "already_queued"
+                if row["state"] != "failed" or row["revision"] != revision or not row["bytes"]:
+                    return "conflict"
+                reply = cast(int | None, row["assistant_turn_id"])
+                if reply is not None:
+                    answer = connection.execute("SELECT audio_path FROM turns WHERE id = ?", (reply,)).fetchone()
+                    if answer is not None and answer["audio_path"] is None:
+                        if connection.execute(
+                            """SELECT 1 FROM voice_intake
+                               WHERE assistant_turn_id = ? AND state = 'transcribed' LIMIT 1""",
+                            (reply,),
+                        ).fetchone() is not None:
+                            return "already_queued"
+                        # Failed history is evidence of this budget until an authorized owner resets it.
+                        connection.execute(
+                            """UPDATE voice_intake SET synthesis_attempts = 0, recovery_voice_claims = 0
+                               WHERE assistant_turn_id = ?""",
+                            (reply,),
+                        )
+                now = time.time()
+                previous_head = (
+                    connection.execute(_ORDINAL_HEAD, {"session": session_id}).fetchone()
+                    if reply is None else None
+                )
+                connection.execute(
+                    """
+                    UPDATE voice_intake
+                    SET state = CASE WHEN assistant_turn_id IS NOT NULL OR EXISTS (
+                            SELECT 1 FROM turns
+                            WHERE role = 'user' AND session_id = voice_intake.session_id
+                              AND client_turn_id = voice_intake.client_turn_id
+                        ) THEN 'transcribed' ELSE 'pending_transcription' END,
+                        outcome = NULL, attempts = CASE WHEN assistant_turn_id IS NULL THEN 0 ELSE attempts END,
+                        recovery_seq = 0, recovery_observed_at = NULL,
+                        recovery_phase = 'admission', recovery_due = NULL,
+                        recovery_admit_until = ?, recovery_outage_until = NULL,
+                        recovery_placement_paused_at = NULL,
+                        claim_token = NULL, claim_expires_at = NULL,
+                        revision = revision + 1, updated_at = ?
+                    WHERE session_id = ? AND state = 'failed' AND length(pcm) > 0
+                      AND (client_turn_id = ? OR assistant_turn_id = ?)
+                    """,
+                    (now + _recovery_placement_s(), _utc_now(), session_id, client_turn_id, reply),
+                )
+                if reply is None:
+                    _pause_ordinal_placement(connection, now, turn=client_turn_id)
+                    if previous_head is not None:
+                        _pause_ordinal_placement(connection, now, turn=cast(str, previous_head[0]))
+                return "queued"
+
+    @_traced_storage("memory", "commit_voice_reply")
+    def commit_voice_reply(
+        self,
+        session_id: str,
+        client_turn_ids: list[str],
+        claim_tokens: dict[str, str],
+        modality: str,
+        language: str,
+        text: str,
+        *,
+        covered_turn_ids: Sequence[int] = (),
+    ) -> VoiceReplyWriteResult:
+        """Answer one claimed reply boundary: the stored user turn of its newest intake,
+        through the one operation that answers a user turn (`_answer_user_turn`).
+
+        A replay of the boundary, or a recovery holding its claims, gets the stored answer
+        back, `won`; a boundary whose turn another path answered first is `lost` to that
+        answer, its claims ended as answered by it.
+
+        Raises:
+            ValueError: If the boundary or its claims are malformed, or the modality is
+                invalid.
+            StaleVoiceIntakeClaimError: If an intake is gone, or a claim is no longer
+                current while the turn is unanswered or holds this boundary's own reply.
+        """
+        if not client_turn_ids or len(set(client_turn_ids)) != len(client_turn_ids):
+            raise ValueError("client_turn_ids must be a non-empty unique list")
+        _validate_turn("assistant", modality, 16_000)
+        if set(claim_tokens) != set(client_turn_ids):
+            raise ValueError("every reply intake requires one claim token")
+        with self._connect() as connection:
+            with _voice_write(connection):
+                if _answers_ahead_of_an_earlier_turn(connection, client_turn_ids):
+                    raise VoiceReplyOutOfOrderError(
+                        "an earlier recognized voice turn is still unanswered"
+                    )
+                return _answer_user_turn(
+                    connection,
+                    session_id,
+                    answers_turn_id=None,
+                    claim_tokens={turn: claim_tokens[turn] for turn in client_turn_ids},
+                    answer=_NewAnswer(modality, language, text),
+                    covered_turn_ids=covered_turn_ids,
+                )
+
+    @_traced_storage("memory", "add_turn")
+    def commit_answer(
+        self,
+        session_id: str,
+        answers_turn_id: int,
+        modality: str,
+        language: str,
+        text: str,
+        *,
+        claims: Mapping[str, str] | None = None,
+        covered_turn_ids: Sequence[int] = (),
+        reconnect_token: str | None = None,
+        expected_generation: str | None = None,
+    ) -> VoiceReplyWriteResult:
+        """Answer one stored user turn by whichever path wrote the reply (a typed turn,
+        `/api/turn`, the acceptance agent, a return's courtesy), through the one
+        operation that answers a user turn (`_answer_user_turn`).
+
+        `claims` names claimed boundary intakes the reply answers too (a voice boundary
+        whose own request it superseded), in boundary order. A turn answered first by
+        another path makes this write `lost`, its words stored nowhere.
+
+        Raises:
+            ValueError: If `answers_turn_id` is not a user turn of `session_id`, or the
+                modality is invalid.
+            StaleVoiceIntakeClaimError: If a named intake is gone, or its claim is no
+                longer current while the turn is unanswered.
+        """
+        _validate_turn("assistant", modality, 16_000)
+        with self._connect() as connection:
+            with _voice_write(connection):
+                if expected_generation is not None and owner_generation(connection) != expected_generation:
+                    raise StaleTranscriptGenerationError("Transcript changed before the write")
+                target = connection.execute(
+                    "SELECT role, session_id FROM turns WHERE id = ?",
+                    (answers_turn_id,),
+                ).fetchone()
+                if (
+                    target is None
+                    or target["role"] != "user"
+                    or target["session_id"] != session_id
+                ):
+                    raise ValueError(
+                        "answers_turn_id must name a user turn of the session"
+                    )
+                if reconnect_token is not None:
+                    _consume_reconnect_attempt(connection, answers_turn_id, reconnect_token)
+                return _answer_user_turn(
+                    connection,
+                    session_id,
+                    answers_turn_id=answers_turn_id,
+                    claim_tokens=dict(claims or {}),
+                    answer=_NewAnswer(modality, language, text),
+                    covered_turn_ids=covered_turn_ids,
+                )
+
+    @_traced_storage("memory", "claim_voice_intake")
+    def hand_over_voice_intake_claims(
+        self, claims: Mapping[str, str], *, to_claim: str
+    ) -> tuple[str, ...]:
+        """Hand these recognized, unanswered intakes' claims over to `to_claim`, in one
+        transaction: a reply boundary that replaced an unfinished one answers both under
+        one claim, its own. Each is taken only while still held, live, under the claim
+        named for it; it then lives as long as `to_claim` does. The intakes taken; one
+        not taken (expired, or taken by another) keeps its own claim.
+
+        Raises:
+            ValueError: If `to_claim` holds no recognized intake still unanswered and
+                live, here in this transaction: it answers nothing the handed claims
+                could join.
+        """
+        if not claims:
+            return ()
+        with self._connect() as connection:
+            with _voice_write(connection):
+                now = time.time()
+                row = connection.execute(
+                    f"""
+                    SELECT {_CLAIM_AUTHORITY_FIELDS} FROM voice_intake
+                    WHERE claim_token = ? AND state = 'transcribed'
+                      AND assistant_turn_id IS NULL AND {_CLAIM_UNTIL} > ?
+                    ORDER BY {_CLAIM_UNTIL}
+                    LIMIT 1
+                    """,
+                    (to_claim, now),
+                ).fetchone()
+                if row is None:
+                    raise ValueError(
+                        "to_claim holds no recognized intake, unanswered and live"
+                    )
+                unanswered = {
+                    cast(str, found["client_turn_id"])
+                    for found in connection.execute(
+                        f"""
+                        SELECT client_turn_id FROM voice_intake
+                        WHERE assistant_turn_id IS NULL
+                          AND client_turn_id IN ({", ".join("?" for _ in claims)})
+                        """,  # noqa: S608 - placeholders match the caller's ids
+                        list(claims),
+                    )
+                }
+                return _take_under_one_claim(
+                    connection,
+                    {
+                        turn: claim
+                        for turn, claim in claims.items()
+                        if turn in unanswered
+                    },
+                    _VoiceClaimAuthority.read(row),
+                    now=now,
+                )
+
+    @_traced_storage("memory", "commit_voice_reply")
+    def answer_with_stored_reply(
+        self,
+        session_id: str,
+        reply_turn_id: int,
+        claim_tokens: Mapping[str, str],
+    ) -> VoiceReplyWriteResult:
+        """Answer a claimed reply boundary with a reply already stored for it while its
+        intakes were still being recognized: the intake deadline's note, which the owner
+        was given. Through the one operation that answers a user turn
+        (`_answer_user_turn`) the note is keyed to the turn and the intakes are bound to
+        it; no second answer is stored. An answer stored first to the turn wins, as
+        against any write.
+
+        Raises:
+            ValueError: If no claim is named, or the reply is not one of the session's.
+            StaleVoiceIntakeClaimError: If an intake is gone, or a claim is no longer
+                current while the turn is unanswered.
+        """
+        if not claim_tokens:
+            raise ValueError("a stored reply answers at least one claimed intake")
+        with self._connect() as connection:
+            with _voice_write(connection):
+                return _answer_user_turn(
+                    connection,
+                    session_id,
+                    answers_turn_id=None,
+                    claim_tokens=dict(claim_tokens),
+                    answer=reply_turn_id,
+                )
+
+    @_traced_storage("memory", "complete_voice_reply")
+    def complete_published_voice_replies(self, session_id: str) -> tuple[int, ...]:
+        """Complete, online, the session's answers published before their completion.
+
+        A legacy split (C3 Part 7): the reply's audio is stored and an intake it answers
+        is still `transcribed`, with no claimer holding it. Completed from what is
+        stored, nothing synthesized, and recorded published; idempotent, and a living
+        claim's work is left to its claimant. Returns the replies completed.
+        """
+        query = f"""
+            SELECT DISTINCT intake.assistant_turn_id AS turn
+            FROM voice_intake AS intake
+            JOIN turns AS reply ON reply.id = intake.assistant_turn_id
+            WHERE intake.session_id = :session
+              AND intake.state = 'transcribed'
+              AND reply.audio_path IS NOT NULL
+              AND ({_UNCLAIMED_NOW})
+        """  # noqa: S608 - module constants, values bound
+        with self._connect() as connection:
+            # Read first: a pass with nothing to repair takes no write lock.
+            if not connection.execute(
+                query, {"session": session_id, "now": time.time()}
+            ).fetchall():
+                return ()
+            with _voice_write(connection):
+                published = connection.execute(
+                    query, {"session": session_id, "now": time.time()}
+                ).fetchall()
+                return tuple(
+                    turn
+                    for row in published
+                    if _complete_published_reply(
+                        connection, turn := cast(int, row["turn"]), _UNCLAIMED_NOW
+                    )
+                )
+
+    def voice_reply_publications(self, session_id: str) -> list[VoiceReplyPublication]:
+        """The answers the session holds as published, in publication order."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT assistant_turn_id, session_id, client_turn_ids, published_at,
+                       published_by
+                FROM voice_reply_publication
+                WHERE session_id = ?
+                ORDER BY published_at ASC, assistant_turn_id ASC
+                """,
+                (session_id,),
+            ).fetchall()
+        return [
+            VoiceReplyPublication(
+                assistant_turn_id=cast(int, row["assistant_turn_id"]),
+                session_id=cast(str, row["session_id"]),
+                client_turn_ids=tuple(
+                    cast(list[str], json.loads(cast(str, row["client_turn_ids"])))
+                ),
+                published_at=cast(str, row["published_at"]),
+                published_by=cast(str | None, row["published_by"]),
+            )
+            for row in rows
+        ]
+
+    def push_eligible_replies(
+        self, after: tuple[str, int] | None, limit: int
+    ) -> list[PushEligibleReply]:
+        """Return one bounded page of the answers main can push, in cursor order.
+
+        An answer is eligible once it is whole in the store, at the time it became so,
+        stamped inside the write that made it so: a spoken or written answer at its
+        publication (`voice_reply_publication`), and the intake deadline's note, which
+        has no audio and no publication row by design (L8), at its binding to the
+        intakes it answers, which completes them. A reply still to be voiced completes
+        nothing, and a reply with no intake (a typed turn's) is published by no write,
+        so neither is ever read here as eligible, nor a note as voice owed.
+
+        Args:
+            after: Exclusive `(eligible_at, assistant_turn_id)` cursor, or the start.
+            limit: Page size from 1 through 256.
+
+        Returns:
+            Eligible replies in stable cursor order.
+
+        Raises:
+            ValueError: If `limit` is outside the bounded range.
+        """
+        if not 1 <= limit <= 256:
+            raise ValueError("limit must be between 1 and 256")
+        eligible_at, assistant_turn_id = after or ("", 0)
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                WITH eligible AS (
+                    SELECT publication.assistant_turn_id,
+                           publication.session_id,
+                           publication.client_turn_ids,
+                           publication.published_at AS eligible_at,
+                           publication.published_by
+                    FROM voice_reply_publication AS publication
+                    WHERE publication.published_at >= :eligible_at
+                    UNION ALL
+                    SELECT intake.assistant_turn_id,
+                           intake.session_id,
+                           json_group_array(intake.client_turn_id) AS client_turn_ids,
+                           MIN(intake.updated_at) AS eligible_at,
+                           MIN(intake.published_by) AS published_by
+                    FROM (
+                        SELECT assistant_turn_id, session_id, client_turn_id,
+                               updated_at, published_by
+                        FROM voice_intake
+                        WHERE state = 'completed'
+                          AND updated_at >= :eligible_at
+                          AND assistant_turn_id IS NOT NULL
+                        ORDER BY session_ordinal ASC
+                    ) AS intake
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM voice_reply_publication AS publication
+                        WHERE publication.assistant_turn_id = intake.assistant_turn_id
+                    )
+                    GROUP BY intake.assistant_turn_id, intake.session_id
+                )
+                SELECT assistant_turn_id, session_id, client_turn_ids, eligible_at,
+                       published_by
+                FROM eligible
+                WHERE eligible_at > :eligible_at
+                   OR (eligible_at = :eligible_at AND assistant_turn_id > :turn)
+                ORDER BY eligible_at ASC, assistant_turn_id ASC
+                LIMIT :limit
+                """,
+                {
+                    "eligible_at": eligible_at,
+                    "turn": assistant_turn_id,
+                    "limit": limit,
+                },
+            ).fetchall()
+        return [
+            PushEligibleReply(
+                assistant_turn_id=cast(int, row["assistant_turn_id"]),
+                session_id=cast(str, row["session_id"]),
+                client_turn_ids=tuple(
+                    cast(list[str], json.loads(cast(str, row["client_turn_ids"])))
+                ),
+                eligible_at=cast(str, row["eligible_at"]),
+                publisher=(
+                    None
+                    if row["published_by"] is None
+                    else _claimant_of(cast(str, row["published_by"]))
+                ),
+            )
+            for row in rows
+        ]
+
+    def session_voice_intakes(
+        self, session_id: str, *, limit: int | None = None,
+        after: int | None = None, naming: Collection[str] = (),
+    ) -> list[RowDict]:
+        """Return intake statuses in session order, optionally just the latest window.
+
+        `after` keeps the intakes accepted after that ordinal, those still being
+        worked on or retryable, and those `naming` lists.
+        """
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be positive")
+        order = "ASC" if limit is None else "DESC LIMIT ?"
+        parameters: tuple[object, ...] = (session_id,) if limit is None else (session_id, limit)
+        changed = ""
+        if after is not None:
+            changed = """AND (session_ordinal > ? OR state NOT IN ('completed', 'unheard', 'failed')
+                     OR (state = 'failed' AND length(pcm) > 0)
+                     OR client_turn_id IN (SELECT value FROM json_each(?)))"""
+            parameters = (session_id, after, json.dumps(list(naming)), *parameters[1:])
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT client_turn_id, session_id, session_ordinal,
+                       NULL AS pcm, sample_rate, sample_count, sha256, state,
+                       attempts, synthesis_attempts, created_at, updated_at,
+                       outcome, claim_token, claim_expires_at,
+                       assistant_turn_id, revision, length(pcm) AS retained_bytes
+                FROM voice_intake
+                WHERE session_id = ? {changed}
+                ORDER BY session_ordinal {order}
+                """,  # noqa: S608 - fixed SQL clauses
+                parameters,
+            ).fetchall()
+        if not rows:
+            return []
+        read_at = datetime.fromisoformat(_utc_now())
+        projected: list[RowDict] = []
+        for row in rows if limit is None else reversed(rows):
+            intake = _voice_intake_record(row)
+            status = intake.status
+            created_at = datetime.fromisoformat(intake.created_at)
+            age_ms = max(0, int((read_at - created_at).total_seconds() * 1000))
+            projected.append(
+                {
+                    "turn_id": intake.client_turn_id,
+                    "session_id": intake.session_id,
+                    "ordinal": intake.session_ordinal,
+                    "status": status,
+                    "outcome": "audio_failed"
+                    if status == "audio_failed"
+                    else intake.outcome,
+                    "revision": intake.revision,
+                    "accepted_at": intake.created_at,
+                    "age_ms": age_ms,
+                }
+            )
+            if intake.assistant_turn_id is not None:
+                projected[-1]["assistant_turn_id"] = intake.assistant_turn_id
+            if status in {"failed", "audio_failed"} and row["retained_bytes"]:
+                projected[-1]["retryable"] = True
+        return projected
+
+    def get_conversation_style(self) -> ConversationStyle:
+        """The account's conversation style; the default when unset or unknown."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT value FROM account_preferences WHERE key = 'conversation_style'"
+            ).fetchone()
+        return resolve_conversation_style(row["value"] if row is not None else None)
+
+    def set_conversation_style(self, style: ConversationStyle) -> ConversationStyle:
+        if style not in CONVERSATION_STYLES:
+            raise ValueError(f"unknown conversation style: {style!r}")
         with self._connect() as connection:
             with connection:
                 connection.execute(
                     """
+                    INSERT INTO account_preferences (key, value, updated_at)
+                    VALUES ('conversation_style', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value, updated_at = excluded.updated_at
+                    """,
+                    (style, _utc_now()),
+                )
+        return style
+
+    def session_persona(self, session_id: str) -> str:
+        """The persona this session was opened under, resolved to a real id.
+
+        Defaults to Luna for a session that predates personas and honours the
+        `rowan` → `alder` rename, so the pipeline that reads this to build the
+        prompt and pick the voice is never handed a null or a retired id. An
+        unknown session id degrades to the default rather than raising, for the
+        same reason the prompt path must never fail on a bad stored value.
+        """
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT persona FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+        stored = row["persona"] if row is not None else None
+        return persona_for(stored).id
+
+    @_traced_storage("memory", "end_session")
+    def end_session(
+        self,
+        session_id: str,
+        summary: str | None = None,
+        *,
+        lease_g: int | None = None,
+    ) -> bool:
+        """Mark a session ended and store its summary.
+
+        Args:
+            session_id: The session to close.
+            summary: Its internal summary.
+            lease_g: The lease the finalizer read when it started. Given, the
+                write lands only while the session still carries it: a start
+                that committed since has revoked it (C2 LD20). None for a
+                caller that is not a finalizer.
+
+        Returns:
+            Whether the session was written.
+        """
+        with self._connect() as connection:
+            with connection:
+                cursor = connection.execute(
+                    """
                     UPDATE sessions
                     SET ended_at = ?, summary = ?
-                    WHERE id = ?
+                    WHERE id = ? AND (? IS NULL OR lease_g = ?)
                     """,
-                    (_utc_now(), summary, session_id),
+                    (_utc_now(), summary, session_id, lease_g, lease_g),
                 )
+        return cursor.rowcount > 0
+
+    def sessions_awaiting_finalization(self) -> list[str]:
+        """Sessions a previous run left unfinished, oldest first.
+
+        `end_session` is the last thing finalization does, after the summary,
+        the distillation, the recap and the title are all written. That
+        ordering is what makes this query possible: a session with turns in it
+        and no `ended_at` is one whose finalization never reached the end —
+        the process was stopped, or died, while the work was still deferred or
+        still running.
+
+        Sessions are only ever left this way by a run that is now over, so
+        nothing here can be in flight. The caller still checks `live` before
+        touching one, because a session resumed by a reconnect belongs to the
+        pipeline that resumed it.
+        """
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT s.id
+                FROM sessions s
+                WHERE s.ended_at IS NULL
+                  AND EXISTS (
+                    SELECT 1 FROM turns t
+                    WHERE t.session_id = s.id AND t.role = 'user'
+                  )
+                ORDER BY s.started_at ASC, s.id ASC
+                """
+            ).fetchall()
+        return [str(row[0]) for row in rows]
 
     def resume_candidate(
         self, window_secs: float, now: datetime | None = None
     ) -> str | None:
-        """Return the newest session id when it is recent enough to resume.
+        """Return the newest recent, unfinalized session with something said in it.
 
         This backs reconnect-resume: a dropped WebRTC connection should not
-        split one conversation into two sessions.
+        split one conversation into two sessions. Finalized sessions are
+        deliberately excluded so launch never reopens a conversation the user
+        ended.
 
-        Only sessions with at least one turn are candidates. A connectivity
-        probe, a `netcheck` run, or a connect that dropped before the user
-        said anything creates an empty session; offering it as resumable put
-        a "Resume conversation" button in front of the user with nothing to
-        resume (field test 2026-07-11).
+        A connectivity probe, a `netcheck` run, or a connect that dropped
+        before the user said anything creates an empty session; offering it as
+        resumable would put a "Resume conversation" action in front of the user
+        with nothing to resume. A recording the server has accepted but not yet
+        transcribed is something said — skipping it would resume an older
+        conversation over the one the owner just spoke in — while one that came
+        back unheard or failed without retained PCM is not.
         """
         if window_secs <= 0:
             return None
         if now is None:
             now = datetime.now(UTC)
 
-        with self._connect() as connection:
+        with self._connect() as connection, (nullcontext() if connection.in_transaction else self.read_snapshot()):
             session = connection.execute(
                 """
-                SELECT id, started_at, ended_at
+                SELECT id
                 FROM sessions
-                WHERE EXISTS (
-                    SELECT 1 FROM turns WHERE turns.session_id = sessions.id
-                )
+                WHERE ended_at IS NULL AND resume_eligible = 1
+                  AND id NOT IN (SELECT id FROM session_deletions)
                 ORDER BY started_at DESC, rowid DESC
                 LIMIT 1
                 """
@@ -204,24 +3758,31 @@ class MemoryStore:
                 return None
 
             session_id = str(session["id"])
-            started_at = str(session["started_at"])
-            ended_at = session["ended_at"]
-            if ended_at is not None:
-                activity_ts = str(ended_at)
-            else:
-                turn = connection.execute(
-                    """
-                    SELECT ts
-                    FROM turns
-                    WHERE session_id = ?
-                    ORDER BY ts DESC, id DESC
-                    LIMIT 1
-                    """,
-                    (session_id,),
-                ).fetchone()
-                activity_ts = str(turn["ts"]) if turn is not None else started_at
+            turn = connection.execute(
+                """
+                SELECT ts
+                FROM turns
+                WHERE session_id = ?
+                ORDER BY ts DESC, id DESC
+                LIMIT 1
+                """,
+                (session_id,),
+            ).fetchone()
+            intake = connection.execute(
+                f"""
+                SELECT created_at
+                FROM voice_intake
+                WHERE session_id = ? AND {_VIABLE_VOICE_INTAKE_PREDICATE}
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,  # noqa: S608 - fixed module-level SQL predicate
+                (session_id,),
+            ).fetchone()
+            stamps = [str(row[0]) for row in (turn, intake) if row is not None]
+            if not stamps:
+                return None
 
-        last_activity = datetime.fromisoformat(activity_ts)
+        last_activity = max(datetime.fromisoformat(stamp) for stamp in stamps)
         if (now - last_activity).total_seconds() <= window_secs:
             return session_id
         return None
@@ -234,30 +3795,160 @@ class MemoryStore:
             ).fetchone()
         return row is not None
 
+    def session_deleted(self, session_id: str) -> bool:
+        """Whether the owner deleted this conversation."""
+        with self._connect() as connection:
+            return _session_deleted(connection, session_id)
+
     @_traced_storage("memory", "delete_session")
-    def delete_session(self, session_id: str) -> bool:
+    def delete_session(
+        self, session_id: str, *, track_physical_erase: bool = False, mode: str = "keep_knowledge",
+    ) -> bool:
         """Delete one session, its turns (FK cascade), and its audio archive.
+
+        The owner asked for it, so the id is fenced even when housekeeping removed
+        its empty row first.
 
         Returns:
             True when a session row was deleted, False for an unknown id.
         """
         from therapy.observability.telemetry import broad_span
 
-        # Distinct db-delete/audio-delete children (plan O3.1) — the two can
+        # Distinct db-delete/audio-delete children — the two can
         # fail independently and the waterfall must show which.
         with broad_span(
             "session_delete.db_delete", component="memory", operation="delete"
         ):
             with self._connect() as connection:
                 with connection:
+                    _catch_up_with_the_schema(connection)
+                    connection.execute("BEGIN IMMEDIATE")
+                    had_readings = emotion_readings_exist(connection)
+                    if had_readings:
+                        connection.execute("PRAGMA secure_delete=ON")
+                        connection.execute(
+                            f"DELETE FROM {EMOTION_READINGS} WHERE turn_id IN"
+                            " (SELECT id FROM turns WHERE session_id = ?)",
+                            (session_id,),
+                        )
                     cursor = connection.execute(
                         "DELETE FROM sessions WHERE id = ?", (session_id,)
                     )
+                    if cursor.rowcount:
+                        _detach_insight_deliveries(connection, session_id)
+                    connection.execute(
+                        "INSERT OR IGNORE INTO session_deletions (id) VALUES (?)",
+                        (session_id,),
+                    )
+                    if track_physical_erase and had_readings and cursor.rowcount:
+                        connection.execute(
+                            f"CREATE TABLE IF NOT EXISTS {PENDING_SER_DELETES} "
+                            "(session_id TEXT PRIMARY KEY, token TEXT NOT NULL, mode TEXT)"
+                        )
+                        _record_pending_delete_modes(connection)
+                        connection.execute(
+                            f"INSERT OR REPLACE INTO {PENDING_SER_DELETES} (session_id, token, mode)"
+                            " VALUES (?, ?, ?)",
+                            (session_id, uuid.uuid4().hex, mode),
+                        )
         with broad_span(
             "session_delete.audio_delete", component="memory", operation="delete"
         ):
             shutil.rmtree(self._audio_dir / session_id, ignore_errors=True)
         return cursor.rowcount > 0
+
+    def session_delete_pending(self, session_id: str) -> str | None:
+        with self._connect() as connection:
+            if not self._has_pending_session_deletes(connection):
+                return None
+            row = connection.execute(
+                f"SELECT token FROM {PENDING_SER_DELETES} WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            return cast(str, row["token"]) if row is not None else None
+
+    def complete_session_delete(self, session_id: str, token: str) -> tuple[bool, str | None]:
+        """Consume this delete's pending erase.
+
+        Returns whether it was still pending, and its knowledge mode; a delete
+        recorded before the mode was kept has none.
+        """
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if not self._has_pending_session_deletes(connection):
+                return False, None
+            _record_pending_delete_modes(connection)
+            row = connection.execute(
+                f"DELETE FROM {PENDING_SER_DELETES} WHERE session_id = ? AND token = ?"
+                " RETURNING mode",
+                (session_id, token),
+            ).fetchone()
+            return (True, cast(str | None, row["mode"])) if row is not None else (False, None)
+
+    @staticmethod
+    def _has_pending_session_deletes(connection: sqlite3.Connection) -> bool:
+        return connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?",
+            (PENDING_SER_DELETES,),
+        ).fetchone() is not None
+
+    @_traced_storage("memory", "delete_session")
+    def delete_session_if_empty(
+        self, session_id: str, *, lease_g: int | None = None
+    ) -> bool:
+        """Delete a session only if no user turn or viable voice intake exists.
+
+        The predicates and delete share one immediate write transaction, so a
+        voice admission cannot commit between the empty check and deletion.
+        With `lease_g`, only while the session still carries that lease, as
+        `end_session` (C2 LD20).
+
+        Returns:
+            True when an empty session was deleted, otherwise False.
+        """
+        from therapy.observability.telemetry import broad_span
+
+        with broad_span(
+            "session_delete.db_delete", component="memory", operation="delete"
+        ):
+            with self._connect() as connection:
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    _catch_up_with_the_schema(connection)
+                    cursor = connection.execute(
+                        f"""
+                        DELETE FROM sessions
+                        WHERE id = ?
+                          AND (? IS NULL OR lease_g = ?)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM turns
+                              WHERE turns.session_id = sessions.id
+                                AND turns.role = 'user'
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM voice_intake
+                              WHERE voice_intake.session_id = sessions.id
+                                AND {_VIABLE_VOICE_INTAKE_PREDICATE}
+                          )
+                        """,  # noqa: S608 - fixed module-level SQL predicate
+                        (session_id, lease_g, lease_g),
+                    )
+                    if cursor.rowcount or (
+                        lease_g in (None, 0)
+                        and connection.execute(
+                            "SELECT 1 FROM sessions WHERE id = ?", (session_id,)
+                        ).fetchone() is None
+                    ):
+                        _detach_insight_deliveries(connection, session_id)
+        deleted = cursor.rowcount > 0
+        if deleted:
+            with broad_span(
+                "session_delete.audio_delete",
+                component="memory",
+                operation="delete",
+            ):
+                shutil.rmtree(self._audio_dir / session_id, ignore_errors=True)
+        return deleted
 
     @_traced_storage("memory", "reopen_session")
     def reopen_session(self, session_id: str) -> None:
@@ -273,7 +3964,81 @@ class MemoryStore:
                     (session_id,),
                 )
 
-    @_traced_storage("memory", "add_turn")
+    @_traced_storage("memory", "commit_session_lease")
+    def commit_session_lease(self, session_id: str, lease_g: int) -> bool:
+        """Reopen a session and hand it a new lease, in one transaction (C2 LD20).
+
+        A start's commit. It clears what `reopen_session` clears, so a
+        finalizer that closed the session between the start's own reopen and
+        this commit is undone; and every finalizer still holding the previous
+        lease (`end_session`, `set_auto_title`, `ensure_recap`,
+        `delete_session_if_empty`, `UserModel.apply_distillation`) writes
+        nothing from here on. Leases only grow, so overlapping commits settle on
+        the newest whatever order they land in: one that lands after a newer
+        one changes nothing, or it would reopen what that one's finalizer closed.
+
+        Returns:
+            Whether the session took the lease. False for a session not stored
+            yet, whose row `ensure_session` creates with it, and for a commit
+            a newer one has overtaken, which lands nowhere.
+        """
+        with self._connect() as connection:
+            with connection:
+                cursor = connection.execute(
+                    """
+                    UPDATE sessions
+                    SET lease_g = ?, ended_at = NULL, summary = NULL
+                    WHERE id = ? AND lease_g < ?
+                    """,
+                    (lease_g, session_id, lease_g),
+                )
+        return cursor.rowcount > 0
+
+    def session_lease(self, session_id: str) -> int:
+        """The lease a finalizer of this session writes under (C2 LD20).
+
+        0 for a session not stored yet: a row a committed start creates later
+        carries that start's lease, so a write under 0 misses it.
+        """
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT lease_g FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+        return 0 if row is None else cast(int, row["lease_g"])
+
+    def session_standing(self, session_id: str) -> SessionStanding:
+        """Its lease and whether its row is still open, in one read (C2 §6.3).
+
+        Main's closing reads both at its expiry: a row already closed is owed nothing,
+        as manual finalize and catch-up hold.
+        """
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT lease_g, ended_at FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+        if row is None:
+            return SessionStanding(lease_g=0, is_open=False, is_stored=False)
+        return SessionStanding(
+            lease_g=cast(int, row["lease_g"]), is_open=row["ended_at"] is None
+        )
+
+    def next_boot_epoch(self) -> int:
+        """Take this process start's lease epoch, past every earlier one (C2 G6)."""
+        with self._connect() as connection:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    "INSERT OR IGNORE INTO lease_clock (id, boot_epoch) VALUES (1, 0)"
+                )
+                connection.execute(
+                    "UPDATE lease_clock SET boot_epoch = boot_epoch + 1 WHERE id = 1"
+                )
+                row = connection.execute(
+                    "SELECT boot_epoch FROM lease_clock WHERE id = 1"
+                ).fetchone()
+        assert row is not None
+        return cast(int, row[0])
+
     def add_turn(
         self,
         session_id: str,
@@ -284,8 +4049,9 @@ class MemoryStore:
         *,
         audio: bytes | None = None,
         sample_rate: int = 16000,
+        client_turn_id: str | None = None,
     ) -> int:
-        """Insert a turn and optionally archive raw int16 mono PCM as WAV.
+        """Insert or resolve a turn while preserving the integer return contract.
 
         Args:
             session_id: Existing session id.
@@ -295,41 +4061,357 @@ class MemoryStore:
             text: Transcript text.
             audio: Raw little-endian int16 PCM bytes to archive as a mono WAV.
             sample_rate: WAV framerate used when `audio` is provided.
+            client_turn_id: Client id used to recognize a replayed voice turn.
 
         Returns:
-            The new turn id.
+            The persisted turn id.
 
         Raises:
-            ValueError: If role, modality, or sample_rate is invalid.
+            ValueError: If role, modality, or sample_rate is invalid, or if a
+                `client_turn_id` is supplied for a turn that is not the user's.
+            sqlite3.IntegrityError: If `session_id` does not exist.
+        """
+        return self.add_turn_once(
+            session_id,
+            role,
+            modality,
+            language,
+            text,
+            audio=audio,
+            sample_rate=sample_rate,
+            client_turn_id=client_turn_id,
+        ).turn_id
+
+    def accept_http_turn(
+        self, session_id: str | None, text: str, language: str, *,
+        submission_id: str | None, expected_generation: str,
+    ) -> tuple[str, TurnWriteResult, str, str]:
+        """Accept the HTTP submission and its implicit session in one transaction."""
+        with self._connect() as connection, _voice_write(connection, enforce_process=False):
+            if owner_generation(connection) != expected_generation:
+                raise StaleTranscriptGenerationError("Transcript changed before acceptance")
+            if submission_id is not None:
+                row = connection.execute(
+                    "SELECT id, session_id, text, language FROM turns "
+                    "WHERE client_turn_id = ? AND role = 'user' AND modality = 'text'",
+                    (submission_id,),
+                ).fetchone()
+                if row is not None:
+                    return row["session_id"], TurnWriteResult(row["id"], False), row["text"], row["language"]
+            now = _utc_now()
+            if session_id is None:
+                session_id = uuid.uuid4().hex
+                while _session_deleted(connection, session_id):
+                    session_id = uuid.uuid4().hex
+                connection.execute(
+                    "INSERT INTO sessions (id, started_at, persona) VALUES (?, ?, ?)",
+                    (session_id, now, persona_for(None).id),
+                )
+            elif connection.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is None:
+                raise KeyError(session_id)
+            row = connection.execute(
+                """
+                INSERT INTO turns (session_id, ts, role, modality, language, text, client_turn_id, presentation_seq)
+                VALUES (?, ?, 'user', 'text', ?, ?, ?, ?) RETURNING id
+                """,
+                (session_id, now, language, text, submission_id, _next_presentation_seq(connection, session_id)),
+            ).fetchone()
+            assert row is not None
+            title = provisional_title(text)
+            if title:
+                connection.execute("UPDATE sessions SET title = ? WHERE id = ? AND title IS NULL", (title, session_id))
+            return session_id, TurnWriteResult(row["id"], True), text, language
+
+    @_traced_storage("memory", "add_turn")
+    def add_turn_once(
+        self,
+        session_id: str,
+        role: str,
+        modality: str,
+        language: str,
+        text: str,
+        *,
+        audio: bytes | None = None,
+        sample_rate: int = 16000,
+        client_turn_id: str | None = None,
+        voice_intake_claim: str | None = None,
+        expected_generation: str | None = None,
+        emotion_recording: EmotionRecording | None = None,
+    ) -> TurnWriteResult:
+        """Atomically insert a turn or resolve its existing client identity.
+
+        Args:
+            session_id: Existing session id.
+            role: `user` or `assistant`.
+            modality: `voice` or `text`.
+            language: Language tag recorded for the turn.
+            text: Transcript text.
+            audio: Raw little-endian int16 PCM bytes to archive as a mono WAV.
+            sample_rate: WAV framerate used when `audio` is provided.
+            client_turn_id: Client id used to recognize a replayed voice turn.
+            voice_intake_claim: Fencing token for accepted raw-audio work.
+
+        Returns:
+            The durable turn id and whether this call inserted the row.
+
+        Raises:
+            ValueError: If role, modality, or sample_rate is invalid, or if a
+                `client_turn_id` is supplied for a turn that is not the user's.
             sqlite3.IntegrityError: If `session_id` does not exist.
         """
         _validate_turn(role, modality, sample_rate)
-        with self._connect() as connection:
-            with connection:
+        # The client turn id namespace belongs to user turns alone, and the
+        # readers below depend on that rather than restating it. This method
+        # resolves a losing insert by `client_turn_id` with no role filter,
+        # while `stored_client_turn` filters on `role = 'user'`; the two agree
+        # only because no other role can hold an id. Enforcing it at the single
+        # write path makes them equivalent by construction instead of by
+        # convention -- otherwise an assistant turn carrying a borrowed id
+        # would let the dedupe loser resolve to a row `stored_client_turn`
+        # then reports as missing, and the pipeline would treat a stored
+        # utterance as lost.
+        if client_turn_id is not None and role != "user":
+            raise ValueError("client_turn_id is reserved for user turns")
+        if voice_intake_claim is not None and client_turn_id is None:
+            raise ValueError("voice_intake_claim requires client_turn_id")
+        # Computed OUTSIDE the write transaction on purpose: this loop walks
+        # every PCM sample in Python, and doing it inside `with connection:`
+        # held SQLite's single writer lock for as long as the utterance was
+        # long — the shape behind every "database is locked" report. The WAV
+        # write below stays inside deliberately: it needs the turn id the
+        # insert returns, and moving it out would let a committed row claim
+        # audio that does not exist.
+        peaks = _peaks_from_pcm(audio) if audio is not None else None
+        archive_path: Path | None = None
+        recording = emotion_recording
+        can_anchor = (
+            recording is not None
+            and role == "user" and modality == "voice" and emotion_parent_words(text)
+            and session_id == recording.session_id
+            and client_turn_id == recording.client_turn_id
+            and voice_intake_claim == recording.claim
+            and audio is not None and recording.audio_from(audio, sample_rate) is not None
+        )
+        anchor = None
+        with self._connect() as connection, ExitStack() as publication:
+            with _voice_write(connection, enforce_process=voice_intake_claim is not None or audio is not None):
+                if expected_generation is not None and owner_generation(connection) != expected_generation:
+                    raise StaleTranscriptGenerationError("Transcript changed before the write")
+                if voice_intake_claim is not None:
+                    intake = connection.execute(
+                        f"""
+                        UPDATE voice_intake
+                        SET state = 'transcribed', updated_at = ?
+                        WHERE client_turn_id = ?
+                          AND state = 'transcribing'
+                          AND claim_token = ?
+                          AND {_CLAIM_UNTIL} > ?
+                        """,
+                        (_utc_now(), client_turn_id, voice_intake_claim, time.time()),
+                    )
+                    if intake.rowcount != 1:
+                        raise StaleVoiceIntakeClaimError(
+                            "voice intake claim is no longer current"
+                        )
+                ts = _utc_now()
                 cursor = connection.execute(
                     """
                     INSERT INTO turns (
-                        session_id, ts, role, modality, language, text
+                        session_id, ts, role, modality, language, text,
+                        client_turn_id, presentation_seq
                     )
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(client_turn_id) WHERE client_turn_id IS NOT NULL
+                    DO NOTHING
+                    RETURNING id
                     """,
-                    (session_id, _utc_now(), role, modality, language, text),
+                    (
+                        session_id,
+                        ts,
+                        role,
+                        modality,
+                        language,
+                        text,
+                        client_turn_id,
+                        _turn_presentation_seq(connection, session_id, client_turn_id),
+                    ),
                 )
-                if cursor.lastrowid is None:
-                    raise RuntimeError("SQLite did not return a turn id")
-                turn_id = cursor.lastrowid
+                inserted_row = cursor.fetchone()
+                if inserted_row is None:
+                    if client_turn_id is None:
+                        raise RuntimeError("SQLite did not return a turn id")
+                    existing_row = connection.execute(
+                        "SELECT id FROM turns WHERE client_turn_id = ?",
+                        (client_turn_id,),
+                    ).fetchone()
+                    if existing_row is None:
+                        raise RuntimeError(
+                            "SQLite did not resolve the existing turn id"
+                        )
+                    return TurnWriteResult(
+                        turn_id=cast(int, existing_row["id"]), inserted=False
+                    )
+                turn_id = cast(int, inserted_row["id"])
+                if can_anchor and recording is not None and _emotion_intake_matches(connection, recording):
+                    anchor = EmotionAnchor(
+                        turn_id, session_id, ts, client_turn_id, recording.generation,
+                        text, recording,
+                    )
+                if role == "assistant":
+                    _queue_answer_display(connection, session_id, turn_id)
+
+                # Named from the opening line, in the same transaction that
+                # records it. A session is therefore never title-less between
+                # its first user turn and finalization — which is the window
+                # the history browser actually looks at. Assistant turns are
+                # excluded here for the same reason they are excluded from
+                # the model titler: the companion clearing its throat is not
+                # what the conversation is about.
+                if role == "user":
+                    provisional = provisional_title(text)
+                    if provisional:
+                        connection.execute(
+                            "UPDATE sessions SET title = ? "
+                            "WHERE id = ? AND title IS NULL",
+                            (provisional, session_id),
+                        )
 
                 if audio is not None:
-                    relative_path = Path("audio") / session_id / f"{turn_id}.wav"
+                    relative_path = _wav_archive_name(session_id, turn_id)
                     archive_path = confined_data_path(self.data_dir / relative_path)
                     archive_path.parent.mkdir(parents=True, exist_ok=True)
-                    _write_wav(archive_path, audio, sample_rate)
+                    if voice_intake_claim is None:
+                        _write_wav(archive_path, audio, sample_rate)
+                    else:
+                        publish = publication.enter_context(
+                            _wav_attempt(archive_path, audio, sample_rate, owns_destination=True),
+                        )
+                        publish()
                     connection.execute(
-                        "UPDATE turns SET audio_path = ? WHERE id = ?",
-                        (relative_path.as_posix(), turn_id),
+                        "UPDATE turns SET audio_path = ?, peaks = ? WHERE id = ?",
+                        (relative_path.as_posix(), peaks, turn_id),
                     )
+                    if role == "user":
+                        connection.execute(
+                            "INSERT INTO archived_audio_quality(turn_id) VALUES (?)",
+                            (turn_id,),
+                        )
 
-        return turn_id
+        if role == "user" and archive_path is not None:
+            observe_archived_audio(self._quality_archive, wake_root=self._quality_wake_root)
+        return TurnWriteResult(turn_id=turn_id, inserted=True, emotion_anchor=anchor)
+
+    def client_turn_delivered(self, client_turn_id: str | None) -> bool:
+        """Whether a non-null client turn id was durably stored."""
+        if client_turn_id is None:
+            return False
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM turns WHERE client_turn_id = ?
+                UNION ALL
+                SELECT 1 FROM voice_intake WHERE client_turn_id = ?
+                LIMIT 1
+                """,
+                (client_turn_id, client_turn_id),
+            ).fetchone()
+        return row is not None
+
+    def stored_client_turn(self, client_turn_id: str) -> StoredClientTurn | None:
+        """Return the user text needed to repair replay side effects."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT session_id, text, language
+                FROM turns
+                WHERE client_turn_id = ? AND role = 'user'
+                LIMIT 1
+                """,
+                (client_turn_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return StoredClientTurn(
+            session_id=cast(str, row["session_id"]),
+            text=cast(str, row["text"]),
+            language=cast(str, row["language"]),
+        )
+
+    def set_turn_audio(
+        self,
+        session_id: str,
+        turn_id: int,
+        audio: bytes,
+        sample_rate: int = 16000,
+        *,
+        voice_intake_claim: str | None = None,
+    ) -> bool:
+        """Attach synthesized speech to an assistant turn already recorded as text.
+
+        The assistant's reply text is persisted upstream of TTS, so its spoken
+        audio only exists a few processors later. This archives that audio
+        against the turn the way `add_turn` does for a user's voice, so a spoken
+        reply reads back as voice+text rather than text alone.
+
+        Scoped to assistant turns in this session; anything else is left
+        untouched, and empty audio writes nothing. Under `voice_intake_claim` the
+        publication also completes every intake the reply answers and records the
+        reply published, in the same short fenced transaction (C3 Part 7): no state
+        with the audio stored and its intakes still owed is ever committed.
+
+        Raises:
+            ValueError: If sample_rate is invalid.
+        """
+        if sample_rate <= 0:
+            raise ValueError("sample_rate must be > 0")
+        if not audio:
+            return False
+        # Same reasoning as `add_turn_once`: the per-sample Python loop runs
+        # before the transaction opens, never under the writer lock.
+        peaks = _peaks_from_pcm(audio)
+        relative_path = _wav_archive_name(session_id, turn_id)
+        archive_path = confined_data_path(self.data_dir / relative_path)
+        archive_path.parent.mkdir(parents=True, exist_ok=True)
+        with (
+            self._connect() as connection,
+            _wav_attempt(
+                archive_path, audio, sample_rate, owns_destination=True,
+            ) as publish,
+            _voice_write(connection),
+        ):
+            row = connection.execute(
+                "SELECT role FROM turns WHERE id = ? AND session_id = ?",
+                (turn_id, session_id),
+            ).fetchone()
+            if row is None or row["role"] != "assistant":
+                return False
+            now = time.time()
+            if voice_intake_claim is not None:
+                current = connection.execute(
+                    f"""
+                    SELECT COUNT(*) AS intake_count,
+                           SUM(claim_token = ? AND {_CLAIM_UNTIL} > ?) AS owned_count
+                    FROM voice_intake
+                    WHERE assistant_turn_id = ? AND state = 'transcribed'
+                    """,
+                    (voice_intake_claim, now, turn_id),
+                ).fetchone()
+                if (
+                    current is None
+                    or cast(int, current["intake_count"]) == 0
+                    or current["owned_count"] != current["intake_count"]
+                ):
+                    raise StaleVoiceIntakeClaimError("voice reply artifact claim is no longer current")
+            publish()
+            connection.execute(
+                "UPDATE turns SET audio_path = ?, peaks = ? WHERE id = ?",
+                (relative_path.as_posix(), peaks, turn_id),
+            )
+            if voice_intake_claim is not None:
+                _complete_published_reply(
+                    connection, turn_id, _UNDER_THE_CLAIM, claim_token=voice_intake_claim, now=now,
+                )
+        return True
 
     def turn_audio_path(self, session_id: str, turn_id: int) -> Path | None:
         """Absolute path to a turn's archived WAV, or None.
@@ -341,78 +4423,896 @@ class MemoryStore:
         gone; the resolved path is confirmed to sit under the audio archive
         as defense in depth.
         """
+        archive = self._turn_audio_archive(session_id, turn_id)
+        return Path(archive.path) if archive is not None else None
+
+    def merged_user_turn_audio(self, session_id: str, turn_ids: Sequence[int]) -> bytes | None:
+        """One WAV of these user turns' recordings, end to end in the order named.
+
+        Joined sample for sample with nothing between them, so its length is the sum
+        of theirs. A piece archived at another rate is converted to the first piece's
+        rate, and a stereo one mixed down to mono. None when any turn is not a user
+        turn of this session with an archive on disk.
+
+        Raises:
+            ValueError: If an archive is not 16-bit PCM WAV.
+        """
+        import numpy as np
+
+        marks = ", ".join("?" for _ in turn_ids)
+        with self._connect() as connection:
+            rows = {
+                cast(int, row["id"]): row
+                for row in connection.execute(
+                    f"SELECT id, role, audio_path FROM turns WHERE session_id = ? AND id IN ({marks})",  # noqa: S608 - placeholders match the caller's ids
+                    (session_id, *turn_ids),
+                )
+            }
+        paths: list[str] = []
+        for turn_id in turn_ids:
+            row = rows.get(turn_id)
+            archive = self._turn_archive(row["audio_path"]) if row is not None and row["role"] == "user" else None
+            if archive is None:
+                return None
+            paths.append(archive.path)
+        rate = 0
+        pieces: list[bytes] = []
+        for path in paths:
+            try:
+                with wave.open(path, "rb") as source:
+                    if source.getsampwidth() != 2 or source.getcomptype() != "NONE":
+                        raise ValueError("archived audio is not 16-bit PCM")
+                    piece_rate, channels = source.getframerate(), source.getnchannels()
+                    frames = source.readframes(source.getnframes())
+            except FileNotFoundError:
+                return None
+            except (wave.Error, EOFError) as failure:
+                raise ValueError("archived audio is not a readable WAV") from failure
+            rate = rate or piece_rate
+            if channels == 1 and piece_rate == rate:
+                pieces.append(frames)
+                continue
+            samples = np.frombuffer(frames, dtype="<i2").reshape(-1, channels).mean(axis=1)
+            if piece_rate != rate:
+                import soxr
+
+                samples = soxr.resample(samples, piece_rate, rate)
+            pieces.append(np.clip(np.rint(samples), -32768, 32767).astype("<i2").tobytes())
+        merged = BytesIO()
+        with wave.open(merged, "wb") as target:
+            target.setnchannels(1)
+            target.setsampwidth(2)
+            target.setframerate(rate)
+            target.writeframes(b"".join(pieces))
+        return merged.getvalue()
+
+    def turn_presentation_seq(self, session_id: str, turn_id: int) -> int | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT presentation_seq FROM turns WHERE session_id = ? AND id = ?",
+                (session_id, turn_id),
+            ).fetchone()
+        return cast(int | None, row["presentation_seq"]) if row is not None else None
+
+    def turn_audio_duration_ms(self, session_id: str, turn_id: int) -> int | None:
+        """Duration of the committed archive for a live or late publication."""
+        had_connection = getattr(self._thread_local, "conn", None) is not None
+        try:
+            archive = self._turn_audio_archive(session_id, turn_id)
+        finally:
+            if not had_connection:
+                self._invalidate_connection()
+        return self._wav_duration_ms(archive)
+
+    def _turn_audio_archive(self, session_id: str, turn_id: int) -> _WaveArchive | None:
         with self._connect() as connection:
             row = connection.execute(
                 "SELECT audio_path FROM turns WHERE id = ? AND session_id = ?",
                 (turn_id, session_id),
             ).fetchone()
-        if row is None or not row["audio_path"]:
+        return self._turn_archive(row["audio_path"]) if row is not None else None
+
+    def _turn_archive(
+        self, relative_path: object, directories: dict[str, str | None] | None = None,
+    ) -> _WaveArchive | None:
+        if not isinstance(relative_path, str) or not relative_path:
             return None
-        archive_root = self._audio_dir.resolve()
-        path = (self.data_dir / str(row["audio_path"])).resolve()
-        if not path.is_relative_to(archive_root) or not path.is_file():
+        try:
+            if directories is not None:
+                directory, _, name = relative_path.rpartition("/")
+                if directory and name not in ("", ".", ".."):
+                    if directory not in directories:
+                        parent = (self.data_dir / directory).resolve()
+                        directories[directory] = (
+                            str(parent) if parent.is_relative_to(self._audio_dir.resolve()) else None
+                        )
+                    prefix = directories[directory]
+                    if prefix is not None:
+                        path = os.path.join(prefix, name)
+                        metadata = os.stat(path, follow_symlinks=False)
+                        if stat.S_ISREG(metadata.st_mode):
+                            return _WaveArchive.from_stat(path, metadata)
+                        if not stat.S_ISLNK(metadata.st_mode):
+                            return None
+
+            # Resolve unusual paths and symlink targets with the same containment check
+            # used for a single live lookup or audio response.
+            resolved = (self.data_dir / relative_path).resolve()
+            if not resolved.is_relative_to(self._audio_dir.resolve()):
+                return None
+            metadata = resolved.stat()
+            if stat.S_ISREG(metadata.st_mode):
+                return _WaveArchive.from_stat(str(resolved), metadata)
+        except (OSError, RuntimeError):
+            pass
+        return None
+
+    @staticmethod
+    def _wav_duration_ms(archive: _WaveArchive | None) -> int | None:
+        if archive is None:
             return None
-        return path
+        try:
+            return MemoryStore._read_wav_duration_ms(archive)
+        except (OSError, RuntimeError):
+            return None
+
+    @staticmethod
+    @lru_cache(maxsize=2048)
+    def _read_wav_duration_ms(archive: _WaveArchive) -> int | None:
+        path = Path(archive.path)
+        # The directory may have moved since its path was resolved for this transcript.
+        if path.resolve() != path:
+            raise OSError("Archive path changed during duration lookup")
+        with path.open("rb") as source:
+            descriptor = source.fileno()
+            if _WaveArchive.from_stat(archive.path, os.fstat(descriptor)) != archive:
+                raise OSError("Archive changed before the duration read")
+            duration = _pcm_wav_duration(source, archive.size)
+            if _WaveArchive.from_stat(archive.path, os.fstat(descriptor)) != archive:
+                raise OSError("Archive changed during the duration read")
+        return duration
 
     def sessions(self) -> list[RowDict]:
         """Return all sessions, newest first by start time."""
         with self._connect() as connection:
             rows = connection.execute(
                 """
-                SELECT id, started_at, ended_at, summary, title, recap
+                SELECT id, started_at, ended_at, summary, title, recap,
+                       title_source, persona, pinned
                 FROM sessions
                 ORDER BY started_at DESC, rowid DESC
                 """
             ).fetchall()
         return [_row_dict(row) for row in rows]
 
+    def session(self, session_id: str) -> RowDict | None:
+        """Return one session's row, or None when the id is unknown."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT id, started_at, ended_at, summary, title, recap,
+                       title_source, persona, pinned
+                FROM sessions
+                WHERE id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+        return _row_dict(row) if row is not None else None
+
+    def turn_summary_stats(self) -> dict[str, tuple[int, str]]:
+        """Per-session `(turn_count, last_turn_text)` in two indexed passes.
+
+        The review list used to call `session_turns()` once per session —
+        `1 + S` connections, each dragging every turn row's text and peaks
+        blobs out of the database — to read these two fields. Sessions absent
+        from the result have no turns.
+        """
+        with self._connect() as connection:
+            counts = dict(
+                connection.execute(
+                    "SELECT session_id, COUNT(*) FROM turns GROUP BY session_id"
+                ).fetchall()
+            )
+            lasts = dict(
+                connection.execute(
+                    """
+                    SELECT session_id, text FROM turns
+                    WHERE id IN
+                        (SELECT MAX(id) FROM turns GROUP BY session_id)
+                    """
+                ).fetchall()
+            )
+        return {
+            session_id: (count, str(lasts.get(session_id, "")))
+            for session_id, count in counts.items()
+        }
+
+    def viable_voice_intake_counts(self) -> dict[str, int]:
+        """Return viable voice-intake counts by session in one aggregate pass."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT session_id, COUNT(*)
+                FROM voice_intake
+                WHERE {_VIABLE_VOICE_INTAKE_PREDICATE}
+                GROUP BY session_id
+                """  # noqa: S608 - fixed module-level SQL predicate
+            ).fetchall()
+        return {str(session_id): int(count) for session_id, count in rows}
+
     def set_title(self, session_id: str, title: str) -> bool:
-        """Set a session's title (user edit — overwrites); False if unknown id."""
+        """Set a session's title from a user edit; False if unknown id.
+
+        Latches `title_source` to 'user', which is what stops every later
+        generated title — provisional or upgraded — from touching this row.
+        """
         with self._connect() as connection:
             with connection:
                 cursor = connection.execute(
-                    "UPDATE sessions SET title = ? WHERE id = ?",
+                    "UPDATE sessions SET title = ?, title_source = 'user' WHERE id = ?",
                     (title, session_id),
                 )
         return cursor.rowcount > 0
 
-    @_traced_storage("memory", "ensure_title")
-    def ensure_title(self, session_id: str, title: str) -> None:
-        """Fill in an auto-generated title only where none exists yet.
+    def set_pinned(self, session_id: str, pinned: bool) -> bool:
+        """Pin or unpin a session; False if the id is unknown."""
+        with self._connect() as connection:
+            with connection:
+                cursor = connection.execute(
+                    "UPDATE sessions SET pinned = ? WHERE id = ?",
+                    (1 if pinned else 0, session_id),
+                )
+        return cursor.rowcount > 0
 
-        A user's edit (or an earlier generation) always wins — re-finalizing
-        a resumed session must not rename it behind the user's back.
+    @_traced_storage("memory", "set_auto_title")
+    def set_auto_title(
+        self, session_id: str, title: str, *, lease_g: int | None = None
+    ) -> None:
+        """Write a generated title, unless a person has already named this one.
+
+        Deliberately *not* fill-only: the provisional title taken from the
+        opening line is meant to be upgraded once the conversation has enough
+        substance to summarise. The only thing that blocks a write is a user
+        rename, and that block is permanent — and, for a finalizer, a lease
+        revoked since it started (`lease_g`, as `end_session`).
         """
         with self._connect() as connection:
             with connection:
                 connection.execute(
-                    "UPDATE sessions SET title = COALESCE(title, ?) WHERE id = ?",
-                    (title, session_id),
+                    "UPDATE sessions SET title = ? "
+                    "WHERE id = ? AND title_source <> 'user' "
+                    "AND (? IS NULL OR lease_g = ?)",
+                    (title, session_id, lease_g, lease_g),
                 )
 
     @_traced_storage("memory", "ensure_recap")
-    def ensure_recap(self, session_id: str, recap: str) -> None:
-        """Fill user-facing recap once, independently of internal summary."""
+    def ensure_recap(
+        self, session_id: str, recap: str, *, lease_g: int | None = None
+    ) -> None:
+        """Fill user-facing recap once, independently of internal summary.
+
+        `lease_g` fences a finalizer's write, as `end_session`.
+        """
         with self._connect() as connection:
             with connection:
                 connection.execute(
-                    "UPDATE sessions SET recap = COALESCE(recap, ?) WHERE id = ?",
-                    (recap, session_id),
+                    "UPDATE sessions SET recap = COALESCE(recap, ?) "
+                    "WHERE id = ? AND (? IS NULL OR lease_g = ?)",
+                    (recap, session_id, lease_g, lease_g),
                 )
 
-    def session_turns(self, session_id: str) -> list[RowDict]:
-        """Return a session's turns in chronological order."""
+    def search_sessions(self, query: str) -> list[tuple[str, Snippet | None]]:
+        """Find conversations matching `query`, best match first.
+
+        Returns each matching session id with the strongest matching line from
+        inside it, or None when only the title matched.
+
+        Titles come first, and within each group `bm25` decides: naming a
+        conversation is the one deliberate label a person gives it, so a title
+        hit outranks any number of passing mentions. The two indexes score
+        against different corpora, so their scores are ordered separately rather
+        than pretended to be comparable.
+        """
+        expression = match_expression(query)
+        if not expression:
+            return []
+        with self._connect() as connection:
+            lines = connection.execute(
+                _SEARCH_TURNS,
+                (
+                    MATCH_OPEN,
+                    MATCH_CLOSE,
+                    SNIPPET_ELLIPSIS,
+                    SNIPPET_TOKENS,
+                    expression,
+                ),
+            ).fetchall()
+            titled = connection.execute(_SEARCH_TITLES, (expression,)).fetchall()
+
+        best: dict[str, Snippet] = {}
+        for row in lines:
+            session_id = str(row["session_id"])
+            if session_id not in best:  # rows arrive best-first
+                best[session_id] = snippet_from_marked(
+                    str(row["marked"]), str(row["role"])
+                )
+
+        by_title = [str(row["session_id"]) for row in titled]
+        named = set(by_title)
+        return [(session_id, best.get(session_id)) for session_id in by_title] + [
+            (session_id, snippet)
+            for session_id, snippet in best.items()
+            if session_id not in named
+        ]
+
+    def reserve_answer_display(
+        self, session_id: str, answer_id: int, token: str, generation: str | None = None,
+    ) -> DisplayReservation:
+        """Give the oldest live display event to exactly one publisher."""
+        with self._connect() as connection, _voice_write(connection):
+            if generation is not None and generation != owner_generation(connection):
+                return "deferred"
+            now = _display_wall_time()
+            connection.execute(
+                """
+                UPDATE answer_display_outbox SET state = 'deferred', token = NULL,
+                    publisher_owner = NULL, publisher_expires = NULL
+                WHERE session_id = ? AND state = 'pending' AND deadline <= ?
+                """,
+                (session_id, now),
+            )
+            row = connection.execute(
+                "SELECT state, token, publisher_owner, publisher_expires, deadline "
+                "FROM answer_display_outbox WHERE session_id = ? AND answer_id = ?",
+                (session_id, answer_id),
+            ).fetchone()
+            if row is None:
+                return "legacy"
+            if row["state"] == "delivered":
+                return "delivered"
+            if row["state"] == "deferred":
+                return "deferred"
+            if self._display_publisher_holds(row, now):
+                return "reserved" if row["token"] == token else "wait"
+            if connection.execute(
+                """
+                SELECT 1 FROM answer_display_outbox
+                WHERE session_id = ? AND state = 'pending' AND answer_id < ? LIMIT 1
+                """,
+                (session_id, answer_id),
+            ).fetchone() is not None:
+                return "wait"
+            connection.execute(
+                "UPDATE answer_display_outbox SET token = ?, publisher_owner = ?, publisher_expires = ? "
+                "WHERE answer_id = ?",
+                (token, publisher_identity(self.data_dir), row["deadline"], answer_id),
+            )
+            return "reserved"
+
+    def _display_publisher_holds(self, row: sqlite3.Row, now: float) -> bool:
+        if row["token"] is None:
+            return False
+        owner = row["publisher_owner"]
+        # An old-schema reservation has no recoverable owner. Its old
+        # deadline still governs when it stops blocking.
+        if owner is None:
+            return True
+        expiry = row["publisher_expires"]
+        return isinstance(expiry, (int, float)) and expiry > now and publisher_alive(self.data_dir, owner)
+
+    def recoverable_answer_display(
+        self, session_id: str, generation: str, *, before: int | None = None,
+    ) -> VoiceReplyWriteResult | None:
+        """Read the earliest pending answer if its publisher exited before receipt."""
+        with self.read_snapshot(), self._connect() as connection:
+            if generation != owner_generation(connection):
+                return None
+            now = _display_wall_time()
+            row = connection.execute(
+                """
+                SELECT answer_id, token, publisher_owner, publisher_expires
+                FROM answer_display_outbox
+                WHERE session_id = ? AND state = 'pending' AND deadline > ?
+                  AND (? IS NULL OR answer_id < ?)
+                ORDER BY answer_id LIMIT 1
+                """,
+                (session_id, now, before, before),
+            ).fetchone()
+            if row is None or row["publisher_owner"] is None or self._display_publisher_holds(row, now):
+                return None
+            return _stored_answer(connection, cast(int, row["answer_id"]), inserted=False, verdict="lost")
+
+    def conversation_marks(self, session_id: str) -> tuple[int, int]:
+        """The newest turn id and intake ordinal of a session, 0 for none."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT (SELECT COALESCE(MAX(id), 0) FROM turns WHERE session_id = ?),
+                       (SELECT COALESCE(MAX(session_ordinal), 0) FROM voice_intake
+                        WHERE session_id = ?)
+                """,
+                (session_id, session_id),
+            ).fetchone()
+            return int(row[0]), int(row[1])
+
+    def holds_conversation_marks(self, session_id: str, turn_id: int, ordinal: int) -> bool:
+        """Whether this session still holds the turn and intake an earlier read ended on."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT (? = 0 OR EXISTS (SELECT 1 FROM turns WHERE session_id = ? AND id = ?))
+                   AND (? = 0 OR EXISTS (SELECT 1 FROM voice_intake
+                                         WHERE session_id = ? AND session_ordinal = ?))
+                """,
+                (turn_id, session_id, turn_id, ordinal, session_id, ordinal),
+            ).fetchone()
+            return bool(row[0])
+
+    def publication_watermark(self, session_id: str) -> int:
+        """Highest queued answer ID visible in the caller's read snapshot."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT COALESCE(MAX(answer_id), 0) FROM answer_display_outbox WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            return int(row[0])
+
+    def transcript_generation(self) -> str:
+        with self._connect() as connection:
+            return owner_generation(connection)
+
+    def pending_http_display_token(self, session_id: str, answer_id: int, generation: str | None) -> str | None:
+        """Replay a negotiated HTTP receipt from this publisher, without extending the bound."""
+        with self.read_snapshot(), self._connect() as connection:
+            if generation != owner_generation(connection):
+                return None
+            row = connection.execute(
+                """
+                SELECT token, publisher_owner FROM answer_display_outbox
+                WHERE session_id = ? AND answer_id = ? AND state = 'pending'
+                  AND deadline > ? AND publisher_expires > ? AND token LIKE 'http:%'
+                """,
+                (session_id, answer_id, _display_wall_time(), _display_wall_time()),
+            ).fetchone()
+            if row is None or row["publisher_owner"] != publisher_identity(self.data_dir):
+                return None
+            return cast(str, row["token"])
+
+    def acknowledge_answer_display(
+        self, session_id: str, answer_id: int, token: str, generation: str | None = None, *,
+        allow_repeat: bool = False,
+    ) -> bool:
+        """Record a receipt once. A different or retired publisher has no authority."""
+        with self._connect() as connection, _voice_write(connection):
+            if generation is not None and generation != owner_generation(connection):
+                return False
+            result = connection.execute(
+                """
+                UPDATE answer_display_outbox SET state = 'delivered'
+                WHERE session_id = ? AND answer_id = ? AND token = ? AND state = 'pending'
+                  AND deadline > ?
+                """,
+                (session_id, answer_id, token, _display_wall_time()),
+            )
+            if result.rowcount == 1:
+                return True
+            return allow_repeat and connection.execute(
+                """
+                SELECT 1 FROM answer_display_outbox
+                WHERE session_id = ? AND answer_id = ? AND token = ? AND state = 'delivered'
+                """,
+                (session_id, answer_id, token),
+            ).fetchone() is not None
+
+    def release_answer_display(
+        self, session_id: str, answer_id: int, token: str, generation: str,
+    ) -> None:
+        """Withdraw a failed handoff without changing the delivery deadline."""
+        with self._connect() as connection, _voice_write(connection):
+            if generation != owner_generation(connection):
+                return
+            connection.execute(
+                """
+                UPDATE answer_display_outbox
+                SET token = NULL, publisher_owner = NULL, publisher_expires = NULL
+                WHERE session_id = ? AND answer_id = ? AND token = ? AND state = 'pending'
+                """,
+                (session_id, answer_id, token),
+            )
+
+    def retry_reconnect_failure(
+        self, session_id: str, user_turn_id: int, failed_turn_id: int,
+    ) -> bool:
+        """Open one new bounded epoch for the current processing disposition."""
+        with self._connect() as connection, _voice_write(connection):
+            updated = connection.execute(
+                """
+                UPDATE turns AS question
+                SET reconnect_failure_turn = NULL, reconnect_attempt_count = 0,
+                    reconnect_attempt_token = NULL, reconnect_attempt_expires = NULL,
+                    reconnect_refund_until = NULL
+                WHERE question.id = ? AND question.session_id = ? AND question.role = 'user'
+                  AND question.reconnect_failure_turn = ?
+                  AND question.reconnect_history_settled = 0 AND question.covered_by_reply IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = question.id)
+                """,
+                (user_turn_id, session_id, failed_turn_id),
+            )
+            return updated.rowcount == 1
+
+    def retire_exhausted_reconnect_answer(
+        self, session_id: str, *, turn_id: int | None = None,
+    ) -> tuple[int, str] | None:
+        """Settle the exhausted head if its last admitted worker died."""
+        with self._connect() as connection, _voice_write(connection):
+            expired = connection.execute(
+                """
+                SELECT question.id, question.language FROM turns AS question
+                WHERE question.session_id = ? AND question.role = 'user'
+                  AND (? IS NULL OR question.id = ?)
+                  AND question.reconnect_failure_turn IS NULL
+                  AND question.reconnect_attempt_count >= ?
+                  AND (question.reconnect_attempt_expires IS NULL OR question.reconnect_attempt_expires <= ?)
+                  AND question.reconnect_history_settled = 0 AND question.covered_by_reply IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = question.id)
+                ORDER BY question.presentation_seq, question.id LIMIT 1
+                """,
+                (session_id, turn_id, turn_id, VOICE_RECOVERY_ATTEMPTS, time.time()),
+            ).fetchone()
+            if expired is None:
+                return None
+            return _record_reconnect_failure(
+                connection, session_id, cast(int, expired["id"]), cast(str, expired["language"]),
+            )
+
+    def reconnect_answer(self, session_id: str, user_turn_id: int) -> VoiceReplyWriteResult | None:
+        """Read the canonical answer to replay when a courtesy loses before admission."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT answer.id FROM turns AS question
+                JOIN turns AS answer ON answer.id = question.covered_by_reply
+                                     OR answer.answers_turn_id = question.id
+                WHERE question.id = ? AND question.session_id = ?
+                  AND answer.session_id = question.session_id
+                """,
+                (user_turn_id, session_id),
+            ).fetchone()
+            if row is None:
+                return None
+            return _stored_answer(connection, cast(int, row["id"]), inserted=False, verdict="lost")
+
+    def resolved_http_reply(
+        self, session_id: str, turn_id: int, generation: str,
+    ) -> tuple[VoiceReplyWriteResult | None, bool]:
+        """Read canonical membership or an explicit disposition in the same generation."""
+        with self.read_snapshot(), self._connect() as connection:
+            if owner_generation(connection) != generation:
+                raise StaleTranscriptGenerationError("Transcript changed during reply lookup")
+            row = connection.execute(
+                """
+                SELECT COALESCE(question.covered_by_reply, answer.id, question.reconnect_failure_turn) AS reply_id,
+                       question.reconnect_failure_turn IS NOT NULL AS failed
+                FROM turns AS question
+                LEFT JOIN turns AS answer ON answer.answers_turn_id = question.id
+                WHERE question.session_id = ? AND question.id = ? AND question.role = 'user'
+                """,
+                (session_id, turn_id),
+            ).fetchone()
+            if row is None or row["reply_id"] is None:
+                return None, False
+            return _stored_answer(connection, row["reply_id"], inserted=False, verdict="lost"), bool(row["failed"])
+
+    def admit_reconnect_answer(
+        self, session_id: str, user_turn_id: int, token: str, *,
+        hold_seconds: float, refund_window_seconds: float = 0.0, expected_generation: str | None = None,
+        oldest_first: bool = False,
+    ) -> bool:
+        """Reserve a reply attempt and retain the first verified-refund horizon."""
+        with self._connect() as connection, _voice_write(connection):
+            if expected_generation is not None and owner_generation(connection) != expected_generation:
+                raise StaleTranscriptGenerationError("Transcript changed before admission")
+            now = time.time()
+            return connection.execute(
+                """
+                UPDATE turns AS question SET reconnect_attempt_count = reconnect_attempt_count + 1,
+                    reconnect_attempt_token = ?, reconnect_attempt_expires = ?,
+                    reconnect_refund_until = COALESCE(reconnect_refund_until, ?)
+                WHERE question.id = ? AND question.session_id = ? AND question.role = 'user'
+                  AND question.reconnect_history_settled = 0 AND question.covered_by_reply IS NULL
+                  AND question.reconnect_failure_turn IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = question.id)
+                  AND question.reconnect_attempt_count < ?
+                  AND (question.reconnect_attempt_token IS NULL OR question.reconnect_attempt_expires <= ?)
+                  AND (NOT ? OR (
+                      NOT EXISTS (
+                          SELECT 1 FROM turns AS older
+                          WHERE older.session_id = question.session_id AND older.role = 'user'
+                            AND (older.presentation_seq, older.id) < (question.presentation_seq, question.id)
+                            AND older.reconnect_history_settled = 0 AND older.covered_by_reply IS NULL
+                            AND older.reconnect_failure_turn IS NULL
+                            AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = older.id)
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM voice_intake AS intake
+                          WHERE intake.session_id = question.session_id
+                            AND intake.presentation_seq < question.presentation_seq
+                            AND intake.state IN ('pending_transcription', 'transcribing')
+                      )
+                  ))
+                """,
+                (
+                    token, now + hold_seconds, now + refund_window_seconds,
+                    user_turn_id, session_id, VOICE_RECOVERY_ATTEMPTS, now, oldest_first,
+                ),
+            ).rowcount == 1
+
+    def reconnect_lease_expiry(self, session_id: str, turn_id: int) -> float | None:
+        """Read the current reservation, including a reservation on the last attempt."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT reconnect_attempt_expires FROM turns
+                WHERE session_id = ? AND id = ? AND reconnect_attempt_token IS NOT NULL
+                """,
+                (session_id, turn_id),
+            ).fetchone()
+            return None if row is None else cast(float | None, row["reconnect_attempt_expires"])
+
+    def shared_reply_has_retry_capacity(
+        self, session_id: str, members: Sequence[int], *, claims: Mapping[str, str] | None = None,
+    ) -> bool:
+        """Check that a shared group leaves one singleton attempt for each member."""
+        with self._connect() as connection:
+            return _shared_retry_rows(connection, session_id, members, claims or {}, time.time()) is not None
+
+    def charge_unattributed_shared_failure(
+        self, session_id: str, members: Sequence[int], *, claims: Mapping[str, str] | None = None,
+    ) -> tuple[int, ...] | None:
+        """Charge all still-owned members together and release their recording claims."""
+        held = claims or {}
+        with self._connect() as connection, _voice_write(connection):
+            now = time.time()
+            rows = _shared_retry_rows(connection, session_id, members, held, now)
+            if rows is None:
+                return None
+            connection.execute(
+                """
+                UPDATE turns SET reconnect_attempt_count = reconnect_attempt_count + 1
+                WHERE session_id = ? AND id IN (SELECT value FROM json_each(?))
+                """,
+                (session_id, json.dumps(tuple(members))),
+            )
+            if held:
+                connection.execute(
+                    f"""
+                    UPDATE voice_intake AS intake
+                    SET attempts = attempts + 1, claim_token = NULL, claim_expires_at = NULL,
+                        recovery_fenced_headless_token = {_REMEMBER_HEADLESS_FENCE},
+                        recovery_phase = 'placement', recovery_due = :placement,
+                        recovery_placement_paused_at = CASE WHEN NOT ({_NEXT_IN_SESSION}) THEN :now END,
+                        updated_at = :updated
+                    WHERE session_id = :session AND client_turn_id IN (SELECT value FROM json_each(:members))
+                    """,  # noqa: S608 - fixed recovery predicates, inputs bound separately
+                    {
+                        "session": session_id, "members": json.dumps(tuple(held)),
+                        "now": now, "placement": now + _recovery_placement_s(), "updated": _utc_now(),
+                    },
+                )
+            return rows
+
+    def charge_failed_shared_member(
+        self, session_id: str, user_turn_id: int, *, language: str,
+    ) -> tuple[int, str] | None:
+        """After shared rollback, count only the identified unclaimed write failure."""
+        with self._connect() as connection, _voice_write(connection):
+            row = connection.execute(
+                """
+                UPDATE turns AS question
+                SET reconnect_attempt_count = reconnect_attempt_count + 1
+                WHERE id = ? AND session_id = ? AND role = 'user'
+                  AND reconnect_attempt_token IS NULL AND reconnect_failure_turn IS NULL
+                  AND reconnect_history_settled = 0 AND covered_by_reply IS NULL
+                  AND reconnect_attempt_count < ?
+                  AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = question.id)
+                RETURNING reconnect_attempt_count
+                """,
+                (user_turn_id, session_id, VOICE_RECOVERY_ATTEMPTS),
+            ).fetchone()
+            if row is None or row["reconnect_attempt_count"] < VOICE_RECOVERY_ATTEMPTS:
+                return None
+            return _record_reconnect_failure(connection, session_id, user_turn_id, language)
+
+    def release_reconnect_answer(
+        self, session_id: str, user_turn_id: int, token: str, *,
+        language: str, never_dispatched: bool = False,
+    ) -> tuple[int, str] | None:
+        """Release this token, refund verified nondispatch, and settle exhaustion."""
+        with self._connect() as connection, _voice_write(connection):
+            attempt = connection.execute(
+                """
+                UPDATE turns SET reconnect_attempt_token = NULL, reconnect_attempt_expires = NULL,
+                    reconnect_attempt_count = reconnect_attempt_count -
+                        CASE WHEN ? AND reconnect_refund_until > ? THEN 1 ELSE 0 END
+                WHERE id = ? AND session_id = ? AND reconnect_attempt_token = ?
+                RETURNING reconnect_attempt_count
+                """,
+                (never_dispatched, time.time(), user_turn_id, session_id, token),
+            ).fetchone()
+            if attempt is None or attempt["reconnect_attempt_count"] < VOICE_RECOVERY_ATTEMPTS:
+                return None
+            return _record_reconnect_failure(connection, session_id, user_turn_id, language)
+
+    def defer_reconnect_reply(self, session_id: str, turn_id: int) -> None:
+        """Remember the exact question whose reconnect reply yielded."""
+        with self._connect() as connection:
+            with _voice_write(connection):
+                connection.execute(
+                    "UPDATE turns SET reconnect_reply_deferred = 1 "
+                    "WHERE session_id = ? AND id = ? AND role = 'user'",
+                    (session_id, turn_id),
+                )
+
+    def owed_reconnect_reply(
+        self, session_id: str, *, turn_id: int | None = None, before_turn_id: int | None = None,
+        excluding_turn_ids: tuple[int, ...] = (),
+    ) -> int | None:
+        """Find the next uncovered user row outside the voice intake scheduler."""
+        sql = """
+            SELECT question.id FROM turns AS question
+            WHERE question.session_id = ? AND question.role = 'user'
+              AND question.reconnect_history_settled = 0
+              AND question.covered_by_reply IS NULL
+              AND question.reconnect_failure_turn IS NULL
+              AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = question.id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM voice_intake
+                  WHERE session_id = question.session_id AND client_turn_id = question.client_turn_id
+              )
+        """
+        parameters: tuple[str | int, ...] = (session_id,)
+        if turn_id is not None:
+            sql += " AND question.id = ?"
+            parameters += (turn_id,)
+        if before_turn_id is not None:
+            sql += """
+                AND (question.presentation_seq, question.id) < (
+                    SELECT presentation_seq, id FROM turns WHERE session_id = ? AND id = ?
+                )
+            """
+            parameters += (session_id, before_turn_id)
+        if excluding_turn_ids:
+            placeholders = ", ".join("?" for _ in excluding_turn_ids)
+            sql += f" AND question.id NOT IN ({placeholders})"
+            parameters += excluding_turn_ids
+        with self._connect() as connection:
+            row = connection.execute(sql + " ORDER BY question.presentation_seq, question.id LIMIT 1", parameters).fetchone()
+        return None if row is None else cast(int, row["id"])
+
+    def resolved_http_history(self, session_id: str, before_turn_id: int) -> list[RowDict]:
+        """Read prior resolved questions and their replies without other owed work."""
         with self._connect() as connection:
             rows = connection.execute(
                 """
-                SELECT id, session_id, ts, role, modality, language, text, audio_path
-                FROM turns
-                WHERE session_id = ?
-                ORDER BY ts ASC, id ASC
+                WITH earlier AS (
+                    SELECT question.id, question.covered_by_reply, question.reconnect_failure_turn,
+                           question.reconnect_history_settled
+                    FROM turns AS question JOIN turns AS target ON target.id = ?
+                    WHERE question.session_id = ? AND question.role = 'user'
+                      AND (question.presentation_seq, question.id) < (target.presentation_seq, target.id)
+                ), resolved AS (
+                    SELECT earlier.id, earlier.reconnect_history_settled,
+                           COALESCE(earlier.covered_by_reply, earlier.reconnect_failure_turn, answer.id) AS reply_id
+                    FROM earlier LEFT JOIN turns AS answer ON answer.answers_turn_id = earlier.id
+                )
+                SELECT turn.role, turn.text FROM turns AS turn
+                WHERE turn.session_id = ? AND (
+                    turn.id IN (SELECT id FROM resolved WHERE reconnect_history_settled = 1 OR reply_id IS NOT NULL)
+                    OR turn.id IN (SELECT reply_id FROM resolved)
+                    OR (turn.role = 'assistant' AND turn.id < ? AND turn.answers_turn_id IS NULL)
+                )
+                ORDER BY turn.id
+                """,
+                (before_turn_id, session_id, session_id, before_turn_id),
+            )
+            return [dict(row) for row in rows]
+
+    def session_turns(self, session_id: str) -> list[RowDict]:
+        """Return a session's turns in durable insertion order.
+
+        This is causal order -- a reply follows exactly what had been stored
+        when it was archived -- which is what model context must rebuild.
+        """
+        return self._session_turn_rows(_SESSION_TURNS_BY_INSERTION, session_id)
+
+    def session_turns_with_emotion_anchors(
+        self, session_id: str, anchors: tuple[EmotionAnchor, ...],
+    ) -> tuple[list[RowDict], frozenset[int]]:
+        """Read the normal context and confirm its note anchors in one snapshot."""
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN")
+            rows = connection.execute(_SESSION_TURNS_BY_INSERTION, (session_id,)).fetchall()
+            generation = owner_generation(connection)
+        by_id = {row["id"]: row for row in rows}
+        confirmed: set[int] = set()
+        for anchor in anchors:
+            row = by_id.get(anchor.turn_id)
+            if (
+                row is not None and anchor.generation == generation and anchor.session_id == session_id
+                and row["role"] == "user" and row["modality"] == "voice"
+                and row["ts"] == anchor.ts and row["client_turn_id"] == anchor.client_turn_id
+                and row["text"] == anchor.words
+            ):
+                confirmed.add(anchor.turn_id)
+        return [_row_dict(row) for row in rows], frozenset(confirmed)
+
+    def session_transcript(
+        self, session_id: str, *, limit: int | None = None, include_audio_duration: bool = True,
+        after: int | None = None, naming: Collection[int] = (),
+    ) -> list[RowDict]:
+        """Return a session's turns in the order they entered the conversation.
+
+        AC-3: an utterance accepted before a reply was archived reads before
+        that reply, however late its words were decoded. A limit selects a tail
+        window. Presentation can include the duration read from each WAV header.
+        `after` keeps the turns stored after that id, plus those `naming` lists.
+
+        A user turn one reply answers together with others carries that reply's id
+        as `covered_by_reply`, the newest of them too, which the store links
+        through the reply's `answers_turn_id` instead.
+        """
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be positive")
+        with self._connect() as connection:
+            if after is not None:
+                rows = connection.execute(
+                    _SESSION_PRESENTATION_WITH_RETRY
+                    + "AND (turns.id > ? OR turns.id IN (SELECT value FROM json_each(?))) "
+                    + "ORDER BY turns.presentation_seq ASC, turns.id ASC",
+                    (session_id, session_id, after, json.dumps(list(naming))),
+                ).fetchall()
+            elif limit is None:
+                rows = connection.execute(
+                    _SESSION_TURNS_BY_PRESENTATION, (session_id, session_id),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    _RECENT_SESSION_TURNS_BY_PRESENTATION, (session_id, session_id, limit),
+                ).fetchall()
+                rows.reverse()
+            shared_answers = dict(connection.execute(
+                """
+                SELECT answers_turn_id, id FROM turns
+                WHERE answers_turn_id IS NOT NULL AND id IN (
+                    SELECT covered_by_reply FROM turns
+                    WHERE session_id = ? AND covered_by_reply IS NOT NULL
+                )
                 """,
                 (session_id,),
-            ).fetchall()
-        return [_row_dict(row) for row in rows]
+            ).fetchall())
+        transcript = [_row_dict(row) for row in rows]
+        directories: dict[str, str | None] = {}
+        for row in transcript:
+            if row["retry_user_turn_id"] is None:
+                del row["retry_user_turn_id"]
+            if row["covered_by_reply"] is None and row["role"] == "user":
+                row["covered_by_reply"] = shared_answers.get(row["id"])
+            if row["covered_by_reply"] is None:
+                del row["covered_by_reply"]
+            if include_audio_duration and row["audio_path"]:
+                duration = self._wav_duration_ms(self._turn_archive(row["audio_path"], directories))
+                if duration is not None:
+                    row["audio_duration_ms"] = duration
+        return transcript
+
+    def _session_turn_rows(
+        self, query: str, session_id: str, *, limit: int | None = None,
+    ) -> list[RowDict]:
+        """Run one of the fixed session-turn projections."""
+        parameters = (session_id,) if limit is None else (session_id, limit)
+        with self._connect() as connection:
+            rows = connection.execute(query, parameters).fetchall()
+        return [_row_dict(row) for row in (rows if limit is None else reversed(rows))]
 
     def recent_summaries(self, limit: int = 10) -> list[RowDict]:
         """Return recent ended-session summaries in reading order."""
@@ -449,16 +5349,141 @@ class MemoryStore:
         del statement, kind
         raise RuntimeError("flat facts are retired; use UserModel graph writes")
 
+    @property
+    def db_path(self) -> Path:
+        """Expose the product database path for maintenance tooling."""
+        return self._db_path
+
+    def checkpoint(self, *, wal_escalation_bytes: int = 16 * 1024 * 1024) -> None:
+        """Truncate the product-database WAL off the hot path.
+
+        AC-1 P1-a sets `wal_autocheckpoint=0` on every connection so no
+        connect/close path ever `fsync`s; this `MAINTENANCE`-class job is the
+        only thing that checkpoints `therapy.db`, keeping the WAL bounded by
+        size rather than by a silent per-call flush. Uses a fresh connection so
+        it runs even when the per-thread cache is mid-transaction.
+        """
+        with sqlite3.connect(
+            confined_sqlite_path(self._db_path), timeout=CONNECT_TIMEOUT_S
+        ) as connection:
+            connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            if self._wal_bytes() > wal_escalation_bytes:
+                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def _wal_bytes(self) -> int:
+        """Current WAL size in bytes, or 0 when no WAL file is present."""
+        wal_path = self._db_path.with_suffix(self._db_path.suffix + "-wal")
+        try:
+            return wal_path.stat().st_size
+        except OSError:
+            return 0
+
     def facts(self) -> list[RowDict]:
         """Reject retired Phase-2 flat-fact reads."""
         raise RuntimeError("flat facts are retired; use UserModel.nodes")
+
+    def emotion_anchor(
+        self, turn_id: int, client_turn_id: str | None = None
+    ) -> EmotionAnchor | None:
+        """Bind a reading to a stored user message; None if it is not one.
+
+        With `client_turn_id`, the message must be the one that recording made.
+        """
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN")
+            row = connection.execute(
+                "SELECT session_id, ts, client_turn_id, text FROM turns WHERE id = ? AND role = 'user'",
+                (turn_id,),
+            ).fetchone()
+            generation = owner_generation(connection)
+        if row is None:
+            return None
+        if client_turn_id is not None and row["client_turn_id"] != client_turn_id:
+            return None
+        return EmotionAnchor(
+            turn_id, row["session_id"], row["ts"], row["client_turn_id"], generation, row["text"]
+        )
+
+    def add_emotion_reading(
+        self,
+        message: int | EmotionAnchor,
+        record: Mapping[str, object],
+        *,
+        max_threads: int,
+    ) -> int | None:
+        """Store SER's record for a user message, unchanged; None if it cannot belong.
+
+        `message` is a turn id for a reading of the message as it is now, or the
+        anchor taken when the reading was bound to it: the anchor is checked in
+        the insert's own transaction, so a reading of a message deleted or
+        replaced since is not stored. A record without its identity or thread
+        setting is not stored either.
+        """
+        identity = [record.get(name) for name in EMOTION_READING_IDENTITY]
+        if not all(isinstance(value, str) and value for value in identity):
+            return None
+        if type(max_threads) is not int or max_threads < 1:
+            return None
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if isinstance(message, EmotionAnchor):
+                if owner_generation(connection) != message.generation:
+                    return None
+                if message.recording is not None and not _emotion_intake_matches(
+                    connection, message.recording, require_claim=False,
+                ):
+                    return None
+                turn_id = message.turn_id
+                belongs = connection.execute(
+                    "SELECT 1 FROM turns WHERE id = ? AND role = 'user' AND session_id = ?"
+                    " AND ts = ? AND client_turn_id IS ? AND text = ? AND lower(trim(text, ?)) NOT IN ('', '[redacted]')",
+                    (turn_id, message.session_id, message.ts, message.client_turn_id, message.words, _SQL_WHITESPACE),
+                ).fetchone()
+            else:
+                turn_id = message
+                belongs = connection.execute(
+                    "SELECT 1 FROM turns WHERE id = ? AND role = 'user'"
+                    " AND lower(trim(text, ?)) NOT IN ('', '[redacted]')",
+                    (turn_id, _SQL_WHITESPACE),
+                ).fetchone()
+            if belongs is None:
+                return None
+            if not emotion_readings_exist(connection):
+                for statement in EMOTION_READINGS_SCHEMA.split(";"):
+                    if statement.strip():
+                        connection.execute(statement)
+            connection.execute(EMOTION_REDACTION_TRIGGER)
+            cursor = connection.execute(
+                f"""
+                INSERT INTO {EMOTION_READINGS}
+                    (turn_id, created_at, {", ".join(EMOTION_READING_IDENTITY)}, max_threads, record)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (turn_id, _utc_now(), *identity, max_threads, json.dumps(dict(record))),
+            )
+        return cursor.lastrowid
+
+    def emotion_readings(self, turn_id: int) -> list[dict[str, object]]:
+        """A message's readings, oldest first, each with SER's record decoded."""
+        with self._connect() as connection:
+            if not emotion_readings_exist(connection):
+                return []
+            rows = connection.execute(
+                f"SELECT {', '.join(EMOTION_READING_COLUMNS)} FROM {EMOTION_READINGS}"
+                " WHERE turn_id = ? ORDER BY id",
+                (turn_id,),
+            ).fetchall()
+        return [{**dict(row), "record": json.loads(row["record"])} for row in rows]
 
     def export_all(self) -> dict[str, object]:
         """Return a JSON-serializable snapshot of sessions and turns."""
         sessions: list[dict[str, object]] = []
         for session in self.sessions():
             session_export: dict[str, object] = dict(session)
-            session_export["turns"] = self.session_turns(str(session["id"]))
+            turns = self.session_transcript(str(session["id"]), include_audio_duration=False)
+            for turn in turns:
+                turn.pop("presentation_seq")
+            session_export["turns"] = turns
             sessions.append(session_export)
         return {
             "exported_at": _utc_now(),
@@ -469,9 +5494,81 @@ class MemoryStore:
         """Delete stored rows and remove the audio archive tree."""
         with self._connect() as connection:
             with connection:
+                _catch_up_with_the_schema(connection)
+                if emotion_readings_exist(connection):
+                    connection.execute("PRAGMA secure_delete=ON")
+                    connection.execute(f"DELETE FROM {EMOTION_READINGS}")
+                if self._has_pending_session_deletes(connection):
+                    connection.execute(f"DELETE FROM {PENDING_SER_DELETES}")
+                connection.execute("DELETE FROM voice_intake")
                 connection.execute("DELETE FROM turns")
                 connection.execute("DELETE FROM sessions")
+                connection.execute("DELETE FROM session_deletions")
+                connection.execute("DELETE FROM account_preferences")
         shutil.rmtree(self._audio_dir, ignore_errors=True)
+
+
+def _record_pending_delete_modes(connection: sqlite3.Connection) -> None:
+    columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({PENDING_SER_DELETES})")}
+    if "mode" not in columns:
+        connection.execute(f"ALTER TABLE {PENDING_SER_DELETES} ADD COLUMN mode TEXT")
+
+
+def _session_deleted(connection: sqlite3.Connection, session_id: str) -> bool:
+    row = connection.execute(
+        "SELECT 1 FROM session_deletions WHERE id = ?", (session_id,)
+    ).fetchone()
+    return row is not None
+
+
+def _emotion_intake_matches(
+    connection: sqlite3.Connection, recording: EmotionRecording, *, require_claim: bool = True,
+) -> bool:
+    if require_claim and owner_generation(connection) != recording.generation:
+        return False
+    row = connection.execute(
+        "SELECT claim_token FROM voice_intake WHERE client_turn_id = ? AND session_id = ?"
+        " AND sample_rate = ? AND sample_count = ? AND sha256 = ?",
+        (
+            recording.client_turn_id, recording.session_id, recording.sample_rate,
+            recording.sample_count, recording.sha256,
+        ),
+    ).fetchone()
+    return row is not None and (not require_claim or row["claim_token"] == recording.claim)
+
+
+def _next_presentation_seq(connection: sqlite3.Connection, session_id: str) -> int:
+    """The session's next position; the caller must hold the write lock."""
+    row = connection.execute(
+        """
+        SELECT COALESCE(MAX(seq), 0) + 1
+        FROM (
+            SELECT presentation_seq AS seq FROM turns WHERE session_id = ?
+            UNION ALL
+            SELECT presentation_seq FROM voice_intake WHERE session_id = ?
+        )
+        """,
+        (session_id, session_id),
+    ).fetchone()
+    assert row is not None
+    return cast(int, row[0])
+
+
+def _turn_presentation_seq(
+    connection: sqlite3.Connection, session_id: str, client_turn_id: str | None
+) -> int:
+    """An accepted utterance keeps the place it took at acceptance."""
+    if client_turn_id is not None:
+        intake = connection.execute(
+            """
+            SELECT presentation_seq FROM voice_intake
+            WHERE client_turn_id = ? AND session_id = ?
+            """,
+            (client_turn_id, session_id),
+        ).fetchone()
+        if intake is not None and intake["presentation_seq"] is not None:
+            return cast(int, intake["presentation_seq"])
+    return _next_presentation_seq(connection, session_id)
 
 
 def _validate_turn(role: str, modality: str, sample_rate: int) -> None:
@@ -484,10 +5581,885 @@ def _validate_turn(role: str, modality: str, sample_rate: int) -> None:
         raise ValueError("sample_rate must be > 0")
 
 
+def _receipt_epoch(row: sqlite3.Row) -> tuple[object, object, object, object]:
+    """Read the durable observation transferred to a member at a canonical join."""
+    return row["recovery_phase"], row["recovery_seq"], row["recovery_observed_at"], row["recovery_due"]
+
+
+def _voice_intake_record(
+    row: sqlite3.Row, generation: str | None = None,
+) -> VoiceIntakeRecord:
+    """Convert a validated voice-intake SQLite row to its typed record."""
+    state = cast(VoiceIntakeState, row["state"])
+    pcm = row["pcm"]
+    if pcm is not None and not isinstance(pcm, bytes):
+        raise TypeError("voice intake PCM is not bytes")
+    return VoiceIntakeRecord(
+        client_turn_id=cast(str, row["client_turn_id"]),
+        session_id=cast(str, row["session_id"]),
+        session_ordinal=cast(int, row["session_ordinal"]),
+        pcm=pcm,
+        sample_rate=cast(int, row["sample_rate"]),
+        sample_count=cast(int, row["sample_count"]),
+        sha256=cast(str, row["sha256"]),
+        state=state,
+        attempts=cast(int, row["attempts"]),
+        synthesis_attempts=cast(int, row["synthesis_attempts"]),
+        created_at=cast(str, row["created_at"]),
+        updated_at=cast(str, row["updated_at"]),
+        outcome=cast(str | None, row["outcome"]),
+        claim_token=cast(str | None, row["claim_token"]),
+        claim_expires_at=cast(float | None, row["claim_expires_at"]),
+        assistant_turn_id=cast(int | None, row["assistant_turn_id"]),
+        revision=cast(int, row["revision"]),
+        generation=generation,
+    )
+
+
+def _claimant_of(claim_token: str) -> str:
+    """The claimant a claim token names (`<claimant>:<uuid>`)."""
+    return claim_token.rpartition(":")[0] or claim_token
+
+
+def _complete_published_reply(
+    connection: sqlite3.Connection,
+    assistant_turn_id: int,
+    ownership: str,
+    *,
+    claim_token: str | None = None,
+    now: float | None = None,
+) -> tuple[str, ...]:
+    """Complete the `transcribed` intakes of a whole reply that `ownership` takes, and
+    record the reply published, in the caller's write transaction (C3 Part 7).
+
+    The caller has established the reply is whole (a voice reply's audio is stored).
+    Returns the turns completed; none when nothing was owed its completion, and then
+    nothing is recorded either.
+    """
+    now = time.time() if now is None else now
+    rows = connection.execute(
+        f"""
+        SELECT intake.client_turn_id, intake.session_id
+        FROM voice_intake AS intake
+        WHERE intake.assistant_turn_id = :turn
+          AND intake.state = 'transcribed'
+          AND ({ownership})
+        ORDER BY intake.session_ordinal ASC
+        """,  # noqa: S608 - `ownership` is one of this module's fixed filters
+        {"turn": assistant_turn_id, "claim": claim_token, "now": now},
+    ).fetchall()
+    if not rows:
+        return ()
+    turn_ids = tuple(cast(str, row["client_turn_id"]) for row in rows)
+    placeholders = ", ".join("?" for _ in turn_ids)
+    connection.execute(
+        f"""
+        UPDATE voice_intake
+        SET state = 'completed', claim_token = NULL, claim_expires_at = NULL,
+            recovery_fenced_headless_token = CASE WHEN {_CLAIM_UNTIL} <= ?
+                THEN ({_REMEMBER_HEADLESS_FENCE}) ELSE recovery_fenced_headless_token END,
+            published_by = COALESCE(published_by, ?), pcm = X'',
+            revision = revision + 1, updated_at = ?
+        WHERE client_turn_id IN ({placeholders}) AND state = 'transcribed'
+        """,  # noqa: S608 - placeholders match the selected ids
+        (
+            now,
+            None if claim_token is None else _claimant_of(claim_token),
+            _utc_now(),
+            *turn_ids,
+        ),
+    )
+    # The whole bound set: a later completion merges its turns into the row the first
+    # one wrote, whose publication time and publisher stand.
+    bound = [
+        cast(str, row["client_turn_id"])
+        for row in connection.execute(
+            """
+            SELECT client_turn_id FROM voice_intake
+            WHERE assistant_turn_id = ? AND state = 'completed'
+            ORDER BY session_ordinal ASC
+            """,
+            (assistant_turn_id,),
+        )
+    ]
+    recorded = connection.execute(
+        "SELECT client_turn_ids FROM voice_reply_publication WHERE assistant_turn_id = ?",
+        (assistant_turn_id,),
+    ).fetchone()
+    earlier = (
+        []
+        if recorded is None
+        else cast(list[str], json.loads(cast(str, recorded["client_turn_ids"])))
+    )
+    connection.execute(
+        """
+        INSERT INTO voice_reply_publication (
+            assistant_turn_id, session_id, client_turn_ids, published_at, published_by
+        ) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(assistant_turn_id) DO UPDATE
+        SET client_turn_ids = excluded.client_turn_ids
+        """,
+        (
+            assistant_turn_id,
+            cast(str, rows[0]["session_id"]),
+            json.dumps([*bound, *(turn for turn in earlier if turn not in bound)]),
+            _utc_now(),
+            None if claim_token is None else _claimant_of(claim_token),
+        ),
+    )
+    return turn_ids
+
+
+def _boundary_identity(session_id: str, client_turn_ids: Sequence[str]) -> str:
+    """A claimed reply boundary's own key (`turns.voice_reply_id`)."""
+    boundary = "\0".join(client_turn_ids)
+    return hashlib.sha256(f"{session_id}\0{boundary}".encode()).hexdigest()
+
+
+def _stored_answer(
+    connection: sqlite3.Connection,
+    answer_id: int,
+    *,
+    inserted: bool,
+    verdict: AnswerVerdict,
+) -> VoiceReplyWriteResult:
+    """The stored answer `answer_id`, as a write answering its turn is told it."""
+    row = connection.execute(
+        "SELECT modality, language, text, audio_path FROM turns WHERE id = ?",
+        (answer_id,),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError("SQLite did not resolve the stored answer")
+    return VoiceReplyWriteResult(
+        turn_id=answer_id,
+        inserted=inserted,
+        modality=cast(str, row["modality"]),
+        language=cast(str, row["language"]),
+        text=cast(str, row["text"]),
+        verdict=verdict,
+        has_audio=row["audio_path"] is not None,
+    )
+
+
+def _join_answer(
+    connection: sqlite3.Connection, answer_id: int, turn_ids: Sequence[str]
+) -> None:
+    """Bind these `transcribed` intakes to a stored answer, their claims ended as
+    answered by it, in the caller's write transaction.
+
+    Whole (words, or a voice already published), the answer completes them now and
+    records them published with it. Still to be voiced, they join the one living claim
+    its other intakes are under, whose publication then completes them all; with none,
+    they wait unclaimed for the store's re-voice of it (C3 Part 6).
+    """
+    if not turn_ids:
+        return
+    answer = connection.execute(
+        "SELECT modality, audio_path FROM turns WHERE id = ?", (answer_id,)
+    ).fetchone()
+    if answer is None:
+        raise RuntimeError("SQLite did not resolve the stored answer")
+    placeholders = ", ".join("?" for _ in turn_ids)
+    whole = answer["modality"] != "voice" or answer["audio_path"] is not None
+    budget = _reply_budget(connection, answer_id)
+    owner: _VoiceClaimAuthority | None = None
+    now = time.time()
+    if not whole:
+        publishers = connection.execute(
+            f"""
+            SELECT {_CLAIM_AUTHORITY_FIELDS} FROM voice_intake
+            WHERE assistant_turn_id = ? AND state = 'transcribed'
+              AND claim_token IS NOT NULL AND {_CLAIM_UNTIL} > ?
+              AND client_turn_id NOT IN ({placeholders})
+            ORDER BY {_CLAIM_UNTIL}
+            """,  # noqa: S608 - placeholders match the caller's ids
+            (answer_id, now, *turn_ids),
+        ).fetchall()
+        if len({cast(str, row["claim_token"]) for row in publishers}) == 1:
+            owner = _VoiceClaimAuthority.read(publishers[0])
+    connection.execute(
+        f"""
+        UPDATE voice_intake
+        SET assistant_turn_id = ?, synthesis_attempts = ?, recovery_voice_claims = ?, updated_at = ?
+        WHERE client_turn_id IN ({placeholders}) AND state = 'transcribed'
+        """,  # noqa: S608 - placeholders match the caller's ids
+        (answer_id, budget.started, budget.claimed, _utc_now(), *turn_ids),
+    )
+    taken = _take_under_one_claim(connection, dict.fromkeys(turn_ids), owner, now=now)
+    if whole:
+        _complete_published_reply(connection, answer_id, _ANY_CLAIM, now=now)
+    elif owner is None and budget.spent and taken:
+        connection.execute(
+            f"""
+            UPDATE voice_intake SET state = 'failed', outcome = 'failed', recovery_phase = 'terminal',
+                recovery_due = NULL, revision = revision + 1
+            WHERE client_turn_id IN ({", ".join("?" for _ in taken)})
+            """,  # noqa: S608 - placeholders match the joined ids
+            taken,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _NewAnswer:
+    """The words of an answer a write would store."""
+
+    modality: str
+    language: str
+    text: str
+
+
+_CLAIM_AUTHORITY_FIELDS: Final = """
+    claim_token, claim_expires_at, recovery_phase, recovery_due,
+    recovery_seq, recovery_observed_at
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class _VoiceClaimAuthority:
+    """The incumbent generation and both of its clocks, copied together on handover."""
+
+    token: str
+    lease: float | None
+    phase: str
+    due: float | None
+    sequence: int
+    observed_at: float | None
+
+    @classmethod
+    def read(cls, row: sqlite3.Row) -> _VoiceClaimAuthority:
+        """Read the private claim projection selected under SQLite's write lock."""
+        return cls(
+            cast(str, row["claim_token"]), cast(float | None, row["claim_expires_at"]),
+            cast(str, row["recovery_phase"]), cast(float | None, row["recovery_due"]),
+            cast(int, row["recovery_seq"]), cast(float | None, row["recovery_observed_at"]),
+        )
+
+
+def _take_under_one_claim(
+    connection: sqlite3.Connection,
+    held_under: Mapping[str, str | None],
+    owner: _VoiceClaimAuthority | None,
+    *,
+    now: float,
+) -> tuple[str, ...]:
+    """Put these `transcribed` intakes under one claim (`claim`, None for none), in the
+    caller's write transaction: each only while it is still held under the claim named
+    for it, live, or whatever holds it when none is named. The intakes taken."""
+    taken: list[str] = []
+    authority = (
+        (None, None, "placement", now + _recovery_placement_s(), 0, None) if owner is None
+        else (owner.token, owner.lease, owner.phase, owner.due, owner.sequence, owner.observed_at)
+    )
+    for client_turn_id, held in held_under.items():
+        cursor = connection.execute(
+            f"""
+            UPDATE voice_intake
+            SET claim_token = ?, claim_expires_at = ?, recovery_phase = ?, recovery_due = ?,
+                recovery_seq = ?, recovery_observed_at = ?, updated_at = ?,
+                recovery_fenced_headless_token = CASE WHEN {_CLAIM_UNTIL} <= ?
+                    THEN ({_REMEMBER_HEADLESS_FENCE}) ELSE recovery_fenced_headless_token END
+            WHERE client_turn_id = ? AND state = 'transcribed'
+              AND (? IS NULL OR (claim_token = ? AND {_CLAIM_UNTIL} > ?))
+            """,  # noqa: S608 - recovery expressions are fixed module constants
+            (*authority, _utc_now(), now, client_turn_id, held, held, now),
+        )
+        if cursor.rowcount == 1:
+            taken.append(client_turn_id)
+    return tuple(taken)
+
+
+def _shared_retry_rows(
+    connection: sqlite3.Connection, session_id: str, members: Sequence[int],
+    claims: Mapping[str, str], now: float,
+) -> tuple[int, ...] | None:
+    unique = frozenset(members)
+    if len(unique) + len(claims) < 2:
+        return None
+    [count] = connection.execute(
+        """
+        SELECT COUNT(*) FROM turns AS question
+        WHERE question.session_id = ? AND question.role = 'user'
+          AND question.id IN (SELECT value FROM json_each(?))
+          AND question.reconnect_attempt_count + 1 < ?
+          AND question.reconnect_attempt_token IS NULL AND question.reconnect_failure_turn IS NULL
+          AND question.reconnect_history_settled = 0 AND question.covered_by_reply IS NULL
+          AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = question.id)
+          AND NOT EXISTS (
+              SELECT 1 FROM voice_intake
+              WHERE session_id = question.session_id AND client_turn_id = question.client_turn_id
+          )
+        """,
+        (session_id, json.dumps(tuple(members)), VOICE_RECOVERY_ATTEMPTS),
+    ).fetchone()
+    if count != len(unique):
+        return None
+    if not claims:
+        return tuple(unique)
+    recognized = connection.execute(
+        f"""
+        SELECT question.id
+        FROM voice_intake AS intake
+        JOIN json_each(?) AS held
+          ON held.key = intake.client_turn_id AND held.value = intake.claim_token
+        JOIN turns AS question
+          ON question.session_id = intake.session_id AND question.client_turn_id = intake.client_turn_id
+        WHERE intake.session_id = ? AND intake.state = 'transcribed'
+          AND intake.assistant_turn_id IS NULL AND {_INTAKE_CLAIM_UNTIL} > ?
+          AND intake.attempts + 1 < ?
+          AND question.role = 'user' AND question.covered_by_reply IS NULL
+          AND question.reconnect_failure_turn IS NULL AND question.reconnect_history_settled = 0
+          AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = question.id)
+        """,  # noqa: S608 - fixed claim authority predicate
+        (json.dumps(dict(claims)), session_id, now, VOICE_RECOVERY_ATTEMPTS),
+    ).fetchall()
+    if len(recognized) != len(claims):
+        return None
+    return (*unique, *(cast(int, row["id"]) for row in recognized))
+
+
+def _consume_reconnect_attempt(connection: sqlite3.Connection, user_turn_id: int, token: str) -> None:
+    deleted = connection.execute(
+        """
+        UPDATE turns SET reconnect_attempt_token = NULL, reconnect_attempt_expires = NULL,
+                         reconnect_attempt_count = 0
+        WHERE id = ? AND reconnect_attempt_token = ? AND reconnect_attempt_expires > ?
+        """,
+        (user_turn_id, token, time.time()),
+    )
+    if deleted.rowcount != 1:
+        raise AnswerMembershipConflict("reconnect attempt no longer owns the question")
+
+
+def _queue_answer_display(connection: sqlite3.Connection, session_id: str, answer_id: int) -> None:
+    if _track_display_delivery.get():
+        connection.execute(
+            "INSERT INTO answer_display_outbox (answer_id, session_id, deadline) VALUES (?, ?, ?)",
+            (answer_id, session_id, _display_wall_time() + VOICE_REPLY_OUTER_BOUND_S),
+        )
+
+
+def _record_reconnect_failure(
+    connection: sqlite3.Connection, session_id: str, user_turn_id: int, language: str,
+) -> tuple[int, str] | None:
+    """Insert a visible settlement separately from the canonical answer relation."""
+    text = {
+        "pt": "Sua pergunta não pôde ser processada.",
+        "ru": "Не удалось обработать ваш вопрос.",
+    }.get(language, "Your question couldn't be processed.")
+    row = connection.execute(
+        """
+        INSERT INTO turns (session_id, ts, role, modality, language, text, presentation_seq)
+        SELECT session_id, ?, 'assistant', 'text', ?, ?, ?
+        FROM turns AS question
+        WHERE question.id = ? AND question.session_id = ?
+          AND question.reconnect_history_settled = 0 AND question.covered_by_reply IS NULL
+          AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = question.id)
+        RETURNING id
+        """,
+        (_utc_now(), language, text, _next_presentation_seq(connection, session_id), user_turn_id, session_id),
+    ).fetchone()
+    if row is None:
+        return None
+    failure_turn_id = cast(int, row["id"])
+    _queue_answer_display(connection, session_id, failure_turn_id)
+    connection.execute(
+        """
+        UPDATE turns SET reconnect_failure_turn = ?,
+                         reconnect_attempt_token = NULL, reconnect_attempt_expires = NULL
+        WHERE id = ?
+        """,
+        (failure_turn_id, user_turn_id),
+    )
+    return failure_turn_id, text
+
+
+def _settle_answer_members(
+    connection: sqlite3.Connection,
+    session_id: str,
+    answer_id: int,
+    primary: int | None,
+    members: Sequence[int],
+) -> None:
+    """Compare and set secondary memberships inside the answer transaction."""
+    for member in dict.fromkeys(members):
+        if member == primary:
+            continue
+        try:
+            updated = connection.execute(
+                """
+                UPDATE turns SET covered_by_reply = ?
+                WHERE session_id = ? AND id = ? AND role = 'user'
+                  AND reconnect_history_settled = 0 AND covered_by_reply IS NULL
+                  AND reconnect_failure_turn IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM turns AS answer WHERE answer.answers_turn_id = turns.id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM voice_intake AS intake
+                      WHERE intake.client_turn_id = turns.client_turn_id
+                        AND intake.session_id = turns.session_id
+                        AND intake.assistant_turn_id IS NOT NULL
+                  )
+                """,
+                (answer_id, session_id, member),
+            )
+        except sqlite3.IntegrityError as failure:
+            raise AnswerMemberWriteError(member) from failure
+        if updated.rowcount != 1:
+            raise AnswerMembershipConflict("shared answer member is unavailable")
+
+
+def _answers_ahead_of_an_earlier_turn(
+    connection: sqlite3.Connection, client_turn_ids: Sequence[str]
+) -> bool:
+    """Whether a new reply to these intakes would answer the newest of them while an
+    earlier recognized turn of its session, none of them, is still unanswered."""
+    marks = ", ".join("?" for _ in client_turn_ids)
+    row = connection.execute(
+        f"""
+        SELECT 1 FROM voice_intake AS newest
+        WHERE newest.client_turn_id = ? AND newest.assistant_turn_id IS NULL
+          AND EXISTS (
+              SELECT 1 FROM voice_intake AS earlier
+              WHERE earlier.session_id = newest.session_id
+                AND earlier.session_ordinal < newest.session_ordinal
+                AND earlier.state = 'transcribed'
+                AND earlier.assistant_turn_id IS NULL
+                AND earlier.client_turn_id NOT IN ({marks})
+          )
+        """,  # noqa: S608 - placeholders match a bounded caller list
+        (client_turn_ids[-1], *client_turn_ids),
+    ).fetchone()
+    return row is not None
+
+
+def _answer_user_turn(
+    connection: sqlite3.Connection,
+    session_id: str,
+    *,
+    answers_turn_id: int | None,
+    claim_tokens: Mapping[str, str],
+    answer: _NewAnswer | int,
+    covered_turn_ids: Sequence[int] = (),
+) -> VoiceReplyWriteResult:
+    """The one operation that answers a user turn, in the caller's write transaction.
+
+    The turn is `answers_turn_id`, else the stored user turn of the newest claimed
+    boundary intake (`claim_tokens`, in boundary order). Compare-and-set on
+    `turns.answers_turn_id`: the first answer stored for the turn wins, whichever path
+    wrote it. Every intake whose stored user turn it is, and every intake of the
+    boundary, is bound to the winning answer here (C3 R3 follow-through); completion
+    follows: a text answer completes them at this commit, a voice answer when its audio
+    is published (`MemoryStore.set_turn_audio`).
+
+    `answer` is the new answer's words, or a reply stored before its turn was
+    recognized, which is keyed to the turn instead of a second answer being stored
+    (`_answer_with_stored_reply`).
+    """
+    claimed = list(claim_tokens)
+    rows: dict[str, sqlite3.Row] = {}
+    if claimed:
+        now = time.time()
+        rows = {
+            cast(str, row["client_turn_id"]): row
+            for row in connection.execute(
+                f"""
+                SELECT client_turn_id, session_id, state, claim_token,
+                       assistant_turn_id, {_CLAIM_UNTIL} > ? AS claim_current,
+                       (SELECT id FROM turns
+                        WHERE turns.client_turn_id = voice_intake.client_turn_id
+                          AND turns.session_id = voice_intake.session_id AND role = 'user')
+                           AS user_turn_id
+                FROM voice_intake
+                WHERE client_turn_id IN ({", ".join("?" for _ in claimed)})
+                """,  # noqa: S608 - placeholders match a bounded caller list
+                (now, *claimed),
+            )
+        }
+        if set(rows) != set(claimed):
+            raise StaleVoiceIntakeClaimError("voice reply intake disappeared")
+        if answers_turn_id is None:
+            answers_turn_id = cast(int | None, rows[claimed[-1]]["user_turn_id"])
+    claimed_members = {
+        turn: cast(int, row["user_turn_id"])
+        for turn, row in rows.items()
+        if row["user_turn_id"] is not None and row["user_turn_id"] != answers_turn_id
+    }
+    held = [
+        turn
+        for turn, row in rows.items()
+        if row["session_id"] == session_id
+        and row["state"] == "transcribed"
+        and row["claim_token"] == claim_tokens[turn]
+        and row["claim_current"]
+    ]
+    unbound_of_the_turn: list[str] = []
+    stored: set[int] = {
+        cast(int, row["assistant_turn_id"])
+        for row in rows.values()
+        if row["assistant_turn_id"] is not None
+    }
+    primary_stored: set[int] = set()
+    if answers_turn_id is not None:
+        for row in connection.execute(
+            """
+            SELECT intake.client_turn_id, intake.state, intake.assistant_turn_id
+            FROM voice_intake AS intake
+            JOIN turns AS spoken ON spoken.client_turn_id = intake.client_turn_id
+            WHERE spoken.id = ? AND intake.session_id = ?
+            """,
+            (answers_turn_id, session_id),
+        ):
+            if row["assistant_turn_id"] is not None:
+                primary_stored.add(cast(int, row["assistant_turn_id"]))
+            elif row["state"] == "transcribed" and row["client_turn_id"] not in rows:
+                unbound_of_the_turn.append(cast(str, row["client_turn_id"]))
+        for first in connection.execute(
+            """
+            SELECT id FROM turns WHERE answers_turn_id = ?
+            UNION
+            SELECT covered_by_reply FROM turns WHERE id = ? AND covered_by_reply IS NOT NULL
+            """,
+            (answers_turn_id, answers_turn_id),
+        ):
+            primary_stored.add(cast(int, first[0]))
+    stored.update(primary_stored)
+    identity = _boundary_identity(session_id, claimed) if claimed else None
+    if identity is not None:
+        own = connection.execute(
+            "SELECT id FROM turns WHERE voice_reply_id = ?", (identity,)
+        ).fetchone()
+        if own is not None:
+            stored.add(cast(int, own["id"]))
+    if len(stored) > 1:
+        raise RuntimeError("the turn's intakes are bound to more than one answer")
+    previous_head = _ordinal_head_among(connection, session_id, [*held, *unbound_of_the_turn])
+    if stored:
+        (answer_id,) = stored
+        if isinstance(answer, _NewAnswer) and claimed_members and (
+            answer_id not in primary_stored
+            or any(rows[turn]["assistant_turn_id"] != answer_id for turn in claimed_members)
+        ):
+            raise AnswerMembershipConflict("claimed members do not belong to the stored answer")
+        if (
+            claimed
+            and len(held) == len(claimed)
+            and all(row["assistant_turn_id"] == answer_id for row in rows.values())
+        ):
+            # The claims this writer holds are on the stored answer: it voices it.
+            return _stored_answer(connection, answer_id, inserted=False, verdict="won")
+        if (
+            identity is not None
+            and connection.execute(
+                "SELECT 1 FROM turns WHERE id = ? AND voice_reply_id = ?",
+                (answer_id, identity),
+            ).fetchone()
+            is not None
+        ):
+            if len(held) == len(claimed):
+                raise RuntimeError("voice reply boundary was partially committed")
+            raise StaleVoiceIntakeClaimError("voice intake claim is no longer current")
+        _join_answer(connection, answer_id, [*held, *unbound_of_the_turn])
+        if previous_head is not None:
+            _resume_ordinal_head(connection, session_id, previous_head)
+        return _stored_answer(connection, answer_id, inserted=False, verdict="lost")
+    if len(held) != len(claimed):
+        raise StaleVoiceIntakeClaimError("voice intake claim is no longer current")
+    if answers_turn_id is not None and connection.execute(
+        """
+        SELECT 1 FROM turns WHERE id = ?
+          AND (reconnect_history_settled = 1 OR reconnect_failure_turn IS NOT NULL)
+        """,
+        (answers_turn_id,),
+    ).fetchone() is not None:
+        raise AnswerMembershipConflict("the user turn already has a settlement")
+    if isinstance(answer, int):
+        result = _answer_with_stored_reply(
+            connection,
+            session_id,
+            answer,
+            answers_turn_id=answers_turn_id,
+            claim_tokens=claim_tokens,
+            unbound_of_the_turn=unbound_of_the_turn,
+        )
+        if previous_head is not None:
+            _resume_ordinal_head(connection, session_id, previous_head)
+        return result
+    now = _utc_now()
+    inserted = connection.execute(
+        """
+        INSERT INTO turns (
+            session_id, ts, role, modality, language, text,
+            voice_reply_id, presentation_seq, answers_turn_id
+        ) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?)
+        RETURNING id
+        """,
+        (
+            session_id,
+            now,
+            answer.modality,
+            answer.language,
+            answer.text,
+            identity,
+            _next_presentation_seq(connection, session_id),
+            answers_turn_id,
+        ),
+    ).fetchone()
+    if inserted is None:
+        raise RuntimeError("SQLite did not return the answer's id")
+    answer_id = cast(int, inserted["id"])
+    _queue_answer_display(connection, session_id, answer_id)
+    _settle_answer_members(
+        connection, session_id, answer_id, answers_turn_id,
+        (*covered_turn_ids, *claimed_members.values()),
+    )
+    for turn in claimed:
+        update = connection.execute(
+            """
+            UPDATE voice_intake
+            SET assistant_turn_id = ?, updated_at = ?
+            WHERE client_turn_id = ? AND state = 'transcribed' AND claim_token = ?
+            """,
+            (answer_id, now, turn, claim_tokens[turn]),
+        )
+        if update.rowcount != 1:
+            raise StaleVoiceIntakeClaimError(
+                "voice intake claim changed during reply commit"
+            )
+    if answer.modality != "voice":
+        # Words alone are whole at this commit, published by the claims answered.
+        for claim in dict.fromkeys(claim_tokens.values()):
+            _complete_published_reply(
+                connection, answer_id, _UNDER_THE_CLAIM, claim_token=claim
+            )
+    _join_answer(connection, answer_id, unbound_of_the_turn)
+    if previous_head is not None:
+        _resume_ordinal_head(connection, session_id, previous_head)
+    return _stored_answer(connection, answer_id, inserted=True, verdict="won")
+
+
+def _answer_with_stored_reply(
+    connection: sqlite3.Connection,
+    session_id: str,
+    reply_turn_id: int,
+    *,
+    answers_turn_id: int | None,
+    claim_tokens: Mapping[str, str],
+    unbound_of_the_turn: Sequence[str],
+) -> VoiceReplyWriteResult:
+    """Key a reply stored before its turn was recognized (the intake deadline's note)
+    to that turn and bind the turn's intakes to it, in the caller's write transaction.
+
+    The note is whole at its words: it was spoken as it was given, while its turn was
+    still being recognized, and the store never voices it again. Its intakes complete
+    here, recorded published with it once its voice is stored, as any answer's are.
+    """
+    note = connection.execute(
+        "SELECT role, session_id, answers_turn_id, modality, audio_path FROM turns"
+        " WHERE id = ?",
+        (reply_turn_id,),
+    ).fetchone()
+    if note is None or note["role"] != "assistant" or note["session_id"] != session_id:
+        raise ValueError("reply_turn_id must name a reply of the session")
+    if note["answers_turn_id"] is not None:
+        raise RuntimeError("the stored reply already answers another turn")
+    now = _utc_now()
+    if answers_turn_id is not None:
+        connection.execute(
+            "UPDATE turns SET answers_turn_id = ? WHERE id = ?",
+            (answers_turn_id, reply_turn_id),
+        )
+    for turn, claim in claim_tokens.items():
+        update = connection.execute(
+            """
+            UPDATE voice_intake
+            SET assistant_turn_id = ?, updated_at = ?
+            WHERE client_turn_id = ? AND state = 'transcribed' AND claim_token = ?
+            """,
+            (reply_turn_id, now, turn, claim),
+        )
+        if update.rowcount != 1:
+            raise StaleVoiceIntakeClaimError(
+                "voice intake claim changed during reply commit"
+            )
+    if note["modality"] != "voice" or note["audio_path"] is not None:
+        for claim in dict.fromkeys(claim_tokens.values()):
+            _complete_published_reply(
+                connection, reply_turn_id, _UNDER_THE_CLAIM, claim_token=claim
+            )
+        _join_answer(connection, reply_turn_id, unbound_of_the_turn)
+    else:
+        if unbound_of_the_turn:
+            placeholders = ", ".join("?" for _ in unbound_of_the_turn)
+            connection.execute(
+                f"""
+                UPDATE voice_intake SET assistant_turn_id = ?, updated_at = ?
+                WHERE client_turn_id IN ({placeholders}) AND state = 'transcribed'
+                """,  # noqa: S608 - placeholders match the caller's ids
+                (reply_turn_id, now, *unbound_of_the_turn),
+            )
+        publishers = {_claimant_of(claim) for claim in claim_tokens.values() if claim}
+        if len(publishers) > 1:
+            raise RuntimeError("stored reply crossed claimant publishers")
+        publisher = next(iter(publishers), None)
+        connection.execute(
+            """
+            UPDATE voice_intake
+            SET state = 'completed', claim_token = NULL, claim_expires_at = NULL,
+                published_by = COALESCE(published_by, ?), pcm = X'',
+                revision = revision + 1, updated_at = ?
+            WHERE assistant_turn_id = ? AND state = 'transcribed'
+            """,
+            (publisher, now, reply_turn_id),
+        )
+    return _stored_answer(connection, reply_turn_id, inserted=False, verdict="won")
+
+
+def _peaks_from_pcm(audio: bytes, buckets: int = 40) -> str:
+    """Summarize little-endian int16 mono PCM into base64 peak buckets."""
+    samples: array[int] = array("h")
+    samples.frombytes(audio[: len(audio) - len(audio) % 2])
+    if sys.byteorder == "big":
+        samples.byteswap()
+
+    sample_count = len(samples)
+    if sample_count == 0:
+        return base64.b64encode(bytes(buckets)).decode("ascii")
+
+    peak_bytes = bytearray(buckets)
+    for bucket in range(buckets):
+        start = bucket * sample_count // buckets
+        end = (bucket + 1) * sample_count // buckets
+        value = min(
+            max((abs(samples[index]) for index in range(start, end)), default=0),
+            32767,
+        )
+        scaled = min(max(value * 255 // 32767, 0), 255)
+        peak_bytes[bucket] = scaled
+    return base64.b64encode(peak_bytes).decode("ascii")
+
+
+def _pcm_wav_duration(source: BufferedReader, file_size: int) -> int | None:
+    header = source.read(12)
+    if len(header) != 12:
+        return None
+    riff, riff_size, wave_type = struct.unpack("<4sI4s", header)
+    riff_end = riff_size + 8
+    if riff != b"RIFF" or wave_type != b"WAVE" or riff_end > file_size:
+        return None
+
+    frame_size = sample_rate = 0
+    # Skip payloads by offset and cap the work for files with many tiny chunks.
+    for _ in range(512):
+        if source.tell() + 8 > riff_end:
+            return None
+        header = source.read(8)
+        if len(header) != 8:
+            return None
+        chunk_type, chunk_size = struct.unpack("<4sI", header)
+        next_chunk = source.tell() + chunk_size + (chunk_size & 1)
+        if next_chunk > riff_end:
+            return None
+        if chunk_type == b"fmt ":
+            fmt = source.read(min(chunk_size, 40))
+            if len(fmt) < 16:
+                return None
+            encoding, channels, sample_rate, _, frame_size, bits = struct.unpack_from("<HHIIHH", fmt)
+            if encoding == 0xFFFE and len(fmt) >= 40:
+                extension_size = int.from_bytes(fmt[16:18], "little")
+                pcm_subtype = bytes.fromhex("0100000000001000800000aa00389b71")
+                if extension_size >= 22 and fmt[24:40] == pcm_subtype:
+                    encoding = 1
+            if (
+                encoding != 1 or not sample_rate or not frame_size
+                or frame_size != channels * ((bits + 7) // 8)
+            ):
+                return None
+        elif chunk_type == b"data":
+            if not frame_size or chunk_size % frame_size:
+                return None
+            return (chunk_size // frame_size) * 1000 // sample_rate
+        source.seek(next_chunk)
+    return None
+
+
+def _wav_archive_name(session_id: str, turn_id: int) -> Path:
+    """A new audio version never overwrites a file referenced by a read view."""
+    filename = f"{turn_id}.{uuid.uuid4().hex}.wav"
+    return Path("audio") / session_id / filename
+
+
+def _discard_wav(path: Path, failure: BaseException) -> None:
+    """Clean up only owned artifacts without replacing the primary failure."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as cleanup:
+        failure.add_note(f"Uncommitted voice archive cleanup failed for {path.name}: {cleanup}")
+
+
+def _prepare_wav(path: Path, audio: bytes, sample_rate: int) -> Path:
+    """Write and sync a generation-unique WAV without holding SQLite ownership."""
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with wave.open(str(temporary), "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(sample_rate)
+            wav_file.writeframes(audio)
+        file_fd = os.open(temporary, os.O_RDONLY)
+        try:
+            os.fsync(file_fd)
+        finally:
+            os.close(file_fd)
+    except BaseException as failure:
+        _discard_wav(temporary, failure)
+        raise
+    return temporary
+
+
+def _publish_wav(temporary: Path, path: Path) -> None:
+    """Atomically publish a prepared WAV and sync its directory, under the fence."""
+    with write_fence.durable():
+        os.replace(temporary, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+
+
+@dataclass(slots=True)
+class _PreparedWav:
+    """Track the staging file until rename and directory sync both succeed."""
+
+    path: Path
+    temporary: Path | None
+
+    def publish(self) -> None:
+        if self.temporary is None:
+            raise RuntimeError("the prepared WAV has already been published")
+        _publish_wav(self.temporary, self.path)
+        self.temporary = None
+
+
+@contextmanager
+def _wav_attempt(
+    path: Path, audio: bytes, sample_rate: int, *, owns_destination: bool,
+) -> Generator[Callable[[], None]]:
+    """Keep an owned destination provisional until the enclosing commit finishes."""
+    staged = _PreparedWav(path, _prepare_wav(path, audio, sample_rate))
+    try:
+        yield staged.publish
+    except BaseException as failure:
+        if owns_destination:
+            _discard_wav(path, failure)
+        if staged.temporary is not None:
+            _discard_wav(staged.temporary, failure)
+        raise
+    else:
+        if staged.temporary is not None:
+            staged.temporary.unlink(missing_ok=True)
+
+
 def _write_wav(path: Path, audio: bytes, sample_rate: int) -> None:
-    """Write raw little-endian int16 mono PCM bytes to a WAV file."""
-    with wave.open(str(path), "wb") as wav_file:
-        wav_file.setnchannels(1)
-        wav_file.setsampwidth(2)
-        wav_file.setframerate(sample_rate)
-        wav_file.writeframes(audio)
+    """Atomically prepare and publish a WAV at the caller's stable destination."""
+    with _wav_attempt(path, audio, sample_rate, owns_destination=False) as publish:
+        publish()

@@ -1,0 +1,584 @@
+"""The app lock on the page: the lock screen, the offer to set one up, and when it asks.
+
+The server decides whether a sign-in is locked; the page shows the lock screen
+over the app (a running call goes on beneath it) and reports when it goes to
+the background and comes back, so the server can lock after the limit.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Protocol, cast
+
+import pytest
+from playwright.sync_api import Page, Route, expect
+
+from tests.suites.dom.harness import ORIGIN
+from therapy.accounts.unlock import (
+    b64url,
+    b64url_decode,
+    verify_assertion,
+    verify_registration,
+)
+
+pytestmark = pytest.mark.dom
+
+_GATE = (
+    '<!doctype html><title>app</title><main id="app"><button id="talk">Talk</button>'
+    '</main><script src="/ui/account-gate.js"></script>'
+)
+_RP_ID = "localhost"
+_PAGE_ORIGIN = "http://localhost"
+
+_VISIBILITY = """
+(() => {
+  let hidden = false;
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true, get: () => (hidden ? "hidden" : "visible"),
+  });
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+  window.__setHidden = (value) => {
+    hidden = value;
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+})();
+"""
+
+
+@dataclass
+class FakeServer:
+    locked: bool = False
+    pin_set: bool = False
+    passkeys: int = 0
+    recently_unlocked: bool = True
+    pin_answers: list[tuple[int, dict[str, object]]] = field(
+        default_factory=list[tuple[int, dict[str, object]]]
+    )
+    presence: list[bool] = field(default_factory=list[bool])
+    reports: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+    locks: int = 0
+    unreachable: bool = False
+    offline: bool = False
+    pins_set: list[str] = field(default_factory=list[str])
+    challenge: str = ""
+    credential: tuple[bytes, bytes, int] | None = None
+    refused_changes: list[str] = field(default_factory=list[str])
+
+    def me(self) -> dict[str, object]:
+        return {
+            "mode": "required",
+            "signed_in": True,
+            "locked": self.locked,
+            "pin_set": self.pin_set,
+            "passkeys": self.passkeys,
+            "recently_unlocked": self.recently_unlocked,
+            "lock_after_seconds": 300,
+        }
+
+    def handle(self, route: Route) -> None:
+        request = route.request
+        if self.offline:
+            route.abort()
+            return
+        path = request.url.split("localhost", 1)[1].split("?", 1)[0]
+        body = json.loads(request.post_data or "null")
+        status, answer = self._answer(request.method, path, body)
+        route.fulfill(
+            status=status, content_type="application/json", body=json.dumps(answer)
+        )
+
+    def _answer(
+        self, method: str, path: str, body: dict[str, object] | None
+    ) -> tuple[int, object]:
+        if self.unreachable:
+            return 503, {}
+        if path == "/api/auth/me":
+            return 200, self.me()
+        if path == "/api/auth/presence":
+            assert body is not None
+            self.presence.append(bool(body["visible"]))
+            self.reports.append(body)
+            return 200, self.me()
+        if path == "/api/auth/lock" and method == "POST":
+            self.locks += 1
+            self.locked = True
+            return 200, {"locked": True}
+        if path == "/api/auth/unlock/pin":
+            status, answer = self.pin_answers.pop(0)
+            if status == 200:
+                self.locked = False
+                self.recently_unlocked = True
+            return status, answer
+        changes = ("/api/auth/pin", "/api/auth/passkeys/options", "/api/auth/passkeys")
+        if path in changes and not self.recently_unlocked:
+            self.refused_changes.append(path)
+            return 403, {"detail": "unlock_required"}
+        if path == "/api/auth/pin" and method == "PUT":
+            assert body is not None
+            self.pins_set.append(str(body["pin"]))
+            self.pin_set = True
+            return 200, {"pin_set": True}
+        if path == "/api/auth/passkeys/options":
+            self.challenge = b64url(b"register-challenge-0123456789abc")
+            return 200, {
+                "challenge": self.challenge,
+                "rp_id": _RP_ID,
+                "user_id": b64url(b"acct_test"),
+                "algorithms": [-7, -257],
+                "exclude": [],
+            }
+        if path == "/api/auth/passkeys":
+            assert body is not None
+            credential_id = b64url_decode(str(body["credential_id"]))
+            public_key = b64url_decode(str(body["public_key"]))
+            algorithm = int(str(body["algorithm"]))
+            count = verify_registration(
+                client_data_json=b64url_decode(str(body["client_data_json"])),
+                authenticator_data=b64url_decode(str(body["authenticator_data"])),
+                credential_id=credential_id,
+                public_key=public_key,
+                algorithm=algorithm,
+                challenge=self.challenge,
+                origin=_PAGE_ORIGIN,
+                rp_id=_RP_ID,
+            )
+            self.credential = (credential_id, public_key, algorithm)
+            self.passkeys = 1
+            assert count >= 0
+            return 201, {"passkeys": 1}
+        if path == "/api/auth/unlock/passkey/options":
+            assert self.credential is not None
+            self.challenge = b64url(b"unlock-challenge-0123456789abcdef")
+            return 200, {
+                "challenge": self.challenge,
+                "rp_id": _RP_ID,
+                "allow": [b64url(self.credential[0])],
+            }
+        if path == "/api/auth/unlock/passkey":
+            assert body is not None
+            assert self.credential is not None
+            assert b64url_decode(str(body["credential_id"])) == self.credential[0]
+            verify_assertion(
+                client_data_json=b64url_decode(str(body["client_data_json"])),
+                authenticator_data=b64url_decode(str(body["authenticator_data"])),
+                signature=b64url_decode(str(body["signature"])),
+                public_key=self.credential[1],
+                algorithm=self.credential[2],
+                challenge=self.challenge,
+                origin=_PAGE_ORIGIN,
+                rp_id=_RP_ID,
+                stored_sign_count=0,
+            )
+            self.locked = False
+            return 200, {"unlocked": True}
+        return 404, {"detail": "Not Found"}
+
+
+def _open(page: Page, server: FakeServer, body: str = _GATE) -> None:
+    page.add_init_script(_VISIBILITY)
+    page.route("**/api/auth/**", server.handle)
+    page.route(
+        f"{ORIGIN}",
+        lambda route: route.fulfill(status=200, content_type="text/html", body=body),
+    )
+    page.goto(ORIGIN)
+    page.wait_for_function("() => window.TherapyAccountGate?.settled === true")
+
+
+def _until(page: Page, condition: Callable[[], bool]) -> None:
+    """Let the page's requests reach the routed server until ``condition`` holds."""
+    for _ in range(100):
+        if condition():
+            return
+        page.wait_for_timeout(20)
+    raise AssertionError("the page never made the expected request")
+
+
+class _Cdp(Protocol):
+    def send(self, method: str, params: dict[str, object] | None = None) -> object: ...
+
+
+def _virtual_platform_authenticator(page: Page) -> None:
+    cdp = cast(_Cdp, page.context.new_cdp_session(page))
+    cdp.send("WebAuthn.enable")
+    cdp.send(
+        "WebAuthn.addVirtualAuthenticator",
+        {
+            "options": {
+                "protocol": "ctap2",
+                "transport": "internal",
+                "hasResidentKey": True,
+                "hasUserVerification": True,
+                "isUserVerified": True,
+                "automaticPresenceSimulation": True,
+            }
+        },
+    )
+
+
+def test_a_locked_app_opens_only_with_the_right_pin(static_page: Page) -> None:
+    server = FakeServer(locked=True, pin_set=True)
+    server.pin_answers = [(403, {"detail": "wrong_pin"}), (200, {"unlocked": True})]
+
+    _open(static_page, server)
+
+    lock = static_page.locator("#therapy-lock")
+    expect(lock).to_be_visible()
+    expect(static_page.locator("#therapy-lock-passkey")).to_have_count(0)
+    assert static_page.evaluate("() => document.getElementById('app').inert") is True
+    static_page.fill("#therapy-lock-pin input", "1111")
+    static_page.press("#therapy-lock-pin input", "Enter")
+    expect(static_page.locator("#therapy-lock-message")).to_contain_text("Wrong PIN")
+
+    static_page.fill("#therapy-lock-pin input", "2468")
+    static_page.press("#therapy-lock-pin input", "Enter")
+
+    expect(lock).to_have_count(0)
+    assert static_page.evaluate("() => document.getElementById('app').inert") is False
+
+
+def test_too_many_wrong_pins_say_how_long_to_wait(static_page: Page) -> None:
+    server = FakeServer(locked=True, pin_set=True)
+    server.pin_answers = [(429, {"detail": "wait", "retry_after": 900})]
+    _open(static_page, server)
+
+    static_page.fill("#therapy-lock-pin input", "1111")
+    static_page.press("#therapy-lock-pin input", "Enter")
+
+    expect(static_page.locator("#therapy-lock-message")).to_contain_text("15 minutes")
+
+
+def test_a_pin_that_ends_the_sign_in_leads_to_sign_in(static_page: Page) -> None:
+    server = FakeServer(locked=True, pin_set=True)
+    server.pin_answers = [(401, {"detail": "signed_out"})]
+    _open(static_page, server)
+
+    static_page.fill("#therapy-lock-pin input", "1111")
+    static_page.press("#therapy-lock-pin input", "Enter")
+
+    static_page.wait_for_url("**/signin.html?**")
+
+
+def test_the_offer_sets_a_pin_typed_twice_the_same(static_page: Page) -> None:
+    server = FakeServer()
+    _open(static_page, server)
+    expect(static_page.locator("#therapy-lock-offer")).to_be_visible()
+
+    static_page.fill("#therapy-lock-offer-pin input[name=pin]", "2468")
+    static_page.fill("#therapy-lock-offer-pin input[name=again]", "2469")
+    static_page.click("#therapy-lock-offer-pin button")
+    expect(static_page.locator("#therapy-lock-message")).to_contain_text("not the same")
+    assert server.pins_set == []
+
+    static_page.fill("#therapy-lock-offer-pin input[name=again]", "2468")
+    static_page.click("#therapy-lock-offer-pin button")
+
+    expect(static_page.locator("#therapy-lock-offer")).to_have_count(0)
+    assert server.pins_set == ["2468"]
+
+
+def test_not_now_hides_the_offer_and_it_stays_hidden(static_page: Page) -> None:
+    _open(static_page, FakeServer())
+
+    static_page.click("#therapy-lock-offer-later")
+    expect(static_page.locator("#therapy-lock-offer")).to_have_count(0)
+    static_page.reload()
+    static_page.wait_for_function("() => window.TherapyAccountGate?.settled === true")
+
+    expect(static_page.locator("#therapy-lock-offer")).to_have_count(0)
+
+
+def test_fingerprint_or_face_set_up_from_the_offer_then_unlocks(
+    static_page: Page,
+) -> None:
+    _virtual_platform_authenticator(static_page)
+    server = FakeServer()
+    _open(static_page, server)
+
+    static_page.click("#therapy-lock-offer-passkey")
+    expect(static_page.locator("#therapy-lock-offer")).to_have_count(0)
+    assert server.passkeys == 1
+
+    server.locked = True
+    static_page.evaluate("() => window.__setHidden(true)")
+    static_page.evaluate("() => window.__setHidden(false)")
+    expect(static_page.locator("#therapy-lock")).to_be_visible()
+    static_page.click("#therapy-lock-passkey")
+
+    expect(static_page.locator("#therapy-lock")).to_have_count(0)
+    assert server.locked is False
+
+
+def test_a_pin_set_long_after_the_sign_in_asks_for_a_fresh_sign_in_first(
+    static_page: Page,
+) -> None:
+    server = FakeServer(recently_unlocked=False)
+    _open(static_page, server)
+
+    static_page.fill("#therapy-lock-offer-pin input[name=pin]", "2468")
+    static_page.fill("#therapy-lock-offer-pin input[name=again]", "2468")
+    static_page.click("#therapy-lock-offer-pin button")
+
+    confirm = static_page.locator("#therapy-confirm")
+    expect(confirm).to_be_visible()
+    expect(confirm.locator("a[href^='/signin.html?return_to=']")).to_have_count(1)
+    assert server.refused_changes == ["/api/auth/pin"]
+    assert server.pins_set == []
+
+
+def test_a_passkey_added_long_after_the_sign_in_asks_for_a_fresh_sign_in_first(
+    static_page: Page,
+) -> None:
+    _virtual_platform_authenticator(static_page)
+    server = FakeServer(recently_unlocked=False)
+    _open(static_page, server)
+
+    static_page.click("#therapy-lock-offer-passkey")
+
+    confirm = static_page.locator("#therapy-confirm")
+    expect(confirm).to_be_visible()
+    expect(confirm.locator("a[href^='/signin.html?return_to=']")).to_have_count(1)
+    assert server.refused_changes == ["/api/auth/passkeys/options"]
+    assert server.passkeys == 0
+
+
+def test_the_page_reports_going_away_and_coming_back(static_page: Page) -> None:
+    server = FakeServer(pin_set=True)
+    _open(static_page, server)
+
+    static_page.evaluate("() => window.__setHidden(true)")
+    static_page.evaluate("() => window.__setHidden(false)")
+
+    _until(static_page, lambda: len(server.presence) >= 2)
+    assert server.presence[:2] == [False, True]
+
+
+def test_an_open_page_keeps_its_unlock_alive(static_page: Page) -> None:
+    server = FakeServer(pin_set=True)
+    static_page.clock.install()
+    _open(static_page, server)
+
+    static_page.clock.run_for(61_000)
+
+    _until(static_page, lambda: True in server.presence)
+
+
+def test_without_a_lock_the_page_reports_nothing(static_page: Page) -> None:
+    server = FakeServer()
+    _open(static_page, server)
+    static_page.click("#therapy-lock-offer-later")
+
+    static_page.evaluate("() => window.__setHidden(true)")
+    static_page.evaluate("() => window.__setHidden(false)")
+    static_page.wait_for_timeout(200)
+
+    assert server.presence == []
+
+
+def test_the_lock_button_locks_this_tab_and_the_others(static_page: Page) -> None:
+    server = FakeServer(pin_set=True)
+    _open(static_page, server)
+    other = static_page.context.new_page()
+    _open(other, server)
+    expect(other.locator("#talk")).to_be_visible()
+
+    static_page.click("#therapy-lock-now")
+
+    expect(static_page.locator("#therapy-lock")).to_be_visible()
+    expect(static_page.locator("#talk")).to_be_hidden()
+    expect(other.locator("#therapy-lock")).to_be_visible()
+    expect(other.locator("#talk")).to_be_hidden()
+    assert server.locks == 1
+
+
+def test_covering_and_uncovering_tell_the_app(static_page: Page) -> None:
+    server = FakeServer(pin_set=True)
+    server.pin_answers = [(200, {"unlocked": True})]
+    static_page.add_init_script(
+        """
+        window.__cover = [];
+        document.addEventListener("therapy:covered", () => window.__cover.push("covered"));
+        document.addEventListener("therapy:uncovered", () => window.__cover.push("uncovered"));
+        """
+    )
+    _open(static_page, server)
+    expect(static_page.locator("#talk")).to_be_visible()
+    assert static_page.evaluate("() => window.__cover") == ["covered", "uncovered"]
+
+    static_page.click("#therapy-lock-now")
+    expect(static_page.locator("#therapy-lock")).to_be_visible()
+    assert static_page.evaluate("() => window.__cover") == [
+        "covered",
+        "uncovered",
+        "covered",
+    ]
+
+    static_page.fill("#therapy-lock-pin input", "2468")
+    static_page.press("#therapy-lock-pin input", "Enter")
+    expect(static_page.locator("#therapy-lock")).to_have_count(0)
+    assert static_page.evaluate("() => window.__cover") == [
+        "covered",
+        "uncovered",
+        "covered",
+        "uncovered",
+    ]
+
+
+def test_the_app_stays_covered_until_the_server_says_it_is_unlocked(
+    static_page: Page,
+) -> None:
+    server = FakeServer(pin_set=True)
+    held: list[Route] = []
+    static_page.route("**/api/auth/me", lambda route: held.append(route))
+    static_page.route(
+        f"{ORIGIN}",
+        lambda route: route.fulfill(status=200, content_type="text/html", body=_GATE),
+    )
+    static_page.goto(ORIGIN)
+    _until(static_page, lambda: bool(held))
+
+    expect(static_page.locator("#talk")).to_be_hidden()
+
+    held[0].fulfill(
+        status=200, content_type="application/json", body=json.dumps(server.me())
+    )
+    expect(static_page.locator("#talk")).to_be_visible()
+
+
+@pytest.mark.parametrize("failure", ["error", "offline"])
+def test_a_failed_check_never_shows_the_app(static_page: Page, failure: str) -> None:
+    server = FakeServer(
+        pin_set=True, unreachable=failure == "error", offline=failure == "offline"
+    )
+    _open(static_page, server)
+
+    expect(static_page.locator("#therapy-unreachable")).to_be_visible()
+    expect(static_page.locator("#talk")).to_be_hidden()
+
+    server.unreachable = server.offline = False
+    static_page.click("#therapy-retry")
+
+    expect(static_page.locator("#talk")).to_be_visible()
+    expect(static_page.locator("#therapy-unreachable")).to_have_count(0)
+
+
+def test_coming_back_covers_the_app_until_the_server_confirms(
+    static_page: Page,
+) -> None:
+    server = FakeServer(pin_set=True)
+    _open(static_page, server)
+    expect(static_page.locator("#talk")).to_be_visible()
+
+    static_page.evaluate("() => window.__setHidden(true)")
+    expect(static_page.locator("#talk")).to_be_hidden()
+    server.unreachable = True
+    static_page.evaluate("() => window.__setHidden(false)")
+
+    expect(static_page.locator("#therapy-unreachable")).to_be_visible()
+    expect(static_page.locator("#talk")).to_be_hidden()
+    server.unreachable = False
+    static_page.click("#therapy-retry")
+    expect(static_page.locator("#talk")).to_be_visible()
+
+
+def test_only_a_tap_or_a_key_counts_as_use_and_each_tab_says_which_it_is(
+    static_page: Page,
+) -> None:
+    server = FakeServer(pin_set=True)
+    static_page.clock.install()
+    _open(static_page, server)
+
+    static_page.clock.run_for(61_000)
+    _until(static_page, lambda: len(server.reports) >= 1)
+    heartbeat = server.reports[0]
+    assert heartbeat["visible"] is True
+    assert heartbeat["active"] is False
+    tab = heartbeat["tab"]
+    assert isinstance(tab, str)
+    assert len(tab) >= 16
+
+    static_page.click("#talk")
+    _until(static_page, lambda: len(server.reports) >= 2)
+    assert server.reports[1] == {"visible": True, "tab": tab, "active": True}
+
+    other = static_page.context.new_page()
+    _open(other, server)
+    other.evaluate("() => window.__setHidden(true)")
+    _until(static_page, lambda: len(server.reports) >= 3)
+    assert server.reports[2]["tab"] not in ("", tab)
+
+
+# The app's own data buttons, as `app.js` wires them: a click does the work.
+_DATA_PAGE = (
+    '<!doctype html><title>app</title><main id="app">'
+    '<button id="data-export">Export</button><button id="data-delete">Delete</button>'
+    "</main><script>window.__clicked = [];"
+    'for (const id of ["data-export", "data-delete"]) document.getElementById(id)'
+    ".addEventListener('click', () => window.__clicked.push(id));"
+    "window.__load = () => fetch('/api/sessions');"
+    '</script><script src="/ui/account-gate.js"></script>'
+)
+
+
+def _clicked(page: Page) -> list[str]:
+    return page.evaluate("() => window.__clicked")
+
+
+def test_my_data_after_a_recent_unlock_goes_straight_through(
+    static_page: Page,
+) -> None:
+    _open(static_page, FakeServer(pin_set=True), _DATA_PAGE)
+
+    static_page.click("#data-export")
+
+    _until(static_page, lambda: _clicked(static_page) == ["data-export"])
+    expect(static_page.locator("#therapy-confirm")).to_have_count(0)
+
+
+def test_my_data_without_a_recent_unlock_asks_for_the_pin_first(
+    static_page: Page,
+) -> None:
+    server = FakeServer(pin_set=True, recently_unlocked=False)
+    server.pin_answers = [(200, {"unlocked": True})]
+    _open(static_page, server, _DATA_PAGE)
+
+    static_page.click("#data-delete")
+
+    confirm = static_page.locator("#therapy-confirm")
+    expect(confirm).to_be_visible()
+    assert _clicked(static_page) == []
+    static_page.fill("#therapy-confirm input", "2468")
+    static_page.press("#therapy-confirm input", "Enter")
+    expect(confirm).to_have_count(0)
+    _until(static_page, lambda: _clicked(static_page) == ["data-delete"])
+
+
+def test_my_data_without_a_lock_asks_for_a_fresh_sign_in(static_page: Page) -> None:
+    _open(static_page, FakeServer(recently_unlocked=False), _DATA_PAGE)
+    static_page.click("#therapy-lock-offer-later")
+
+    static_page.click("#data-export")
+
+    confirm = static_page.locator("#therapy-confirm")
+    expect(confirm).to_be_visible()
+    expect(confirm.locator("input")).to_have_count(0)
+    expect(confirm.locator("a[href^='/signin.html?return_to=']")).to_have_count(1)
+    static_page.click("#therapy-confirm-cancel")
+    expect(confirm).to_have_count(0)
+    assert _clicked(static_page) == []
+
+
+def test_a_signed_out_answer_to_the_app_leads_to_sign_in(static_page: Page) -> None:
+    static_page.route(
+        "**/api/sessions",
+        lambda route: route.fulfill(
+            status=401, content_type="application/json", body='{"detail":"signed_out"}'
+        ),
+    )
+    _open(static_page, FakeServer(pin_set=True), _DATA_PAGE)
+
+    static_page.evaluate("() => window.__load()")
+
+    static_page.wait_for_url("**/signin.html?**")

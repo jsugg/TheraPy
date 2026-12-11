@@ -8,33 +8,85 @@ import logging
 import os
 import shutil
 import sqlite3
+import time
+import wave
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import partial
+from io import BytesIO
+from os import environ
 from pathlib import Path
 from typing import Final, Literal, cast
 from uuid import uuid4
 
+from therapy.control_format import check_compatibility
+from therapy.database import (
+    LEGACY_DATABASE_NAME,
+    open_database_path,
+    owner_key_directory,
+)
 from therapy.dialogue.outreach import ProactivityService
+from therapy.dialogue.styles import (
+    CONVERSATION_STYLES,
+    ConversationStyle,
+    resolve_conversation_style,
+)
 from therapy.knowledge.research import ResearchKB
 from therapy.knowledge.schema import SCHEMA_VERSION, migrate_database
 from therapy.knowledge.user_model import UserModel
 from therapy.memory import MemoryStore
+from therapy.memory.store import (
+    EMOTION_READING_COLUMNS,
+    EMOTION_READING_IDENTITY,
+    EMOTION_READINGS,
+    EMOTION_READINGS_SCHEMA,
+    EMOTION_REDACTION_TRIGGER,
+    PENDING_SER_DELETES,
+    emotion_parent_words,
+    emotion_readings_exist,
+)
+from therapy.perception.ser_switch import emotion_enabled
 from therapy.server.data_marker import (
     EXPORTS_DIR,
     DataVolumeRefused,
     confined_data_path,
     confined_sqlite_path,
-    data_marker_required,
     live_storage_paths,
 )
 
 EXPORT_FORMAT: Final = "therapy-owner-data"
-EXPORT_VERSION: Final = 1
+EXPORT_VERSION: Final = 2
+#: An archive that carries emotion readings; older builds refuse it rather than drop them.
+READINGS_EXPORT_VERSION: Final = 3
+#: The account an archive of the owner's data names; members' name their account id.
+OWNER_ARCHIVE: Final = "owner"
 MAX_RESTORE_BYTES: Final = 512 * 1024 * 1024
+_ERASE_CHECKPOINT_TRIES: Final = 5
+_ERASE_CHECKPOINT_WAIT_MS: Final = 1000
 
-TABLES: Final[tuple[str, ...]] = (
+
+class DataPartialErase(RuntimeError):
+    """The rows are gone but erased bytes may still be in the database's WAL."""
+
+
+class DataPartialRestore(RuntimeError):
+    """The replacement is active and old bytes may still be in the WAL."""
+
+    def __init__(self, restored: dict[str, int | str], token: str) -> None:
+        super().__init__("the restore activated but the WAL checkpoint did not finish")
+        self.restored = restored
+        self.token = token
+
+
+class DataOperationSuperseded(RuntimeError):
+    """A later restore or erase replaced the operation a retry names."""
+
+
+_PENDING_RESTORE: Final = "pending_restore_checkpoint"
+
+
+_V1_TABLES: Final[tuple[str, ...]] = (
     "sessions",
     "turns",
     "nodes",
@@ -59,6 +111,24 @@ TABLES: Final[tuple[str, ...]] = (
     "research_blocks",
     "research_index",
 )
+_OUTBOX_ARCHIVE_TABLES: Final = (*_V1_TABLES, "answer_display_outbox")
+_INTAKE_ARCHIVE_TABLES: Final = (
+    *_OUTBOX_ARCHIVE_TABLES, "voice_intake", "voice_reply_publication",
+)
+TABLES: Final = (*_INTAKE_ARCHIVE_TABLES, "session_deletions")
+
+#: Derived columns and fences, rather than records of the owner's data: never
+#: exported, so an older build still takes a newer snapshot, and refused on
+#: restore, except for the discarded format-v1 membership field below. A default lease is
+#: safe there: restore runs frozen with no live or finalizing session (LD13,
+#: LD19), so no finalizer holds a lease read from a replaced row, and the next
+#: commit mints one past it (`lease_clock` is not owner data and survives).
+_INTERNAL_COLUMNS: Final[Mapping[str, frozenset[str]]] = {
+    "answer_display_outbox": frozenset({"token", "publisher_owner", "publisher_expires"}),
+    "voice_intake": frozenset({"claim_token", "claim_expires_at", "recovery_fenced_headless_token"}),
+    "sessions": frozenset({"lease_g", "resume_eligible"}),
+    "turns": frozenset({"reconnect_attempt_token", "reconnect_attempt_expires"}),
+}
 _PRIVATE_FILES: Final = {"tombstone.key", "vapid-private.pem"}
 _PRIVATE_PREFIXES: Final = ("audio/", "research/sources/")
 
@@ -71,18 +141,12 @@ RESTORE_STAGES: Final = frozenset(
     {
         "validate",
         "stage_files",
-        "backup_database",
-        "backup_files",
         "database_clear",
-        "replace_files",
+        "activate",
         "refresh_keys",
-        "rollback_database",
-        "rollback_files",
-        "rollback_refresh_keys",
-        "cleanup_database_backup",
-        "cleanup_files_backup",
+        "wal_checkpoint",
         "cleanup_staged_files",
-        *(f"table_{table}" for table in TABLES),
+        *(f"table_{table}" for table in (*TABLES, EMOTION_READINGS)),
     }
 )
 DELETE_STAGES: Final = frozenset(
@@ -96,11 +160,17 @@ DELETE_STAGES: Final = frozenset(
         "vacuum",
     }
 )
+#: With accounts on, an erase also purges the account's journal rows.
+ACCOUNT_DELETE_STAGES: Final = DELETE_STAGES | {"journal"}
 SOVEREIGNTY_STAGES: Final[dict[SovereigntyOperation, frozenset[str]]] = {
     "export": EXPORT_STAGES,
     "restore": RESTORE_STAGES,
-    "delete": DELETE_STAGES,
+    "delete": ACCOUNT_DELETE_STAGES,
 }
+
+
+class RestoreCommittedError(RuntimeError):
+    """The archive committed, but postcommit work failed."""
 
 
 class _SnapshotRejection(ValueError):
@@ -194,12 +264,210 @@ def _allowed_file(relative: str) -> bool:
     return relative in _PRIVATE_FILES or relative.startswith(_PRIVATE_PREFIXES)
 
 
+def _media_references(
+    tables: Mapping[str, list[dict[str, object]]],
+) -> Generator[tuple[str, dict[str, object]], None, None]:
+    for table, column, prefix in (
+        ("turns", "audio_path", "audio/"),
+        ("research_documents", "artifact_path", "research/sources/"),
+    ):
+        for row in tables[table]:
+            relative = row.get(column)
+            if relative is None:
+                continue
+            if (
+                not isinstance(relative, str)
+                or not relative.startswith(prefix)
+                or ".." in Path(relative).parts
+                or (
+                    column == "audio_path"
+                    and (
+                        len(Path(relative).parts) < 3
+                        or Path(relative).parts[1] != row.get("session_id")
+                    )
+                )
+            ):
+                raise _SnapshotRejection("file", "snapshot contains an invalid media reference")
+            yield relative, row
+
+
+def _validate_owner_keys(payloads: Mapping[str, bytes]) -> None:
+    tombstone = payloads.get("tombstone.key")
+    if tombstone is not None and len(tombstone) != 32:
+        raise _SnapshotRejection("file", "snapshot contains an invalid tombstone key")
+    vapid = payloads.get("vapid-private.pem")
+    if vapid is not None:
+        from cryptography.exceptions import UnsupportedAlgorithm
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        try:
+            private = serialization.load_pem_private_key(vapid, password=None)
+        except (TypeError, UnsupportedAlgorithm, ValueError) as exc:
+            raise _SnapshotRejection("file", "snapshot contains an invalid VAPID key") from exc
+        if not isinstance(private, ec.EllipticCurvePrivateKey) or not isinstance(private.curve, ec.SECP256R1):
+            raise _SnapshotRejection("file", "snapshot contains an invalid VAPID key")
+
+
+def _validate_wav(payload: bytes) -> None:
+    try:
+        with wave.open(BytesIO(payload), "rb") as audio:
+            frame_bytes = audio.getsampwidth() * audio.getnchannels()
+            remaining = audio.getnframes()
+            while remaining:
+                count = min(remaining, 65_536)
+                if len(audio.readframes(count)) != count * frame_bytes:
+                    raise wave.Error("truncated audio frames")
+                remaining -= count
+    except (EOFError, wave.Error) as exc:
+        raise _SnapshotRejection("file", "snapshot contains an invalid WAV") from exc
+
+
+def _write_restore_file(destination: Path, payload: bytes, staged: list[Path]) -> None:
+    confined_data_path(destination)
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    staged.append(destination)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 def _sqlite_row(row: sqlite3.Row) -> dict[str, object]:
     """Convert one SQLite row after validating its runtime key contract."""
     raw = cast(dict[object, object], dict(row))
     if not all(isinstance(key, str) for key in raw):
         raise TypeError("SQLite row contains a non-string column name")
     return cast(dict[str, object], raw)
+
+
+def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
+    return connection.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone() is not None
+
+
+def _is_json_object(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        return isinstance(json.loads(value), dict)
+    except ValueError:
+        return False
+
+
+def _validate_emotion_parents(
+    turns: list[dict[str, object]], readings: list[dict[str, object]],
+) -> None:
+    parents: set[int] = set()
+    seen: set[int] = set()
+    for turn in turns:
+        turn_id, text = turn.get("id"), turn.get("text")
+        if type(turn_id) is not int:
+            continue
+        if turn_id in seen:
+            raise _SnapshotRejection("table", "snapshot has duplicate message identities")
+        seen.add(turn_id)
+        if turn.get("role") == "user" and emotion_parent_words(text):
+            parents.add(turn_id)
+    for reading in readings:
+        turn_id = reading.get("turn_id")
+        if type(turn_id) is not int or turn_id not in parents:
+            raise _SnapshotRejection(
+                "table", "snapshot contains an emotion reading without its user message"
+            )
+        raw = reading.get("record")
+        if not isinstance(raw, str) or not _is_json_object(raw):
+            raise _SnapshotRejection(
+                "table", "snapshot contains an emotion reading that is not a record"
+            )
+        record = cast(dict[str, object], json.loads(raw))
+        if (
+            reading.keys() != set(EMOTION_READING_COLUMNS)
+            or type(reading["max_threads"]) is not int
+            or reading["max_threads"] < 1
+            or any(
+                not isinstance(reading[name], str) or not reading[name]
+                or reading[name] != record.get(name)
+                for name in EMOTION_READING_IDENTITY
+            )
+        ):
+            raise _SnapshotRejection("table", "snapshot contains an invalid emotion reading")
+
+
+def _insert_emotion_readings(
+    connection: sqlite3.Connection, readings: list[dict[str, object]]
+) -> None:
+    with _sovereignty_stage("restore", f"table_{EMOTION_READINGS}"):
+        for statement in EMOTION_READINGS_SCHEMA.split(";"):
+            if statement.strip():
+                connection.execute(statement)
+        connection.execute(EMOTION_REDACTION_TRIGGER)
+        try:
+            for row in readings:
+                names = tuple(row)
+                connection.execute(
+                    f"INSERT INTO {EMOTION_READINGS} ({','.join(names)})"
+                    f" VALUES ({','.join('?' for _ in names)})",
+                    tuple(row[name] for name in names),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise _SnapshotRejection(
+                "table", "snapshot emotion reading rows violate database constraints"
+            ) from exc
+
+
+def _normalize_v1_reconnect_history(turns: list[dict[str, object]]) -> None:
+    """Reconstruct compatibility settlements only for archives predating the flag."""
+    flag = "reconnect_history_settled"
+    marked = [row for row in turns if flag in row]
+    if marked:
+        if len(marked) != len(turns) or any(
+            type(row[flag]) is not int or row[flag] not in (0, 1) for row in marked
+        ):
+            raise _SnapshotRejection("table", "snapshot has invalid reconnect settlement flags")
+        return
+
+    last_reply: dict[str, int] = {}
+    answered: set[int] = set()
+    for row in turns:
+        if row.get("role") != "assistant":
+            continue
+        session, turn_id = row.get("session_id"), row.get("id")
+        if isinstance(session, str) and type(turn_id) is int:
+            previous = last_reply.get(session)
+            if previous is None or turn_id > previous:
+                last_reply[session] = turn_id
+        answer_target = row.get("answers_turn_id")
+        if type(answer_target) is int:
+            answered.add(answer_target)
+
+    for row in turns:
+        session, turn_id = row.get("session_id"), row.get("id")
+        if (
+            row.get("role") == "user"
+            and isinstance(session, str)
+            and type(turn_id) is int
+            and session in last_reply
+            and turn_id < last_reply[session]
+            and turn_id not in answered
+            and row.get("covered_by_reply") is None
+            and row.get("reconnect_failure_turn") is None
+        ):
+            row[flag] = 1
+
+
+def _archived_conversation_style(
+    snapshot: Mapping[str, object],
+) -> ConversationStyle | None:
+    """The archive's style, or None for anything absent or malformed: an
+    unreadable preference must never cost the owner the rest of the archive."""
+    preferences = snapshot.get("preferences")
+    if not isinstance(preferences, dict):
+        return None
+    value = cast(dict[object, object], preferences).get("conversation_style")
+    return resolve_conversation_style(value) if value in CONVERSATION_STYLES else None
 
 
 class DataSovereignty:
@@ -217,8 +485,9 @@ class DataSovereignty:
         self.data_dir = Path(
             data_dir or os.getenv("THERAPY_DATA_DIR", str(Path("./data")))
         )
+        check_compatibility(self.data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.db_path = self.data_dir / "therapy.db"
+        self.db_path = open_database_path(self.data_dir)
         migrate_database(self.db_path)
         self.store = store or MemoryStore(self.data_dir)
         self.model = model or UserModel(self.data_dir)
@@ -242,24 +511,81 @@ class DataSovereignty:
         """Return complete inspectable personal rows and owner-owned source/audio files."""
         with _sovereignty_stage("export", "tables"):
             with self._connect() as connection:
+                connection.execute("BEGIN")
                 tables = {
                     table: [
                         {
                             key: _encode(value)
                             for key, value in _sqlite_row(row).items()
+                            if key not in _INTERNAL_COLUMNS.get(table, frozenset())
                         }
                         for row in connection.execute(f"SELECT * FROM {table}")
                     ]
                     for table in TABLES
                 }
+                readings = (
+                    [
+                        _sqlite_row(row)
+                        for row in connection.execute(
+                            f"SELECT * FROM {EMOTION_READINGS} ORDER BY id"
+                        )
+                    ]
+                    if emotion_readings_exist(connection)
+                    else []
+                )
+                # The readings version only when there are readings, so an
+                # archive without any opens in a TheraPy that has never had them.
+                if readings:
+                    tables[EMOTION_READINGS] = readings
+                style = (
+                    connection.execute(
+                        "SELECT value FROM account_preferences "
+                        "WHERE key = 'conversation_style'"
+                    ).fetchone()
+                    if _table_exists(connection, "account_preferences")
+                    else None
+                )
+                key_root = owner_key_directory(self.data_dir, connection)
+                files = self._export_files(tables, key_root)
+        snapshot: dict[str, object] = {
+            "format": EXPORT_FORMAT,
+            "version": READINGS_EXPORT_VERSION if EMOTION_READINGS in tables else EXPORT_VERSION,
+            "knowledge_schema_version": SCHEMA_VERSION,
+            "exported_at": _utc_now(),
+            "tables": tables,
+            "files": files,
+        }
+        # Only once chosen, so an account that never picked one exports as before.
+        if style is not None:
+            snapshot["preferences"] = {
+                "conversation_style": resolve_conversation_style(style["value"])
+            }
+        from therapy.accounts.scope import auth_required
+
+        if auth_required():
+            snapshot["account"] = self._archive_account()
+        return snapshot
+
+    def _archive_account(self) -> str:
+        from therapy.accounts.catalog import root_account
+
+        return root_account(self.data_dir) or OWNER_ARCHIVE
+
+    def _export_files(
+        self, tables: Mapping[str, list[dict[str, object]]], key_root: Path
+    ) -> list[dict[str, object]]:
         files: list[dict[str, object]] = []
         with _sovereignty_stage("export", "files"):
-            for path in sorted(self.data_dir.rglob("*")):
-                if not path.is_file() or path.is_symlink():
+            paths = {
+                relative: self.data_dir / relative
+                for relative, _ in _media_references(tables)
+            }
+            paths.update({name: key_root / name for name in _PRIVATE_FILES})
+            for relative, path in sorted(paths.items()):
+                if relative in _PRIVATE_FILES and not path.exists():
                     continue
-                relative = path.relative_to(self.data_dir).as_posix()
-                if not _allowed_file(relative):
-                    continue
+                if path.resolve() != self.data_dir.resolve() / path.relative_to(self.data_dir):
+                    raise _SnapshotRejection("file", "owner media resolves through a symbolic link")
                 payload = confined_data_path(path).read_bytes()
                 files.append(
                     {
@@ -268,14 +594,7 @@ class DataSovereignty:
                         "content_base64": base64.b64encode(payload).decode("ascii"),
                     }
                 )
-        return {
-            "format": EXPORT_FORMAT,
-            "version": EXPORT_VERSION,
-            "knowledge_schema_version": SCHEMA_VERSION,
-            "exported_at": _utc_now(),
-            "tables": tables,
-            "files": files,
-        }
+        return files
 
     def export_json(self) -> bytes:
         """Encode a deterministic UTF-8 owner snapshot."""
@@ -289,14 +608,36 @@ class DataSovereignty:
 
     def _validate_snapshot(
         self, snapshot: Mapping[str, object]
-    ) -> tuple[dict[str, list[dict[str, object]]], list[tuple[str, bytes]]]:
+    ) -> tuple[
+        dict[str, list[dict[str, object]]],
+        dict[str, bytes],
+        list[tuple[str, dict[str, object]]],
+        ConversationStyle | None,
+    ]:
+        from therapy.accounts.scope import auth_required
+
         with _sovereignty_stage("restore", "validate"):
+            # With accounts off the stamp is ignored. With accounts on, an
+            # archive made before accounts names none and is the owner's.
+            if (
+                auth_required()
+                and snapshot.get("account", OWNER_ARCHIVE) != self._archive_account()
+            ):
+                raise _SnapshotRejection(
+                    "format", "This archive belongs to another account; nothing was restored."
+                )
+            version = snapshot.get("version")
             if (
                 snapshot.get("format") != EXPORT_FORMAT
-                or snapshot.get("version") != EXPORT_VERSION
+                or type(version) is not int
+                or version not in (1, EXPORT_VERSION, READINGS_EXPORT_VERSION)
             ):
                 raise _SnapshotRejection(
                     "format", "unsupported TheraPy export format/version"
+                )
+            if version == READINGS_EXPORT_VERSION and not emotion_enabled(environ):
+                raise _SnapshotRejection(
+                    "format", "enable speech emotion recognition to restore this archive"
                 )
             if snapshot.get("knowledge_schema_version") != SCHEMA_VERSION:
                 raise _SnapshotRejection(
@@ -308,7 +649,17 @@ class DataSovereignty:
                     "table", "snapshot does not contain the complete table set"
                 )
             raw_table_mapping = cast(dict[object, object], raw_tables)
-            if set(raw_table_mapping) != set(TABLES):
+            archived_names = set(raw_table_mapping)
+            archive_tables = (
+                (set(_V1_TABLES),) if version == 1
+                else (
+                    {*_INTAKE_ARCHIVE_TABLES, EMOTION_READINGS}, {*TABLES, EMOTION_READINGS},
+                ) if version == READINGS_EXPORT_VERSION
+                else (
+                    set(_OUTBOX_ARCHIVE_TABLES), set(_INTAKE_ARCHIVE_TABLES), set(TABLES),
+                )
+            )
+            if archived_names not in archive_tables:
                 raise _SnapshotRejection(
                     "table", "snapshot does not contain the complete table set"
                 )
@@ -319,11 +670,14 @@ class DataSovereignty:
                         str(_sqlite_row(row)["name"])
                         for row in connection.execute(f"PRAGMA table_info({table})")
                     }
+                    - _INTERNAL_COLUMNS.get(table, frozenset())
                     for table in TABLES
                 }
+            columns[EMOTION_READINGS] = set(EMOTION_READING_COLUMNS)
+            archived = (*TABLES, EMOTION_READINGS) if EMOTION_READINGS in archived_names else TABLES
             tables: dict[str, list[dict[str, object]]] = {}
-            for table in TABLES:
-                raw_rows = table_mapping[table]
+            for table in archived:
+                raw_rows = table_mapping.get(table, [])
                 if not isinstance(raw_rows, list):
                     raise _SnapshotRejection(
                         "table", f"snapshot table {table} must be a list"
@@ -335,6 +689,14 @@ class DataSovereignty:
                             "table", f"snapshot table {table} has invalid columns"
                         )
                     raw_row_mapping = cast(dict[object, object], raw_row)
+                    if table == "sessions":
+                        membership = raw_row_mapping.get("resume_eligible")
+                        if type(membership) is int and membership in (0, 1):
+                            # A v1 exporter on an upgraded DB can include this; restore rederives it.
+                            raw_row_mapping = {
+                                key: value for key, value in raw_row_mapping.items()
+                                if key != "resume_eligible"
+                            }
                     if not all(
                         isinstance(key, str) and key in columns[table]
                         for key in raw_row_mapping
@@ -345,22 +707,30 @@ class DataSovereignty:
                     row_mapping = cast(dict[str, object], raw_row_mapping)
                     try:
                         rows.append(
-                            {
-                                key: _decode(value)
-                                for key, value in row_mapping.items()
-                            }
+                            {key: _decode(value) for key, value in row_mapping.items()}
                         )
                     except ValueError as exc:
                         raise _SnapshotRejection(
                             "table", "snapshot table contains an invalid value"
                         ) from exc
                 tables[table] = rows
+            fenced = {row.get("id") for row in tables["session_deletions"]}
+            if any(row.get("id") in fenced for row in tables["sessions"]):
+                raise _SnapshotRejection(
+                    "table", "snapshot keeps a conversation it says was deleted"
+                )
+            if EMOTION_READINGS in tables:
+                _validate_emotion_parents(tables["turns"], tables[EMOTION_READINGS])
+            _normalize_v1_reconnect_history(tables["turns"])
+            for intake in tables["voice_intake"]:
+                if intake.get("state") == "transcribing":
+                    intake["state"] = "pending_transcription"
+                    intake["recovery_phase"] = "placement"
             raw_files = snapshot.get("files")
             if not isinstance(raw_files, list):
                 raise _SnapshotRejection("file", "snapshot files must be a list")
-            files: list[tuple[str, bytes]] = []
+            files: dict[str, bytes] = {}
             total = 0
-            seen: set[str] = set()
             for item in cast(list[object], raw_files):
                 if not isinstance(item, dict):
                     raise _SnapshotRejection(
@@ -376,7 +746,7 @@ class DataSovereignty:
                 encoded = file_item.get("content_base64")
                 if (
                     not isinstance(relative, str)
-                    or relative in seen
+                    or relative in files
                     or not _allowed_file(relative)
                     or Path(relative).is_absolute()
                     or ".." in Path(relative).parts
@@ -400,197 +770,262 @@ class DataSovereignty:
                     raise _SnapshotRejection(
                         "file", "snapshot files exceed restore size limit"
                     )
-                seen.add(relative)
-                files.append((relative, payload))
-            return tables, files
-
-    def restore_snapshot(self, snapshot: Mapping[str, object]) -> dict[str, int]:
-        """Validate fully, then replace personal rows/files with rollback backups."""
-        return self.prepare_restore(snapshot)()
+                files[relative] = payload
+            references = list(_media_references(tables))
+            if any(relative not in files for relative, _ in references):
+                raise _SnapshotRejection("file", "snapshot omits referenced media")
+            _validate_owner_keys(files)
+            for relative in {
+                path for path, _ in references if path.startswith("audio/")
+            }:
+                _validate_wav(files[relative])
+            return tables, files, references, _archived_conversation_style(snapshot)
 
     def prepare_restore(
         self, snapshot: Mapping[str, object]
-    ) -> Callable[[], dict[str, int]]:
-        """Validate a snapshot and bind its parsed data to the apply operation."""
-        tables, files = self._validate_snapshot(snapshot)
-        return partial(self._apply_restore, tables, files)
+    ) -> Callable[[], dict[str, int | str]]:
+        """Validate an archive and return the operation that applies it."""
+        tables, files, references, conversation_style = self._validate_snapshot(snapshot)
+        return partial(
+            self._apply_restore,
+            tables,
+            files,
+            references,
+            legacy=snapshot["version"] == 1,
+            conversation_style=conversation_style,
+        )
+
+    def restore_snapshot(self, snapshot: Mapping[str, object]) -> dict[str, int | str]:
+        """Validate the snapshot, then stage and activate its data."""
+        return self.prepare_restore(snapshot)()
 
     def _apply_restore(
         self,
         tables: dict[str, list[dict[str, object]]],
-        files: list[tuple[str, bytes]],
-    ) -> dict[str, int]:
+        files: dict[str, bytes],
+        references: list[tuple[str, dict[str, object]]],
+        *,
+        legacy: bool,
+        conversation_style: ConversationStyle | None = None,
+    ) -> dict[str, int | str]:
         self._check_restore_private_paths()
-        for relative, _ in files:
-            confined_data_path(self.data_dir / relative)
         token = uuid4().hex
-        database_backup = self.data_dir / f".pre-restore-{token}.db"
-        files_backup = self.data_dir / f".pre-restore-{token}-files"
-        staged = self.data_dir / f".restore-{token}"
-        database_backup_ready = False
-        files_backup_ready = False
-        primary_error: Exception | None = None
+        staged: list[Path] = []
+        staging_root = self.data_dir / ".owner-keys" / token
+        activation_started = False
+        committed = False
+        primary_error: BaseException | None = None
         try:
             with _sovereignty_stage("restore", "stage_files"):
-                confined_data_path(staged).mkdir(mode=0o700)
-                for relative, payload in files:
-                    destination = confined_data_path(staged / relative)
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    descriptor = os.open(
-                        confined_data_path(destination),
-                        os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                self._stage_restore_files(files, references, staging_root, staged)
+            with self._connect() as connection, connection:
+                connection.execute("PRAGMA synchronous=FULL")
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute("PRAGMA defer_foreign_keys=ON")
+                with _sovereignty_stage("restore", "database_clear"):
+                    had_reading_table = emotion_readings_exist(connection)
+                    if had_reading_table:
+                        connection.execute("PRAGMA secure_delete=ON")
+                        connection.execute(f"DELETE FROM {EMOTION_READINGS}")
+                    for table in reversed(TABLES):
+                        connection.execute(f"DELETE FROM {table}")
+                self._insert_snapshot_rows(connection, tables)
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS owner_restore_generation "
+                    "(id INTEGER PRIMARY KEY CHECK(id = 1), token TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "INSERT INTO owner_restore_generation (id, token) VALUES (1, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET token = excluded.token",
+                    (token,),
+                )
+                # On this connection, never through MemoryStore: a staged
+                # database may not have the table, and the restore is one commit.
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS account_preferences "
+                    "(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                )
+                connection.execute("DELETE FROM account_preferences")
+                if conversation_style is not None:
+                    connection.execute(
+                        "INSERT INTO account_preferences (key, value, updated_at) "
+                        "VALUES ('conversation_style', ?, ?)",
+                        (conversation_style, _utc_now()),
                     )
-                    with os.fdopen(descriptor, "wb") as handle:
-                        handle.write(payload)
-            with _sovereignty_stage("restore", "backup_database"):
-                with (
-                    self._connect() as source,
-                    sqlite3.connect(confined_sqlite_path(database_backup)) as target,
-                ):
-                    source.backup(target)
-                database_backup_ready = True
-            with _sovereignty_stage("restore", "backup_files"):
-                confined_data_path(files_backup).mkdir(mode=0o700)
-                self._backup_private_files(files_backup)
-                files_backup_ready = True
-            with self._connect() as connection:
-                with connection:
-                    with _sovereignty_stage("restore", "database_clear"):
-                        for table in reversed(TABLES):
-                            connection.execute(f"DELETE FROM {table}")
-                    for table in TABLES:
-                        with _sovereignty_stage("restore", f"table_{table}"):
-                            try:
-                                for row in tables[table]:
-                                    if not row:
-                                        continue
-                                    names = tuple(row)
-                                    placeholders = ",".join("?" for _ in names)
-                                    connection.execute(
-                                        f"INSERT INTO {table} ({','.join(names)}) "
-                                        f"VALUES ({placeholders})",
-                                        tuple(row[name] for name in names),
-                                    )
-                            except sqlite3.IntegrityError as exc:
-                                raise _SnapshotRejection(
-                                    "table",
-                                    "snapshot table rows violate database constraints",
-                                ) from exc
-            with _sovereignty_stage("restore", "replace_files"):
-                self._check_restore_private_paths()
-                self._remove_private_files()
-                for path in confined_data_path(staged).rglob("*"):
-                    if not path.is_file():
-                        continue
-                    destination = self.data_dir / path.relative_to(confined_data_path(staged))
-                    confined_data_path(destination).parent.mkdir(parents=True, exist_ok=True)
-                    confined_data_path(path).replace(confined_data_path(destination))
+                needs_checkpoint = had_reading_table or EMOTION_READINGS in tables
+                if _table_exists(connection, PENDING_SER_DELETES):
+                    connection.execute(f"DELETE FROM {PENDING_SER_DELETES}")
+                if _table_exists(connection, _PENDING_RESTORE):
+                    connection.execute(f"DELETE FROM {_PENDING_RESTORE}")
+                if needs_checkpoint:
+                    connection.execute(
+                        f"CREATE TABLE IF NOT EXISTS {_PENDING_RESTORE} "
+                        "(id INTEGER PRIMARY KEY CHECK(id = 1), token TEXT NOT NULL, result TEXT)"
+                    )
+                    connection.execute(
+                        f"INSERT INTO {_PENDING_RESTORE} (id, token) VALUES (1, ?)", (token,)
+                    )
+                with _sovereignty_stage("restore", "activate"):
+                    # If SQLite reports an I/O error during commit, leave the
+                    # staged files available for either recovery outcome.
+                    activation_started = True
+                    connection.commit()
+                    committed = True
             with _sovereignty_stage("restore", "refresh_keys"):
                 self._refresh_keys()
-            return {
+            restored: dict[str, int | str] = {
                 "rows_restored": sum(len(rows) for rows in tables.values()),
-                "files_restored": len(files),
+                "files_restored": len(staged),
             }
-        except Exception as exc:
+            if legacy:
+                restored["archive_notice"] = "Version 1 archives omit accepted recordings and their bindings."
+            if needs_checkpoint:
+                with self._connect() as connection, connection:
+                    connection.execute(
+                        f"UPDATE {_PENDING_RESTORE} SET result = ? WHERE token = ?",
+                        (json.dumps(restored), token),
+                    )
+                with _sovereignty_stage("restore", "wal_checkpoint"):
+                    self._finish_restore_checkpoint(token, restored)
+            return restored
+        except BaseException as exc:
             primary_error = exc
-            from therapy.observability.logging import emit_event
-            from therapy.observability.telemetry import record_metric
+            if committed and not isinstance(exc, DataPartialRestore):
+                raise RestoreCommittedError("The archive committed before postcommit work failed") from exc
+            if not activation_started:
+                from therapy.observability.telemetry import record_metric
 
-            record_metric(
-                "therapy_sovereignty_rollbacks_total",
-                1,
-                {"outcome": "attempted"},
-            )
-            rollback_errors: list[Exception] = []
-            if database_backup_ready:
-                try:
-                    with _sovereignty_stage("restore", "rollback_database"):
-                        with (
-                            sqlite3.connect(confined_sqlite_path(database_backup)) as source,
-                            self._connect() as target,
-                        ):
-                            source.backup(target)
-                except Exception as rollback_error:
-                    rollback_errors.append(rollback_error)
-            if files_backup_ready:
-                try:
-                    with _sovereignty_stage("restore", "rollback_files"):
-                        self._check_restore_private_paths()
-                        self._remove_private_files()
-                        self._restore_private_files(files_backup)
-                except Exception as rollback_error:
-                    rollback_errors.append(rollback_error)
-            try:
-                with _sovereignty_stage("restore", "rollback_refresh_keys"):
-                    self._refresh_keys()
-            except Exception as rollback_error:
-                rollback_errors.append(rollback_error)
-            if rollback_errors:
-                record_metric(
-                    "therapy_sovereignty_rollbacks_total",
-                    1,
-                    {"outcome": "failed"},
-                )
-                emit_event(
-                    "sovereignty.restore_rollback_failed",
-                    severity=logging.CRITICAL,
-                    component="sovereignty",
-                    operation="restore",
-                    outcome="error",
-                    error_type=type(rollback_errors[0]).__name__,
-                )
-            else:
-                record_metric(
-                    "therapy_sovereignty_rollbacks_total",
-                    1,
-                    {"outcome": "succeeded"},
-                )
+                for outcome in ("attempted", "succeeded"):
+                    record_metric("therapy_sovereignty_rollbacks_total", 1, {"outcome": outcome})
             raise
         finally:
-            cleanup_error: Exception | None = None
-            cleanup_stages = (
-                ("cleanup_database_backup", database_backup, False),
-                ("cleanup_files_backup", files_backup, True),
-                ("cleanup_staged_files", staged, True),
-            )
-            for stage, path, is_directory in cleanup_stages:
+            if not activation_started:
                 try:
-                    with _sovereignty_stage("restore", stage):
-                        confined_data_path(path)
-                        if is_directory:
-                            if path.exists():
-                                shutil.rmtree(path)
-                        else:
+                    with _sovereignty_stage("restore", "cleanup_staged_files"):
+                        for path in staged:
                             path.unlink(missing_ok=True)
-                except Exception as exc:
-                    if cleanup_error is None:
-                        cleanup_error = exc
-            if cleanup_error is not None and primary_error is None:
-                raise cleanup_error
+                        if staging_root.exists():
+                            confined_data_path(staging_root)
+                            shutil.rmtree(staging_root)
+                except Exception as cleanup:
+                    if primary_error is None:
+                        raise
+                    primary_error.add_note(f"Restore staging cleanup failed: {type(cleanup).__name__}")
 
-    def _backup_private_files(self, destination: Path) -> None:
-        for path in self.data_dir.rglob("*"):
-            if not path.is_file() or path.is_symlink():
-                continue
-            relative = path.relative_to(self.data_dir).as_posix()
-            if _allowed_file(relative):
-                target = destination / relative
-                confined_data_path(target).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(confined_data_path(path), confined_data_path(target))
+    def _stage_restore_files(
+        self,
+        payloads: Mapping[str, bytes],
+        references: list[tuple[str, dict[str, object]]],
+        key_root: Path,
+        staged: list[Path],
+    ) -> None:
+        confined_data_path(key_root)
+        key_root.mkdir(mode=0o700, parents=True)
+        staged_paths: dict[str, Path] = {}
+        for relative, row in references:
+            destination = staged_paths.get(relative)
+            if destination is None:
+                root = (
+                    Path("audio") / str(row["session_id"])
+                    if relative.startswith("audio/")
+                    else Path("research/sources")
+                )
+                if root.is_absolute() or ".." in root.parts or root.parts[0] not in {"audio", "research"}:
+                    raise _SnapshotRejection("file", "snapshot contains invalid media ownership")
+                destination = self.data_dir / root / f".restore-{key_root.name}" / (
+                    uuid4().hex + Path(relative).suffix
+                )
+                if destination.resolve() != self.data_dir.resolve() / destination.relative_to(self.data_dir):
+                    raise _SnapshotRejection("file", "restore media resolves through a symbolic link")
+                _write_restore_file(destination, payloads[relative], staged)
+                staged_paths[relative] = destination
+            column = "audio_path" if relative.startswith("audio/") else "artifact_path"
+            row[column] = destination.relative_to(self.data_dir).as_posix()
+        for name in _PRIVATE_FILES:
+            payload = payloads.get(name)
+            if payload is not None:
+                _write_restore_file(key_root / name, payload, staged)
+        directories = {key_root, key_root.parent, self.data_dir}
+        for path in staged:
+            for ancestor in path.parents:
+                directories.add(ancestor)
+                if ancestor == self.data_dir:
+                    break
+        for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+            descriptor = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
 
-    def _restore_private_files(self, source: Path) -> None:
-        source = confined_data_path(source)
-        for path in source.rglob("*"):
-            if path.is_file():
-                destination = self.data_dir / path.relative_to(source)
-                confined_data_path(destination).parent.mkdir(parents=True, exist_ok=True)
-                if data_marker_required():
-                    confined_data_path(path).replace(confined_data_path(destination))
-                else:
-                    shutil.copy2(path, destination)
+    @staticmethod
+    def _insert_snapshot_rows(
+        connection: sqlite3.Connection, tables: Mapping[str, list[dict[str, object]]]
+    ) -> None:
+        for table in TABLES:
+            with _sovereignty_stage("restore", f"table_{table}"):
+                try:
+                    for row in tables[table]:
+                        if not row:
+                            continue
+                        names = tuple(row)
+                        placeholders = ",".join("?" for _ in names)
+                        connection.execute(
+                            f"INSERT INTO {table} ({','.join(names)}) VALUES ({placeholders})",
+                            tuple(row[name] for name in names),
+                        )
+                except sqlite3.IntegrityError as exc:
+                    raise _SnapshotRejection(
+                        "table", "snapshot table rows violate database constraints"
+                    ) from exc
+        if EMOTION_READINGS in tables:
+            _insert_emotion_readings(connection, tables[EMOTION_READINGS])
+        invalid_ownership = connection.execute(
+            """
+            WITH ownership(question_id, reply_id) AS (
+                SELECT answers_turn_id, id FROM turns WHERE answers_turn_id IS NOT NULL
+                UNION ALL SELECT id, covered_by_reply FROM turns WHERE covered_by_reply IS NOT NULL
+                UNION ALL SELECT id, reconnect_failure_turn FROM turns
+                    WHERE reconnect_failure_turn IS NOT NULL
+            )
+            SELECT 1
+            FROM ownership
+            JOIN turns AS question ON question.id = ownership.question_id
+            JOIN turns AS reply ON reply.id = ownership.reply_id
+            WHERE question.role != 'user' OR reply.role != 'assistant'
+               OR question.session_id != reply.session_id
+               OR question.reconnect_history_settled != 0
+            UNION ALL
+            SELECT 1 FROM ownership GROUP BY question_id HAVING COUNT(*) > 1
+            LIMIT 1
+            """
+        ).fetchone()
+        if invalid_ownership is not None:
+            raise _SnapshotRejection("table", "snapshot contains invalid answer ownership")
+        bad_outbox = connection.execute(
+            """SELECT 1 FROM answer_display_outbox AS event
+            JOIN turns AS answer ON answer.id = event.answer_id
+            WHERE answer.role != 'assistant' OR answer.session_id != event.session_id
+            LIMIT 1"""
+        ).fetchone()
+        if bad_outbox is not None:
+            raise _SnapshotRejection("table", "snapshot outbox has an invalid answer")
+        for table in ("voice_intake", "voice_reply_publication"):
+            invalid_link = connection.execute(
+                f"""
+                SELECT 1 FROM {table} AS binding
+                JOIN turns AS answer ON answer.id = binding.assistant_turn_id
+                WHERE answer.role != 'assistant' OR answer.session_id != binding.session_id
+                LIMIT 1
+                """
+            ).fetchone()
+            if invalid_link is not None:
+                raise _SnapshotRejection("table", "snapshot voice binding has an invalid answer")
+        if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise _SnapshotRejection("table", "snapshot table rows violate database constraints")
 
     def _check_restore_private_paths(self) -> None:
-        for name in ("audio", "research", *_PRIVATE_FILES):
+        for name in ("audio", "research", ".owner-keys", *_PRIVATE_FILES):
             confined_data_path(self.data_dir / name)
 
     def _remove_private_files(self) -> None:
@@ -600,28 +1035,117 @@ class DataSovereignty:
             (self.data_dir / filename).unlink(missing_ok=True)
 
     def _refresh_keys(self) -> None:
-        # Existing services may survive an API restore; refresh their keyed digest state.
         self.model.reload_tombstone_key()
+        # Drop thread-local views cached before the restore transaction.
+        self.model.invalidate_connections()
+        self.store.invalidate_connections()
 
     def _delete_private_files_and_backups(self) -> None:
         """Remove non-database private artifacts and migration backups."""
         self._remove_private_files()
-        for backup in self.data_dir.glob("therapy.db*.bak"):
+        shutil.rmtree(self.data_dir / ".owner-keys", ignore_errors=True)
+        with self._connect() as connection, connection:
+            connection.execute("DROP TABLE IF EXISTS owner_restore_generation")
+            connection.execute(f"DROP TABLE IF EXISTS {_PENDING_RESTORE}")
+        # An explicit owner erase includes the database retained for rollback.
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            (self.data_dir / f"{LEGACY_DATABASE_NAME}{suffix}").unlink(missing_ok=True)
+        for backup in self.data_dir.glob("therapy*.db*.bak"):
             backup.unlink(missing_ok=True)
 
+    def _purge_journal(self) -> None:
+        """Erase this root's account's rows from the deployment's interaction journal."""
+        from therapy.accounts.catalog import root_account
+        from therapy.observability.capture import capture_store
+        from therapy.observability.config import ObservabilityConfig
+        from therapy.observability.journal import JournalPartialErase, JournalStore
+
+        account = root_account(self.data_dir)
+        try:
+            running = capture_store()
+            if running is not None:
+                running.purge_account(account)
+                return
+            path = ObservabilityConfig.from_env().journal_path
+            if not path.exists():
+                return
+            journal = JournalStore(path)
+            try:
+                journal.purge_account(account)
+            finally:
+                journal.close()
+        except JournalPartialErase as exc:
+            raise DataPartialErase(str(exc)) from exc
+
+    def finish_session_delete(self, session_id: str, token: str) -> tuple[bool, str | None]:
+        self._checkpoint_wal()
+        return self.store.complete_session_delete(session_id, token)
+
+    def finish_restore(self, token: str) -> dict[str, int | str]:
+        """Finish only the WAL checkpoint of the restore that committed as `token`."""
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN")
+            pending = (
+                connection.execute(f"SELECT token, result FROM {_PENDING_RESTORE}").fetchone()
+                if _table_exists(connection, _PENDING_RESTORE)
+                else None
+            )
+            generation = (
+                connection.execute("SELECT token FROM owner_restore_generation").fetchone()
+                if _table_exists(connection, "owner_restore_generation")
+                else None
+            )
+        if pending is None or pending[0] != token or generation is None or generation[0] != token:
+            raise DataOperationSuperseded("a later restore or erase replaced this restore")
+        restored = cast(dict[str, int | str], json.loads(pending[1] or "{}"))
+        if not self._finish_restore_checkpoint(token, restored):
+            raise DataOperationSuperseded("a later restore or erase replaced this restore")
+        return restored
+
+    def _finish_restore_checkpoint(self, token: str, restored: dict[str, int | str]) -> bool:
+        try:
+            self._checkpoint_wal()
+        except DataPartialErase as exc:
+            raise DataPartialRestore(restored, token) from exc
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if not _table_exists(connection, _PENDING_RESTORE):
+                return False
+            return connection.execute(
+                f"DELETE FROM {_PENDING_RESTORE} WHERE token = ?", (token,)
+            ).rowcount > 0
+
     def _checkpoint_wal(self) -> None:
-        """Truncate the product database WAL after destructive erasure."""
+        """Truncate the product database WAL after destructive erasure.
+
+        A reader's open transaction keeps the checkpoint from finishing; after a
+        bounded wait the erase is partial, never reported as done.
+        """
         with self._connect() as connection:
-            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            connection.execute(f"PRAGMA busy_timeout={_ERASE_CHECKPOINT_WAIT_MS}")
+            for attempt in range(_ERASE_CHECKPOINT_TRIES):
+                try:
+                    busy, _, _ = connection.execute(
+                        "PRAGMA wal_checkpoint(TRUNCATE)"
+                    ).fetchone()
+                except sqlite3.OperationalError as exc:
+                    raise DataPartialErase("the WAL checkpoint could not run") from exc
+                if not busy:
+                    return
+                time.sleep(0.05 * (attempt + 1))
+        raise DataPartialErase("the WAL checkpoint did not finish")
 
     def _vacuum(self) -> None:
         """Rewrite the product database after destructive erasure."""
         with self._connect() as connection:
-            connection.execute("VACUUM")
+            try:
+                connection.execute("VACUUM")
+            except sqlite3.OperationalError as exc:
+                raise DataPartialErase("the database could not be rewritten") from exc
 
     def delete_all(self) -> Literal["directory", "symlink"] | None:
         """Erase owner data and report what was removed at exports/."""
-        from therapy.observability.logging import emit_event
+        from therapy.accounts.scope import auth_required
 
         exports = self.data_dir / EXPORTS_DIR
         if exports.is_dir() and not exports.is_symlink():
@@ -648,28 +1172,51 @@ class DataSovereignty:
             ("research", self.research.delete_all),
             ("model", self.model.delete_all),
             ("sessions_audio", self.store.delete_all),
+            *((("journal", self._purge_journal),) if auth_required() else ()),
             ("private_files_backups", delete_private_files_backups_and_exports),
-            ("wal_checkpoint", self._checkpoint_wal),
             ("vacuum", self._vacuum),
+            ("wal_checkpoint", self._checkpoint_wal),
         )
         succeeded = 0
+        partial: DataPartialErase | None = None
         for stage, action in stages:
             try:
                 with _sovereignty_stage("delete", stage):
                     action()
+            except DataPartialErase as exc:
+                # The rows are gone; rewrite the rest before reporting it.
+                partial = partial or exc
+                continue
             except Exception as exc:
-                if succeeded:
-                    emit_event(
-                        "sovereignty.delete_partial",
-                        severity=logging.CRITICAL,
-                        component="sovereignty",
-                        operation="delete",
-                        outcome="partial",
-                        error_type=type(exc).__name__,
-                    )
+                if succeeded or partial:
+                    _emit_delete_partial(exc)
                 raise
             succeeded += 1
+        if partial is not None:
+            _emit_delete_partial(partial)
+            raise partial
         return removed_exports
 
 
-__all__ = ["DataSovereignty", "EXPORT_FORMAT", "EXPORT_VERSION", "MAX_RESTORE_BYTES"]
+def _emit_delete_partial(exc: Exception) -> None:
+    from therapy.observability.logging import emit_event
+
+    emit_event(
+        "sovereignty.delete_partial",
+        severity=logging.CRITICAL,
+        component="sovereignty",
+        operation="delete",
+        outcome="partial",
+        error_type=type(exc).__name__,
+    )
+
+
+__all__ = [
+    "DataPartialErase",
+    "DataOperationSuperseded",
+    "DataPartialRestore",
+    "DataSovereignty",
+    "EXPORT_FORMAT",
+    "EXPORT_VERSION",
+    "MAX_RESTORE_BYTES",
+]

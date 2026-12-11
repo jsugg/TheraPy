@@ -3,8 +3,8 @@ Description=Tell the owner that TheraPy backup failed
 
 [Service]
 Type=oneshot
-User=juan
-ExecStart=/home/juan/.local/bin/jnet notify --title "TheraPy backup" --priority high "TheraPy backup, check or restore drill failed. Inspect the failed unit."
+User=OWNER_USER
+ExecStart=/home/OWNER_USER/.local/bin/jnet notify --title "TheraPy backup" --priority high "TheraPy backup, check or restore drill failed. Inspect the failed unit."
 TimeoutStartSec=45s
 NoNewPrivileges=yes
 CapabilityBoundingSet=
