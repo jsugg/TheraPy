@@ -8308,7 +8308,7 @@ def test_fresh_missing_audio_retries_canonical_text_until_audio_exists(
             5.0,
         )
         await _deliver_audio_turn(handler, transport, later_turn_id)
-        deadline = asyncio.get_running_loop().time() + 10.0
+        deadline = asyncio.get_running_loop().time() + 5.0
         saw_later_before_recovery = False
         while asyncio.get_running_loop().time() < deadline:
             intake = await asyncio.to_thread(

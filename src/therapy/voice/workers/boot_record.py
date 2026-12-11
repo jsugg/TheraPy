@@ -36,7 +36,7 @@ import fcntl
 import json
 import logging
 import os
-import select
+import selectors
 import signal
 import sys
 import tempfile
@@ -144,8 +144,9 @@ def _signal(pinned: int, signum: signal.Signals) -> None:
 
 def _ended(pinned: int) -> bool:
     """A pidfd reads ready once its process has ended, a zombie included."""
-    ready, _, _ = select.select([pinned], [], [], 0)
-    return bool(ready)
+    with selectors.DefaultSelector() as selector:
+        selector.register(pinned, selectors.EVENT_READ)
+        return bool(selector.select(timeout=0))
 
 
 def _report(worker: RecordedWorker, fate: _Fate) -> None:

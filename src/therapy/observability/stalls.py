@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import os
 import select
+import selectors
 import sys
 import threading
 import time
@@ -692,6 +693,9 @@ async def publish_loop_heartbeat(beacon: LoopBeacon, interval_s: float) -> None:
         await asyncio.sleep(interval_s)
 
 
+_STDLIB_SELECT = select.select
+
+
 class SeamStallWatcher(threading.Thread):
     """Watches the loop over a heartbeat fd and reports a stall on timeout.
 
@@ -762,53 +766,67 @@ class SeamStallWatcher(threading.Thread):
         #     post-hold step, so measuring it still reports that stall.
         stalled = False
         last_beat = self._started_at if self._started_at is not None else clock.now()
-        while True:
-            if self._stopped.is_set():
-                # Stop is requested at the loop top, not only via the wake byte:
-                # a thread starved of a CPU slice across the whole hold can be
-                # descheduled right at the loop boundary, observe `_stopped`,
-                # and return before any over-threshold silence ever reaches a
-                # report branch — a silent miss under load. Report the pending
-                # span on the first slice that can, then exit. Mirrors the tail
-                # safeguard `_StallWatcher.run` keeps over its samples.
-                elapsed = clock.now() - last_beat
-                if stalled or elapsed > self._threshold_s:
-                    self._report(elapsed)
-                return
-            readable, _, _ = select.select(
-                [self._read_fd, self.wake_r], [], [], self._timeout_s
-            )
-            now = clock.now()
-            elapsed = now - last_beat
-            if self.wake_r in readable:
-                # Stop requested: report the still-open stall now, then exit.
-                if stalled or elapsed > self._threshold_s:
-                    self._report(elapsed)
-                return
-            if self._read_fd in readable:
-                # A heartbeat closed the gap; if it had crossed the threshold
-                # this read is the recovery point — emit once, then re-stamp
-                # from this read so the next gap is measured heartbeat to
-                # heartbeat. Drain the backlog so a full select afterwards is
-                # measured from a clean pipe.
-                #
-                # The `or elapsed` arm closes a GIL-hold gap: a C call that
-                # never releases the GIL starves this thread of Python for the
-                # whole hold, so its first post-hold step often lands on a byte
-                # that was already in the pipe when the hold began (the prime
-                # byte, or a last beat written just before it). That byte would
-                # read as a fresh beat from a live loop and hide a real hold;
-                # `elapsed` still carries the full silence, so report on it.
-                if stalled or elapsed > self._threshold_s:
-                    self._report(elapsed)
-                stalled = False
-                os.read(self._read_fd, 1024)
-                last_beat = now
-                continue
-            # No heartbeat this window. Flag a stall once the actual silence,
-            # not a single timed-out select, crosses the threshold.
-            if not stalled and elapsed > self._threshold_s:
-                stalled = True
+        selector: selectors.BaseSelector | None = None
+        if select.select is _STDLIB_SELECT:
+            selector = selectors.DefaultSelector()
+            selector.register(self._read_fd, selectors.EVENT_READ)
+            selector.register(self.wake_r, selectors.EVENT_READ)
+        try:
+            while True:
+                if self._stopped.is_set():
+                    # Stop is requested at the loop top, not only via the wake byte:
+                    # a thread starved of a CPU slice across the whole hold can be
+                    # descheduled right at the loop boundary, observe `_stopped`,
+                    # and return before any over-threshold silence ever reaches a
+                    # report branch — a silent miss under load. Report the pending
+                    # span on the first slice that can, then exit. Mirrors the tail
+                    # safeguard `_StallWatcher.run` keeps over its samples.
+                    elapsed = clock.now() - last_beat
+                    if stalled or elapsed > self._threshold_s:
+                        self._report(elapsed)
+                    return
+                if selector is not None:
+                    readable = [
+                        key.fd for key, _ in selector.select(timeout=self._timeout_s)
+                    ]
+                else:
+                    readable, _, _ = select.select(
+                        [self._read_fd, self.wake_r], [], [], self._timeout_s
+                    )
+                now = clock.now()
+                elapsed = now - last_beat
+                if self.wake_r in readable:
+                    # Stop requested: report the still-open stall now, then exit.
+                    if stalled or elapsed > self._threshold_s:
+                        self._report(elapsed)
+                    return
+                if self._read_fd in readable:
+                    # A heartbeat closed the gap; if it had crossed the threshold
+                    # this read is the recovery point — emit once, then re-stamp
+                    # from this read so the next gap is measured heartbeat to
+                    # heartbeat. Drain the backlog so a full select afterwards is
+                    # measured from a clean pipe.
+                    #
+                    # The `or elapsed` arm closes a GIL-hold gap: a C call that
+                    # never releases the GIL starves this thread of Python for the
+                    # whole hold, so its first post-hold step often lands on a byte
+                    # that was already in the pipe when the hold began (the prime
+                    # byte, or a last beat written just before it). That byte would
+                    # read as a fresh beat from a live loop and hide a real hold;
+                    # `elapsed` still carries the full silence, so report on it.
+                    if stalled or elapsed > self._threshold_s:
+                        self._report(elapsed)
+                    stalled = False
+                    os.read(self._read_fd, 1024)
+                    last_beat = now
+                    continue
+                # No heartbeat this window. Flag a stall once the actual silence,
+                # not a single timed-out select, crosses the threshold.
+                if not stalled and elapsed > self._threshold_s:
+                    stalled = True
+        finally:
+            if selector is not None:
+                selector.close()
 
     def _report(self, seconds: float) -> None:
         # The sink runs inside this daemon thread; if it raises, the thread

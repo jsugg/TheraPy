@@ -1435,3 +1435,34 @@ def test_a_non_verdict_from_another_valid_label_set_is_preserved() -> None:
     record["label_set_id"] = "labels:" + "a" * 64
     reading, _ = _claimed(record)
     assert (reading.status, reading.record) == ("silent", record)
+
+def test_subprocess_send_works_above_fd_setsize(tmp_path: Path) -> None:
+    """_send must use selectors rather than select.select so fds >= 1024 work."""
+    import resource
+    import subprocess
+    from typing import cast
+
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft <= 1070:
+        pytest.skip("RLIMIT_NOFILE too low for high-fd test")
+    read_fd, raw_w = os.pipe()
+    high_w = os.dup2(raw_w, 1062)
+    os.close(raw_w)
+    os.set_blocking(high_w, False)
+    writer = os.fdopen(high_w, "wb", buffering=0)
+
+    class _FakeChild:
+        stdin = writer
+
+    analyser = _child(tmp_path, [])
+    try:
+        analyser._send(  # pyright: ignore[reportPrivateUsage]
+            cast(subprocess.Popen[bytes], _FakeChild()),
+            b"hello\n",
+            time.monotonic() + 2.0,
+        )
+        assert os.read(read_fd, 64) == b"hello\n"
+    finally:
+        writer.close()
+        os.close(read_fd)
+

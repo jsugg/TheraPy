@@ -28,6 +28,7 @@ import json
 import logging
 import math
 import os
+import resource
 import threading
 import time
 from collections.abc import Callable
@@ -439,6 +440,38 @@ def test_seam_watcher_reports_hold_when_thread_starts_after_stop(
     assert len(reported) == 1
     assert reported[0].location == "runtime._default_pipeline_runner"
     assert math.isclose(reported[0].seconds, 0.6)
+
+
+def test_seam_watcher_works_above_fd_setsize() -> None:
+    """SeamStallWatcher must not fail with ValueError when pipe fds exceed 1023."""
+    from therapy.observability.stalls import SeamStallWatcher
+
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft <= 1060:
+        pytest.skip("RLIMIT_NOFILE too low for high-fd test")
+    raw_r, write_fd = os.pipe()
+    high_r = os.dup2(raw_r, 1052)
+    os.close(raw_r)
+    reported: list[Stall] = []
+    watcher = SeamStallWatcher(
+        blame="runtime._default_pipeline_runner",
+        timeout_s=0.05,
+        threshold_s=0.15,
+        read_fd=high_r,
+        on_stall=reported.append,
+    )
+    try:
+        watcher.start()
+        time.sleep(0.25)
+        watcher.stop()
+        watcher.join(timeout=5)
+    finally:
+        watcher.close()
+        os.close(high_r)
+        os.close(write_fd)
+
+    assert len(reported) == 1
+    assert reported[0].location == "runtime._default_pipeline_runner"
 
 
 def test_the_seam_gate_reds_for_the_mutation_that_fix_prevented() -> None:

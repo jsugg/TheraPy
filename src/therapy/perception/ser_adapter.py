@@ -12,7 +12,7 @@ import json
 import math
 import os
 import queue
-import select
+import selectors
 import signal
 import subprocess
 import threading
@@ -877,20 +877,22 @@ class SubprocessAnalyser:
         assert child.stdin is not None
         fd = child.stdin.fileno()
         pending = memoryview(data)
-        while pending:
-            remaining = ends - time.monotonic()
-            if remaining <= 0:
-                self._kill()
-                raise AnalyserUnavailable("the analyser child overran its deadline")
-            if not select.select([], [fd], [], remaining)[1]:
-                continue
-            try:
-                pending = pending[os.write(fd, pending) :]
-            except BlockingIOError:
-                continue
-            except OSError as exc:
-                self._kill()
-                raise AnalyserUnavailable("the analyser child is gone") from exc
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_WRITE)
+            while pending:
+                remaining = ends - time.monotonic()
+                if remaining <= 0:
+                    self._kill()
+                    raise AnalyserUnavailable("the analyser child overran its deadline")
+                if not selector.select(timeout=remaining):
+                    continue
+                try:
+                    pending = pending[os.write(fd, pending) :]
+                except BlockingIOError:
+                    continue
+                except OSError as exc:
+                    self._kill()
+                    raise AnalyserUnavailable("the analyser child is gone") from exc
 
     def _message(self, timeout_s: float) -> dict[str, object]:
         try:

@@ -73,7 +73,7 @@ import errno
 import io
 import json
 import os
-import select
+import selectors
 import shutil
 import signal
 import subprocess
@@ -933,7 +933,9 @@ class DumperClient:
                 try:
                     written = os.write(stdin.fileno(), data)
                 except BlockingIOError:
-                    select.select([], [stdin.fileno()], [], min(remaining, _WAIT_SLICE_S))
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(stdin.fileno(), selectors.EVENT_WRITE)
+                        selector.select(timeout=min(remaining, _WAIT_SLICE_S))
                     continue
                 if written == 0:
                     return False
