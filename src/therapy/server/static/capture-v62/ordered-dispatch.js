@@ -27,7 +27,10 @@ function frame(row, phase, seq, pcm = null) {
   const message = {type: "audio_turn", phase, turn_id: row.id, rate: CAPTURE_RATE, seq};
   // The empty close of a turn whose audio went over HTTP: not a turn that came to nothing.
   if (phase === "end" && seq === 1 && row.posted) message.posted = true;
-  if (phase === "begin" && row.session) message.session_id = row.session;
+  if (phase === "begin") {
+    if (row.session) message.session_id = row.session;
+    Object.assign(message, row.onset);
+  }
   // Whether the recording is still going on as its begin goes out: a finished one does not
   // interrupt the reply the server is speaking.
   if (phase === "begin") message.live = !(row.finished || row.intent);
@@ -40,8 +43,8 @@ function frame(row, phase, seq, pcm = null) {
   return message;
 }
 
-function record({id, owner, session, ordinal, live = false}) {
-  return {id, owner, session: session ?? null, ordinal, live, intent: null,
+function record({id, owner, session, ordinal, onset, live = false}) {
+  return {id, owner, session: session ?? null, ordinal, onset, live, intent: null,
     attempts: new Map(), attempted: false, replay: false, settled: false, finished: false};
 }
 
@@ -107,13 +110,15 @@ export class OrderedDispatch {
     return true;
   }
 
-  reserve({id, owner, session, live = true}) {
+  reserve({id, owner, session, onset, live = true}) {
     if (this.#settled.has(id) || this.#rows.has(id) || this.#rows.size >= MAX_UNRESOLVED) return false;
     const ordinal = this.#joined ? ++this.#ordinal : 0;
-    this.#rows.set(id, record({id, owner, session, ordinal, live}));
+    this.#rows.set(id, record({id, owner, session, ordinal, onset, live}));
     this.pump();
     return true;
   }
+
+  captureOnset(id) { return this.#rows.get(id)?.onset; }
 
   reserveLegacy({id, owner, session}) {
     const current = this.#rows.get(id);
@@ -491,12 +496,13 @@ export class OrderedDispatch {
     this.#attempt(row, pinned);
     row.posting = true;
     this.#onState({type: "completed-end", id: row.id, session: row.session, lease: slot.lease, posted: true});
-    const {id, session, pcm} = row.intent;
+    const {id, session, pcm, persona, accountId} = row.intent;
     const abort = new AbortController();
     row.postAbort = abort;
     let posted;
     try {
-      posted = Promise.resolve(this.#post({id, session, pcm, signal: abort.signal}));
+      posted = Promise.resolve(this.#post({id, session, pcm, persona, accountId, signal: abort.signal,
+        ...(row.onset ? {onset: row.onset} : {})}));
     } catch {
       posted = Promise.resolve(false);
     }

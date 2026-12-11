@@ -87,10 +87,10 @@ class SpeechProvider(Protocol):
 
     def voice_for(self, language: str, persona: str | None = None) -> str: ...
 
-    def synthesize(self, text: str, *, voice: str, language: str) -> bytes: ...
+    def synthesize(self, text: str, *, voice: str, language: str, speed: float = 1.0) -> bytes: ...
 
     def synthesize_stream(
-        self, text: str, *, voice: str, language: str
+        self, text: str, *, voice: str, language: str, speed: float = 1.0
     ) -> AsyncGenerator[bytes, None]: ...
 
     async def aclose(self) -> None: ...
@@ -103,7 +103,9 @@ def _primary_language(language: str) -> str:
 class _BatchSynthesizer(Protocol):
     def bind(self, voice: str, /) -> object: ...
 
-    def prepare(self, voice: object, text: str, language: str, /) -> list[object]: ...
+    def prepare(
+        self, voice: object, text: str, language: str, /, *, speed: float = 1.0,
+    ) -> list[object]: ...
 
     def synthesize(self, batch: object, /) -> tuple[NDArray[np.float32], int]: ...
 
@@ -136,10 +138,13 @@ class KokoroProvider:
     def voice_for(self, language: str, persona: str | None = None) -> str:
         return tts.voice_for(_primary_language(language), persona)
 
-    def _batches(self, text: str, voice: str, language: str) -> list[object]:
+    def _batches(self, text: str, voice: str, language: str, speed: float) -> list[object]:
         if self._synthesizer is None:
             self._synthesizer = self._load()
-        return self._synthesizer.prepare(self._synthesizer.bind(voice), text, language)
+        bound = self._synthesizer.bind(voice)
+        if speed == 1.0:
+            return self._synthesizer.prepare(bound, text, language)
+        return self._synthesizer.prepare(bound, text, language, speed=speed)
 
     def _pcm(self, batch: object) -> bytes:
         assert self._synthesizer is not None
@@ -148,15 +153,15 @@ class KokoroProvider:
             raise ValueError(f"Kokoro produced {rate} Hz audio")
         return (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes()
 
-    def synthesize(self, text: str, *, voice: str, language: str) -> bytes:
+    def synthesize(self, text: str, *, voice: str, language: str, speed: float = 1.0) -> bytes:
         return b"".join(
-            self._pcm(batch) for batch in self._batches(text, voice, language)
+            self._pcm(batch) for batch in self._batches(text, voice, language, speed)
         )
 
     async def synthesize_stream(
-        self, text: str, *, voice: str, language: str
+        self, text: str, *, voice: str, language: str, speed: float = 1.0
     ) -> AsyncGenerator[bytes, None]:
-        batches = await asyncio.to_thread(self._batches, text, voice, language)
+        batches = await asyncio.to_thread(self._batches, text, voice, language, speed)
         for batch in batches:
             yield await asyncio.to_thread(self._pcm, batch)
 
@@ -223,11 +228,11 @@ class ElevenLabsProvider:
             or ELEVENLABS_VOICES[resolved]
         )
 
-    def _body(self, text: str, language: str) -> dict[str, object]:
+    def _body(self, text: str, language: str, speed: float) -> dict[str, object]:
         body: dict[str, object] = {
             "text": text,
             "model_id": self._model,
-            "voice_settings": _VOICE_SETTINGS,
+            "voice_settings": {**_VOICE_SETTINGS, **({"speed": speed} if speed != 1.0 else {})},
         }
         if self._model not in _NO_LANGUAGE_CODE:
             body["language_code"] = _primary_language(language)
@@ -255,7 +260,7 @@ class ElevenLabsProvider:
         return self._failed(f"HTTP {response.status_code}", response.status_code)
 
     async def synthesize_stream(
-        self, text: str, *, voice: str, language: str
+        self, text: str, *, voice: str, language: str, speed: float = 1.0
     ) -> AsyncGenerator[bytes, None]:
         if self._client is None:
             self._client = httpx.AsyncClient(
@@ -273,7 +278,7 @@ class ElevenLabsProvider:
                 url,
                 params=params,
                 headers=headers,
-                json=self._body(text, language),
+                json=self._body(text, language, speed),
             ) as response:
                 failure = self._refusal(response)
                 if failure is None:
@@ -285,7 +290,7 @@ class ElevenLabsProvider:
         if failure is not None:
             raise failure
 
-    def synthesize(self, text: str, *, voice: str, language: str) -> bytes:
+    def synthesize(self, text: str, *, voice: str, language: str, speed: float = 1.0) -> bytes:
         failure: SpeechProviderError | None = None
         samples = _WholeSamples()
         pcm = b""
@@ -303,7 +308,7 @@ class ElevenLabsProvider:
                     url,
                     params=params,
                     headers=headers,
-                    json=self._body(text, language),
+                    json=self._body(text, language, speed),
                 ) as response,
             ):
                 failure = self._refusal(response)

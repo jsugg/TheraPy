@@ -161,9 +161,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     setupFocusMode();
 
     state.initPromise = (async () => {
-      const index = await loadAvatarIndex();
+      const [index] = await Promise.all([loadAvatarIndex(), window.TherapyAccountGate?.accountReady]);
       state.index = index;
-      const stored = safeAvatarId(storageGet("avatar"));
+      const stored = safeAvatarId(storageGet(avatarPreferenceKey()));
       const chosen = stored && index.avatars.includes(stored) ? stored : index.default;
       await selectAvatar(chosen, { persist: Boolean(stored) });
       await buildAvatarPicker();
@@ -197,15 +197,16 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   async function selectAvatar(id, options = {}) {
     const sequence = ++state.selectSequence;
     const wanted = safeAvatarId(id) || state.index.default || DEFAULT_MANIFEST.id;
+    const preferenceKey = options.persist ? avatarPreferenceKey() : null;
     // Recorded before the load, so a header following the pick meanwhile follows this one.
-    if (options.persist) storageSet("avatar", wanted);
+    if (preferenceKey) storageSet(preferenceKey, wanted);
     let manifest = await loadManifest(wanted);
     if (!manifest && wanted !== state.index.default) {
       manifest = await loadManifest(state.index.default);
     }
     if (sequence !== state.selectSequence) return;
     applyManifest(manifest || DEFAULT_MANIFEST);
-    if (options.persist) storageSet("avatar", state.avatarId);
+    if (preferenceKey) storageSet(preferenceKey, state.avatarId);
   }
 
   async function loadManifest(id) {
@@ -662,7 +663,14 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
 
   // The owner's pick, which a conversation not yet opened will be had with.
   function pickedPersona() {
-    return safeAvatarId(storageGet("avatar")) || state.index.default || DEFAULT_MANIFEST.id;
+    const key = avatarPreferenceKey();
+    return (key && safeAvatarId(storageGet(key))) || state.index.default || DEFAULT_MANIFEST.id;
+  }
+
+  function avatarPreferenceKey() {
+    const gate = window.TherapyAccountGate;
+    if (!gate || gate.accountId === null) return "avatar";
+    return gate.accountId ? `avatar:${gate.accountId}` : null;
   }
 
   // The header wears the persona of the conversation on screen once its turns
@@ -1139,8 +1147,20 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     audio.preload = "auto";
     audio.hidden = true;
     audio.addEventListener("ended", () => {
-      if (audio.ended) setPlayButton(state.activePlayButton, false);
+      if (!audio.ended) return;
+      const selection = state.playbackSelection;
+      if (selection?.url === audio.currentSrc && !selection.wasInaudible) {
+        window.PresentationReceipts?.audioCompleted(selection.button.closest(".msg"), audio);
+      }
+      setPlayButton(state.activePlayButton, false);
     });
+    const noteInaudible = () => {
+      if ((audio.muted || audio.volume === 0) && state.playbackSelection) {
+        state.playbackSelection.wasInaudible = true;
+      }
+    };
+    audio.addEventListener("volumechange", noteInaudible);
+    audio.addEventListener("play", noteInaudible);
     audio.addEventListener("pause", () => {
       if (audio.paused) setPlayButton(state.activePlayButton, false);
     });

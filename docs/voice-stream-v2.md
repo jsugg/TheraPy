@@ -109,7 +109,7 @@ protocol error: the server closes with 4400.
 | type | fields |
 |---|---|
 | `hello` | `version` (int, 1), `capabilities` (array of strings) |
-| `turn_begin` | `turn_id`, `session_id`, `slot` (0-255), `rate` (16000), `live` (bool), `capture` (object) |
+| `turn_begin` | `turn_id`, `session_id`, `slot` (0-255), `rate` (16000), `live` (bool), `capture` (object), optional pair `client_session_epoch_id` and `onset_mono_ms` |
 | `turn_mark` | `turn_id`, `kind` (`gap`, `reply_playing`, `cancelled`), `first_sample`, `end_sample` (> `first_sample`) |
 | `turn_capture` | `turn_id`, `first_sample`, optional `cause`, `capture` (object) |
 | `turn_end` | `turn_id`, `first_sample`, `end_sample`, `sha256` |

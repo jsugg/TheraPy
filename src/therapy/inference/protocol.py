@@ -12,6 +12,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Final, Literal, TypeGuard, cast
 
+from therapy.speech.tts import VOICE_SPEEDS
+
 MAX_HEADER_BYTES: Final = 64 * 1024
 MAX_PAYLOAD_BYTES: Final = 32 * 1024 * 1024
 MAX_ID_CHARS: Final = 128
@@ -211,7 +213,7 @@ def _validate_synthesize(header: Mapping[str, object], payload: bytes) -> None:
             "voice",
             "deadline_s",
         },
-        frozenset({"session_id", "report_state", "due_in_ms", "shown_ms_ago"}),
+        frozenset({"session_id", "report_state", "due_in_ms", "shown_ms_ago", "speed"}),
     )
     _require_id(header)
     _require_owner(header)
@@ -223,6 +225,9 @@ def _validate_synthesize(header: Mapping[str, object], payload: bytes) -> None:
         raise _fail("report_state must be boolean")
     if header["priority"] not in ("live_tts", "departing", "background"):
         raise _fail("priority is not supported")
+    speed = header.get("speed", 1.0)
+    if not _is_number(speed) or speed not in VOICE_SPEEDS:
+        raise _fail("speed is not supported")
     text = header["text"]
     if not isinstance(text, str) or not 0 < len(text) <= MAX_SYNTHESIS_TEXT_CHARS:
         raise _fail("text must be a non-empty bounded string")
@@ -328,7 +333,7 @@ _DECODE_FIELDS: Final = {
 
 
 def _validate_transcript(header: Mapping[str, object], payload: bytes) -> None:
-    _require_exact_keys(header, {"type", "id", *_DECODE_FIELDS})
+    _require_exact_keys(header, {"type", "id", *_DECODE_FIELDS}, frozenset({"quality"}))
     _require_id(header)
     if payload:
         raise _fail("transcript does not carry a binary payload")
@@ -363,6 +368,12 @@ def _validate_transcript(header: Mapping[str, object], payload: bytes) -> None:
     ):
         if not _is_number(header[field]):
             raise _fail(f"{field} must be finite")
+    _require_transcript_quality(header)
+
+
+def _require_transcript_quality(header: Mapping[str, object]) -> None:
+    if header.get("quality", "unknown") not in ("high", "low", "empty", "unknown"):
+        raise _fail("quality must be high, low, empty or unknown")
 
 
 def _require_transcript_language(header: Mapping[str, object]) -> None:
@@ -378,7 +389,7 @@ def _validate_remember_transcript(header: Mapping[str, object], payload: bytes) 
     _require_exact_keys(
         header,
         {"type", "account_id", "turn_id", "sha256", "samples", "first_loud", "text", "language"},
-        frozenset({"session_id"}),
+        frozenset({"session_id", "quality"}),
     )
     _require_owner(header)
     _require_turn_id(header)
@@ -397,6 +408,7 @@ def _validate_remember_transcript(header: Mapping[str, object], payload: bytes) 
     if not isinstance(text, str) or len(text) > MAX_TEXT_CHARS:
         raise _fail("text must be a bounded string")
     _require_transcript_language(header)
+    _require_transcript_quality(header)
 
 
 def _validate_recall_transcript(header: Mapping[str, object], payload: bytes) -> None:
@@ -409,7 +421,7 @@ def _validate_recall_transcript(header: Mapping[str, object], payload: bytes) ->
 
 
 def _validate_recalled_transcript(header: Mapping[str, object], payload: bytes) -> None:
-    _require_exact_keys(header, {"type", "id", "text", "language"})
+    _require_exact_keys(header, {"type", "id", "text", "language"}, frozenset({"quality"}))
     _require_id(header)
     if payload:
         raise _fail("recalled_transcript does not carry a binary payload")
@@ -417,6 +429,7 @@ def _validate_recalled_transcript(header: Mapping[str, object], payload: bytes) 
     if text is not None and (not isinstance(text, str) or len(text) > MAX_TEXT_CHARS):
         raise _fail("text must be null or a bounded string")
     _require_transcript_language(header)
+    _require_transcript_quality(header)
 
 
 def _validate_hello(header: Mapping[str, object], payload: bytes) -> None:

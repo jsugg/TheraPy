@@ -38,7 +38,6 @@ from therapy.inference.client import InferenceClient, SynthesisStream
 
 _SPEECH = "tests.suites.integration.inference_synthesizer_fixture"
 _RECALL = "tests.suites.integration.inference_recall_fixture"
-_VOICE = {"language": "en-us", "voice": "af_heart"}
 #: Long enough for a recall the lane wrongly let through to have run.
 _SETTLE_S = 0.3
 
@@ -476,7 +475,7 @@ def test_a_departing_reply_lets_a_live_recall_go_first(
                 reply = asyncio.create_task(
                     _collect(
                         client.synthesize(
-                            "departing|reply", **_VOICE, priority="departing"
+                            "departing|reply", language="en-us", voice="af_heart", priority="departing"
                         )
                     )
                 )

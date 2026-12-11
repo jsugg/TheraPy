@@ -149,7 +149,10 @@ def test_the_worker_recalls_scribes_live_words_only_for_the_stored_audio(
 
     async def run_all() -> tuple[object, list[object], ScribeServer]:
         async with (
-            scribe_server(reply=lambda audio: (f"ouvi {hashlib.sha256(audio).hexdigest()[:8]}", "por")) as server,
+            scribe_server(
+                reply=lambda audio: (f"ouvi {hashlib.sha256(audio).hexdigest()[:8]}", "por"),
+                words=[{"type": "word", "logprob": -1.4}],
+            ) as server,
             _service(tmp_path, monkeypatch) as socket_path,
         ):
             heard, elsewhere = await exercise(socket_path, server)
@@ -166,6 +169,6 @@ def test_the_worker_recalls_scribes_live_words_only_for_the_stored_audio(
         assert connection.commits == []
     else:
         assert connection.audio == stored
-        assert heard == (f"ouvi {hashlib.sha256(stored).hexdigest()[:8]}", "pt")
+        assert heard == (f"ouvi {hashlib.sha256(stored).hexdigest()[:8]}", "pt", "low")
     assert elsewhere
     assert all(recalled is None for recalled in elsewhere)

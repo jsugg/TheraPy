@@ -17,6 +17,8 @@ def test_missing_punkt_does_not_strand_main_prewarm(
     """Use the real splitter with an isolated, missing resource."""
     from nltk import tokenize
 
+    from therapy.integrations.pipecat import pipeline
+
     data = import_module("nltk.data")
     order: list[str] = []
     events: list[dict[str, object]] = []
@@ -29,6 +31,14 @@ def test_missing_punkt_does_not_strand_main_prewarm(
     def record(event: str, **fields: object) -> None:
         if event == "app.prewarm_failed":
             events.append(fields)
+
+    def warm_smart_turn(pcm: bytes) -> tuple[bool, float]:
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        assert pcm
+        assert len(pcm) % 2 == 0
+        order.append("smart_turn")
+        return True, 0.9
 
     def warmer(phase: str) -> None:
         async def warm() -> bool:
@@ -45,6 +55,7 @@ def test_missing_punkt_does_not_strand_main_prewarm(
     monkeypatch.setattr(app_mod, "_observe_model_builds", lambda: None)
     monkeypatch.setattr(app_mod, "_bring_the_voice_gateway_up", nothing)
     monkeypatch.setattr(app_mod, "_preload_the_language_detector", lambda: None)
+    monkeypatch.setattr(pipeline, "predict_turn_completion", warm_smart_turn)
     monkeypatch.setattr(app_mod, "_freeze_the_startup_heap", nothing)
     monkeypatch.setattr(app_mod, "_prewarm_done", False)
     monkeypatch.setattr(app_mod, "_inference_readiness_active", False)
@@ -62,7 +73,7 @@ def test_missing_punkt_does_not_strand_main_prewarm(
     finally:
         clear_punkt()
 
-    assert order == ["splitter", "llm", "stt", "memory"]
+    assert order == ["splitter", "smart_turn", "llm", "stt", "memory"]
     assert [(e["operation"], e["error_type"]) for e in events] == [
         ("sentence_splitter", "LookupError")
     ]

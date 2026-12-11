@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0B0F0E">
-  <meta name="therapy-shell-version" content="therapy-shell-v99">
+  <meta name="therapy-shell-version" content="therapy-shell-v103">
   <title>TheraPy</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -382,8 +382,11 @@
 
           <section class="workspace-card danger-zone" id="delete-card" aria-labelledby="data-heading">
             <h3 id="data-heading" data-i18n="deleteTitle">Delete</h3>
-            <p data-i18n="deleteDesc">Erases it all — everything learned, every conversation, every limit and note. Nothing is exported first, and it cannot be undone.</p>
-            <button id="data-delete" class="danger-outline" type="button" data-i18n="deleteEverything">Delete everything</button>
+            <p data-i18n="deleteDesc">Permanently erases your conversations, memories, and settings. Your account stays active.</p>
+            <div class="danger-zone-actions">
+              <button id="data-delete" class="danger-outline" type="button" data-i18n="deleteEverything">Delete all data</button>
+              <button id="account-delete" class="danger-outline" type="button" data-i18n="deleteAccount" hidden>Delete account</button>
+            </div>
           </section>
         </section>
       </section>
@@ -498,6 +501,7 @@
     <h2 id="crisis-heading" data-i18n="crisisResources">Crisis resources</h2>
     <ul id="crisis-contacts"></ul>
     <p id="crisis-deployment-text"></p>
+    <div id="crisis-secondary-slot"></div>
     <p id="crisis-fallback">
       <span id="crisis-local-emergency" data-i18n="crisisLocalEmergency">For immediate danger, call your local emergency number.</span>
       <span id="crisis-regional-emergency"></span>
@@ -508,18 +512,25 @@
       <select id="crisis-country" disabled>
         <option value="" data-i18n="crisisCountryAuto">Automatic</option>
       </select>
-      <p id="crisis-country-status" role="status"></p>
     </div>
+    <div id="crisis-offline-settings" hidden>
+      <label for="crisis-offline-country" data-i18n="crisisCountryChoose">Choose your location</label>
+      <select id="crisis-offline-country"></select>
+    </div>
+    <p id="crisis-country-status" role="status"></p>
   </dialog>
+  <script src="/ui/toast.js"></script>
+  <script src="/ui/app-update.js"></script>
+  <script src="/ui/conversation-settings.js"></script>
+  <script src="/ui/presentation-receipts.js"></script>
   <script src="/capture-v62/i18n.js"></script>
-  <script id="crisis-resources-script" src="/ui/crisis-resources.js" async></script>
+  <script src="/ui/crisis-contacts-bundle.js"></script>
+  <script id="crisis-resources-script" src="/ui/crisis-resources.js"></script>
   <script src="/ui/transport.js"></script>
   <script src="/ui/reconnect.js"></script>
   <script src="/capture-v62/turn.js"></script>
   <script src="/ui/dates.js"></script>
   <script src="/ui/sheet.js"></script>
-  <script src="/ui/toast.js"></script>
-  <script src="/ui/app-update.js"></script>
   <script src="/ui/sessions.js"></script>
   <script src="/ui/memory.js"></script>
   <script src="/ui/constellation.js"></script>

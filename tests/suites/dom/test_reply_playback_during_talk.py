@@ -57,7 +57,7 @@ def live(shell: str, request: pytest.FixtureRequest) -> AppHarness:
                 performance.now() - state.lastVoiceAt >= ENDPOINT_TIMINGS[state.endpoint],
                 state.handsFree);"""
         else:
-            line = "function detectorEdge({edge, nativeUs, source, sample}) {"
+            line = "// A render source's edges are sample indices of its own stream."
             observation = "if (handsFree) __replyProbe.detector(edge, source, sample ?? nativeUs);"
         assert source.count(line) == 1
         route.fulfill(
@@ -74,10 +74,11 @@ def live(shell: str, request: pytest.FixtureRequest) -> AppHarness:
     if os.getenv("THERAPY_PLAYBACK_MUTATIONS") or os.getenv(
         "THERAPY_PLAYBACK_PREPLAY_MUTATION"
     ):
+        case = cast("MarkerRequest", request).node.name
         _mutate_player(
             app,
-            cast("MarkerRequest", request).node.name.split("[", 1)[0],
-            hands_free="hands-free" in cast("MarkerRequest", request).node.name,
+            case.split("[", 1)[0],
+            hands_free="hands-free" in case,
         )
     _install(app)
     app.type_message("A question sent through this shell")

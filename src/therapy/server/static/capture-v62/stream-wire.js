@@ -266,8 +266,17 @@ function turnBegin(r) {
   const sessionId = r.matching("session_id", SESSION_ID);
   const slot = r.integer("slot", 0, 255);
   if (r.integer("rate") !== RATE) throw new WireError("field", "rate");
-  return {turn_id: turnId, session_id: sessionId, slot, rate: RATE, live: r.boolean("live"),
+  const message = {turn_id: turnId, session_id: sessionId, slot, rate: RATE, live: r.boolean("live"),
     capture: capture(r.child("capture"))};
+  if (r.has("client_session_epoch_id") || r.has("onset_mono_ms")) {
+    message.client_session_epoch_id = r.matching("client_session_epoch_id", /^[A-Za-z0-9:_-]{1,128}$/);
+    const onset = r.get("onset_mono_ms");
+    if (!Number.isFinite(onset) || onset < 0 || onset > MAX_SAFE_INTEGER) {
+      throw new WireError("field", r.field("onset_mono_ms"));
+    }
+    message.onset_mono_ms = onset;
+  }
+  return message;
 }
 
 function turnMark(r) {

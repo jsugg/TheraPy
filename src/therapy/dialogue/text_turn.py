@@ -12,9 +12,18 @@ import asyncio
 import uuid
 from dataclasses import dataclass
 
+from therapy.accounts.scope import current_account
+from therapy.dialogue.dispatch import (
+    ReplyDispatch,
+    admit_provider,
+    qualified_reply,
+    resolve_reply_dispatch,
+)
 from therapy.dialogue.language_choice import dominant_language, label_language
+from therapy.dialogue.policy import request_crisis_country
 from therapy.dialogue.publication import reserve_display
 from therapy.dialogue.responder import Message, TextResponder, make_text_responder
+from therapy.extensions import ReplyPolicyContext
 from therapy.inference.client import warm_timeout_s
 from therapy.knowledge.context import ContextAssembler
 from therapy.knowledge.embeddings import recall_priority
@@ -31,6 +40,7 @@ from therapy.observability.logging import emit_event
 from therapy.observability.model import WorkloadClass
 from therapy.observability.telemetry import run_in_thread
 from therapy.perception.stt import DEFAULT_LANGUAGE, clamp_language
+from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 from therapy.voice.recovery_policy import (
     FOREGROUND_REPLY_DEADLINE_S,
     recognized_reply_observation_s,
@@ -152,15 +162,42 @@ class TextTurnService:
                             WorkloadClass.REALTIME, self.context.assemble, text, session_id,
                             require_stored_session=True,
                         )
-                    persona = self.store.session_persona(session_id)
-                    style = self.store.get_conversation_style()
+                persona = self.store.session_persona(session_id)
+                account = current_account.get()
+
+                def resolve() -> ReplyDispatch | None:
+                    style, explicitly_set = self.store.get_conversation_style_state()
+                    return resolve_reply_dispatch(ReplyPolicyContext(
+                        account_id=account.account_id if account else DEFAULT_ACCOUNT_ID,
+                        session_id=session_id, locale=language, country=request_crisis_country.get(),
+                        style=style, style_user_set=explicitly_set,
+                    ))
+
+                dispatch = resolve()
+                if dispatch is None:
                     dispatched = True
-                    reply = await self.responder.respond(
-                        text, context, history=history, language=language, persona=persona,
-                        style=style,
-                    )
-                    if not reply.strip():
-                        raise ValueError("Provider returned an empty HTTP reply")
+                    async with asyncio.timeout_at(deadline):
+                        reply = await self.responder.respond(
+                            text, context, history=history, language=language, persona=persona,
+                            style=self.store.get_conversation_style(),
+                        )
+                else:
+                    async def generate(effective: ReplyDispatch) -> str:
+                        nonlocal dispatched
+                        check = getattr(self.responder, "check_policy", None)
+                        if callable(check):
+                            check()
+                        else:
+                            admit_provider(effective, None, metadata_only_supported=False)
+                        dispatched = True
+                        return await self.responder.respond(
+                            text, context, history=history, language=language, persona=persona,
+                            style=effective.context.style,
+                        )
+
+                    reply = await qualified_reply(dispatch, generate, resolve, deadline=deadline)
+                if not reply.strip():
+                    raise ValueError("Provider returned an empty HTTP reply")
             except Exception as error:
                 if not dispatched:
                     raise

@@ -236,6 +236,13 @@ document.addEventListener("visibilitychange", () => {
 });
 navigator.serviceWorker?.addEventListener("message", (event) => {
   if (event.data?.type === "telemetry") telemetry.enqueue(event.data.event);
+  if (event.data?.type === "open_hash" && location.pathname === "/") {
+    const hash = event.data.hash;
+    if (typeof hash !== "string" || !/^#[^\s]{1,512}$/.test(hash)) return;
+    if (location.hash === hash) window.dispatchEvent(new HashChangeEvent("hashchange"));
+    else location.hash = hash;
+    event.ports?.[0]?.postMessage(true);
+  }
   if (event.data?.type === "open_answer") {
     const hash = event.data.hash;
     if (typeof hash !== "string" || !hash.startsWith("#session/")) return;
@@ -721,6 +728,10 @@ function bindMessageTurn(div, turn) {
   if (!turn || turn.id == null || !turn.session_id) return;
   div.dataset.turnId = String(turn.id);
   div.dataset.sessionId = String(turn.session_id);
+  const generation = turn.owner_generation
+    ?? (typeof activeTranscriptGeneration !== "undefined" && activeTranscriptGeneration);
+  if (generation) div.dataset.ownerGeneration = generation;
+  window.PresentationReceipts.watch(div);
 }
 
 function spokenTurnAudio(turn) {
@@ -4535,6 +4546,7 @@ async function startAudioTurnCapture(mode, policyLease = micInputPolicyLease) {
   }
   sendAudioTurn(currentAudioTurn, {
     type: "audio_turn", phase: "begin", seq: audioTurnSeq++, rate: AUDIO_TURN_RATE,
+    ...window.PresentationReceipts.onset(capturePressAt * 1000),
   });
   showCaptureCue();
   watchForFirstCapturePcm(graph);
@@ -7427,6 +7439,9 @@ document.addEventListener("therapy:text-submit", (event) => {
 });
 $("history").addEventListener("click", () => setHistoryVisible(true));
 moreButton.addEventListener("click", () => { void openMoreSheet(); });
+document.addEventListener("therapy:voice-timing", () => {
+  if (isActiveChannel()) channel.send(JSON.stringify({ type: "voice_timing" }));
+});
 document.addEventListener("therapy:crisis-country", () => {
   window.CrisisResources?.announce?.(channel);
 });
@@ -7466,11 +7481,7 @@ async function openMoreSheet() {
       label: `${I18n.t("appLanguage")} · ${I18n.locale().toUpperCase()}`,
       description: I18n.t("appLanguageDesc"),
     },
-    {
-      id: "voice",
-      label: I18n.t("voiceTiming"),
-      description: I18n.t("voiceTimingDesc"),
-    },
+    ...window.ConversationSettings.rows(I18n.t("menuGroupConversation")),
     { id: "crisis", label: I18n.t("crisisResources") },
     {
       id: "sound",
@@ -7494,6 +7505,7 @@ async function openMoreSheet() {
       description: I18n.t("endConversationDesc"),
     });
   }
+  options.push(...window.ConversationSettings.extensionRows());
   const choice = await sheet.open({
     title: I18n.t("more"),
     options,
@@ -7503,7 +7515,7 @@ async function openMoreSheet() {
   if (choice === "memory") setWorkspaceVisible(true);
   if (choice === "language") await openLanguageSheet();
   if (choice === "interface") await openInterfaceLanguageSheet();
-  if (choice === "voice") await openVoiceTimingSheet();
+  await window.ConversationSettings.choose(choice, api);
   if (choice === "sound") await openRecordingSoundSheet();
   if (choice === "crisis") openCrisisResources();
   if (choice === "end") await endConversation();
@@ -7541,10 +7553,8 @@ function openCrisisResources({ inline = false } = {}) {
     if (!dialog.open) dialog.showModal();
   };
 
-  if (inline) return showFallback();
-
   try {
-    const opened = window.CrisisResources?.open?.();
+    const opened = window.CrisisResources?.open?.({ inline });
     if (!dialog.open) showFallback();
     void Promise.resolve(opened).catch(() => {
       if (dialog.open) showFallback();
@@ -7567,28 +7577,6 @@ async function openRecordingSoundSheet() {
   });
   if (choice === null || !window.Cues) return;
   window.Cues.sound = choice === "on";
-}
-
-async function openVoiceTimingSheet() {
-  const current = window.VoiceDock?.endpoint() || "normal";
-  const choice = await Sheet.open({
-    title: I18n.t("voiceTiming"),
-    subtitle: I18n.t("voiceTimingDesc"),
-    options: [
-      { id: "quick", label: I18n.t("voiceQuick"), description: I18n.t("voiceQuickDesc") },
-      { id: "normal", label: I18n.t("voiceNormal"), description: I18n.t("voiceNormalDesc") },
-      { id: "patient", label: I18n.t("voicePatient"), description: I18n.t("voicePatientDesc") },
-    ].map((option) => ({ ...option, selected: option.id === current })),
-    cancelLabel: I18n.t("cancel"),
-  });
-  if (choice !== null && !window.VoiceDock?.setEndpoint(choice)) {
-    const error = new Error(`Invalid voice endpoint preference: ${choice}`);
-    console.error("[voice timing update failed]", error);
-    Toast.show({
-      message: I18n.t("requestFailed"), duration: 6000,
-      noticeKey: "request-failed",
-    });
-  }
 }
 
 async function openLanguageSheet() {
@@ -8192,6 +8180,13 @@ async function loadResearchDocuments() {
 
 function settingField(label, input) {
   const wrapper = document.createElement("label");
+  if (input.type === "time") {
+    wrapper.className = "time-field";
+    const syncTime = () => { wrapper.dataset.time = input.value || "--:--"; };
+    syncTime();
+    input.addEventListener("input", syncTime);
+    input.addEventListener("change", syncTime);
+  }
   wrapper.append(textElement("span", label), input);
   return wrapper;
 }
@@ -8840,23 +8835,33 @@ $("data-restore").addEventListener("click", async () => {
   syncRestoreButton();
   await loadWorkspace();
 });
-$("data-delete").addEventListener("click", async () => {
-  const confirmation = await Sheet.text({
-    title: I18n.t("deleteAllQuestion"),
-    subtitle: I18n.t("deleteAllDesc"),
-    label: I18n.t("confirmation"),
-    saveLabel: I18n.t("delete"),
-    cancelLabel: I18n.t("cancel"),
+function confirmDeletion(buttonId, title, subtitle, path, phrase, onDeleted) {
+  $(buttonId)?.addEventListener("click", async () => {
+    const confirmation = await Sheet.text({
+      title: I18n.t(title),
+      subtitle: I18n.t(subtitle),
+      label: I18n.t("confirmation"),
+      saveLabel: I18n.t("delete"),
+      cancelLabel: I18n.t("cancel"),
+    });
+    if (confirmation !== phrase) return;
+    try {
+      await afterVoiceStops(path, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirmation }),
+      });
+    } catch (error) {
+      setStatus(`error: ${error.message}`);
+      return;
+    }
+    await onDeleted();
   });
-  if (confirmation !== "DELETE EVERYTHING") return;
-  try {
-    await afterVoiceStops("/api/data", { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirmation: "DELETE EVERYTHING" }) });
-  } catch (error) {
-    setStatus(`error: ${error.message}`);
-    return;
-  }
-  await loadWorkspace();
-});
+}
+confirmDeletion("data-delete", "deleteAllQuestion", "deleteAllDesc",
+  "/api/data", "DELETE EVERYTHING", loadWorkspace);
+confirmDeletion("account-delete", "deleteAccountQuestion", "deleteAccountDesc",
+  "/api/auth/account", "DELETE MY ACCOUNT", () => location.replace("/signin.html"));
 
 $("speaker").addEventListener("click", () => {
   speakerOverride = !speakerOverride;
@@ -9420,6 +9425,7 @@ document.addEventListener("therapy:covered", () => {
 });
 
 document.addEventListener("therapy:uncovered", () => {
+  void window.ConversationSettings.load(api);
   if (pc && voiceMicrophoneEnabled) void requestVoiceMicrophone();
 });
 
@@ -9647,3 +9653,5 @@ if (location.hash === "#model") setWorkspaceVisible(true);
 // AC-1: resolve the static TURN config at boot, not inside the budgeted connect
 // segment, so co-loaded warm pipelines can't inflate create -> negotiate.
 prewarmIceServers();
+
+void window.ConversationSettings.load(api);

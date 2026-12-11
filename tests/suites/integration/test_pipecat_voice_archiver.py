@@ -8,6 +8,7 @@ pytest.importorskip("pipecat")
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from pipecat.frames.frames import OutputAudioRawFrame
     from pipecat.transports.smallwebrtc.transport import SmallWebRTCClient  # noqa: F401
 
     from therapy.inference.protocol import JobState
@@ -938,6 +939,103 @@ def test_archiver_attaches_a_spoken_reply_to_its_turn(
         for frame, _ in pushed
         if isinstance(frame, (TTSStartedFrame, TTSAudioRawFrame, TTSStoppedFrame))
     ] == [TTSStartedFrame, TTSAudioRawFrame, TTSAudioRawFrame, TTSStoppedFrame]
+@pytest.mark.parametrize(
+    "stop", ["clean", "dropped", "partial_tail", "interrupted", "cancelled", "source_timeout", "truncated"],
+)
+def test_live_playout_reports_only_pcm_flushed_to_webrtc(
+    stop: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run the actual output media sender and observe its app messages and PCM."""
+    pcm = b"\x01\x02" * (960 + (1 if stop == "partial_tail" else 0))
+    received = bytearray()
+    events: list[str] = []
+    ended_before_teardown = False
+    if stop == "source_timeout":
+        monkeypatch.setattr("pipecat.transports.base_output.BOT_VAD_STOP_FALLBACK_SECS", 0.05)
+
+    class Client(_InMemorySmallWebRTCClient):
+        async def send_message(self, frame: OutputTransportMessageUrgentFrame) -> None:
+            await super().send_message(frame)
+            if frame.message.get("type") == "answer_playout":
+                events.append(str(frame.message.get("phase")))
+
+        async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+            if isinstance(frame, TTSAudioRawFrame):
+                events.append("audio")
+                if stop == "dropped":
+                    return False
+                received.extend(frame.audio)
+            return True
+
+    client = Client()
+    output = SmallWebRTCOutputTransport(
+        cast("SmallWebRTCClient", client),
+        TransportParams(audio_out_enabled=True, audio_out_sample_rate=24_000),
+    )
+    archiver = AssistantVoiceArchiver(persist=lambda _turn_id, _claim, _audio, _rate: True)
+    archiver.bind_live_playout(output, lambda: "original")
+
+    async def scenario() -> None:
+        nonlocal ended_before_teardown
+        client.disconnected = asyncio.Event()
+        client.message_sent = asyncio.Event()
+        worker = PipelineWorker(Pipeline([archiver, output]), enable_rtvi=False)
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(worker)
+        running = asyncio.create_task(runner.run())
+        try:
+            await worker.queue_frames([
+                _assistant_transcript(),
+                pipeline._SynthesisExecutionFrame(  # pyright: ignore[reportPrivateUsage]
+                    turn_id=7, claim_token=None, execution_id="execution-7",
+                ),
+                TTSStartedFrame(context_id="live"),
+                _tts_audio(pcm, context_id="live"),
+            ])
+
+            async def wait_for_event(event: str) -> None:
+                while event not in events:
+                    await asyncio.sleep(0.005)
+
+            await asyncio.wait_for(wait_for_event("audio"), timeout=2)
+            if stop == "interrupted":
+                await worker.queue_frame(InterruptionFrame())
+            elif stop == "cancelled":
+                await worker.queue_frame(
+                    pipeline._CancelSynthesisFrame("execution-7")  # pyright: ignore[reportPrivateUsage]
+                )
+            elif stop != "source_timeout":
+                if stop == "truncated":
+                    await worker.queue_frame(
+                        pipeline._SynthesisTruncatedFrame(context_id="live")  # pyright: ignore[reportPrivateUsage]
+                    )
+                await worker.queue_frame(TTSStoppedFrame(context_id="live"))
+            try:
+                await asyncio.wait_for(wait_for_event("end"), timeout=0.5)
+            except TimeoutError:
+                pass
+            ended_before_teardown = "end" in events
+            await worker.queue_frame(EndFrame())
+            await asyncio.wait_for(running, timeout=2)
+        finally:
+            if not running.done():
+                await worker.cancel()
+                await running
+
+    asyncio.run(scenario())
+    identity = {
+        "type": "answer_playout", "session_id": "session-1",
+        "answer_turn_id": 7, "owner_generation": "original",
+    }
+    assert [m for m in client.messages if m.get("type") == "answer_playout"] == [
+        {**identity, "phase": "start"},
+        {**identity, "phase": "end", "completed": stop == "clean", "audio_ms": 40},
+    ]
+    assert ended_before_teardown
+    assert events == ["start", "audio", "end"]
+    assert bytes(received) == (b"" if stop == "dropped" else pcm[:1920])
+
+
 def test_archiver_completion_keeps_the_archived_execution_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

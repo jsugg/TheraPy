@@ -49,6 +49,7 @@ class ScribeServer:
     error: str = "rate_limited"
     #: The reply for a committed recording, from the audio it heard.
     reply: Callable[[bytes], tuple[str, str]] = lambda _: ("hello there", "eng")
+    words: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
     #: Send a partial_transcript after every chunk, as the real service does while speech arrives.
     partials: bool = False
     partials_sent: int = 0
@@ -96,7 +97,7 @@ class ScribeServer:
                 continue
             await ws.send(json.dumps({
                 "message_type": "committed_transcript_with_timestamps",
-                "text": text, "language_code": language, "words": [],
+                "text": text, "language_code": language, "words": self.words,
             }))
 
 

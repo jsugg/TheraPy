@@ -33,6 +33,7 @@ from therapy.inference.streamed_turns import StreamedTurns
 from therapy.inference.types import DecodedUtterance
 from therapy.integrations.pipecat import pipeline
 from therapy.integrations.pipecat.pipeline import MultilingualWhisperSTTService
+from therapy.perception.stt import TranscriptQuality
 from therapy.speech import scribe
 from therapy.voice import live_scribe
 from therapy.voice.stream_wire import PcmFrame, SpanMark, StreamEvent, TurnEnded
@@ -100,7 +101,7 @@ def test_a_whole_turn_is_streamed_in_100ms_chunks_and_read_with_its_language(lan
     [connection] = server.connections
     assert connection.query == {
         "model_id": "scribe_v3_live", "audio_format": "pcm_16000",
-        "commit_strategy": "manual", "include_language_detection": "true",
+        "commit_strategy": "manual", "include_language_detection": "true", "include_timestamps": "true",
     }
     assert connection.api_key == KEY
     assert connection.audio == pcm
@@ -117,6 +118,25 @@ def test_a_forced_language_is_named_to_scribe() -> None:
     [connection] = asyncio.run(scenario()).connections
     assert connection.query["language_code"] == "pt"
     assert "include_language_detection" not in connection.query
+
+
+@pytest.mark.parametrize(("words", "text", "quality"), [
+    ([{"type": "word", "logprob": -1.4}, {"type": "spacing", "logprob": -2.0}], "hello", "low"),
+    ([{"type": "word", "logprob": -0.2}, {"type": "spacing", "logprob": -2.0}], "hello", "high"),
+    ([{"type": "word"}], "hello", "unknown"),
+    ([{"type": "word", "logprob": -0.2}, {"type": "word"}], "hello there", "unknown"),
+    ([], "  ", "empty"),
+], ids=["low", "high", "missing", "partial", "empty"])
+def test_scribe_reports_only_the_confidence_supported_by_its_words(
+    words: list[dict[str, object]], text: str, quality: str,
+) -> None:
+    async def scenario() -> scribe.ScribeTranscript:
+        async with scribe_server(reply=lambda _: (text, "eng"), words=words) as server:
+            return await _stt(server).transcribe(SPEECH)
+
+    heard = asyncio.run(scenario())
+    assert heard.text == text.strip()
+    assert heard.quality == quality
 
 
 @pytest.mark.parametrize("language", ["en", "es", "pt"])
@@ -145,7 +165,7 @@ def test_a_silent_clip_never_opens_a_connection() -> None:
             return await _stt(server).transcribe(SILENCE), server
 
     heard, server = asyncio.run(scenario())
-    assert heard == scribe.ScribeTranscript("", None)
+    assert heard == scribe.ScribeTranscript("", None, "empty")
     assert server.connections == []
 
 
@@ -456,17 +476,20 @@ class _Service:
 
     def __init__(self) -> None:
         self.turns = StreamedTurns()
-        self.remembered: list[tuple[str, int, int, str, str | None]] = []
+        self.remembered: list[tuple[str, int, int, str, str | None, TranscriptQuality]] = []
 
-    async def remember(self, sha256: str, samples: int, first_loud: int, text: str, language: str | None) -> None:
+    async def remember(
+        self, sha256: str, samples: int, first_loud: int, text: str, language: str | None, quality: TranscriptQuality,
+    ) -> None:
         protocol.validate_message({
             "type": "remember_transcript", "account_id": "default", "session_id": "session-1",
             "turn_id": TURN, "sha256": sha256, "samples": samples, "first_loud": first_loud,
-            "text": text, "language": language,
+            "text": text, "language": language, "quality": quality,
         }, b"")
-        self.remembered.append((sha256, samples, first_loud, text, language))
+        self.remembered.append((sha256, samples, first_loud, text, language, quality))
         self.turns.remember_transcript(
             TURN_KEY, sha256=sha256, samples=samples, first_loud=first_loud, text=text, language=language,
+            quality=quality,
         )
 
 
@@ -502,7 +525,7 @@ def test_a_live_turn_is_streamed_as_spoken_and_committed_at_its_end() -> None:
     assert connection.commits == [len(connection.chunks)]
     assert connection.chunks[-1] == b""
     assert service.remembered == [
-        (hashlib.sha256(SPEECH).hexdigest(), len(SPEECH) // 2, _first_loud(SPEECH), "hola en vivo", "es"),
+        (hashlib.sha256(SPEECH).hexdigest(), len(SPEECH) // 2, _first_loud(SPEECH), "hola en vivo", "es", "unknown"),
     ]
     assert stream.stored == SPEECH
 
@@ -516,11 +539,11 @@ def test_the_worker_reuses_the_live_transcript_only_for_the_audio_scribe_heard()
     assert service.turns.recall_transcript(TURN_KEY, noisy_lead + SPEECH) is None
     assert service.turns.recall_transcript(TURN_KEY, SPEECH + noisy_lead) is None
     assert service.turns.recall_transcript(("default", "session-2", TURN), SPEECH) is None
-    assert service.turns.recall_transcript(TURN_KEY, replay_lead + SPEECH) == ("hola en vivo", "es")
+    assert service.turns.recall_transcript(TURN_KEY, replay_lead + SPEECH) == ("hola en vivo", "es", "unknown")
     assert service.turns.recall_transcript(TURN_KEY, replay_lead + SPEECH) is None, "kept after use"
 
     service, _, _ = _live(_Stream(SPEECH), reply=lambda _: ("hola en vivo", "spa"))
-    assert service.turns.recall_transcript(TURN_KEY, SPEECH) == ("hola en vivo", "es")
+    assert service.turns.recall_transcript(TURN_KEY, SPEECH) == ("hola en vivo", "es", "unknown")
     service, _, _ = _live(_Stream(SPEECH), reply=lambda _: ("hola en vivo", "spa"))
     service.turns.forget(TURN_KEY)
     assert service.turns.recall_transcript(TURN_KEY, SPEECH) is None
@@ -541,7 +564,7 @@ def test_the_worker_recalls_the_live_transcript_inside_a_replay_with_trailing_si
 
     assert service.turns.recall_transcript(TURN_KEY, speech_after) is None
     assert service.turns.recall_transcript(TURN_KEY, speech_before) is None
-    assert service.turns.recall_transcript(TURN_KEY, replayed) == ("hola en vivo", "es")
+    assert service.turns.recall_transcript(TURN_KEY, replayed) == ("hola en vivo", "es", "unknown")
 
 
 def test_a_trimmed_turn_keeps_no_live_transcript() -> None:
@@ -605,7 +628,7 @@ def test_a_long_live_turn_keeps_reading_scribes_partials_while_it_streams() -> N
     assert connection.audio == SPEECH
     assert connection.commits == [len(connection.chunks)]
     assert service.remembered == [
-        (hashlib.sha256(SPEECH).hexdigest(), len(SPEECH) // 2, _first_loud(SPEECH), "hola en vivo", "es"),
+        (hashlib.sha256(SPEECH).hexdigest(), len(SPEECH) // 2, _first_loud(SPEECH), "hola en vivo", "es", "unknown"),
     ]
 
 
@@ -645,7 +668,9 @@ class _Recall:
         self.asked = 0
         self.transcribed = 0
 
-    async def recall_transcript(self, audio: bytes, *, turn_id: str) -> tuple[str, str | None] | None:
+    async def recall_transcript(
+        self, audio: bytes, *, turn_id: str,
+    ) -> tuple[str, str | None, TranscriptQuality] | None:
         self.asked += 1
         assert turn_id == TURN
         return self.turns.recall_transcript(TURN_KEY, audio)

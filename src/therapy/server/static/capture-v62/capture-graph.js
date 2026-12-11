@@ -1,7 +1,7 @@
 /* capture-v62. Own the clone, reader and clock leases for one worker. */
 import {CaptureSession} from "./capture-session.js";
 import {mountVoiceDock} from "./voice-dock.js";
-import {FrameClock} from "./frame-clock.js";
+import {FrameClock, conservativeOnsetUs} from "./frame-clock.js";
 
 const NATIVE_QUEUE_FRAMES = 1000;
 const STARTUP_MS = 5000;
@@ -49,6 +49,7 @@ export class CaptureGraph {
   #sources = new Map();
   #nextSource = 0;
   #clockLease = null;
+  #clockBounds = null;
   #hasClockBounds = false;
   #clockWidthUs = CLOCK_WIDTH_US;
   #dock = null;
@@ -212,6 +213,23 @@ export class CaptureGraph {
 
   answerTurnCheck(result) {
     if (!this.#closed) this.#session.input(result);
+  }
+
+  onsetEpochUs(event) {
+    if (event.mode !== "auto") return event.pressUs;
+    const source = this.#source;
+    if (!source || source.ended || source.clone?.readyState !== "live" || source.id !== event.source
+      || this.#closed || this.#inputFrozen) return undefined;
+    if (this.#render) {
+      const bounds = event.nativeOnsetBounds;
+      if (!this.#render.native || !bounds || source.sourceEpoch !== bounds.sourceEpoch
+        || source.frameEpoch !== bounds.frameEpoch || this.#render.frameEpoch !== bounds.frameEpoch) return undefined;
+      return conservativeOnsetUs(bounds.lowerUs, bounds.upperUs);
+    }
+    const stamp = event.nativeUs;
+    const bounds = this.#clockBounds;
+    if (!bounds || !Number.isFinite(stamp)) return undefined;
+    return conservativeOnsetUs(stamp + bounds.lowerUs, stamp + bounds.upperUs);
   }
 
   input(event, {latchedTap = false, pressFrameUs = event.pressUs} = {}) {
@@ -706,7 +724,10 @@ export class CaptureGraph {
       const lease = this.#acquireClock(() => this.#clockWidthUs);
       this.#clockLease = lease;
       void lease.promise.then(bounds => {
-        if (this.#clockLease === lease && !this.#closed) this.#postBounds(bounds);
+        if (this.#clockLease === lease && !this.#closed) {
+          this.#clockBounds = bounds;
+          this.#postBounds(bounds);
+        }
       }, error => {
         if (this.#clockLease === lease && !this.#closed) {
           if (error?.message === "capture_clock_uncertain" && Number.isFinite(error.lowerUs)

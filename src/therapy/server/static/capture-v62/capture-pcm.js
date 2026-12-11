@@ -3,6 +3,21 @@ import {PCM_TRANSFER_SAMPLES} from "./pcm-transfer.js";
 
 export {CAPTURE_RATE};
 
+export const TURN_CHECK_SAMPLES = 6 * CAPTURE_RATE;
+
+export function encodeMuLaw(pcm) {
+  const samples = new Int16Array(pcm).subarray(-TURN_CHECK_SAMPLES);
+  const encoded = new Uint8Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const sample = samples[i];
+    const biased = Math.min(Math.abs(sample), 32635) + 132;
+    const exponent = 24 - Math.clz32(biased);
+    const mantissa = (biased >> (exponent + 3)) & 0x0F;
+    encoded[i] = (sample < 0 ? 0x7F : 0xFF) ^ ((exponent << 4) | mantissa);
+  }
+  return encoded;
+}
+
 export async function pcmDigest(pcm) {
   const buffer = await crypto.subtle.digest("SHA-256", pcm);
   return Array.from(new Uint8Array(buffer), byte => byte.toString(16).padStart(2, "0")).join("");

@@ -166,6 +166,20 @@ def _run_stt(
     return asyncio.run(collect())
 
 
+def test_usable_whisper_words_carry_low_confidence_to_transcription(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    words = "Some less certain words."
+    _install(monkeypatch, _FakeWhisper([_Segment(words, avg_logprob=-1.0)], _TranscriptionInfo("en", 0.95)))
+    service = MultilingualWhisperSTTService()
+    audio = np.full(1_600, 500, dtype=np.int16).tobytes()
+
+    async def collect() -> list[tuple[str, str]]:
+        return [(frame.text, frame.quality) async for frame in service.run_stt(audio)]
+
+    assert asyncio.run(collect()) == [(words, "low")]
+
+
 @pytest.mark.parametrize("pause", ["before_decode_started_handoff", "native"])
 def test_reply_retry_prestart_does_not_count_time_in_the_live_vad_decode(
     monkeypatch: pytest.MonkeyPatch, pause: str,
@@ -705,6 +719,7 @@ def test_only_a_clip_loud_enough_to_hold_speech_reaches_whisper(
     monkeypatch.setattr(pipeline, "_uses_inference_service", lambda: remote)
     monkeypatch.setattr(inference_client_module, "inference_client", _CountingService)
     events: list[tuple[str, dict[str, object]]] = []
+
     def record_event(name: str, **fields: object) -> None:
         events.append((name, fields))
 

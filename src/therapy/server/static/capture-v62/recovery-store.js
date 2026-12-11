@@ -204,9 +204,10 @@ export class RecoveryStore {
   #attempted = new Set();
   #owners = new Map();
 
-  constructor({open = openRecoveryDatabase, newId = () => crypto.randomUUID()} = {}) {
+  constructor({accountReady = null, open = openRecoveryDatabase, newId = () => crypto.randomUUID()} = {}) {
     this.#newId = newId;
-    this.ready = this.#adopt(open);
+    this.ready = this.#adopt(accountReady ? () => accountReady.then(accountId =>
+      open(accountId ? `${DATABASE}:${accountId}` : undefined)) : open);
   }
 
   async #adopt(open) {
@@ -258,10 +259,10 @@ export class RecoveryStore {
       }
       for (const stamp of checkpoints) {
         await this.#withLocks(database, [stamp.id], async () => {
-          const {id, owner, session, releaseUs, createdAt, revision} = stamp;
+          const {id, owner, session, persona, accountId, releaseUs, createdAt, revision, onset} = stamp;
           if (replaced.has(id) || this.#revoked.has(id) || this.#entries.has(id)) return;
-          this.#entries.set(id, {durable: true, record: {id, owner, session, ids: [id],
-            createdAt, checkpointRevision: revision, checkpointProofVersion: stamp.checkpointProofVersion,
+          this.#entries.set(id, {durable: true, record: {id, owner, session, persona, accountId, ids: [id],
+            createdAt, ...(onset ? {onset} : {}), checkpointRevision: revision, checkpointProofVersion: stamp.checkpointProofVersion,
             effect: {type: "checkpoint-draft", canSend: !pinned.has(id) && !silentSafe.has(id) && Boolean(safeCheckpoint(stamp)),
               disposition: releaseUs === null ? "unsent-partial" : "unsent-incomplete"}}});
         });
@@ -377,14 +378,14 @@ export class RecoveryStore {
   #notify() { for (const listener of this.#listeners) listener(); }
 
   retain(effect) {
-    const {id, owner, session} = effect;
+    const {id, owner, session, persona, accountId} = effect;
     const ids = [...(effect.ids ?? [id])];
     if (this.#closed || ids.some(id => this.#revoked.has(id))) return false;
     const existing = this.#entries.get(id);
     const prior = existing?.record.effect.type === "checkpoint-draft" ? null : existing;
     const createdAt = Number.isFinite(effect.createdAt) ? effect.createdAt : Date.now();
     const knownDraftPcm = effect.type === "draft" && (!effect.frameClock || Array.isArray(effect.missingPcm));
-    const record = prior?.record ?? {id, ids, owner, session, effect, createdAt,
+    const record = prior?.record ?? {id, ids, owner, session, persona, accountId, effect, createdAt,
       ...(knownDraftPcm ? {draftPcmVersion: DRAFT_PCM_VERSION} : {})};
     this.#entries.set(id, {record, durable: prior?.durable ?? false, resendable: prior?.resendable});
     if (effect.memoryOnly !== true) this.#dirty.set(id, {type: "retain", record});
@@ -511,7 +512,7 @@ export class RecoveryStore {
         const safe = proved && heard(pcm.slice(proved.first - stamp.first, proved.end - stamp.first), stamp.rate)
           ? proved : null;
         return {type: "draft", id, owner: stamp.owner, session: stamp.session, rate: stamp.rate,
-          createdAt: stamp.createdAt,
+          createdAt: stamp.createdAt, persona: stamp.persona, accountId: stamp.accountId, ...(stamp.onset ? {onset: stamp.onset} : {}),
           disposition: stamp.releaseUs === null ? "unsent-partial" : "unsent-incomplete",
           possiblyAttempted: stamp.releaseUs !== null || !proved && stamp.granted === true && Boolean(stamp.session),
           granted: Boolean(safe), revision: stamp.revision, checkpointProofVersion: stamp.checkpointProofVersion,
@@ -781,6 +782,7 @@ export class RecoveryStore {
         return null;
       }
       const ownId = delivery && record.ids.length === 1 ? record.id : null;
+      const onset = ownId ? record.onset ?? record.effect.onset ?? saved?.onset : undefined;
       const digest = await pcmDigest(pcm);
       if (this.#closed || record.ids.some(id => this.#revoked.has(id))) return null;
       if (memoryOnly) {
@@ -789,7 +791,9 @@ export class RecoveryStore {
         const turnId = ownId ?? this.#newId();
         if (!ownId && record.ids.includes(turnId)) return later();
         record.intent = {turnId, recoveryId: id, owner: record.owner, session: record.session ?? destination,
-          rate: CAPTURE_RATE, pcm, digest, createdAt: Date.now(), explicit: true, memoryOnly: true};
+          persona: record.persona, accountId: record.accountId,
+          rate: CAPTURE_RATE, pcm, digest, createdAt: Date.now(), explicit: true, memoryOnly: true,
+          ...(onset ? {onset} : {})};
         return record.intent;
       }
       const result = await this.#withLocks(database, record.ids, () => transaction(database, "readwrite", async (records, revocations, checkpoints, _audio, publications) => {
@@ -810,7 +814,8 @@ export class RecoveryStore {
         const turnId = ownId ?? this.#newId();
         if (!ownId && current.ids.includes(turnId)) return later();
         const intent = {turnId, recoveryId: id, owner: current.owner, session: current.session ?? destination,
-          rate: CAPTURE_RATE, pcm, digest, createdAt: Date.now(), explicit: true};
+          persona: current.persona, accountId: current.accountId,
+          rate: CAPTURE_RATE, pcm, digest, createdAt: Date.now(), explicit: true, ...(onset ? {onset} : {})};
         const pinned = {...current, intent};
         records.put(pinned);
         return pinned;

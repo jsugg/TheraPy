@@ -15,23 +15,25 @@ export class VoiceOutbox {
   #settled;
   #newSession;
   #publications;
+  #accountId;
+  #uploads = new AbortController();
   #busy = new Set();
   #done = new Set();
   #waits = new Map();
   #unsubscribe;
   #closed = false;
 
-  // `post(intent)` answers "accepted", "gone" (deleted conversation, or audio the server
-  // will never take) or "retry"; `settled` hears the first two. `publications()` lists
-  // recordings already published, as `{id, session, pcm, settle(outcome)}`.
+  // `post(intent)` answers "accepted", "gone" or "retry". `accountId()` returns null
+  // for a local installation and undefined until the signed-in account is known.
   constructor({store, route, post, settled = () => {}, newSession = () => crypto.randomUUID().replaceAll("-", ""),
-    publications = async () => []}) {
+    publications = async () => [], accountId = () => null}) {
     this.#store = store;
     this.#route = route;
     this.#post = post;
     this.#settled = settled;
     this.#newSession = newSession;
     this.#publications = publications;
+    this.#accountId = accountId;
     this.#unsubscribe = store.subscribe(() => this.pump());
     this.pump();
   }
@@ -48,15 +50,24 @@ export class VoiceOutbox {
   }
 
   pump() {
-    if (this.#closed) return;
+    const accountId = this.#accountId();
+    if (this.#closed || accountId === undefined) return;
+    const {signal} = this.#uploads;
+    const current = () => !signal.aborted && this.#accountId() === accountId;
+    const belongs = recording => (recording.accountId ?? null) === accountId;
     // Only once saved, or where nothing can be saved: the store pins only what it holds.
     const memory = ["never-opened", "lost"].includes(this.#store.storageState);
     for (const {record, durable, sending} of this.#store.items()) {
-      if (!sending && (durable || memory)) this.#start(`record:${record.id}`, () => this.#sendRecord(record));
+      if (belongs(record) && !sending && (durable || memory)) {
+        this.#start(`record:${record.id}`, () => this.#sendRecord(record, current, signal));
+      }
     }
     void this.#publications().then(publications => {
+      if (!current()) return;
       for (const publication of publications ?? []) {
-        this.#start(`publication:${publication.id}`, () => this.#sendPublication(publication));
+        if (belongs(publication)) {
+          this.#start(`publication:${publication.id}`, () => this.#sendPublication(publication, current, signal));
+        }
       }
     }, () => {});
   }
@@ -67,7 +78,8 @@ export class VoiceOutbox {
     void send().then(outcome => {
       this.#busy.delete(key);
       if (outcome === "retry") this.#wait(key);
-      else if (outcome !== "later") {
+      else if (outcome === "later") this.pump();
+      else {
         this.#waits.delete(key);
         if (outcome === "done") this.#done.add(key);
       }
@@ -100,7 +112,7 @@ export class VoiceOutbox {
     return this.#newSession();
   }
 
-  async #sendRecord(record) {
+  async #sendRecord(record, current, signal) {
     const {id} = record;
     if (!wasReleased(record)) {
       this.#store.discard(id);
@@ -112,33 +124,42 @@ export class VoiceOutbox {
     try {
       intent = await this.#store.prepareDelivery(id, destination);
     } catch {
-      return this.#closed ? "later" : "retry";
+      return current() ? "retry" : "later";
     }
-    if (this.#closed) return "later";
+    if (!current()) return "later";
     if (!intent) {
       this.#store.discard(id);
       this.#settled({id, session: destination, outcome: "gone"});
       return "done";
     }
-    const outcome = await this.#post({id: intent.turnId, session: intent.session, pcm: intent.pcm});
+    const {turnId, session, pcm, persona, accountId, onset} = intent;
+    const outcome = await this.#post({id: turnId, session, pcm, persona, accountId, onset, signal});
+    if (!current()) return "later";
     if (outcome === "retry") return "retry";
     this.#store.discard(id);
     this.#settled({id: intent.turnId, session: intent.session, outcome});
     return "done";
   }
 
-  async #sendPublication(publication) {
-    const outcome = await this.#post(publication);
+  async #sendPublication(publication, current, signal) {
+    const outcome = await this.#post({...publication, signal});
+    if (!current()) return "later";
     if (outcome === "retry") return "retry";
     await publication.settle(outcome);
     this.#settled({id: publication.id, session: publication.session, outcome});
     return "done";
   }
 
+  pause() {
+    this.#uploads.abort();
+    this.#uploads = new AbortController();
+    for (const wait of this.#waits.values()) clearTimeout(wait.timer);
+    this.#waits.clear();
+  }
+
   close() {
     this.#closed = true;
     this.#unsubscribe();
-    for (const wait of this.#waits.values()) clearTimeout(wait.timer);
-    this.#waits.clear();
+    this.pause();
   }
 }

@@ -133,6 +133,7 @@
       updateReady: "Update ready",
       refreshApp: "Refresh",
       updateBusyNotice: "Finish your current message or call before refreshing.",
+      updateOtherTabsNotice: "Close other TheraPy tabs to finish updating.",
       deleteFailed: "That conversation was not deleted. It is back in your list; try again.",
       forgetFailed: "That memory was not forgotten. It is still in your list; try again.",
       renameFailed: "That conversation was not renamed. Try again.",
@@ -246,7 +247,7 @@
       exportEverything: "Export everything",
       restoreCompleteExport: "Restore a complete export",
       restoreEverything: "Restore everything",
-      deleteEverything: "Delete everything",
+      deleteEverything: "Delete all data", deleteAccount: "Delete account",
       whatsStored: "What's stored", whatsStoredDesc: "A plain count of what's kept here. Open any of them to see it.",
       conversationsStored_one: "{count} conversation", conversationsStored_other: "{count} conversations",
       limitsTitle: "Limits", limitsDesc: "Rules the companion keeps. Add a topic to never store, or one to never raise first.",
@@ -254,7 +255,7 @@
       boundaryNeverStore: "Never store anything about {value}.", boundaryNeverInitiate: "Never reach out about {value}.",
       exportTitle: "Export", exportDesc: "Downloads everything above as one JSON file you can keep or move to another device.",
       importTitle: "Import", importDesc: "Loads a previous export, replacing what's here now — it swaps your data, it does not merge.",
-      deleteTitle: "Delete", deleteDesc: "Erases it all — everything learned, every conversation, every limit and note. Nothing is exported first, and it cannot be undone.",
+      deleteTitle: "Delete", deleteDesc: "Permanently erases your conversations, memories, and settings. Your account stays active.",
       companions: "Companions",
       companionsShare: "They share one memory — only the manner changes.",
       lunaStyle: "Calm, reflective",
@@ -264,6 +265,15 @@
       languageAnytime: "Changeable any time, including mid-conversation.",
       appLanguage: "App language",
       appLanguageDesc: "The language of the app's own text, separate from replies.",
+      voiceExtraPatient: "Extra patient",
+      voiceExtraPatientDesc: "Wait a little longer when you pause.",
+      voiceSpeed: "Voice speed",
+      voiceSlow: "Slower",
+      voiceFast: "Faster",
+      readingComfort: "Reading comfort",
+      readingSpacious: "Spacious",
+      crisisCountryChoose: "Choose your location",
+      crisisNunavut: "Nunavut, Canada",
       voiceTiming: "Voice timing",
       crisisResources: "Crisis resources",
       crisisResourcesDesc: "Helplines and emergency numbers.",
@@ -361,8 +371,10 @@
       restoreDataQuestion: "Restore everything?",
       restoreDataDesc: "Restore replaces all current local data. Type RESTORE to continue.",
       confirmation: "Confirmation",
-      deleteAllQuestion: "Delete all local data?",
-      deleteAllDesc: "Type DELETE EVERYTHING to erase all local TheraPy data.",
+      deleteAllQuestion: "Delete all data?",
+      deleteAllDesc: "Type DELETE EVERYTHING to erase your conversations, memories, and settings. Your account stays active.",
+      deleteAccountQuestion: "Delete your account?",
+      deleteAccountDesc: "Type DELETE MY ACCOUNT to permanently remove your account and all data. You will be signed out and will need a new invite to return.",
     }),
     es: Object.freeze({
       messageComposer: "Compositor de mensajes",
@@ -489,6 +501,7 @@
       updateReady: "Actualización lista",
       refreshApp: "Recargar",
       updateBusyNotice: "Termina tu mensaje o llamada antes de recargar.",
+      updateOtherTabsNotice: "Cierra otras pestañas de TheraPy para terminar la actualización.",
       deleteFailed: "La conversación no se eliminó. Volvió a tu lista; inténtalo de nuevo.",
       forgetFailed: "El recuerdo no se olvidó. Sigue en tu lista; inténtalo de nuevo.",
       renameFailed: "No se cambió el nombre de la conversación. Inténtalo de nuevo.",
@@ -576,7 +589,7 @@
       checkInSent: "Enviado",
       researchCorpus: "Fuentes de investigación", localSource: "Fuente local", importLocally: "Importar localmente",
       exportEverything: "Exportar todo", restoreCompleteExport: "Restaurar una exportación completa",
-      restoreEverything: "Restaurar todo", deleteEverything: "Eliminar todo",
+      restoreEverything: "Restaurar todo", deleteEverything: "Eliminar todos los datos", deleteAccount: "Eliminar cuenta",
       whatsStored: "Qué se guarda", whatsStoredDesc: "Un recuento sencillo de lo que se guarda aquí. Abre cualquiera para verlo.",
       conversationsStored_one: "{count} conversación", conversationsStored_other: "{count} conversaciones",
       limitsTitle: "Límites", limitsDesc: "Reglas que el acompañante respeta. Añade un tema que nunca se guarde, o uno que nunca saque primero.",
@@ -584,7 +597,7 @@
       boundaryNeverStore: "No guardar nada sobre {value}.", boundaryNeverInitiate: "No escribir primero sobre {value}.",
       exportTitle: "Exportar", exportDesc: "Descarga todo lo anterior en un archivo JSON que puedes guardar o llevar a otro dispositivo.",
       importTitle: "Importar", importDesc: "Carga una exportación anterior y reemplaza lo que hay ahora: cambia tus datos, no los combina.",
-      deleteTitle: "Eliminar", deleteDesc: "Lo borra todo: lo aprendido, cada conversación, cada límite y nota. No se exporta nada antes, y no se puede deshacer.",
+      deleteTitle: "Eliminar", deleteDesc: "Elimina para siempre tus conversaciones, recuerdos y ajustes. Tu cuenta seguirá activa.",
       companionsShare: "Comparten una memoria; solo cambia la forma de acompañarte.",
       lunaStyle: "Serena y reflexiva", alderStyle: "Cálido y cercano",
       chooseCompanion: "Cambiar compañía",
@@ -592,6 +605,15 @@
       languageAnytime: "Puedes cambiarlo en cualquier momento, incluso durante la conversación.",
       appLanguage: "Idioma de la app",
       appLanguageDesc: "El idioma del texto de la app, distinto del de las respuestas.",
+      voiceExtraPatient: "Muy paciente",
+      voiceExtraPatientDesc: "Espera un poco más cuando haces una pausa.",
+      voiceSpeed: "Velocidad de voz",
+      voiceSlow: "Más lenta",
+      voiceFast: "Más rápida",
+      readingComfort: "Comodidad de lectura",
+      readingSpacious: "Espaciosa",
+      crisisCountryChoose: "Elige tu ubicación",
+      crisisNunavut: "Nunavut, Canadá",
       voiceTiming: "Ritmo de voz",
       crisisResources: "Ayuda en crisis",
       crisisResourcesDesc: "Líneas de ayuda y números de emergencia.",
@@ -685,8 +707,10 @@
       deleteSourceDesc: "Elimina la fuente y su índice local.",
       restoreDataQuestion: "¿Restaurar todo?",
       restoreDataDesc: "La restauración reemplaza todos los datos locales. Escribe RESTORE para continuar.",
-      confirmation: "Confirmación", deleteAllQuestion: "¿Eliminar todos los datos locales?",
-      deleteAllDesc: "Escribe DELETE EVERYTHING para borrar todos los datos locales de TheraPy.",
+      confirmation: "Confirmación", deleteAllQuestion: "¿Eliminar todos los datos?",
+      deleteAllDesc: "Escribe DELETE EVERYTHING para borrar tus conversaciones, recuerdos y ajustes. Tu cuenta seguirá activa.",
+      deleteAccountQuestion: "¿Eliminar tu cuenta?",
+      deleteAccountDesc: "Escribe DELETE MY ACCOUNT para eliminar para siempre tu cuenta y todos tus datos. Se cerrará tu sesión y necesitarás una nueva invitación para volver.",
     }),
     pt: Object.freeze({
       messageComposer: "Compositor de mensagens",
@@ -813,6 +837,7 @@
       updateReady: "Atualização pronta",
       refreshApp: "Recarregar",
       updateBusyNotice: "Termine sua mensagem ou ligação antes de recarregar.",
+      updateOtherTabsNotice: "Feche outras abas do TheraPy para concluir a atualização.",
       deleteFailed: "A conversa não foi excluída. Voltou para a sua lista; tente novamente.",
       forgetFailed: "A memória não foi esquecida. Continua na sua lista; tente novamente.",
       renameFailed: "O nome da conversa não mudou. Tente novamente.",
@@ -823,8 +848,8 @@
       pin: "Fixar", unpin: "Desafixar", restore: "Restaurar",
       untitledConversation: "Nova conversa", conversationArchived: "Conversa arquivada",
       conversationRestored: "Conversa restaurada",
-      you: "Tu", companion: "Companheira",
-      loadingConversation: "A carregar a conversa",
+      you: "Você", companion: "Companheira",
+      loadingConversation: "Carregando a conversa",
       couldNotLoad: "Essa conversa não carregou.", retry: "Tentar de novo",
       thingsLearned_one: "{count} coisa aprendida", thingsLearned_other: "{count} coisas aprendidas",
       toReview_one: "{count} por confirmar", toReview_other: "{count} por confirmar",
@@ -900,7 +925,7 @@
       checkInSent: "Enviado",
       researchCorpus: "Fontes de pesquisa", localSource: "Fonte local", importLocally: "Importar localmente",
       exportEverything: "Exportar tudo", restoreCompleteExport: "Restaurar uma exportação completa",
-      restoreEverything: "Restaurar tudo", deleteEverything: "Excluir tudo",
+      restoreEverything: "Restaurar tudo", deleteEverything: "Excluir todos os dados", deleteAccount: "Excluir conta",
       whatsStored: "O que fica guardado", whatsStoredDesc: "Uma contagem simples do que fica guardado aqui. Abra qualquer um para ver.",
       conversationsStored_one: "{count} conversa", conversationsStored_other: "{count} conversas",
       limitsTitle: "Limites", limitsDesc: "Regras que o companheiro respeita. Adicione um tema para nunca guardar, ou um para nunca puxar primeiro.",
@@ -908,7 +933,7 @@
       boundaryNeverStore: "Não guardar nada sobre {value}.", boundaryNeverInitiate: "Não falar primeiro sobre {value}.",
       exportTitle: "Exportar", exportDesc: "Baixa tudo acima como um único arquivo JSON que você pode guardar ou levar para outro dispositivo.",
       importTitle: "Importar", importDesc: "Carrega uma exportação anterior e substitui o que está aqui agora — troca seus dados, não combina.",
-      deleteTitle: "Excluir", deleteDesc: "Apaga tudo — o que foi aprendido, cada conversa, cada limite e nota. Nada é exportado antes, e não dá para desfazer.",
+      deleteTitle: "Excluir", deleteDesc: "Exclui permanentemente suas conversas, memórias e configurações. Sua conta continuará ativa.",
       companionsShare: "Eles compartilham uma memória; só muda a forma de acompanhar.",
       lunaStyle: "Calma e reflexiva", alderStyle: "Acolhedor e próximo",
       chooseCompanion: "Trocar companhia",
@@ -916,6 +941,15 @@
       languageAnytime: "Pode ser alterado a qualquer momento, inclusive durante a conversa.",
       appLanguage: "Idioma do app",
       appLanguageDesc: "O idioma do texto do próprio app, separado do das respostas.",
+      voiceExtraPatient: "Bem paciente",
+      voiceExtraPatientDesc: "Espera um pouco mais quando você faz uma pausa.",
+      voiceSpeed: "Velocidade da voz",
+      voiceSlow: "Mais lenta",
+      voiceFast: "Mais rápida",
+      readingComfort: "Conforto de leitura",
+      readingSpacious: "Espaçoso",
+      crisisCountryChoose: "Escolha sua localização",
+      crisisNunavut: "Nunavut, Canadá",
       voiceTiming: "Ritmo da voz",
       crisisResources: "Ajuda em crise",
       crisisResourcesDesc: "Linhas de apoio e números de emergência.",
@@ -1009,14 +1043,32 @@
       deleteSourceDesc: "Remove a fonte e seu índice local.",
       restoreDataQuestion: "Restaurar tudo?",
       restoreDataDesc: "A restauração substitui todos os dados locais. Digite RESTORE para continuar.",
-      confirmation: "Confirmação", deleteAllQuestion: "Excluir todos os dados locais?",
-      deleteAllDesc: "Digite DELETE EVERYTHING para apagar todos os dados locais do TheraPy.",
+      confirmation: "Confirmação", deleteAllQuestion: "Excluir todos os dados?",
+      deleteAllDesc: "Digite DELETE EVERYTHING para apagar suas conversas, memórias e configurações. Sua conta continuará ativa.",
+      deleteAccountQuestion: "Excluir sua conta?",
+      deleteAccountDesc: "Digite DELETE MY ACCOUNT para excluir permanentemente sua conta e todos os seus dados. Sua sessão será encerrada e você precisará de um novo convite para voltar.",
     }),
   });
   const SUPPORTED = new Set(Object.keys(STRINGS));
+  const overlays = Object.fromEntries([...SUPPORTED].map((lang) => [lang, new Map()]));
   let locale = readLocale();
 
-  window.I18n = Object.freeze({ t, plural, apply, locale: () => locale, setLocale });
+  window.I18n = Object.freeze({ t, plural, apply, locale: () => locale, setLocale, extend });
+
+  function extend(catalogByLocale) {
+    for (const [lang, entries] of Object.entries(catalogByLocale ?? {})) {
+      const base = lang.toLowerCase().split(/[-_]/)[0];
+      if (!SUPPORTED.has(base) || !entries || typeof entries !== "object") continue;
+      for (const [key, value] of Object.entries(entries)) {
+        if (typeof value === "string") overlays[base].set(key, value);
+      }
+    }
+    apply(document);
+  }
+
+  function lookup(lang, key) {
+    return overlays[lang].get(key) ?? (Object.hasOwn(STRINGS[lang], key) ? STRINGS[lang][key] : undefined);
+  }
 
   function readLocale() {
     let stored = "";
@@ -1027,7 +1079,7 @@
   }
 
   function t(key, values = {}) {
-    const template = STRINGS[locale][key] || STRINGS.en[key] || key;
+    const template = lookup(locale, key) || lookup("en", key) || key;
     const substitutions = values && typeof values === "object" ? values : {};
     return template.replaceAll(/\{([a-zA-Z0-9_]+)\}/g, (placeholder, name) => (
       Object.hasOwn(substitutions, name) ? String(substitutions[name]) : placeholder
@@ -1036,10 +1088,10 @@
 
   function plural(key, count) {
     const category = new Intl.PluralRules(locale).select(count);
-    const template = STRINGS[locale][`${key}_${category}`]
-      || STRINGS[locale][`${key}_other`]
-      || STRINGS.en[`${key}_${category}`]
-      || STRINGS.en[`${key}_other`]
+    const template = lookup(locale, `${key}_${category}`)
+      || lookup(locale, `${key}_other`)
+      || lookup("en", `${key}_${category}`)
+      || lookup("en", `${key}_other`)
       || key;
     return template.replaceAll("{count}", String(count));
   }
@@ -1047,10 +1099,12 @@
   function setLocale(next) {
     const base = typeof next === "string" ? next.toLowerCase().split(/[-_]/)[0] : "";
     if (!SUPPORTED.has(base)) return false;
+    const changed = locale !== base;
     locale = base;
     try { window.localStorage.setItem("uiLanguage", base); } catch { /* no-op */ }
     document.documentElement.lang = base;
     apply(document);
+    if (changed) document.dispatchEvent(new Event("therapy:ui-language"));
     return true;
   }
 

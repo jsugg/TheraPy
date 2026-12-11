@@ -3,7 +3,7 @@
 Speech, 1.8 s of silence and more speech are played into the shipped capture-v62 page. The
 server's `/api/voice/turn-complete` answers each pause; with "extend" then "commit" the owner
 sends one voice message holding both halves sample for sample. When the check answers 500 or
-not at all, the page fails open within its 350 ms bound and the pause ends the turn as before.
+not at all, the page ends the turn at the base silence boundary or after at most 250 ms of grace.
 Both detectors run: Silero (`neural_vad`) and the energy detector it falls back to.
 """
 
@@ -47,18 +47,27 @@ window.__playPcm = pcm => {
 };
 window.__edges = [];
 window.__checks = [];
+window.__settled = [];
 const applied = window.applyGraphEffect;
 window.applyGraphEffect = (graph, effect) => {
   if (graph === captureGraph && (effect.type === "detector" || effect.name === "capture.vad")) {
     __edges.push({type: effect.type, edge: effect.edge, state: effect.state, at: performance.now()});
   }
+  if (["publication", "sealed", "draft", "fault", "not-recorded", "refused", "capture-abandoned"].includes(effect.type)) {
+    __settled.push({type: effect.type, reason: effect.reason, id: effect.id, at: performance.now()});
+  }
   return applied(graph, effect);
 };
 const fetched = window.fetch;
-window.fetch = (url, options) => {
+window.fetch = async (url, options) => {
   if (String(url).includes("/api/voice/turn-complete")) {
     __checks.push({at: performance.now(), bytes: options?.body?.byteLength,
       type: options?.headers?.["Content-Type"]});
+    const response = await fetched(url, options);
+    if (response.ok && (await response.clone().json()).decision === "extend") {
+      await new Promise(resolve => setTimeout(resolve, 650));
+    }
+    return response;
   }
   return fetched(url, options);
 };
@@ -95,6 +104,7 @@ class _Edge(TypedDict):
 class _Seen(TypedDict):
     edges: list[_Edge]
     checks: list[_Check]
+    settled: list[dict[str, object]]
 
 
 def _answer(answers: list[str | int | None], held: list[Route]):
@@ -137,7 +147,11 @@ def _speak(app: AppHarness, answers: list[str | int | None], vad: str) -> tuple[
                 acked.add(turn)
                 app.receive({"type": "audio_turn_ack", "turn_id": turn, "status": "accepted",
                              "acceptance": "durable_audio", "session_id": "test-session"})
-        if sum(len(pcm) for pcm in turns.values()) >= len(_SAID) - _RATE * _PAUSE_MS // 1000 and acked >= set(turns):
+        if (
+            acked >= set(turns)
+            and any(_at(pcm, _SAID[:_FIRST]) is not None for pcm in turns.values())
+            and any(_at(pcm, _SAID[_FIRST + _RATE * _PAUSE_MS // 1000 :]) is not None for pcm in turns.values())
+        ):
             break
         p.wait_for_timeout(250)
     for route in held:
@@ -145,11 +159,16 @@ def _speak(app: AppHarness, answers: list[str | int | None], vad: str) -> tuple[
             route.abort()
         except Exception:  # noqa: BLE001 - the page already gave up on it
             pass
-    return turns, cast("_Seen", p.evaluate("() => ({edges: __edges, checks: __checks})"))
+    return turns, cast("_Seen", p.evaluate(
+        "() => ({edges: __edges, checks: __checks, settled: __settled})"
+    ))
 
 
 def _at(pcm: list[int], part: list[int]) -> int | None:
-    return next((i for i in range(len(pcm) - len(part) + 1) if pcm[i : i + len(part)] == part), None)
+    return next((
+        i for i in range(len(pcm) - len(part) + 1)
+        if pcm[i] == part[0] and pcm[i : i + len(part)] == part
+    ), None)
 
 
 _DETECTORS = [pytest.param("ready", marks=pytest.mark.neural_vad, id="silero"), pytest.param("failed", id="energy")]
@@ -159,14 +178,13 @@ _DETECTORS = [pytest.param("ready", marks=pytest.mark.neural_vad, id="silero"), 
 def test_extend_then_commit_sends_the_whole_thought_as_one_message(app: AppHarness, vad: str) -> None:
     turns, seen = _speak(app, ["extend", "commit"], vad)
 
-    assert len(turns) == 1, {turn: len(pcm) for turn, pcm in turns.items()}
+    assert len(turns) == 1, ({turn: len(pcm) for turn, pcm in turns.items()}, seen)
     (pcm,) = turns.values()
     assert _at(pcm, _SAID) is not None, "the message lost, changed or padded samples of what was said"
     assert len(seen["checks"]) == 2, seen
     for check in seen["checks"]:
-        assert check["type"] == "application/octet-stream"
-        assert 0 < check["bytes"] <= 8 * _RATE * 2
-        assert check["bytes"] % 2 == 0
+        assert check["type"] == "audio/pcmu"
+        assert 0 < check["bytes"] <= 6 * _RATE
 
 
 @pytest.mark.parametrize("vad", _DETECTORS)
@@ -179,10 +197,11 @@ def test_a_check_that_fails_ends_the_turn_at_the_pause_within_its_bound(
     first_check = seen["checks"][0]["at"]
     first_endpoint = next(e["at"] for e in seen["edges"] if e["edge"] == "endpoint")
     waited = first_endpoint - first_check
-    assert 0 <= waited <= 350 + 150, f"the turn ended {waited:.0f} ms after the check was sent"
-    if failure is None:
-        assert waited >= 300, f"a check nobody answered was given up after {waited:.0f} ms"
-    assert len(turns) == 2, {turn: len(pcm) for turn, pcm in turns.items()}
+    expected_ms = 950 if failure is None else 700
+    assert expected_ms - 100 <= waited <= expected_ms + 150, (
+        f"the turn ended {waited:.0f} ms after the check was sent"
+    )
+    assert len(turns) == 2, ({turn: len(pcm) for turn, pcm in turns.items()}, seen)
     first, second = turns.values()
     assert _at(first, _SAID[:_FIRST]) is not None, "the first half lost or changed samples"
     assert _at(second, _SAID[-len(_spoken("dia-largo.wav")) :]) is not None, "the second half lost samples"

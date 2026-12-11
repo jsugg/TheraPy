@@ -193,3 +193,17 @@ def _overflow(app: AppHarness, buttons: str) -> list[str]:
         }""",
         buttons,
     ))
+
+
+def test_choosing_an_implicit_standard_stores_it_as_an_explicit_preference(app: AppHarness) -> None:
+    _stored(app, "standard")
+    app.hang(PUT)
+    _choose(app, "standard")
+    app.page.wait_for_function("() => conversationStylePending === 1", timeout=1500)
+    app.answer_held(PUT, {
+        "conversation_style": "standard",
+        "conversation_style_user_set": True,
+    })
+    app.page.wait_for_function("() => conversationStylePending === 0")
+    _choose(app, "standard")
+    assert app.page.evaluate("() => conversationStylePending") == 0

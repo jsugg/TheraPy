@@ -261,6 +261,13 @@ document.addEventListener("visibilitychange", () => {
 });
 navigator.serviceWorker?.addEventListener("message", (event) => {
   if (event.data?.type === "telemetry") telemetry.enqueue(event.data.event);
+  if (event.data?.type === "open_hash" && location.pathname === "/") {
+    const hash = event.data.hash;
+    if (typeof hash !== "string" || !/^#[^\s]{1,512}$/.test(hash)) return;
+    if (location.hash === hash) window.dispatchEvent(new HashChangeEvent("hashchange"));
+    else location.hash = hash;
+    event.ports?.[0]?.postMessage(true);
+  }
 });
 
 const NODE_TYPES = [
@@ -359,6 +366,8 @@ const CONVERSATION_STYLE_LABELS = {
   to_the_point: ["conversationStyleToThePoint", "conversationStyleToThePointDesc"],
 };
 let conversationStyle = null;
+let conversationStyleUserSet = false;
+let confirmedConversationStyleUserSet = false;
 let confirmedConversationStyle = null;
 let conversationStyleRevision = 0;
 let conversationStylePending = 0;
@@ -367,12 +376,16 @@ let conversationStyleWrites = Promise.resolve();
 async function loadConversationStyle() {
   const revision = conversationStyleRevision;
   try {
-    const { conversation_style: style } = await api("/api/preferences");
+    const settingsRevision = window.ConversationSettings.revision();
+    const data = await api("/api/preferences");
+    window.ConversationSettings.accept(data, settingsRevision);
+    const { conversation_style: style, conversation_style_user_set: explicit } = data;
     // A choice made while this was in flight is newer than its answer.
     if (revision !== conversationStyleRevision) return;
     if (!Object.hasOwn(CONVERSATION_STYLE_LABELS, style)) return;
     confirmedConversationStyle = style;
     conversationStyle = style;
+    conversationStyleUserSet = confirmedConversationStyleUserSet = explicit ?? style !== "standard";
   } catch {
     // The row stays blank rather than claiming a style the server never named.
   }
@@ -385,7 +398,8 @@ function sendConversationStyle() {
 }
 
 function chooseConversationStyle(style) {
-  if (style === conversationStyle) return conversationStyleWrites;
+  if (style === conversationStyle && conversationStyleUserSet) return conversationStyleWrites;
+  conversationStyleUserSet = true;
   conversationStyle = style;
   const revision = ++conversationStyleRevision;
   conversationStylePending += 1;
@@ -397,10 +411,15 @@ function chooseConversationStyle(style) {
         body: JSON.stringify({ style }),
       });
       confirmedConversationStyle = stored.conversation_style;
+      confirmedConversationStyleUserSet = stored.conversation_style_user_set ?? true;
+      if (revision === conversationStyleRevision) conversationStyleUserSet = confirmedConversationStyleUserSet;
       if (revision === conversationStyleRevision) sendConversationStyle();
     } catch (error) {
       console.error("[conversation style update failed]", error);
-      if (revision === conversationStyleRevision) conversationStyle = confirmedConversationStyle;
+      if (revision === conversationStyleRevision) {
+        conversationStyle = confirmedConversationStyle;
+        conversationStyleUserSet = confirmedConversationStyleUserSet;
+      }
       Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
     } finally {
       conversationStylePending -= 1;
@@ -842,6 +861,10 @@ function bindMessageTurn(div, turn) {
   if (!turn || turn.id == null || !turn.session_id) return;
   div.dataset.turnId = String(turn.id);
   div.dataset.sessionId = String(turn.session_id);
+  const generation = turn.owner_generation
+    ?? (typeof activeTranscriptGeneration !== "undefined" && activeTranscriptGeneration);
+  if (generation) div.dataset.ownerGeneration = generation;
+  window.PresentationReceipts.watch(div);
 }
 
 function spokenTurnAudio(turn) {
@@ -1223,7 +1246,7 @@ async function keptPublications() {
   if (!kept.size || !captureRecoveryStore) return [];
   const rows = await captureRecoveryStore.publications() ?? [];
   return rows.filter((row) => kept.get(row.id) === row.session && row.pcm?.length).map((row) => ({
-    id: row.id, session: row.session, pcm: row.pcm, settle: (outcome) => settleKeptPublication(row, outcome),
+    ...row, settle: (outcome) => settleKeptPublication(row, outcome),
   }));
 }
 
@@ -1334,6 +1357,7 @@ function silenceRepliesForTalk(token) {
   talkContact = token;
   talkSilencesReplies = true;
   botAudio.muted = true;
+  markLivePlayoutInaudible();
   window.Companion?.stopPlayback?.();
 }
 
@@ -1404,6 +1428,7 @@ function restoreRepliesAfterTalk() {
 function applySpeaker() {
   const on = speakerOverride;
   botAudio.muted = !on || talkSilencesReplies || pauseSilencesReply || handsFreeSilencesReply;
+  markLivePlayoutInaudible();
   const button = $("speaker");
   button.setAttribute("aria-pressed", String(on));
   button.querySelector("use")?.setAttribute("href", on ? "#i-speaker" : "#i-mute");
@@ -1479,6 +1504,7 @@ function releaseTurnHold() {
 // unrenewed, the server lets it lapse.
 const USER_SPEAKING_HEARTBEAT_MS = 2000;
 let userSpeaking = null;
+let activeLivePlayout = null;
 // The reply playing when the owner started speaking again is silenced. Not
 // `talkSilencesReplies`: in hands-free the mic stays pressed, so that one would
 // never be restored.
@@ -1487,6 +1513,92 @@ let handsFreeSilencesReply = false;
 let liveReplyStartedAt = null;
 // Durable voice notices that came due while the owner was speaking again.
 const voiceNoticesDeferred = new Map();
+
+function livePlayoutInaudible() {
+  return !speakerOverride || talkSilencesReplies || pauseSilencesReply || handsFreeSilencesReply
+    || botAudio.muted || botAudio.volume === 0 || botAudio.paused
+    || botAudio.srcObject?.getAudioTracks().some(track => track.muted);
+}
+
+function markLivePlayoutInaudible() {
+  if (activeLivePlayout && livePlayoutInaudible()) activeLivePlayout.wasInaudible = true;
+}
+
+function noteLivePlayoutStopped() {
+  if (activeLivePlayout) activeLivePlayout.wasInaudible = true;
+}
+
+function interruptLivePlayout(connection = pc) {
+  if (activeLivePlayout?.connection === connection) activeLivePlayout.wasInterrupted = true;
+}
+
+botAudio.addEventListener("volumechange", markLivePlayoutInaudible);
+botAudio.addEventListener("pause", noteLivePlayoutStopped);
+botAudio.addEventListener("mute", noteLivePlayoutStopped);
+
+async function inboundAudioSamples(connection) {
+  try {
+    const report = await connection.getStats();
+    const streams = [...report.values()].filter(stat => stat.type === "inbound-rtp" && stat.kind === "audio");
+    if (streams.length !== 1) return null;
+    const { id, codecId, totalSamplesReceived: received, concealedSamples: concealed, totalAudioEnergy: energy } = streams[0];
+    const rate = report.get(codecId)?.clockRate;
+    if (!id || !codecId || !Number.isFinite(rate) || rate <= 0
+      || !Number.isSafeInteger(received) || !Number.isSafeInteger(concealed)
+      || concealed < 0 || received < concealed) return null;
+    return { id, codecId, rate, received, concealed, energy };
+  } catch {
+    return null;
+  }
+}
+
+async function finishLivePlayout(playout, minimumMs) {
+  const { connection, dataChannel, samplesAtStart, sessionId, answerTurnId, ownerGeneration } = playout;
+  const [start, end] = await Promise.all([samplesAtStart, inboundAudioSamples(connection)]);
+  if (activeLivePlayout !== playout) return;
+  activeLivePlayout = null;
+  if (playout.wasInaudible || playout.wasInterrupted || livePlayoutInaudible()
+    || connection !== pc || !isActiveChannel(dataChannel) || connection.connectionState !== "connected"
+    || sessionId !== openSessionId || (activeTranscriptGeneration && ownerGeneration !== activeTranscriptGeneration)
+    || !start || !end || end.id !== start.id || end.codecId !== start.codecId || end.rate !== start.rate) return;
+  const received = end.received - start.received;
+  const concealed = end.concealed - start.concealed;
+  if (received < minimumMs * end.rate / 1000 || concealed < 0 || received <= concealed) return;
+  // A live track can keep receiving silence between answers.
+  if (Number.isFinite(start.energy) && Number.isFinite(end.energy) && end.energy <= start.energy) return;
+  window.PresentationReceipts.liveAudioCompleted({ sessionId, answerTurnId, ownerGeneration });
+}
+
+function handleLivePlayout(message, connection, dataChannel) {
+  const { session_id: sessionId, answer_turn_id: answerTurnId, owner_generation: ownerGeneration } = message;
+  if (!window.PresentationReceipts.enabled || sessionId !== openSessionId || !sessionId
+    || typeof ownerGeneration !== "string" || !ownerGeneration || !acceptsTranscriptEvent(message)
+    || !Number.isSafeInteger(answerTurnId) || answerTurnId <= 0 || !isActiveChannel(dataChannel)) return;
+  const playout = activeLivePlayout;
+  const samePeer = playout?.connection === connection && playout.dataChannel === dataChannel;
+  const sameAnswer = samePeer && playout.sessionId === sessionId && playout.answerTurnId === answerTurnId
+    && playout.ownerGeneration === ownerGeneration;
+  if (message.phase === "start") {
+    if (sameAnswer) return;
+    activeLivePlayout = {
+      sessionId, answerTurnId, ownerGeneration, connection, dataChannel,
+      startedMonoMs: performance.now(), wasInaudible: Boolean(livePlayoutInaudible()),
+      wasInterrupted: Boolean((samePeer && !playout.ending) || userSpeaking
+        || connection.connectionState !== "connected" || document.visibilityState !== "visible"
+        || document.documentElement.classList.contains("therapy-covered")),
+      samplesAtStart: inboundAudioSamples(connection), ending: false,
+    };
+  } else if (message.phase === "end" && sameAnswer && !playout.ending) {
+    const minimumMs = message.audio_ms * 0.85;
+    if (message.completed !== true || !Number.isSafeInteger(message.audio_ms) || message.audio_ms <= 0
+      || performance.now() - playout.startedMonoMs < minimumMs) {
+      activeLivePlayout = null;
+      return;
+    }
+    playout.ending = true;
+    void finishLivePlayout(playout, minimumMs);
+  }
+}
 
 function sendUserSpeaking(active, reason) {
   if (!userSpeaking || !isActiveChannel()) return;
@@ -1498,6 +1610,7 @@ function sendUserSpeaking(active, reason) {
 }
 
 function userSpeakingBegan(turnId) {
+  interruptLivePlayout();
   if (userSpeaking?.turnId === turnId) return;
   userSpeakingEnded(userSpeaking?.turnId, "cancelled");
   userSpeaking = {turnId, seq: 0, timer: setInterval(() => sendUserSpeaking(true, "heartbeat"), USER_SPEAKING_HEARTBEAT_MS)};
@@ -2662,9 +2775,16 @@ function openAudioTurnStorage(onLateOpen = null, {
   });
 }
 
-let audioTurnStorageDatabase = openAudioTurnStorage(adoptLateAudioTurnStorage);
+function openScopedAudioTurnStorage(onLateOpen, options = {}) {
+  const ready = window.TherapyAccountGate?.accountReady;
+  if (!ready) return openAudioTurnStorage(onLateOpen, options);
+  return ready.then(accountId => openAudioTurnStorage(onLateOpen, accountId
+    ? {...options, name: `${options.name ?? AUDIO_TURN_OUTBOX_DB}:${accountId}`} : options));
+}
+
+let audioTurnStorageDatabase = openScopedAudioTurnStorage(adoptLateAudioTurnStorage);
 // A separate database lets already-open legacy tabs keep writing without pruning these drafts.
-let protectedAudioDraftDatabase = openAudioTurnStorage((database) => {
+let protectedAudioDraftDatabase = openScopedAudioTurnStorage((database) => {
   protectedAudioDraftDatabase = Promise.resolve(database);
   audioTurnOutboxHydration = hydrateAudioTurnOutbox();
 }, { name: PROTECTED_AUDIO_DRAFT_DB, version: 1, stores: [PROTECTED_AUDIO_DRAFT_STORE] });
@@ -7363,6 +7483,10 @@ async function connect(
       }
       if (captureRuntime.ack(msg, dataChannel)) return;
       if (pc !== connection || channel !== dataChannel) return;
+      if (msg.type === "answer_playout") {
+        handleLivePlayout(msg, connection, dataChannel);
+        return;
+      }
       // A session frame keeps compatibility with servers predating explicit readiness.
       if (msg.type === "control_ready" || msg.type === "session") {
         serverControlReady = true;
@@ -7489,6 +7613,7 @@ async function connect(
       Transport.observe({ channel: dataChannel.readyState });
     };
     dataChannel.onclose = () => {
+      if (activeLivePlayout?.dataChannel === dataChannel) interruptLivePlayout(connection);
       clearAudioTurnAckDeadlinesForChannel(dataChannel);
       telemetry.enqueue({ name: "data_channel_state", outcome: "disconnected" });
       queueMicrotask(observeChannel);
@@ -7520,6 +7645,11 @@ async function connect(
     connection.ontrack = (event) => {
       if (pc !== connection) return;
       botAudio.srcObject = event.streams[0];
+      if (event.track?.kind === "audio") {
+        event.track.addEventListener("mute", () => {
+          if (pc === connection && botAudio.srcObject === event.streams[0]) noteLivePlayoutStopped();
+        });
+      }
       listenForBotAudio(event.streams[0]);
       const playback = botAudio.play();
       if (playback) {
@@ -7542,6 +7672,7 @@ async function connect(
     };
     connection.onconnectionstatechange = () => {
       const state = connection.connectionState;
+      if (["failed", "disconnected", "closed"].includes(state)) interruptLivePlayout(connection);
       console.info(`[peer] state=${state}`);
       telemetry.enqueue({ name: "peer_state", outcome: connectionOutcome(state) });
       if (state === "connected") {
@@ -8218,6 +8349,9 @@ document.addEventListener("therapy:text-submit", (event) => {
 });
 $("history").addEventListener("click", () => setHistoryVisible(true));
 moreButton.addEventListener("click", () => { void openMoreSheet(); });
+document.addEventListener("therapy:voice-timing", () => {
+  if (isActiveChannel()) channel.send(JSON.stringify({ type: "voice_timing" }));
+});
 document.addEventListener("therapy:crisis-country", () => {
   window.CrisisResources?.announce?.(channel);
 });
@@ -8276,15 +8410,7 @@ async function openMoreSheet() {
       description: I18n.t("conversationStyleDesc"),
       group: conversation,
     },
-    {
-      id: "voice",
-      label: I18n.t("voiceTiming"),
-      value: I18n.t({
-        quick: "voiceQuick", patient: "voicePatient",
-      }[window.VoiceDock?.endpoint()] || "voiceNormal"),
-      description: I18n.t("voiceTimingDesc"),
-      group: conversation,
-    },
+    ...window.ConversationSettings.rows(conversation),
     {
       id: "sound",
       label: I18n.t("recordingSound"),
@@ -8336,6 +8462,7 @@ async function openMoreSheet() {
     });
   }
   if (window.TherapyAccountGate?.signedIn) options.push({ id: "sign-out", label: I18n.t("signOut"), group: account });
+  options.push(...window.ConversationSettings.extensionRows());
   const choice = await sheet.open({
     title: I18n.t("more"),
     options,
@@ -8351,7 +8478,7 @@ async function openMoreSheet() {
   if (choice === "language") await openLanguageSheet();
   if (choice === "style") await openConversationStyleSheet();
   if (choice === "interface") await openInterfaceLanguageSheet();
-  if (choice === "voice") await openVoiceTimingSheet();
+  await window.ConversationSettings.choose(choice, api);
   if (choice === "sound") await openRecordingSoundSheet();
   if (choice === "haptic") await openRecordingHapticSheet();
   if (choice === "debug") await openDebugNoticesSheet();
@@ -8363,6 +8490,7 @@ async function openMoreSheet() {
       await window.TherapyAccountGate.signOut();
       conversationStyle = null;
       confirmedConversationStyle = null;
+      conversationStyleUserSet = confirmedConversationStyleUserSet = false;
     } catch (error) {
       console.error("[sign-out failed]", error);
       Toast.show({ message: I18n.t("requestFailed"), duration: 6000, noticeKey: "request-failed" });
@@ -8402,10 +8530,8 @@ function openCrisisResources({ inline = false } = {}) {
     if (!dialog.open) dialog.showModal();
   };
 
-  if (inline) return showFallback();
-
   try {
-    const opened = window.CrisisResources?.open?.();
+    const opened = window.CrisisResources?.open?.({ inline });
     if (!dialog.open) showFallback();
     void Promise.resolve(opened).catch(() => {
       if (dialog.open) showFallback();
@@ -8459,28 +8585,6 @@ async function openDebugNoticesSheet() {
     cancelLabel: I18n.t("cancel"),
   });
   if (choice !== null) setVoiceDebugNotices(choice === "on");
-}
-
-async function openVoiceTimingSheet() {
-  const current = window.VoiceDock?.endpoint() || "normal";
-  const choice = await Sheet.open({
-    title: I18n.t("voiceTiming"),
-    subtitle: I18n.t("voiceTimingDesc"),
-    options: [
-      { id: "quick", label: I18n.t("voiceQuick"), description: I18n.t("voiceQuickDesc") },
-      { id: "normal", label: I18n.t("voiceNormal"), description: I18n.t("voiceNormalDesc") },
-      { id: "patient", label: I18n.t("voicePatient"), description: I18n.t("voicePatientDesc") },
-    ].map((option) => ({ ...option, selected: option.id === current })),
-    cancelLabel: I18n.t("cancel"),
-  });
-  if (choice !== null && !window.VoiceDock?.setEndpoint(choice)) {
-    const error = new Error(`Invalid voice endpoint preference: ${choice}`);
-    console.error("[voice timing update failed]", error);
-    Toast.show({
-      message: I18n.t("requestFailed"), duration: 6000,
-      noticeKey: "request-failed",
-    });
-  }
 }
 
 async function openConversationStyleSheet() {
@@ -9113,6 +9217,13 @@ async function loadResearchDocuments() {
 
 function settingField(label, input) {
   const wrapper = document.createElement("label");
+  if (input.type === "time") {
+    wrapper.className = "time-field";
+    const syncTime = () => { wrapper.dataset.time = input.value || "--:--"; };
+    syncTime();
+    input.addEventListener("input", syncTime);
+    input.addEventListener("change", syncTime);
+  }
   wrapper.append(textElement("span", label), input);
   return wrapper;
 }
@@ -9951,23 +10062,33 @@ $("data-restore").addEventListener("click", async () => {
   syncRestoreButton();
   await loadWorkspace();
 });
-$("data-delete").addEventListener("click", async () => {
-  const confirmation = await Sheet.text({
-    title: I18n.t("deleteAllQuestion"),
-    subtitle: I18n.t("deleteAllDesc"),
-    label: I18n.t("confirmation"),
-    saveLabel: I18n.t("delete"),
-    cancelLabel: I18n.t("cancel"),
+function confirmDeletion(buttonId, title, subtitle, path, phrase, onDeleted) {
+  $(buttonId)?.addEventListener("click", async () => {
+    const confirmation = await Sheet.text({
+      title: I18n.t(title),
+      subtitle: I18n.t(subtitle),
+      label: I18n.t("confirmation"),
+      saveLabel: I18n.t("delete"),
+      cancelLabel: I18n.t("cancel"),
+    });
+    if (confirmation !== phrase) return;
+    try {
+      await afterVoiceStops(path, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirmation }),
+      });
+    } catch (error) {
+      setStatus(`error: ${error.message}`);
+      return;
+    }
+    await onDeleted();
   });
-  if (confirmation !== "DELETE EVERYTHING") return;
-  try {
-    await afterVoiceStops("/api/data", { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirmation: "DELETE EVERYTHING" }) });
-  } catch (error) {
-    setStatus(`error: ${error.message}`);
-    return;
-  }
-  await loadWorkspace();
-});
+}
+confirmDeletion("data-delete", "deleteAllQuestion", "deleteAllDesc",
+  "/api/data", "DELETE EVERYTHING", loadWorkspace);
+confirmDeletion("account-delete", "deleteAccountQuestion", "deleteAccountDesc",
+  "/api/auth/account", "DELETE MY ACCOUNT", () => location.replace("/signin.html"));
 
 $("speaker").addEventListener("click", () => {
   speakerOverride = !speakerOverride;
@@ -10638,14 +10759,17 @@ document.addEventListener("therapy:voice-end", (event) => {
 // abandon a gesture. `pagehide` remains a second chance to release the live-path
 // hold when the browser tears the context down without delivering that event.
 window.addEventListener("pagehide", releaseTurnHold);
+window.addEventListener("pagehide", () => interruptLivePlayout());
 window.addEventListener("pagehide", () => userSpeakingEnded(userSpeaking?.turnId, "lifecycle"));
 document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") interruptLivePlayout();
   if (document.hidden) userSpeakingEnded(userSpeaking?.turnId, "lifecycle");
 });
 
 // The account gate covers the page while the sign-in is locked. The call stays
 // up, but nothing behind a lock screen may hold the microphone.
 document.addEventListener("therapy:covered", () => {
+  interruptLivePlayout();
   revokeVoiceInput();
   const reached = ledgerCapture(captureGraph) && (captureGraph.source
     || [...nativeRows.values()].some(row => row.graph === captureGraph && !row.ended));
@@ -10886,7 +11010,14 @@ if (!window.CrisisResources) {
 window.addEventListener("focus", () => { void reportTimezone(); });
 
 function captureRoute() {
-  return {owner: conversationOwnershipToken, session: openSessionId};
+  const persona = chat.querySelector(".msg[data-persona]")?.dataset.persona
+    || window.Companion?.pickedPersona?.();
+  return {owner: conversationOwnershipToken, session: openSessionId, persona, accountId: voiceAccountId()};
+}
+
+function voiceAccountId() {
+  const gate = window.TherapyAccountGate;
+  return gate ? gate.accountId : null;
 }
 
 function captureClockUs() {
@@ -10903,13 +11034,10 @@ function knownLegacyPublications(ready) {
 
 // A kept recording, posted to its own conversation: "accepted" once the server holds it,
 // "gone" when it never will (deleted conversation, conflicting, invalid or oversized audio).
-async function postKeptRecording({id, session, pcm}) {
-  if (!navigator.onLine) return "retry";
+async function postKeptRecording(intent) {
   try {
-    const response = await fetch(
-      `/api/sessions/${encodeURIComponent(session)}/voice-turns/${encodeURIComponent(id)}`,
-      {method: "POST", headers: {"Content-Type": "application/octet-stream"}, body: pcm},
-    );
+    const response = await uploadVoiceTurn(intent);
+    if (!response) return "retry";
     if (response.ok) return "accepted";
     return [409, 410, 413, 422].includes(response.status) ? "gone" : "retry";
   } catch {
@@ -10919,25 +11047,34 @@ async function postKeptRecording({id, session, pcm}) {
 
 // A released turn's audio, posted while its conversation is open: true once the server holds it.
 // The channel carried 21-32 KB/s on the owner's phone, where this took 1.9 s for 1 MB.
-async function postReleasedTurn({id, session, pcm, signal}) {
-  if (!navigator.onLine) return false;
+async function postReleasedTurn(intent) {
   try {
-    const response = await fetch(
-      `/api/sessions/${encodeURIComponent(session)}/voice-turns/${encodeURIComponent(id)}?existing=1`,
-      {method: "POST", headers: {"Content-Type": "application/octet-stream"}, body: pcm, signal},
-    );
-    return response.ok;
+    return (await uploadVoiceTurn(intent, true))?.ok === true;
   } catch {
     return false;
   }
+}
+
+function uploadVoiceTurn({id, session, pcm, persona, accountId = null, signal, onset}, existing = false) {
+  if (!navigator.onLine || voiceAccountId() !== accountId) return null;
+  const query = new URLSearchParams(onset);
+  if (existing) query.set("existing", "1");
+  if (persona) query.set("persona", persona);
+  const search = query.toString();
+  const suffix = search ? `?${search}` : "";
+  return fetch(`/api/sessions/${encodeURIComponent(session)}/voice-turns/${encodeURIComponent(id)}${suffix}`, {
+    method: "POST", body: pcm, signal,
+    headers: {"Content-Type": "application/octet-stream", "X-Therapy-Account": accountId ?? "local"},
+  });
 }
 
 // Whether a hands-free pause ends the thought, from the server's Smart Turn. The runtime bounds
 // the wait and ends the turn on anything but "extend".
 async function askTurnComplete(pcm, signal) {
   if (!navigator.onLine) return "commit";
-  const response = await fetch("/api/voice/turn-complete",
-    {method: "POST", headers: {"Content-Type": "application/octet-stream"}, body: pcm, signal});
+  const response = await fetch("/api/voice/turn-complete", {
+    method: "POST", headers: {"Content-Type": "audio/pcmu"}, body: CaptureV62.encodeMuLaw(pcm), signal,
+  });
   return response.ok ? (await response.json()).decision : "commit";
 }
 
@@ -10948,7 +11085,7 @@ function keptRecordingSettled({id, session, outcome}) {
 }
 
 function initializeCaptureRuntime() {
-  captureRecoveryStore = new CaptureV62.RecoveryStore();
+  captureRecoveryStore = new CaptureV62.RecoveryStore({accountReady: window.TherapyAccountGate?.accountReady});
   captureRecoveryStore.subscribe(clearAudioTurnStorageFullNotice);
   captureRuntime = new CaptureV62.CaptureRuntime({
     store: captureRecoveryStore,
@@ -10958,6 +11095,7 @@ function initializeCaptureRuntime() {
     resolutionBudgetMs: AUDIO_TURN_PENDING_RESOLUTION_BUDGET_MS,
     post: postReleasedTurn,
     checkTurn: askTurnComplete,
+    captureOnset: window.PresentationReceipts.onset,
   });
   captureRuntime.meterPolicy({replyPlaying});
   voiceOutbox = new CaptureV62.VoiceOutbox({
@@ -10966,6 +11104,11 @@ function initializeCaptureRuntime() {
     post: postKeptRecording,
     settled: keptRecordingSettled,
     publications: keptPublications,
+    accountId: voiceAccountId,
+  });
+  document.addEventListener("therapy:account-changed", () => {
+    if (voiceAccountId() === undefined) voiceOutbox.pause();
+    else voiceOutbox.retryNow();
   });
   window.addEventListener("online", () => voiceOutbox.retryNow());
 }
@@ -11124,6 +11267,7 @@ function applyGraphEffect(graph, effect) {
   }
   if (graph === captureGraph && effect.type === "detector" && effect.edge === "onset" && replyPlaying) {
     bargeInConfirmed = true;
+    interruptLivePlayout();
   }
   if (graph === captureGraph && effect.type === "detector" && effect.edge === "endpoint") {
     endRefusedHandsFreeUtterance();

@@ -10,9 +10,13 @@ typed turns lives in dialogue/language_choice.py (lingua, word-level).
 import os
 import unicodedata
 from collections.abc import Sequence
+from statistics import mean
+from typing import Literal, Protocol
 
 SUPPORTED_LANGUAGES = ("en", "es", "pt")
 DEFAULT_LANGUAGE = "en"
+
+type TranscriptQuality = Literal["high", "low", "empty", "unknown"]
 
 
 def whisper_model() -> str:
@@ -125,6 +129,44 @@ def genuine_foreign_speech(detected: str | None, text: str) -> bool:
 #: verdict and the account of the verdict cannot drift apart. The no-speech line
 #: is a parameter instead because the service sets it and callers vary it.
 MIN_AVG_LOGPROB = -1.2
+
+
+class _ScoredWhisperSegment(Protocol):
+    @property
+    def text(self) -> str: ...
+
+    @property
+    def no_speech_prob(self) -> float: ...
+
+    @property
+    def avg_logprob(self) -> float: ...
+
+
+def classify_whisper_quality(
+    segments: Sequence[_ScoredWhisperSegment], *, no_speech_threshold: float = 0.6,
+) -> TranscriptQuality:
+    """Describe confidence in kept words without changing what Whisper keeps."""
+    if not any(segment.text.strip() for segment in segments) or not keep_whole_decode([
+        plausible_segment(segment.no_speech_prob, segment.avg_logprob, no_speech_threshold)
+        for segment in segments
+    ]):
+        return "empty"
+    logprobs = [segment.avg_logprob for segment in segments]
+    if (
+        any(segment.no_speech_prob > 0.6 for segment in segments)
+        or mean(logprobs) < -0.9
+        or min(logprobs) < MIN_AVG_LOGPROB
+    ):
+        return "low"
+    return "high"
+
+
+def joined_transcript_quality(qualities: Sequence[TranscriptQuality]) -> TranscriptQuality:
+    if "low" in qualities:
+        return "low"
+    if "unknown" in qualities:
+        return "unknown"
+    return "high" if "high" in qualities else "empty"
 
 
 def failed_thresholds(

@@ -186,21 +186,30 @@ def test_without_required_auth_nothing_changes(
 _GATE = '<script src="/ui/account-gate.js"></script>'
 
 
-def test_the_app_page_is_todays_file_while_accounts_are_off(
+def test_legacy_page_is_the_public_template_stamped_with_the_manifest(
     client: HttpTestClient,
 ) -> None:
     shipped = (Path(app_mod.__file__).parent / "static" / "index.html").read_bytes()
 
     page = client.get("/")
 
-    assert page.content == shipped
-    assert _GATE.encode() not in shipped
+    shell = client.get("/api/version").json()["shell"]
+    rendered = re.sub(
+        rb'(<meta name="therapy-shell-version" content=")[^"]+">',
+        lambda match: match[1] + shell.encode() + b'">',
+        shipped,
+    )
+    alias = f"/_shell/{shell.removeprefix('therapy-shell-')}".encode()
+    assert page.content.replace(alias, b"") == rendered
+    assert _GATE.encode() not in page.content
 
 
 def test_the_app_page_loads_the_gate_before_the_app_when_accounts_are_on(
     accounts: Accounts,
 ) -> None:
-    page = accounts.anonymous.get("/").text
+    response = accounts.anonymous.get("/")
+    digest = response.headers["X-Therapy-Shell-Manifest"]
+    page = response.text.replace(f"/_shell/{digest}", "")
 
     assert page.count(_GATE) == 1
     assert page.index(_GATE) < page.index('<script src="/capture-v62/i18n.js">')
@@ -209,8 +218,11 @@ def test_the_app_page_loads_the_gate_before_the_app_when_accounts_are_on(
 def test_the_account_gate_is_the_first_script_in_the_v62_homepage(
     accounts: Accounts,
 ) -> None:
-    page = accounts.anonymous.get("/").text
-    scripts = re.findall(r'<script\b[^>]*\bsrc="([^"]+)"', page)
+    response = accounts.anonymous.get("/")
+    digest = response.headers["X-Therapy-Shell-Manifest"]
+    aliases = re.findall(r'<script\b[^>]*\bsrc="([^"]+)"', response.text)
+    assert all(alias.startswith(f"/_shell/{digest}/") for alias in aliases)
+    scripts = [alias.removeprefix(f"/_shell/{digest}") for alias in aliases]
 
     assert scripts.count("/ui/account-gate.js") == 1
     assert scripts[0] == "/ui/account-gate.js"

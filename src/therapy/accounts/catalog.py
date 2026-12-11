@@ -23,6 +23,7 @@ from typing import Any, Final, Literal
 
 from therapy.accounts.unlock import PasswordHash, hash_pin, pin_matches
 from therapy.control_format import check_compatibility
+from therapy.extensions import SessionTransition, get_extensions
 
 CATALOG_DIRECTORY: Final = "accounts"
 CATALOG_NAME: Final = "catalog.db"
@@ -579,6 +580,14 @@ class Catalog:
                 (account_id,),
             )
             connection.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+        self.notify_account_removed(account_id)
+
+    @staticmethod
+    def notify_account_removed(account_id: str) -> None:
+        event = SessionTransition(installation_id=None, account_id=account_id)
+        for extension in get_extensions():
+            if extension.on_account_removed is not None:
+                extension.on_account_removed(event)
 
     def create_invitation(
         self, *, ttl_seconds: float, owner: bool = False
@@ -1024,9 +1033,18 @@ class Catalog:
         return token
 
     def resolve_session(self, token: str) -> SignedIn | None:
+        return self._resolve_session(token, touch=True)
+
+    def resolve_session_read_only(self, token: str) -> SignedIn | None:
+        """Resolve validity and effective lock state without settling either clock."""
+        return self._resolve_session(token, touch=False)
+
+    def _resolve_session(self, token: str, *, touch: bool) -> SignedIn | None:
         now = self._now()
         token_hash = _digest(token)
         with self._connect() as connection:
+            if not touch:
+                connection.execute("BEGIN")
             row = connection.execute(
                 "SELECT s.id, s.account_id, s.last_seen_at, s.absolute_expires_at, s.revoked_at,"
                 " l.account_id IS NOT NULL, a.disabled_at"
@@ -1047,14 +1065,17 @@ class Catalog:
                 or now >= float(last_seen) + IDLE_SESSION_SECONDS
             ):
                 return None
-            if now - float(last_seen) >= _LAST_SEEN_WRITE_SECONDS:
+            if touch and now - float(last_seen) >= _LAST_SEEN_WRITE_SECONDS:
                 connection.execute(
                     "UPDATE sign_in_sessions SET last_seen_at = ? WHERE token_hash = ?",
                     (now, token_hash),
                 )
             lock = _session_lock(connection, str(session_id))
             assert lock is not None
-            locked = self._settle_lock(connection, str(session_id), lock, now)
+            locked = (
+                self._settle_lock(connection, str(session_id), lock, now)
+                if touch else lock.protected and self._lapsed(lock, now)
+            )
         return SignedIn(
             account_id=str(account_id),
             session_id=str(session_id),

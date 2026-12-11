@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import os
 import time
 from collections.abc import AsyncGenerator, Callable, Mapping
@@ -34,6 +35,7 @@ from urllib.parse import urlencode
 
 import numpy as np
 
+from therapy.perception.stt import TranscriptQuality
 from therapy.speech import providers
 
 SCRIBE_URL: Final = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
@@ -80,6 +82,31 @@ class ScribeTranscript:
     text: str
     #: `en`, `es`, `pt` (or another ISO 639-1 code), None when undetected.
     language: str | None
+    quality: TranscriptQuality = "unknown"
+
+
+def _transcript_quality(text: str, words: object) -> TranscriptQuality:
+    if not text:
+        return "empty"
+    if not isinstance(words, list):
+        return "unknown"
+    scores: list[float] = []
+    incomplete = False
+    for word in cast(list[object], words):
+        if not isinstance(word, dict):
+            incomplete = True
+            continue
+        fields = cast(dict[str, object], word)
+        if fields.get("type") in ("spacing", "audio_event"):
+            continue
+        score = fields.get("logprob")
+        if isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(score) and score <= 0:
+            scores.append(score)
+        else:
+            incomplete = True
+    if any(score < -0.9 for score in scores):
+        return "low"
+    return "high" if scores and not incomplete else "unknown"
 
 
 def silent(pcm: bytes) -> bool:
@@ -168,15 +195,18 @@ class ScribeSession:
                 message = _message(await self._socket.recv())
                 kind = message.get("message_type")
                 if kind == "committed_transcript":
-                    text = str(message.get("text") or "")
+                    text = str(message.get("text") or "").strip()
                     if self._language is not None:
-                        self._transcript = ScribeTranscript(text.strip(), normalize_language(self._language))
+                        self._transcript = ScribeTranscript(
+                            text, normalize_language(self._language), _transcript_quality(text, message.get("words")),
+                        )
                         return
                 elif kind == "committed_transcript_with_timestamps":
-                    final = message.get("text")
+                    final = text if text is not None else str(message.get("text") or "").strip()
                     self._transcript = ScribeTranscript(
-                        (text if text is not None else str(final or "")).strip(),
+                        final,
                         normalize_language(message.get("language_code")),
+                        _transcript_quality(final, message.get("words")),
                     )
                     return
         except Exception as exc:  # noqa: BLE001 - reported to the next send or result
@@ -264,6 +294,7 @@ class ScribeSTT:
             query["language_code"] = _language_code(language)
         else:
             query["include_language_detection"] = "true"
+            query["include_timestamps"] = "true"
         return f"{self._url}?{urlencode(query)}"
 
     @asynccontextmanager
@@ -297,7 +328,7 @@ class ScribeSTT:
         A silent recording is heard as nothing without opening a connection.
         """
         if silent(pcm):
-            return ScribeTranscript("", None)
+            return ScribeTranscript("", None, "empty")
         async with self.session(language) as session:
             chunks = [pcm[at : at + CHUNK_BYTES] for at in range(0, len(pcm), CHUNK_BYTES)]
             for index, chunk in enumerate(chunks):

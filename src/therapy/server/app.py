@@ -25,12 +25,12 @@ from collections.abc import (
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import partial, wraps
+from functools import lru_cache, partial, wraps
 from hashlib import sha256
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from types import FrameType
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Never, cast
 
 from therapy.control_format import check_compatibility
 
@@ -45,7 +45,7 @@ if TYPE_CHECKING:
     from therapy.knowledge.insight import InsightService
     from therapy.knowledge.research import ResearchKB
     from therapy.knowledge.user_model import UserModel
-    from therapy.memory.store import RecoveryPlacement
+    from therapy.memory.store import RecoveryPlacement, VoiceIntakeRecord
     from therapy.observability.gc_pauses import HeapFreeze
     from therapy.voice.protocol import SessionStateMessage
     from therapy.voice.push import Landing
@@ -66,26 +66,34 @@ from fastapi import (
     UploadFile,
     WebSocket,
 )
+from fastapi.params import Depends as DependParam
 from fastapi.responses import (
     FileResponse,
-    HTMLResponse,
     JSONResponse,
     PlainTextResponse,
     Response,
 )
 from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, StrictFloat
 from starlette import formparsers
 from starlette.background import BackgroundTask
+from starlette.datastructures import Headers
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
+from starlette.requests import ClientDisconnect
 from starlette.routing import BaseRoute, Mount
-from starlette.staticfiles import PathLike as StaticPath
 from starlette.types import Scope
 
 from therapy import __version__
-from therapy.accounts.catalog import Catalog, catalog_for, member_accounts
+from therapy.accounts.catalog import (
+    Catalog,
+    catalog_for,
+    default_data_dir,
+    member_accounts,
+)
 from therapy.accounts.middleware import SESSION_COOKIE, AccountMiddleware
+from therapy.accounts.policy import extension_route_for, register_extension_route_policy
 from therapy.accounts.routes import (
     accounts_on,
     on_disable,
@@ -113,7 +121,25 @@ from therapy.dialogue.policy import (
     request_crisis_country,
     select_crisis_resources,
 )
-from therapy.dialogue.styles import CONVERSATION_STYLES, ConversationStyle
+from therapy.dialogue.styles import CONVERSATION_STYLES
+from therapy.extensions import (
+    ExtensionAsset,
+    ExtensionPushType,
+    ExtensionRouteDescriptor,
+    ReadingComfort,
+    VoiceTiming,
+    get_extensions,
+    install_extensions,
+    load_extensions,
+    run_extensions,
+)
+from therapy.lifecycle import (
+    account_erase_operation,
+    begin_operation,
+    complete_operation,
+    lifecycle_enabled,
+    pending_account_erases,
+)
 from therapy.memory import MemoryStore
 from therapy.memory.search import Snippet, normalize_query
 from therapy.memory.store import (
@@ -121,6 +147,16 @@ from therapy.memory.store import (
     RowDict,
     StaleTranscriptGenerationError,
     resume_window_secs,
+)
+from therapy.observability.model import (
+    HTTP_ROUTE_MANIFEST,
+    RoutePolicy,
+    register_route_manifest,
+)
+from therapy.presentation import (
+    PresentationReceiptBody,
+    record_capture_onset,
+    submit_presentation_receipt,
 )
 from therapy.server import (
     E2E_WITNESS_HEADER,
@@ -148,6 +184,7 @@ from therapy.server.schemas import (
     ClientTelemetryEvent,
     ConversationStylePut,
     CrisisCountryPatch,
+    DeleteAccountRequest,
     DeleteAllRequest,
     GraphEdgePatch,
     GraphNodePatch,
@@ -161,6 +198,14 @@ from therapy.server.schemas import (
     TopicSuppressionRequest,
     TurnDisplayReceipt,
     TurnRequest,
+)
+from therapy.server.shell_manifest import (
+    MANIFEST_HEADER,
+    ShellAsset,
+    ShellManifest,
+    ShellManifestArchive,
+    build_shell_manifest,
+    split_shell_alias,
 )
 from therapy.speech import scribe
 from therapy.speech.providers import provider_from_environment
@@ -204,6 +249,7 @@ MAX_CLIENT_TELEMETRY_BYTES = 16 * 1024
 _TURN_CHECK_PATH = "/api/voice/turn-complete"
 #: A hands-free pause's Smart Turn check: at most the model's 8 s of 16 kHz PCM16.
 _TURN_CHECK_MAX_BYTES = 8 * 16_000 * 2
+_TURN_CHECK_MULAW = "audio/pcmu"
 #: Any other `/api` body. The widest schema-valid one (a research block
 #: correction) is under a quarter of this.
 MAX_API_BODY_BYTES = 1024 * 1024
@@ -888,8 +934,8 @@ async def _prewarm_models() -> None:
     into it went unanswered entirely. Whichever runs last runs late; nothing
     finishes sooner for having been started together.
 
-    Conversations run in the workers, so nothing of the voice stack is imported
-    here and no speech detector built (C2 G12): main keeps only what it uses itself.
+    Conversations run in the workers (C2 G12). Main warms Smart Turn for its
+    hands-free HTTP probe and leaves connection-specific models to the workers.
 
     Readiness follows along, so that anyone who cares whether this server can
     actually hear yet — or speak yet — can ask instead of guessing.
@@ -918,6 +964,7 @@ async def _prewarm_models() -> None:
         )
         and warmed
     )
+    await _prewarm_phase("smart_turn", asyncio.to_thread(_warm_http_smart_turn))
     report_e2e_warm_phase("reply setup")
     warmed = await _prewarm_phase("llm", _prewarm_llm()) and warmed
     report_e2e_warm_phase("STT prewarm")
@@ -1072,6 +1119,12 @@ def _preload_the_language_detector() -> None:
     preload_language_models()
 
 
+def _warm_http_smart_turn() -> None:
+    from therapy.integrations.pipecat.pipeline import predict_turn_completion
+
+    predict_turn_completion(bytes(2))
+
+
 def _positive_seconds(name: str, default: float) -> float:
     try:
         seconds = float(os.environ.get(name, default))
@@ -1114,11 +1167,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     reader = OfferSnapshotReader()
     try:
         _expensive_limits = limits.load(os.environ)
+        manifest = _shell_manifest()
+        await asyncio.to_thread(_shell_archive().persist, manifest)
+        for extension in get_extensions():
+            if extension.recover_lifecycle is not None:
+                await asyncio.to_thread(extension.recover_lifecycle)
+        if auth_required() and get_extensions():
+            await asyncio.to_thread(_mark_extension_erases)
         provider_from_environment()
         scribe.configured()
         await reader.start()
         app.state.offer_snapshot_reader = reader
-        async with _serving(app):
+        async with run_extensions(app), _serving(app):
             report_e2e_boot_phase("listener bind")
             yield
     finally:
@@ -1760,7 +1820,15 @@ class _ApiRequestEventMiddleware:
         )
 
 
-def _api_body_limit(path: str) -> int:
+def _turn_check_media_type(value: str) -> str:
+    return value.split(";", 1)[0].strip().lower()
+
+
+def _turn_check_body_limit(media_type: str) -> int:
+    return _TURN_CHECK_MAX_BYTES // 2 if media_type == _TURN_CHECK_MULAW else _TURN_CHECK_MAX_BYTES
+
+
+def _api_body_limit(path: str, scope: Scope) -> int:
     if path == _OFFER_PATH:
         return MAX_OFFER_BODY_BYTES
     if path == _CLIENT_TELEMETRY_PATH:
@@ -1768,7 +1836,8 @@ def _api_body_limit(path: str) -> int:
     if path == "/api/voice/candidate":
         return MAX_CANDIDATE_BODY_BYTES
     if path == _TURN_CHECK_PATH:
-        return _TURN_CHECK_MAX_BYTES
+        content_type = Headers(scope=scope).get("content-type", "")
+        return _turn_check_body_limit(_turn_check_media_type(content_type))
     if _VOICE_TURN_PATH.fullmatch(path):
         return _OUTBOX_MAX_BYTES
     if path == _RESTORE_UPLOAD_PATH:
@@ -1835,7 +1904,7 @@ class _ApiBodyBoundMiddleware:
         if scope["type"] != "http" or not path.startswith("/api"):
             await self.app(scope, receive, send)
             return
-        limit = _api_body_limit(path)
+        limit = _api_body_limit(path, scope)
         is_post = scope["method"] == "POST"
         is_restore = path == _RESTORE_UPLOAD_PATH
         is_voice_turn = _VOICE_TURN_PATH.fullmatch(path) is not None
@@ -2045,7 +2114,7 @@ def _notify_answer_ready(session_id: str) -> int:
 
 @per_account
 def _data(data_dir: Path | None) -> "DataSovereignty":
-    """Return the complete owner-data coordinator over shared services."""
+    """Return this account's data coordinator over shared services."""
     from therapy.data import DataSovereignty
 
     return DataSovereignty(
@@ -2282,12 +2351,8 @@ app.add_api_route("/ready", _ready_route, methods=["GET"], name="ready")
 
 @app.get("/api/version")
 def app_version(response: Response) -> dict[str, str]:
-    worker = (STATIC_DIR / "sw.js").read_text(encoding="utf-8")
-    match = re.search(r'^const CACHE = "([^"]+)";$', worker, re.M)
-    if match is None:
-        raise HTTPException(status_code=503, detail="Shell version unavailable")
     response.headers["Cache-Control"] = "no-store"
-    return {"shell": match[1]}
+    return {"shell": _shell_manifest().cache_name}
 
 
 def ready() -> dict[str, object]:
@@ -2958,30 +3023,40 @@ async def add_voice_candidate(
     return {"attached": attached}
 
 
-@app.post(_TURN_CHECK_PATH)
-async def voice_turn_complete(request: Request) -> dict[str, str | float]:
+@app.post(_TURN_CHECK_PATH, response_model=dict[str, str | float])
+async def voice_turn_complete(request: Request) -> dict[str, str | float] | Response:
     """Whether a hands-free pause ends the owner's thought, by Smart Turn v3.2.
 
-    The body is the open turn's last 8 s at most, as 16 kHz mono 16-bit PCM.
+    The body is up to 8 s of 16 kHz mono audio in PCM16 or G.711 µ-law.
     The page asks at each pause and ends the turn on anything but a timely
     `"extend"`, so a refusal or an error here never holds a recording open.
     """
+    media_type = _turn_check_media_type(request.headers.get("content-type", ""))
+    mulaw = media_type == _TURN_CHECK_MULAW
+    if not mulaw and media_type != "application/octet-stream":
+        raise HTTPException(status_code=415, detail="Expected application/octet-stream or audio/pcmu")
+    try:
+        pcm = await request.body()
+    except ClientDisconnect:
+        return Response(status_code=499)
+    if len(pcm) > _turn_check_body_limit(media_type):
+        raise HTTPException(status_code=413, detail="More than 8 s of audio")
+    if not pcm or (not mulaw and len(pcm) % 2):
+        raise HTTPException(status_code=400, detail="Expected audio" if mulaw else "Expected 16-bit PCM")
+
     from therapy.integrations.pipecat import pipeline
     from therapy.observability.model import WorkloadClass
     from therapy.observability.telemetry import run_in_thread
 
-    content_type = request.headers.get("content-type", "").split(";", 1)[0]
-    if content_type.strip().lower() != "application/octet-stream":
-        raise HTTPException(status_code=415, detail="Expected application/octet-stream")
-    pcm = await request.body()
-    if len(pcm) > _TURN_CHECK_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="More than 8 s of audio")
-    if not pcm or len(pcm) % 2:
-        raise HTTPException(status_code=400, detail="Expected 16-bit PCM")
     try:
-        complete, probability = await run_in_thread(
-            WorkloadClass.REALTIME, pipeline.predict_turn_completion, pcm
-        )
+        def predict() -> tuple[bool, float]:
+            audio = pipeline.decode_mulaw_pcm16(pcm) if mulaw else pcm
+            timing = _store().get_voice_timing()
+            if timing == "normal":
+                return pipeline.predict_turn_completion(audio)
+            return pipeline.predict_turn_completion(audio, timing=timing)
+
+        complete, probability = await run_in_thread(WorkloadClass.REALTIME, predict)
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Turn check unavailable") from exc
     return {"decision": "commit" if complete else "extend", "probability": probability}
@@ -3343,7 +3418,9 @@ _OUTBOX_MAX_BYTES = _OUTBOX_RATE * 2 * 600
 
 @app.post("/api/sessions/{session_id}/voice-turns/{turn_id}", status_code=202)
 async def deliver_voice_turn(
-    session_id: str, turn_id: str, request: Request, existing: bool = False
+    session_id: str, turn_id: str, request: Request, existing: bool = False,
+    persona: str | None = None,
+    client_session_epoch_id: str | None = None, onset_mono_ms: float | None = None,
 ) -> dict[str, str]:
     """Accept a released voice message the page could not hand over on its channel.
 
@@ -3359,17 +3436,30 @@ async def deliver_voice_turn(
     from therapy.voice.workers.dispatcher import WorkerDispatcher
 
     _require_no_destructive_operation()
+    expected_account = request.headers.get("X-Therapy-Account")
+    account = current_account.get()
+    if expected_account is not None and expected_account != (
+        account.account_id if account is not None else "local"
+    ):
+        raise HTTPException(status_code=403, detail="Recording belongs to a different account")
     if not 1 <= len(turn_id) <= 256:
         raise HTTPException(status_code=422, detail="Invalid turn id")
-    if existing and not await asyncio.to_thread(_store().has_session, session_id):
-        raise HTTPException(status_code=404, detail="Conversation not stored yet")
     pcm = await request.body()
     if not pcm or len(pcm) % 2 or len(pcm) > _OUTBOX_MAX_BYTES:
         raise HTTPException(status_code=422, detail="Invalid recording")
+
+    def accept() -> "VoiceIntakeRecord":
+        with _destructive_freeze.writer() as admitted:
+            if not admitted:
+                _raise_destructive_operation()
+            store = _store()
+            if existing and not store.has_session(session_id):
+                raise HTTPException(status_code=404, detail="Conversation not stored yet")
+            record_capture_onset(store, session_id, turn_id, client_session_epoch_id, onset_mono_ms)
+            return store.accept_voice_intake(session_id, turn_id, pcm, _OUTBOX_RATE, persona=persona)
+
     try:
-        intake = await asyncio.to_thread(
-            _store().accept_voice_intake, session_id, turn_id, pcm, _OUTBOX_RATE
-        )
+        intake = await asyncio.to_thread(accept)
     except SessionDeletedError as exc:
         raise HTTPException(status_code=410, detail="Session deleted") from exc
     except VoiceIntakeCapacityError as exc:
@@ -3398,11 +3488,11 @@ def _wake_stream_intake_owner(session_id: str) -> None:
         gateway.wake_intake_owner(SessionId(session_id), AccountId(_gateway_account()))
 
 
-voice_stream_hub = stream_ingest.IngestHub(
-    stream_ingest.StoreAcceptor(
-        lambda: _store(), _wake_stream_intake_owner, lambda: _destructive_freeze.held
-    )
+_stream_acceptor = stream_ingest.StoreAcceptor(
+    lambda: _store(), _wake_stream_intake_owner, lambda: _destructive_freeze.held,
+    writer=_destructive_freeze.writer,
 )
+voice_stream_hub = stream_ingest.IngestHub(_stream_acceptor, admit_onset=_stream_acceptor.admit_onset)
 
 
 class _StarletteVoiceSocket:
@@ -3640,6 +3730,8 @@ def delete_session(
                 )
         provenance = None
         if exists:
+            if lifecycle_enabled():
+                begin_operation(store.session_delete_operation(session_id, mode))
             with broad_span(
                 "session_delete.evidence_policy",
                 component="knowledge",
@@ -3648,7 +3740,9 @@ def delete_session(
                 provenance = _model().delete_session_evidence(
                     session_id, remove_derived=mode == "remove_derived"
                 )
-            store.delete_session(session_id, track_physical_erase=True, mode=mode)
+            store.delete_session(
+                session_id, track_physical_erase=True, mode=mode, notify_extension=False
+            )
             gateway = _voice_gateway
             if isinstance(gateway, ForgetsSessions):
                 from_thread.run_sync(gateway.forget_sessions, (session_id,))
@@ -3675,6 +3769,8 @@ def delete_session(
                 )
             if consumed:
                 reported = recorded
+        if lifecycle_enabled():
+            complete_operation(store.session_delete_operation(session_id, reported))
         return {
             "deleted": session_id,
             "mode": reported,
@@ -4329,6 +4425,19 @@ async def _run_bounded_member_erase(
         return False
 
 
+def _mark_extension_erases() -> None:
+    pending = pending_account_erases()
+    if not pending:
+        return
+    catalog = catalog_for()
+    for account_id in pending:
+        try:
+            catalog.suspend_account(account_id)
+        except KeyError:
+            catalog.notify_account_removed(account_id)
+            complete_operation(account_erase_operation(account_id))
+
+
 async def _finish_interrupted_erases() -> None:
     """Retry marked erases without waiting on a busy member."""
     from therapy.observability.logging import emit_event
@@ -4344,10 +4453,9 @@ async def _finish_interrupted_erases() -> None:
         _erase_recovery_status(None)
         if catalog is None or candidates is None:
             try:
+                await _erase_recovery_catalog_call(_mark_extension_erases)
                 catalog = await _erase_recovery_catalog_call(catalog_for)
-                candidates = await _erase_recovery_catalog_call(
-                    catalog.interrupted_erases
-                )
+                candidates = await _erase_recovery_catalog_call(catalog.interrupted_erases)
             except (OSError, sqlite3.Error):
                 _erase_recovery_status("waiting_for_catalog")
                 await asyncio.sleep(_ERASE_RECOVERY_RETRY_S)
@@ -4360,6 +4468,7 @@ async def _finish_interrupted_erases() -> None:
                 if not await _erase_recovery_catalog_call(
                     partial(catalog.mark_erase_interrupted, account_id)
                 ):
+                    await _erase_recovery_catalog_call(_mark_extension_erases)
                     candidates.remove(account_id)
                     continue
                 if not (fds := _erase_ownership_fds()):
@@ -4368,7 +4477,11 @@ async def _finish_interrupted_erases() -> None:
                 finished = await _run_bounded_member_erase(
                     account_id, _ERASE_RECOVERY_DEADLINE_S, fds
                 )
-                candidates.remove(account_id)
+                if finished:
+                    await _erase_recovery_catalog_call(partial(catalog.notify_account_removed, account_id))
+                    await _erase_recovery_catalog_call(partial(complete_operation, account_erase_operation(account_id)))
+                if finished or account_id not in await _erase_recovery_catalog_call(pending_account_erases):
+                    candidates.remove(account_id)
                 emit_event(
                     "accounts.erase_recovered",
                     severity=logging.INFO if finished else logging.ERROR,
@@ -4642,14 +4755,18 @@ def _require_no_destructive_operation() -> None:
     worker is assignable while the freeze holds (assignment rule 5).
     """
     if _destructive_freeze.held:
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "reason": "warming",
-                "message": "Your data is being restored or deleted.",
-            },
-            headers={"Retry-After": "1"},
-        )
+        _raise_destructive_operation()
+
+
+def _raise_destructive_operation() -> Never:
+    raise HTTPException(
+        status_code=503,
+        detail={
+            "reason": "warming",
+            "message": "Your data is being restored or deleted.",
+        },
+        headers={"Retry-After": "1"},
+    )
 
 
 def _prepare_restore(
@@ -4870,10 +4987,11 @@ def erase_marked_member(account_id: str) -> bool:
         root = catalog.account_root(account_id)
         if root is None:
             raise ValueError("the owner's account cannot be removed")
-        with acting_for(account_id, root):
-            _data().delete_all()
-        forget_root(root)
-        shutil.rmtree(root)
+        if root.exists():
+            with acting_for(account_id, root):
+                _data().delete_all(notify_extension=False)
+            forget_root(root)
+            shutil.rmtree(root)
         catalog.forget_account(account_id)
     except Exception as exc:
         emit_event(
@@ -4902,6 +5020,7 @@ async def _erase_member_in_foreground(account_id: str) -> bool:
         root = await asyncio.to_thread(catalog.account_root, account_id)
         if root is None:
             return False
+        await asyncio.to_thread(begin_operation, account_erase_operation(account_id))
         await asyncio.to_thread(catalog.suspend_account, account_id)
         if not await asyncio.to_thread(catalog.mark_erase_interrupted, account_id):
             return False
@@ -4909,6 +5028,9 @@ async def _erase_member_in_foreground(account_id: str) -> bool:
             account_id, deadline - loop.time(), fds
         )
         forget_root(root)
+        if finished:
+            await asyncio.to_thread(catalog.notify_account_removed, account_id)
+            await asyncio.to_thread(complete_operation, account_erase_operation(account_id))
         return finished
     except Exception as exc:
         emit_event(
@@ -4923,31 +5045,43 @@ async def _erase_member_in_foreground(account_id: str) -> bool:
 
 
 @app.delete("/api/data", response_model=dict[str, bool])
-async def delete_owner_data(
-    body: DeleteAllRequest, response: Response
-) -> dict[str, bool] | JSONResponse:
-    """Erase every Phase 4 personal/corpus store after exact confirmation.
-
-    Frozen and checked first (C2 §6.1), run off the event loop, and followed by
-    a fresh incarnation of every worker (LD14).
-    """
+async def delete_owner_data(body: DeleteAllRequest) -> dict[str, bool] | JSONResponse:
+    """Erase the caller's data while keeping the account and sign-in."""
     del body
     account = current_account.get()
+    account_id = None if account is None or account.is_owner else account.account_id
     with _audit("delete_owner_data", "data"):
         if _restore_upload_slot.held:
             raise HTTPException(
                 status_code=409, detail="A data restore upload is still in progress"
             )
-        if account is None or account.is_owner:
-            token = _freeze_for_destructive_operation()
-            if not await _run_destructive_operation(token, _erase_owner_data):
-                return JSONResponse(status_code=503, content=_PARTIAL_ERASE)
-            return {"deleted": True}
-        token = _freeze_for_destructive_operation(account.account_id)
+        token = _freeze_for_destructive_operation(account_id)
+        if not await _run_destructive_operation(token, _erase_account_data):
+            return JSONResponse(status_code=503, content=_PARTIAL_ERASE)
+        return {"deleted": True}
+
+
+async def delete_account(
+    body: DeleteAccountRequest, response: Response
+) -> dict[str, bool] | JSONResponse:
+    """Allow a guest to erase their own account and data."""
+    del body
+    with _audit("delete_account", "accounts"):
+        account = current_account.get()
+        if account is None:
+            raise HTTPException(status_code=401, detail="signed_out")
+        if account.is_owner:
+            raise HTTPException(
+                status_code=409, detail="The owner's account cannot be removed"
+            )
+        if _restore_upload_slot.held:
+            raise HTTPException(
+                status_code=409, detail="A data restore upload is still in progress"
+            )
+        account_id = account.account_id
+        token = _freeze_for_destructive_operation(account_id)
         if not await _hold_destructive_freeze(
-            token,
-            _erase_member_in_foreground(account.account_id),
-            erasing_account=account.account_id,
+            token, _erase_member_in_foreground(account_id), erasing_account=account_id
         ):
             return JSONResponse(status_code=503, content=_PARTIAL_ERASE)
         response.delete_cookie(SESSION_COOKIE, path="/", secure=True, httponly=True)
@@ -4990,7 +5124,7 @@ _PARTIAL_ERASE: Final = {
 }
 
 
-def _erase_owner_data() -> bool:
+def _erase_account_data() -> bool:
     """Erase everything; False when the rows are gone but bytes may remain.
 
     A partial erase still ends the operation normally, so the workers are
@@ -5121,8 +5255,10 @@ def _text_turn_response(
         "reply": "" if deferred else result.reply,
         "answer_id": result.answer_id,
     }
+    if issued_token is not None or any(ext.on_presentation_receipt for ext in get_extensions()):
+        body["owner_generation"] = result.generation
     if issued_token is not None:
-        body.update(display_token=issued_token, owner_generation=result.generation)
+        body["display_token"] = issued_token
     if deferred:
         body["deferred"] = True
     if result.processing_failed:
@@ -5149,6 +5285,7 @@ async def text_turn(
     voice session is live. Idempotent per ``client_turn_id`` so a retried submit
     replays the first reply instead of answering twice.
     """
+    _require_no_destructive_operation()
     service = _text_turn_service()
     submission_id = None
     if body.client_turn_id is not None:
@@ -5156,14 +5293,17 @@ async def text_turn(
         submission_id = "http/" + sha256(identity.encode()).hexdigest()
     token = request_crisis_country.set(crisis_country)
     try:
-        result = await service.turn(
-            body.text,
-            body.language,
-            session_id=body.session_id,
-            receipt_after_response=True,
-            submission_id=submission_id,
-            http_receipts=body.display_receipts,
-        )
+        with _destructive_freeze.writer() as admitted:
+            if not admitted:
+                _raise_destructive_operation()
+            result = await service.turn(
+                body.text,
+                body.language,
+                session_id=body.session_id,
+                receipt_after_response=True,
+                submission_id=submission_id,
+                http_receipts=body.display_receipts,
+            )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Session not found") from exc
     except StaleTranscriptGenerationError as exc:
@@ -5175,6 +5315,14 @@ async def text_turn(
     finally:
         request_crisis_country.reset(token)
     return _text_turn_response(service, result, display_receipts=body.display_receipts)
+
+
+@app.post("/api/presentation-receipts", status_code=204)
+def presentation_receipts(body: PresentationReceiptBody) -> Response:
+    with _destructive_freeze.writer() as admitted:
+        if not admitted:
+            _raise_destructive_operation()
+        return submit_presentation_receipt(_store(), body)
 
 
 @app.post("/api/turn/displayed", status_code=204)
@@ -5201,12 +5349,15 @@ async def acceptance_agent_turn(body: AcceptanceAgentTurn) -> dict[str, object]:
         raise HTTPException(status_code=404, detail="Not found")
     _require_acceptance_capture()
     try:
-        result = await _acceptance_agent().turn(
-            body.text,
-            body.language,
-            session_id=body.session_id,
-            finalize=body.finalize,
-        )
+        with _destructive_freeze.writer() as admitted:
+            if not admitted:
+                _raise_destructive_operation()
+            result = await _acceptance_agent().turn(
+                body.text,
+                body.language,
+                session_id=body.session_id,
+                finalize=body.finalize,
+            )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Session not found") from exc
     return dict(result)
@@ -5620,6 +5771,8 @@ def _crisis_resources_payload(detected: str | None, override: str | None) -> dic
         "country_override": override,
         "countries": CRISIS_COUNTRIES,
     }
+    if resources.translations is not None:
+        payload["translations"] = resources.translations
     if detail is not None:
         payload["detail"] = detail
     return payload
@@ -5634,19 +5787,50 @@ def _crisis_resources_response(request: Request, override: str | None) -> JSONRe
     )
 
 
-def _preferences(style: ConversationStyle) -> dict[str, object]:
-    return {"conversation_style": style, "styles": list(CONVERSATION_STYLES)}
+def _preferences() -> dict[str, object]:
+    store = _store()
+    style, explicitly_set = store.get_conversation_style_state()
+    timing, speed, comfort = store.get_accessibility_preferences()
+    return {
+        "conversation_style": style,
+        "conversation_style_user_set": explicitly_set,
+        "styles": list(CONVERSATION_STYLES),
+        "voice_timing": timing,
+        "voice_speed": speed,
+        "reading_comfort": comfort,
+    }
+
+
+class AccessibilityPreferencesPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    voice_timing: VoiceTiming | None = None
+    voice_speed: StrictFloat | None = None
+    reading_comfort: ReadingComfort | None = None
+
+
+@app.patch("/api/preferences")
+def set_accessibility_preferences(body: AccessibilityPreferencesPatch) -> dict[str, object]:
+    try:
+        _store().set_accessibility_preferences(
+            voice_timing=body.voice_timing, voice_speed=body.voice_speed,
+            reading_comfort=body.reading_comfort,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _preferences()
 
 
 @app.get("/api/preferences")
 def preferences() -> dict[str, object]:
-    return _preferences(_store().get_conversation_style())
+    return _preferences()
 
 
 @app.put("/api/preferences/conversation-style")
 def set_conversation_style(body: ConversationStylePut) -> dict[str, object]:
     """The only writer of the style; a live call learns of it over its channel."""
-    return _preferences(_store().set_conversation_style(body.style))
+    _store().set_conversation_style(body.style)
+    return _preferences()
 
 
 @app.get("/api/crisis-resources")
@@ -5667,55 +5851,81 @@ def set_crisis_country(body: CrisisCountryPatch, request: Request) -> JSONRespon
     return response
 
 
-#: The shell's names never change with its contents, so a stored copy must be
-#: checked before use: without this a browser may reuse a days-old `app.js`
-#: on heuristic freshness alone. The ETag keeps the check to a 304.
-_SHELL_CACHE_CONTROL = {"Cache-Control": "no-cache"}
-
-#: Files only accounts use; with accounts off they answer as the base did.
-_ACCOUNT_FILES = frozenset(
-    {"signin.html", "ui/signin.js", "ui/account-gate.js", "ui/owner-accounts.js"}
-)
 _account_files_served = False
 
 
-class _RevalidatedStaticFiles(StaticFiles):
-    def lookup_path(self, path: str) -> tuple[str, os.stat_result | None]:
-        if not _account_files_served and path in _ACCOUNT_FILES:
-            return "", None
-        return super().lookup_path(path)
-
-    def file_response(
-        self,
-        full_path: StaticPath,
-        stat_result: os.stat_result,
-        scope: Scope,
-        status_code: int = 200,
-    ) -> Response:
-        response = super().file_response(full_path, stat_result, scope, status_code)
-        response.headers.update(_SHELL_CACHE_CONTROL)
-        return response
-
-
-_ACCOUNT_GATE = '<script src="/ui/account-gate.js"></script>\n  '
-_FIRST_APP_SCRIPT = "<script"
-
-
-@app.get("/")
-def index() -> FileResponse:
-    return FileResponse(STATIC_DIR / "index.html", headers=_SHELL_CACHE_CONTROL)
-
-
-def _gated_index() -> HTMLResponse:
-    """The app shell, loading the account gate first; nothing else asks for it."""
-    shell = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-    return HTMLResponse(
-        shell.replace(_FIRST_APP_SCRIPT, _ACCOUNT_GATE + _FIRST_APP_SCRIPT, 1),
-        headers=_SHELL_CACHE_CONTROL,
+@lru_cache(maxsize=2)
+def _deployment_shell(
+    static_dir: Path,
+    accounts_enabled: bool,
+    assets: tuple[ExtensionAsset, ...],
+    push_types: tuple[ExtensionPushType, ...],
+    presentation_enabled: bool,
+) -> ShellManifest:
+    return build_shell_manifest(
+        static_dir, accounts_enabled=accounts_enabled,
+        extension_assets=assets, push_types=push_types,
+        presentation_enabled=presentation_enabled,
     )
 
 
-app.mount("/", _RevalidatedStaticFiles(directory=STATIC_DIR), name="static")
+def _shell_manifest() -> ShellManifest:
+    extensions = get_extensions()
+    return _deployment_shell(
+        STATIC_DIR, _account_files_served,
+        tuple(asset for extension in extensions for asset in extension.assets),
+        tuple(push for extension in extensions for push in extension.push_types),
+        any(extension.on_presentation_receipt or extension.on_capture_onset for extension in extensions),
+    )
+
+
+def _shell_archive() -> ShellManifestArchive:
+    return ShellManifestArchive(
+        default_data_dir() / ".shell-manifests", accounts_enabled=_account_files_served
+    )
+
+
+def _shell_asset_response(asset: ShellAsset, version: str, scope: Scope) -> Response:
+    headers = {
+        MANIFEST_HEADER: version,
+        "Cache-Control": "no-cache",
+        "ETag": asset.etag,
+        "X-Content-Type-Options": "nosniff",
+    }
+    match = Headers(scope=scope).get("if-none-match", "")
+    if any(tag.strip().removeprefix("W/") in {"*", asset.etag} for tag in match.split(",")):
+        return Response(status_code=304, headers=headers)
+    headers["Content-Length"] = str(len(asset.content))
+    return Response(
+        None if scope.get("method") == "HEAD" else asset.content, media_type=asset.media_type,
+        headers=headers,
+    )
+
+
+class _RevalidatedStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        manifest = _shell_manifest()
+        public_path = "/" if path == "." else f"/{path}"
+        if scope["method"] not in {"GET", "HEAD"}:
+            raise HTTPException(status_code=405)
+        if alias := split_shell_alias(public_path):
+            version, canonical_path = alias
+            if version == manifest.version:
+                if asset := manifest.assets.get(canonical_path):
+                    return _shell_asset_response(asset, version, scope)
+            elif archived := await asyncio.to_thread(_shell_archive().lookup, public_path):
+                old_version, old_asset = archived
+                return _shell_asset_response(old_asset, old_version, scope)
+            raise HTTPException(status_code=404)
+        if (asset := manifest.assets.get(public_path)) is None:
+            raise HTTPException(status_code=404)
+        return _shell_asset_response(asset, manifest.version, scope)
+
+
+@app.get("/")
+def index(request: Request) -> Response:
+    manifest = _shell_manifest()
+    return _shell_asset_response(manifest.assets["/"], manifest.version, request.scope)
 
 
 async def _evict_account(account_id: str) -> None:
@@ -5745,6 +5955,14 @@ def install_accounts() -> Callable[[], None]:
     before = list(app.router.routes)
     app.include_router(accounts_router)
     app.router.add_api_route(
+        "/api/auth/account",
+        delete_account,
+        methods=["DELETE"],
+        response_model=dict[str, bool],
+        tags=["accounts"],
+        dependencies=[Depends(accounts_on)],
+    )
+    app.router.add_api_route(
         "/api/auth/accounts/{account_id}",
         remove_account,
         methods=["DELETE"],
@@ -5752,20 +5970,16 @@ def install_accounts() -> Callable[[], None]:
         tags=["accounts"],
         dependencies=[Depends(accounts_on)],
     )
-    app.router.add_api_route(
-        "/", _gated_index, methods=["GET"], name="index", response_model=None
-    )
     added = app.router.routes[len(before) :]
-    gated = added.pop()
     routes: list[BaseRoute] = []
     for route in before:
-        if isinstance(route, APIRoute) and route.name == "index":
-            routes.append(gated)
-        elif isinstance(route, Mount) and route.name == "static":
+        if isinstance(route, Mount) and route.name == "static":
             routes.extend(added)
             routes.append(route)
         else:
             routes.append(route)
+    if not any(isinstance(route, Mount) and route.name == "static" for route in before):
+        routes.extend(added)
     app.router.routes[:] = routes
     app.openapi_schema = None
     # Resolve the included routes before concurrent requests use the router.
@@ -5790,3 +6004,98 @@ def install_accounts() -> Callable[[], None]:
 
 if auth_required():
     install_accounts()
+
+
+def _route_paths_overlap(left: str, right: str) -> bool:
+    left_parts = left.strip("/").split("/")
+    right_parts = right.strip("/").split("/")
+    for a, b in zip(left_parts, right_parts, strict=False):
+        if a.endswith(":path}") or b.endswith(":path}"):
+            return True
+        if a != b and "{" not in a and "{" not in b:
+            return False
+    return len(left_parts) == len(right_parts)
+
+
+def _extension_audit(operation: str) -> Callable[[], AsyncGenerator[None]]:
+    async def audit() -> AsyncGenerator[None]:
+        with _audit(operation, "extension"):
+            yield
+
+    return audit
+
+
+def _require_extension_test_mode() -> None:
+    if os.getenv("THERAPY_TEST_MODE") != "1":
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+def install_extension_routes(
+    descriptors: tuple[ExtensionRouteDescriptor, ...],
+) -> Callable[[], None]:
+    """Install routes and their complete policies before the static catch-all."""
+    names = {route.name for route in HTTP_ROUTE_MANIFEST}
+    paths = [(route.method, route.path) for route in HTTP_ROUTE_MANIFEST]
+    for route in descriptors:
+        if (
+            route.method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}
+            or not route.path.startswith("/api/")
+            or route.path.endswith("/")
+            or route.path.startswith(("/api/auth/", "/api/testing/"))
+            or not re.fullmatch(r"[a-z][a-z0-9_]*", route.name)
+            or route.name in names
+            or route.access not in {"public", "account", "owner"}
+            or (route.recent_unlock and (route.access == "public" or route.lock_exempt))
+            or (route.no_touch_session and route.method != "GET")
+            or any(route.method == method and _route_paths_overlap(route.path, path)
+                   for method, path in paths)
+            or extension_route_for(route.method, route.path) is not None
+        ):
+            raise ValueError(f"Invalid or conflicting extension route {route.method} {route.path}")
+        names.add(route.name)
+        paths.append((route.method, route.path))
+
+    before = list(app.router.routes)
+    policies: list[tuple[ExtensionRouteDescriptor, re.Pattern[str]]] = []
+    try:
+        for descriptor in descriptors:
+            dependencies: list[DependParam] = []
+            if descriptor.test_only:
+                dependencies.append(Depends(_require_extension_test_mode))
+            if descriptor.mutation_audit:
+                dependencies.append(Depends(_extension_audit(descriptor.name)))
+            app.router.add_api_route(
+                descriptor.path, descriptor.handler, methods=[descriptor.method],
+                name=descriptor.name, dependencies=dependencies,
+            )
+            route = app.router.routes[-1]
+            assert isinstance(route, APIRoute)
+            policies.append((descriptor, route.path_regex))
+    except BaseException:
+        app.router.routes[:] = before
+        raise
+    installed = list(app.router.routes[len(before):])
+    for i, route in enumerate(before):
+        if isinstance(route, Mount) and route.name == "static":
+            app.router.routes[:] = [*before[:i], *installed, *before[i:]]
+            break
+    app.openapi_schema = None
+    restore_policies = register_extension_route_policy(tuple(policies))
+    restore_manifest = register_route_manifest(tuple(
+        RoutePolicy(route.method, route.path, route.name, route.broad_traced,
+                    route.mutation_audit, route.test_only)
+        for route in descriptors
+    ))
+
+    def restore() -> None:
+        app.router.routes[:] = before
+        app.openapi_schema = None
+        restore_manifest()
+        restore_policies()
+
+    return restore
+
+
+install_extensions(load_extensions())
+install_extension_routes(tuple(route for extension in get_extensions() for route in extension.routes))
+app.mount("/", _RevalidatedStaticFiles(directory=STATIC_DIR), name="static")

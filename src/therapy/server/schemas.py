@@ -79,9 +79,15 @@ class ResearchBlockCorrection(APIRequest):
 
 
 class DeleteAllRequest(APIRequest):
-    """Explicit irreversible owner-data deletion confirmation."""
+    """Explicit data wipe confirmation."""
 
     confirmation: Literal["DELETE EVERYTHING"]
+
+
+class DeleteAccountRequest(APIRequest):
+    """Explicit guest account deletion confirmation."""
+
+    confirmation: Literal["DELETE MY ACCOUNT"]
 
 
 class AcceptanceAgentTurn(APIRequest):

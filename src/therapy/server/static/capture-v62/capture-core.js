@@ -3,7 +3,7 @@
 import {NativeFrameAssembler} from "./native-frame-marker.js";
 import {TurnLedger} from "./turn-ledger.js";
 import {PCM_TRANSFER_SAMPLES, mapEffectPcm} from "./pcm-transfer.js";
-import {CAPTURE_RATE, normalizePcm} from "./capture-pcm.js";
+import {CAPTURE_RATE, normalizePcm, TURN_CHECK_SAMPLES} from "./capture-pcm.js";
 import {PcmResampler, floatToPcm16} from "../capture-v61/mic-capture-pcm.js";
 
 // The relay feeds the render graph at its own rate, so no WebAudio resampler touches the source
@@ -126,11 +126,11 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
   // A hands-free pause asks the page's Smart Turn check whether the thought is complete before
   // the turn ends. The check hears a 16 kHz copy of at most 8 s; the cut stays at the pause.
   const TURN_CHECK_RATE = 16000;
-  const TURN_CHECK_SAMPLES = 8 * TURN_CHECK_RATE;
+  const TURN_CHECK_RING_SAMPLES = 8 * TURN_CHECK_RATE;
   // Keep 600 ms before confirmed onset (covers 320 ms barge-in onset + pre-roll) without uploading
   // seconds of pre-speech room silence on short turns.
   const TURN_CHECK_PREROLL_SAMPLES = Math.round(0.6 * TURN_CHECK_RATE);
-  const TURN_CHECK_FALLBACK_MS = 350 + 50;
+  const TURN_CHECK_GRACE_MS = 250;
   const TURN_CHECK_LIMIT = 8;
   const ledger = new TurnLedger();
   const readers = new Map();
@@ -361,6 +361,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
     const edge = (name, nativeUs, sample) => {
       const effect = {type: "detector", source, edge: name, nativeUs};
       if (render) effect.sample = sample;
+      if (render && name === "onset") effect.nativeOnsetBounds = ledger.nativeOnsetBounds(source, sample);
       postEffect(effect);
     };
     const duck = active => postEffect({type: "detector", source, edge: "barge-candidate", active});
@@ -371,7 +372,9 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
     const dropHold = () => {
       if (!hold) return;
       clearTimeout(hold.timer);
-      turnChecks.delete(hold.checkId);
+      if (turnChecks.delete(hold.checkId)) {
+        postEffect({type: "turn-check-cancel", checkId: hold.checkId});
+      }
       hold = null;
     };
     const endpoint = (nativeUs, sample) => {
@@ -384,55 +387,66 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
     const quietFor = (nativeUs, rate, spanUs = endpointUs) => Math.round(nativeUs * rate / 1_000_000)
       - Math.round(lastVoiceUs * rate / 1_000_000) >= Math.ceil(spanUs * rate / 1_000_000);
     // The check's read-only 16 kHz copy of this source; the recorded PCM never passes through here.
-    const keepTurnAudio = (channel, rate) => {
+    const keepTurnAudio = (channel, rate, readThroughUs) => {
       if (!handsFree || !smartTurn) {
         heard = null;
         return;
       }
       if (heard?.rate !== rate) {
         heard = {rate, resampler: rate === TURN_CHECK_RATE ? null : new PcmResampler(rate, TURN_CHECK_RATE),
-          ring: new Int16Array(TURN_CHECK_SAMPLES), total: 0, floor: 0};
+          ring: new Int16Array(TURN_CHECK_RING_SAMPLES), total: 0, floor: 0};
       }
       const pcm = Int16Array.from(channel, x => Math.max(-32768, Math.min(32767, Math.round(x * 32768))));
       for (const value of heard.resampler ? heard.resampler.push(pcm) : pcm) {
-        heard.ring[heard.total++ % TURN_CHECK_SAMPLES] = value;
+        heard.ring[heard.total++ % heard.ring.length] = value;
       }
+      heard.throughUs = readThroughUs;
     };
     const turnAudio = () => {
-      const count = Math.min(heard.total - heard.floor, TURN_CHECK_SAMPLES);
+      const behind = Math.max(0, Math.round((heard.throughUs - lastVoiceUs) * TURN_CHECK_RATE / 1_000_000));
+      const end = heard.total - behind;
+      const first = Math.max(heard.floor, heard.total - heard.ring.length, end - TURN_CHECK_SAMPLES);
+      const count = Math.max(0, end - first);
       const pcm = new Int16Array(count);
-      for (let i = 0; i < count; i++) pcm[i] = heard.ring[(heard.total - count + i) % TURN_CHECK_SAMPLES];
+      for (let i = 0; i < count; i++) pcm[i] = heard.ring[(first + i) % heard.ring.length];
       return pcm.buffer;
     };
-    // A pause in an open hands-free turn: the recording stays open while the page asks, and
-    // whatever ends it (commit, the page's silence, the cap) cuts at this pause.
-    const pause = (nativeUs, sample) => {
+    // Start upload early. Only the normal endpoint can fix the sample where this turn ends.
+    const probe = (nativeUs) => {
       const id = heard && checks < TURN_CHECK_LIMIT ? handsFreeTurn(source) : null;
-      if (id === null) {
-        endpoint(nativeUs, sample);
-        return;
-      }
+      if (id === null) return;
+      const pcm = turnAudio();
+      if (!pcm.byteLength) return;
       checks++;
-      const check = {checkId: ++turnCheckId, nativeUs, sample, timer: null};
-      const settle = decision => {
+      const check = {checkId: ++turnCheckId, boundary: null, decision: null, timer: null};
+      hold = check;
+      turnChecks.set(check.checkId, decision => {
         clearTimeout(check.timer);
         turnChecks.delete(check.checkId);
-        if (decision !== "extend") endpoint(check.nativeUs, check.sample);
-      };
-      hold = check;
-      turnChecks.set(check.checkId, settle);
-      check.timer = setTimeout(() => settle("commit"), TURN_CHECK_FALLBACK_MS);
-      const pcm = turnAudio();
-      post({type: "effect", effect: {type: "turn-check", id, checkId: check.checkId, source, pcm}}, [pcm]);
+        check.decision = decision === "extend" ? "extend" : "commit";
+        if (check.boundary && check.decision === "commit") endpoint(...check.boundary);
+      });
+      const timeoutMs = Math.max(0, endpointUs - (nativeUs - lastVoiceUs)) / 1000 + TURN_CHECK_GRACE_MS;
+      post({type: "effect", effect: {type: "turn-check", id, checkId: check.checkId, source, pcm, timeoutMs}}, [pcm]);
     };
     // One window or frame of an open turn. Voice drops any check of the pause it ends.
     const openTurn = (voice, nativeUs, sample, rate) => {
       if (voice) {
         lastVoiceUs = nativeUs;
         dropHold();
-      } else if (hold) {
-        if (quietFor(nativeUs, rate, Math.max(endpointUs, endpointCapUs))) endpoint(hold.nativeUs, hold.sample);
-      } else if (quietFor(nativeUs, rate)) pause(nativeUs, sample);
+        return;
+      }
+      const probeUs = Math.max(0, Math.min(500_000, endpointUs - 200_000));
+      if (!hold && quietFor(nativeUs, rate, probeUs)) probe(nativeUs);
+      if (!quietFor(nativeUs, rate)) return;
+      if (!hold || hold.decision === "commit") {
+        endpoint(...(hold?.boundary ?? [nativeUs, sample]));
+      } else if (quietFor(nativeUs, rate, Math.max(endpointUs, endpointCapUs))) {
+        endpoint(...(hold.boundary ?? [nativeUs, sample]));
+      } else if (!hold.boundary) {
+        hold.boundary = [nativeUs, sample];
+        if (hold.decision === null) hold.timer = setTimeout(() => endpoint(nativeUs, sample), TURN_CHECK_GRACE_MS);
+      }
     };
     // One voiced window or frame of a candidate turn; it opens once enough of them hold.
     const advanceCandidate = (voiced, nativeUs, sample, onsetCount, duckReady) => {
@@ -503,7 +517,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       idle = setTimeout(() => {
         if (!readers.has(source)) return;
         sendLevel(source, 0, readThroughUs);
-        if (hold) endpoint(hold.nativeUs, hold.sample);
+        if (hold?.boundary) endpoint(...hold.boundary);
         else endpoint(readThroughUs, sampleAt(0));
       }, endpointUs / 1000 + METER_STALE_MS);
     };
@@ -564,7 +578,7 @@ export function createCaptureCore({post, host, loadVad = loadSileroVad}) {
       }
     };
     const read = (channel, readThroughUs, rate) => {
-      keepTurnAudio(channel, rate);
+      keepTurnAudio(channel, rate, readThroughUs);
       const window = Math.round(rate / 20);
       const alpha = 1 / (1 + (2 * Math.PI * SPEECH_HPF_HZ) / rate);
       for (let i = 0; i < channel.length; i++) {

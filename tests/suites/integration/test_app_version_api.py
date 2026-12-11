@@ -1,5 +1,6 @@
 import re
 from pathlib import Path
+from shutil import copytree
 from typing import cast
 
 import pytest
@@ -16,12 +17,6 @@ def test_version_is_public_and_uncacheable(
     auth: str, data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("THERAPY_AUTH", "legacy" if auth == "legacy" else "required")
-    version = re.search(
-        r'^const CACHE = "([^"]+)";$',
-        (app_mod.STATIC_DIR / "sw.js").read_text(encoding="utf-8"),
-        re.M,
-    )
-    assert version is not None
     with TestClient(app_mod.app, base_url="https://testserver") as test_client:
         browser = cast(HttpTestClient, test_client)
         if auth == "locked":
@@ -42,17 +37,33 @@ def test_version_is_public_and_uncacheable(
         response = browser.get("/api/version")
         assert response.status_code == 200
         assert response.headers["cache-control"] == "no-store"
-        assert response.json() == {"shell": version[1]}
+        version = browser.get("/sw.js").headers["X-Therapy-Shell-Manifest"]
+        assert re.fullmatch(r"[a-f0-9]{64}", version)
+        assert response.json() == {"shell": f"therapy-shell-{version}"}
 
 
-def test_version_reads_the_deployed_worker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_version_is_pinned_until_the_next_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, data_dir: Path
 ) -> None:
-    monkeypatch.setattr(app_mod, "STATIC_DIR", tmp_path)
-    (tmp_path / "sw.js").write_text('const CACHE = "therapy-shell-v100";\n')
+    static = tmp_path / "static"
+    copytree(app_mod.STATIC_DIR, static)
+    monkeypatch.setattr(app_mod, "STATIC_DIR", static)
     with TestClient(app_mod.app, base_url="https://testserver") as test_client:
         browser = cast(HttpTestClient, test_client)
-        assert browser.get("/api/version").json() == {"shell": "therapy-shell-v100"}
+        previous = browser.get("/api/version").json()
+        sw = static / "sw.js"
+        sw.write_text(sw.read_text() + "\n// updated deployment\n")
+        assert browser.get("/api/version").json() == previous
+    next_static = tmp_path / "next-static"
+    copytree(static, next_static)
+    monkeypatch.setattr(app_mod, "STATIC_DIR", next_static)
+    with TestClient(app_mod.app, base_url="https://testserver") as test_client:
+        browser = cast(HttpTestClient, test_client)
+        assert browser.get("/api/version").json() != previous
+        previous_digest = previous["shell"].removeprefix("therapy-shell-")
+        archived = browser.get(f"/_shell/{previous_digest}/ui/app-update.js")
+        assert archived.status_code == 200
+        assert archived.headers["X-Therapy-Shell-Manifest"] == previous_digest
 
 
 def test_update_helper_is_served_while_account_gate_follows_auth_mode(

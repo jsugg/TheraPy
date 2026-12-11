@@ -1,9 +1,9 @@
 /* capture-v62. The dock reports occurrence times and gestures to CaptureSession. */
 const HOLD_MS = 200;
 const CANCEL_DISTANCE_PX = 48;
-const ENDPOINT_TIMINGS = Object.freeze({quick: 700, normal: 1200, patient: 2500});
+const ENDPOINT_TIMINGS = Object.freeze({quick: 700, normal: 1200, patient: 2500, extra_patient: 4000});
 // The longest pause a hands-free turn is held open after Smart Turn says the thought goes on.
-const ENDPOINT_CAPS = Object.freeze({quick: 1800, normal: 3200, patient: 5000});
+const ENDPOINT_CAPS = Object.freeze({quick: 1800, normal: 3200, patient: 5000, extra_patient: 8000});
 
 export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
   clearHoldTimer = clearTimeout, handsFree = false, held = null}) {
@@ -96,13 +96,14 @@ export function mountVoiceDock({input, doc = document, holdTimer = setTimeout,
     }
   }
 
-  function detectorEdge({edge, nativeUs, source, sample}) {
+  function detectorEdge({edge, nativeUs, source, sample, nativeOnsetBounds}) {
     // A render source's edges are sample indices of its own stream.
     const index = Number.isSafeInteger(sample) ? sample : undefined;
     if (edge === "onset" && handsFree && !gesture) {
       const id = crypto.randomUUID();
       gesture = {id, mode: null};
-      input({type: "arm", id, mode: "auto", nativeUs, source, deliveredUs: nowUs(), pressSample: index});
+      input({type: "arm", id, mode: "auto", nativeUs, source, deliveredUs: nowUs(), pressSample: index,
+        nativeOnsetBounds});
       promote("hands-free");
     } else if (edge === "endpoint" && !contact && ["tap", "hands-free"].includes(gesture?.mode)) {
       const {id} = gesture;

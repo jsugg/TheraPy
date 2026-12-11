@@ -140,6 +140,7 @@ from pipecat.frames.frames import (
     TranscriptionFrame,
     TranslationFrame,
     TTSAudioRawFrame,
+    TTSSpeakFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
     TTSUpdateSettingsFrame,
@@ -193,9 +194,16 @@ from pipecat.utils.tracing.service_decorators import (
     traced_tts as _pipecat_traced_tts,  # pyright: ignore[reportUnknownVariableType]
 )
 
-from therapy import llm_defaults
+from therapy import extensions, llm_defaults
+from therapy.dialogue.dispatch import (
+    ReplyDispatch,
+    qualified_reply,
+    reply_fallback,
+    resolve_reply_dispatch,
+)
 from therapy.dialogue.language_choice import (
     ReplyLanguage,
+    ReplyLanguageBaseline,
     dominant_language,
     label_language,
     reply_language_override_effect,
@@ -214,7 +222,9 @@ from therapy.dialogue.policy import (
 )
 from therapy.dialogue.publication import reserve_display
 from therapy.dialogue.reply_warmth import ollama_endpoint
+from therapy.dialogue.responder import Message, complete_policy_reply
 from therapy.dialogue.styles import ConversationStyle, style_switch_note
+from therapy.extensions import ReplyPolicyContext, UnheardCapture, VoiceTiming
 from therapy.inference.decode_progress import (
     ObservedWhisperBackend,
     decode_checkpoint,
@@ -244,6 +254,7 @@ from therapy.knowledge.embeddings import (
 )
 from therapy.knowledge.insight import session_recap
 from therapy.knowledge.user_model import UserModel
+from therapy.lifecycle import user_turn_quality
 from therapy.memory import MemoryStore, make_summarizer
 from therapy.memory.finalizer import (
     cancel_session_finalizer,
@@ -288,10 +299,13 @@ from therapy.observability.telemetry import (
 from therapy.perception.ser_switch import emotion_enabled
 from therapy.perception.stt import (
     DEFAULT_LANGUAGE,
+    TranscriptQuality,
     clamp_language,
+    classify_whisper_quality,
     failed_thresholds,
     genuine_foreign_speech,
     is_supported,
+    joined_transcript_quality,
     keep_whole_decode,
     kokoro_cpu_threads,
     latin_speech,
@@ -368,6 +382,7 @@ _REPLY_OBLIGATION_GRACE_S = 1.5
 #: they belong to, all a frame carries of it; what it owes is the ledger's
 #: (`_ReplyLedger`).
 _REPLY_GENERATION: Final = "therapy.reply_generation"
+_GUARDED_REPLY_KEY: Final = "therapy.guarded_reply_key"
 _PARTIAL_DEADLINE: Final = "therapy.partial_deadline"
 #: Request metadata of a request sent unregistered (a typed turn's): the stored user
 #: turn it answers, registered as its obligation where it reaches the assembler.
@@ -2106,6 +2121,17 @@ class _SmartTurnOverSharedSession(LocalSmartTurnAnalyzerV3):
         BaseSmartTurn.__init__(self)
         self._log_data = env_truthy("PIPECAT_SMART_TURN_LOG_DATA", default=False)
         self._session = session
+        self._voice_timing: VoiceTiming = "normal"
+
+    def set_voice_timing(self, timing: VoiceTiming) -> None:
+        self._voice_timing = timing
+        self._stop_ms = 4000.0 if timing == "extra_patient" else self.params.stop_secs * 1000
+
+    def _predict_endpoint(self, audio_array: NDArray[np.float32]) -> dict[str, float]:
+        result = cast(dict[str, float], super()._predict_endpoint(audio_array))
+        if self._voice_timing == "extra_patient":
+            result["prediction"] = int(float(result["probability"]) >= _EXTRA_PATIENT_THRESHOLD)
+        return result
 
     @staticmethod
     def build_session() -> InferenceSession:
@@ -2134,11 +2160,27 @@ def _warm_smart_turn_session() -> InferenceSession:
 
 #: A pause scored at or above this ends the hands-free turn; below it, the page waits on.
 SMART_TURN_COMMIT_THRESHOLD = 0.50
+_EXTRA_PATIENT_THRESHOLD = 0.72
 #: The model's whole window: 8 s of 16 kHz mono PCM16.
 SMART_TURN_MAX_BYTES = 8 * 16_000 * 2
 
 
-def predict_turn_completion(pcm_int16_16khz: bytes) -> tuple[bool, float]:
+def _mulaw_sample(code: int) -> int:
+    code ^= 0xFF
+    magnitude = ((132 + ((code & 0x0F) << 3)) << ((code >> 4) & 0x07)) - 132
+    return -magnitude if code & 0x80 else magnitude
+
+
+_MULAW_PCM16 = np.array([_mulaw_sample(code) for code in range(256)], dtype="<i2")
+
+
+def decode_mulaw_pcm16(audio: bytes) -> bytes:
+    return _MULAW_PCM16[np.frombuffer(audio, dtype=np.uint8)].tobytes()
+
+
+def predict_turn_completion(
+    pcm_int16_16khz: bytes, *, timing: VoiceTiming = "normal",
+) -> tuple[bool, float]:
     """Whether a hands-free pause ends the thought, and Smart Turn's probability that it does.
 
     The audio is scored as the server's own analyzer scores an utterance
@@ -2157,7 +2199,8 @@ def predict_turn_completion(pcm_int16_16khz: bytes) -> tuple[bool, float]:
         None, {"input_features": np.expand_dims(features, axis=0)}
     )
     probability = float(np.asarray(outputs[0]).reshape(-1)[0])
-    return probability >= SMART_TURN_COMMIT_THRESHOLD, probability
+    threshold = _EXTRA_PATIENT_THRESHOLD if timing == "extra_patient" else SMART_TURN_COMMIT_THRESHOLD
+    return probability >= threshold, probability
 
 
 def _smart_turn_analyzer() -> BaseTurnAnalyzer:
@@ -2911,6 +2954,7 @@ def _transcribe_utterance(
         beam_size=1,
         best_of=1,
     )
+    decoded_segments = list(_decoded_segments(segments))
     scored = [
         (
             segment.text.strip(),
@@ -2925,7 +2969,7 @@ def _transcribe_utterance(
                 segment.compression_ratio,
             ),
         )
-        for segment in _decoded_segments(segments)
+        for segment in decoded_segments
     ]
     decoded = [(text, not failed) for text, failed, _ in scored]
     keep = keep_whole_decode([plausible for _, plausible in decoded])
@@ -2951,6 +2995,7 @@ def _transcribe_utterance(
             max(scores[2] for _, _, scores in scored) if rejected else 0.0
         ),
         no_speech_threshold=no_speech_threshold,
+        quality=classify_whisper_quality(decoded_segments, no_speech_threshold=no_speech_threshold),
     )
 
 
@@ -3157,6 +3202,7 @@ async def _heard_by_scribe(
         implausible=0,
         rejected=False,
         no_speech_threshold=no_speech,
+        quality=heard.quality,
     )
 
 
@@ -3471,6 +3517,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                             segments=0,
                             implausible=0,
                             rejected=False,
+                            quality="empty",
                         )
                         emit_event(
                             "voice.decode_skipped",
@@ -3510,6 +3557,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
             decode.language,
             decode.language_probability,
         )
+        quality = decode.quality
         if audio_seconds > 0:
             record_metric(
                 "therapy_stt_realtime_factor",
@@ -3589,6 +3637,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                     await self.stop_processing_metrics()
                     return
                 text = redecode.text
+                quality = redecode.quality
                 detected = self.current_language
             language = clamp_language(detected, self.current_language)
             self.current_language = language
@@ -3666,6 +3715,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                 client_turn_id=decoding_for_turn,
                 provenance=provenance,
                 claim_token=decoding_claim,
+                quality=quality,
             )
 
     def _deferred_for_outage(
@@ -4004,6 +4054,7 @@ class _KokoroBatch:
 
     phonemes: str
     voice: _KokoroVoice
+    speed: float
 
 
 class _KokoroBatchSynthesizer:
@@ -4029,13 +4080,15 @@ class _KokoroBatchSynthesizer:
         )
         return _KokoroVoice(engine, engine.get_voice_style(voice))
 
-    def prepare(self, voice: object, text: str, language: str) -> list[object]:
+    def prepare(
+        self, voice: object, text: str, language: str, /, *, speed: float = 1.0,
+    ) -> list[object]:
         """Phonemize text and bind every batch to the conversation's voice."""
         if not isinstance(voice, _KokoroVoice):
             raise TypeError("Kokoro voice binding has an invalid type")
         phonemes = espeak_copies.phonemize(voice.engine.tokenizer, text, language)
         return [
-            _KokoroBatch(batch, voice)
+            _KokoroBatch(batch, voice, speed)
             for batch in _kokoro_phoneme_batches(voice.engine, phonemes)
         ]
 
@@ -4044,7 +4097,7 @@ class _KokoroBatchSynthesizer:
         if not isinstance(batch, _KokoroBatch):
             raise TypeError("Kokoro synthesis batch has an invalid type")
         samples, sample_rate = _kokoro_create_audio(
-            batch.voice.engine, batch.phonemes, batch.voice.style
+            batch.voice.engine, batch.phonemes, batch.voice.style, batch.speed,
         )
         return _trim_native_audio(samples), sample_rate
 
@@ -4097,19 +4150,28 @@ def _kokoro_create_audio(
     native: _KokoroNativeEngine,
     phonemes: str,
     voice: NDArray[np.float32],
+    speed: float = 1.0,
 ) -> _NativeAudioResult:
     """Call Kokoro's private native inference operation at the boundary."""
     create = cast(
         Callable[[str, NDArray[np.float32], float], _NativeAudioResult],
         getattr(native, "_create_audio"),  # noqa: B009
     )
-    return create(phonemes, voice, 1.0)
+    return create(phonemes, voice, speed)
 
 
 def _trim_native_audio(samples: NDArray[np.float32]) -> NDArray[np.float32]:
     """Narrow Kokoro's untyped trim result to its float32 audio contract."""
     trimmed, _ = _trim_kokoro_audio(samples)
     return cast(NDArray[np.float32], trimmed)
+
+
+_STANDALONE_TTS_PREFIX = "standalone-tts:"
+_standalone_tts = ContextVar("standalone_tts", default=False)
+
+
+def _is_standalone_tts(context_id: str | None) -> bool:
+    return context_id is not None and context_id.startswith(_STANDALONE_TTS_PREFIX)
 
 
 class _SharedVoiceKokoroTTSService(KokoroTTSService):
@@ -4124,6 +4186,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             None if isinstance(speech, KokoroProvider) else speech
         )
         self._persona = persona
+        self.get_synthesis_speed: Callable[[], float] | None = None
+        self._context_speeds: dict[str, float] = {}
         if _uses_inference_service():
             self._initialize_delegated_voice(settings)
         else:
@@ -4234,6 +4298,13 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         """Bind durable executions and release only their cancelled context."""
         if direction == FrameDirection.DOWNSTREAM:
+            if isinstance(frame, TTSSpeakFrame):
+                standalone = _standalone_tts.set(True)
+                try:
+                    await super().process_frame(frame, direction)
+                finally:
+                    _standalone_tts.reset(standalone)
+                return
             if isinstance(frame, _SynthesisExecutionFrame):
                 if frame.execution_id in self._cancelled_executions:
                     # Cancelled on its way here: its response is not spoken.
@@ -4295,6 +4366,12 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             ):
                 self._metrics._start_ttfb_time = 0  # pyright: ignore[reportPrivateUsage]
             await _reset_tts_path_state_at_boundary(self, frame, direction)
+
+    def create_context_id(self) -> str:
+        context_id = super().create_context_id()
+        if _standalone_tts.get() and not _is_standalone_tts(context_id):
+            return _STANDALONE_TTS_PREFIX + context_id
+        return context_id
 
     async def reset_tts_path_state(
         self,
@@ -4550,6 +4627,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         batches: Sequence[str],
         voice: NDArray[np.float32],
         queue: asyncio.Queue[_NativeStreamItem],
+        speed: float,
     ) -> None:
         """Run Kokoro batches off-loop while retaining every executor future."""
         native = cast(_KokoroNativeEngine, self._kokoro)
@@ -4557,7 +4635,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         try:
             for phonemes in batches:
                 call = asyncio.get_running_loop().run_in_executor(
-                    None, _kokoro_create_audio, native, phonemes, voice
+                    None, _kokoro_create_audio, native, phonemes, voice, speed,
                 )
                 work.calls.add(call)
                 call.add_done_callback(
@@ -4611,6 +4689,13 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             if not isinstance(language, str):
                 raise ValueError("Kokoro TTS language must be specified")
 
+            speed = self._context_speeds.get(context_id)
+            if speed is None:
+                speed = (
+                    await run_in_thread(WorkloadClass.REALTIME, self.get_synthesis_speed)
+                    if self.get_synthesis_speed is not None else 1.0
+                )
+                self._context_speeds[context_id] = speed
             speech = self._speech
             if speech is not None and speech.available:
                 spoke = False
@@ -4620,6 +4705,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                             text,
                             voice=speech.voice_for(language, self._persona),
                             language=language,
+                            **({"speed": speed} if speed != 1.0 else {}),
                         )
                     ) as chunks:
                         async for pcm in chunks:
@@ -4641,6 +4727,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                         http_status=failure.status,
                     )
                     if spoke:
+                        yield _SynthesisTruncatedFrame(context_id=context_id)
                         return
 
             if _uses_inference_service():
@@ -4656,6 +4743,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                     language=language,
                     voice=voice_name,
                     priority="live_tts" if session_is_live() else "departing",
+                    **({"speed": speed} if speed != 1.0 else {}),
                 )
                 stream.due_in(self._due_in_ms(context_id))
                 shown_at = self._shown_at(context_id)
@@ -4699,7 +4787,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             queue: asyncio.Queue[_NativeStreamItem] = asyncio.Queue()
             work = self._native_work(context_id)
             producer = asyncio.create_task(
-                self._produce_native_stream(context_id, batches, voice, queue),
+                self._produce_native_stream(context_id, batches, voice, queue, speed),
                 name=f"therapy-tts-native-{context_id}",
             )
             work.producers.add(producer)
@@ -4726,6 +4814,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            yield _SynthesisTruncatedFrame(context_id=context_id)
             yield ErrorFrame(error=f"Unknown error occurred: {exc}")
 
     async def _push_tts_frames(
@@ -4736,7 +4825,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         push_assistant_aggregation: bool | None = False,
     ) -> None:
         """Discard remaining aggregates after their response is cancelled."""
-        if self._response_cancelled:
+        if self._response_cancelled and not _standalone_tts.get():
             return
         await super()._push_tts_frames(
             src_frame,
@@ -4751,7 +4840,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         generator: AsyncGenerator[Frame | None, None],
     ) -> bool:
         """Consume stock Kokoro output in one cancellable context task."""
-        if context_id not in self._context_executions and self._execution_queue:
+        if (not _is_standalone_tts(context_id)
+                and context_id not in self._context_executions and self._execution_queue):
             execution = self._execution_queue.popleft()
             self._context_executions[context_id] = execution.execution_id
             self._execution_contexts[execution.execution_id] = context_id
@@ -4788,6 +4878,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             self._execution_contexts.pop(execution_id, None)
             self._execution_turns.pop(execution_id, None)
         self._context_runways.pop(context_id, None)
+        self._context_speeds.pop(context_id, None)
         await super().on_audio_context_completed(context_id)
 
     async def process_ttfa_metrics(self, frame: TTSAudioRawFrame) -> None:
@@ -5902,6 +5993,14 @@ class _BargeIns:
         self._waiting.clear()
 
 
+@dataclass(frozen=True, slots=True)
+class _VoiceReplyTurn:
+    row: int
+    client_turn_id: str | None
+    text: str
+    language: str | None
+
+
 @dataclass
 class _ReplyRequestFrame(LLMContextFrame, UninterruptibleFrame):
     """A reply's request on its way to the dispatch barrier, which an interruption
@@ -5916,6 +6015,9 @@ class _ReplyRequestFrame(LLMContextFrame, UninterruptibleFrame):
     emotion_anchors: tuple[EmotionAnchor, ...] = ()
     #: Replies the owner talked over with the turns this request answers.
     barged_in: tuple[_BargedInReply, ...] = ()
+    voice_turns: tuple[_VoiceReplyTurn, ...] = ()
+    voice_language_base: ReplyLanguageBaseline | None = None
+    voice_reply_language: str | None = None
 
 
 class _ReconnectCourtesyRequestFrame(_ReplyRequestFrame):
@@ -6145,6 +6247,13 @@ class _SynthesisOutageFrame(ControlFrame):
     stop: for a claimed reply the audio the context buffered is not the reply, its
     retry is.
     """
+
+    context_id: str
+
+
+@dataclass
+class _SynthesisTruncatedFrame(ControlFrame):
+    """The provider cut off this context before all the words were voiced."""
 
     context_id: str
 
@@ -6589,6 +6698,7 @@ class DrainedTurn:
     claim_token: str | None = None
     #: Whether a named turn took unnamed (live-microphone) fragments with it.
     unnamed_audio: bool = False
+    stt_quality: TranscriptQuality = "unknown"
 
 
 class UserTurnBuffer:
@@ -6612,7 +6722,7 @@ class UserTurnBuffer:
         self, *, on_english_recording: Callable[[str, str, bytes, int], None] | None = None,
     ) -> None:
         self.on_english_recording = on_english_recording
-        self._texts: list[tuple[str, str, str | None]] = []
+        self._texts: list[tuple[str, str, str | None, TranscriptQuality]] = []
         self._audio: list[tuple[bytes, str | None]] = []
         self._rejected: list[str | None] = []
         self._client_turn_id: str | None = None
@@ -6669,7 +6779,8 @@ class UserTurnBuffer:
         return self._client_turn_id
 
     def add_text(
-        self, text: str, language: str, client_turn_id: str | None = None
+        self, text: str, language: str, client_turn_id: str | None = None, *,
+        quality: TranscriptQuality = "unknown",
     ) -> None:
         """Hold one fragment's words, for the turn the recogniser decoded them for.
 
@@ -6678,7 +6789,7 @@ class UserTurnBuffer:
         rather than a required argument.
         """
         if text:
-            self._texts.append((text, language, client_turn_id))
+            self._texts.append((text, language, client_turn_id, quality))
 
     def has_named_turn_words(self) -> bool:
         """Whether a released turn's words are already in hand.
@@ -6693,7 +6804,7 @@ class UserTurnBuffer:
         consults this on teardown: a turn that complete is owed its durable
         write, while a turn still only half-collected is dropped as partial.
         """
-        return any(turn_id is not None for _, _, turn_id in self._texts)
+        return any(turn_id is not None for _, _, turn_id, _ in self._texts)
 
     def add_audio(self, audio: bytes, client_turn_id: str | None = None) -> None:
         if audio:
@@ -6739,7 +6850,7 @@ class UserTurnBuffer:
         turn that has something in it.
         """
         named: list[str | None] = []
-        for _, _, turn_id in self._texts:
+        for _, _, turn_id, _ in self._texts:
             if turn_id is not None and turn_id not in named:
                 named.append(turn_id)
         for _, turn_id in self._audio:
@@ -6804,12 +6915,12 @@ class UserTurnBuffer:
             if recovery is not None and self.recording_of(client_turn_id) != recovery:
                 continue
             owns = self._owner_test(client_turn_id, oldest=position == 0)
-            texts = [
-                (text, language)
-                for text, language, turn_id in self._texts
+            texts: list[tuple[str, str, TranscriptQuality]] = [
+                (text, language, quality)
+                for text, language, turn_id, quality in self._texts
                 if owns(turn_id)
             ]
-            joined = " ".join(text for text, _ in texts).strip()
+            joined = " ".join(text for text, _, _ in texts).strip()
             had_rejection = any(owns(turn_id) for turn_id in self._rejected)
             if not joined and not had_rejection and client_turn_id is None:
                 # Pure silence from an open microphone, belonging to no message.
@@ -6837,6 +6948,7 @@ class UserTurnBuffer:
                     else self._claims.pop(client_turn_id, None)
                 ),
                 unnamed_audio=unnamed_audio,
+                stt_quality=joined_transcript_quality([quality for _, _, quality in texts]),
             )
         if bare_name and recovery is None and recordings is None:
             # Everything pending was read, so whatever is left is residue. With a
@@ -6936,6 +7048,7 @@ class UserTurnAssembler(FrameProcessor):
         ) = None,
         *,
         on_recognized: Callable[[str | None, str | None], None] | None = None,
+        on_low_confidence: Callable[[str, str | None], Awaitable[None]] | None = None,
         on_unheard: (
             Callable[[str | None, str | None], Frame | None | Awaitable[Frame | None]]
             | None
@@ -6978,6 +7091,7 @@ class UserTurnAssembler(FrameProcessor):
         self._persist = persist
         self._persist_client_turn = persist_client_turn
         self._on_recognized = on_recognized
+        self._on_low_confidence = on_low_confidence
         # Whole-turn re-decode, used only to recover a dropped quiet fragment;
         # None in test mode (the passthrough STT has no model). See `_flush`.
         self._redecode = redecode
@@ -7103,6 +7217,12 @@ class UserTurnAssembler(FrameProcessor):
                 request.history_through_row = through
                 request.emotion_anchors = tuple(emotion_anchors)
                 request.covered_turn_ids = tuple(turn.id for _, claim, turn in committed if claim is None)
+                if typed_row is None:
+                    request.voice_turns = tuple(
+                        _VoiceReplyTurn(turn.id, client_turn_id, turn.text, turn.language)
+                        for client_turn_id, _, turn in committed
+                        if turn.text is not None and client_turn_id not in self._answered_by_their_notes
+                    )
             await self.push_frame(request, direction)
 
     async def _flush(
@@ -7193,6 +7313,7 @@ class UserTurnAssembler(FrameProcessor):
         if drained is None:
             return "incomplete"
         text, language, audio = drained.text, drained.language, drained.audio
+        quality = drained.stt_quality
         if drained.had_rejection and self._redecode is not None and audio:
             # A quiet fragment was dropped whole. Decode the turn's audio together
             # so `keep_whole_decode` sees the plausible remainder and keeps the
@@ -7212,6 +7333,7 @@ class UserTurnAssembler(FrameProcessor):
 
                 text = recovered.text
                 language = clamp_language(recovered.language, language)
+                quality = recovered.quality
                 record_metric(
                     "therapy_stt_redecode_total", 1, {"reason": "quiet_recovery"}
                 )
@@ -7267,6 +7389,8 @@ class UserTurnAssembler(FrameProcessor):
         try:
             if self._on_recognized is not None:
                 self._on_recognized(drained.client_turn_id, drained.claim_token)
+            if quality == "low" and self._on_low_confidence is not None and drained.client_turn_id is not None:
+                await self._on_low_confidence(drained.client_turn_id, drained.claim_token)
             if (
                 self._captured_audio is not None
                 and drained.client_turn_id is not None
@@ -7285,14 +7409,15 @@ class UserTurnAssembler(FrameProcessor):
                     )
                     if captured is not None:
                         audio = captured
-            persisted = await self._persist_and_confirm(
-                audio,
-                text,
-                language,
-                drained.client_turn_id,
-                drained.claim_token,
-                message,
-            )
+            with user_turn_quality(quality):
+                persisted = await self._persist_and_confirm(
+                    audio,
+                    text,
+                    language,
+                    drained.client_turn_id,
+                    drained.claim_token,
+                    message,
+                )
         except Exception:
             await self._report_failure(drained)
             raise
@@ -7413,14 +7538,17 @@ class TurnRelay(FrameProcessor):
         turn_buffer: UserTurnBuffer | None = None,
         clock: TurnClock | None = None,
         claim_is_current: Callable[[str, str], bool] | None = None,
+        defer_voice_reply: bool = False,
     ) -> None:
         _initialize_frame_processor(self)
         self._language: str | None = None
+        self._announced_language: str | None = None
         #: Whether the claim a recording was released under is still its turn's: what
         #: came of one that is not goes no further (C3 R3 follow-through 5 §1).
         self._claim_is_current = claim_is_current
         self._modality = modality
         self._reply_language = reply_language
+        self._defer_voice_reply = defer_voice_reply
         self._memory_refresher = memory_refresher
         self._turn_clock = clock or TurnClock()
         self._persona = persona
@@ -7596,27 +7724,60 @@ class TurnRelay(FrameProcessor):
     def note_language(self, language: str) -> None:
         """Record a language change applied elsewhere (e.g. a typed turn)."""
         self._language = language
+        self._announced_language = language
 
-    async def _maybe_switch(self, language: str) -> bool:
+    def _voice_settings(self, language: str) -> TTSUpdateSettingsFrame | None:
         if language == self._language:
-            return False
+            return None
         self._language = language
-        await self.push_frame(tts_settings_for(language, self._persona))
-        await self._note(language_switch_note(language))
-        # The voice the owner actually hears changing is the only effect this
-        # decision has that anything outside the pipeline can check. Without it
-        # a test can only see the reply's words, and a model that mirrors the
-        # owner's language of its own accord makes correct words look like a
-        # correct decision — which is exactly how the AC-9 suite passed while
-        # the switch was disabled. The language rides in `operation` because
-        # `emit_event` takes bounded fields by design; es/en/pt is bounded.
+        return tts_settings_for(language, self._persona)
+
+    def announce_voice_language(self, language: str) -> None:
+        if language == self._announced_language:
+            return
+        self._announced_language = language
         emit_event(
             "voice.reply_voice_switched",
             component="voice",
             operation=f"language:{language}",
             outcome="changed",
         )
+
+    async def _maybe_switch(self, language: str) -> bool:
+        settings = self._voice_settings(language)
+        if settings is None:
+            return False
+        await self.push_frame(settings)
+        await self._note(language_switch_note(language))
+        self.announce_voice_language(language)
         return True
+
+    def prepare_voice_reply(self, request: _ReplyRequestFrame) -> tuple[Frame, ...]:
+        context = request.context
+        if not request.voice_turns or not isinstance(context, DialogueContext):
+            return ()
+        base = request.voice_language_base or self._reply_language.baseline
+        request.voice_language_base = base
+        text = " ".join(
+            turn.text for turn in request.voice_turns
+            if not turn.language or is_supported(turn.language)
+        )
+        reply = self._reply_language.recompute_coalesced_turn(base, text)
+        request.voice_reply_language = reply
+        settings = self._voice_settings(reply)
+        if settings is not None or self._reply_language.drifted(reply):
+            note = language_switch_note(reply)
+        elif self._reply_language.pinned and request.voice_turns[-1].language != reply:
+            note = language_pin_note(reply)
+        else:
+            note = reply_language_reminder(reply)
+        row = request.voice_turns[-1].row
+        context.note_before(row, {"role": "system", "content": note})
+        speak = self._modality.note_turn(VOICE)
+        if speak:
+            context.note_before(row, {"role": "system", "content": plain_text_reply_note(reply)})
+        output = LLMConfigureOutputFrame(skip_tts=not speak)
+        return (output,) if settings is None else (settings, output)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         if isinstance(frame, InterruptionFrame):
@@ -7800,7 +7961,10 @@ class TurnRelay(FrameProcessor):
                 reply = self._reply_language.language
             else:
                 language = clamp_language(base, self._language or DEFAULT_LANGUAGE)
-                reply = self._reply_language.note_phrase(frame.text)
+                reply = (
+                    self._reply_language.language if self._defer_voice_reply
+                    else self._reply_language.note_phrase(frame.text)
+                )
             # Held for UserTurnAssembler to send once, whole, at the turn
             # boundary — not one client transcript per VAD-split fragment.
             # Filed under the turn the recogniser decoded it for, which the
@@ -7815,7 +7979,8 @@ class TurnRelay(FrameProcessor):
                 if self._turn_buffer is None or words_filed:
                     return
                 self._turn_buffer.file_under(named, getattr(frame, "claim_token", None))
-                self._turn_buffer.add_text(frame.text, language, named)
+                quality = frame.quality if isinstance(frame, _DecodedTurnTranscriptionFrame) else "unknown"
+                self._turn_buffer.add_text(frame.text, language, named, quality=quality)
                 words_filed = True
                 # Filing the words is what makes a decoded turn answerable, and
                 # it was the one step in that journey with no trace. The
@@ -7871,24 +8036,19 @@ class TurnRelay(FrameProcessor):
                     # silent when it has no work is indistinguishable, on the
                     # dashboard, from one that was never wired up at all.
                     self._turn_clock.mark("context", "incomplete")
-                switched = await self._maybe_switch(reply)
-                # Anchor EVERY turn, not just switches: small local models drift
-                # back to English mid-conversation (field test 2026-07-10) while
-                # the tag and voice stay correct. Bursty fragments of one
-                # aggregated turn share a single note (4 s dedupe).
-                if not switched and clock.now() - self._last_note_at > 4.0:
-                    if self._reply_language.pinned and language != reply:
-                        await self._note(language_pin_note(reply))
-                    elif self._reply_language.drifted(reply):
-                        await self._note(language_switch_note(reply))
-                    else:
-                        await self._note(reply_language_reminder(reply))
-                speak = self._modality.note_turn(VOICE)
-                if speak:
-                    # In the reply language: this note lands after the language
-                    # anchor, so it is the last thing read before generation.
-                    await self._note(plain_text_reply_note(reply))
-                await self.push_frame(LLMConfigureOutputFrame(skip_tts=not speak))
+                if not self._defer_voice_reply:
+                    switched = await self._maybe_switch(reply)
+                    if not switched and clock.now() - self._last_note_at > 4.0:
+                        if self._reply_language.pinned and language != reply:
+                            await self._note(language_pin_note(reply))
+                        elif self._reply_language.drifted(reply):
+                            await self._note(language_switch_note(reply))
+                        else:
+                            await self._note(reply_language_reminder(reply))
+                    speak = self._modality.note_turn(VOICE)
+                    if speak:
+                        await self._note(plain_text_reply_note(reply))
+                    await self.push_frame(LLMConfigureOutputFrame(skip_tts=not speak))
                 # An unnamed fragment files here, where it always has. Its owner is
                 # not carried on the frame — it is decided by what the buffer is
                 # holding when it drains — so filing it earlier does not preserve
@@ -7953,6 +8113,7 @@ _EMPTY_REPLY_NOTES = {
 # archive guarantee; those stages consume that remaining headroom.
 _FOREGROUND_REPLY_DEADLINE_S = FOREGROUND_REPLY_DEADLINE_S
 _PROVIDER_REQUEST_TOKEN: Final = "therapy.provider_request_token"
+_VOICE_REPLY_LANGUAGE: Final = "therapy.voice_reply_language"
 _REPLY_DEADLINE_NOTES = {
     "en": "I'm sorry, I couldn't finish that reply. Please try again.",
     "es": "Lo siento, no pude terminar esa respuesta. Inténtalo de nuevo.",
@@ -8068,6 +8229,8 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         self._provider = provider
         self._provider_token: str | None = None
         self._provider_dispatched = False
+        self._guarded_task: asyncio.Task[None] | None = None
+        self._guarded_fallback: Callable[[], tuple[str, str | None]] | None = None
         self._first_word_started_at = 0.0
         self._last_provider_text_at: float | None = None
         origin: ContextVar[str | None] = ContextVar("foreground_provider_origin", default=None)
@@ -8121,6 +8284,8 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         #: an interruption; a request that replaces an unretired one takes it over.
         self._request: int | None = None
         self._covered_turn_ids: tuple[int, ...] = ()
+        self.voice_reply_language: str | None = None
+        self.replaced_generation: int | None = None
         self._replacement_withdrawn_row: int | None = None
 
     @property
@@ -8158,6 +8323,7 @@ class _ForegroundReplyFinalizer(FrameProcessor):
             self._request = None
             self._active = False
             self._cancel_deadline()
+            self._cancel_guarded_provider()
             self._covered_turn_ids = ()
             if self._provider_dispatched and self._provider_settled is None:
                 settled = asyncio.Event()
@@ -8305,6 +8471,7 @@ class _ForegroundReplyFinalizer(FrameProcessor):
                         self._provider_settled = settled
                         self._suppress_provider_frames = True
                         stop_provider = (self._generation, settled)
+                    self._cancel_guarded_provider()
                     self._generation += 1
                     # The successor takes over what the unfinished reply owed.
                     replaced, self._request = self._request, generation
@@ -8320,6 +8487,7 @@ class _ForegroundReplyFinalizer(FrameProcessor):
                         elif self._on_replaced is not None:
                             self._on_replaced(held.generation, generation)
                     self._replacement_withdrawn_row = None
+                    self.replaced_generation = replaced
                     if replaced is not None:
                         if self._on_replaced is not None:
                             replacement = self._on_replaced(replaced, generation)
@@ -8328,6 +8496,7 @@ class _ForegroundReplyFinalizer(FrameProcessor):
                         elif self._on_let_go is not None:
                             self._on_let_go(replaced)
                     self._covered_turn_ids = covered_turn_ids
+                    self.voice_reply_language = None
                     self._active = True
                     self._response_started = False
                     self._has_text = False
@@ -8354,6 +8523,51 @@ class _ForegroundReplyFinalizer(FrameProcessor):
             return False
         self._provider_dispatched = True
         return True
+
+    def _cancel_guarded_provider(self) -> asyncio.Task[None] | None:
+        task, self._guarded_task = self._guarded_task, None
+        self._guarded_fallback = None
+        if task is not None and not task.done():
+            task.cancel()
+        return task
+
+    def dispatch_guarded(
+        self, epoch: int, generate: Callable[[float], Awaitable[tuple[str, str | None]]],
+        *, fallback_reply: Callable[[], tuple[str, str | None]],
+    ) -> None:
+        if self.dispatch_epoch != epoch or self._expire_if_due():
+            return
+        # The approved request uses a bounded whole-response adapter and sends
+        # nothing through the Pipecat provider processor or its observers.
+        self._guarded_fallback = fallback_reply
+        self._guarded_task = asyncio.create_task(
+            self._finish_guarded_reply(epoch, generate, fallback_reply),
+            name=f"therapy-qualified-reply-{epoch}",
+        )
+
+    async def _finish_guarded_reply(
+        self, epoch: int, generate: Callable[[float], Awaitable[tuple[str, str | None]]],
+        fallback_reply: Callable[[], tuple[str, str | None]],
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, self._deadline_due_at() - time.monotonic())
+        # The same generation guard also fences a non-cooperative cancelled call.
+        try:
+            text, key = await generate(deadline)
+        except Exception:
+            text, key = fallback_reply()
+        async with self._turn_lock:
+            if self.dispatch_epoch != epoch or self._guarded_task is not asyncio.current_task():
+                return
+            self._guarded_task = None
+            self._guarded_fallback = None
+            self._active = False
+            self._cancel_deadline()
+            end = self._retired(LLMFullResponseEndFrame())
+            end.metadata[_GUARDED_REPLY_KEY] = key
+            await self.push_frame(LLMFullResponseStartFrame())
+            await self.push_frame(LLMTextFrame(text=text))
+            await self.push_frame(end)
 
     async def _finish_intake_at_deadline(self, turn_id: str, started_at: float) -> None:
         """Finish a turn whose intake never reached the provider boundary."""
@@ -8478,6 +8692,7 @@ class _ForegroundReplyFinalizer(FrameProcessor):
             self._let_go_of_the_request()
             task = self._deadline_task
             self._cancel_deadline()
+            guarded = self._cancel_guarded_provider()
             intake_tasks = tuple(self._intake_deadlines.values())
             self._intake_deadlines.clear()
             self._turn_started_at.clear()
@@ -8489,6 +8704,8 @@ class _ForegroundReplyFinalizer(FrameProcessor):
                 await task
             except asyncio.CancelledError:
                 pass
+        if guarded is not None:
+            await asyncio.gather(guarded, return_exceptions=True)
         if intake_tasks:
             await asyncio.gather(*intake_tasks, return_exceptions=True)
 
@@ -8500,6 +8717,9 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         if self._covered_turn_ids:
             end.metadata["therapy.covered_turn_ids"] = self._covered_turn_ids
         self._covered_turn_ids = ()
+        if self.voice_reply_language is not None:
+            end.metadata[_VOICE_REPLY_LANGUAGE] = self.voice_reply_language
+            self.voice_reply_language = None
         return end
 
     async def _abort(self) -> None:
@@ -8507,6 +8727,7 @@ class _ForegroundReplyFinalizer(FrameProcessor):
             self._active = False
             self._let_go_of_the_request()
             self._cancel_deadline()
+            self._cancel_guarded_provider()
             for task in self._intake_deadlines.values():
                 task.cancel()
             self._intake_deadlines.clear()
@@ -8525,6 +8746,8 @@ class _ForegroundReplyFinalizer(FrameProcessor):
                 if generation != self._generation or self._deadline_task is not asyncio.current_task():
                     return
                 self._active = False
+                fallback_reply = self._guarded_fallback
+                self._cancel_guarded_provider()
                 if (
                     not self._provider_dispatched
                     and self._request is not None
@@ -8558,7 +8781,11 @@ class _ForegroundReplyFinalizer(FrameProcessor):
                 await self._stop_provider(generation, provider_settled)
             # A new start clears the relay's private buffer before the canonical write.
             await self.push_frame(LLMFullResponseStartFrame())
-            await self.push_frame(LLMTextFrame(text=reply_deadline_note(self._get_language())))
+            if fallback_reply is None:
+                note = reply_deadline_note(self._get_language())
+            else:
+                note, end.metadata[_GUARDED_REPLY_KEY] = fallback_reply()
+            await self.push_frame(LLMTextFrame(text=note))
             await self.push_frame(end)
         finally:
             async with self._turn_lock:
@@ -8676,6 +8903,12 @@ def _carry_the_held_notes(
         context.note_before(first, {"role": "system", "content": _CONTINUATION_NOTE})
 
 
+@dataclass(frozen=True, slots=True)
+class _GuardedVoiceReply:
+    generate: Callable[[float], Awaitable[tuple[str, str | None]]]
+    fallback_reply: Callable[[], tuple[str, str | None]]
+
+
 class _ForegroundReplyDeadline(FrameProcessor):
     """The dispatch barrier, immediately before each canonical LLM request: arm reply
     finalization for the request's generation, then bring the context up to date with
@@ -8688,6 +8921,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
         finalizer: _ForegroundReplyFinalizer,
         *,
         reconcile: Callable[[LLMContextFrame], Awaitable[None]],
+        guarded_provider: Callable[[LLMContextFrame], Awaitable[_GuardedVoiceReply | None]] | None = None,
         admit: Callable[[int], Awaitable[bool]] | None = None,
         prepare_shared: Callable[[int, _ReplyRequestFrame], Awaitable[bool]] | None = None,
         dispatch_reconnect: Callable[[int], bool] | None = None,
@@ -8698,6 +8932,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
         notes_allowed: Callable[[], bool] = lambda: True,
         typed_request_arrived: Callable[[], None] = lambda: None,
         barged_in: Callable[[Iterable[object]], tuple[_BargedInReply, ...]] = lambda _turns: (),
+        prepare_voice_reply: Callable[[_ReplyRequestFrame], tuple[Frame, ...]] | None = None,
     ) -> None:
         _initialize_frame_processor(self)
         self._typed_request_arrived = typed_request_arrived
@@ -8709,22 +8944,35 @@ class _ForegroundReplyDeadline(FrameProcessor):
         self._notes_allowed = notes_allowed
         self._finalizer = finalizer
         self._reconcile = reconcile
+        self._guarded_provider = guarded_provider
         self._admit = admit
         self._prepare_shared = prepare_shared
+        self._prepare_voice_reply = prepare_voice_reply
         self._dispatch_reconnect = dispatch_reconnect
         self._on_dropped = on_dropped
 
-    def _carry_what_it_took_over(self, generation: int, frame: _ReplyRequestFrame) -> None:
+    def _carry_what_it_took_over(
+        self, generation: int, frame: _ReplyRequestFrame, replaced: int | None = None,
+    ) -> None:
         taken = self._finalizer.taken_from_the_floor
-        if taken is None:
+        held = None if taken is None else taken.request
+        previous = None if self._floor is None or replaced is None else self._floor.snapshot(replaced)
+        if held is None and previous is None:
             return
-        _carry_the_held_notes(frame, taken.request, notes_allowed=self._notes_allowed())
-        if taken.request is not None:
+        if held is not None:
+            _carry_the_held_notes(frame, held, notes_allowed=self._notes_allowed())
             carried = {reply.assistant_turn_id for reply in frame.barged_in}
             frame.barged_in = (
                 *frame.barged_in,
-                *(r for r in taken.request.barged_in if r.assistant_turn_id not in carried),
+                *(r for r in held.barged_in if r.assistant_turn_id not in carried),
             )
+        if frame.voice_turns:
+            parents = [request for request in (held, previous) if request and request.voice_turns]
+            parents.sort(key=lambda request: request.voice_turns[0].row)
+            if parents:
+                turns = {turn.row: turn for request in (*parents, frame) for turn in request.voice_turns}
+                frame.voice_turns = tuple(turns[row] for row in sorted(turns))
+                frame.voice_language_base = parents[0].voice_language_base
         if self._floor is not None:
             self._floor.amend(generation, frame)
 
@@ -8781,7 +9029,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
             if epoch is None:
                 return
             if generation is not None and isinstance(frame, _ReplyRequestFrame):
-                self._carry_what_it_took_over(generation, frame)
+                self._carry_what_it_took_over(generation, frame, self._finalizer.replaced_generation)
             await self._reconcile(frame)
             if epoch != self._finalizer.dispatch_epoch:
                 return
@@ -8806,12 +9054,28 @@ class _ForegroundReplyDeadline(FrameProcessor):
                     return
                 if epoch != self._finalizer.dispatch_epoch:
                     return
-            if not self._finalizer.dispatch_provider(epoch):
-                return
             withdrawn = self._finalizer.replacement_withdrawn_row
             if withdrawn is not None and isinstance(frame, _ReplyRequestFrame):
                 frame.history_excluding_rows = frame.history_excluding_rows | {withdrawn}
+            if isinstance(frame, _ReplyRequestFrame) and self._prepare_voice_reply is not None:
+                output = self._prepare_voice_reply(frame)
+                self._finalizer.voice_reply_language = frame.voice_reply_language
+                if generation is not None and self._floor is not None:
+                    snapshot = self._floor.snapshot(generation)
+                    if snapshot is not None:
+                        snapshot.voice_language_base = frame.voice_language_base
+                for settings in output:
+                    await self.push_frame(settings, direction)
             frame = _provider_request(frame)
+            if self._guarded_provider is not None:
+                guarded = await self._guarded_provider(frame)
+                if guarded is not None:
+                    self._finalizer.dispatch_guarded(
+                        epoch, guarded.generate, fallback_reply=guarded.fallback_reply,
+                    )
+                    return
+            if not self._finalizer.dispatch_provider(epoch):
+                return
             frame.metadata[_PROVIDER_REQUEST_TOKEN] = token
         await self.push_frame(frame, direction)
 
@@ -8845,7 +9109,7 @@ class BotTextRelay(FrameProcessor):
             [VoiceReplyRecovery | None, int | None], Awaitable[None]
         ]
         | None = None,
-        after_record: Callable[[PersistedVoiceTurn | None], Awaitable[None]]
+        after_record: Callable[[PersistedVoiceTurn | None, str | None], Awaitable[None]]
         | None = None,
         reply_ended: Callable[[int, bool], None] | None = None,
         interrupted: Callable[[int], None] | None = None,
@@ -8994,8 +9258,10 @@ class BotTextRelay(FrameProcessor):
             cast(tuple[int, ...], end.metadata.get("therapy.covered_turn_ids", ())),
         )
         if self._after_record is not None:
+            requested_voice = end.metadata.get(_VOICE_REPLY_LANGUAGE)
             await self._after_record(
-                persisted if isinstance(persisted, PersistedVoiceTurn) else None
+                persisted if isinstance(persisted, PersistedVoiceTurn) else None,
+                requested_voice if isinstance(requested_voice, str) else None,
             )
         return persisted
 
@@ -9941,6 +10207,9 @@ class _DeterministicTestTTS(FrameProcessor):
                 return
             elif isinstance(frame, LLMConfigureOutputFrame):
                 self._skip_tts = frame.skip_tts
+            elif isinstance(frame, TTSSpeakFrame):
+                await self._synthesize(_STANDALONE_TTS_PREFIX + uuid.uuid4().hex, direction)
+                return
             elif isinstance(frame, LLMTextFrame) and not self._skip_tts:
                 self._text_streamed = True
             elif isinstance(frame, LLMFullResponseEndFrame):
@@ -10061,6 +10330,9 @@ class _SynthesisExecutionSupervisor(FrameProcessor):
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
         if direction == FrameDirection.DOWNSTREAM:
+            if isinstance(frame, (TTSStartedFrame, TTSAudioRawFrame, TTSStoppedFrame)) and _is_standalone_tts(frame.context_id):
+                await self.push_frame(frame, direction)
+                return
             if isinstance(frame, _SynthesisExecutionFrame):
                 if frame.execution_id in self._cancelled_executions:
                     return  # cancelled on its way here: nothing will start it
@@ -10463,6 +10735,7 @@ class _DecodedTurnTranscriptionFrame(TranscriptionFrame):
     client_turn_id: str | None = None
     provenance: _HeldTurnProvenance = "live"
     claim_token: str | None = None
+    quality: TranscriptQuality = "unknown"
 
 
 @dataclass
@@ -11275,8 +11548,33 @@ def _end_the_push_tasks_wait(worker: PipelineWorker) -> None:
 class _SynthesisBuffer:
     execution: _SynthesisExecutionFrame
     chunks: list[bytes]
+    start_frame_id: int
     sample_rate: int = 24_000
     progressed_at: float = field(default_factory=lambda: time.monotonic())
+    playout_truncated: bool = False
+
+
+@dataclass(slots=True)
+class _LiveAnswerPlayout:
+    context: _SynthesisBuffer
+    session_id: str
+    turn_id: int
+    generation: str
+    sample_rate: int
+    source_samples: int = 0
+    output_samples: int = 0
+    output_rate: int = 0
+    stop_frame_id: int | None = None
+    output_stopped: bool = False
+
+    def message(self, phase: Literal["start", "end"]) -> dict[str, object]:
+        return {
+            "type": "answer_playout",
+            "phase": phase,
+            "session_id": self.session_id,
+            "answer_turn_id": self.turn_id,
+            "owner_generation": self.generation,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -11369,6 +11667,107 @@ class AssistantVoiceArchiver(FrameProcessor):
         self._publication_sequence = 0
         #: A reply handed on upstream whose transcript has not reached me yet.
         self._expected = False
+        self._playout_generation: Callable[[], str] | None = None
+        self._playout: _LiveAnswerPlayout | None = None
+        self._transport_tts_start: TTSStartedFrame | None = None
+        self._transport_tts_overlap = False
+
+    def bind_live_playout(
+        self, output: FrameProcessor, generation: Callable[[], str],
+    ) -> Callable[[], None]:
+        self._playout_generation = generation
+        output.add_event_handler(  # pyright: ignore[reportUnknownMemberType]
+            "on_after_push_frame", self._observe_transport_playout,
+        )
+        return partial(
+            output.remove_event_handler,  # pyright: ignore[reportUnknownMemberType]
+            "on_after_push_frame",
+            self._observe_transport_playout,
+        )
+
+    async def _note_playout_samples(
+        self, context: _SynthesisBuffer, frame: TTSAudioRawFrame,
+    ) -> None:
+        generation = self._playout_generation
+        if generation is None or not frame.audio or context.playout_truncated:
+            return
+        live = self._playout
+        if live is not None and live.context is not context:
+            await self._finish_playout(completed=False)
+        if frame.sample_rate <= 0 or frame.num_channels != 1 or len(frame.audio) % 2:
+            await self._finish_playout(completed=False)
+            return
+        if not context.chunks:
+            execution = context.execution
+            transcript = self._pending_transcripts.get(execution.execution_id)
+            session = None if transcript is None else transcript.message.get("session_id")
+            if isinstance(session, str) and execution.turn_id is not None:
+                live = _LiveAnswerPlayout(
+                    context, session, execution.turn_id, generation(), frame.sample_rate,
+                )
+                self._playout = live
+                await self.push_frame(OutputTransportMessageUrgentFrame(message=live.message("start")))
+        live = self._playout
+        if live is None or live.context is not context:
+            return
+        if frame.sample_rate != live.sample_rate:
+            await self._finish_playout(completed=False)
+        else:
+            live.source_samples += len(frame.audio) // 2
+
+    async def _observe_transport_playout(self, _output: FrameProcessor, frame: Frame) -> None:
+        """The output pushes its rechunked PCM onward only after a successful write."""
+        live = self._playout
+        start = self._transport_tts_start
+        owns_output = (
+            live is not None and start is not None
+            and start.id == live.context.start_frame_id and not self._transport_tts_overlap
+        )
+        if isinstance(frame, TTSStartedFrame):
+            if start is None:
+                self._transport_tts_start = frame
+            elif start.context_id != frame.context_id:
+                self._transport_tts_overlap = True
+        elif isinstance(frame, TTSAudioRawFrame) and live is not None and owns_output:
+            if (
+                frame.sample_rate <= 0 or frame.num_channels != 1 or len(frame.audio) % 2
+                or live.output_rate not in (0, frame.sample_rate)
+            ):
+                await self._finish_playout(completed=False)
+            else:
+                live.output_rate = frame.sample_rate
+                live.output_samples += len(frame.audio) // 2
+        elif isinstance(frame, BotStoppedSpeakingFrame) and frame.broadcast_sibling_id is not None:
+            if owns_output and live is not None:
+                live.output_stopped = True
+            self._transport_tts_start = None
+            self._transport_tts_overlap = False
+            if owns_output and live is not None and live.stop_frame_id is None:
+                await self._finish_playout(completed=False)
+        elif isinstance(frame, TTSStoppedFrame):
+            if start is not None and start.context_id == frame.context_id:
+                self._transport_tts_start = None
+                self._transport_tts_overlap = False
+            if live is not None and live.stop_frame_id == frame.id:
+                all_samples = (
+                    live.output_samples > 0
+                    and live.output_samples * live.sample_rate == live.source_samples * live.output_rate
+                )
+                await self._finish_playout(completed=live.output_stopped and all_samples)
+        elif isinstance(frame, (InterruptionFrame, CancelFrame, EndFrame)):
+            self._transport_tts_start = None
+            self._transport_tts_overlap = False
+
+    async def _finish_playout(self, *, completed: bool) -> None:
+        live = self._playout
+        if live is None:
+            return
+        self._playout = None
+        await self.push_frame(OutputTransportMessageUrgentFrame(message={
+            **live.message("end"),
+            "completed": completed,
+            "audio_ms": round(live.source_samples * 1_000 / live.sample_rate),
+        }))
 
     def _stored_words(self, execution_id: str) -> tuple[int, str] | None:
         transcript = self._pending_transcripts.get(execution_id)
@@ -11457,18 +11856,39 @@ class AssistantVoiceArchiver(FrameProcessor):
         await super().process_frame(frame, direction)
         forward = True
         if direction == FrameDirection.DOWNSTREAM:
+            if (
+                isinstance(frame, (TTSStartedFrame, TTSAudioRawFrame, TTSStoppedFrame))
+                and _is_standalone_tts(frame.context_id)
+            ):
+                await self._finish_playout(completed=False)
+                await self.push_frame(frame, direction)
+                return
             if isinstance(frame, _SynthesisExecutionFrame):
                 if frame.execution_id not in self._cancelled_executions:
                     self._execution_queue.append(frame)
+                return
+            if isinstance(frame, _SynthesisTruncatedFrame):
+                context = self._contexts.get(frame.context_id)
+                if context is not None:
+                    context.playout_truncated = True
+                    if self._playout is not None and self._playout.context is context:
+                        await self._finish_playout(completed=False)
                 return
             if isinstance(frame, _SynthesisOutageFrame):
                 # Only a claimed reply is tried again; an unclaimed one keeps what
                 # it voiced, stored at its stop.
                 context = self._contexts.get(frame.context_id)
+                if self._playout is not None and self._playout.context is context:
+                    await self._finish_playout(completed=False)
                 if context is not None and context.execution.claim_token is not None:
                     del self._contexts[frame.context_id]
                 return
             if isinstance(frame, _CancelSynthesisFrame):
+                if (
+                    self._playout is not None
+                    and self._playout.context.execution.execution_id == frame.execution_id
+                ):
+                    await self._finish_playout(completed=False)
                 self._cancelled_executions.add(frame.execution_id)
                 await self._cancel_execution(frame.execution_id, direction)
                 await self.push_frame(frame, direction)
@@ -11497,7 +11917,7 @@ class AssistantVoiceArchiver(FrameProcessor):
                 if execution is None or not self._generation_is_current(execution):
                     return
                 context_id = frame.context_id or execution.execution_id
-                self._contexts[context_id] = _SynthesisBuffer(execution, [])
+                self._contexts[context_id] = _SynthesisBuffer(execution, [], frame.id)
                 self._on_air = self._stored_words(execution.execution_id)
             elif isinstance(frame, TTSAudioRawFrame):
                 context = self._context_for(frame.context_id)
@@ -11505,6 +11925,7 @@ class AssistantVoiceArchiver(FrameProcessor):
                     context.execution
                 ):
                     return
+                await self._note_playout_samples(context, frame)
                 context.chunks.append(frame.audio)
                 context.sample_rate = frame.sample_rate
                 now = time.monotonic()
@@ -11553,6 +11974,8 @@ class AssistantVoiceArchiver(FrameProcessor):
                     context.execution
                 ):
                     return
+                if self._playout is not None and self._playout.context is context:
+                    self._playout.stop_frame_id = frame.id
                 await self._flush(context, direction)
             await _reset_tts_path_state_at_boundary(self, frame, direction)
         if forward:
@@ -11606,6 +12029,7 @@ class AssistantVoiceArchiver(FrameProcessor):
         self._execution_queue.clear()
         if boundary == "response_end":
             return
+        await self._finish_playout(completed=False)
         self._on_air = None
         self._cancelled_executions.forget_at(frame)
         owned_flush_timed_out = bool(self._flush_timeouts)
@@ -13626,6 +14050,12 @@ async def run_bot(
     store, user_model = await load_off_the_event_loop(
         lambda: (_memory_store_for(data_dir), _user_model_for(data_dir))
     )
+    policy_account_id = account_id
+    if policy_account_id == DEFAULT_ACCOUNT_ID and extensions.worker_policies():
+        from therapy.lifecycle import account_for_root
+
+        policy_account_id = await run_in_thread(WorkloadClass.REALTIME, account_for_root, store.data_dir)
+
 
     # A dropped connection is not a session boundary: reconnecting within
     # the resume window reopens the interrupted session instead of starting
@@ -14100,8 +14530,13 @@ async def run_bot(
         if pcm is not None:
             emotion_readings.start(recording, pcm, sample_rate_hz=sample_rate, language="en")
 
+    unheard_guidance_sent = False
+    unheard_admissions: set[tuple[str, str | None]] = set()
+
     def _recording_recognized(client_turn_id: str | None, claim: str | None) -> None:
         """Final words no longer wait for STT, even before a persistence worker starts."""
+        nonlocal unheard_guidance_sent
+        unheard_guidance_sent = False
         if client_turn_id is not None and claim is not None:
             claim_holds.recording_has_words(client_turn_id, claim)
 
@@ -14567,6 +15002,12 @@ async def run_bot(
             and row not in frame.history_excluding_rows and row != target.answers_turn_id
         )
         reply_ledger.retain_admitted_overlap(generation, overlap)
+        voice_clients = {turn_id for turn_id, _ in (*target.claims, *obligation.taken_over)}
+        voice_rows = {target.answers_turn_id, *frame.covered_turn_ids, *overlap}
+        frame.voice_turns = tuple(
+            turn for turn in frame.voice_turns
+            if turn.row in voice_rows or turn.client_turn_id in voice_clients
+        )
         if target.answers_turn_id is None:
             return True
         covered = (*frame.covered_turn_ids, *overlap)
@@ -15358,10 +15799,60 @@ async def run_bot(
         finally:
             settling_headless_claims.discard(claim)
 
+    async def _before_unheard(
+        client_turn_id: str, claim: str | None, *, quality: Literal["low", "empty", "unknown"],
+    ) -> str | None:
+        hooks = tuple(
+            hook.before_unheard for hook in extensions.worker_policies()
+            if hook.before_unheard is not None
+        )
+        if not hooks:
+            return None
+        generation = await run_in_thread(WorkloadClass.REALTIME, store.transcript_generation)
+        if generation != answer_display.generation or _of_an_ended_claim(client_turn_id, claim):
+            return None
+        capture = UnheardCapture(
+            policy_account_id, session_id, client_turn_id, generation, quality,
+            claim_token=claim, locale=reply_language.language,
+        )
+        try:
+            async with asyncio.timeout(0.25):
+                for hook in hooks:
+                    guidance = await hook(capture)
+                    if guidance:
+                        return guidance
+        except Exception as exc:
+            emit_event(
+                "voice.before_unheard_failed", component="voice", operation="capture",
+                outcome="error", error_type=type(exc).__name__,
+            )
+        return None
+
+    async def _notify_low_confidence(client_turn_id: str, claim: str | None) -> None:
+        await _before_unheard(client_turn_id, claim, quality="low")
+
+    async def _deliver_unheard_guidance(guidance: str | None) -> None:
+        nonlocal unheard_guidance_sent
+        if not guidance or unheard_guidance_sent or pipeline_tearing_down or not session_is_live():
+            return
+        unheard_guidance_sent = True
+        await answer_display.queue_frame(OutputTransportMessageUrgentFrame(message={
+            "type": "transcript",
+            "role": "assistant",
+            "text": guidance,
+            "session_id": session_id,
+            "pc_id": webrtc_connection.pc_id,
+            "language": reply_language.language,
+        }))
+        if modality.speak:
+            await tts.queue_frame(TTSSpeakFrame(guidance, append_to_context=False))
+
     async def _settle_accepted_intake(
         client_turn_id: str | None,
         status: Literal["unheard", "failed"],
         intake_claim: str | None,
+        *,
+        quality: Literal["empty", "unknown"] = "unknown",
     ) -> Frame | None:
         """Persist a terminal outcome under its claim; deferral gives up silence rights."""
         if client_turn_id is None or intake_claim is None or not writes_permitted():
@@ -15370,6 +15861,18 @@ async def run_bot(
             status == "failed" and deferred_decodes.get(client_turn_id) == intake_claim
         ):
             return None
+        guidance = None
+        if status == "unheard":
+            identity = (client_turn_id, intake_claim)
+            if identity in unheard_admissions:
+                return None
+            unheard_admissions.add(identity)
+            try:
+                guidance = await _before_unheard(client_turn_id, intake_claim, quality=quality)
+            finally:
+                unheard_admissions.discard(identity)
+            if not _claim_is_current(client_turn_id, intake_claim) or not writes_permitted():
+                return None
         with _settling_its_claim(intake_claim):
             settled = await run_in_thread(
                 WorkloadClass.REALTIME,
@@ -15396,6 +15899,7 @@ async def run_bot(
         if intake is None:
             raise RuntimeError("terminal voice intake disappeared")
         intake_scheduler_wakeup.set()
+        await _deliver_unheard_guidance(guidance)
         if not durable_acceptance_negotiated:
             if status == "failed":
                 return _audio_turn_ack(client_turn_id)
@@ -15416,7 +15920,9 @@ async def run_bot(
         decode ran under; one under a claim that ended here says nothing."""
         if client_turn_id is None or _of_an_ended_claim(client_turn_id, claim_token):
             return None
-        outcome = await _settle_accepted_intake(client_turn_id, "unheard", claim_token)
+        outcome = await _settle_accepted_intake(
+            client_turn_id, "unheard", claim_token, quality="empty",
+        )
         if (
             pipeline_tearing_down
             or not session_is_live()
@@ -15452,6 +15958,10 @@ async def run_bot(
             # Accepted ownership exists, but this caller did not win its durable
             # transition. It is stale, already terminal, or recognition won.
             return None
+        guidance = await _before_unheard(client_turn_id, claim_token, quality="empty")
+        if pipeline_tearing_down or not session_is_live() or client_turn_id not in dispatching_turns:
+            return None
+        await _deliver_unheard_guidance(guidance)
         dispatching_turns.discard(client_turn_id)
         _remember_refused_turn(client_turn_id)
         if pipeline_tearing_down or not session_is_live():
@@ -15713,6 +16223,7 @@ async def run_bot(
         turn_buffer=user_turn_buffer,
         clock=turn_clock,
         claim_is_current=_claim_is_current,
+        defer_voice_reply=True,
     )
     if test_mode:
         tts: FrameProcessor = _DeterministicTestTTS()
@@ -15780,6 +16291,8 @@ async def run_bot(
     synthesis_reports_phases = (
         isinstance(tts, _ReportsSynthesisPhases) and tts.reports_synthesis_phases
     )
+    if isinstance(tts, _SharedVoiceKokoroTTSService):
+        tts.get_synthesis_speed = store.get_voice_speed
     llm = make_llm_service()
 
     # Continuity: current conversation stays verbatim; past context
@@ -15789,8 +16302,9 @@ async def run_bot(
     # excludes it: reopen_session cleared its ended_at.)
     # Read on every start, recovery jobs included: the style is the account's,
     # not the session's, and a reconnect must not need the page to resend it.
-    active_style: ConversationStyle = await run_in_thread(
-        WorkloadClass.REALTIME, store.get_conversation_style
+    active_style: ConversationStyle
+    active_style, active_style_user_set = await run_in_thread(
+        WorkloadClass.REALTIME, store.get_conversation_style_state
     )
     messages: list[LLMContextMessage] = [
         {
@@ -15842,9 +16356,18 @@ async def run_bot(
         row_id if isinstance(row_id := turn.get("id"), int) else None
         for turn in rehydrated_turns(resumed_turns)
     ])
-    user_aggregator = _ReplayAwareLLMUserAggregator(
-        context, params=user_aggregator_params()
-    )
+    turn_params = user_aggregator_params()
+
+    async def _sync_voice_timing() -> None:
+        timing = await run_in_thread(WorkloadClass.REALTIME, store.get_voice_timing)
+        strategies = turn_params.user_turn_strategies
+        for strategy in strategies.stop or () if strategies else ():
+            analyzer = getattr(strategy, "_turn_analyzer", None)
+            if isinstance(analyzer, _SmartTurnOverSharedSession):
+                analyzer.set_voice_timing(timing)
+
+    await _sync_voice_timing()
+    user_aggregator = _ReplayAwareLLMUserAggregator(context, params=turn_params)
 
     def _stored_turns_beside_own_writes() -> list[RowDict]:
         """The session's stored turns, read between this pipeline's own writes: a reply
@@ -16017,10 +16540,12 @@ async def run_bot(
     def _heard_of(turn_id: str) -> None:
         turn_order.setdefault(turn_id, next(turn_orders))
 
-    async def _after_the_record(persisted: PersistedVoiceTurn | None) -> None:
+    async def _after_the_record(persisted: PersistedVoiceTurn | None, requested_voice: str | None) -> None:
         if persisted is not None:
             answered_here.update(persisted.reply_to_voice_turn_ids)
             floor_hold.chain_ended()
+            if requested_voice is not None:
+                turn_relay.announce_voice_language(requested_voice)
         await _hold_after_canonical_commit(persisted)
 
     def _may_hold(generation: int) -> bool:
@@ -16190,10 +16715,18 @@ async def run_bot(
         )
         if held.staged is not None:
             staged = held.staged
+            text = staged.text
+            if extensions.worker_policies():
+                try:
+                    effective = await _resolve_voice_reply_dispatch()
+                    if _voice_dispatch_key(effective) != staged.end.metadata.get(_GUARDED_REPLY_KEY):
+                        text = reply_fallback(reply_language.language, effective)
+                except Exception:
+                    text = reply_fallback(reply_language.language)
             staged.end.metadata[_FLOOR_LET_GO] = True
             for frame in (
                 *(() if staged.start is None else (staged.start,)),
-                LLMTextFrame(text=staged.text),
+                LLMTextFrame(text=text),
                 staged.end,
             ):
                 await bot_text_relay.queue_frame(frame)
@@ -16832,6 +17365,7 @@ async def run_bot(
         redecode=assembler_redecode,
         on_persisted=_confirm_persisted_turn,
         on_recognized=_recording_recognized,
+        on_low_confidence=_notify_low_confidence,
         on_unheard=_reject_unheard_and_forget,
         on_failed=_fail_accepted_turn,
         on_reply_boundary=_prepare_reply_boundary,
@@ -16845,8 +17379,72 @@ async def run_bot(
     display_receipts_negotiated = False
     answer_display = _OrderedAnswerDisplay(store, lambda: display_receipts_negotiated, webrtc_connection.pc_id)
     transport_output = transport.output()
+    if not recovering:
+        start.resources.callback(
+            assistant_voice_archiver.bind_live_playout(transport_output, lambda: answer_display.generation)
+        )
     transport_output.add_event_handler("on_after_process_frame", answer_display.handed_to_transport)  # pyright: ignore[reportUnknownMemberType]
     start.resources.callback(transport_output.remove_event_handler, "on_after_process_frame", answer_display.handed_to_transport)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+
+    async def _resolve_voice_reply_dispatch() -> ReplyDispatch | None:
+        style, user_set = await run_in_thread(WorkloadClass.REALTIME, store.get_conversation_style_state)
+        return resolve_reply_dispatch(ReplyPolicyContext(
+            account_id=policy_account_id, session_id=session_id, locale=reply_language.language,
+            country=crisis_country, style=style, style_user_set=user_set,
+        ))
+
+    def _voice_dispatch_key(dispatch: ReplyDispatch | None) -> str | None:
+        if dispatch is None:
+            return None
+        key = (dispatch.context, dispatch.override.policy_revision, dispatch.override.capture_policy)
+        return hashlib.blake2s(repr(key).encode(), digest_size=16).hexdigest()
+
+    async def _guarded_provider(frame: LLMContextFrame) -> _GuardedVoiceReply | None:
+        if not extensions.worker_policies():
+            return None
+        try:
+            dispatch = await _resolve_voice_reply_dispatch()
+        except Exception:
+            async def denied(_deadline: float) -> tuple[str, str | None]:
+                return fallback()
+            def fallback() -> tuple[str, str | None]:
+                return reply_fallback(reply_language.language), None
+            return _GuardedVoiceReply(denied, fallback)
+        if dispatch is None:
+            return None
+
+        current = dispatch
+
+        def policy_fallback() -> tuple[str, str | None]:
+            return reply_fallback(reply_language.language, current), _voice_dispatch_key(current)
+
+        async def generate(effective: ReplyDispatch) -> str:
+            nonlocal current
+            current = effective
+
+            def messages() -> list[Message]:
+                prompt = build_system_prompt(
+                    persona, style=effective.context.style,
+                    style_user_set=effective.context.style_user_set,
+                    crisis_country=effective.context.country, override=effective.override,
+                )
+                return [
+                    {"role": "system", "content": prompt},
+                    *[
+                        {"role": message["role"], "content": content}
+                        for message in frame.context.get_messages()[1:]
+                        if isinstance(message, dict)
+                        and isinstance(content := message.get("content"), str)
+                    ],
+                ]
+
+            return await complete_policy_reply(messages)
+
+        async def guarded(deadline: float) -> tuple[str, str | None]:
+            reply = await qualified_reply(dispatch, generate, _resolve_voice_reply_dispatch, deadline=deadline)
+            return reply, _voice_dispatch_key(current)
+
+        return _GuardedVoiceReply(guarded, policy_fallback)
 
     pipeline = Pipeline(
         stages
@@ -16867,8 +17465,10 @@ async def run_bot(
             _ForegroundReplyDeadline(
                 foreground_reply_finalizer,
                 reconcile=_reconcile_context,
+                guarded_provider=_guarded_provider,
                 admit=_admit_reply_off_loop,
                 prepare_shared=_prepare_shared_reply,
+                prepare_voice_reply=turn_relay.prepare_voice_reply,
                 dispatch_reconnect=reply_ledger.dispatch_reconnect,
                 on_dropped=_let_go_of_a_dropped_request,
                 floor=floor_hold,
@@ -18411,7 +19011,7 @@ async def run_bot(
 
     async def _dispatch_app_message(message_value: object) -> None:
         nonlocal crisis_country, durable_acceptance_negotiated, display_receipts_negotiated
-        nonlocal active_style
+        nonlocal active_style, active_style_user_set
         message = _object_mapping(_runtime_value(message_value))
         if message is None:
             _count_app_message("invalid", "rejected")
@@ -18628,6 +19228,26 @@ async def run_bot(
                     and turn_ref not in dispatching_turns
                     and not _turn_already_delivered(turn_ref, store=store)
                 )
+                epoch, onset = message.get("client_session_epoch_id"), message.get("onset_mono_ms")
+                if isinstance(turn_ref, str) and a_new_turn and (epoch is not None or onset is not None):
+                    from therapy.presentation import record_capture_onset
+
+                    try:
+                        if not isinstance(epoch, str) or isinstance(onset, bool) or not isinstance(onset, int | float):
+                            raise ValueError("Invalid capture onset")
+                        generation = await run_in_thread(
+                            WorkloadClass.REALTIME, record_capture_onset,
+                            store, session_id, turn_ref, epoch, float(onset),
+                        )
+                        if generation is not None and generation != answer_display.generation:
+                            raise ValueError("Capture belongs to a replaced transcript")
+                    except Exception as exc:
+                        held_turn.refuse("invalid_session")
+                        a_new_turn = False
+                        emit_event(
+                            "voice.capture_onset_failed", component="voice", operation="capture",
+                            outcome="error", error_type=type(exc).__name__,
+                        )
                 if isinstance(turn_ref, str):
                     _heard_of(turn_ref)
                 if a_new_turn and message.get("live") is not False:
@@ -19060,12 +19680,16 @@ async def run_bot(
 
         # Sent after the page's PUT succeeded. The store is the truth; the
         # payload only says when to look, so a stale or repeated one is a no-op.
+        if kind == "voice_timing":
+            await _sync_voice_timing()
+            return
+
         if kind == "conversation_style":
-            stored_style = await run_in_thread(
-                WorkloadClass.REALTIME, store.get_conversation_style
+            stored_style, stored_user_set = await run_in_thread(
+                WorkloadClass.REALTIME, store.get_conversation_style_state
             )
-            if stored_style != active_style:
-                active_style = stored_style
+            if (stored_style, stored_user_set) != (active_style, active_style_user_set):
+                active_style, active_style_user_set = stored_style, stored_user_set
                 context.set_messages([
                     {
                         "role": "system",

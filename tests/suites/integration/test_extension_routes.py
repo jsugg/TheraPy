@@ -1,0 +1,150 @@
+import sqlite3
+from pathlib import Path
+
+import pytest
+from fastapi.routing import APIRoute
+
+from tests.suites.integration.test_accounts_api import browser_with
+from tests.utils.accounts_mode import accounts_required
+from tests.utils.type_contracts import HttpTestClient
+from therapy.accounts.catalog import Catalog
+from therapy.accounts.scope import current_account
+
+pytestmark = pytest.mark.integration
+
+
+def _who() -> dict[str, str]:
+    actor = current_account.get()
+    assert actor is not None
+    return {"actor": actor.account_id}
+
+
+def test_extension_display_lookup_is_lock_exempt_and_read_only(
+    client: HttpTestClient, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from therapy.extensions import ExtensionRouteDescriptor
+    from therapy.observability import model
+    from therapy.server import app as app_mod
+
+    clock = [1000.0]
+    catalog = Catalog(data_dir, now=lambda: clock[0])
+    invitation, _ = catalog.create_invitation(ttl_seconds=3600, owner=True)
+    actor = catalog.sign_in_with_provider("https://example.test", "owner", None, invitation=invitation)
+    token = catalog.issue_session(actor, method="test")
+    signed_in = catalog.resolve_session(token)
+    assert signed_in is not None
+    catalog.set_pin(signed_in.session_id, "135792")
+    routes = (
+        ExtensionRouteDescriptor("GET", "/api/extra/display/{reference}", "extra_display", _who,
+                                 lock_exempt=True, no_touch_session=True),
+        ExtensionRouteDescriptor("GET", "/api/extra/private", "extra_private", _who),
+    )
+    with accounts_required(monkeypatch):
+        monkeypatch.setattr("therapy.accounts.middleware.catalog_for", lambda: catalog)
+        restore = app_mod.install_extension_routes(routes)
+        try:
+            clock[0] += 400
+            anonymous = browser_with(None, client)
+            browser = browser_with(token, client)
+            assert anonymous.get("/api/extra/display/1").status_code == 401
+            response = browser.get("/api/extra/display/1")
+            assert response.status_code == 200
+            assert response.json() == {"actor": actor}
+            with sqlite3.connect(catalog.path) as connection:
+                row = connection.execute("SELECT last_seen_at, unlocked_at FROM sign_in_sessions").fetchone()
+            assert row == (1000.0, 1000.0)
+            assert browser.get("/api/extra/private").status_code == 423
+            assert any(row.name == "extra_display" for row in model.HTTP_ROUTE_MANIFEST)
+            match = next(route for route in app_mod.app.routes if isinstance(route, APIRoute) and route.name == "extra_display")
+            assert getattr(match.endpoint, "__therapy_phase_stamped__", False)
+        finally:
+            restore()
+
+
+def test_installation_cookie_stays_with_browser_across_auth_transitions(
+    client: HttpTestClient, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from therapy.accounts.catalog import catalog_for
+    from therapy.extensions import (
+        Extension,
+        SessionTransition,
+        get_extensions,
+        install_extensions,
+    )
+
+    old_extensions = get_extensions()
+    changes: list[SessionTransition] = []
+    install_extensions((Extension(on_sign_in_switch=changes.append, on_sign_out=changes.append),))
+    try:
+        with accounts_required(monkeypatch):
+            catalog = catalog_for(data_dir)
+            token, _ = catalog.create_invitation(ttl_seconds=3600, owner=True)
+            browser = browser_with(None, client)
+            credentials = {"email": "owner@example.test", "password": "correct horse battery"}
+            register = browser.post("/api/auth/register", json={**credentials, "token": token})
+            assert register.status_code == 200
+            cookies = register.headers.get_list("set-cookie")
+            installation = next(cookie for cookie in cookies if cookie.startswith("__Host-therapy_inst="))
+            assert all(flag in installation for flag in ("HttpOnly", "Secure", "SameSite=lax", "Path=/"))
+            assert changes[0].installation_id
+            assert changes[0].session_id
+
+            assert browser.post("/api/auth/sign-out").status_code == 200
+            assert changes[1].installation_id == changes[0].installation_id
+            assert changes[1].session_id == changes[0].session_id
+
+            assert browser.post("/api/auth/sign-in", json=credentials).status_code == 200
+            assert changes[2].installation_id == changes[0].installation_id
+            assert changes[2].session_id != changes[0].session_id
+    finally:
+        install_extensions(old_extensions)
+
+
+def test_user_commit_wakes_once_and_after_commit(
+    client: HttpTestClient, data_dir: Path,
+) -> None:
+    from therapy.extensions import (
+        Extension,
+        UserTurnCommit,
+        get_extensions,
+        install_extensions,
+    )
+    from therapy.memory import MemoryStore
+
+    store = MemoryStore(data_dir)
+    session = store.create_session()
+    seen: list[UserTurnCommit] = []
+
+    def wake(commit: UserTurnCommit) -> None:
+        assert MemoryStore(data_dir).session_transcript(session)[0]["id"] == commit.turn_id
+        seen.append(commit)
+
+    original = get_extensions()
+    install_extensions((Extension(on_user_turn_committed=wake),))
+    try:
+        first = store.add_turn_once(session, "user", "text", "en", "hello", client_turn_id="first")
+        second = store.add_turn_once(session, "user", "text", "en", "hello", client_turn_id="first")
+        assert first.inserted
+        assert not second.inserted
+        assert [commit.turn_id for commit in seen] == [first.turn_id]
+    finally:
+        install_extensions(original)
+
+
+def test_destructive_restore_freeze_rejects_canonical_http_turn(
+    client: HttpTestClient, data_dir: Path,
+) -> None:
+    from therapy.memory import MemoryStore
+    from therapy.server import app as app_mod
+
+    store = MemoryStore(data_dir)
+    session = store.create_session()
+    freeze = app_mod._destructive_freeze  # pyright: ignore[reportPrivateUsage]
+    token = freeze.acquire()
+    assert token is not None
+    try:
+        response = client.post("/api/turn", json={"session_id": session, "text": "hello", "language": "en"})
+        assert response.status_code == 503
+        assert store.session_transcript(session) == []
+    finally:
+        freeze.release(token)

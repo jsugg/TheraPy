@@ -17,6 +17,7 @@ from tests.utils.fake_passkey import FakePasskey
 from tests.utils.type_contracts import HttpTestClient
 from therapy.accounts.catalog import PIN_TRIES, PIN_WAIT_SECONDS, Catalog, catalog_for
 from therapy.accounts.middleware import SESSION_COOKIE
+from therapy.extensions import Extension, SessionTransition
 
 pytestmark = pytest.mark.integration
 
@@ -101,7 +102,13 @@ def test_a_locked_owner_can_still_end_a_running_call(accounts: Accounts) -> None
     assert accounts.owner.post("/api/voice/disconnect", json={}).status_code != 423
 
 
-def test_wrong_pins_wait_then_end_the_sign_in(accounts: Accounts, clock: Clock) -> None:
+def test_wrong_pins_wait_then_end_the_sign_in(
+    accounts: Accounts, clock: Clock, catalog: Catalog, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    changes: list[SessionTransition] = []
+    monkeypatch.setattr("therapy.accounts.routes.get_extensions", lambda: (Extension(on_sign_out=changes.append),))
+    signed_in = catalog.resolve_session(accounts.member.headers["cookie"].split("=", 1)[1])
+    assert signed_in is not None
     _locked_with_pin(accounts.member, "2468")
 
     for _ in range(5):
@@ -114,11 +121,13 @@ def test_wrong_pins_wait_then_end_the_sign_in(accounts: Accounts, clock: Clock) 
     clock.now += 900
     for _ in range(4):
         accounts.member.post("/api/auth/unlock/pin", json={"pin": "0000"})
+    assert changes == []
     ended = accounts.member.post("/api/auth/unlock/pin", json={"pin": "0000"})
 
     assert ended.status_code == 401
     assert SESSION_COOKIE in ended.headers.get("set-cookie", "")
     assert accounts.member.get("/api/auth/me").status_code == 401
+    assert changes == [SessionTransition(None, signed_in.account_id, signed_in.session_id)]
 
 
 def test_one_accounts_pin_never_unlocks_another(accounts: Accounts) -> None:

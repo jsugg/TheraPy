@@ -1,0 +1,269 @@
+"""Typed hooks for trusted, explicitly configured installation extensions.
+
+Modules named in THERAPY_EXTENSIONS export create_extension() for the server
+and optionally create_worker_policy() for a voice worker. Importing a module
+and creating either descriptor must be free of startup side effects.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass, field
+from importlib import import_module
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, TypedDict
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
+
+    from therapy.dialogue.styles import ConversationStyle
+    from therapy.perception.stt import TranscriptQuality
+
+
+@dataclass(frozen=True, slots=True)
+class ExtensionRouteDescriptor:
+    method: str
+    path: str
+    name: str
+    handler: Callable[..., object]
+    access: Literal["public", "account", "owner"] = "account"
+    lock_exempt: bool = False
+    no_touch_session: bool = False
+    recent_unlock: bool = False
+    broad_traced: bool = True
+    mutation_audit: bool = False
+    test_only: bool = False
+
+
+type VoiceTiming = Literal["quick", "normal", "patient", "extra_patient"]
+type ReadingComfort = Literal["normal", "spacious"]
+
+
+@dataclass(frozen=True, slots=True)
+class ExtensionPushType:
+    type: str
+    protocol: int
+    display_check_url: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExtensionAsset:
+    url: str
+    file: Path
+    synchronous_script: bool = False
+    required: bool = True
+
+
+class CaptureEnvelope(TypedDict):
+    template_id: str
+    schema_version: int
+    policy_revision: str
+    outcome: str
+    timing_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class CapturePolicy:
+    metadata_only: bool = False
+    template_id: str = "reply"
+    policy_revision: str = ""
+
+    def envelope(self, *, policy_revision: str, outcome: str, timing_ms: int) -> CaptureEnvelope:
+        return {
+            "template_id": self.template_id,
+            "schema_version": 1,
+            "policy_revision": policy_revision,
+            "outcome": outcome,
+            "timing_ms": timing_ms,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyPolicyContext:
+    account_id: str
+    session_id: str
+    locale: str
+    country: str | None
+    style: ConversationStyle
+    style_user_set: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyPolicyOverride:
+    external_contact_clause: str | None = None
+    extra_prompt_sections: tuple[str, ...] = ()
+    suppress_standard_coaching_register: bool = False
+    policy_revision: str = ""
+    capture_policy: CapturePolicy = field(default_factory=CapturePolicy)
+    allow_opaque_failover: bool = True
+    fallback_reply: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderIdentity:
+    endpoint: str
+    resolved_model_revision: str | None
+    retention_policy: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyDraft:
+    context: ReplyPolicyContext
+    text: str
+    attempt_token: str
+    attempt: Literal[1, 2]
+
+
+@dataclass(frozen=True, slots=True)
+class UnheardCapture:
+    account_id: str
+    session_id: str
+    client_turn_id: str
+    generation: str
+    quality: Literal["low", "empty", "unknown"]
+    claim_token: str | None = None
+    locale: str = "en"
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerPolicy:
+    reply_policy: Callable[[ReplyPolicyContext], ReplyPolicyOverride | None] | None = None
+    qualify_reply: Callable[[ReplyDraft], Awaitable[bool]] | None = None
+    admit_provider: Callable[[ReplyPolicyContext, ProviderIdentity], bool] | None = None
+    before_unheard: Callable[[UnheardCapture], Awaitable[str | None]] | None = None
+    background_capture_policy: Callable[[str], CapturePolicy] | None = None
+    on_user_turn_committed: Callable[[UserTurnCommit], None] | None = None
+    on_capture_onset: Callable[[CaptureOnset], None] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SessionTransition:
+    installation_id: str | None
+    account_id: str
+    session_id: str | None = None
+    previous_account_id: str | None = None
+    previous_session_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LifecycleOperation:
+    operation_id: str
+    kind: Literal["session_delete", "account_erase", "owner_wipe", "transcript_restore"]
+    account_id: str
+    session_id: str | None = None
+    delete_mode: Literal["keep_knowledge", "remove_derived"] | None = None
+    source_restore_token: str | None = None
+    target_restore_token: str | None = None
+    imported_max_turn_id: int | None = None
+    imported_voice_ids: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
+class PresentationReceipt:
+    account_id: str
+    generation: str
+    session_id: str
+    answer_turn_id: int
+    kind: Literal["text_displayed", "audio_completed"]
+    client_session_epoch_id: str
+    event_mono_ms: float
+    server_received_at_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class CaptureOnset:
+    account_id: str
+    generation: str
+    session_id: str
+    client_turn_id: str
+    client_session_epoch_id: str
+    onset_mono_ms: float
+    server_received_at_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class UserTurnCommit:
+    account_id: str
+    generation: str
+    session_id: str
+    turn_id: int
+    stt_quality: TranscriptQuality = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class Extension(WorkerPolicy):
+    routes: tuple[ExtensionRouteDescriptor, ...] = ()
+    assets: tuple[ExtensionAsset, ...] = ()
+    push_types: tuple[ExtensionPushType, ...] = ()
+    start: Callable[[FastAPI], Awaitable[None]] | None = None
+    stop: Callable[[FastAPI], Awaitable[None]] | None = None
+    on_sign_in_switch: Callable[[SessionTransition], None] | None = None
+    on_sign_out: Callable[[SessionTransition], None] | None = None
+    on_account_removed: Callable[[SessionTransition], None] | None = None
+    before_lifecycle: Callable[[LifecycleOperation], None] | None = None
+    after_lifecycle: Callable[[LifecycleOperation], None] | None = None
+    recover_lifecycle: Callable[[], None] | None = None
+    pending_account_erases: Callable[[], frozenset[str]] | None = None
+    on_presentation_receipt: Callable[[PresentationReceipt], None] | None = None
+
+_extensions: tuple[Extension, ...] = ()
+_worker_policies: tuple[WorkerPolicy, ...] = ()
+
+
+def _modules() -> tuple[str, ...]:
+    names = os.environ.get("THERAPY_EXTENSIONS", "").split(",")
+    return tuple(dict.fromkeys(name.strip() for name in names if name.strip()))
+
+
+def load_extensions() -> tuple[Extension, ...]:
+    """Read main-process descriptors before routes and middleware are frozen."""
+    extensions: list[Extension] = []
+    for name in _modules():
+        factory = import_module(name).create_extension
+        extension = factory()
+        if not isinstance(extension, Extension):
+            raise TypeError(f"{name}.create_extension must return Extension")
+        extensions.append(extension)
+    return tuple(extensions)
+
+
+def install_extensions(extensions: tuple[Extension, ...]) -> None:
+    global _extensions
+    _extensions = extensions
+
+
+def get_extensions() -> tuple[Extension, ...]:
+    return _extensions
+
+
+def load_worker_policy_extensions() -> tuple[WorkerPolicy, ...]:
+    """Load only policy descriptors. Never invoke a server factory or startup hook."""
+    global _worker_policies
+    policies: list[WorkerPolicy] = []
+    for name in _modules():
+        factory = getattr(import_module(name), "create_worker_policy", None)
+        if factory is None:
+            continue
+        policy = factory()
+        if type(policy) is not WorkerPolicy:
+            raise TypeError(f"{name}.create_worker_policy must return WorkerPolicy")
+        policies.append(policy)
+    _worker_policies = tuple(policies)
+    return _worker_policies
+
+
+def worker_policies() -> tuple[WorkerPolicy, ...]:
+    return (*_extensions, *_worker_policies)
+
+
+@asynccontextmanager
+async def run_extensions(app: FastAPI) -> AsyncGenerator[None]:
+    async with AsyncExitStack() as stack:
+        for extension in get_extensions():
+            if extension.stop is not None:
+                stack.push_async_callback(extension.stop, app)
+            if extension.start is not None:
+                await extension.start(app)
+        yield

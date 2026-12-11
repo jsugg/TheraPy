@@ -99,3 +99,13 @@ def test_eight_seconds_is_the_most_it_hears() -> None:
     for pcm, reason in ((b"", "16-bit"), (b"\0", "16-bit"), (bytes(SMART_TURN_MAX_BYTES + 2), "8 s")):
         with pytest.raises(ValueError, match=reason):
             predict_turn_completion(pcm)
+
+
+def test_extra_patient_extends_an_ambiguous_pause(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Scored:
+        def run(self, _outputs: object, _feeds: object) -> list[np.ndarray]:
+            return [np.array([[0.6]], dtype=np.float32)]
+
+    monkeypatch.setattr(pipeline, "_warm_smart_turn_session", Scored)
+    assert predict_turn_completion(b"\0\0", timing="normal")[0] is True
+    assert predict_turn_completion(b"\0\0", timing="extra_patient")[0] is False

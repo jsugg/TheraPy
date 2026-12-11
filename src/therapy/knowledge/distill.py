@@ -19,6 +19,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, TypedDict, cast
 
+from therapy.dialogue.dispatch import background_reply_source
 from therapy.knowledge.schema import (
     EDGE_TYPES,
     NODE_TYPES,
@@ -791,13 +792,14 @@ async def distill_session(
         pending = model.pending_observations(session_id)
         observation_texts = [str(row["text"]) for row in pending]
         transcript = render_transcript(turns)
-        verified = await _extract_with_retry(
-            extractor or extract_candidates,
-            transcript,
-            observation_texts,
-            turns,
-            session_id,
-        )
+        with background_reply_source(model.data_dir, session_id):
+            verified = await _extract_with_retry(
+                extractor or extract_candidates,
+                transcript,
+                observation_texts,
+                turns,
+                session_id,
+            )
         _record_candidates("candidate", len(verified))
         inbox_ids = [_required_int(row["id"], "observation_id") for row in pending]
         apply_drops: Counter[DropKey] = Counter()
@@ -817,11 +819,12 @@ async def distill_session(
         finally:
             _record_drops(apply_drops, len(verified))
         _record_candidates("promoted", len(node_ids) + len(edge_ids))
-        proposed_nodes, proposed_edges = await graduate(
-            model,
-            judger=judger,
-            lease=None if lease_g is None else SessionLease(session_id, lease_g),
-        )
+        with background_reply_source(model.data_dir, session_id):
+            proposed_nodes, proposed_edges = await graduate(
+                model,
+                judger=judger,
+                lease=None if lease_g is None else SessionLease(session_id, lease_g),
+            )
     except Exception as error:
         _record_run("error", idempotent=False)
         _record_duration("error", started)

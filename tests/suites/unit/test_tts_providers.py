@@ -20,7 +20,7 @@ from typing import Any
 import httpx
 import numpy as np
 import pytest
-from pipecat.frames.frames import Frame, TTSAudioRawFrame
+from pipecat.frames.frames import ErrorFrame, Frame, TTSAudioRawFrame
 from pipecat.services.kokoro.tts import KokoroTTSSettings
 from pipecat.transcriptions.language import Language
 
@@ -30,7 +30,7 @@ from tests.utils.pipecat_frames_harness import (
     _DelegatedSynthesis,
     _service_audio,
 )
-from therapy.inference.client import SynthesisStream
+from therapy.inference.client import InferenceUnavailable, SynthesisStream
 from therapy.integrations.pipecat import pipeline
 from therapy.speech import providers
 from therapy.speech.providers import (
@@ -105,10 +105,10 @@ def _provider(recorder: _Recorder, **overrides: Any) -> ElevenLabsProvider:
 
 
 async def _collect(
-    provider: ElevenLabsProvider, text: str, **kwargs: str
+    provider: ElevenLabsProvider, text: str, *, voice: str, language: str
 ) -> list[bytes]:
     try:
-        return [chunk async for chunk in provider.synthesize_stream(text, **kwargs)]
+        return [chunk async for chunk in provider.synthesize_stream(text, voice=voice, language=language)]
     finally:
         await provider.aclose()
 
@@ -513,6 +513,8 @@ def test_a_reply_cut_off_mid_stream_is_not_repeated(
     [frames] = _speak(voice, "Hello there.")
 
     assert _audio(frames) == [b"resampled:\x10\x00"]
+    assert isinstance(frames[-1], pipeline._SynthesisTruncatedFrame)
+    assert frames[-1].context_id == "context-0"
     assert synthesis.requests == []
 
 
@@ -527,3 +529,50 @@ def test_the_default_live_voice_speaks_through_local_kokoro_only(
     assert voice._speech is None
     assert [request["voice"] for request in synthesis.requests] == ["af_heart"]
     assert _audio(frames)
+
+
+def test_a_delegated_voice_error_marks_pcm_as_truncated(monkeypatch: pytest.MonkeyPatch) -> None:
+    synthesis = _DelegatedSynthesis()
+    voice = _delegated_voice(monkeypatch, synthesis)
+
+    async def scenario() -> list[Frame | None]:
+        async def collect() -> list[Frame | None]:
+            return [frame async for frame in voice.run_tts("Hello there.", "context-error")]
+
+        task = asyncio.create_task(collect())
+        await asyncio.wait_for(synthesis.started.wait(), timeout=2)
+        [stream] = synthesis.streams
+        stream.deliver(_service_audio(0, np.asarray([0.25, -0.25], dtype=np.float32)))
+        stream.deliver(InferenceUnavailable("synthesize"))
+        return await asyncio.wait_for(task, timeout=2)
+
+    frames = asyncio.run(scenario())
+    assert len(frames) == 3
+    audio, terminal, error = frames
+    assert isinstance(audio, TTSAudioRawFrame)
+    assert audio.audio
+    assert isinstance(terminal, pipeline._SynthesisTruncatedFrame)
+    assert terminal.context_id == "context-error"
+    assert isinstance(error, ErrorFrame)
+
+
+def test_elevenlabs_applies_speed_to_each_stream_and_returns_the_audio() -> None:
+    recorder = _Recorder(_pcm(b"\x03\x00\x04\x00"))
+    provider = _provider(recorder)
+
+    async def consume() -> None:
+        try:
+            for speed in (0.85, 1.15, 0.85):
+                chunks = [
+                    chunk async for chunk in provider.synthesize_stream(
+                        "Hello", voice=_LUNA, language="en", speed=speed,
+                    )
+                ]
+                assert b"".join(chunks) == b"\x03\x00\x04\x00"
+        finally:
+            await provider.aclose()
+
+    asyncio.run(consume())
+    assert [
+        json.loads(request.content)["voice_settings"]["speed"] for request in recorder.requests
+    ] == [0.85, 1.15, 0.85]

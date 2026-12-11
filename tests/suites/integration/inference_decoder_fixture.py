@@ -52,6 +52,7 @@ class FileControlledDecoder:
             "lowest_avg_logprob": 0.0,
             "peak_compression_ratio": 0.0,
             "no_speech_threshold": no_speech,
+            **({"quality": "low"} if marker == "low-words" else {}),
         }
 
 
@@ -258,6 +259,9 @@ FIRST_CLOSE_PCM = b"first close message " * 400
 SECOND_CLOSE_PCM = b"second, said close behind " * 320
 FIRST_CLOSE_TEXT = "I had a long day"
 SECOND_CLOSE_TEXT = "and I am tired"
+FIELD_PT_TEXT = "Gente, pergunta. Acho que não. Talvez foi por aí pooor..."
+FIELD_ES_TAIL = "Sí, la cual se humanó."
+FIELD_ES_SWITCH = "Hola, podemos hablar en español por favor?"
 THIRD_CLOSE_PCM = b"a third, after a pause " * 300
 THIRD_CLOSE_TEXT = "and work keeps piling up"
 
@@ -271,6 +275,16 @@ class CloseMessagesDecoder:
             else ("third", THIRD_CLOSE_TEXT) if pcm.endswith(THIRD_CLOSE_PCM)
             else ("other", "")
         )
+        fixture = os.environ.get("THERAPY_INFERENCE_CLOSE_LANGUAGE_FIXTURE")
+        if fixture:
+            phrases = {
+                "first": (FIELD_PT_TEXT, "pt"),
+                "second": (FIELD_ES_TAIL, "es"),
+                "third": (FIELD_ES_SWITCH, "es"),
+            }
+            if fixture == "reverse":
+                phrases["first"], phrases["second"] = phrases["second"], phrases["first"]
+            text, language = phrases.get(which, (text, language))
         with log.open("a", encoding="utf-8") as stream:
             stream.write(f"start {which}\n")
         # The second is held only when a test asks for it (`.hold-second`).

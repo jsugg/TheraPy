@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import sqlite3
+import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
@@ -29,12 +30,18 @@ from pipecat.frames.frames import (
     LLMTextFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.kokoro.tts import KokoroTTSSettings
 
+from tests.suites.integration import test_voice_turn_pipeline
 from tests.suites.integration.inference_decoder_fixture import (
+    FIELD_ES_SWITCH,
+    FIELD_ES_TAIL,
+    FIELD_PT_TEXT,
     FIRST_CLOSE_PCM,
     FIRST_CLOSE_TEXT,
     SECOND_CLOSE_PCM,
     SECOND_CLOSE_TEXT,
+    THIRD_CLOSE_PCM,
 )
 from tests.suites.integration.test_voice_turn_pipeline import (
     _a_stand_in_recogniser,  # pyright: ignore[reportPrivateUsage]
@@ -51,6 +58,7 @@ from tests.suites.integration.test_voice_turn_pipeline import (
     fixed_session_artifacts as fixed_session_artifacts,
 )
 from tests.utils.voice_pipeline_scenario import finalizing_runner
+from therapy.dialogue.policy import language_switch_note, reply_language_reminder
 from therapy.integrations.pipecat import pipeline
 from therapy.memory.store import MemoryStore
 
@@ -80,6 +88,8 @@ class _Scene:
     gates: dict[int, asyncio.Event]
     timeline: list[str]
     started: float
+    language_notes: list[list[str]]
+    voice_settings: list[str]
     seq: dict[str, int] = field(default_factory=dict[str, int])
 
     def note(self, line: str) -> None:
@@ -148,7 +158,8 @@ type _Script = Callable[[_Scene], Awaitable[None]]
 
 
 def _run(
-    monkeypatch: pytest.MonkeyPatch, name: str, script: _Script, *, held: set[int]
+    monkeypatch: pytest.MonkeyPatch, name: str, script: _Script, *, held: set[int],
+    answer: Callable[[int], str] = _answer,
 ) -> _Scene:
     """Run `script` against a fresh conversation. The model holds its answer to each
     request whose number `held` names until the scene sets that request's gate."""
@@ -159,6 +170,8 @@ def _run(
         decoder="create_close_messages_decoder",
     )
     requests: list[list[str]] = []
+    language_notes: list[list[str]] = []
+    voice_settings: list[str] = []
     gates: dict[int, asyncio.Event] = {}
     timeline: list[str] = []
     started = time.monotonic()
@@ -166,6 +179,9 @@ def _run(
     class Provider(pipeline.DeterministicTestLLM):
         async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
             if not isinstance(frame, LLMContextFrame):
+                settings = getattr(frame, "delta", None)
+                if isinstance(settings, KokoroTTSSettings):
+                    voice_settings.append(str(settings.language))
                 await super().process_frame(frame, direction)
                 return
             await FrameProcessor.process_frame(self, frame, direction)
@@ -177,13 +193,18 @@ def _run(
                 ]
             )
             number = len(requests)
+            language_notes.append([
+                str(message.get("content"))
+                for message in frame.context.get_messages()
+                if isinstance(message, dict) and message.get("role") == "system"
+            ])
             timeline.append(
                 f"{time.monotonic() - started:7.3f} MODEL request #{number}: {requests[-1]}"
             )
             await self.push_frame(LLMFullResponseStartFrame())
             if number in held:
                 await gates.setdefault(number, asyncio.Event()).wait()
-            await self.push_frame(LLMTextFrame(text=_answer(number)))
+            await self.push_frame(LLMTextFrame(text=answer(number)))
             await self.push_frame(LLMFullResponseEndFrame())
             timeline.append(f"{time.monotonic() - started:7.3f} MODEL answered #{number}")
 
@@ -214,7 +235,8 @@ def _run(
         async with _a_stand_in_service(socket):
             await _durable_acceptance(handler, transport)
             scene = _Scene(
-                handler, transport, first, second, log, requests, gates, timeline, started
+                handler, transport, first, second, log, requests, gates, timeline, started,
+                language_notes, voice_settings,
             )
             scenes.append(scene)
             await script(scene)
@@ -335,6 +357,62 @@ def test_a_reply_being_written_when_the_second_message_begins_waits_for_its_word
     assert scene.requests == [[FIRST_CLOSE_TEXT], [FIRST_CLOSE_TEXT, SECOND_CLOSE_TEXT]]
     assert _replies(scene) == [(scene.answered(scene.second), _answer(2))]
     assert scene.answered(scene.first) == scene.answered(scene.second)
+
+
+@pytest.mark.parametrize(
+    ("first_dispatched", "reverse"),
+    [(False, False), (True, False), (True, True)],
+    ids=["unbegun", "precommit", "precommit-reverse"],
+)
+def test_the_whole_coalesced_thought_chooses_the_reply_language(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, first_dispatched: bool, reverse: bool,
+) -> None:
+    del data_dir
+    monkeypatch.setenv("THERAPY_INFERENCE_CLOSE_LANGUAGE_FIXTURE", "reverse" if reverse else "field")
+    pieces = [FIELD_ES_TAIL, FIELD_PT_TEXT] if reverse else [FIELD_PT_TEXT, FIELD_ES_TAIL]
+    portuguese = "Entendo o que você disse e podemos falar mais sobre isso."
+    spanish = "Claro, podemos seguir hablando en español si lo prefieres."
+    coalesced_index = int(first_dispatched)
+
+    async def script(scene: _Scene) -> None:
+        await scene.say(scene.first, FIRST_CLOSE_PCM)
+        if first_dispatched:
+            await scene.first_decoded()
+            await _until(lambda: bool(scene.requests), "first request in flight", 15.0)
+            await scene.speaking(scene.second, active=True)
+        else:
+            await scene.speaking(scene.second, active=True)
+            await scene.first_decoded()
+            await _until(lambda: scene.stored_user(scene.first), "first words parked", 15.0)
+            assert not scene.requests
+        await scene.say(scene.second, SECOND_CLOSE_PCM)
+        await scene.speaking(scene.second, active=False, reason="endpoint")
+        await _until_answered(scene, scene.first, scene.second)
+        await _until(lambda: bool(scene.shown()), "Portuguese reply shown", 10.0)
+        assert scene.answered(scene.first) == scene.answered(scene.second)
+        assert scene.requests[coalesced_index] == pieces
+        assert not any("language:es" in line for line in scene.timeline)
+        notes = scene.language_notes[coalesced_index]
+        assert language_switch_note("pt") in notes or reply_language_reminder("pt") in notes
+        assert language_switch_note("es") not in notes
+        assert scene.voice_settings[-1:] == ["pt"]
+        assert scene.shown()[-1].get("language") == "pt"
+
+        third = "genuine-spanish-switch"
+        await scene.say(third, THIRD_CLOSE_PCM)
+        await _until_answered(scene, third)
+        await _until(lambda: len(scene.shown()) >= 2, "Spanish reply shown", 10.0)
+        assert scene.requests[-1][-1] == FIELD_ES_SWITCH
+        assert scene.voice_settings[-1:] == ["es"]
+        assert sum("language:es" in line for line in scene.timeline) == 1
+        assert scene.shown()[-1].get("language") == "es"
+
+    with tempfile.TemporaryDirectory(dir=".local", prefix="floor-") as socket_dir:
+        monkeypatch.setattr(test_voice_turn_pipeline, "_unbound_socket", lambda: Path(socket_dir) / "s")
+        _run(
+            monkeypatch, "language", script, held={1} if first_dispatched else set(),
+            answer=lambda number: portuguese if number <= coalesced_index + 1 else spanish,
+        )
 
 
 def _cough(*, stray_interruption: bool) -> _Script:

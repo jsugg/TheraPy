@@ -14,30 +14,11 @@
     TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM
     ZW
   `.trim().split(/\s+/));
-  const vettedNumbers = {
-    "AR": ["0800-999-0091", "911"],
-    "AU": ["13 11 14", "000"],
-    "BR": ["188", "192"],
-    "CA": ["988", "911"],
-    "CA-NU": ["988"],
-    "CL": ["*4141", "131"],
-    "CO": ["106", "123"],
-    "DE": ["116 123", "112"],
-    "ES": ["024", "112"],
-    "FR": ["3114", "112"],
-    "GB": ["116 123", "999"],
-    "IE": ["116 123", "112"],
-    "IN": ["14416", "112"],
-    "IT": ["02 2327 2327", "112"],
-    "JP": ["0120-061-338", "119"],
-    "MX": ["800-911-2000", "911"],
-    "NL": ["113", "112"],
-    "NZ": ["0508 828 865", "1737", "111"],
-    "PE": ["113", "106", "116"],
-    "PT": ["1411", "112"],
-    "US": ["988", "911"],
-    "UY": ["0800 0767", "*0767", "911"]
-  };
+  const bundle = window.CrisisContactsBundle;
+  const vettedNumbers = Object.fromEntries(
+    Object.entries(bundle?.contacts ?? {}).map(([location, entries]) =>
+      [location, entries.map((entry) => entry.value)]),
+  );
 
   const dialog = document.getElementById("crisis-resources");
   const picker = document.getElementById("crisis-country");
@@ -48,11 +29,55 @@
   const deploymentText = document.getElementById("crisis-deployment-text");
   const status = document.getElementById("crisis-country-status");
   const countrySettings = document.getElementById("crisis-country-settings");
+  const offlineSettings = document.getElementById("crisis-offline-settings");
+  const offlinePicker = document.getElementById("crisis-offline-country");
+  const secondarySlot = document.getElementById("crisis-secondary-slot");
+  const secondaryRenderers = new Set();
+  const locationKey = "therapy.crisisPublicLocation";
+  const covered = () => document.documentElement.classList.contains("therapy-covered");
+  const restricted = () => covered() || Boolean(document.querySelector("[data-therapy-onboarding]:modal"));
+  let offlineLocation;
+  let restrictedOpen = false;
+  let usingOffline = false;
+  let hydration;
+  let lifetime;
+
+  function renderersAllowed() {
+    return dialog?.open && !restrictedOpen && !restricted() && (!lifetime || lifetime.current());
+  }
+
+  function clearSecondary() {
+    hydration?.abort();
+    hydration = null;
+    secondarySlot?.replaceChildren();
+  }
+
+  function registerSecondaryRenderer(fn) {
+    secondaryRenderers.add(fn);
+    return () => secondaryRenderers.delete(fn);
+  }
+
+  function hydrateSecondary() {
+    clearSecondary();
+    if (!secondarySlot || !renderersAllowed() || secondaryRenderers.size === 0) return;
+    const operation = hydration = new AbortController();
+    for (const render of secondaryRenderers) {
+      void Promise.resolve().then(() => {
+        if (!operation.signal.aborted) return render({ signal: operation.signal });
+      }).then((node) => {
+        if (node instanceof Node && hydration === operation && renderersAllowed()) {
+          secondarySlot.append(node);
+        }
+      }).catch(() => {});
+    }
+  }
+
   let selected = "";
   let country;
-  let displayedCountry;
+  let displayedSnapshot;
   let acknowledged;
   let saveFailed = false;
+  let statusMessage = "";
   let revision = 0;
   let latestRead = 0;
   let mutations = Promise.resolve();
@@ -76,6 +101,7 @@
   }
 
   function showStatus(message = "") {
+    statusMessage = message;
     const key = saveFailed ? "crisisSaveFailed" : message;
     status.textContent = key ? I18n.t(key) : "";
   }
@@ -87,7 +113,8 @@
 
   function showPending() {
     picker.disabled = true;
-    if (displayedCountry !== country) {
+    if (!usingOffline && (displayedSnapshot && snapshotLocation(displayedSnapshot)) !== country) {
+      displayedSnapshot = undefined;
       contacts.replaceChildren();
       deploymentText.textContent = "";
       setEmergencyGuidance(null);
@@ -148,8 +175,7 @@
     return { data, ok: response.ok };
   }
 
-  function render(data) {
-    if (document.documentElement?.classList.contains("therapy-covered")) return;
+  function renderCountryOptions(data, selection) {
     const names = typeof Intl.DisplayNames === "function"
       ? new Intl.DisplayNames([I18n.locale()], { type: "region" })
       : null;
@@ -160,8 +186,26 @@
     picker.replaceChildren(new Option(
       data.detected_country ? auto + " · " + name(data.detected_country) : auto, "",
     ), ...options);
+    picker.value = selection;
+  }
+
+  function contactLabel(data, contact) {
+    return data.translations?.[I18n.locale()]?.labels?.[contact.value] || contact.label;
+  }
+
+  function emergencyGuidance(data) {
+    return data.translations?.[I18n.locale()]?.emergency_guidance ?? data.emergency_guidance;
+  }
+
+  function render(data) {
+    if (restrictedOpen || restricted()) return;
+    usingOffline = false;
+    offlineSettings.hidden = true;
+    countrySettings.hidden = false;
+    if (status) status.hidden = false;
+    for (const field of [picker, ...(picker.labels || [])]) field.hidden = false;
     selected = data.country_override || "";
-    picker.value = selected;
+    renderCountryOptions(data, selected);
 
     const location = snapshotLocation(data);
     const vetted = vettedNumbers[location];
@@ -169,9 +213,10 @@
     const configuredDialable = configured && location !== "CA-NU" && Boolean(vetted);
     const generic = !vetted && !configured && (Boolean(data.directory) || data.contacts.length > 0);
     contacts.replaceChildren();
-    for (const { label, value } of generic ? [] : data.contacts) {
+    for (const contact of generic ? [] : data.contacts) {
+      const { value } = contact;
       const item = document.createElement("li");
-      item.textContent = label + " · ";
+      item.textContent = contactLabel(data, contact) + " · ";
       const dial = vettedDialNumber(vetted, value) ?? (configuredDialable ? normalizeDialNumber(value) : null);
       if (dial) {
         const number = document.createElement("a");
@@ -183,14 +228,102 @@
       }
       contacts.append(item);
     }
-    setEmergencyGuidance(generic ? null : data.emergency_guidance);
+    setEmergencyGuidance(generic ? null : emergencyGuidance(data));
     fallback.hidden = !(generic || data.directory);
     deploymentText.textContent = contacts.childElementCount || !fallback.hidden ? "" : data.resources;
-    displayedCountry = location;
-    publishCountry(displayedCountry);
+    displayedSnapshot = data;
+    if (vetted) {
+      try { localStorage.setItem(locationKey, location); } catch { /* Storage can be unavailable. */ }
+    }
+    publishCountry(location);
     picker.disabled = false;
     showStatus();
   }
+
+  function suggestedLocation() {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const inferred = bundle?.timezones[zone];
+    if (inferred === "CA-NU") return inferred;
+    try {
+      const recent = localStorage.getItem(locationKey);
+      if (Object.hasOwn(vettedNumbers, recent)) return recent;
+    } catch { /* Storage can be unavailable. */ }
+    return Object.hasOwn(vettedNumbers, country) ? country : inferred;
+  }
+
+  function renderOffline() {
+    if (!dialog || !offlinePicker) return;
+    usingOffline = true;
+    countrySettings.hidden = true;
+    offlineSettings.hidden = !bundle;
+    displayedSnapshot = undefined;
+    contacts.replaceChildren();
+    deploymentText.textContent = "";
+    const location = offlineLocation ?? suggestedLocation();
+    const language = I18n.locale();
+    const names = typeof Intl.DisplayNames === "function"
+      ? new Intl.DisplayNames([language], { type: "region" })
+      : null;
+    const locations = Object.keys(vettedNumbers).map((code) => new Option(
+      code === "CA-NU" ? I18n.t("crisisNunavut") : names?.of(code) || code, code,
+    ));
+    locations.sort((a, b) => a.text.localeCompare(b.text, language));
+    offlinePicker.replaceChildren(new Option(I18n.t("crisisCountryChoose"), ""), ...locations);
+    offlinePicker.value = location || "";
+    for (const entry of bundle?.contacts[location] ?? []) {
+      const item = document.createElement("li");
+      const label = language === "en" ? entry.label : entry["label_" + language];
+      item.textContent = (label || entry.label) + " · ";
+      const link = document.createElement("a");
+      link.href = "tel:" + normalizeDialNumber(entry.value);
+      link.textContent = entry.value;
+      item.append(link);
+      contacts.append(item);
+    }
+    setEmergencyGuidance(location === "CA-NU" ? bundle.nunavutGuidance[language] : null);
+    fallback.hidden = contacts.childElementCount > 0 && location !== "CA-NU";
+  }
+
+  offlinePicker?.addEventListener("change", () => {
+    offlineLocation = offlinePicker.value;
+    renderOffline();
+  });
+
+  document.addEventListener("therapy:covered", () => {
+    revision++;
+    clearSecondary();
+    if (dialog?.open) {
+      restrictedOpen = true;
+      renderOffline();
+      showStatus();
+    }
+  });
+  dialog?.addEventListener("close", () => {
+    if (dialog.open) return;
+    revision++;
+    lifetime?.observer?.disconnect();
+    lifetime = undefined;
+    clearSecondary();
+    restrictedOpen = false;
+  });
+
+  document.addEventListener("therapy:ui-language", () => {
+    if (!dialog?.open) return;
+    if (usingOffline) {
+      renderOffline();
+      return;
+    }
+    if (countrySettings?.hidden || restricted()) return;
+    const data = displayedSnapshot;
+    if (data) {
+      renderCountryOptions(data, picker.value);
+      Array.from(contacts.children).forEach((item, index) => {
+        item.firstChild.textContent = contactLabel(data, data.contacts[index]) + " · ";
+      });
+      if (regionalEmergency?.textContent) setEmergencyGuidance(emergencyGuidance(data));
+    }
+    showStatus(statusMessage);
+  });
 
   function publishDetectedCountry(value) {
     if (acknowledged && snapshotLocation(acknowledged) !== value) {
@@ -200,9 +333,13 @@
   }
 
   async function refresh(isRelevant = () => true) {
+    if (!renderersAllowed()) {
+      if (dialog?.open) renderOffline();
+      return;
+    }
     const current = revision;
     const read = ++latestRead;
-    const isCurrent = () => isCurrentRevision(current) && read === latestRead && isRelevant();
+    const isCurrent = () => isCurrentRevision(current) && read === latestRead && isRelevant() && renderersAllowed();
     if (!isCurrent()) return;
     showPending();
     try {
@@ -216,8 +353,7 @@
     } catch {
       if (!isCurrent()) return;
       if (acknowledged) render(acknowledged);
-      // With no countries to offer, the picker would only sit there disabled.
-      else for (const field of [picker, ...(picker.labels || [])]) field.hidden = true;
+      else renderOffline();
       showStatus("crisisLoadFailed");
     }
   }
@@ -251,24 +387,29 @@
     });
   }
 
-  async function open() {
+  function open({ inline = false } = {}) {
     if (!dialog || dialog.open) return;
-    if (countrySettings) countrySettings.hidden = false;
-    for (const element of [picker, status, ...(picker.labels || [])]) element.hidden = false;
+    restrictedOpen = inline || restricted();
+    if (status) status.hidden = restrictedOpen;
+    if (!restrictedOpen && acknowledged && snapshotLocation(acknowledged) === country) render(acknowledged);
+    else renderOffline();
     dialog.showModal();
-    let closed = false;
-    const lifetime = typeof MutationObserver === "function"
-      ? new MutationObserver(() => { closed = true; })
-      : null;
-    lifetime?.observe(dialog, { attributes: true, attributeFilter: ["open"] });
-    try {
-      await refresh(() => dialog.open && !closed && !lifetime?.takeRecords().length);
-    } finally {
-      lifetime?.disconnect();
+    lifetime?.observer?.disconnect();
+    let ended = false;
+    const observer = typeof MutationObserver === "function" ? new MutationObserver(() => { ended = true; }) : null;
+    observer?.observe(dialog, { attributes: true, attributeFilter: ["open"] });
+    lifetime = { observer, current() {
+      if (observer?.takeRecords().length) ended = true;
+      return !ended;
+    } };
+    if (!restrictedOpen) {
+      hydrateSecondary();
+      return refresh();
     }
   }
 
   picker?.addEventListener("change", () => {
+    if (!renderersAllowed()) return;
     const selection = picker.value || null;
     void mutate(async (current) => {
       try {
@@ -294,6 +435,11 @@
   });
 
   window.CrisisResources = Object.freeze({
-    open, announce, setCountry, reportTimezone, fetchWithConfirmedCountry,
+    open, announce, setCountry, reportTimezone, fetchWithConfirmedCountry, registerSecondaryRenderer,
   });
+  if (dialog?.open) {
+    restrictedOpen = true;
+    if (status) status.hidden = true;
+    renderOffline();
+  }
 })();

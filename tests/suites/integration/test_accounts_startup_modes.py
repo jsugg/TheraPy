@@ -32,6 +32,7 @@ with TestClient(app_mod.app) as client:
             ("POST", "/api/auth/unlock/pin"),
             ("POST", "/api/auth/lock"),
             ("DELETE", "/api/auth/accounts/x"),
+            ("DELETE", "/api/auth/account"),
             ("GET", "/api/auth/invitations"),
         )
     }
@@ -94,6 +95,7 @@ def test_off_at_start_the_app_has_no_account_route_and_the_old_page(
         "POST /api/auth/unlock/pin": 405,
         "POST /api/auth/lock": 405,
         "DELETE /api/auth/accounts/x": 405,
+        "DELETE /api/auth/account": 405,
         "GET /api/auth/invitations": 404,
     }
     # The sign-in page and the gate are files the base never had.
@@ -115,10 +117,12 @@ def test_required_at_start_the_app_has_the_account_routes_and_the_gate(
     assert "/api/auth/me" in paths
     assert "/api/auth/unlock/pin" in paths
     assert "/api/auth/accounts/{account_id}" in paths
+    assert "/api/auth/account" in paths
     assert started["gate"] is True
     answers = started["answers"]
     assert isinstance(answers, dict)
     assert answers["GET /api/auth/me"] == 401
+    assert answers["DELETE /api/auth/account"] == 401
     assert answers["POST /api/auth/unlock/pin"] == 401
     assert started["files"] == {
         "/signin.html": [200, 200],
@@ -130,4 +134,4 @@ def test_required_at_start_the_app_has_the_account_routes_and_the_gate(
 
 def cast_list(value: object) -> list[str]:
     assert isinstance(value, list)
-    return [str(item) for item in cast(list[object], value)]
+    return [str(item) for item in cast("list[object]", value)]

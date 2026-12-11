@@ -6,10 +6,13 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import mkstemp
 from typing import cast
 
+from therapy import extensions
 from therapy.control_format import check_compatibility
 from therapy.data import DataPartialErase, DataSovereignty
 from therapy.database import database_path
@@ -75,6 +78,27 @@ def _print_json(value: object) -> None:
     sys.stdout.write(json.dumps(value, indent=2, ensure_ascii=False) + "\n")
 
 
+@contextmanager
+def _destructive_maintenance() -> Generator[None]:
+    if not os.getenv("THERAPY_EXTENSIONS", "").strip():
+        yield
+        return
+    from therapy.accounts.catalog import default_data_dir, deployment_root
+    from therapy.voice.workers.boot_record import DataDirOwnership, ownership_lock
+
+    record = deployment_root(default_data_dir()) / "voice-workers.json"
+    owner = DataDirOwnership.take(ownership_lock(record))
+    if owner is None:
+        raise RuntimeError("Cannot verify data-directory ownership for maintenance")
+    previous = extensions.get_extensions()
+    try:
+        extensions.install_extensions(extensions.load_extensions())
+        yield
+    finally:
+        extensions.install_extensions(previous)
+        owner.release()
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run one owner maintenance command and return a process exit code."""
     check_compatibility()
@@ -113,7 +137,8 @@ def main(argv: list[str] | None = None) -> int:
             if not all(isinstance(key, str) for key in raw_snapshot):
                 raise ValueError("restore snapshot field names must be strings")
             snapshot = cast(dict[str, object], snapshot_value)
-            _print_json(DataSovereignty().restore_snapshot(snapshot))
+            with _destructive_maintenance():
+                _print_json(DataSovereignty().restore_snapshot(snapshot))
             return 0
         if args.command == "delete":
             if not args.yes:
@@ -122,7 +147,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 2
             try:
-                removed_exports = DataSovereignty().delete_all()
+                with _destructive_maintenance():
+                    removed_exports = DataSovereignty().delete_all()
             except DataPartialErase:
                 print(
                     "The erase is partial: some erased words may still be on disk. "

@@ -66,6 +66,23 @@ def test_other_audio_under_an_accepted_turn_id_is_a_conflict(
     assert intake.pcm == b"\x01\x00" * 32
 
 
+def test_first_upload_stores_the_selected_persona_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = MemoryStore(tmp_path)
+    api = _api(store, monkeypatch)
+    session = uuid4().hex
+    pcm = b"\x15\x00\xeb\xff" * 8000
+
+    assert _post(api, session, "first?persona=alder", pcm) == 202
+    assert store.session_persona(session) == "alder"
+    assert _post(api, session, "second?persona=luna", pcm) == 202
+    assert store.session_persona(session) == "alder"
+    intake = store.voice_intake("first")
+    assert intake is not None
+    assert intake.pcm == pcm
+
+
 def test_a_deleted_conversation_refuses_the_recording(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -162,6 +179,9 @@ def test_an_invited_accounts_recording_wakes_that_account(
         signed_in = cast(HttpTestClient, browser)
         signed_in.headers["cookie"] = f"{SESSION_COOKIE}={catalog.issue_session(member, method='test')}"
         session = uuid4().hex
+        signed_in.headers["X-Therapy-Account"] = "previous-account"
+        assert _post(signed_in, session, "wrong-account", b"\x01\x00" * 32) == 403
+        signed_in.headers["X-Therapy-Account"] = member
         assert _post(signed_in, session, "turn", b"\x01\x00" * 32) == 202
     assert woken == [(session, member)]
 

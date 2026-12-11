@@ -29,12 +29,18 @@ from therapy.database import (
 from therapy.dialogue.outreach import ProactivityService
 from therapy.dialogue.styles import (
     CONVERSATION_STYLES,
-    ConversationStyle,
     resolve_conversation_style,
 )
+from therapy.extensions import LifecycleOperation
 from therapy.knowledge.research import ResearchKB
 from therapy.knowledge.schema import SCHEMA_VERSION, migrate_database
 from therapy.knowledge.user_model import UserModel
+from therapy.lifecycle import (
+    account_for_root,
+    begin_operation,
+    complete_operation,
+    lifecycle_enabled,
+)
 from therapy.memory import MemoryStore
 from therapy.memory.store import (
     EMOTION_READING_COLUMNS,
@@ -458,16 +464,40 @@ def _normalize_v1_reconnect_history(turns: list[dict[str, object]]) -> None:
             row[flag] = 1
 
 
-def _archived_conversation_style(
-    snapshot: Mapping[str, object],
-) -> ConversationStyle | None:
-    """The archive's style, or None for anything absent or malformed: an
-    unreadable preference must never cost the owner the rest of the archive."""
-    preferences = snapshot.get("preferences")
-    if not isinstance(preferences, dict):
-        return None
-    value = cast(dict[object, object], preferences).get("conversation_style")
-    return resolve_conversation_style(value) if value in CONVERSATION_STYLES else None
+_PREFERENCE_CHOICES: Final[dict[str, tuple[str | float, ...]]] = {
+    "conversation_style": CONVERSATION_STYLES,
+    "voice_timing": ("quick", "normal", "patient", "extra_patient"),
+    "voice_speed": (0.85, 1.0, 1.15),
+    "reading_comfort": ("normal", "spacious"),
+}
+
+
+def _archived_preferences(value: object) -> dict[str, str | float]:
+    """Keep supported choices and let malformed preferences fall back to defaults."""
+    if not isinstance(value, dict):
+        return {}
+    raw = cast(dict[object, object], value)
+    return {
+        key: choice
+        for key, choices in _PREFERENCE_CHOICES.items()
+        for choice in choices
+        if type(raw.get(key)) in (str, int, float) and raw[key] == choice
+    }
+
+
+def _export_preferences(connection: sqlite3.Connection) -> dict[str, str | float]:
+    if not _table_exists(connection, "account_preferences"):
+        return {}
+    choices: dict[str, str | float] = {}
+    for row in connection.execute("SELECT key, value FROM account_preferences"):
+        key, value = str(row["key"]), str(row["value"])
+        if key == "conversation_style":
+            choices[key] = resolve_conversation_style(value)
+        else:
+            for choice in _PREFERENCE_CHOICES.get(key, ()):
+                if value == str(choice):
+                    choices[key] = choice
+    return choices
 
 
 class DataSovereignty:
@@ -537,14 +567,7 @@ class DataSovereignty:
                 # archive without any opens in a TheraPy that has never had them.
                 if readings:
                     tables[EMOTION_READINGS] = readings
-                style = (
-                    connection.execute(
-                        "SELECT value FROM account_preferences "
-                        "WHERE key = 'conversation_style'"
-                    ).fetchone()
-                    if _table_exists(connection, "account_preferences")
-                    else None
-                )
+                preferences = _export_preferences(connection)
                 key_root = owner_key_directory(self.data_dir, connection)
                 files = self._export_files(tables, key_root)
         snapshot: dict[str, object] = {
@@ -555,11 +578,8 @@ class DataSovereignty:
             "tables": tables,
             "files": files,
         }
-        # Only once chosen, so an account that never picked one exports as before.
-        if style is not None:
-            snapshot["preferences"] = {
-                "conversation_style": resolve_conversation_style(style["value"])
-            }
+        if preferences:
+            snapshot["preferences"] = preferences
         from therapy.accounts.scope import auth_required
 
         if auth_required():
@@ -612,7 +632,7 @@ class DataSovereignty:
         dict[str, list[dict[str, object]]],
         dict[str, bytes],
         list[tuple[str, dict[str, object]]],
-        ConversationStyle | None,
+        dict[str, str | float],
     ]:
         from therapy.accounts.scope import auth_required
 
@@ -779,25 +799,28 @@ class DataSovereignty:
                 path for path, _ in references if path.startswith("audio/")
             }:
                 _validate_wav(files[relative])
-            return tables, files, references, _archived_conversation_style(snapshot)
+            return tables, files, references, _archived_preferences(snapshot.get("preferences"))
 
     def prepare_restore(
-        self, snapshot: Mapping[str, object]
+        self, snapshot: Mapping[str, object], *, target_restore_token: str | None = None
     ) -> Callable[[], dict[str, int | str]]:
         """Validate an archive and return the operation that applies it."""
-        tables, files, references, conversation_style = self._validate_snapshot(snapshot)
+        tables, files, references, preferences = self._validate_snapshot(snapshot)
         return partial(
             self._apply_restore,
             tables,
             files,
             references,
             legacy=snapshot["version"] == 1,
-            conversation_style=conversation_style,
+            preferences=preferences,
+            target_restore_token=target_restore_token,
         )
 
-    def restore_snapshot(self, snapshot: Mapping[str, object]) -> dict[str, int | str]:
+    def restore_snapshot(
+        self, snapshot: Mapping[str, object], *, target_restore_token: str | None = None
+    ) -> dict[str, int | str]:
         """Validate the snapshot, then stage and activate its data."""
-        return self.prepare_restore(snapshot)()
+        return self.prepare_restore(snapshot, target_restore_token=target_restore_token)()
 
     def _apply_restore(
         self,
@@ -806,10 +829,21 @@ class DataSovereignty:
         references: list[tuple[str, dict[str, object]]],
         *,
         legacy: bool,
-        conversation_style: ConversationStyle | None = None,
+        preferences: Mapping[str, str | float] | None = None,
+        target_restore_token: str | None = None,
     ) -> dict[str, int | str]:
         self._check_restore_private_paths()
-        token = uuid4().hex
+        token = uuid4().hex if target_restore_token is None else target_restore_token
+        if len(token) != 32 or any(character not in "0123456789abcdef" for character in token):
+            raise ValueError("Invalid target restore token")
+        operation: LifecycleOperation | None = None
+        if target_restore_token is not None or lifecycle_enabled():
+            source = self.store.transcript_generation()
+            if token == source or (self.data_dir / ".owner-keys" / token).exists():
+                raise ValueError("Restore target token has already been used")
+            if lifecycle_enabled():
+                operation = self._restore_intent(tables, source, token)
+                begin_operation(operation)
         staged: list[Path] = []
         staging_root = self.data_dir / ".owner-keys" / token
         activation_started = False
@@ -846,11 +880,11 @@ class DataSovereignty:
                     "(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"
                 )
                 connection.execute("DELETE FROM account_preferences")
-                if conversation_style is not None:
-                    connection.execute(
-                        "INSERT INTO account_preferences (key, value, updated_at) "
-                        "VALUES ('conversation_style', ?, ?)",
-                        (conversation_style, _utc_now()),
+                if preferences:
+                    now = _utc_now()
+                    connection.executemany(
+                        "INSERT INTO account_preferences (key, value, updated_at) VALUES (?, ?, ?)",
+                        [(key, str(value), now) for key, value in preferences.items()],
                     )
                 needs_checkpoint = had_reading_table or EMOTION_READINGS in tables
                 if _table_exists(connection, PENDING_SER_DELETES):
@@ -873,6 +907,8 @@ class DataSovereignty:
                     committed = True
             with _sovereignty_stage("restore", "refresh_keys"):
                 self._refresh_keys()
+            if operation is not None:
+                complete_operation(operation)
             restored: dict[str, int | str] = {
                 "rows_restored": sum(len(rows) for rows in tables.values()),
                 "files_restored": len(staged),
@@ -911,6 +947,30 @@ class DataSovereignty:
                     if primary_error is None:
                         raise
                     primary_error.add_note(f"Restore staging cleanup failed: {type(cleanup).__name__}")
+
+    def _restore_intent(
+        self,
+        tables: dict[str, list[dict[str, object]]],
+        source: str,
+        target: str,
+    ) -> LifecycleOperation:
+        turn_ids = [row.get("id") for row in tables["turns"]]
+        voice_ids = [row.get("client_turn_id") for row in tables["voice_intake"]]
+        # These IDs must be explicit so the intent records the same boundary
+        # that SQLite installs, including when the process dies after commit.
+        if any(type(turn_id) is not int for turn_id in turn_ids):
+            raise ValueError("Restore archive needs explicit turn IDs")
+        if any(not isinstance(voice_id, str) for voice_id in voice_ids):
+            raise ValueError("Restore archive needs explicit voice intake IDs")
+        return LifecycleOperation(
+            target,
+            "transcript_restore",
+            account_for_root(self.data_dir),
+            source_restore_token=source,
+            target_restore_token=target,
+            imported_max_turn_id=max(cast(list[int], turn_ids), default=0),
+            imported_voice_ids=frozenset(cast(list[str], voice_ids)),
+        )
 
     def _stage_restore_files(
         self,
@@ -1143,7 +1203,7 @@ class DataSovereignty:
             except sqlite3.OperationalError as exc:
                 raise DataPartialErase("the database could not be rewritten") from exc
 
-    def delete_all(self) -> Literal["directory", "symlink"] | None:
+    def delete_all(self, *, notify_extension: bool = True) -> Literal["directory", "symlink"] | None:
         """Erase owner data and report what was removed at exports/."""
         from therapy.accounts.scope import auth_required
 
@@ -1166,6 +1226,13 @@ class DataSovereignty:
                 confined_data_path(exports)
                 shutil.rmtree(exports)
                 removed_exports = "directory"
+
+        operation: LifecycleOperation | None = None
+        if notify_extension and lifecycle_enabled():
+            operation = LifecycleOperation(
+                uuid4().hex, "owner_wipe", account_for_root(self.data_dir)
+            )
+            begin_operation(operation)
 
         stages = (
             ("proactivity", self.proactivity.delete_all),
@@ -1195,6 +1262,8 @@ class DataSovereignty:
         if partial is not None:
             _emit_delete_partial(partial)
             raise partial
+        if operation is not None:
+            complete_operation(operation)
         return removed_exports
 
 

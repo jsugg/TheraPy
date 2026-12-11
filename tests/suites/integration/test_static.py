@@ -682,3 +682,22 @@ def test_versioned_shell_precaches_its_update_and_account_ui(static_dir: Path) -
     optional = worker.split("const OPTIONAL_SHELL = [", 1)[1].split("];", 1)[0]
     assert '"/ui/app-update.js"' in shell
     assert '"/ui/account-gate.js"' in optional
+
+
+def test_shell_manifest_header_and_conditional_worker_response(client: HttpTestClient) -> None:
+    shell = client.get("/")
+    version = shell.headers["X-Therapy-Shell-Manifest"]
+    assert re.fullmatch(r"[a-f0-9]{64}", version)
+    index = client.get("/index.html")
+    assert index.content == shell.content
+    for path in ("/ui/i18n.js", f"/_shell/{version}/ui/i18n.js", "/sw.js"):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.headers["X-Therapy-Shell-Manifest"] == version
+        revalidated = client.get(path, headers={"If-None-Match": response.headers["ETag"]})
+        assert revalidated.status_code == 304
+        assert revalidated.headers["X-Therapy-Shell-Manifest"] == version
+    worker = client.get("/sw.js")
+    assert worker.headers["Content-Type"].startswith("application/javascript")
+    assert worker.headers["X-Content-Type-Options"] == "nosniff"
+    assert worker.headers["Cache-Control"] == "no-cache"

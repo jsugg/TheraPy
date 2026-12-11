@@ -4,7 +4,7 @@
   const HOLD_MS = 200;
   const CANCEL_DISTANCE_PX = 48;
   const VOICE_THRESHOLD = 0.045;
-  const ENDPOINT_TIMINGS = Object.freeze({ quick: 700, normal: 1200, patient: 2500 });
+  const ENDPOINT_TIMINGS = Object.freeze({ quick: 700, normal: 1200, patient: 2500, extra_patient: 4000 });
   const state = {
     pointerId: null,
     startY: 0,

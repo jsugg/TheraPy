@@ -55,6 +55,7 @@ from therapy.observability.inference_loads import (
 )
 from therapy.observability.logging import emit_event, flush_logs
 from therapy.observability.stalls import LoopBeacon, publish_loop_heartbeat
+from therapy.perception.stt import TranscriptQuality
 
 type DecodeResult = object
 type Operation = Literal["transcribe", "synthesize", "embed"]
@@ -320,7 +321,9 @@ class Synthesizer(Protocol):
 
     def bind(self, voice: str, /) -> object: ...
 
-    def prepare(self, voice: object, text: str, language: str, /) -> list[object]: ...
+    def prepare(
+        self, voice: object, text: str, language: str, /, *, speed: float = 1.0,
+    ) -> list[object]: ...
 
     def synthesize(self, batch: object, /) -> tuple[NDArray[np.float32], int]: ...
 
@@ -447,6 +450,7 @@ class _SynthesisJob(_Job):
     text: str
     language: str
     voice: str
+    speed: float = 1.0
     batches: deque[object] | None = None
     sequence: int = 0
     #: Whether the caller asked to hear this job's state (`report_state`).
@@ -956,6 +960,7 @@ class InferenceService:
             text=cast(str, frame.header["text"]),
             language=cast(str, frame.header["language"]),
             voice=cast(str, frame.header["voice"]),
+            speed=float(cast(int | float, frame.header.get("speed", 1.0))),
             enqueued_at=now,
             deadline_at=now + float(cast(int | float, frame.header["deadline_s"])),
             connection=connection,
@@ -1796,7 +1801,8 @@ class InferenceService:
             with self._native("prepare", job, self._hang.prepare_s, len(job.text)):
                 voice = await self._voice_for(job, synthesizer)
                 batches = await asyncio.to_thread(
-                    synthesizer.prepare, voice, job.text, job.language
+                    synthesizer.prepare, voice, job.text, job.language,
+                    **({"speed": job.speed} if job.speed != 1.0 else {}),
                 )
         except Exception:
             job.service_s += time.monotonic() - started
@@ -1971,6 +1977,7 @@ class InferenceService:
                         first_loud=cast(int, frame.header["first_loud"]),
                         text=cast(str, frame.header["text"]),
                         language=cast(str | None, frame.header["language"]),
+                        quality=cast(TranscriptQuality, frame.header.get("quality", "unknown")),
                     )
                 elif message_type == "recall_transcript":
                     recalled = self._streamed_turns.recall_transcript(
@@ -1985,6 +1992,7 @@ class InferenceService:
                         "type": "recalled_transcript", "id": frame.header["id"],
                         "text": None if recalled is None else recalled[0],
                         "language": None if recalled is None else recalled[1],
+                        "quality": "unknown" if recalled is None else recalled[2],
                     })
                 elif message_type == "forget_turn":
                     self._streamed_turns.forget((

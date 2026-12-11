@@ -20,6 +20,7 @@ from typing import Final, cast
 import numpy as np
 
 from therapy.inference.types import DecodedUtterance
+from therapy.perception.stt import TranscriptQuality
 from therapy.voice import streaming_stt
 
 #: Turns kept at once; the oldest is dropped first.
@@ -40,8 +41,8 @@ class _Turn:
     #: The opening samples of the turn's stored audio, from a piece at sample 0.
     probe: bytes | None = None
     #: Scribe's transcript of the turn (`live_scribe`): digest, samples and first loud sample of the
-    #: audio it heard, then its text and language.
-    transcript: tuple[str, int, int, str, str | None] | None = None
+    #: audio it heard, then its text, language and quality.
+    transcript: tuple[str, int, int, str, str | None, TranscriptQuality] | None = None
 
 
 class StreamedTurns:
@@ -95,15 +96,16 @@ class StreamedTurns:
 
     def remember_transcript(
         self, turn_id: TurnKey, *, sha256: str, samples: int, first_loud: int, text: str, language: str | None,
+        quality: TranscriptQuality = "unknown",
     ) -> None:
         with self._lock:
             turn = self._turns.pop(turn_id, None) or _Turn()
             self._turns[turn_id] = turn
-            turn.transcript = (sha256, samples, first_loud, text, language)
+            turn.transcript = (sha256, samples, first_loud, text, language, quality)
             while len(self._turns) > _KEPT_TURNS:
                 self._turns.popitem(last=False)
 
-    def recall_transcript(self, turn_id: TurnKey, payload: bytes) -> tuple[str, str | None] | None:
+    def recall_transcript(self, turn_id: TurnKey, payload: bytes) -> tuple[str, str | None, TranscriptQuality] | None:
         """The kept transcript when `payload` is the audio it was made of, given up on use.
 
         The worker's audio may lead and trail with replay silence; any sound
@@ -114,7 +116,7 @@ class StreamedTurns:
             kept = None if turn is None else turn.transcript
         if turn is None or kept is None:
             return None
-        digest, samples, first_loud, text, language = kept
+        digest, samples, first_loud, text, language, quality = kept
         audio = np.frombuffer(payload[: len(payload) // 2 * 2], dtype=np.int16)
         loud = np.flatnonzero(np.abs(audio.astype(np.int32)) >= streaming_stt.SILENT_PEAK_ABS)
         if not loud.size:
@@ -127,7 +129,7 @@ class StreamedTurns:
         with self._lock:
             if turn.transcript is kept:
                 turn.transcript = None
-        return text, language
+        return text, language, quality
 
     def _keep(
         self,

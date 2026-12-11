@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from therapy.perception.stt import TranscriptQuality
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,3 +24,4 @@ class DecodedUtterance:
     lowest_avg_logprob: float = 0.0
     peak_compression_ratio: float = 0.0
     no_speech_threshold: float = 0.0
+    quality: TranscriptQuality = "unknown"

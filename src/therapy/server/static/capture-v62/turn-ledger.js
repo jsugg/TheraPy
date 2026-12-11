@@ -1139,6 +1139,21 @@ export class TurnLedger {
 
   sourceSampleCount(id) { return this.#sources.get(id)?.count ?? 0; }
 
+  nativeOnsetBounds(id, sample) {
+    const source = this.#source;
+    if (!source || source.id !== id || source.ended || !source.raw || !Number.isSafeInteger(sample)) return undefined;
+    const {raw, frameEpoch, sourceEpoch} = source;
+    const bounds = rawClockBounds(raw);
+    const index = relayIndexAt(source, sample);
+    if (!bounds || index === null) return undefined;
+    const span = raw.spans.find(({first, end}) => first <= index && index < end);
+    if (span?.clockEpoch !== raw.clockEpoch || !Number.isFinite(span?.clockEndUs)
+      || !Number.isFinite(span.readAtUs)) return undefined;
+    // A rendered block can be delayed by the relay. Bound its original microphone sample.
+    return {frameEpoch, sourceEpoch, lowerUs: span.clockEndUs + bounds.lowerUs
+      - (span.end - index) * SECOND_US / source.rate, upperUs: span.readAtUs};
+  }
+
   nativeRelayClockStatus(id) {
     const raw = this.#sources.get(id)?.raw;
     if (!raw?.clockBounds) return "pending";
@@ -1458,7 +1473,7 @@ export class TurnLedger {
   }
 
   #arm(event, effects) {
-    const {id, owner, session, mode, pressUs, deliveredUs} = event;
+    const {id, owner, session, persona, accountId, mode, pressUs, deliveredUs} = event;
     const nativePressUs = event.nativeUs ?? null;
     if (this.#rows.has(id) || this.#quarantines.has(id)) return;
     if (this.#frozen || this.#rows.size >= MAX_ROWS
@@ -1487,7 +1502,7 @@ export class TurnLedger {
         zoneWidthUs: zoneUs - sinceReleaseUs});
     }
     const row = {
-      id, owner, session: session ?? null, source, mode, pressUs, nativePressUs, lateFirst, deliveredUs,
+      id, owner, session: session ?? null, persona, accountId, source, mode, pressUs, nativePressUs, lateFirst, deliveredUs,
       pressFrames: event.frameMapping, endFrames: null, interruptFrames: null,
       coldStart: event.coldStart ?? null,
       coldRenderOpening: event.coldRenderOpening ?? null,
@@ -2055,6 +2070,7 @@ export class TurnLedger {
   #identity(row) {
     return {id: row.id, source: row.source?.id, rate: row.source?.rate,
       owner: row.owner, session: row.session, createdAt: Math.floor(row.deliveredUs / 1000),
+      ...(row.persona ? {persona: row.persona} : {}), ...(row.accountId ? {accountId: row.accountId} : {}),
       releaseUs: this.#clock ? releaseInPage(row, this.#clock.lower) : row.releaseUs};
   }
 

@@ -15,6 +15,7 @@ from therapy.dialogue.persona import DEFAULT_PERSONA, persona_for
 VOICE_BY_LANGUAGE = dict(DEFAULT_PERSONA.voices)
 
 KOKORO_SAMPLE_RATE = 24_000
+VOICE_SPEEDS = (0.85, 1.0, 1.15)
 
 
 def voice_for(language: str, persona: str | None = None) -> str:

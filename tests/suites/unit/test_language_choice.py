@@ -118,6 +118,15 @@ def test_auto_follows_dominant_language() -> None:
     assert choice.note_phrase("Actually, let me switch to English now") == "en"
 
 
+def test_recomputing_a_turn_restores_its_cold_baseline_and_keeps_the_pin() -> None:
+    choice = ReplyLanguage(initial="en")
+    base = choice.baseline
+    assert choice.note_phrase("Hoy fue un día muy largo en el trabajo") == "es"
+    choice.set_pin("en")
+    assert choice.recompute_coalesced_turn(base, "Oi, tudo bem?") == "en"
+    assert choice.set_pin(None) == "pt"
+
+
 def test_pin_constrains_replies_regardless_of_input() -> None:
     choice = ReplyLanguage(initial="en")
     assert choice.set_pin("pt") == "pt"

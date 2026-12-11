@@ -2,8 +2,8 @@
 
 Each account reaches only its own data root. These routes hand over or destroy
 everything, so they need a sign-in or an unlock from the last ten minutes, not
-only a long-lived sign-in. A guest who deletes everything leaves nothing
-behind, the account record included; the owner can remove a guest the same way.
+only a long-lived sign-in. Both roles can wipe their data and keep their account.
+Guests can also remove their own account completely.
 """
 
 from __future__ import annotations
@@ -39,6 +39,8 @@ from therapy.accounts import erase_recovery
 from therapy.accounts.catalog import AccountDisabled, NotInvited, catalog_for
 from therapy.accounts.middleware import SESSION_COOKIE
 from therapy.database import DATABASE_NAME
+from therapy.knowledge.user_model import UserModel
+from therapy.memory import MemoryStore
 from therapy.observability import journal as journal_mod
 from therapy.observability.capture import CaptureService, set_capture_service
 from therapy.observability.journal import JournalStore
@@ -50,6 +52,8 @@ accounts = test_accounts_api.accounts
 clock = test_accounts_unlock.clock
 
 _DELETE = {"confirmation": "DELETE EVERYTHING"}
+_DELETE_ACCOUNT = {"confirmation": "DELETE MY ACCOUNT"}
+_ACCOUNT_PATH = "/api/auth/account"
 
 
 @pytest.fixture
@@ -137,6 +141,7 @@ def test_a_member_restores_their_snapshot_into_their_own_root(
         ("GET", "/api/data/export", None),
         ("POST", "/api/data/restore", None),
         ("DELETE", "/api/data", _DELETE),
+        ("DELETE", _ACCOUNT_PATH, _DELETE_ACCOUNT),
     ],
 )
 def test_my_data_needs_a_sign_in_or_unlock_from_the_last_ten_minutes(
@@ -191,18 +196,135 @@ def _assert_member_gone(data_dir: Path, accounts: Accounts) -> None:
     assert "owner topic" in accounts.owner.get("/api/graph/boundaries").text
 
 
-def test_a_member_who_deletes_everything_leaves_nothing_behind(
+def test_a_member_who_deletes_their_account_leaves_nothing_behind(
     data_dir: Path, accounts: Accounts
 ) -> None:
     _boundary(accounts.member, "member topic")
     _boundary(accounts.owner, "owner topic")
 
-    response = accounts.member.request("DELETE", "/api/data", json=_DELETE)
+    response = accounts.member.request("DELETE", _ACCOUNT_PATH, json=_DELETE_ACCOUNT)
 
     assert response.status_code == 200, response.text
     assert response.json() == {"deleted": True}
     assert response.headers["set-cookie"].startswith(f'{SESSION_COOKIE}="";')
     _assert_member_gone(data_dir, accounts)
+
+
+def test_guest_data_wipe_keeps_the_session_and_erases_only_the_callers_data(
+    data_dir: Path, accounts: Accounts, held: Callable[[Path], sqlite3.Connection]
+) -> None:
+    catalog = catalog_for(data_dir)
+    member = _member_id(data_dir)
+    invite, _ = catalog.create_invitation(ttl_seconds=3600)
+    sibling = catalog.sign_in_with_provider(ISSUER, "sibling", None, invitation=invite)
+    sibling_root = catalog.account_root(sibling)
+    assert sibling_root is not None
+    sibling_browser = browser_with(
+        catalog.issue_session(sibling, method="test"), accounts.member
+    )
+
+    def seed(
+        browser: HttpTestClient, root: Path, words: str, account: str | None
+    ) -> tuple[str, str]:
+        store = MemoryStore(root)
+        session = store.create_session()
+        turn = store.add_turn(session, "user", "voice", "en", words, audio=b"\x00\x00\x01\x00")
+        assert turn is not None
+        audio = f"/api/sessions/{session}/turns/{turn}/audio"
+        assert browser.get(audio).content.startswith(b"RIFF")
+        assert browser.put(
+            "/api/preferences/conversation-style", json={"style": "short_clear"}
+        ).status_code == 200
+        _boundary(browser, words)
+        assert UserModel(root).add_user_statement("identity_fact", words) is not None
+        assert words in browser.get("/api/graph").text
+        row = _capture(_journal(), words, (account, root) if account else None)
+        return audio, row
+
+    owner_audio, owner_row = seed(accounts.owner, data_dir, OWNER_MARK, None)
+    guest_audio, guest_row = seed(accounts.member, accounts.member_root, MEMBER_WORDS, member)
+    sibling_words = "sibling-said-raven-4712"
+    sibling_audio, sibling_row = seed(sibling_browser, sibling_root, sibling_words, sibling)
+    before = accounts.member.get("/api/auth/me").json()
+    catalog_before = catalog.accounts()
+
+    response = accounts.member.request("DELETE", "/api/data", json=_DELETE)
+
+    assert response.status_code == 200, response.text
+    still_signed_in = accounts.member.get("/api/auth/me")
+    assert still_signed_in.status_code == 200, still_signed_in.text
+    assert still_signed_in.json() == before
+    assert response.json() == {"deleted": True}
+    assert "set-cookie" not in response.headers
+    assert accounts.member.get("/api/sessions").json()["sessions"] == []
+    assert accounts.member.get(guest_audio).status_code == 404
+    assert not (accounts.member_root / "audio").exists()
+    with sqlite3.connect(accounts.member_root / DATABASE_NAME) as connection:
+        assert connection.execute("SELECT count(*) FROM turns").fetchone() == (0,)
+    assert accounts.member.get("/api/preferences").json()["conversation_style"] == "standard"
+    assert accounts.member.get("/api/graph").json()["nodes"] == []
+    assert MEMBER_WORDS not in accounts.member.get("/api/graph/boundaries").text
+    assert _journal().load(guest_row) is None
+    assert MEMBER_WORDS.encode() not in _bytes_under(
+        accounts.member_root, _journal_path().parent
+    )
+    assert catalog.accounts() == catalog_before
+    for browser, audio, row, words in (
+        (accounts.owner, owner_audio, owner_row, OWNER_MARK),
+        (sibling_browser, sibling_audio, sibling_row, sibling_words),
+    ):
+        assert browser.get("/api/auth/me").status_code == 200
+        assert browser.get(audio).content.startswith(b"RIFF")
+        assert browser.get("/api/preferences").json()["conversation_style"] == "short_clear"
+        assert words in browser.get("/api/graph").text
+        assert words in browser.get("/api/graph/boundaries").text
+        assert _journal().load(row) is not None
+    _boundary(accounts.member, "new topic")
+    session = MemoryStore(accounts.member_root).create_session()
+    assert accounts.member.get(f"/api/sessions/{session}").status_code == 200
+
+
+def test_guest_data_wipe_can_be_retried_after_a_partial_journal_erase(
+    data_dir: Path, accounts: Accounts, held: Callable[[Path], sqlite3.Connection]
+) -> None:
+    member = (_member_id(data_dir), accounts.member_root)
+    row = _capture(_journal(), MEMBER_WORDS, member)
+    reader = held(_journal_path())
+
+    partial = accounts.member.request("DELETE", "/api/data", json=_DELETE)
+
+    assert partial.status_code == 503, partial.text
+    assert partial.json() == _PARTIAL
+    assert accounts.member.get("/api/auth/me").status_code == 200
+    reader.rollback()
+    retry = accounts.member.request("DELETE", "/api/data", json=_DELETE)
+    assert retry.status_code == 200, retry.text
+    assert _journal().load(row) is None
+    assert MEMBER_WORDS.encode() not in _bytes_under(_journal_path().parent)
+
+
+def test_the_owner_cannot_delete_their_account(accounts: Accounts) -> None:
+    response = accounts.owner.request("DELETE", _ACCOUNT_PATH, json=_DELETE_ACCOUNT)
+
+    assert response.status_code == 409, response.text
+    assert response.json() == {"detail": "The owner's account cannot be removed"}
+    assert accounts.owner.get("/api/auth/me").status_code == 200
+
+
+def test_account_deletion_requires_its_own_confirmation(accounts: Accounts) -> None:
+    response = accounts.member.request("DELETE", _ACCOUNT_PATH, json=_DELETE)
+
+    assert response.status_code == 422, response.text
+    assert accounts.member.get("/api/auth/me").status_code == 200
+
+
+def test_account_deletion_refuses_cross_origin_requests(accounts: Accounts) -> None:
+    response = accounts.member.request(
+        "DELETE", _ACCOUNT_PATH, json=_DELETE_ACCOUNT, headers={"Sec-Fetch-Site": "cross-site"}
+    )
+
+    assert response.status_code == 403, response.text
+    assert accounts.member.get("/api/auth/me").status_code == 200
 
 
 def test_the_owner_removes_a_member_completely(
@@ -473,7 +595,7 @@ def test_a_members_erase_a_reader_holds_back_is_partial_and_the_owner_can_finish
         _journal_path() if where == "journal" else accounts.member_root / DATABASE_NAME
     )
 
-    response = accounts.member.request("DELETE", "/api/data", json=_DELETE)
+    response = accounts.member.request("DELETE", _ACCOUNT_PATH, json=_DELETE_ACCOUNT)
 
     assert response.status_code == 503, response.text
     assert response.json() == _PARTIAL
@@ -575,7 +697,7 @@ def test_a_member_switched_off_during_a_partial_erase_stays_off(
     )
     reader = held(_journal_path())
 
-    response = accounts.member.request("DELETE", "/api/data", json=_DELETE)
+    response = accounts.member.request("DELETE", _ACCOUNT_PATH, json=_DELETE_ACCOUNT)
 
     assert switched == [200]
     assert response.status_code == 503, response.text
@@ -621,7 +743,7 @@ def test_while_a_members_erase_runs_none_of_their_sign_ins_is_honoured(
 
     monkeypatch.setattr(data_mod.DataSovereignty, "_purge_journal", look_while_erasing)
 
-    response = accounts.member.request("DELETE", "/api/data", json=_DELETE)
+    response = accounts.member.request("DELETE", _ACCOUNT_PATH, json=_DELETE_ACCOUNT)
 
     assert response.status_code == 200, response.text
     assert during == [401, False, True]
@@ -647,7 +769,7 @@ def test_a_members_erase_that_fails_on_disk_can_be_retried_by_the_owner(
 
     monkeypatch.setattr(data_mod.DataSovereignty, stage, fails_once)
 
-    response = accounts.member.request("DELETE", "/api/data", json=_DELETE)
+    response = accounts.member.request("DELETE", _ACCOUNT_PATH, json=_DELETE_ACCOUNT)
 
     assert response.status_code == 503, response.text
     assert response.json() == _PARTIAL
@@ -743,7 +865,7 @@ def test_any_failure_in_a_members_erase_is_partial_and_can_be_asked_for_again(
     }
     _fails_once(monkeypatch, *owners[where], error)
 
-    response = accounts.member.request("DELETE", "/api/data", json=_DELETE)
+    response = accounts.member.request("DELETE", _ACCOUNT_PATH, json=_DELETE_ACCOUNT)
 
     assert response.status_code == 503, response.text
     assert response.json() == _PARTIAL
@@ -751,7 +873,7 @@ def test_any_failure_in_a_members_erase_is_partial_and_can_be_asked_for_again(
     if where in {"account_root", "suspend_account"}:
         assert accounts.member.get("/api/auth/me").status_code == 200
         assert _signs_in(data_dir)
-        again = accounts.member.request("DELETE", "/api/data", json=_DELETE)
+        again = accounts.member.request("DELETE", _ACCOUNT_PATH, json=_DELETE_ACCOUNT)
         assert again.status_code == 200, again.text
         assert again.json() == {"deleted": True}
     else:
@@ -782,7 +904,7 @@ def test_a_members_erase_that_cannot_remove_the_root_is_partial(
 
     monkeypatch.setattr(os, "rmdir", fail_once)
 
-    response = accounts.member.request("DELETE", "/api/data", json=_DELETE)
+    response = accounts.member.request("DELETE", _ACCOUNT_PATH, json=_DELETE_ACCOUNT)
 
     assert response.status_code == 503, response.text
     assert response.json() == _PARTIAL

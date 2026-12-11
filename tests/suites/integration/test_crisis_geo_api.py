@@ -188,6 +188,60 @@ def test_vancouver_keeps_911(client: HttpTestClient) -> None:
     assert {row["value"] for row in data["contacts"]} == {"988", "911"}
 
 
+_VETTED_CONTACTS = {
+    "AR": ["0800-999-0091", "911"], "AU": ["13 11 14", "000"], "BR": ["188", "192"],
+    "CA": ["988", "911"], "CL": ["*4141", "131"], "CO": ["106", "123"],
+    "DE": ["116 123", "112"], "ES": ["024", "112"], "FR": ["3114", "112"],
+    "GB": ["116 123", "999"], "IE": ["116 123", "112"], "IN": ["14416", "112"],
+    "IT": ["02 2327 2327", "112"], "JP": ["0120-061-338", "119"],
+    "MX": ["800-911-2000", "911"], "NL": ["113", "112"],
+    "NZ": ["0508 828 865", "1737", "111"], "PE": ["113", "106", "116"],
+    "PT": ["1411", "112"], "US": ["988", "911"], "UY": ["0800 0767", "*0767", "911"],
+}
+
+
+@pytest.mark.parametrize("country", _VETTED_CONTACTS)
+def test_crisis_snapshot_translates_every_vetted_contact(
+    client: HttpTestClient, country: str,
+) -> None:
+    response = client.put("/api/crisis-resources", json={"country": country})
+    assert response.status_code == 200
+    snapshot = response.json()
+    assert client.get("/api/crisis-resources").json() == snapshot
+    assert [row["value"] for row in snapshot["contacts"]] == _VETTED_CONTACTS[country]
+    english = {row["value"]: row["label"] for row in snapshot["contacts"]}
+    assert all(label.strip() and "—" not in label for label in english.values())
+    assert snapshot["emergency_guidance"] is None
+    for locale in ("es", "pt"):
+        translation = snapshot["translations"][locale]
+        assert set(translation["labels"]) == set(english)
+        assert translation["emergency_guidance"] is None
+        for number, label in translation["labels"].items():
+            assert label.strip()
+            assert label != english[number]
+            assert not re.search(r"crisis support|emergency ambulance|—", label, re.I)
+
+
+def test_crisis_snapshot_translates_nunavut_emergency_guidance(client: HttpTestClient) -> None:
+    report = client.post("/api/timezone", json={"timezone": "America/Iqaluit"})
+    assert report.status_code == 200
+    snapshot = report.json()["crisis"]
+    assert snapshot == client.get("/api/crisis-resources").json()
+    assert snapshot["emergency_guidance"] == (
+        "Emergency numbers differ by community. Call your local emergency number."
+    )
+    assert set(snapshot["contacts"][0]) == {"label", "value"}
+    for locale, guidance in (
+        ("es", "Los números de emergencia varían según la comunidad. Llama al número de emergencias local."),
+        ("pt", "Os números de emergência variam de acordo com a comunidade. Ligue para o número de emergência local."),
+    ):
+        translation = snapshot["translations"][locale]
+        assert translation["emergency_guidance"] == guidance
+        assert set(translation["labels"]) == {"988"}
+        assert "911" not in guidance
+        assert "—" not in guidance
+
+
 def test_timezone_returns_the_same_crisis_snapshot_as_get_even_on_clear(client: HttpTestClient) -> None:
     for zone, status in (
         ("America/Manaus", 200), ("America/Iqaluit", 200), ("Mars/Unknown", 422),

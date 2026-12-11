@@ -2,18 +2,22 @@
  * conversation (WebRTC, /api/*) is never cached. Shell fetches carry a
  * timeout: a hung server (wedged Docker VM) must degrade to the cached
  * shell in seconds, not spin forever. */
-const CACHE = "therapy-shell-v99";
+const CACHE = "therapy-shell-v103";
+const MANIFEST_VERSION = CACHE.slice("therapy-shell-".length);
+const MANIFEST_HEADER = "X-Therapy-Shell-Manifest";
+const ASSET_DIGESTS = null;
+const PUSH_TYPES = {};
 // Immutable hands-free VAD runtime and model (/vendor/vad/) keep their own cache
 // bucket so shell updates do not force phones to re-download ~16 MB.
 const VENDOR_CACHE = "therapy-vendor-vad-v1";
 const SHELL = [
   "/", "/ui/tokens.css", "/styles.css", "/ui/i18n.js", "/ui/dates.js",
-  "/ui/sheet.js", "/ui/toast.js", "/ui/app-update.js",
+  "/ui/sheet.js", "/ui/toast.js", "/ui/app-update.js", "/ui/conversation-settings.js", "/ui/presentation-receipts.js",
   "/ui/sessions.js", "/ui/memory.js",
   "/ui/transport.js", "/ui/reconnect.js", "/ui/turn.js", "/ui/cues.js",
   "/ui/constellation.js",
   "/ui/voice-dock.js", "/ui/voice-wave.js",
-  "/ui/answer-ownership.js", "/ui/crisis-resources.js",
+  "/ui/answer-ownership.js", "/ui/crisis-contacts-bundle.js", "/ui/crisis-resources.js",
   "/app.js", "/companion.js", "/mic-capture-worklet.js", "/mic-capture-worker.js",
   "/mic-capture-boundaries.js", "/mic-capture-pcm.js", "/mic-capture-clock.js", "/manifest.webmanifest",
   // Keep the original protocol and imports available to tabs opened before the update.
@@ -39,7 +43,7 @@ const SHELL = [
   "/avatars/luna/portrait.webp", "/avatars/luna/portrait-sm.webp",
 ];
 // Served only when accounts are enabled; precached when present (200) and skipped on 404.
-const OPTIONAL_SHELL = ["/ui/account-gate.js"];
+const OPTIONAL_SHELL = ["/ui/account-gate.js", "/signin.html", "/ui/signin.js", "/ui/owner-accounts.js"];
 const FETCH_TIMEOUT_MS = 8000;
 // The hands-free VAD runtime and model (/vendor/vad/, about 16 MB) load on first use and are
 // cached as they pass; on a slow phone link they need far longer than the shell does.
@@ -109,117 +113,244 @@ function countShellFetch(outcome) {
   }
 }
 
-self.addEventListener("install", (e) => {
-  // Activate as soon as installed instead of waiting for every old tab to
-  // close. A device that has loaded many versions of this app otherwise keeps
-  // a stale worker in charge while the new one sits "waiting" — a controlling
-  // worker that never updates is a known way to lose Chrome's install option.
-  waitUntilWithTelemetry(e, (async () => {
-    const cache = await caches.open(CACHE);
-    await cache.addAll(SHELL);
-    if (typeof fetch === "function") {
-      await Promise.all(OPTIONAL_SHELL.map((url) =>
-        fetch(url).then((res) => (res.ok ? cache.put(url, res) : undefined)).catch(() => {}),
-      ));
+const pageVersions = new Map();
+let retiringCaches = [];
+let cachesRetiredOnce;
+
+function matchesManifest(response) {
+  return response?.headers.get(MANIFEST_HEADER) === MANIFEST_VERSION;
+}
+
+async function responseDigest(response) {
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", await response.clone().arrayBuffer()));
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function precache(cache, url, optional) {
+  const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  if (optional && response.status === 404) return;
+  if (!response.ok || !matchesManifest(response)) {
+    throw new Error("Shell manifest mismatch for " + url);
+  }
+  if (ASSET_DIGESTS && await responseDigest(response) !== ASSET_DIGESTS[url]) {
+    throw new Error("Shell asset digest mismatch for " + url);
+  }
+  await cache.put(url, response);
+}
+
+const windows = () => self.clients.matchAll({ type: "window", includeUncontrolled: true });
+const oldCaches = async () => (await caches.keys()).filter((key) => key.startsWith("therapy-shell-") && key !== CACHE);
+
+function recoverRetiringCaches() {
+  if (cachesRetiredOnce) return cachesRetiredOnce;
+  const registration = self.registration;
+  const active = registration.active;
+  if (registration.installing || registration.waiting) return;
+  return cachesRetiredOnce = oldCaches().then((keys) => {
+    // A successor may have started filling its own cache during the scan.
+    if (registration.installing || registration.waiting || registration.active !== active) {
+      cachesRetiredOnce = undefined;
+      return false;
     }
-    await self.skipWaiting();
-    await postTelemetry({ name: "sw_lifecycle", outcome: "installed" })
-      .catch(() => {});
+    retiringCaches = keys;
+    return true;
+  });
+}
+
+async function retireOlderCaches(clients) {
+  const ids = new Set(clients.map((client) => client.id));
+  for (const id of pageVersions.keys()) {
+    if (!ids.has(id)) pageVersions.delete(id);
+  }
+  if (clients.some((client) => pageVersions.get(client.id) !== CACHE)) return;
+  await Promise.all(retiringCaches.map((key) => caches.delete(key)));
+  retiringCaches = [];
+}
+
+self.addEventListener("install", (event) => {
+  waitUntilWithTelemetry(event, (async () => {
+    const cache = await caches.open(CACHE);
+    await Promise.all([
+      ...SHELL.map((url) => precache(cache, url, false)),
+      ...OPTIONAL_SHELL.map((url) => precache(cache, url, true)),
+    ]);
+    const existing = await oldCaches();
+    // Legacy clients cannot request a waiting worker's activation.
+    if (existing.length > 0 && existing.every((key) => /^therapy-shell-v\d+$/.test(key))) {
+      await self.skipWaiting();
+    }
+    await postTelemetry({ name: "sw_lifecycle", outcome: "installed" }).catch(() => {});
   })());
 });
 
-self.addEventListener("activate", (e) => {
-  waitUntilWithTelemetry(e, (async () => {
-    await Promise.all([
-      caches.keys().then((keys) =>
-        Promise.all(
-          keys.filter((k) => k !== CACHE && k !== VENDOR_CACHE).map((k) => caches.delete(k)),
-        )
-      ),
-      // Control already-open pages immediately (no reload needed), so the
-      // page is service-worker-controlled on first visit.
-      self.clients.claim(),
-    ]);
-    await self.clients.matchAll({ type: "window", includeUncontrolled: true })
-      .then((clients) => {
-        for (const client of clients) client.postMessage({ type: "sw_activated", version: CACHE });
-      })
-      .catch(() => {});
-    await postTelemetry({ name: "sw_lifecycle", outcome: "activated" })
-      .catch(() => {});
+self.addEventListener("activate", (event) => {
+  waitUntilWithTelemetry(event, (async () => {
+    const clients = await windows();
+    if (await recoverRetiringCaches() && retiringCaches.length === 0) await self.clients.claim();
+    await retireOlderCaches(clients);
+    for (const client of clients) client.postMessage({ type: "sw_activated", version: CACHE });
+    await postTelemetry({ name: "sw_lifecycle", outcome: "activated" }).catch(() => {});
   })());
 });
 
 self.addEventListener("message", (event) => {
-  if (event.data?.type === "sw_version") event.ports?.[0]?.postMessage({ version: CACHE });
+  const port = event.ports?.[0];
+  if (event.data?.type === "sw_version") {
+    port?.postMessage({ version: CACHE });
+    if (event.source?.id && typeof event.data.pageVersion === "string") {
+      pageVersions.set(event.source.id, event.data.pageVersion);
+      // Only the controller receives the page version in its query.
+      if (event.data.pageVersion === CACHE) {
+        event.waitUntil?.((async () => {
+          if (await recoverRetiringCaches() && retiringCaches.length > 0) {
+            await retireOlderCaches(await windows());
+          }
+        })());
+      }
+    }
+  } else if (event.data?.type === "SKIP_WAITING") {
+    event.waitUntil((async () => {
+      const clients = await windows();
+      const accepted = Boolean(event.source?.id) && clients.every((client) => client.id === event.source.id);
+      if (accepted) await self.skipWaiting();
+      port?.postMessage({ accepted, reason: accepted ? "ok" : "other_tabs" });
+    })());
+  }
 });
+
+function unavailable() {
+  return new Response("TheraPy server is not reachable right now.", {
+    status: 503,
+    headers: { "Content-Type": "text/plain" },
+  });
+}
+
+async function cachedShell(request, assetPath) {
+  const cache = await caches.open(CACHE);
+  const cached = await cache.match(request);
+  if (matchesManifest(cached)) return cached;
+  const url = new URL(request.url);
+  if (assetPath !== url.pathname || url.search !== "") {
+    const sameRelease = await cache.match(assetPath);
+    if (matchesManifest(sameRelease)) return sameRelease;
+  }
+  return unavailable();
+}
 
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
-  if (e.request.method !== "GET" || url.pathname.startsWith("/api/")
-      || url.pathname === "/health" || url.pathname === "/ready") return;
-  if (url.pathname.startsWith("/vendor/vad/")) {
+  if (url.origin !== self.location.origin || e.request.method !== "GET" || url.pathname.startsWith("/api/")
+      || url.pathname === "/health" || url.pathname === "/ready" || url.pathname === "/sw.js") return;
+  const alias = /^\/_shell\/([a-f0-9]{64})(\/.*)$/.exec(url.pathname);
+  if (alias && alias[1] !== MANIFEST_VERSION) return;
+  const assetPath = alias ? alias[2] : url.pathname;
+  if (assetPath.startsWith("/vendor/vad/")) {
     e.respondWith((async () => {
       const cache = await caches.open(VENDOR_CACHE);
-      const cached = await cache.match(e.request);
-      if (cached) return cached;
+      const cached = await cache.match(assetPath);
+      if (matchesManifest(cached)) return cached;
+      const digest = ASSET_DIGESTS?.[assetPath];
       try {
-        const res = await fetch(e.request, {
-          signal: AbortSignal.timeout(VENDOR_FETCH_TIMEOUT_MS),
-        });
-        if (res.ok) await cache.put(e.request, res.clone());
+        // A runtime unchanged by the new shell can be reused after checking its bytes.
+        if (cached && digest && await responseDigest(cached) === digest) {
+          const headers = new Headers(cached.headers);
+          headers.set(MANIFEST_HEADER, MANIFEST_VERSION);
+          headers.delete("Content-Encoding");
+          headers.delete("Content-Length");
+          const verified = new Response(cached.body, { headers });
+          await cache.put(assetPath, verified.clone());
+          return verified;
+        }
+        const res = await fetch(e.request, { signal: AbortSignal.timeout(VENDOR_FETCH_TIMEOUT_MS) });
+        if (!res.ok) return res;
+        if (!matchesManifest(res)) {
+          void self.registration.update().catch(() => {});
+          return unavailable();
+        }
+        await cache.put(assetPath, res.clone());
         return res;
       } catch {
-        return new Response("TheraPy VAD asset unavailable right now.", {
-          status: 503,
-          headers: { "Content-Type": "text/plain" },
-        });
+        return unavailable();
       }
     })());
     return;
   }
-  e.respondWith(
-    fetch(e.request, {
-      signal: AbortSignal.timeout(url.pathname.startsWith("/vendor/") ? VENDOR_FETCH_TIMEOUT_MS : FETCH_TIMEOUT_MS),
-    })
-      .then(async (res) => {
-        if (!res.ok) {
-          // A resolved 4xx/5xx is NOT shell success: never cache it, never
-          // clear fallback state, count it as an error.
-          countShellFetch("error");
-          if (e.request.mode === "navigate" && res.status >= 500) {
-            return (await caches.match("/")) ?? res;
-          }
-          return res;
-        }
-        countShellFetch("success");
-        if (shellFallbackActive) {
-          shellFallbackActive = false;
-          await postTelemetry({ name: "cache_recovery", outcome: "recovered" })
-            .catch(() => {});
-        }
-        const copy = res.clone();
-        caches.open(CACHE).then((c) => c.put(e.request, copy));
-        return res;
-      })
-      .catch(async () => {
-        shellFallbackActive = true;
-        await postTelemetry({ name: "cache_fallback", outcome: "fallback" })
-          .catch(() => {});
-        const cached = await caches.match(e.request);
-        if (cached) return cached;
-        return new Response("TheraPy server is not reachable right now.", {
-          status: 503,
-          headers: { "Content-Type": "text/plain" },
-        });
-      })
-  );
+  if (ASSET_DIGESTS && !Object.hasOwn(ASSET_DIGESTS, assetPath) && e.request.mode !== "navigate") return;
+
+  e.respondWith((async () => {
+    let response;
+    try {
+      response = await fetch(e.request, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    } catch {
+      countShellFetch("error");
+      shellFallbackActive = true;
+      await postTelemetry({ name: "cache_fallback", outcome: "fallback" }).catch(() => {});
+      return cachedShell(e.request, assetPath);
+    }
+    if (!response.ok) {
+      countShellFetch("error");
+      return e.request.mode === "navigate" && response.status >= 500 ? cachedShell(e.request, assetPath) : response;
+    }
+    if (!matchesManifest(response)) {
+      countShellFetch("error");
+      void self.registration.update().catch(() => {});
+      return cachedShell(e.request, assetPath);
+    }
+    countShellFetch("success");
+    if (shellFallbackActive) {
+      shellFallbackActive = false;
+      await postTelemetry({ name: "cache_recovery", outcome: "recovered" }).catch(() => {});
+    }
+    try {
+      const cache = await caches.open(CACHE);
+      await cache.put(e.request, response.clone());
+    } catch {
+      // A full cache must not prevent delivery of bytes already verified.
+    }
+    return response;
+  })());
 });
+
+async function displayExtensionPush(descriptor, payload) {
+  if (payload.protocol !== descriptor.protocol
+      || typeof payload.reference !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(payload.reference)) return;
+  const url = new URL(descriptor.displayCheck, self.location.origin);
+  url.searchParams.set("reference", payload.reference);
+  url.searchParams.set("protocol", String(descriptor.protocol));
+  try {
+    const response = await fetch(url, {
+      credentials: "same-origin", cache: "no-store", redirect: "error",
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (!response.ok) return;
+    const check = await response.json();
+    if (check.protocol !== descriptor.protocol
+        || typeof check.title !== "string" || typeof check.body !== "string"
+        || typeof check.tag !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(check.tag)
+        || typeof check.hash !== "string" || !/^#[^\s]{1,512}$/.test(check.hash)) return;
+    await self.registration.showNotification(check.title, {
+      body: check.body,
+      icon: "/icon-192.png",
+      badge: "/notification-badge.png",
+      data: { url: "/" + check.hash, hash: check.hash },
+      tag: check.tag,
+      renotify: check.renotify === true,
+    });
+  } catch {
+    // A missing response or version is never permission to display.
+  }
+}
 
 // Push payloads intentionally carry no reflection text, only local navigation.
 self.addEventListener("push", (event) => {
   let payload = {};
   try { payload = event.data ? event.data.json() : {}; } catch { payload = {}; }
+  if (!payload || typeof payload !== "object") return;
+  if (Object.hasOwn(PUSH_TYPES, payload.type)) {
+    waitUntilWithTelemetry(event, displayExtensionPush(PUSH_TYPES[payload.type], payload));
+    return;
+  }
+  if (payload.type !== undefined && payload.type !== "answer_available" && payload.type !== "reflection_available") return;
   const title = payload.title || "TheraPy";
   // An answer the owner is waiting on is not a reflection they may get to, and
   // it must not inherit the digest's tag: a shared tag REPLACES the standing
@@ -244,14 +375,14 @@ self.addEventListener("push", (event) => {
   })());
 });
 
-async function openAnswerInWindow(client, hash) {
+async function openHashInWindow(client, type, hash) {
   const { port1, port2 } = new MessageChannel();
   let timeout;
   try {
     return await new Promise((resolve) => {
       timeout = setTimeout(() => resolve(false), 250);
       port1.onmessage = () => resolve(true);
-      client.postMessage({ type: "open_answer", hash }, [port2]);
+      client.postMessage({ type, hash }, [port2]);
     });
   } catch {
     return false;
@@ -285,9 +416,14 @@ self.addEventListener("notificationclick", (event) => {
       const current = new URL(client.url);
       if (current.origin !== self.location.origin || !("focus" in client)) continue;
       // A WindowClient can still report its URL from before a hash change.
+      const extensionHash = event.notification.data?.hash;
+      if (current.pathname === "/" && extensionHash === target.hash
+          && await openHashInWindow(client, "open_hash", target.hash)) {
+        return client.focus();
+      }
       if (current.pathname === target.pathname && current.search === target.search
           && current.origin === target.origin && target.hash.startsWith("#session/")
-          && await openAnswerInWindow(client, target.hash)) {
+          && await openHashInWindow(client, "open_answer", target.hash)) {
         return client.focus();
       }
       const navigated = await client.navigate(target.href).catch(() => null);

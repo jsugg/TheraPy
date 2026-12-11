@@ -33,6 +33,7 @@ from therapy.accounts.catalog import (
     catalog_for,
     lock_after_seconds,
 )
+from therapy.accounts.installation import ensure_installation_id, get_installation_id
 from therapy.accounts.middleware import SESSION_COOKIE
 from therapy.accounts.scope import auth_required, current_account
 from therapy.accounts.unlock import (
@@ -45,6 +46,7 @@ from therapy.accounts.unlock import (
     verify_assertion,
     verify_registration,
 )
+from therapy.extensions import SessionTransition, get_extensions
 from therapy.server import limits
 
 SIGN_IN_COOKIE: Final = "__Host-therapy_signin"
@@ -174,6 +176,23 @@ def _session_response(
     if earlier:
         catalog.revoke_session(earlier)
     token = catalog.issue_session(account_id, method=method)
+    extensions = get_extensions()
+    if extensions:
+        installation_id = ensure_installation_id(request, response)
+        previous = current_account.get()
+        signed_in = catalog.resolve_session_read_only(token)
+        if signed_in is None:
+            raise HTTPException(status_code=403, detail="account_unavailable")
+        event = SessionTransition(
+            installation_id=installation_id,
+            account_id=account_id,
+            session_id=signed_in.session_id,
+            previous_account_id=previous.account_id if previous else None,
+            previous_session_id=previous.session_id if previous else None,
+        )
+        for extension in extensions:
+            if extension.on_sign_in_switch is not None:
+                extension.on_sign_in_switch(event)
     response.headers["cache-control"] = "no-store"
     response.set_cookie(
         SESSION_COOKIE,
@@ -251,8 +270,9 @@ def set_pin(body: PinBody) -> dict[str, bool]:
 
 
 @router.post("/unlock/pin")
-def unlock_with_pin(body: PinAttempt) -> JSONResponse:
-    outcome = catalog_for().unlock_with_pin(_signed_in().session_id, body.pin)
+def unlock_with_pin(body: PinAttempt, request: Request) -> JSONResponse:
+    account = _signed_in()
+    outcome = catalog_for().unlock_with_pin(account.session_id, body.pin)
     if outcome.state == "unlocked":
         return JSONResponse({"unlocked": True})
     if outcome.state == "wait":
@@ -264,6 +284,7 @@ def unlock_with_pin(body: PinAttempt) -> JSONResponse:
     if outcome.state == "no_pin":
         return JSONResponse({"detail": "no_pin"}, status_code=409)
     if outcome.state == "signed_out":
+        _notify_sign_out(request, account)
         response = JSONResponse({"detail": "signed_out"}, status_code=401)
         response.delete_cookie(SESSION_COOKIE, path="/", secure=True, httponly=True)
         return response
@@ -677,11 +698,24 @@ def confirm_password_reset(body: ResetConfirm, request: Request) -> JSONResponse
     return _signed_in_by_password(request, account_id, None)
 
 
+def _notify_sign_out(request: Request, previous: SignedIn | None) -> None:
+    if previous is not None and (extensions := get_extensions()):
+        event = SessionTransition(
+            installation_id=get_installation_id(request),
+            account_id=previous.account_id,
+            session_id=previous.session_id,
+        )
+        for extension in extensions:
+            if extension.on_sign_out is not None:
+                extension.on_sign_out(event)
+
+
 @router.post("/sign-out")
 def sign_out(request: Request) -> JSONResponse:
     token = request.cookies.get(SESSION_COOKIE)
     if token:
         catalog_for().revoke_session(token)
+    _notify_sign_out(request, current_account.get())
     response = JSONResponse({"signed_out": True})
     response.delete_cookie(SESSION_COOKIE, path="/", secure=True, httponly=True)
     return response

@@ -4,9 +4,11 @@ Every API operation must be classified in the manifest before it can ship;
 an unclassified route (or a stale manifest row) fails this suite.
 """
 
+import pytest
 from fastapi.routing import APIRoute
 
-from therapy.observability.model import HTTP_ROUTE_MANIFEST
+from tests.utils.accounts_mode import accounts_required
+from therapy.observability.model import ACCOUNT_ROUTE_MANIFEST, HTTP_ROUTE_MANIFEST
 
 
 def _app_operations() -> set[tuple[str, str, str]]:
@@ -23,9 +25,20 @@ def _app_operations() -> set[tuple[str, str, str]]:
     return operations
 
 
-def test_manifest_matches_every_fastapi_operation() -> None:
-    manifest = {(r.method, r.path, r.name) for r in HTTP_ROUTE_MANIFEST}
-    app_ops = _app_operations()
+@pytest.mark.parametrize("accounts_enabled", [False, True])
+def test_manifest_matches_every_fastapi_operation(
+    monkeypatch: pytest.MonkeyPatch, accounts_enabled: bool
+) -> None:
+    manifest = {
+        (r.method, r.path, r.name)
+        for r in HTTP_ROUTE_MANIFEST
+        if accounts_enabled or r not in ACCOUNT_ROUTE_MANIFEST
+    }
+    if accounts_enabled:
+        with accounts_required(monkeypatch):
+            app_ops = _app_operations()
+    else:
+        app_ops = _app_operations()
 
     unclassified = app_ops - manifest
     stale = manifest - app_ops
