@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import wave
+from os import getenv
 from pathlib import Path
 from typing import TypedDict, cast
 
@@ -24,23 +25,26 @@ from tests.suites.dom.ramp_microphone import (
     wire_turn_order,
     wire_turns,
 )
+from tests.suites.dom.worklet_capture import connect_worklet_ramp, open_worklet_ramp
 
 pytestmark = [pytest.mark.dom, pytest.mark.realtime_audio]
 
 _AUDIO = Path(__file__).resolve().parents[2] / "data/audio"
 _RATE = 16_000
+_WORKLET = bool(getenv("THERAPY_DOM_CAPTURE_WORKLET"))
 _PAUSE_MS = 1_800
 
 _PLAYER = """
 window.__playPcm = pcm => {
   const mic = window.__rampMic;
-  return mic.context.resume().then(() => new Promise(resolve => {
-    const buffer = mic.context.createBuffer(1, pcm.length, 16000);
+  const {context, node} = mic.input ?? {context: mic.context, node: mic.destination};
+  return context.resume().then(() => new Promise(resolve => {
+    const buffer = context.createBuffer(1, pcm.length, 16000);
     const data = buffer.getChannelData(0);
     for (let i = 0; i < pcm.length; i++) data[i] = pcm[i] < 0 ? pcm[i] / 32768 : (pcm[i] + 0.5) / 32767;
-    const source = mic.context.createBufferSource();
+    const source = context.createBufferSource();
     source.buffer = buffer;
-    source.connect(mic.destination);
+    source.connect(node);
     source.onended = () => resolve(true);
     source.start();
   }));
@@ -127,8 +131,12 @@ def _answer(answers: list[str | int | None], held: list[Route]):
 def _speak(app: AppHarness, answers: list[str | int | None], vad: str) -> tuple[dict[str, list[int]], _Seen]:
     held: list[Route] = []
     app.page.route("**/api/voice/turn-complete", _answer(answers, held))
-    open_ramp_microphone(app)
-    go_live(app)
+    if _WORKLET:
+        open_worklet_ramp(app, device_rate=_RATE)
+        connect_worklet_ramp(app)
+    else:
+        open_ramp_microphone(app)
+        go_live(app)
     p = app.page
     p.evaluate(_PLAYER)
     p.click("#hands-free")
