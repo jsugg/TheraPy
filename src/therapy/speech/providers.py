@@ -20,7 +20,9 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -193,6 +195,27 @@ class _WholeSamples:
         return data[:whole]
 
 
+_tts_before_request: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar(
+    "tts_before_request", default=None,
+)
+
+
+@contextmanager
+def elevenlabs_before_request(
+    hook: Callable[[], Awaitable[None]] | None,
+) -> Generator[None]:
+    token = _tts_before_request.set(hook)
+    try:
+        yield
+    finally:
+        _tts_before_request.reset(token)
+
+
+async def _run_tts_before_request(_request: httpx.Request) -> None:
+    if (hook := _tts_before_request.get()) is not None:
+        await hook()
+
+
 class ElevenLabsProvider:
     """ElevenLabs streaming text-to-speech as raw 24 kHz PCM."""
 
@@ -297,16 +320,21 @@ class ElevenLabsProvider:
             report_provider_status("tts", self._credential_ref, self._credential_generation, denial)
 
     async def synthesize_stream(
-        self, text: str, *, voice: str, language: str, speed: float = 1.0
+        self, text: str, *, voice: str, language: str, speed: float = 1.0,
     ) -> AsyncGenerator[bytes, None]:
-        await asyncio.to_thread(require_credential, "tts", self._credential_ref, self._credential_generation)
+        if _tts_before_request.get() is None:
+            await asyncio.to_thread(
+                require_credential, "tts", self._credential_ref, self._credential_generation,
+            )
         if self._client is None:
             self._client = httpx.AsyncClient(
                 base_url=self._base_url,
                 timeout=_ELEVENLABS_TIMEOUT,
                 verify=self._verify(),
                 transport=self._transport,
-                trust_env=False, follow_redirects=False,
+                trust_env=False,
+                follow_redirects=False,
+                event_hooks={"request": [_run_tts_before_request]},
             )
         failure: SpeechProviderError | None = None
         samples = _WholeSamples()

@@ -7,7 +7,7 @@ import fcntl
 import io
 import json
 import logging
-from collections.abc import Generator
+from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -82,6 +82,7 @@ class RemoteOllamaTransport(httpx.AsyncBaseTransport):
         first_token_timeout: float = 2.0,
         gap_timeout: float = 0.75,
         health_interval: float = 5.0,
+        before_request: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._url = remote_url.rstrip("/")
         self._local = local_transport
@@ -94,6 +95,7 @@ class RemoteOllamaTransport(httpx.AsyncBaseTransport):
         self._first = first_token_timeout
         self._gap = gap_timeout
         self._interval = health_interval
+        self._before_request = before_request
         self._probes: set[asyncio.Task[None]] = set()
         self._circuit: _Circuit | None = None
 
@@ -326,6 +328,7 @@ class RemoteOllamaTransport(httpx.AsyncBaseTransport):
             return await self._local.handle_async_request(request)
         model = payload["model"]
         state = self._state(model)
+        fell_back = False
         with state.claim() as file:
             if file is not None:
                 if file.read(1):
@@ -339,6 +342,9 @@ class RemoteOllamaTransport(httpx.AsyncBaseTransport):
                         state.ready.clear()
                         self._start_probe(state, model)
                         _LOG.warning("remote_ollama_fallback")
+                        fell_back = True
+        if fell_back and self._before_request is not None:
+            await self._before_request()
         return await self._local.handle_async_request(request)
 
     async def aclose(self) -> None:

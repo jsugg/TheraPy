@@ -301,11 +301,16 @@ async def _dispatch(
     else:
         protected = await asyncio.to_thread(resolve_background_dispatch, account_id, session_id, canonical=True)
     if protected is not None:
+        if os.environ.get("THERAPY_TEST_MODE") == "1":
+            raise InferenceRouteUnavailable("not_admitted")
         with reply_dispatch_scope(protected), llm_request_scope(protected.context.account_id, "background"):
             return await _complete_routed(
                 system, user, provider=provider, base_url=base_url, max_tokens=max_tokens,
                 route=route, options=ollama_options,
             )
+
+    if os.environ.get("THERAPY_TEST_MODE") == "1":
+        raise InferenceRouteUnavailable("not_admitted")
 
     handle: AttemptHandle | None = None
     service = capture_service()

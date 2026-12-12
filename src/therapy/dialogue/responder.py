@@ -11,9 +11,12 @@ swap the voice path makes with its deterministic LLM.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
+
+import httpx
 
 from therapy import llm_defaults
 from therapy.dialogue.dispatch import (
@@ -202,17 +205,25 @@ class _AnthropicResponder:
         if not key:
             raise InferenceRouteUnavailable("credential_unavailable")
         ref = default_credential_ref("llm")
-        require_credential("llm", ref, "")
-        if (scope := current_request_scope()) is not None:
-            require_route_current(scope.account_id, scope.purpose, "")
+        scope = current_request_scope()
         from anthropic import APIStatusError, AsyncAnthropic, DefaultAsyncHttpxClient
+
+        async def check_before_request(_request: httpx.Request) -> None:
+            await asyncio.to_thread(require_credential, "llm", ref, "")
+            if scope is not None:
+                await asyncio.to_thread(require_route_current, scope.account_id, scope.purpose, "")
 
         failure: ProviderQuotaOrAuthError | ProviderRequestFailed | None = None
         message = None
         async with AsyncAnthropic(
             api_key=key,
             base_url=self._endpoint.removesuffix("/v1/messages"),
-            http_client=DefaultAsyncHttpxClient(verify=outbound_tls_context(), trust_env=False),
+            http_client=DefaultAsyncHttpxClient(
+                verify=outbound_tls_context(),
+                trust_env=False,
+                follow_redirects=False,
+                event_hooks={"request": [check_before_request]},
+            ),
             max_retries=0,
         ) as client:
             try:
@@ -301,7 +312,15 @@ class _OpenAICompatibleResponder:
             if route is not None:
                 self.check_policy()
             return await complete_with_metadata(endpoint, payload, headers=headers, route=route)
-        response = await post_completion(endpoint, payload, headers, route=None, ollama_compat=self._thinking_off)
+        failure: ProviderRequestFailed | None = None
+        response: httpx.Response | None = None
+        try:
+            response = await post_completion(endpoint, payload, headers, route=None, ollama_compat=self._thinking_off)
+        except httpx.HTTPStatusError as exc:
+            failure = ProviderRequestFailed(exc.response.status_code)
+        if failure is not None:
+            raise failure
+        assert response is not None
         return str(response.json()["choices"][0]["message"]["content"]).strip()
 
 

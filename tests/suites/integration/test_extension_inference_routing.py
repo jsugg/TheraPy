@@ -1084,3 +1084,212 @@ def test_strict_speech_unavailable_does_not_fall_back_to_local(
     voice._sample_rate = 16000  # pyright: ignore[reportPrivateUsage]
     frames, = _speak(voice, "Hello there.")
     assert (len(synthesis.requests), len(_audio(frames))) == (0, 0)
+
+
+def test_inherited_ollama_voice_checks_route_current_at_http_handoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import Any, cast
+
+    from therapy.extensions import WorkerPolicy
+    from therapy.integrations.pipecat import pipeline
+
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+    monkeypatch.delenv("THERAPY_OLLAMA_REMOTE_BASE_URL", raising=False)
+    monkeypatch.setenv("THERAPY_LLM", "ollama")
+    events: list[str] = []
+
+    def current(_account: str, _slot: str, _stamp: str) -> bool:
+        events.append("current")
+        return True
+
+    async def receive(_transport: httpx.AsyncHTTPTransport, _request: httpx.Request) -> httpx.Response:
+        events.append("request")
+        return httpx.Response(200, json={
+            "id": "fixture", "model": "fixture", "object": "chat.completion", "created": 0,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+        })
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(is_route_current=current),))
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", receive)
+
+    async def send() -> None:
+        service = cast(Any, pipeline.make_llm_service(account_id="example"))
+        try:
+            assert service._client._client.event_hooks["request"]
+            reply = await service._client.chat.completions.create(
+                model="fixture", messages=[{"role": "user", "content": "Synthetic."}],
+            )
+            assert reply.choices[0].message.content == "OK"
+        finally:
+            await service._client.close()
+
+    asyncio.run(send())
+    assert events == ["current", "request"]
+
+
+def test_strict_live_stt_skips_local_decode_during_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from tests.suites.unit.test_live_speech_is_read_while_it_is_spoken import (
+        PAUSED,
+        _Decoder,  # pyright: ignore[reportPrivateUsage]
+        _pcm,  # pyright: ignore[reportPrivateUsage]
+        _Stream,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.extensions import STTRoute, WorkerPolicy
+    from therapy.inference import client
+    from therapy.voice import streaming_stt
+
+    route = STTRoute(
+        "elevenlabs", credential_ref="fixture", credential_generation="1",
+        api_key="fixture", allow_local_fallback=False, route_stamp="speech:1:1:1",
+    )
+
+    def resolve_strict(_account: str) -> STTRoute:
+        return route
+
+    def unavailable(_slot: str, _ref: str, _gen: str) -> bool:
+        return False
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        resolve_stt=resolve_strict, is_credential_available=unavailable,
+    ),))
+    decoder = _Decoder()
+
+    async def transcribe(
+        pcm: bytes, *, no_speech: float, language: str | None, **_kwargs: object,
+    ) -> object:
+        return decoder(pcm, no_speech, language)
+
+    monkeypatch.setattr(client, "inference_client", lambda: SimpleNamespace(transcribe=transcribe))
+    pcm = _pcm(PAUSED)
+    stream = _Stream(pcm, (0, len(pcm) // 2))
+    stream.account_id = "example"  # type: ignore[attr-defined]
+    stream.session_id = "synthetic"  # type: ignore[attr-defined]
+    asyncio.run(streaming_stt._watch(stream))  # pyright: ignore[reportPrivateUsage]
+    assert len(decoder.calls) == 0
+
+
+def test_tts_checks_route_current_immediately_before_http_handoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pipecat.frames.frames import TTSAudioRawFrame
+    from pipecat.services.kokoro.tts import KokoroTTSSettings
+    from pipecat.transcriptions.language import Language
+
+    from therapy.extensions import TTSRoute, WorkerPolicy
+    from therapy.integrations.pipecat import pipeline
+
+    events: list[str] = []
+
+    def record_cred(_slot: str, _ref: str, _gen: str) -> bool:
+        events.append("credential")
+        return True
+
+    def record_admit(_acct: str, _ident: object) -> bool:
+        events.append("admission")
+        return True
+
+    def record_current(_acct: str, _slot: str, _stamp: str) -> bool:
+        events.append("current")
+        return True
+
+    async def receive(_transport: httpx.AsyncHTTPTransport, _request: httpx.Request) -> httpx.Response:
+        events.append("request")
+        return httpx.Response(200, content=bytes(2 * 480))
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        is_credential_available=record_cred,
+        admit_speech_provider=record_admit,
+        is_route_current=record_current,
+    ),))
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", receive)
+    monkeypatch.setattr(pipeline, "_uses_inference_service", lambda: True)
+    route = TTSRoute("elevenlabs", api_key="fixture", credential_ref="example", route_stamp="voice:1:1:1")
+
+    async def say() -> None:
+        service = pipeline._SharedVoiceKokoroTTSService(  # pyright: ignore[reportPrivateUsage]
+            settings=KokoroTTSSettings(voice="af_heart", language=Language.EN),
+            account_id="example", route=route,
+        )
+        service._sample_rate = 24000  # pyright: ignore[reportPrivateUsage]
+        try:
+            frames = [frame async for frame in service.run_tts("Hello.", context_id="fixture")]
+            assert any(isinstance(frame, TTSAudioRawFrame) for frame in frames)
+        finally:
+            if service._speech is not None:  # pyright: ignore[reportPrivateUsage]
+                await service._speech.aclose()  # pyright: ignore[reportPrivateUsage]
+
+    asyncio.run(say())
+    assert events[events.index("request") - 1] == "current"
+
+
+def test_ordinary_adapters_sanitize_503_disable_redirects_and_block_test_mode_background(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+    from unittest.mock import patch
+
+    from anthropic import DefaultAsyncHttpxClient
+
+    from therapy.dialogue.policy_completion import ProviderRequestFailed
+    from therapy.dialogue.responder import make_text_responder
+    from therapy.extensions import InferenceRouteUnavailable, WorkerPolicy
+    from therapy.memory.summarizer import complete
+
+    monkeypatch.setenv("THERAPY_LLM", "openai_compatible")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("THERAPY_LLM_API_KEY_FILE", raising=False)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    async def unavailable(_transport: httpx.AsyncHTTPTransport, _request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="Service maintenance")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", unavailable)
+    with pytest.raises(ProviderRequestFailed) as err:
+        asyncio.run(make_text_responder().complete_messages([{"role": "user", "content": "Synthetic."}]))
+    assert err.value.status == 503
+    assert err.value.__context__ is None
+
+    monkeypatch.setenv("THERAPY_LLM", "anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
+    created_redirects: list[bool] = []
+    original_init = DefaultAsyncHttpxClient.__init__
+
+    def capture(client_self: DefaultAsyncHttpxClient, *args: object, **kwargs: object) -> None:
+        original_init(client_self, *args, **kwargs)
+        created_redirects.append(client_self.follow_redirects)
+
+    async def receive(_transport: httpx.AsyncHTTPTransport, _request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "id": "fixture", "type": "message", "role": "assistant", "model": "fixture",
+            "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        })
+
+    monkeypatch.setattr(DefaultAsyncHttpxClient, "__init__", capture)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", receive)
+    assert asyncio.run(make_text_responder().complete_messages([{"role": "user", "content": "Synthetic."}])) == "ok"
+    assert created_redirects == [False]
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setenv("THERAPY_LLM", "openai_compatible")
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
+
+    def resolve_none(_acct: str, _purpose: str) -> None:
+        return None
+
+    def allow_current(_acct: str, _slot: str, _stamp: str) -> bool:
+        return True
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        resolve_llm=resolve_none, is_route_current=allow_current,
+    ),))
+    with patch.object(socket, "getaddrinfo", side_effect=OSError("offline")) as dns:
+        with pytest.raises(InferenceRouteUnavailable, match="not_admitted"):
+            asyncio.run(complete("Summarize.", "Synthetic.", account_id="example"))
+        assert dns.call_count == 0

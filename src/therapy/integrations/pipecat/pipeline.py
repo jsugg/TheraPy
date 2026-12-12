@@ -4706,7 +4706,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 spoke = False
                 try:
                     voice = speech.voice_for(language, self._persona)
-                    _authorize_tts: Callable[[], None] | None = None
+                    _authorize_tts: Callable[[], Awaitable[None]] | None = None
                     if self._speech_account is not None and isinstance(speech, ElevenLabsProvider):
                         from therapy.inference_routing import (
                             require_credential,
@@ -4723,19 +4723,24 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                             require_speech_admission(tts_account, tts_identity)
                             require_route_current(tts_account, "tts", tts_stamp)
 
-                        _authorize_tts = _check_tts
-                        await asyncio.to_thread(_authorize_tts)
-                    async with aclosing(
-                        speech.synthesize_stream(
-                            text, voice=voice, language=language,
-                            **({"speed": speed} if speed != 1.0 else {}),
-                        )
-                    ) as chunks:
-                        async for pcm in chunks:
-                            if _authorize_tts is not None:
-                                await asyncio.to_thread(_authorize_tts)
-                            spoke = True
-                            yield await self._pcm_frame(pcm, speech.sample_rate, context_id)
+                        async def _authorize_tts_async() -> None:
+                            await asyncio.to_thread(_check_tts)
+
+                        _authorize_tts = _authorize_tts_async
+                    from therapy.speech.providers import elevenlabs_before_request
+
+                    with elevenlabs_before_request(_authorize_tts):
+                        async with aclosing(
+                            speech.synthesize_stream(
+                                text, voice=voice, language=language,
+                                **({"speed": speed} if speed != 1.0 else {}),
+                            )
+                        ) as chunks:
+                            async for pcm in chunks:
+                                if _authorize_tts is not None:
+                                    await _authorize_tts()
+                                spoke = True
+                                yield await self._pcm_frame(pcm, speech.sample_rate, context_id)
                     if spoke:
                         return
                 except (SpeechProviderError, InferenceRouteUnavailable) as failure:
@@ -13347,6 +13352,7 @@ def _openai_compatible_client(
             local_transport=httpx.AsyncHTTPTransport(limits=limits, verify=tls),
             remote_transport=httpx.AsyncHTTPTransport(verify=tls, retries=0),
             health_transport=httpx.AsyncHTTPTransport(verify=tls, retries=0),
+            before_request=before_request,
         )
     async def authorize(_request: httpx.Request) -> None:
         if before_request is not None:
@@ -13651,6 +13657,7 @@ def _local_reply_service() -> type[OLLamaLLMService]:
                     default_headers=cast(
                         "Mapping[str, str] | None", kwargs.get("default_headers")
                     ),
+                    before_request=_streaming_before_request.get(),
                     **_client_options(kwargs),
                 )
 
@@ -13658,8 +13665,8 @@ def _local_reply_service() -> type[OLLamaLLMService]:
     return cast("type[OLLamaLLMService]", found)
 
 
-_openrouter_before_request: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar(
-    "openrouter_before_request", default=None,
+_streaming_before_request: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar(
+    "streaming_before_request", default=None,
 )
 
 
@@ -13681,7 +13688,7 @@ def _hosted_free_reply_service() -> type[OpenRouterLLMService]:
                 return _openai_compatible_client(
                     base_url=base_url,
                     default_headers=cast("Mapping[str, str] | None", kwargs.get("default_headers")),
-                    before_request=_openrouter_before_request.get(),
+                    before_request=_streaming_before_request.get(),
                     **options,
                 )
 
@@ -13720,9 +13727,12 @@ class _UnavailableVoiceLLM(FrameProcessor):
 
 
 def _route_for_provider(
-    route: LLMRoute | None, account_id: str | None,
+    route: LLMRoute | None,
+    account_id: str | None,
+    *,
+    use_credential: bool = True,
 ) -> Callable[[], Awaitable[None]]:
-    ref = route.credential_ref if route else default_credential_ref("llm")
+    ref = (route.credential_ref if route else default_credential_ref("llm")) if use_credential else None
     generation = route.credential_generation if route else ""
 
     async def authorize() -> None:
@@ -13851,7 +13861,7 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
     if provider == "openrouter":
         from pipecat.services.openrouter.llm import OpenRouterLLMService
 
-        token = _openrouter_before_request.set(_route_for_provider(None, account_id))
+        token = _streaming_before_request.set(_route_for_provider(None, account_id))
         try:
             return _hosted_free_reply_service()(
                 api_key=key,
@@ -13861,7 +13871,7 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                 ),
             )
         finally:
-            _openrouter_before_request.reset(token)
+            _streaming_before_request.reset(token)
     if provider == "openai_compatible":
         return _streaming_route_service(LLMRoute(
             "openai_compatible", model or "gpt-4o-mini", api_key=llm_key(provider),
@@ -13873,25 +13883,32 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
         # The same endpoint the startup warm-up reads the persona through, so
         # what it warmed is what answers.
         base_url, local_model = ollama_endpoint()
-        return _local_reply_service()(
-            settings=OLLamaLLMService.Settings(
-                model=local_model,
-                max_tokens=SPOKEN_REPLY_MAX_TOKENS,
-                # Greedy decoding answered three different Portuguese turns with
-                # the same sentence (phone test, 2026-12-07). Replayed against
-                # therapy-smollm3-capped, 0.7 kept 173 of 175 language switches
-                # with the note in the user turn, and a missed switch is
-                # re-anchored on the next turn. Penalties cost switches and did
-                # not stop repeats.
-                temperature=0.7,
-                # A thinking model reasons before it speaks, and every reasoning
-                # token counts against the ceiling above while none is spoken:
-                # the default local model spent all 256 on reasoning and the
-                # owner got the empty-reply fallback (2026-10-10).
-                extra={"reasoning_effort": "none"},
-            ),
-            base_url=base_url,
+        token = _streaming_before_request.set(
+            _route_for_provider(None, account_id, use_credential=False)
+            if account_id is not None else None
         )
+        try:
+            return _local_reply_service()(
+                settings=OLLamaLLMService.Settings(
+                    model=local_model,
+                    max_tokens=SPOKEN_REPLY_MAX_TOKENS,
+                    # Greedy decoding answered three different Portuguese turns with
+                    # the same sentence (phone test, 2026-12-07). Replayed against
+                    # therapy-smollm3-capped, 0.7 kept 173 of 175 language switches
+                    # with the note in the user turn, and a missed switch is
+                    # re-anchored on the next turn. Penalties cost switches and did
+                    # not stop repeats.
+                    temperature=0.7,
+                    # A thinking model reasons before it speaks, and every reasoning
+                    # token counts against the ceiling above while none is spoken:
+                    # the default local model spent all 256 on reasoning and the
+                    # owner got the empty-reply fallback (2026-10-10).
+                    extra={"reasoning_effort": "none"},
+                ),
+                base_url=base_url,
+            )
+        finally:
+            _streaming_before_request.reset(token)
     raise ValueError(f"Unknown THERAPY_LLM provider: {provider!r}")
 
 

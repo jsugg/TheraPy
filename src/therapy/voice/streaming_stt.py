@@ -433,7 +433,7 @@ async def _watch(stream: TurnAudioStream) -> None:
                     await asyncio.to_thread(scribe.admit_route, owner, "live_stt", route, stt)
                     return
         except InferenceRouteUnavailable as error:
-            allow_local = error.allow_local_fallback
+            allow_local = allow_local and error.allow_local_fallback
         if not allow_local:
             return
     client = inference_client()

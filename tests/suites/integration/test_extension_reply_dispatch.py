@@ -1065,9 +1065,15 @@ def test_streaming_quota_denial_commits_and_voices_one_reply(
     def report(slot: str, ref: str, generation: str, status: int, delay: float | None) -> None:
         quota.append((slot, ref, generation, status, delay))
 
+    def make_stub_service(
+        _route: LLMRoute | None = None, *, account_id: str | None = None,
+    ) -> object:
+        return pipeline._streaming_route_service(route, account_id)
+
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", provider)
+    monkeypatch.setattr(pipeline, "make_llm_service", make_stub_service)
     monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
         resolve_llm=lambda _owner, _purpose: route, report_provider_status=report,
         is_route_current=lambda _owner, _slot, stamp: stamp == route.route_stamp,
