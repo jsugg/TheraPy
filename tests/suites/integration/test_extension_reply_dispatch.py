@@ -1089,6 +1089,11 @@ def test_streaming_quota_denial_commits_and_voices_one_reply(
 
     _run_bot_with_delivery(monkeypatch, ask)
     _assert_durable_replies("I can't answer right now. Please try again in a little while.")
+    assert _RecordingTransport.current is not None
+    tts_audio = _RecordingTransport.current.output_processor.tts_audio
+    assert len(tts_audio) == 1
+    assert len(tts_audio[0].audio) > 0
+    assert len(_recorded_assistant_transcripts()) == 1
     [request] = sent
     assert request.headers.get("authorization") == "Bearer connection-key"
     assert quota == [("llm", "stream", "2", 402, None)]

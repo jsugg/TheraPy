@@ -152,6 +152,8 @@ async def _watch(stream: TurnAudioStream, default: scribe.ScribeSTT | None) -> N
     account_id = getattr(stream, "account_id", DEFAULT_ACCOUNT_ID)
     if isinstance(session_id, str) and isinstance(account_id, str):
         own_session(session_id, account_id=account_id)
+    if os.environ.get("THERAPY_TEST_MODE") == "1" and default is None:
+        return
     try:
         owner = await asyncio.to_thread(voice_account_id, account_id)
         route = await asyncio.to_thread(resolve_stt, owner)

@@ -208,12 +208,19 @@ class _AnthropicResponder:
         scope = current_request_scope()
         from anthropic import APIStatusError, AsyncAnthropic, DefaultAsyncHttpxClient
 
-        async def check_before_request(_request: httpx.Request) -> None:
-            await asyncio.to_thread(require_credential, "llm", ref, "")
-            if scope is not None:
-                await asyncio.to_thread(require_route_current, scope.account_id, scope.purpose, "")
+        denied_route: InferenceRouteUnavailable | None = None
 
-        failure: ProviderQuotaOrAuthError | ProviderRequestFailed | None = None
+        async def check_before_request(_request: httpx.Request) -> None:
+            nonlocal denied_route
+            try:
+                await asyncio.to_thread(require_credential, "llm", ref, "")
+                if scope is not None:
+                    await asyncio.to_thread(require_route_current, scope.account_id, scope.purpose, "")
+            except InferenceRouteUnavailable as exc:
+                denied_route = exc
+                raise
+
+        failure: InferenceRouteUnavailable | ProviderQuotaOrAuthError | ProviderRequestFailed | None = None
         message = None
         async with AsyncAnthropic(
             api_key=key,
@@ -240,6 +247,10 @@ class _AnthropicResponder:
                     failure = denial
                 else:
                     failure = ProviderRequestFailed(exc.status_code)
+            except Exception:
+                if denied_route is None:
+                    raise
+                failure = denied_route
         if failure is not None:
             raise failure
         assert message is not None

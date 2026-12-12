@@ -1293,3 +1293,104 @@ def test_ordinary_adapters_sanitize_503_disable_redirects_and_block_test_mode_ba
         with pytest.raises(InferenceRouteUnavailable, match="not_admitted"):
             asyncio.run(complete("Summarize.", "Synthetic.", account_id="example"))
         assert dns.call_count == 0
+
+
+def test_paused_inherited_anthropic_settles_unavailable_in_one_attempt(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    from therapy.dialogue.dispatch import unavailable_reply
+    from therapy.extensions import WorkerPolicy
+
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+    monkeypatch.delenv("THERAPY_LLM_API_KEY_FILE", raising=False)
+    monkeypatch.setenv("THERAPY_LLM", "anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
+    monkeypatch.setenv("THERAPY_LLM_CREDENTIAL_REF", "fixture")
+    checks: list[tuple[str, str, str]] = []
+    requests: list[httpx.Request] = []
+
+    def is_available(slot: str, ref: str, gen: str) -> bool:
+        checks.append((slot, ref, gen))
+        return False
+
+    async def transport(_self: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200)
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(is_credential_available=is_available),))
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport)
+    result = asyncio.run(_service(data_dir).turn("A synthetic turn.", "en"))
+    assert result.reply == unavailable_reply("en")
+    assert result.processing_failed is False
+    assert len(checks) == 1
+    assert requests == []
+
+
+@pytest.mark.parametrize("inherited", [True, False])
+def test_live_scribe_refuses_network_in_test_mode_and_healthy_inherited_skips_local_cuts(
+    inherited: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import socket
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from tests.suites.unit.test_live_speech_is_read_while_it_is_spoken import (
+        PAUSED,
+        _Decoder,  # pyright: ignore[reportPrivateUsage]
+        _pcm,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.suites.unit.test_live_speech_is_read_while_it_is_spoken import (
+        _Stream as _StreamingStream,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.suites.unit.test_scribe_stt import SPEECH
+    from tests.suites.unit.test_scribe_stt import (
+        _Stream as _ScribeStream,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.extensions import STTRoute, WorkerPolicy
+    from therapy.inference import client
+    from therapy.speech import scribe
+    from therapy.voice import live_scribe, streaming_stt
+
+    monkeypatch.setenv("THERAPY_INFERENCE_SOCKET", str(tmp_path / "inference.sock"))
+    monkeypatch.setenv("THERAPY_STT", "elevenlabs")
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "synthetic")
+    monkeypatch.delenv("THERAPY_ELEVENLABS_API_KEY_FILE", raising=False)
+    monkeypatch.delenv("THERAPY_ELEVENLABS_STT_API_KEY_FILE", raising=False)
+    monkeypatch.setattr(scribe, "_resolved", False)
+    explicit = STTRoute("elevenlabs", api_key="synthetic")
+
+    def resolve_target(_acct: str) -> STTRoute | None:
+        return None if inherited else explicit
+
+    def allow_cred(_slot: str, _ref: str, _gen: str) -> bool:
+        return True
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        resolve_stt=resolve_target, is_credential_available=allow_cred,
+    ),))
+
+    # Offline in test mode: zero DNS lookups when no test Scribe double is injected.
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    scribe_stream = _ScribeStream(SPEECH)
+    scribe_stream.account_id = "example"  # type: ignore[attr-defined]
+    scribe_stream.session_id = "review"  # type: ignore[attr-defined]
+    with patch.object(socket, "getaddrinfo", side_effect=OSError("offline")) as dns:
+        asyncio.run(live_scribe._watch(scribe_stream, None))  # pyright: ignore[reportPrivateUsage]
+        assert dns.call_count == 0
+
+    # Healthy Scribe (both inherited and explicit) skips local pause-cut decode.
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+    decoder = _Decoder()
+
+    async def transcribe(
+        pcm: bytes, *, no_speech: float, language: str | None, **_kwargs: object,
+    ) -> object:
+        return decoder(pcm, no_speech, language)
+
+    monkeypatch.setattr(client, "inference_client", lambda: SimpleNamespace(transcribe=transcribe))
+    pcm = _pcm(PAUSED)
+    live_stream = _StreamingStream(pcm, (0, len(pcm) // 2))
+    live_stream.account_id = "example"  # type: ignore[attr-defined]
+    live_stream.session_id = "synthetic"  # type: ignore[attr-defined]
+    asyncio.run(streaming_stt._watch(live_stream))  # pyright: ignore[reportPrivateUsage]
+    assert len(decoder.calls) == 0

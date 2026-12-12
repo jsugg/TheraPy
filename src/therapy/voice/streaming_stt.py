@@ -426,8 +426,9 @@ async def _watch(stream: TurnAudioStream) -> None:
         try:
             owner = await asyncio.to_thread(voice_account_id, account_id)
             route = await asyncio.to_thread(resolve_stt, owner)
-            if route is not None and route.provider == "elevenlabs":
-                allow_local = route.allow_local_fallback
+            if route is None or route.provider == "elevenlabs":
+                if route is not None:
+                    allow_local = route.allow_local_fallback
                 stt = scribe.for_route(route)
                 if stt is not None and stt.available:
                     await asyncio.to_thread(scribe.admit_route, owner, "live_stt", route, stt)

@@ -160,17 +160,20 @@ def test_text_reply_retries_without_unsupported_reasoning_effort(
 def test_text_reply_does_not_retry_unrelated_bad_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from therapy.dialogue.policy_completion import ProviderRequestFailed
+
     monkeypatch.setenv("THERAPY_LLM", "ollama")
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama.test/v1")
     requests = _stub_responses(monkeypatch, [(400, {"error": "model not found"})])
 
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(ProviderRequestFailed) as exc_info:
         asyncio.run(
             make_text_responder().respond(
                 "Hello.", cast("TurnContext", {}), history=[], language="en"
             )
         )
 
+    assert exc_info.value.status == 400
     assert len(requests) == 1
 
 
@@ -201,6 +204,8 @@ def test_text_reply_falls_back_for_ollama_012_decoder_error(
 def test_text_reply_does_not_retry_max_tokens_error_with_echoed_reasoning_effort(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from therapy.dialogue.policy_completion import ProviderRequestFailed
+
     monkeypatch.setenv("THERAPY_LLM", "ollama")
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama.test/v1")
     requests = _stub_responses(
@@ -211,13 +216,14 @@ def test_text_reply_does_not_retry_max_tokens_error_with_echoed_reasoning_effort
         ],
     )
 
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(ProviderRequestFailed) as exc_info:
         asyncio.run(
             make_text_responder().respond(
                 "Hello.", cast("TurnContext", {}), history=[], language="en"
             )
         )
 
+    assert exc_info.value.status == 400
     assert len(requests) == 1
 
 
