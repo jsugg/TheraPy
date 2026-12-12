@@ -157,7 +157,9 @@ class RemoteOllamaTransport(httpx.AsyncBaseTransport):
                                     }
                                 ).encode()
                             )
-                            await self._buffer(probe)
+                            probe_response = await self._buffer(probe)
+                            if not 200 <= probe_response.status_code < 300:
+                                continue
                         file.truncate(0)
                     state.ready.set()
                     return
@@ -182,6 +184,13 @@ class RemoteOllamaTransport(httpx.AsyncBaseTransport):
             async with asyncio.timeout_at(started + self._first):
                 response = await self._remote.handle_async_request(request)
             if not 200 <= response.status_code < 300:
+                if 400 <= response.status_code < 500:
+                    headers = [
+                        (key, value)
+                        for key, value in response.headers.multi_items()
+                        if key.lower() == "retry-after"
+                    ]
+                    return httpx.Response(response.status_code, headers=headers, content=b"")
                 raise ValueError("remote status")
             wire = bytearray()
             pending = bytearray()

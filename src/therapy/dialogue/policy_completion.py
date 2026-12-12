@@ -8,6 +8,7 @@ import re
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from contextvars import ContextVar
+from dataclasses import replace
 from functools import lru_cache
 from urllib.parse import urlsplit
 
@@ -170,12 +171,17 @@ async def _post_with_metadata(
         if not (route.allow_opaque_failover and (dispatch is None or dispatch.override.allow_opaque_failover)):
             body["provider"] = {"allow_fallbacks": False}
     ollama_compat = route is not None and route.provider == "ollama" and "reasoning_effort" in body
+    has_auth_header = bool(_extract_sent_key(headers)) or any(
+        key.lower() in {"authorization", "x-api-key"} for key in (headers or ())
+    )
     fallback_endpoint = (
         route.fallback_base_url.rstrip("/") + "/chat/completions"
         if (
             route is not None
             and route.provider == "ollama"
             and route.credential_ref is None
+            and route.api_key is None
+            and not has_auth_header
             and route.allow_opaque_failover
             and route.fallback_base_url
             and (dispatch is None or dispatch.override.allow_opaque_failover)
@@ -196,6 +202,11 @@ async def _post_with_metadata(
                     or (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500)
                 ):
                     raise
+                admit_provider(
+                    dispatch,
+                    replace(identity, endpoint=fallback_endpoint),
+                    metadata_only_supported=True,
+                )
                 response = await post_completion(
                     fallback_endpoint, body, headers, route=route, ollama_compat=ollama_compat,
                 )

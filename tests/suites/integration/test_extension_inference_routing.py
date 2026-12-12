@@ -1719,3 +1719,72 @@ def test_complete_policy_reply_preserves_ollama_fallback_and_rechecks_stamp(
     with pytest.raises(InferenceRouteUnavailable, match="route_revoked"):
         asyncio.run(run_once())
     assert calls == ["primary.example.test"]
+
+    # Fallback endpoint must pass admit_provider and must never send bearer credentials.
+    from therapy.dialogue.dispatch import (
+        ProviderNotAdmitted,
+        ReplyDispatch,
+        reply_dispatch_scope,
+    )
+    from therapy.dialogue.policy_completion import ProviderRequestFailed
+    from therapy.extensions import (
+        ProviderIdentity,
+        ReplyPolicyContext,
+        ReplyPolicyOverride,
+    )
+    from therapy.integrations.pipecat import pipeline
+
+    current_stamp["value"] = "server-chat:1::2"
+    admitted: list[str] = []
+    calls.clear()
+
+    def admit_all(_ctx: ReplyPolicyContext, identity: ProviderIdentity) -> bool:
+        admitted.append(identity.endpoint)
+        return True
+
+    def admit_primary_only(_ctx: ReplyPolicyContext, identity: ProviderIdentity) -> bool:
+        admitted.append(identity.endpoint)
+        return "primary.example.test" in identity.endpoint
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", provider)
+    ctx = ReplyPolicyContext("example", "session", "en", None, "standard", False)
+
+    async def run_with_dispatch(dispatch: ReplyDispatch, active_route: LLMRoute) -> str:
+        with llm_request_scope("example", "chat", 30.0), reply_dispatch_scope(dispatch):
+            return await complete_policy_reply(lambda: [{"role": "user", "content": "Hi"}], active_route)
+
+    d_all = ReplyDispatch(ctx, ReplyPolicyOverride(), (WorkerPolicy(admit_provider=admit_all),))
+    assert asyncio.run(run_with_dispatch(d_all, route)) == "Local fallback reply."
+    assert admitted == [
+        "http://primary.example.test:11435/v1/chat/completions",
+        "http://local.example.test:11434/v1/chat/completions",
+    ]
+
+    admitted.clear()
+    calls.clear()
+    d_first = ReplyDispatch(ctx, ReplyPolicyOverride(), (WorkerPolicy(admit_provider=admit_primary_only),))
+    with pytest.raises(ProviderNotAdmitted):
+        asyncio.run(run_with_dispatch(d_first, route))
+    assert calls == ["primary.example.test"]
+    assert admitted == [
+        "http://primary.example.test:11435/v1/chat/completions",
+        "http://local.example.test:11434/v1/chat/completions",
+    ]
+
+    # Route with api_key set (even without credential_ref) must never send credentials to fallback.
+    calls.clear()
+    keyed_without_ref = LLMRoute(
+        "ollama",
+        "loaded",
+        api_key="synthetic-primary-bearer",
+        base_url="http://primary.example.test:11435/v1",
+        fallback_base_url="http://local.example.test:11434/v1",
+        retention_policy="standard",
+        allow_opaque_failover=True,
+        route_id="server-chat",
+        route_stamp="server-chat:1::2",
+    )
+    assert not pipeline._uses_server_ollama_streaming(keyed_without_ref)  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ProviderRequestFailed):
+        asyncio.run(run_with_dispatch(d_all, keyed_without_ref))
+    assert calls == ["primary.example.test"]

@@ -13740,6 +13740,7 @@ def _uses_server_ollama_streaming(route: LLMRoute | None) -> bool:
         route is not None
         and route.provider == "ollama"
         and route.credential_ref is None
+        and route.api_key is None
         and route.allow_opaque_failover
         and route.route_id.startswith("server-")
     )
