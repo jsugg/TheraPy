@@ -142,7 +142,6 @@ class LLMRoute:
     credential_ref: str | None = None
     credential_generation: str = ""
     base_url: str | None = None
-    fallback_base_url: str | None = None
     model_revision: str | None = None
     retention_policy: RetentionPolicy | None = None
     provider_tag: str | None = None
@@ -153,6 +152,7 @@ class LLMRoute:
     route_id: str = ""
     route_revision: str = ""
     route_stamp: str = ""
+    fallback_base_url: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)

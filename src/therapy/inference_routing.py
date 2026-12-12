@@ -64,10 +64,13 @@ def resolve_llm(account_id: str, purpose: InferencePurpose) -> LLMRoute | None:
         local_base = os.environ.get("OLLAMA_BASE_URL") or llm_defaults.OLLAMA_BASE_URL
         direct_base = llm_defaults.ollama_direct_base_url()
         effective_model = route.model_revision or route.model
-        if (route.model != default_model or effective_model != default_model) and ollama_origin(
-            route.base_url or direct_base
-        ) in {ollama_origin(local_base), ollama_origin(direct_base)}:
-            raise InferenceRouteUnavailable("not_admitted")
+        if route.model != default_model or effective_model != default_model:
+            try:
+                target_origin = ollama_origin(route.base_url or direct_base)
+            except ValueError:
+                raise InferenceRouteUnavailable("not_admitted") from None
+            if target_origin in safe_ollama_origins(local_base, direct_base):
+                raise InferenceRouteUnavailable("not_admitted")
     return route
 
 
@@ -96,6 +99,18 @@ def origin(endpoint: str) -> tuple[str, str, int | None]:
 def ollama_origin(endpoint: str) -> tuple[str, str, int | None]:
     scheme, host, port = origin(endpoint)
     return scheme, ("loopback" if host in _LOOPBACK_HOSTS else host), port
+
+
+def safe_ollama_origins(*endpoints: str | None) -> set[tuple[str, str, int | None]]:
+    found: set[tuple[str, str, int | None]] = set()
+    for endpoint in endpoints:
+        if not endpoint:
+            continue
+        try:
+            found.add(ollama_origin(endpoint))
+        except ValueError:
+            continue
+    return found
 
 
 def require_route_current(account_id: str, slot: RouteSlot, stamp: str) -> None:

@@ -13901,19 +13901,19 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
 
         # The same endpoint the startup warm-up reads the persona through, so
         # what it warmed is what answers.
-        base_url, local_model = ollama_endpoint()
         remote_override: str | None = None
         if route is not None:
-            local_base = (
-                route.fallback_base_url
-                or os.environ.get("OLLAMA_BASE_URL")
-                or llm_defaults.OLLAMA_BASE_URL
-            ).strip()
-            base_url = local_base
             published = (route.base_url or "").strip()
+            fallback = (route.fallback_base_url or "").strip()
+            base_url = fallback or published or llm_defaults.OLLAMA_BASE_URL
+            local_model = route.model_revision or route.model
             remote_override = (
-                published if published and published.rstrip("/") != local_base.rstrip("/") else ""
+                published
+                if fallback and published and published.rstrip("/") != fallback.rstrip("/")
+                else ""
             )
+        else:
+            base_url, local_model = ollama_endpoint()
         token = _streaming_before_request.set(
             _route_for_provider(route, account_id, use_credential=False)
             if account_id is not None else None

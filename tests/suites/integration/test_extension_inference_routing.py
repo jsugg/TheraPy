@@ -1501,6 +1501,7 @@ def test_server_ollama_route_preserves_remote_to_local_streaming_fallback(
     monkeypatch.setenv("THERAPY_OLLAMA_REMOTE_BASE_URL", "http://remote.invalid:11434/v1")
     route = LLMRoute(
         "ollama", "fixture", base_url="http://remote.invalid:11434/v1",
+        fallback_base_url="http://local.invalid:11434/v1",
         retention_policy="standard", allow_opaque_failover=True,
         route_id="server-chat", route_revision="1", route_stamp="server-chat:1::0",
     )
@@ -1592,3 +1593,56 @@ def test_server_ollama_route_preserves_remote_to_local_streaming_fallback(
         route_stamp="server-chat:1::0",
     )
     assert not pipeline._uses_server_ollama_streaming(keyed_ollama)  # pyright: ignore[reportPrivateUsage]
+
+    # Single-endpoint published route without fallback_base_url ignores malformed/changed OLLAMA_BASE_URL.
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://[::1")
+    single_route = LLMRoute(
+        "ollama", "fixture", base_url="http://host.docker.internal:11434/v1",
+        retention_policy="standard", allow_opaque_failover=True,
+        route_id="server-chat", route_revision="1", route_stamp="server-chat:1::0",
+    )
+    single_hosts: list[str] = []
+
+    async def capture_single(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        single_hosts.append(request.url.netloc.decode())
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=delta("Published reply.") + delta(finish="stop") + b"data: [DONE]\n\n",
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", capture_single)
+
+    async def ask_single() -> None:
+        service = cast(Any, pipeline.make_llm_service(single_route, account_id="example"))
+        try:
+            reply = await service._client.chat.completions.create(
+                model="fixture", messages=[{"role": "user", "content": "Hello."}], stream=True,
+            )
+            async for _ in reply:
+                pass
+        finally:
+            await service._client.close()
+
+    asyncio.run(ask_single())
+    assert single_hosts == ["host.docker.internal:11434"]
+
+    # Positional LLMRoute 7th arg stays model_revision, and malformed OLLAMA_BASE_URL
+    # does not break resolving an independent per-account Ollama route.
+    positional = LLMRoute(
+        "openai_compatible", "alias", "fixture-key", "fixture", "1",
+        "https://gateway.invalid/v1", "pinned-revision",
+    )
+    assert positional.model_revision == "pinned-revision"
+    independent = LLMRoute(
+        "ollama", "independent-model", base_url="http://127.0.0.1:11439/v1",
+        retention_policy="local_only", allow_opaque_failover=False,
+    )
+
+    def resolve_indep(_acct: str, _purpose: str) -> LLMRoute:
+        return independent
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(resolve_llm=resolve_indep),))
+    from therapy.inference_routing import resolve_llm
+
+    assert resolve_llm("example", "chat") == independent
