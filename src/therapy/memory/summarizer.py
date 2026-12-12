@@ -371,17 +371,23 @@ async def _complete_routed(
     try:
         if provider == "anthropic":
             endpoint = anthropic_messages_endpoint(base_url)
-            check_completion_policy(endpoint, route)
+            key = route.api_key if route is not None else llm_key("anthropic")
+            if route is not None and route.credential_ref is not None and not key:
+                raise InferenceRouteUnavailable("credential_unavailable")
+            check_completion_policy(endpoint, route, api_key=key)
             completion = await messages_with_metadata(
-                endpoint, system, [{"role": "user", "content": user}], max_tokens=max_tokens, route=route,
+                endpoint, system, [{"role": "user", "content": user}], max_tokens=max_tokens,
+                route=route, api_key=key,
             )
         else:
             assert base_url is not None
             endpoint = base_url.rstrip("/") + "/chat/completions"
-            check_completion_policy(endpoint, route)
-            key = route.api_key if route else llm_key(provider)
-            if provider == "openrouter" and not key:
+            key = route.api_key if route is not None else llm_key(provider)
+            if (route is not None and route.credential_ref is not None and not key) or (
+                provider == "openrouter" and not key
+            ):
                 raise InferenceRouteUnavailable("credential_unavailable")
+            check_completion_policy(endpoint, route, api_key=key)
             headers = {"Authorization": f"Bearer {key}"} if key else None
             completion = await complete_with_metadata(endpoint, {
                 "messages": [

@@ -205,6 +205,7 @@ class ProviderIdentity:
     pinned_provider_name: str | None = None
     credential_ref: str | None = None
     credential_generation: str = ""
+    credential_matches: Callable[[bytes], bool] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)

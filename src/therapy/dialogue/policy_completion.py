@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hmac
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
+from contextvars import ContextVar
 from functools import lru_cache
 from urllib.parse import urlsplit
 
@@ -48,8 +50,36 @@ def anthropic_messages_endpoint(base_url: str | None = None) -> str:
     return root.rstrip("/") + "/v1/messages"
 
 
-def check_completion_policy(endpoint: str | None, route: LLMRoute | None = None) -> None:
+_active_admitted_key: ContextVar[str | None] = ContextVar("active_admitted_key", default=None)
+
+
+def _credential_matcher(api_key: str | None) -> Callable[[bytes], bool] | None:
+    if not api_key:
+        return None
+    expected = api_key.encode("utf-8")
+    return lambda candidate: hmac.compare_digest(expected, candidate)
+
+
+def _extract_sent_key(headers: Mapping[str, str] | None) -> str | None:
+    if not headers:
+        return None
+    found: list[str] = []
+    for name, value in headers.items():
+        lowered = name.lower()
+        if lowered == "x-api-key":
+            found.append(value)
+        elif lowered == "authorization":
+            if not value.startswith("Bearer "):
+                return None
+            found.append(value.removeprefix("Bearer "))
+    return found[0] if len(found) == 1 else None
+
+
+def check_completion_policy(
+    endpoint: str | None, route: LLMRoute | None = None, *, api_key: str | None = None,
+) -> None:
     active_admitted_provider.set(None)
+    _active_admitted_key.set(None)
     dispatch = active_reply_dispatch.get()
     private = active_metadata_capture.get() is not None
     if private and (
@@ -57,6 +87,7 @@ def check_completion_policy(endpoint: str | None, route: LLMRoute | None = None)
     ):
         raise ProviderNotAdmitted("Provider admission denied")
     identity = None
+    effective_key = route.api_key if route is not None else api_key
     if endpoint is not None:
         host = (urlsplit(endpoint).hostname or "").rstrip(".")
         gateway = (route is not None and route.provider == "openrouter") or (
@@ -72,16 +103,22 @@ def check_completion_policy(endpoint: str | None, route: LLMRoute | None = None)
             not pinned or retention not in {"none", "zero_retention", "zero_retention_cache_approved"}
         ):
             raise ProviderNotAdmitted("Routing gateway requires a pinned zero-retention backend")
+        credential_ref = (
+            route.credential_ref if route is not None
+            else (default_credential_ref("llm") if effective_key else None)
+        )
         identity = ProviderIdentity(
             endpoint,
             (route.model_revision or route.model) if route else os.getenv("THERAPY_LLM_MODEL_REVISION"),
             retention, pinned_backend=tag if pinned else None, gateway_pinned=pinned,
             pinned_provider_name=name if pinned else None,
-            credential_ref=route.credential_ref if route else default_credential_ref("llm"),
+            credential_ref=credential_ref,
             credential_generation=route.credential_generation if route else "",
+            credential_matches=_credential_matcher(effective_key),
         )
     admit_provider(dispatch, identity, metadata_only_supported=identity is not None)
     active_admitted_provider.set(identity)
+    _active_admitted_key.set(effective_key)
 
 
 class ProviderRequestFailed(RuntimeError):
@@ -108,6 +145,11 @@ async def _post_with_metadata(
         raise ProviderNotAdmitted("Provider admission denied")
     if capture is None and route is None:
         raise ProviderNotAdmitted("Provider admission denied")
+    if identity.credential_ref is not None:
+        authorized_key = route.api_key if route is not None else _active_admitted_key.get()
+        sent_key = _extract_sent_key(headers)
+        if not authorized_key or sent_key is None or not hmac.compare_digest(sent_key, authorized_key):
+            raise InferenceRouteUnavailable("credential_unavailable")
     body = {**payload, "model": identity.resolved_model_revision}
     if identity.gateway_pinned:
         tag = identity.pinned_backend
@@ -176,13 +218,17 @@ async def messages_with_metadata(
     *,
     max_tokens: int,
     route: LLMRoute | None = None,
+    api_key: str | None = None,
 ) -> str:
     def completion(response: httpx.Response) -> str:
         return "".join(
             str(block["text"]) for block in response.json()["content"] if block["type"] == "text"
         )
 
-    key = route.api_key if route else llm_key("anthropic")
+    key = (
+        route.api_key if route is not None
+        else (api_key if api_key is not None else (_active_admitted_key.get() or llm_key("anthropic")))
+    )
     if not key:
         raise InferenceRouteUnavailable("credential_unavailable")
     payload: dict[str, object] = {"system": system, "messages": messages, "max_tokens": max_tokens}

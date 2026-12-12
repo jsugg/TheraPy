@@ -668,7 +668,7 @@ VOICE_STAGE_MANIFEST: tuple[VoiceStage, ...] = (
         name="voice.finalize",
         component="voice",
         operation="summary|distill|recap|title",
-        module="therapy.integrations.pipecat.pipeline",
+        module="therapy.memory.finalizer",
         entrypoint="generate_session_artifacts",
         symptom="A session ends with no summary, title, recap, or distilled memory.",
     ),

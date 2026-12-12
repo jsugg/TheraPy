@@ -154,7 +154,10 @@ class _AnthropicResponder:
         self._endpoint = anthropic_messages_endpoint(route.base_url if route else None)
 
     def check_policy(self) -> None:
-        check_completion_policy(self._endpoint, self._route)
+        check_completion_policy(
+            self._endpoint, self._route,
+            api_key=self._route.api_key if self._route is not None else llm_key("anthropic"),
+        )
 
     async def respond(
         self,
@@ -243,7 +246,10 @@ class _OpenAICompatibleResponder:
         self._route = route
 
     def check_policy(self) -> None:
-        check_completion_policy(self._base_url.rstrip("/") + "/chat/completions", self._route)
+        check_completion_policy(
+            self._base_url.rstrip("/") + "/chat/completions", self._route,
+            api_key=self._route.api_key if self._route is not None else self._api_key,
+        )
 
     async def respond(
         self,
@@ -271,7 +277,10 @@ class _OpenAICompatibleResponder:
             payload["reasoning_effort"] = "none"
         if self._max_tokens is not None:
             payload["max_tokens"] = self._max_tokens
-        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
+        api_key = route.api_key if route is not None else self._api_key
+        if route is not None and route.credential_ref is not None and not api_key:
+            raise InferenceRouteUnavailable("credential_unavailable")
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         if active_metadata_capture.get() is not None or route is not None:
             if route is not None:
                 self.check_policy()

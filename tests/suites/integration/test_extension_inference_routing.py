@@ -678,3 +678,104 @@ def test_missing_default_speech_key_allows_lifespan_startup_with_speech_extensio
         extensions.install_extensions(previous)
         monkeypatch.setattr(scribe, "_resolved", False)
         monkeypatch.setattr(scribe, "_configured", None)
+
+
+def test_policy_completion_binds_credential_identity_to_wire_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.dialogue.dispatch import (
+        ProviderNotAdmitted,
+        ReplyDispatch,
+        reply_dispatch_scope,
+    )
+    from therapy.dialogue.policy_completion import (
+        check_completion_policy,
+        complete_with_metadata,
+    )
+    from therapy.extensions import (
+        CapturePolicy,
+        InferenceRouteUnavailable,
+        ProviderIdentity,
+        ReplyPolicyContext,
+        ReplyPolicyOverride,
+        WorkerPolicy,
+    )
+
+    endpoint = "https://chat.example.test/v1/chat/completions"
+    expected_key = b"synthetic-bound-secret-key"
+    seen: list[ProviderIdentity] = []
+    sent: list[str] = []
+
+    def admit(_ctx: ReplyPolicyContext, identity: ProviderIdentity) -> bool:
+        seen.append(identity)
+        return (
+            identity.credential_ref == "bound-ref"
+            and identity.credential_matches is not None
+            and identity.credential_matches(expected_key)
+        )
+
+    async def send(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers.get("Authorization", ""))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    monkeypatch.setenv("THERAPY_LLM_CREDENTIAL_REF", "bound-ref")
+    monkeypatch.setenv("THERAPY_LLM_MODEL_REVISION", "fixture")
+    monkeypatch.setenv("THERAPY_LLM_RETENTION_POLICY", "zero_retention")
+    dispatch = ReplyDispatch(
+        ReplyPolicyContext("acct-1", "sess-1", "en", None, "standard", False),
+        ReplyPolicyOverride(capture_policy=CapturePolicy(True, "private", "1")),
+        (WorkerPolicy(admit_provider=admit),),
+    )
+
+    with reply_dispatch_scope(dispatch):
+        with pytest.raises(ProviderNotAdmitted):
+            check_completion_policy(endpoint, None, api_key=None)
+        with pytest.raises(ProviderNotAdmitted):
+            check_completion_policy(endpoint, None, api_key="wrong-key")
+        check_completion_policy(endpoint, None, api_key=expected_key.decode())
+        assert expected_key.decode() not in repr(seen[-1])
+        with pytest.raises(InferenceRouteUnavailable, match="credential_unavailable"):
+            asyncio.run(complete_with_metadata(endpoint, {"messages": []}, headers=None))
+        with pytest.raises(InferenceRouteUnavailable, match="credential_unavailable"):
+            asyncio.run(complete_with_metadata(
+                endpoint, {"messages": []}, headers={"Authorization": "Bearer wrong-key"},
+            ))
+        result = asyncio.run(complete_with_metadata(
+            endpoint, {"messages": []}, headers={"Authorization": f"Bearer {expected_key.decode()}"},
+        ))
+        assert result == "ok"
+    assert sent == [f"Bearer {expected_key.decode()}"]
+
+
+@pytest.mark.parametrize("status_code", [400, 500])
+def test_unrouted_voice_http_errors_are_sanitized_in_error_frames(status_code: int) -> None:
+    from pipecat.frames.frames import ErrorFrame, Frame
+
+    from therapy.integrations.pipecat.observability import (
+        _sanitize_provider_errors,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    emitted: list[ErrorFrame] = []
+
+    class DummyService:
+        async def push_error_frame(self, error: ErrorFrame) -> None:
+            emitted.append(error)
+
+        async def push_frame(self, _frame: Frame) -> None:
+            return None
+
+    class UpstreamError(Exception):
+        def __init__(self, message: str, code: int) -> None:
+            super().__init__(message)
+            self.status_code = code
+
+    svc = DummyService()
+    _sanitize_provider_errors(svc, None)
+    exc = UpstreamError("sk-secret-token", status_code)
+    err = ErrorFrame(error="Upstream echoed sk-secret-token", exception=exc)
+    asyncio.run(svc.push_error_frame(err))
+    assert len(emitted) == 1
+    assert emitted[0].error == f"LLM provider returned HTTP {status_code}"
+    assert emitted[0].exception is None
+    assert "sk-secret-token" not in emitted[0].error

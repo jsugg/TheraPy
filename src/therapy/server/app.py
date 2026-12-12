@@ -2172,7 +2172,6 @@ def _text_turn_service(data_dir: Path | None) -> "TextTurnService":
     memory — the deterministic doubles — so a turn runs without loading a real
     embedder or reaching a provider, the same swap ``_research`` makes.
     """
-    from therapy.dialogue.responder import make_text_responder
     from therapy.dialogue.text_turn import TextTurnService
 
     if os.getenv("THERAPY_TEST_MODE") == "1":
@@ -2181,7 +2180,7 @@ def _text_turn_service(data_dir: Path | None) -> "TextTurnService":
             store=agent.store,
             model=agent.model,
             context=agent.context,
-            responder=make_text_responder(),
+            responder=None,
         )
     return TextTurnService(store=_store(), model=_model())
 

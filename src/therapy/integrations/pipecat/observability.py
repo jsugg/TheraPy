@@ -55,12 +55,11 @@ from pipecat.observers.base_observer import BaseObserver, FrameProcessed, FrameP
 from pipecat.processors.aggregators.llm_context import LLMContext, LLMContextMessage
 from pipecat.processors.frame_processor import FrameDirection
 
-from therapy import extensions, llm_defaults
+from therapy import llm_defaults
 from therapy.dialogue.llm_transport import denial_from_response
 from therapy.extensions import InferenceRouteUnavailable, ProviderQuotaOrAuthError
 from therapy.observability import clock
 from therapy.observability.capture import AttemptHandle, capture_service
-from therapy.observability.capture_policy import active_metadata_capture
 from therapy.observability.interactions import (
     InteractionRequest,
     InteractionResponse,
@@ -681,8 +680,6 @@ def _provider_denial(error: ErrorFrame) -> ProviderDenied | None:
 def _sanitize_provider_errors(
     service: object,
     on_provider_denied: Callable[[ProviderDenied], Awaitable[str]] | None,
-    *,
-    route_id: str = "",
 ) -> None:
     emit = getattr(service, "push_error_frame", None)
     push = getattr(service, "push_frame", None)
@@ -696,24 +693,12 @@ def _sanitize_provider_errors(
     async def error_frame(error: ErrorFrame) -> None:
         denial = _provider_denial(error)
         status = getattr(error.exception, "status_code", None)
-        routing_active = any(
-            policy.resolve_llm is not None or policy.report_provider_status is not None
-            for policy in extensions.worker_policies()
+        error.error = (
+            f"LLM provider returned HTTP {status}"
+            if type(status) is int and 400 <= status <= 599
+            else "LLM provider request failed"
         )
-        if (
-            status != 400
-            or _PRIVATE_PROVIDER_REQUEST.get()
-            or denial is not None
-            or bool(route_id)
-            or active_metadata_capture.get() is not None
-            or routing_active
-        ):
-            error.error = (
-                f"LLM provider returned HTTP {status}"
-                if type(status) is int and 400 <= status <= 599
-                else "LLM provider request failed"
-            )
-            error.exception = None
+        error.exception = None
         if denial is not None and on_provider_denied is not None:
             if not handled.get():
                 handled.set(True)
@@ -834,7 +819,7 @@ def build_task_telemetry(
         }.get(provider, llm_defaults.OLLAMA_MODEL),
     )
     _exclude_request_notes_from_provider_telemetry(llm_service)
-    _sanitize_provider_errors(llm_service, on_provider_denied, route_id=route_id)
+    _sanitize_provider_errors(llm_service, on_provider_denied)
     tracing = state().enabled
     return {
         "enable_tracing": tracing,

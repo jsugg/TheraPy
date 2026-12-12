@@ -20,7 +20,7 @@ from therapy.memory.summarizer import entitle, make_summarizer
 from therapy.observability import clock
 from therapy.observability.logging import emit_event
 from therapy.observability.model import WorkloadClass
-from therapy.observability.telemetry import run_in_thread
+from therapy.observability.telemetry import broad_span, run_in_thread
 from therapy.voice import floor, live
 
 logger = logging.getLogger(__name__)
@@ -308,29 +308,33 @@ async def generate_session_artifacts(
     # server that answers one request at a time. They wait for the owner, and
     # give way to them mid-sentence — see `_once_nobody_is_waiting`.
     try:
-        summary_value = (
-            await _once_nobody_is_waiting(lambda: summarize(turns))
-        ).strip() or None
+        with broad_span("voice.finalize", component="voice", operation="summary"):
+            summary_value = (
+                await _once_nobody_is_waiting(lambda: summarize(turns))
+            ).strip() or None
         artifact_outcome("summary", "success")
     except Exception as exc:
         artifact_failed("summary", exc)
     try:
-        distilled = await _once_nobody_is_waiting(
-            lambda: distill(model, turns, session_id)
-        )
+        with broad_span("voice.finalize", component="voice", operation="distill"):
+            distilled = await _once_nobody_is_waiting(
+                lambda: distill(model, turns, session_id)
+            )
         artifact_outcome("distill", "success")
     except SessionLeaseRevokedError:
         artifact_outcome("distill", "lease_revoked")
     except Exception as exc:
         artifact_failed("distill", exc)
     try:
-        recap_result = await _once_nobody_is_waiting(lambda: recap(turns))
+        with broad_span("voice.finalize", component="voice", operation="recap"):
+            recap_result = await _once_nobody_is_waiting(lambda: recap(turns))
         recap_value = recap_result.strip() or None if recap_result else None
         artifact_outcome("recap", "success")
     except Exception as exc:
         artifact_failed("recap", exc)
     try:
-        title_result = await _once_nobody_is_waiting(lambda: title(turns))
+        with broad_span("voice.finalize", component="voice", operation="title"):
+            title_result = await _once_nobody_is_waiting(lambda: title(turns))
         title_value = title_result.strip() or None if title_result else None
         artifact_outcome("title", "success")
     except Exception as exc:

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 from therapy import extensions
 from therapy.accounts.scope import current_account
+from therapy.dialogue import responder as responder_module
 from therapy.dialogue.dispatch import (
     ReplyDispatch,
     admit_provider,
@@ -25,7 +26,7 @@ from therapy.dialogue.language_choice import dominant_language, label_language
 from therapy.dialogue.llm_transport import llm_request_scope
 from therapy.dialogue.policy import request_crisis_country
 from therapy.dialogue.publication import reserve_display
-from therapy.dialogue.responder import Message, TextResponder, make_text_responder
+from therapy.dialogue.responder import Message, TextResponder
 from therapy.extensions import (
     AssistantTurnCommit,
     InferenceRouteUnavailable,
@@ -201,7 +202,11 @@ class TextTurnService:
                     route = await resolve_chat_route(owner) if self.responder is None else None
                     responder = self.responder
                     if responder is None:
-                        responder = make_text_responder() if route is None else make_text_responder(route)
+                        responder = (
+                            responder_module.make_text_responder()
+                            if route is None
+                            else responder_module.make_text_responder(route)
+                        )
                     if effective is not None and route is None:
                         check = getattr(responder, "check_policy", None)
                         if callable(check):
