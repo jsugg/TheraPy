@@ -146,9 +146,15 @@ async def _post_with_metadata(
     if capture is None and route is None:
         raise ProviderNotAdmitted("Provider admission denied")
     if identity.credential_ref is not None:
-        authorized_key = route.api_key if route is not None else _active_admitted_key.get()
+        authorized_key = _active_admitted_key.get()
         sent_key = _extract_sent_key(headers)
-        if not authorized_key or sent_key is None or not hmac.compare_digest(sent_key, authorized_key):
+        if (
+            not authorized_key
+            or sent_key is None
+            or not hmac.compare_digest(sent_key, authorized_key)
+            or identity.credential_matches is None
+            or not identity.credential_matches(sent_key.encode("utf-8"))
+        ):
             raise InferenceRouteUnavailable("credential_unavailable")
     body = {**payload, "model": identity.resolved_model_revision}
     if identity.gateway_pinned:

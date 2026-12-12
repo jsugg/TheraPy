@@ -37,6 +37,8 @@ services:
     volumes:
       - ${THERAPY_FORMAT_GUARD_ENTRYPOINT:-./scripts/data_control_entrypoint.py}:/opt/therapy-format-guard/data_control_entrypoint.py:ro
       - ${THERAPY_FORMAT_GUARD_MODULE:-./src/therapy/control_format.py}:/opt/therapy-format-guard/control_format.py:ro
+      # Host-provisioned provider credential files, mounted read-only.
+      - /run/therapy-secrets:/run/therapy-secrets:ro
       # All personal data (audio archive, timelines, user model) lives here —
       # on user-controlled infrastructure only.
       - therapy-data:/data

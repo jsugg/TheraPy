@@ -25,6 +25,7 @@ from therapy.inference_routing import (
     llm_key,
     report_provider_status,
     require_credential,
+    require_route_current,
     resolve_llm,
 )
 from therapy.llm_compat import post_ollama_completion
@@ -239,7 +240,10 @@ async def _dispatch(
     )
 
     policies = extensions.worker_policies()
-    if any(hook.resolve_llm is not None or hook.background_capture_policy is not None for hook in policies):
+    if any(
+        hook.resolve_llm is not None or hook.background_capture_policy is not None or hook.is_route_current is not None
+        for hook in policies
+    ):
         account_id = await asyncio.to_thread(resolve_background_account_id, account_id)
     route = (
         await asyncio.to_thread(resolve_llm, account_id, "background")
@@ -341,11 +345,11 @@ async def _dispatch(
                 )
         if provider == "anthropic":
             return await _complete_anthropic(
-                system, user, resolved_model, max_tokens, handle, base_url=base_url,
+                system, user, resolved_model, max_tokens, handle, base_url=base_url, account_id=account_id,
             )
         assert base_url is not None  # both non-anthropic branches set it above
         return await _complete_openai_style(
-            system, user, resolved_model, base_url, provider, handle, ollama_options
+            system, user, resolved_model, base_url, provider, handle, ollama_options, account_id=account_id,
         )
     except asyncio.CancelledError:
         # The finalizer gives housekeeping up part-way when the owner starts
@@ -369,6 +373,8 @@ async def _complete_routed(
     )
 
     try:
+        if route is not None and os.environ.get("THERAPY_TEST_MODE") == "1":
+            raise InferenceRouteUnavailable("not_admitted")
         if provider == "anthropic":
             endpoint = anthropic_messages_endpoint(base_url)
             key = route.api_key if route is not None else llm_key("anthropic")
@@ -418,6 +424,7 @@ async def _complete_anthropic(
     handle: AttemptHandle | None,
     *,
     base_url: str | None,
+    account_id: str | None = None,
 ) -> str:
     from anthropic import DEFAULT_TIMEOUT, APIError, APITimeoutError, AsyncAnthropic
 
@@ -453,6 +460,8 @@ async def _complete_anthropic(
             )
             for attempt in range(2):
                 await asyncio.to_thread(require_credential, "llm", ref, "")
+                if account_id is not None:
+                    await asyncio.to_thread(require_route_current, account_id, "background", "")
                 try:
                     raw = await sdk.messages.with_raw_response.create(
                         model=model, max_tokens=max_tokens, system=system,
@@ -540,6 +549,8 @@ async def _complete_openai_style(
     provider: str,
     handle: AttemptHandle | None,
     ollama_options: dict[str, JsonValue],
+    *,
+    account_id: str | None = None,
 ) -> str:
     headers = None
     from therapy.dialogue.llm_transport import denial_from_response
@@ -575,10 +586,15 @@ async def _complete_openai_style(
                 "stream": False,
                 **ollama_options,
             }
-            await asyncio.to_thread(require_credential, "llm", ref, "")
+            async def before_send() -> None:
+                await asyncio.to_thread(require_credential, "llm", ref, "")
+                if account_id is not None:
+                    await asyncio.to_thread(require_route_current, account_id, "background", "")
+
+            await before_send()
             if provider == "ollama":
                 response, retried_without_reasoning_effort = (
-                    await post_ollama_completion(client, url, payload)
+                    await post_ollama_completion(client, url, payload, before_retry=before_send)
                 )
             else:
                 response = await client.post(url, json=payload, headers=headers)

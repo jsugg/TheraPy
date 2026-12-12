@@ -39,7 +39,9 @@ def _resolve[T](resolvers: Iterable[Callable[[], T | None]]) -> T | None:
             route = resolve()
         except InferenceRouteUnavailable as error:
             route = None
-            failure = InferenceRouteUnavailable(error.reason)
+            failure = InferenceRouteUnavailable(
+                error.reason, allow_local_fallback=error.allow_local_fallback,
+            )
         except Exception:
             route = None
             failure = InferenceRouteUnavailable("resolver_error")
@@ -62,9 +64,9 @@ def resolve_llm(account_id: str, purpose: InferencePurpose) -> LLMRoute | None:
         local_base = os.environ.get("OLLAMA_BASE_URL") or llm_defaults.OLLAMA_BASE_URL
         direct_base = llm_defaults.ollama_direct_base_url()
         effective_model = route.model_revision or route.model
-        if (route.model != default_model or effective_model != default_model) and origin(
+        if (route.model != default_model or effective_model != default_model) and ollama_origin(
             route.base_url or direct_base
-        ) in {origin(local_base), origin(direct_base)}:
+        ) in {ollama_origin(local_base), ollama_origin(direct_base)}:
             raise InferenceRouteUnavailable("not_admitted")
     return route
 
@@ -83,9 +85,17 @@ def resolve_stt(account_id: str) -> STTRoute | None:
     )
 
 
+_LOOPBACK_HOSTS = frozenset(("localhost", "127.0.0.1", "::1"))
+
+
 def origin(endpoint: str) -> tuple[str, str, int | None]:
     parts = urlsplit(endpoint)
     return parts.scheme, (parts.hostname or "").rstrip("."), parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+
+
+def ollama_origin(endpoint: str) -> tuple[str, str, int | None]:
+    scheme, host, port = origin(endpoint)
+    return scheme, ("loopback" if host in _LOOPBACK_HOSTS else host), port
 
 
 def require_route_current(account_id: str, slot: RouteSlot, stamp: str) -> None:

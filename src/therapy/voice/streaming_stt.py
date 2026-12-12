@@ -422,17 +422,19 @@ async def _watch(stream: TurnAudioStream) -> None:
         from therapy.speech import scribe
 
         route = None
+        allow_local = True
         try:
             owner = await asyncio.to_thread(voice_account_id, account_id)
             route = await asyncio.to_thread(resolve_stt, owner)
             if route is not None and route.provider == "elevenlabs":
+                allow_local = route.allow_local_fallback
                 stt = scribe.for_route(route)
                 if stt is not None and stt.available:
                     await asyncio.to_thread(scribe.admit_route, owner, "live_stt", route, stt)
                     return
-        except InferenceRouteUnavailable:
-            pass
-        if route is not None and route.provider == "elevenlabs" and not route.allow_local_fallback:
+        except InferenceRouteUnavailable as error:
+            allow_local = error.allow_local_fallback
+        if not allow_local:
             return
     client = inference_client()
 

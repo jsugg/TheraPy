@@ -3108,7 +3108,9 @@ async def _heard_by_scribe(
         owner = await asyncio.to_thread(voice_account_id, owner)
         try:
             route = await asyncio.to_thread(resolve_stt, owner)
-        except InferenceRouteUnavailable:
+        except InferenceRouteUnavailable as error:
+            if not error.allow_local_fallback:
+                raise _TranscriptionUnavailable from None
             return None
     fallback = route is None or route.allow_local_fallback
     try:
@@ -4166,10 +4168,14 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
 
     def __init__(
         self, *, settings: KokoroTTSSettings, persona: str | None = None,
-        account_id: str | None = None, route: TTSRoute | None = None, route_unavailable: bool = False,
+        account_id: str | None = None, route: TTSRoute | None = None,
+        route_unavailable: bool = False, allow_local_fallback: bool | None = None,
     ) -> None:
         self._speech_route = route
         self._speech_account = account_id
+        self._allow_local_fallback = (
+            (not route_unavailable) if allow_local_fallback is None else allow_local_fallback
+        )
         try:
             speech = KokoroProvider() if route_unavailable else provider_for_route(route)
         except InferenceRouteUnavailable:
@@ -4692,7 +4698,10 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 self._context_speeds[context_id] = speed
             speech = self._speech
             route = self._speech_route
-            permit_local = route is None or route.provider == "kokoro" or route.allow_local_fallback
+            permit_local = (
+                self._allow_local_fallback if route is None
+                else (route.provider == "kokoro" or route.allow_local_fallback)
+            )
             if speech is not None and speech.available:
                 spoke = False
                 try:
@@ -4917,7 +4926,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
 
 def _bind_connection_voice(
     settings: KokoroTTSSettings, *, persona: str | None = None,
-    account_id: str | None = None, route: TTSRoute | None = None, route_unavailable: bool = False,
+    account_id: str | None = None, route: TTSRoute | None = None,
+    route_unavailable: bool = False, allow_local_fallback: bool | None = None,
 ) -> _SharedVoiceKokoroTTSService:
     """Bind one connection's voice: the one per-connection voice build (AC-14).
 
@@ -4935,7 +4945,8 @@ def _bind_connection_voice(
     """
     if _uses_inference_service():
         return _SharedVoiceKokoroTTSService(
-            settings=settings, persona=persona, account_id=account_id, route=route, route_unavailable=route_unavailable,
+            settings=settings, persona=persona, account_id=account_id, route=route,
+            route_unavailable=route_unavailable, allow_local_fallback=allow_local_fallback,
         )
     started = time.perf_counter()
     cpu_started = time.thread_time()
@@ -4944,7 +4955,8 @@ def _bind_connection_voice(
     outcome = "error"
     try:
         service = _SharedVoiceKokoroTTSService(
-            settings=settings, persona=persona, account_id=account_id, route=route, route_unavailable=route_unavailable,
+            settings=settings, persona=persona, account_id=account_id, route=route,
+            route_unavailable=route_unavailable, allow_local_fallback=allow_local_fallback,
         )
         outcome = "success"
         return service
@@ -13782,7 +13794,9 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
     CPU while they sit there waiting to be answered. The ceiling is far above
     anything the persona would actually write, so a good reply never meets it.
     """
-    if route is None and os.environ.get("THERAPY_TEST_MODE") == "1":
+    if os.environ.get("THERAPY_TEST_MODE") == "1":
+        if route is not None:
+            raise InferenceRouteUnavailable("not_admitted")
         return DeterministicTestLLM()
     provider = route.provider if route else os.environ.get("THERAPY_LLM", "anthropic")
     model = (route.model_revision or route.model) if route else os.environ.get("THERAPY_LLM_MODEL")
@@ -16520,9 +16534,10 @@ async def run_bot(
                 return _bind_connection_voice(settings, persona=persona)
             try:
                 route = resolve_tts(policy_account_id)
-            except InferenceRouteUnavailable:
+            except InferenceRouteUnavailable as error:
                 return _bind_connection_voice(
-                    settings, persona=persona, account_id=policy_account_id, route_unavailable=True,
+                    settings, persona=persona, account_id=policy_account_id,
+                    route_unavailable=True, allow_local_fallback=error.allow_local_fallback,
                 )
             return _bind_connection_voice(settings, persona=persona, account_id=policy_account_id, route=route)
 
@@ -16583,7 +16598,16 @@ async def run_bot(
             llm = _UnavailableVoiceLLM()
         else:
             llm_args = () if chat_route is None else (chat_route,)
-            llm_kwargs = {} if chat_route is None else {"account_id": policy_account_id}
+            llm_kwargs = (
+                {"account_id": policy_account_id}
+                if chat_route is not None or any(
+                    policy.resolve_llm is not None
+                    or policy.is_route_current is not None
+                    or policy.is_credential_available is not None
+                    for policy in extensions.worker_policies()
+                )
+                else {}
+            )
             llm = make_llm_service(*llm_args, **llm_kwargs)
     except InferenceRouteUnavailable:
         route_unavailable = True

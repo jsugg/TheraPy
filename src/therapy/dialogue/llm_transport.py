@@ -40,6 +40,10 @@ class RequestScope:
 _request_scope: ContextVar[RequestScope | None] = ContextVar("llm_request_scope", default=None)
 
 
+def current_request_scope() -> RequestScope | None:
+    return _request_scope.get()
+
+
 @contextmanager
 def llm_request_scope(
     account_id: str, purpose: InferencePurpose, deadline: float | None = None,

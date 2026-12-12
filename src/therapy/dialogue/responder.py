@@ -22,25 +22,35 @@ from therapy.dialogue.dispatch import (
     active_reply_dispatch,
     admit_provider,
 )
-from therapy.dialogue.llm_transport import denial_from_response, post_completion
+from therapy.dialogue.llm_transport import (
+    current_request_scope,
+    denial_from_response,
+    post_completion,
+)
 from therapy.dialogue.policy import (
     build_system_prompt,
     plain_text_reply_note,
     reply_language_reminder,
 )
 from therapy.dialogue.policy_completion import (
+    ProviderRequestFailed,
     anthropic_messages_endpoint,
     check_completion_policy,
     complete_with_metadata,
     messages_with_metadata,
 )
 from therapy.dialogue.styles import DEFAULT_CONVERSATION_STYLE, ConversationStyle
-from therapy.extensions import InferenceRouteUnavailable, LLMRoute
+from therapy.extensions import (
+    InferenceRouteUnavailable,
+    LLMRoute,
+    ProviderQuotaOrAuthError,
+)
 from therapy.inference_routing import (
     default_credential_ref,
     llm_key,
     report_provider_status,
     require_credential,
+    require_route_current,
 )
 from therapy.knowledge.context import TurnContext
 from therapy.memory.summarizer import LOCAL_REPLY_MAX_TOKENS
@@ -193,9 +203,12 @@ class _AnthropicResponder:
             raise InferenceRouteUnavailable("credential_unavailable")
         ref = default_credential_ref("llm")
         require_credential("llm", ref, "")
-        import httpx
-        from anthropic import APIError, AsyncAnthropic, DefaultAsyncHttpxClient
+        if (scope := current_request_scope()) is not None:
+            require_route_current(scope.account_id, scope.purpose, "")
+        from anthropic import APIStatusError, AsyncAnthropic, DefaultAsyncHttpxClient
 
+        failure: ProviderQuotaOrAuthError | ProviderRequestFailed | None = None
+        message = None
         async with AsyncAnthropic(
             api_key=key,
             base_url=self._endpoint.removesuffix("/v1/messages"),
@@ -209,13 +222,16 @@ class _AnthropicResponder:
                     messages=cast("list[MessageParam]", conversation),
                     max_tokens=max_tokens,
                 )
-            except APIError as exc:
-                response = getattr(exc, "response", None)
-                denial = denial_from_response(response) if isinstance(response, httpx.Response) else None
+            except APIStatusError as exc:
+                denial = denial_from_response(exc.response)
                 if denial is not None:
                     report_provider_status("llm", ref, "", denial)
-                    raise denial from None
-                raise
+                    failure = denial
+                else:
+                    failure = ProviderRequestFailed(exc.status_code)
+        if failure is not None:
+            raise failure
+        assert message is not None
         return "".join(
             block.text for block in message.content if block.type == "text"
         ).strip()
@@ -297,6 +313,10 @@ def make_text_responder(route: LLMRoute | None = None) -> _DeterministicResponde
     turn speak through the same model. Test mode short-circuits to a deterministic
     reply that needs no provider or credentials.
     """
+    if os.environ.get("THERAPY_TEST_MODE") == "1":
+        if route is not None:
+            raise InferenceRouteUnavailable("not_admitted")
+        return _DeterministicResponder()
     if route is not None:
         if route.provider == "anthropic":
             return _AnthropicResponder(route.model, route)
@@ -315,8 +335,6 @@ def make_text_responder(route: LLMRoute | None = None) -> _DeterministicResponde
             ),
             max_tokens=route.max_tokens, route=route,
         )
-    if os.environ.get("THERAPY_TEST_MODE") == "1":
-        return _DeterministicResponder()
     provider = os.environ.get("THERAPY_LLM", "anthropic")
     model = os.environ.get("THERAPY_LLM_MODEL")
     if provider == "anthropic":

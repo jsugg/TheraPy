@@ -892,3 +892,195 @@ def test_for_route_preserves_scribe_network_circuit_breaker_without_generation(
     assert second is first
     assert second is not None
     assert not second.available
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai_compatible"])
+@pytest.mark.parametrize("slot", ["chat", "background"])
+def test_inherited_llm_handoffs_invoke_is_route_current(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, provider: str, slot: str,
+) -> None:
+    from therapy.extensions import WorkerPolicy
+    from therapy.memory.summarizer import complete
+
+    checkpoints: list[tuple[str, str]] = []
+
+    def current(_owner: str, purpose: str, stamp: str) -> bool:
+        checkpoints.append((purpose, stamp))
+        return True
+
+    async def transport(_self: httpx.AsyncHTTPTransport, _request: httpx.Request) -> httpx.Response:
+        if provider == "anthropic":
+            payload: dict[str, object] = {
+                "id": "msg_test", "type": "message", "role": "assistant", "model": "fixture",
+                "content": [{"type": "text", "text": "OK"}], "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            }
+        else:
+            payload = {"choices": [{"message": {"content": "OK"}}]}
+        return httpx.Response(200, json=payload)
+
+    def resolve_none(_acct: str, _purpose: str) -> None:
+        return None
+
+    monkeypatch.setenv("THERAPY_LLM", provider)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
+    monkeypatch.delenv("THERAPY_LLM_API_KEY_FILE", raising=False)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport)
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        resolve_llm=resolve_none, is_route_current=current,
+    ),))
+    if slot == "background":
+        assert asyncio.run(complete("Summarize.", "Synthetic.", account_id="review")) == "OK"
+    else:
+        assert asyncio.run(_service(data_dir).turn("Synthetic.", "en")).reply == "OK"
+    assert checkpoints == [(slot, "")]
+
+
+@pytest.mark.parametrize("status", [402, 503])
+def test_ordinary_anthropic_http_errors_drop_upstream_sdk_context(
+    monkeypatch: pytest.MonkeyPatch, status: int,
+) -> None:
+    from therapy.dialogue.policy_completion import ProviderRequestFailed
+    from therapy.dialogue.responder import make_text_responder
+    from therapy.extensions import ProviderQuotaOrAuthError
+
+    async def response(_self: httpx.AsyncHTTPTransport, _request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"error": {"message": "Upstream maintenance", "type": "api_error"}})
+
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+    monkeypatch.delenv("THERAPY_LLM_API_KEY_FILE", raising=False)
+    monkeypatch.setenv("THERAPY_LLM", "anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", response)
+    expected_type = ProviderQuotaOrAuthError if status == 402 else ProviderRequestFailed
+    with pytest.raises(expected_type) as error:
+        asyncio.run(make_text_responder().complete_messages([{"role": "user", "content": "Synthetic."}]))
+    assert type(error.value) is expected_type
+    assert error.value.__context__ is None
+
+
+def test_explicit_route_refuses_network_in_test_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+    from unittest.mock import patch
+
+    from therapy.dialogue.responder import make_text_responder
+    from therapy.extensions import InferenceRouteUnavailable, LLMRoute
+    from therapy.integrations.pipecat import pipeline
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    route = LLMRoute("openai_compatible", "fixture", base_url="https://testonly.invalid/v1", api_key="fixture")
+    with patch.object(socket, "getaddrinfo", side_effect=OSError("offline")) as dns:
+        with pytest.raises(InferenceRouteUnavailable, match="not_admitted"):
+            make_text_responder(route)
+        with pytest.raises(InferenceRouteUnavailable, match="not_admitted"):
+            pipeline.make_llm_service(route)
+        assert dns.call_count == 0
+
+
+def test_same_host_ollama_guard_treats_loopback_aliases_as_one_origin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.extensions import InferenceRouteUnavailable, LLMRoute, WorkerPolicy
+    from therapy.inference_routing import resolve_llm
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+    monkeypatch.delenv("THERAPY_OLLAMA_REMOTE_BASE_URL", raising=False)
+    monkeypatch.setenv("THERAPY_LLM_MODEL", "loaded")
+    candidate = LLMRoute(
+        "ollama", "loaded", model_revision="different", base_url="http://127.0.0.1:11434/v1",
+        retention_policy="local_only", allow_opaque_failover=False,
+    )
+
+    def resolve_candidate(_acct: str, _purpose: str) -> LLMRoute:
+        return candidate
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(resolve_llm=resolve_candidate),))
+    with pytest.raises(InferenceRouteUnavailable, match="not_admitted"):
+        resolve_llm("example", "chat")
+
+
+def test_policy_completion_rejects_mismatched_request_route_after_admission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.dialogue.dispatch import ReplyDispatch, reply_dispatch_scope
+    from therapy.dialogue.policy_completion import (
+        check_completion_policy,
+        complete_with_metadata,
+    )
+    from therapy.extensions import (
+        CapturePolicy,
+        InferenceRouteUnavailable,
+        LLMRoute,
+        ProviderIdentity,
+        ReplyPolicyContext,
+        ReplyPolicyOverride,
+        WorkerPolicy,
+    )
+
+    endpoint = "https://chat.example.test/v1/chat/completions"
+    route_a = LLMRoute(
+        "openai_compatible", "fixture", api_key="admitted-key-a", credential_ref="ref-a",
+        credential_generation="gen-a", base_url="https://chat.example.test/v1",
+        retention_policy="zero_retention", route_id="r-a", route_revision="1", route_stamp="r-a:1:gen-a:1",
+    )
+    route_b = LLMRoute(
+        "openai_compatible", "fixture", api_key="swapped-key-b", credential_ref="ref-a",
+        credential_generation="gen-a", base_url="https://chat.example.test/v1",
+        retention_policy="zero_retention", route_id="r-a", route_revision="1", route_stamp="r-a:1:gen-a:1",
+    )
+
+    def admit(_ctx: ReplyPolicyContext, identity: ProviderIdentity) -> bool:
+        return identity.credential_matches is not None and identity.credential_matches(b"admitted-key-a")
+
+    dispatch = ReplyDispatch(
+        ReplyPolicyContext("acct-1", "sess-1", "en", None, "standard", False),
+        ReplyPolicyOverride(capture_policy=CapturePolicy(True, "private", "1")),
+        (WorkerPolicy(admit_provider=admit),),
+    )
+    with reply_dispatch_scope(dispatch):
+        check_completion_policy(endpoint, route_a)
+        with pytest.raises(InferenceRouteUnavailable, match="credential_unavailable"):
+            asyncio.run(complete_with_metadata(
+                endpoint, {"messages": []}, headers={"Authorization": "Bearer swapped-key-b"}, route=route_b,
+            ))
+
+
+def test_strict_speech_unavailable_does_not_fall_back_to_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pipecat.services.kokoro.tts import KokoroTTSSettings
+    from pipecat.transcriptions.language import Language
+
+    from tests.suites.unit.test_tts_providers import (
+        _AnsweringSynthesis,  # pyright: ignore[reportPrivateUsage]
+        _audio,  # pyright: ignore[reportPrivateUsage]
+        _delegated_voice,  # pyright: ignore[reportPrivateUsage]
+        _speak,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.extensions import InferenceRouteUnavailable, WorkerPolicy
+    from therapy.integrations.pipecat import pipeline
+    from therapy.voice.fence import own_session
+
+    def strict_stt(_account: str) -> None:
+        raise InferenceRouteUnavailable("credential_unavailable", allow_local_fallback=False)
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(resolve_stt=strict_stt),))
+
+    async def run_stt() -> None:
+        own_session("review-session", account_id="review-owner")
+        with pytest.raises(pipeline._TranscriptionUnavailable):  # pyright: ignore[reportPrivateUsage]
+            await pipeline._heard_by_scribe(b"\x01\x10" * 1600, "en", 0.5, turn_id=None)  # pyright: ignore[reportPrivateUsage]
+
+    asyncio.run(run_stt())
+
+    synthesis = _AnsweringSynthesis()
+    _delegated_voice(monkeypatch, synthesis)
+    voice = pipeline._bind_connection_voice(  # pyright: ignore[reportPrivateUsage]
+        KokoroTTSSettings(voice="af_heart", language=Language.EN),
+        account_id="review-owner", route_unavailable=True,
+    )
+    voice._sample_rate = 16000  # pyright: ignore[reportPrivateUsage]
+    frames, = _speak(voice, "Hello there.")
+    assert (len(synthesis.requests), len(_audio(frames))) == (0, 0)
