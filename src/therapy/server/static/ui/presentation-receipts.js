@@ -74,14 +74,24 @@
 
   function textIsShown(node) {
     if (document.querySelector("dialog[open]") || node.closest("[hidden],[inert]")) return false;
-    const copy = node.dataset.audioUrl ? node.querySelector("details.voice-transcript[open]") : node;
-    if (!copy || getComputedStyle(copy).visibility !== "visible") return false;
-    const bounds = copy.getBoundingClientRect();
-    const transcript = node.closest("#chat")?.getBoundingClientRect();
-    const top = Math.max(0, transcript?.top ?? 0);
-    const bottom = Math.min(innerHeight, transcript?.bottom ?? innerHeight);
-    return bounds.width > 0 && bounds.height > 0 && bounds.top < bottom
-      && bounds.bottom > top && bounds.bottom <= bottom;
+    const copy = node.dataset.audioUrl ? node.querySelector("details.voice-transcript[open] > p") : node;
+    const chat = node.closest("#chat");
+    if (!copy || !chat || getComputedStyle(copy).visibility !== "visible") return false;
+    const text = Array.from(copy.childNodes).find(
+      (child) => child.nodeType === Node.TEXT_NODE && child.textContent.trim(),
+    );
+    if (!text) return false;
+
+    const words = text.textContent.trimEnd();
+    const lastBreak = Array.from(words.matchAll(/[.!?][ \t]+|\n+/g)).at(-1);
+    const range = document.createRange();
+    range.setStart(text, lastBreak ? lastBreak.index + lastBreak[0].length : words.search(/\S/));
+    range.setEnd(text, words.length);
+    const lines = Array.from(range.getClientRects()).filter((line) => line.width > 0 && line.height > 0);
+    const bounds = chat.getBoundingClientRect();
+    return lines.length > 0 && lines.every((line) =>
+      line.top >= Math.max(0, bounds.top) && line.bottom <= Math.min(innerHeight, bounds.bottom)
+      && line.left >= Math.max(0, bounds.left) && line.right <= Math.min(innerWidth, bounds.right));
   }
 
   function checkText(node) {

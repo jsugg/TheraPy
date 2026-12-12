@@ -3480,7 +3480,11 @@ class _WiredVoice:
 
     async def speak(self, text: str) -> None:
         """Have the voice speak `text` as the wired reply turn's execution."""
-        from pipecat.frames.frames import TTSSpeakFrame
+        from pipecat.frames.frames import (
+            LLMFullResponseEndFrame,
+            LLMFullResponseStartFrame,
+            LLMTextFrame,
+        )
 
         from therapy.integrations.pipecat import pipeline
 
@@ -3491,7 +3495,9 @@ class _WiredVoice:
                     claim_token=None,
                     execution_id=_WIRED_EXECUTION,
                 ),
-                TTSSpeakFrame(text),
+                LLMFullResponseStartFrame(),
+                LLMTextFrame(text),
+                LLMFullResponseEndFrame(),
             ]
         )
 

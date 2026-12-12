@@ -2222,7 +2222,7 @@ def test_a_reply_that_was_not_stored_is_not_handed_on_as_an_answer(
         handed: list[bool] = []
         relay = BotTextRelay(
             get_language=lambda: "en",
-            recorder=lambda text, _recovery, _answers, _covered: stored,
+            recorder=lambda text, _recovery, _answers, _covered, _safety: stored,
             answer_handed_on=lambda: handed.append(True),
         )
         _capture(monkeypatch, relay)
@@ -2245,7 +2245,7 @@ def test_unarchived_owner_scoped_reply_is_delivered_live(
 
     relay = BotTextRelay(
         get_language=lambda: "en",
-        recorder=lambda _text, _recovery, _answers, _covered: pipeline._ParkedReply(  # pyright: ignore[reportPrivateUsage]
+        recorder=lambda _text, _recovery, _answers, _covered, _safety: pipeline._ParkedReply(  # pyright: ignore[reportPrivateUsage]
             expects_audio=True
         ),
         pc_id="owner-connection",
@@ -2550,7 +2550,8 @@ def test_claim_fenced_reply_publishes_nothing_before_persistence(
     """A stale model result cannot speak or publish before its claim is checked."""
 
     def reject_stale(
-        _text: str, _recovery: VoiceReplyRecovery | None, _generation: int | None, _covered: tuple[int, ...]
+        _text: str, _recovery: VoiceReplyRecovery | None, _generation: int | None,
+        _covered: tuple[int, ...], _safety: bool,
     ) -> PersistedVoiceTurn | None:
         raise RuntimeError("stale durable reply claim")
 
@@ -4102,7 +4103,7 @@ def test_bottextrelay_accumulates_and_ships_full_reply(
     relay = BotTextRelay(
         get_language=lambda: "es",
         get_modality=lambda: "voice",
-        recorder=lambda text, _recovery, _answers, _covered: recorded.append(text),
+        recorder=lambda text, _recovery, _answers, _covered, _safety: recorded.append(text),
     )
     pushed = _capture(monkeypatch, relay)
     asyncio.run(relay.process_frame(LLMTextFrame(text="Hola "), DOWN))
@@ -4137,7 +4138,8 @@ def test_bottextrelay_carries_canonical_recovery_identity_to_persistence(
     recorded: list[tuple[str, VoiceReplyRecovery | None]] = []
 
     def record(
-        text: str, identity: VoiceReplyRecovery | None, _generation: int | None, _covered: tuple[int, ...]
+        text: str, identity: VoiceReplyRecovery | None, _generation: int | None,
+        _covered: tuple[int, ...], _safety: bool,
     ) -> PersistedVoiceTurn:
         recorded.append((text, identity))
         return PersistedVoiceTurn(
@@ -4267,7 +4269,7 @@ def test_bottextrelay_speaking_early_still_delivers_the_whole_reply(
     relay = BotTextRelay(
         get_language=lambda: "en",
         get_modality=lambda: "voice",
-        recorder=lambda text, _recovery, _answers, _covered: recorded.append(text),
+        recorder=lambda text, _recovery, _answers, _covered, _safety: recorded.append(text),
     )
     pushed = _capture(monkeypatch, relay)
 
@@ -4344,7 +4346,7 @@ def test_bottextrelay_still_answers_when_the_model_produced_nothing(
     recorded: list[str] = []
     relay = BotTextRelay(
         get_language=lambda: "es",
-        recorder=lambda text, _recovery, _answers, _covered: recorded.append(text),
+        recorder=lambda text, _recovery, _answers, _covered, _safety: recorded.append(text),
     )
     pushed = _capture(monkeypatch, relay)
     asyncio.run(relay.process_frame(LLMFullResponseEndFrame(), DOWN))

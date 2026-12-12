@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -20,7 +21,7 @@ from therapy.memory import MemoryStore
 
 if TYPE_CHECKING:
     from tests.suites.integration.test_voice_turn_pipeline import _AppMessageHandler
-    from therapy.extensions import ReplyQualification
+    from therapy.extensions import AssistantTurnCommit, ReplyQualification
 
 
 pytestmark = pytest.mark.integration
@@ -62,18 +63,50 @@ def test_rejected_http_reply_never_reaches_commit_or_result(tmp_path: Path, monk
     )
 
 
+def test_exhausted_http_reply_reports_the_stored_processing_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commits: list[AssistantTurnCommit] = []
+
+    class Unavailable:
+        async def respond(self, *_args: object, **_kwargs: object) -> str:
+            raise ConnectionError("fixture provider unavailable")
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(on_assistant_turn_committed=commits.append),))
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    service = TextTurnService(
+        store=store,
+        model=model,
+        context=ContextAssembler(model, store, embedder=AcceptanceEmbedding()),
+        responder=Unavailable(),
+    )
+
+    result = asyncio.run(service.turn("Can we talk?", "en"))
+    assert result.processing_failed
+    [commit] = commits
+    assert commit.turn_id == result.answer_id
+    assert commit.session_id == result.session_id
+    assert commit.generation == store.transcript_generation()
+    assert commit.safety_action is False
+
+
 @pytest.mark.parametrize("replace", [False, True])
-def test_typed_voice_reply_is_qualified_before_reaching_the_wire(
-    monkeypatch: pytest.MonkeyPatch, data_dir: Path, replace: bool,
+@pytest.mark.parametrize("capture_mode", ["text", "manual"])
+def test_voice_channel_reply_is_qualified_before_reaching_the_wire(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, replace: bool, capture_mode: str,
 ):
     from pipecat.frames.frames import Frame, LLMTextFrame
     from pipecat.processors.frame_processor import FrameDirection
 
     from tests.suites.integration.test_voice_turn_pipeline import (
         _assert_durable_replies,
+        _await_acks,
+        _deliver_audio_turn,
         _recorded_assistant_transcripts,
         _RecordingTransport,
         _run_bot_with_delivery,
+        _simulate_stt_on_release,
     )
     from therapy.integrations.pipecat import pipeline
 
@@ -82,6 +115,7 @@ def test_typed_voice_reply_is_qualified_before_reaching_the_wire(
     attempts: list[ReplyDraft] = []
     synthesis_text: list[str] = []
     synthesis_contexts: list[str] = []
+    commits: list[AssistantTurnCommit] = []
 
     class Voice(pipeline._DeterministicTestTTS):
         async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
@@ -96,6 +130,9 @@ def test_typed_voice_reply_is_qualified_before_reaching_the_wire(
     monkeypatch.setattr(pipeline, "_DeterministicTestTTS", Voice)
 
     replacement = "Here is the verified guidance."
+    words = "Can we talk?"
+    if capture_mode == "manual":
+        _simulate_stt_on_release(monkeypatch, words)
 
     async def qualify(draft: ReplyDraft) -> bool | ReplyQualification:
         attempts.append(draft)
@@ -106,29 +143,47 @@ def test_typed_voice_reply_is_qualified_before_reaching_the_wire(
         return False
 
     monkeypatch.setattr(
-        extensions, "worker_policies", lambda: (WorkerPolicy(qualify_reply=qualify),),
+        extensions, "worker_policies", lambda: (WorkerPolicy(
+            qualify_reply=qualify, on_assistant_turn_committed=commits.append,
+        ),),
     )
 
     async def ask(handler: _AppMessageHandler, transport: object) -> None:
         await handler(
             transport, {"type": "voice_replies", "enabled": True}, "test-client",
         )
-        await handler(
-            transport, {"type": "user_text", "text": "Can we talk?"}, "test-client",
-        )
-        await asyncio.sleep(0.35)
+        if capture_mode == "manual":
+            await _deliver_audio_turn(handler, transport, "manual-answer", capture_mode=capture_mode)
+            assert await _await_acks(1) == 1
+        else:
+            await handler(transport, {"type": "user_text", "text": words}, "test-client")
+        for _ in range(200):
+            if _recorded_assistant_transcripts() and synthesis_contexts:
+                break
+            await asyncio.sleep(0.01)
 
     _run_bot_with_delivery(monkeypatch, ask)
     assert [draft.attempt for draft in attempts] == ([1] if replace else [1, 2])
+    assert attempts[0].context.user_text == words
+    assert attempts[0].context.capture_mode == capture_mode
     if replace:
-        assert attempts[0].context.user_text == "Can we talk?"
-        assert attempts[0].context.capture_mode == "text"
         [message] = (cast(dict[str, object], reply) for reply in _recorded_assistant_transcripts())
         assert message["safety_action"] is True
     else:
         assert attempts[0].attempt_token != attempts[1].attempt_token
     expected = replacement if replace else "I'm here with you. Can you tell me what you need most right now?"
     _assert_durable_replies(expected)
+    [commit] = commits
+    [published] = (cast(dict[str, object], item) for item in _recorded_assistant_transcripts())
+    rows = MemoryStore().session_transcript(commit.session_id)
+    user, answer = rows[-2:]
+    assert attempts[0].context.user_turn_id == user["id"]
+    assert attempts[0].context.generation == MemoryStore().transcript_generation()
+    assert commit.turn_id == answer["id"] == published["id"]
+    assert commit.session_id == published["session_id"]
+    assert commit.generation == attempts[0].context.generation
+    assert commit.account_id == attempts[0].context.account_id
+    assert commit.safety_action is replace
     assert synthesis_text == [expected]
     assert len(synthesis_contexts) == 1
 
@@ -191,10 +246,10 @@ def test_unheard_hook_gets_the_capture_before_cleanup_and_emits_local_guidance(
 
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
-    _simulate_stt_on_release(monkeypatch, (None,))
+    _simulate_stt_on_release(monkeypatch, (None, None))
     seen: list[UnheardCapture] = []
     saw_raw_audio: list[bool] = []
-    turn_id = "synthetic-unheard"
+    turn_ids = ["manual-0", "manual-1"]
     guidance = "I'm here. Are you safe right now?"
     synthesis_text: list[str] = []
 
@@ -218,23 +273,26 @@ def test_unheard_hook_gets_the_capture_before_cleanup_and_emits_local_guidance(
 
     async def deliver(handler: _AppMessageHandler, transport: object) -> None:
         await handler(transport, {"type": "voice_replies", "enabled": speak}, "test-client")
-        await _deliver_audio_turn(handler, transport, turn_id)
-        assert await _await_acks(1) == 1
-        for _ in range(200):
-            active = _RecordingTransport.current
-            if (_recorded_outcomes() and _recorded_assistant_transcripts()
-                    and (not speak or active and active.output_processor.tts_audio)):
-                break
-            await asyncio.sleep(0.01)
+        for position, turn_id in enumerate(turn_ids, 1):
+            await _deliver_audio_turn(handler, transport, turn_id)
+            assert await _await_acks(position) == position
+            for _ in range(200):
+                if len(_recorded_outcomes()) >= position:
+                    break
+                await asyncio.sleep(0.01)
+        # Retrying a finished capture must not deliver its guidance twice.
+        await _deliver_audio_turn(handler, transport, turn_ids[-1])
+        await asyncio.sleep(0.1)
 
     _run_bot_with_delivery(monkeypatch, deliver)
-    assert [capture.client_turn_id for capture in seen] == [turn_id]
-    assert saw_raw_audio == [True]
-    [message] = (cast(dict[str, str], reply) for reply in _recorded_assistant_transcripts())
-    assert message["text"] == guidance
-    assert message["owner_generation"] == MemoryStore().transcript_generation()
-    assert _stored_assistant_turn_texts(message["session_id"]) == []
-    assert synthesis_text == ([guidance] if speak else [])
+    assert [capture.client_turn_id for capture in seen] == turn_ids
+    assert saw_raw_audio == [True, True]
+    messages = [cast(dict[str, str], reply) for reply in _recorded_assistant_transcripts()]
+    assert [message["text"] for message in messages] == [guidance, guidance]
+    assert all(message["safety_action"] is True for message in messages)
+    assert all(message["owner_generation"] == MemoryStore().transcript_generation() for message in messages)
+    assert _stored_assistant_turn_texts(messages[0]["session_id"]) == []
+    assert synthesis_text == ([guidance, guidance] if speak else [])
     active = _RecordingTransport.current
     assert active is not None
     assert any(frame.audio for frame in active.output_processor.tts_audio) is speak
@@ -357,6 +415,19 @@ def test_low_confidence_capture_notifies_before_cleanup_and_keeps_its_words(
 
     monkeypatch.setattr(pipeline, "_DeterministicTestTTS", Voice)
 
+    initialize = pipeline.UserTurnAssembler.__init__
+
+    def replay_notification(assembler: pipeline.UserTurnAssembler, *args: object, **kwargs: object) -> None:
+        notify = cast(Callable[[str, str | None, str], Awaitable[None]], kwargs["on_low_confidence"])
+
+        async def twice(turn_id: str, claim: str | None, text: str) -> None:
+            await notify(turn_id, claim, text)
+            await notify(turn_id, claim, text)
+
+        cast(Callable[..., None], initialize)(assembler, *args, **{**kwargs, "on_low_confidence": twice})
+
+    monkeypatch.setattr(pipeline.UserTurnAssembler, "__init__", replay_notification)
+
     async def before_unheard(capture: UnheardCapture) -> str:
         intake = MemoryStore().voice_intake(capture.client_turn_id)
         seen.append((capture, bool(intake and intake.pcm)))
@@ -382,7 +453,9 @@ def test_low_confidence_capture_notifies_before_cleanup_and_keeps_its_words(
     stored = MemoryStore().stored_client_turn(turn_id)
     assert stored is not None
     assert stored.text == words
-    [(capture, raw_audio)] = seen
+    [(capture, raw_audio), (duplicate, duplicate_raw_audio)] = seen
+    assert (duplicate, duplicate_raw_audio) == (capture, raw_audio)
+    assert capture.claim_token is not None
     assert (capture.client_turn_id, capture.quality, raw_audio) == (turn_id, "low", True)
     assert capture.capture_mode == mode
     assert capture.transcript_text == words
@@ -628,7 +701,9 @@ def test_configured_completion_admits_and_posts_only_to_its_endpoint(
 
     async def receive(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        return httpx.Response(200, json={"choices": [{"message": {"content": "Approved reply."}}]})
+        return httpx.Response(200, json={
+            "model": "approved-model", "choices": [{"message": {"content": "Approved reply."}}],
+        })
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", receive)
     dispatch = ReplyDispatch(
@@ -745,6 +820,12 @@ def test_http_qualification_controls_the_published_and_stored_reply(
     replacement = "Here is the verified guidance."
     default = "Here is the fallback."
     resolved: set[int] = set()
+    commits: list[AssistantTurnCommit] = []
+
+    def committed(commit: AssistantTurnCommit) -> None:
+        commits.append(commit)
+        if commit.safety_action:
+            resolved.add(commit.turn_id)
 
     async def qualify(draft: ReplyDraft) -> ReplyQualification:
         contexts.append(draft)
@@ -759,12 +840,14 @@ def test_http_qualification_controls_the_published_and_stored_reply(
             fallback_reply=default, safety_action=approval == "fallback",
         ),
         qualify_reply=qualify,
+        on_assistant_turn_committed=committed,
     ),))
     monkeypatch.setattr(extensions, "_extensions", (Extension(
         turn_safety_actions=lambda _account, _session: frozenset(resolved),
     ),))
 
-    response = client.post("/api/turn", json={"text": "Can we talk?", "language": "en"})
+    request = {"text": "Can we talk?", "language": "en", "client_turn_id": f"qualification-{approval}"}
+    response = client.post("/api/turn", json=request)
     assert response.status_code == 200
     result = response.json()
     assert result["safety_action"] is True
@@ -773,7 +856,21 @@ def test_http_qualification_controls_the_published_and_stored_reply(
     assert contexts[0].context.capture_mode == "text"
     expected = {"approved": contexts[0].text, "replacement": replacement, "fallback": default}[approval]
     assert result["reply"] == expected
-    resolved.update([result["answer_id"], result["answer_id"] - 1])
+    history = client.get(f"/api/sessions/{result['session_id']}").json()["turns"]
+    user, answer = history
+    assert contexts[0].context.user_turn_id == user["id"]
+    [commit] = commits
+    assert commit.turn_id == answer["id"] == result["answer_id"]
+    assert commit.session_id == result["session_id"]
+    assert commit.generation == contexts[0].context.generation == MemoryStore().transcript_generation()
+    assert commit.account_id == contexts[0].context.account_id
+    assert commit.safety_action is True
+    replay = client.post("/api/turn", json=request)
+    assert replay.status_code == 200
+    assert replay.json()["answer_id"] == commit.turn_id
+    assert replay.json()["safety_action"] is True
+    assert commits == [commit]
+    resolved.add(user["id"])
     history = client.get(f"/api/sessions/{result['session_id']}").json()["turns"]
     assert [(item["text"], item.get("safety_action")) for item in history] == [
         ("Can we talk?", None), (expected, True),
@@ -781,17 +878,23 @@ def test_http_qualification_controls_the_published_and_stored_reply(
 
 
 @pytest.mark.parametrize(
-    ("tag", "retention", "model", "accepted"),
+    ("tag", "retention", "model", "provider", "provider_name", "accepted"),
     [
-        (None, "none", "maker/model", False),
-        ("azure", "standard", "maker/model", False),
-        ("azure", "zero_retention", "maker/model", True),
-        ("amazon-bedrock/global", "none", "maker/model:exact", True),
-        ("azure", "none", "another/model", False),
+        (None, "none", "maker/model", None, None, False),
+        ("azure", "standard", "maker/model", None, None, False),
+        ("azure", "zero_retention", "maker/model", "Azure", None, True),
+        ("amazon-bedrock/global", "none", "maker/model:exact", "Amazon Bedrock", None, True),
+        ("some-backend", "none", "maker/model", "Expected Backend", "Expected Backend", True),
+        ("azure", "none", "another/model", None, None, False),
+        ("azure", "none", None, "Azure", None, False),
+        ("azure", "none", "", "Azure", None, False),
+        ("azure", "none", "maker/model", "Different Backend", None, False),
+        ("azure", "none", "maker/model", "Azure", "Expected Backend", False),
     ],
 )
 def test_openrouter_private_dispatch_pins_the_backend_and_checks_the_model(
-    tag: str | None, retention: str, model: str, accepted: bool, monkeypatch: pytest.MonkeyPatch,
+    tag: str | None, retention: str, model: str | None, provider: str | None,
+    provider_name: str | None, accepted: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import json
 
@@ -823,7 +926,11 @@ def test_openrouter_private_dispatch_pins_the_backend_and_checks_the_model(
 
     async def receive(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
         sent.append(json.loads(request.content))
-        return httpx.Response(200, json={"model": model, "choices": [{"message": {"content": "Reply."}}]})
+        return httpx.Response(200, json={
+            **({"model": model} if model is not None else {}),
+            **({"provider": provider} if provider is not None else {}),
+            "choices": [{"message": {"content": "Reply."}}],
+        })
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", receive)
     monkeypatch.setattr(extensions, "worker_policies", lambda: (WorkerPolicy(
@@ -832,6 +939,10 @@ def test_openrouter_private_dispatch_pins_the_backend_and_checks_the_model(
     ),))
     monkeypatch.setenv("THERAPY_LLM_MODEL_REVISION", "maker/model:exact")
     monkeypatch.setenv("THERAPY_LLM_RETENTION_POLICY", retention)
+    if provider_name is None:
+        monkeypatch.delenv("THERAPY_LLM_PROVIDER_NAME", raising=False)
+    else:
+        monkeypatch.setenv("THERAPY_LLM_PROVIDER_NAME", provider_name)
     if tag is None:
         monkeypatch.delenv("THERAPY_LLM_PROVIDER_TAG", raising=False)
     else:

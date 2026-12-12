@@ -23,11 +23,16 @@ from therapy.dialogue.language_choice import dominant_language, label_language
 from therapy.dialogue.policy import request_crisis_country
 from therapy.dialogue.publication import reserve_display
 from therapy.dialogue.responder import Message, TextResponder, make_text_responder
-from therapy.extensions import ReplyPolicyContext, safety_action_turns
+from therapy.extensions import (
+    AssistantTurnCommit,
+    ReplyPolicyContext,
+    safety_action_turns,
+)
 from therapy.inference.client import warm_timeout_s
 from therapy.knowledge.context import ContextAssembler
 from therapy.knowledge.embeddings import recall_priority
 from therapy.knowledge.user_model import UserModel
+from therapy.lifecycle import wake_assistant_commit
 from therapy.memory import MemoryStore
 from therapy.memory.store import (
     CONNECT_TIMEOUT_S,
@@ -160,6 +165,8 @@ class TextTurnService:
     ) -> tuple[VoiceReplyWriteResult, bool]:
         dispatched = False
         safety_action = False
+        account = current_account.get()
+        owner = account.account_id if account else DEFAULT_ACCOUNT_ID
         try:
             try:
                 async with asyncio.timeout_at(deadline):
@@ -170,14 +177,14 @@ class TextTurnService:
                             require_stored_session=True,
                         )
                 persona = self.store.session_persona(session_id)
-                account = current_account.get()
 
                 def resolve() -> ReplyDispatch | None:
                     style, explicitly_set = self.store.get_conversation_style_state()
                     return resolve_reply_dispatch(ReplyPolicyContext(
-                        account_id=account.account_id if account else DEFAULT_ACCOUNT_ID,
+                        account_id=owner,
                         session_id=session_id, locale=language, country=request_crisis_country.get(),
                         style=style, style_user_set=explicitly_set, user_text=text,
+                        user_turn_id=turn_id, generation=generation,
                     ))
 
                 dispatch = resolve()
@@ -219,14 +226,18 @@ class TextTurnService:
                     session_id, turn_id, "text", language, reply,
                     reconnect_token=attempt, expected_generation=generation,
                 )
+            if answer.inserted and answer.verdict == "won":
+                wake_assistant_commit(AssistantTurnCommit(owner, generation, session_id, answer.turn_id, safety_action))
             return answer, safety_action and answer.verdict == "won"
         finally:
             # A successful commit consumes the token. A losing or interrupted
             # attempt can release only its own reservation.
             with track_display_delivery():
-                self.store.release_reconnect_answer(
+                failure = self.store.release_reconnect_answer(
                     session_id, turn_id, attempt, language=language, never_dispatched=not dispatched,
                 )
+            if failure is not None:
+                wake_assistant_commit(AssistantTurnCommit(owner, generation, session_id, failure[0]))
 
     def _history(self, session_id: str, *, before_turn_id: int) -> list[Message]:
         return [

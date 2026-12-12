@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable
 from functools import lru_cache
 from urllib.parse import urlsplit
@@ -59,9 +60,14 @@ def check_completion_policy(endpoint: str | None) -> None:
         identity = ProviderIdentity(
             endpoint, os.getenv("THERAPY_LLM_MODEL_REVISION"), retention,
             pinned_backend=tag if pinned else None, gateway_pinned=pinned,
+            pinned_provider_name=(os.getenv("THERAPY_LLM_PROVIDER_NAME", "").strip() or None) if pinned else None,
         )
     admit_provider(dispatch, identity, metadata_only_supported=identity is not None)
     active_admitted_provider.set(identity)
+
+
+def _provider_slug(value: str) -> str:
+    return re.sub(r"[\s_-]+", "-", value.strip().casefold())
 
 
 async def _post_with_metadata(
@@ -100,8 +106,21 @@ async def _post_with_metadata(
                 if identity.gateway_pinned:
                     result = response.json()
                     revision = identity.resolved_model_revision
-                    if "model" in result and result["model"] not in (revision, revision.split(":", 1)[0]):
-                        raise ProviderNotAdmitted("Routing gateway returned a different model")
+                    model = result.get("model")
+                    if not isinstance(model, str) or not model or model not in (revision, revision.split(":", 1)[0]):
+                        raise ProviderNotAdmitted("Routing gateway did not confirm the model")
+                    if "provider" in result:
+                        provider = result["provider"]
+                        backend = identity.pinned_backend or ""
+                        names = (
+                            (identity.pinned_provider_name,) if identity.pinned_provider_name
+                            else (backend, backend.split("/", 1)[0])
+                        )
+                        if not isinstance(provider, str) or not (
+                            (normalized := _provider_slug(provider))
+                            and any(normalized == _provider_slug(name) for name in names)
+                        ):
+                            raise ProviderNotAdmitted("Routing gateway returned a different provider")
                 return decode(response).strip()
         except ProviderNotAdmitted:
             raise

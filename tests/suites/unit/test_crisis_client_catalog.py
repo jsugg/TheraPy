@@ -3,6 +3,7 @@ import re
 from pathlib import Path
 
 from therapy.dialogue.policy import NUNAVUT_CRISIS_LOCATION
+from therapy.server.crisis_bundle import render_crisis_bundle
 
 SRC = Path(__file__).resolve().parents[3] / "src" / "therapy"
 CLIENT = SRC / "server" / "static" / "ui" / "crisis-resources.js"
@@ -16,9 +17,14 @@ def _bundled_codes(name: str) -> set[str]:
 
 
 def _bundled_numbers() -> dict[str, list[str]]:
-    match = re.search(r"const vettedNumbers = (\{[\s\S]+?\n  \});", CLIENT.read_text())
-    assert match is not None, "the vetted number map is missing from the crisis helper"
-    return json.loads(match[1])
+    bundle = CLIENT.with_name("crisis-contacts-bundle.js").read_text(encoding="utf-8")
+    assert bundle == render_crisis_bundle()
+    match = re.search(r"^window\.CrisisContactsBundle = (.+);$", bundle, re.MULTILINE)
+    assert match is not None, "the offline browser bundle does not publish the crisis catalog"
+    return {
+        code: [entry["value"] for entry in entries]
+        for code, entries in json.loads(match[1])["contacts"].items()
+    }
 
 
 def test_browser_location_codes_match_the_server_timezone_catalog() -> None:

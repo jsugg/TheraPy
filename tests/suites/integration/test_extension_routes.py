@@ -164,9 +164,29 @@ def test_extension_preference_defaults_yield_to_explicit_values(
     assert response.status_code == 200
     assert {key: response.json()[key] for key in defaults} == defaults
     assert response.json()["conversation_style_user_set"] is False
-    assert client.patch("/api/preferences", json={"voice_timing": "normal"}).json()["voice_speed"] == 1.0
+    patched = client.patch("/api/preferences", json={"voice_timing": "normal"})
+    assert patched.status_code == 200
+    assert patched.json() == {**response.json(), "voice_timing": "normal"}
+    assert patched.json() == client.get("/api/preferences").json()
     assert client.put("/api/preferences/conversation-style", json={"style": "standard"}).status_code == 200
     assert client.get("/api/preferences").json() == {
         **response.json(), "voice_timing": "normal", "conversation_style": "standard",
         "conversation_style_user_set": True,
+    }
+
+
+
+def test_accessibility_patch_keeps_inherited_defaults(client: HttpTestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from therapy import extensions
+
+    defaults = {"voice_timing": "extra_patient", "reading_comfort": "spacious"}
+    monkeypatch.setattr(extensions, "_extensions", (extensions.Extension(
+        default_preferences=lambda _account: defaults,
+    ),))
+
+    patched = client.patch("/api/preferences", json={"voice_speed": 0.85})
+    assert patched.status_code == 200
+    assert patched.json() == client.get("/api/preferences").json()
+    assert {key: patched.json()[key] for key in (*defaults, "voice_speed")} == {
+        **defaults, "voice_speed": 0.85,
     }

@@ -90,6 +90,8 @@ class ReplyPolicyContext:
     style_user_set: bool
     user_text: str | None = None
     capture_mode: Literal["manual", "hands_free", "text"] = "text"
+    user_turn_id: int | None = None
+    generation: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +113,7 @@ class ProviderIdentity:
     retention_policy: str | None
     pinned_backend: str | None = None
     gateway_pinned: bool = False
+    pinned_provider_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +153,7 @@ class WorkerPolicy:
     background_capture_policy: Callable[[str], CapturePolicy] | None = None
     on_user_turn_committed: Callable[[UserTurnCommit], None] | None = None
     on_capture_onset: Callable[[CaptureOnset], None] | None = None
+    on_assistant_turn_committed: Callable[[AssistantTurnCommit], None] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +208,15 @@ class UserTurnCommit:
     session_id: str
     turn_id: int
     stt_quality: TranscriptQuality = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class AssistantTurnCommit:
+    account_id: str
+    generation: str
+    session_id: str
+    turn_id: int
+    safety_action: bool = False
 
 
 @dataclass(frozen=True, slots=True)

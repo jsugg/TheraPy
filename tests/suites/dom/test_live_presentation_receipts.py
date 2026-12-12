@@ -114,6 +114,57 @@ def test_live_answer_receipt_requires_complete_audible_playout(app: AppHarness, 
         assert receipts == []
 
 
+@pytest.mark.parametrize("dom_browser", ["chromium", "webkit"], indirect=True)
+@pytest.mark.parametrize("width", [320, 414, 1280])
+def test_text_receipt_waits_for_the_question_inside_the_chat(app: AppHarness, width: int) -> None:
+    page = app.page
+    page.set_viewport_size({"width": width, "height": 740})
+    _enable_receipts(page)
+    peek = page.evaluate("""async () => {
+        const update = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        document.getElementById('chat').removeAttribute('id');
+        const scrollport = document.createElement('div');
+        scrollport.id = 'chat';
+        document.body.append(scrollport);
+        scrollport.style.cssText = 'display:block; position:fixed; inset:120px 0 auto; height:240px;'
+            + 'overflow:auto; overflow-anchor:none; border:0; padding:0; scroll-behavior:auto';
+        const top = document.createElement('div');
+        const bottom = document.createElement('div');
+        top.style.height = bottom.style.height = '500px';
+        const message = document.createElement('div');
+        message.className = 'msg assistant';
+        message.style.cssText = 'display:block; margin:0; padding:0; line-height:24px';
+        message.dataset.sessionId = 'test-session';
+        message.dataset.turnId = '7';
+        message.dataset.ownerGeneration = 'original';
+        message.textContent = 'Can you answer this question?';
+        scrollport.append(top, message, bottom);
+        await update();
+        const range = document.createRange();
+        range.selectNodeContents(message);
+        scrollport.scrollTop = range.getBoundingClientRect().bottom - scrollport.getBoundingClientRect().top - 1;
+        window.PresentationReceipts.watch(message);
+        await update();
+        document.dispatchEvent(new Event('scroll'));
+        await update();
+        return {
+            receipts: receipts.slice(),
+            visibleHeight: range.getBoundingClientRect().bottom - scrollport.getBoundingClientRect().top,
+        };
+    }""")
+    assert 0 < peek["visibleHeight"] <= 2
+    assert peek["receipts"] == []
+
+    page.evaluate("""() => {
+        document.getElementById('chat').scrollTop -= 36;
+        document.dispatchEvent(new Event('scroll'));
+    }""")
+    page.wait_for_function("() => receipts.length === 1")
+    assert page.evaluate("() => receipts.map(({kind, answer_turn_id}) => [kind, answer_turn_id])") == [
+        ["text_displayed", 7],
+    ]
+
+
 @pytest.mark.ac1_native_rtc
 @pytest.mark.realtime_audio
 @pytest.mark.parametrize("dom_browser", ["chromium"], indirect=True)

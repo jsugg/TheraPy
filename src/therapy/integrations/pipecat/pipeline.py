@@ -94,7 +94,7 @@ from typing import (
     get_args,
     runtime_checkable,
 )
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, ref
 
 import numpy as np
 from kokoro_onnx.trim import (
@@ -225,7 +225,12 @@ from therapy.dialogue.publication import reserve_display
 from therapy.dialogue.reply_warmth import ollama_endpoint
 from therapy.dialogue.responder import Message, complete_policy_reply
 from therapy.dialogue.styles import ConversationStyle, style_switch_note
-from therapy.extensions import ReplyPolicyContext, UnheardCapture, VoiceTiming
+from therapy.extensions import (
+    AssistantTurnCommit,
+    ReplyPolicyContext,
+    UnheardCapture,
+    VoiceTiming,
+)
 from therapy.inference.decode_progress import (
     ObservedWhisperBackend,
     decode_checkpoint,
@@ -255,7 +260,7 @@ from therapy.knowledge.embeddings import (
 )
 from therapy.knowledge.insight import session_recap
 from therapy.knowledge.user_model import UserModel
-from therapy.lifecycle import user_turn_quality
+from therapy.lifecycle import user_turn_quality, wake_assistant_commit
 from therapy.memory import MemoryStore, make_summarizer
 from therapy.memory.finalizer import (
     cancel_session_finalizer,
@@ -386,6 +391,7 @@ _REPLY_GENERATION: Final = "therapy.reply_generation"
 _GUARDED_REPLY_KEY: Final = "therapy.guarded_reply_key"
 _SAFETY_ACTION: Final = "therapy.safety_action"
 _REPLY_CAPTURE_MODE: Final = "therapy.reply_capture_mode"
+_POLICY_USER_TURN: Final = "therapy.policy_user_turn_id"
 type _VoiceCaptureMode = Literal["manual", "hands_free"]
 _PARTIAL_DEADLINE: Final = "therapy.partial_deadline"
 #: Request metadata of a request sent unregistered (a typed turn's): the stored user
@@ -6061,6 +6067,9 @@ def _provider_request(frame: LLMContextFrame) -> LLMContextFrame:
             _project_barge_in(frame.context, reply)
     request = LLMContextFrame(context=frame.context)
     request.metadata.update(frame.metadata)
+    user_turn = recovery.target.id if recovery is not None else _answered_turn(frame) or frame.history_through_row
+    if user_turn is not None:
+        request.metadata.setdefault(_POLICY_USER_TURN, user_turn)
     return request
 
 
@@ -7760,7 +7769,9 @@ class TurnRelay(FrameProcessor):
 
     def prepare_voice_reply(self, request: _ReplyRequestFrame) -> tuple[Frame, ...]:
         context = request.context
-        if not request.voice_turns or not isinstance(context, DialogueContext):
+        if not isinstance(context, DialogueContext) or not any(
+            turn.client_turn_id is not None for turn in request.voice_turns
+        ):
             return ()
         base = request.voice_language_base or self._reply_language.baseline
         request.voice_language_base = base
@@ -7778,7 +7789,9 @@ class TurnRelay(FrameProcessor):
         else:
             note = reply_language_reminder(reply)
         row = request.voice_turns[-1].row
-        context.note_before(row, {"role": "system", "content": note})
+        language_note: LLMContextMessage = {"role": "system", "content": note}
+        if note != language_pin_note(reply) or language_note not in context.get_messages():
+            context.note_before(row, language_note)
         speak = self._modality.note_turn(VOICE)
         if speak:
             context.note_before(row, {"role": "system", "content": plain_text_reply_note(reply)})
@@ -7952,6 +7965,8 @@ class TurnRelay(FrameProcessor):
             # local bookkeeping about speech already made out. It owes the
             # lookup nothing, and ahead of it the words outlive the
             # interruption that ends the rest of this turn's journey.
+            named = getattr(frame, "client_turn_id", None)
+            defer_voice_reply = self._defer_voice_reply and named is not None
             raw = frame.language.value if frame.language else None
             base = raw.lower().split("-")[0] if raw else None
             if resumed is not None:
@@ -7968,7 +7983,7 @@ class TurnRelay(FrameProcessor):
             else:
                 language = clamp_language(base, self._language or DEFAULT_LANGUAGE)
                 reply = (
-                    self._reply_language.language if self._defer_voice_reply
+                    self._reply_language.language if defer_voice_reply
                     else self._reply_language.note_phrase(frame.text)
                 )
             # Held for UserTurnAssembler to send once, whole, at the turn
@@ -7976,7 +7991,6 @@ class TurnRelay(FrameProcessor):
             # Filed under the turn the recogniser decoded it for, which the
             # frame carries: asking the buffer whose turn this is would name
             # the next one, because its boundary marker got here first.
-            named = getattr(frame, "client_turn_id", None)
             # A resumed journey's words were filed before the interruption.
             words_filed = resumed is not None
 
@@ -8042,7 +8056,7 @@ class TurnRelay(FrameProcessor):
                     # silent when it has no work is indistinguishable, on the
                     # dashboard, from one that was never wired up at all.
                     self._turn_clock.mark("context", "incomplete")
-                if not self._defer_voice_reply:
+                if not defer_voice_reply:
                     switched = await self._maybe_switch(reply)
                     if not switched and clock.now() - self._last_note_at > 4.0:
                         if self._reply_language.pinned and language != reply:
@@ -9073,6 +9087,8 @@ class _ForegroundReplyDeadline(FrameProcessor):
                     snapshot = self._floor.snapshot(generation)
                     if snapshot is not None:
                         snapshot.voice_language_base = frame.voice_language_base
+                        if _POLICY_USER_TURN in frame.metadata:
+                            snapshot.metadata[_POLICY_USER_TURN] = frame.metadata[_POLICY_USER_TURN]
                 for settings in output:
                     await self.push_frame(settings, direction)
             frame = _provider_request(frame)
@@ -9106,7 +9122,7 @@ class BotTextRelay(FrameProcessor):
         self,
         get_language: Callable[[], str],
         get_modality: Callable[[], str] = lambda: "unknown",
-        recorder: Callable[[str, VoiceReplyRecovery | None, int | None, tuple[int, ...]], RecordedReply]
+        recorder: Callable[[str, VoiceReplyRecovery | None, int | None, tuple[int, ...], bool], RecordedReply]
         | None = None,
         get_pinned: Callable[[], str | None] = lambda: None,
         persona: str | None = None,
@@ -9265,6 +9281,7 @@ class BotTextRelay(FrameProcessor):
         persisted = await run_in_thread(
             WorkloadClass.REALTIME, recorder, text, recovery, generation,
             cast(tuple[int, ...], end.metadata.get("therapy.covered_turn_ids", ())),
+            end.metadata.get(_SAFETY_ACTION) is True,
         )
         if self._after_record is not None:
             requested_voice = end.metadata.get(_VOICE_REPLY_LANGUAGE)
@@ -14203,6 +14220,7 @@ async def run_bot(
         )
     else:
         context_assembler = ContextAssembler(user_model, store)
+    assembler_ref = ref(context_assembler)
 
     latest_memory_note: str | None = None
     memory_refreshed = False
@@ -14211,20 +14229,23 @@ async def run_bot(
         text: str, *, require_stored_session: bool = False
     ) -> str | None:
         nonlocal latest_memory_note, memory_refreshed
+        assembler = assembler_ref()
+        if assembler is None:
+            return latest_memory_note
         opening_memory.supersede()
 
         async def recall() -> str | None:
             if require_stored_session:
                 turn_context = await run_in_thread(
                     WorkloadClass.REALTIME,
-                    context_assembler.assemble,
+                    assembler.assemble,
                     text,
                     session_id,
                     require_stored_session=True,
                 )
             else:
                 turn_context = await run_in_thread(
-                    WorkloadClass.REALTIME, context_assembler.assemble, text, session_id
+                    WorkloadClass.REALTIME, assembler.assemble, text, session_id
                 )
             return turn_context["note"]
 
@@ -14320,7 +14341,7 @@ async def run_bot(
     synthesizer_degraded = False
     #: Replies written before the session held a user turn, each with the generation
     #: of the intake deadline's note it is, if it is one.
-    pending_assistant_turns: deque[tuple[str, str, str, int | None]] = deque()
+    pending_assistant_turns: deque[tuple[str, str, str, int | None, bool]] = deque()
     #: A parked note's presentation and later canonical report share one landing.
     parked_note_sequences: dict[int, int | None] = {}
 
@@ -14437,7 +14458,7 @@ async def run_bot(
     def _persist_pending_assistant_turns() -> None:
         """Flush pre-user assistant output after the session becomes real."""
         while pending_assistant_turns:
-            modality_name, language, text, note = pending_assistant_turns[0]
+            modality_name, language, text, note, safety_action = pending_assistant_turns[0]
             try:
                 stored_turn_id = store.add_turn(
                     session_id,
@@ -14452,6 +14473,7 @@ async def run_bot(
             # Spoken here already, so in this context: never reconciled in again.
             replies_in_context.entered(stored_turn_id)
             pending_assistant_turns.popleft()
+            _notify_assistant_commit(stored_turn_id, safety_action)
             if note is not None:
                 reply_ledger.noted(note, stored_turn_id)
                 pipeline_loop.call_soon_threadsafe(
@@ -14551,13 +14573,11 @@ async def run_bot(
         if len(capture_modes) > 4096:
             capture_modes.popitem(last=False)
 
-    unheard_guidance_sent = False
+    delivered_unheard_claims: set[tuple[str, str | None]] = set()
     unheard_admissions: set[tuple[str, str | None]] = set()
 
     def _recording_recognized(client_turn_id: str | None, claim: str | None) -> None:
         """Final words no longer wait for STT, even before a persistence worker starts."""
-        nonlocal unheard_guidance_sent
-        unheard_guidance_sent = False
         if client_turn_id is not None and claim is not None:
             claim_holds.recording_has_words(client_turn_id, claim)
 
@@ -15030,7 +15050,16 @@ async def run_bot(
             if turn.row in voice_rows or turn.client_turn_id in voice_clients
         )
         if target.answers_turn_id is None:
+            if target.claims:
+                newest = target.claims[-1][0]
+                for turn in frame.voice_turns:
+                    if turn.client_turn_id == newest:
+                        frame.metadata[_POLICY_USER_TURN] = turn.row
+                        break
+            elif frame.covered_turn_ids:
+                frame.metadata[_POLICY_USER_TURN] = frame.covered_turn_ids[-1]
             return True
+        frame.metadata[_POLICY_USER_TURN] = target.answers_turn_id
         covered = (*frame.covered_turn_ids, *overlap)
         members = tuple(dict.fromkeys((target.answers_turn_id, *covered)))
         if len(members) + len(target.claims) < 2 or await run_in_thread(
@@ -15319,11 +15348,17 @@ async def run_bot(
             reply_ledger.settle(generation)
             _let_go_of_answered(tuple(claims))
 
+    def _notify_assistant_commit(turn_id: int, safety_action: bool) -> None:
+        wake_assistant_commit(AssistantTurnCommit(
+            policy_account_id, transcript_generation, session_id, turn_id, safety_action,
+        ))
+
     def record_assistant(
         text: str,
         recovery: VoiceReplyRecovery | None,
         generation: int | None = None,
         covered_turn_ids: tuple[int, ...] = (),
+        safety_action: bool = False,
     ) -> RecordedReply:
         """Store a written reply: a recovery's canonical words, or the reply of a
         requested generation to what the ledger says its request answers, through the
@@ -15413,7 +15448,7 @@ async def run_bot(
                 if generation is not None and noted:
                     parked_note_sequences[generation] = None
                 pending_assistant_turns.append(
-                    (modality_name, language, text, generation if noted else None)
+                    (modality_name, language, text, generation if noted else None, safety_action)
                 )
                 if generation is not None:
                     if noted:
@@ -15510,6 +15545,7 @@ async def run_bot(
                     reply_ledger.settle(generation)
                     return WithdrawnReply(generation)
                 failure_id, failure_text = failure
+                _notify_assistant_commit(failure_id, False)
                 reply_ledger.settle(generation)
                 reply_ledger.handing_on(generation, failure_id)
                 replies_in_context.on_its_way(failure_id)
@@ -15543,6 +15579,8 @@ async def run_bot(
                     has_audio=write.has_audio,
                     reply_to_voice_turn_ids=boundary_ids,
                 )
+            if write is None or write.inserted:
+                _notify_assistant_commit(turn_id, safety_action)
             if write is not None and target is not None and target.reconnect_continuation:
                 pipeline_loop.call_soon_threadsafe(_wake_reconnect_continuation)
             if write is not None:
@@ -15831,7 +15869,7 @@ async def run_bot(
         if not hooks:
             return None
         generation = await run_in_thread(WorkloadClass.REALTIME, store.transcript_generation)
-        if generation != answer_display.generation or _of_an_ended_claim(client_turn_id, claim):
+        if generation != transcript_generation or _of_an_ended_claim(client_turn_id, claim):
             return None
         capture = UnheardCapture(
             policy_account_id, session_id, client_turn_id, generation, quality,
@@ -15858,23 +15896,27 @@ async def run_bot(
     async def _notify_low_confidence(client_turn_id: str, claim: str | None, text: str) -> None:
         guidance = await _before_unheard(client_turn_id, claim, quality="low", transcript_text=text)
         if not _of_an_ended_claim(client_turn_id, claim):
-            await _deliver_unheard_guidance(guidance)
+            await _deliver_unheard_guidance(client_turn_id, claim, guidance)
 
-    async def _deliver_unheard_guidance(guidance: str | None) -> None:
-        nonlocal unheard_guidance_sent
-        if not guidance or unheard_guidance_sent or pipeline_tearing_down or not session_is_live():
+    async def _deliver_unheard_guidance(client_turn_id: str, claim: str | None, guidance: str | None) -> None:
+        identity = (client_turn_id, claim)
+        if not guidance or identity in delivered_unheard_claims or pipeline_tearing_down or not session_is_live():
             return
-        unheard_guidance_sent = True
-        await answer_display.queue_frame(OutputTransportMessageUrgentFrame(message={
+        display = unheard_display()
+        if display is None:
+            return
+        delivered_unheard_claims.add(identity)
+        await display.queue_frame(OutputTransportMessageUrgentFrame(message={
             "type": "transcript",
             "role": "assistant",
             "text": guidance,
+            "safety_action": True,
             "session_id": session_id,
             "pc_id": webrtc_connection.pc_id,
             "language": reply_language.language,
         }))
-        if modality.speak:
-            await tts.queue_frame(TTSSpeakFrame(guidance, append_to_context=False))
+        if modality.speak and (voice := unheard_voice()) is not None:
+            await voice.queue_frame(TTSSpeakFrame(guidance, append_to_context=False))
 
     async def _settle_accepted_intake(
         client_turn_id: str | None,
@@ -15928,7 +15970,7 @@ async def run_bot(
         if intake is None:
             raise RuntimeError("terminal voice intake disappeared")
         intake_scheduler_wakeup.set()
-        await _deliver_unheard_guidance(guidance)
+        await _deliver_unheard_guidance(client_turn_id, intake_claim, guidance)
         if not durable_acceptance_negotiated:
             if status == "failed":
                 return _audio_turn_ack(client_turn_id)
@@ -15990,7 +16032,7 @@ async def run_bot(
         guidance = await _before_unheard(client_turn_id, claim_token, quality="empty")
         if pipeline_tearing_down or not session_is_live() or client_turn_id not in dispatching_turns:
             return None
-        await _deliver_unheard_guidance(guidance)
+        await _deliver_unheard_guidance(client_turn_id, claim_token, guidance)
         dispatching_turns.discard(client_turn_id)
         _remember_refused_turn(client_turn_id)
         if pipeline_tearing_down or not session_is_live():
@@ -17409,10 +17451,13 @@ async def run_bot(
     )
     display_receipts_negotiated = False
     answer_display = _OrderedAnswerDisplay(store, lambda: display_receipts_negotiated, webrtc_connection.pc_id)
+    transcript_generation = answer_display.generation
+    unheard_display = ref(answer_display)
+    unheard_voice = ref(tts)
     transport_output = transport.output()
     if not recovering:
         start.resources.callback(
-            assistant_voice_archiver.bind_live_playout(transport_output, lambda: answer_display.generation)
+            assistant_voice_archiver.bind_live_playout(transport_output, lambda: transcript_generation)
         )
     transport_output.add_event_handler("on_after_process_frame", answer_display.handed_to_transport)  # pyright: ignore[reportUnknownMemberType]
     start.resources.callback(transport_output.remove_event_handler, "on_after_process_frame", answer_display.handed_to_transport)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
@@ -17420,11 +17465,19 @@ async def run_bot(
     async def _resolve_voice_reply_dispatch(frame: LLMContextFrame | None) -> ReplyDispatch | None:
         style, user_set = await run_in_thread(WorkloadClass.REALTIME, store.get_conversation_style_state)
         words = None
+        user_turn_id = None
         mode: Literal["manual", "hands_free", "text"] = "text"
         if frame is not None:
-            if isinstance(frame, _ReplyRequestFrame) and frame.recognized_input is not None:
-                words = frame.recognized_input.target.words
-            else:
+            user_turn_id = _metadata_int(frame, _POLICY_USER_TURN)
+            if isinstance(frame, _ReplyRequestFrame):
+                if frame.recognized_input is not None:
+                    user_turn_id = frame.recognized_input.target.id
+                    words = frame.recognized_input.target.words
+                elif user_turn_id is None:
+                    user_turn_id = _answered_turn(frame) or frame.history_through_row
+            if words is None and user_turn_id is not None and isinstance(frame.context, DialogueContext):
+                words = frame.context.words_for(user_turn_id, "user")
+            if words is None:
                 words = next((
                     content
                     for message in reversed(frame.context.get_messages())
@@ -17439,6 +17492,7 @@ async def run_bot(
         return resolve_reply_dispatch(ReplyPolicyContext(
             account_id=policy_account_id, session_id=session_id, locale=reply_language.language,
             country=crisis_country, style=style, style_user_set=user_set, user_text=words, capture_mode=mode,
+            user_turn_id=user_turn_id, generation=transcript_generation,
         ))
 
     def _voice_dispatch_key(dispatch: ReplyDispatch | None) -> str | None:

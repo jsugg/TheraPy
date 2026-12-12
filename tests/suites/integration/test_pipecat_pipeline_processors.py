@@ -14,7 +14,7 @@ def test_bottextrelay_empty_english_reply_is_incomplete_and_has_a_fallback(
     recorded: list[str] = []
     relay = BotTextRelay(
         get_language=lambda: "en",
-        recorder=lambda text, _recovery, _answers, _covered: recorded.append(text),
+        recorder=lambda text, _recovery, _answers, _covered, _safety: recorded.append(text),
     )
     pushed = _capture(monkeypatch, relay)
     asyncio.run(relay.process_frame(LLMFullResponseEndFrame(), DOWN))

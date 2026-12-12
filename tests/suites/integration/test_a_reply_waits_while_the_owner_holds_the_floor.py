@@ -407,6 +407,7 @@ def test_the_whole_coalesced_thought_chooses_the_reply_language(
         assert sum("language:es" in line for line in scene.timeline) == 1
         assert scene.shown()[-1].get("language") == "es"
 
+    Path(".local").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=".local", prefix="floor-") as socket_dir:
         monkeypatch.setattr(test_voice_turn_pipeline, "_unbound_socket", lambda: Path(socket_dir) / "s")
         _run(

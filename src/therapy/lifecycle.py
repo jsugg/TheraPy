@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from therapy import extensions
-from therapy.extensions import LifecycleOperation, UserTurnCommit
+from therapy.extensions import AssistantTurnCommit, LifecycleOperation, UserTurnCommit
 from therapy.voice.fence import DEFAULT_ACCOUNT_ID, session_owner
 
 if TYPE_CHECKING:
@@ -103,3 +103,13 @@ def wake_user_commit(data_dir: Path, session_id: str, turn_id: int, generation: 
                 )
             except Exception as exc:
                 _LOG.warning("Extension user-turn wake failed (%s)", type(exc).__name__)
+
+
+
+def wake_assistant_commit(commit: AssistantTurnCommit) -> None:
+    for policy in extensions.worker_policies():
+        if policy.on_assistant_turn_committed is not None:
+            try:
+                policy.on_assistant_turn_committed(commit)
+            except Exception as exc:
+                _LOG.warning("Extension assistant-turn wake failed (%s)", type(exc).__name__)

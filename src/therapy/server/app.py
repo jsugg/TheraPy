@@ -1171,8 +1171,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     reader = OfferSnapshotReader()
     try:
         _expensive_limits = limits.load(os.environ)
-        manifest = _shell_manifest()
-        await asyncio.to_thread(_shell_archive().persist, manifest)
         for extension in get_extensions():
             if extension.recover_lifecycle is not None:
                 await asyncio.to_thread(extension.recover_lifecycle)
@@ -1183,6 +1181,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         await reader.start()
         app.state.offer_snapshot_reader = reader
         async with run_extensions(app), _serving(app):
+            await asyncio.to_thread(_shell_archive().persist, _shell_manifest())
             report_e2e_boot_phase("listener bind")
             yield
     finally:
@@ -1832,7 +1831,7 @@ def _turn_check_body_limit(media_type: str) -> int:
     return _TURN_CHECK_MAX_BYTES // 2 if media_type == _TURN_CHECK_MULAW else _TURN_CHECK_MAX_BYTES
 
 
-def _api_body_limit(path: str, scope: Scope) -> int:
+def _api_body_limit(path: str, scope: Scope | None = None) -> int:
     if path == _OFFER_PATH:
         return MAX_OFFER_BODY_BYTES
     if path == _CLIENT_TELEMETRY_PATH:
@@ -1840,7 +1839,7 @@ def _api_body_limit(path: str, scope: Scope) -> int:
     if path == "/api/voice/candidate":
         return MAX_CANDIDATE_BODY_BYTES
     if path == _TURN_CHECK_PATH:
-        content_type = Headers(scope=scope).get("content-type", "")
+        content_type = Headers(scope=scope).get("content-type", "") if scope is not None else ""
         return _turn_check_body_limit(_turn_check_media_type(content_type))
     if _VOICE_TURN_PATH.fullmatch(path):
         return _OUTBOX_MAX_BYTES
@@ -5829,7 +5828,7 @@ def set_accessibility_preferences(body: AccessibilityPreferencesPatch) -> dict[s
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return _preferences()
+    return preferences()
 
 
 @app.get("/api/preferences")
