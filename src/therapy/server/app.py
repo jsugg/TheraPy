@@ -1176,8 +1176,30 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 await asyncio.to_thread(extension.recover_lifecycle)
         if auth_required() and get_extensions():
             await asyncio.to_thread(_mark_extension_erases)
-        provider_from_environment()
-        scribe.configured()
+        try:
+            provider_from_environment()
+        except ValueError:
+            if not any(ext.resolve_tts is not None for ext in get_extensions()):
+                raise
+            emit_event(
+                "speech.default_tts_unavailable",
+                severity=logging.WARNING,
+                component="server",
+                operation="lifecycle",
+                outcome="degraded",
+            )
+        try:
+            scribe.configured()
+        except ValueError:
+            if not any(ext.resolve_stt is not None for ext in get_extensions()):
+                raise
+            emit_event(
+                "speech.default_stt_unavailable",
+                severity=logging.WARNING,
+                component="server",
+                operation="lifecycle",
+                outcome="degraded",
+            )
         await reader.start()
         app.state.offer_snapshot_reader = reader
         async with run_extensions(app), _serving(app):

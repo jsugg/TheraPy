@@ -45,6 +45,7 @@ from therapy.extensions import (
 )
 from therapy.inference_routing import (
     default_credential_ref,
+    extension_manages_cooldowns,
     report_speech_status,
     require_credential,
     require_route_current,
@@ -284,6 +285,7 @@ class ScribeSTT:
         result_timeout_s: float = RESULT_TIMEOUT_S,
         clock: Callable[[], float] = time.monotonic,
         zero_retention_params: Mapping[str, str | bool] | None = None,
+        credential_ref: str | None = None,
     ) -> None:
         self._api_key = api_key
         self._model = model
@@ -293,6 +295,7 @@ class ScribeSTT:
         self._result_timeout_s = result_timeout_s
         self._clock = clock
         self._zero_retention_params = dict(zero_retention_params or {})
+        self._credential_ref = credential_ref
         self._resting_until = float("-inf")
 
     def __repr__(self) -> str:
@@ -363,18 +366,28 @@ class ScribeSTT:
         except Exception as exc:  # noqa: BLE001 - every failure falls back
             failure = _failure(exc)
         if failure is not None:
-            if failure.reason not in _NOT_RESTING:
+            if failure.reason not in _NOT_RESTING and not (
+                failure.status in (401, 402, 403, 429)
+                and self._credential_ref is not None
+                and extension_manages_cooldowns()
+            ):
                 self.trip()
             raise failure from None
 
-    async def transcribe(self, pcm: bytes, language: str | None = None) -> ScribeTranscript:
+    async def transcribe(
+        self,
+        pcm: bytes,
+        language: str | None = None,
+        *,
+        authorize_send: Callable[[bool], Awaitable[None]] | None = None,
+    ) -> ScribeTranscript:
         """A whole recording, sent in 100 ms chunks and committed on the last.
 
         A silent recording is heard as nothing without opening a connection.
         """
         if silent(pcm):
             return ScribeTranscript("", None, "empty")
-        async with self.session(language) as session:
+        async with self.session(language, authorize_send=authorize_send) as session:
             chunks = [pcm[at : at + CHUNK_BYTES] for at in range(0, len(pcm), CHUNK_BYTES)]
             for index, chunk in enumerate(chunks):
                 await session.send(chunk, commit=index == len(chunks) - 1)
@@ -426,6 +439,7 @@ def stt_from_environment(environ: Mapping[str, str] | None = None) -> ScribeSTT 
         return ScribeSTT(
             _scribe_key(environ),
             model=environ.get("THERAPY_ELEVENLABS_STT_MODEL", "").strip() or SCRIBE_MODEL,
+            credential_ref=environ.get("THERAPY_ELEVENLABS_STT_CREDENTIAL_REF") or None,
         )
     raise ValueError(f"THERAPY_STT must be one of {', '.join(_BACKENDS)}, not {name!r}")
 
@@ -449,33 +463,45 @@ _routed_stt_lock = Lock()
 
 def for_route(route: STTRoute | None, default: ScribeSTT | None = None) -> ScribeSTT | None:
     if route is None:
-        return default if default is not None else configured()
+        try:
+            return default if default is not None else configured()
+        except ValueError as error:
+            raise InferenceRouteUnavailable("credential_unavailable") from error
     if route.provider == "local":
         return None
     if not route.api_key:
         raise InferenceRouteUnavailable("credential_unavailable")
     model = route.model or SCRIBE_MODEL
     if not route.credential_ref or not route.credential_generation:
-        return ScribeSTT(route.api_key, model=model, zero_retention_params=route.zero_retention_params)
+        return ScribeSTT(
+            route.api_key, model=model, zero_retention_params=route.zero_retention_params,
+            credential_ref=route.credential_ref,
+        )
     key = (
         route.credential_ref, route.credential_generation, model, tuple(sorted((route.zero_retention_params or {}).items())),
     )
     with _routed_stt_lock:
         stt = _routed_stt.pop(key, None)
         if stt is None:
-            stt = ScribeSTT(route.api_key, model=model, zero_retention_params=route.zero_retention_params)
+            stt = ScribeSTT(
+                route.api_key, model=model, zero_retention_params=route.zero_retention_params,
+                credential_ref=route.credential_ref,
+            )
         _routed_stt[key] = stt
         if len(_routed_stt) > 16:
             _routed_stt.popitem(last=False)
         return stt
 
 
-def admit_route(account_id: str, slot: SpeechSlot, route: STTRoute | None, stt: ScribeSTT) -> None:
+def check_route_current(account_id: str, slot: SpeechSlot, route: STTRoute | None, stt: ScribeSTT) -> None:
     identity = stt.identity(slot, route)
     require_credential("stt", identity.credential_ref, identity.credential_generation)
     require_speech_admission(account_id, identity)
-    if route is not None:
-        require_route_current(account_id, slot, route.route_stamp)
+    require_route_current(account_id, slot, route.route_stamp if route is not None else "")
+
+
+def admit_route(account_id: str, slot: SpeechSlot, route: STTRoute | None, stt: ScribeSTT) -> None:
+    check_route_current(account_id, slot, route, stt)
 
 
 def report_route_failure(route: STTRoute | None, failure: ScribeError) -> None:

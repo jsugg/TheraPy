@@ -31,7 +31,6 @@ import numpy as np
 from therapy import extensions
 from therapy.extensions import InferenceRouteUnavailable, STTRoute
 from therapy.inference_routing import (
-    require_route_current,
     resolve_stt,
     voice_account_id,
 )
@@ -65,8 +64,8 @@ class LiveScribe:
         self._route = route
 
     async def _check_route(self) -> None:
-        if self._account_id is not None and self._route is not None:
-            await asyncio.to_thread(require_route_current, self._account_id, "live_stt", self._route.route_stamp)
+        if self._account_id is not None:
+            await asyncio.to_thread(scribe.check_route_current, self._account_id, "live_stt", self._route, self._stt)
 
     async def run(self, stream: TurnAudioStream) -> None:
         if stream.rate != RATE:

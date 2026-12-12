@@ -413,3 +413,268 @@ def test_transcript_ipc_rejects_a_stale_stamp_at_both_boundaries(
                 await client.close()
 
     asyncio.run(run())
+
+
+def test_batch_and_inherited_live_stt_stop_sending_chunks_on_midstream_revocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+    import hashlib
+    import json
+    from collections.abc import AsyncGenerator
+    from typing import cast
+
+    from therapy.extensions import STTRoute, WorkerPolicy
+    from therapy.integrations.pipecat import pipeline
+    from therapy.speech import scribe
+    from therapy.voice.fence import own_session
+    from therapy.voice.live_scribe import LiveScribe
+    from therapy.voice.stream_wire import PcmFrame, TurnAudioStream, TurnEnded
+
+    sent_frames: list[str] = []
+    revoked = False
+
+    class FakeSocket:
+        def __init__(self) -> None:
+            self._started = False
+
+        async def recv(self) -> str:
+            if not self._started:
+                self._started = True
+                return json.dumps({"message_type": "session_started"})
+            await asyncio.sleep(5)
+            return ""
+
+        async def send(self, message: str, /) -> None:
+            nonlocal revoked
+            sent_frames.append(message)
+            revoked = True
+
+        async def close(self) -> None:
+            return None
+
+    @contextlib.asynccontextmanager
+    async def fake_connect(_url: str, _headers: dict[str, str]) -> AsyncGenerator[FakeSocket]:
+        yield FakeSocket()
+
+    fake_stt = scribe.ScribeSTT("k-test", connect=fake_connect, credential_ref="stt-ref")
+
+    def fake_for_route(_route: STTRoute | None, _default: scribe.ScribeSTT | None = None) -> scribe.ScribeSTT:
+        return fake_stt
+
+    monkeypatch.setattr(scribe, "for_route", fake_for_route)
+
+    # 1. Batch STT with explicit route: 3 chunks -> stops before chunk 2 after revocation on chunk 1.
+    route = STTRoute(
+        "elevenlabs", api_key="k-test", credential_ref="stt-ref", credential_generation="gen1",
+        route_id="r", route_revision="1", route_stamp="r:1:gen1:1", allow_local_fallback=True,
+    )
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        resolve_stt=lambda _owner: route,
+        is_route_current=lambda _owner, _slot, _stamp: not revoked,
+    ),))
+    pcm = (b"\x00\x20" * 1600) * 3  # 3x 100ms chunks
+
+    async def run_batch() -> object:
+        own_session("batch-session", account_id="acct-1")
+        return await pipeline._heard_by_scribe(pcm, "en", 0.6, turn_id=None)  # pyright: ignore[reportPrivateUsage]
+
+    assert asyncio.run(run_batch()) is None
+    assert len(sent_frames) == 1
+
+    # 2. Inherited LiveScribe (route=None): revoking inherited route aborts commit send!
+    sent_frames.clear()
+    revoked = False
+    remembered: list[object] = []
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        is_route_current=lambda _owner, slot, stamp: slot == "live_stt" and stamp == "" and not revoked,
+    ),))
+    chunk = b"\x00\x20" * 1600
+    digest = hashlib.sha256(chunk + chunk).hexdigest()
+
+    class FakeStream:
+        rate = scribe.RATE
+        turn_id = "turn-inherited"
+
+        async def events(self) -> AsyncGenerator[object]:
+            yield PcmFrame(0, chunk)
+            yield PcmFrame(1600, chunk)
+            yield TurnEnded("accepted", None, 0, 3200, 3200, digest)
+
+    async def remember(*args: object) -> None:
+        remembered.append(args)
+
+    asyncio.run(LiveScribe(fake_stt, remember, account_id="acct-1", route=None).run(cast(TurnAudioStream, FakeStream())))
+    assert len(sent_frames) == 2  # initial frames sent, commit aborted once revoked
+    assert remembered == []
+
+
+def test_active_cloud_tts_truncates_on_hard_revocation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections.abc import AsyncGenerator
+    from typing import Any, cast
+
+    from pipecat.frames.frames import Frame, TTSAudioRawFrame
+    from pipecat.services.kokoro.tts import KokoroTTSSettings
+    from pipecat.transcriptions.language import Language
+
+    from therapy.extensions import TTSRoute, WorkerPolicy
+    from therapy.integrations.pipecat import pipeline
+    from therapy.speech.providers import ElevenLabsProvider
+
+    revoked = False
+    yielded_source_chunks = 0
+
+    class FakeEleven(ElevenLabsProvider):
+        async def synthesize_stream(
+            self, text: str, *, voice: str, language: str, speed: float = 1.0,
+        ) -> AsyncGenerator[bytes, None]:
+            nonlocal yielded_source_chunks
+            del text, voice, language, speed
+            for _ in range(4):
+                yielded_source_chunks += 1
+                yield b"\x01\x00" * 480
+
+    provider = FakeEleven("k-tts", credential_ref="tts-ref", credential_generation="gen1")
+    route = TTSRoute(
+        "elevenlabs", api_key="k-tts", credential_ref="tts-ref", credential_generation="gen1",
+        route_id="tts", route_revision="1", route_stamp="tts:1:gen1:1", allow_local_fallback=False,
+    )
+    def fake_provider(_route: TTSRoute | None) -> ElevenLabsProvider:
+        return provider
+
+    monkeypatch.setattr(pipeline, "_uses_inference_service", lambda: True)
+    monkeypatch.setattr(pipeline, "provider_for_route", fake_provider)
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        is_route_current=lambda _owner, slot, stamp: slot == "tts" and stamp == route.route_stamp and not revoked,
+    ),))
+    service: Any = pipeline._SharedVoiceKokoroTTSService(  # pyright: ignore[reportPrivateUsage]
+        settings=KokoroTTSSettings(voice="af_heart", language=Language.EN),
+        account_id="acct-1",
+        route=route,
+    )
+    service._sample_rate = 24_000
+    frames: list[Frame] = []
+
+    async def run() -> None:
+        nonlocal revoked
+        stream = cast(AsyncGenerator[Frame, None], service.run_tts("Hello world.", context_id="ctx-1"))
+        async for frame in stream:
+            frames.append(frame)
+            if isinstance(frame, TTSAudioRawFrame):
+                revoked = True
+
+    asyncio.run(run())
+    audio_frames = [f for f in frames if isinstance(f, TTSAudioRawFrame)]
+    assert len(audio_frames) == 1
+    assert any(isinstance(f, pipeline._SynthesisTruncatedFrame) for f in frames)  # pyright: ignore[reportPrivateUsage]
+    assert yielded_source_chunks <= 2
+
+
+def test_unrouted_voice_http_500_is_sanitized_in_error_frames() -> None:
+    from pipecat.frames.frames import ErrorFrame, Frame
+
+    from therapy.integrations.pipecat.observability import (
+        _sanitize_provider_errors,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    emitted: list[ErrorFrame] = []
+
+    class DummyService:
+        async def push_error_frame(self, error: ErrorFrame) -> None:
+            emitted.append(error)
+
+        async def push_frame(self, _frame: Frame) -> None:
+            return None
+
+    class Upstream500(Exception):
+        status_code = 500
+
+    svc = DummyService()
+    _sanitize_provider_errors(svc, None)
+    err = ErrorFrame(error="Upstream echoed sk-secret-token", exception=Upstream500("sk-secret-token"))
+    asyncio.run(svc.push_error_frame(err))
+    assert len(emitted) == 1
+    assert emitted[0].error == "LLM provider returned HTTP 500"
+    assert emitted[0].exception is None
+    assert "sk-secret-token" not in emitted[0].error
+
+
+def test_extension_managed_402_cooldown_does_not_trip_local_60s_scribe_breaker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+    from collections.abc import AsyncGenerator
+
+    from therapy.extensions import CredentialSlot, WorkerPolicy
+    from therapy.speech import scribe
+
+    class _NeverSocket:
+        async def send(self, _message: str, /) -> None:
+            return None
+
+        async def recv(self) -> str:
+            return ""
+
+        async def close(self) -> None:
+            return None
+
+    @contextlib.asynccontextmanager
+    async def fail_402(_url: str, _headers: dict[str, str]) -> AsyncGenerator[_NeverSocket]:
+        from websockets.datastructures import Headers
+        from websockets.exceptions import InvalidStatus
+        from websockets.http11 import Response
+
+        raise InvalidStatus(Response(402, "Payment Required", Headers()))
+        yield _NeverSocket()  # pragma: no cover
+
+    def ignore_status(_slot: CredentialSlot, _ref: str, _gen: str, _status: int, _retry: float | None) -> None:
+        return None
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        is_credential_available=lambda _slot, _ref, _gen: True,
+        report_provider_status=ignore_status,
+    ),))
+    stt = scribe.ScribeSTT("k-test", connect=fail_402, credential_ref="stt-ref")
+
+    async def attempt() -> None:
+        async with stt.session("en"):
+            pass
+
+    with pytest.raises(scribe.ScribeError) as err:
+        asyncio.run(attempt())
+    assert err.value.status == 402
+    assert stt.available is True
+
+
+def test_missing_default_speech_key_allows_lifespan_startup_with_speech_extension(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import cast
+
+    from fastapi.testclient import TestClient
+
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.extensions import Extension
+    from therapy.server import app as app_mod
+    from therapy.speech import scribe
+
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("THERAPY_TTS", "elevenlabs")
+    monkeypatch.setenv("THERAPY_STT", "elevenlabs")
+    monkeypatch.setenv("THERAPY_ELEVENLABS_API_KEY_FILE", str(tmp_path / "missing-key"))
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    monkeypatch.setattr(scribe, "_resolved", False)
+    monkeypatch.setattr(scribe, "_configured", None)
+    previous = extensions.get_extensions()
+    extensions.install_extensions((Extension(
+        resolve_tts=lambda _acct: None,
+        resolve_stt=lambda _acct: None,
+    ),))
+    try:
+        with TestClient(app_mod.app) as raw_client:
+            client = cast(HttpTestClient, raw_client)
+            assert client.get("/health").status_code == 200
+    finally:
+        extensions.install_extensions(previous)
+        monkeypatch.setattr(scribe, "_resolved", False)
+        monkeypatch.setattr(scribe, "_configured", None)

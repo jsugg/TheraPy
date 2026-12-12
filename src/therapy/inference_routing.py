@@ -214,8 +214,16 @@ def voice_account_id(account_id: str) -> str:
 def stt_route_is_current(account_id: str, stamp: str | None) -> bool:
     try:
         if stamp is None:
+            require_route_current(account_id, "live_stt", "")
             return resolve_stt(account_id) is None
         require_route_current(account_id, "live_stt", stamp)
     except InferenceRouteUnavailable:
         return False
     return True
+
+
+def extension_manages_cooldowns() -> bool:
+    return any(
+        policy.is_credential_available is not None and policy.report_provider_status is not None
+        for policy in extensions.worker_policies()
+    )

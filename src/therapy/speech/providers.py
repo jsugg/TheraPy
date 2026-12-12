@@ -35,7 +35,11 @@ from therapy.extensions import (
     SpeechProviderIdentity,
     TTSRoute,
 )
-from therapy.inference_routing import report_provider_status, require_credential
+from therapy.inference_routing import (
+    extension_manages_cooldowns,
+    report_provider_status,
+    require_credential,
+)
 from therapy.speech import tts
 
 if TYPE_CHECKING:
@@ -275,7 +279,12 @@ class ElevenLabsProvider:
         return True
 
     def _failed(self, reason: str, status: int | None = None) -> SpeechProviderError:
-        self._resting_until = time.monotonic() + ELEVENLABS_COOLDOWN_S
+        if not (
+            status in (401, 402, 403, 429)
+            and self._credential_ref is not None
+            and extension_manages_cooldowns()
+        ):
+            self._resting_until = time.monotonic() + ELEVENLABS_COOLDOWN_S
         return SpeechProviderError(self.name, reason, status)
 
     def _refusal(self, response: httpx.Response) -> SpeechProviderError | None:
@@ -432,7 +441,10 @@ def provider_from_environment(
 
 def provider_for_route(route: TTSRoute | None) -> SpeechProvider:
     if route is None:
-        return provider_from_environment()
+        try:
+            return provider_from_environment()
+        except ValueError as error:
+            raise InferenceRouteUnavailable("credential_unavailable") from error
     if route.provider == "kokoro":
         return KokoroProvider()
     if not route.api_key:

@@ -3095,7 +3095,6 @@ async def _heard_by_scribe(
     """
     from therapy.extensions import InferenceRouteUnavailable
     from therapy.inference_routing import (
-        require_route_current,
         resolve_stt,
         voice_account_id,
     )
@@ -3131,9 +3130,12 @@ async def _heard_by_scribe(
             if not stt.available:
                 raise InferenceRouteUnavailable("credential_unavailable")
             await asyncio.to_thread(scribe.admit_route, owner, "batch_stt", route, stt)
-            heard = await stt.transcribe(pcm_int16, language)
-            if route is not None:
-                await asyncio.to_thread(require_route_current, owner, "batch_stt", route.route_stamp)
+
+            async def _authorize_batch_send(_commit: bool) -> None:
+                await asyncio.to_thread(scribe.check_route_current, owner, "batch_stt", route, stt)
+
+            heard = await stt.transcribe(pcm_int16, language, authorize_send=_authorize_batch_send)
+            await asyncio.to_thread(scribe.check_route_current, owner, "batch_stt", route, stt)
     except scribe.ScribeError as failure:
         await asyncio.to_thread(scribe.report_route_failure, route, failure)
         emit_event(
@@ -4695,15 +4697,25 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 spoke = False
                 try:
                     voice = speech.voice_for(language, self._persona)
+                    _authorize_tts: Callable[[], None] | None = None
                     if self._speech_account is not None and isinstance(speech, ElevenLabsProvider):
                         from therapy.inference_routing import (
+                            require_credential,
                             require_route_current,
                             require_speech_admission,
                         )
 
-                        await asyncio.to_thread(require_speech_admission, self._speech_account, speech.identity(route, voice))
-                        if route is not None:
-                            await asyncio.to_thread(require_route_current, self._speech_account, "tts", route.route_stamp)
+                        tts_account = self._speech_account
+                        tts_identity = speech.identity(route, voice)
+                        tts_stamp = route.route_stamp if route is not None else ""
+
+                        def _check_tts() -> None:
+                            require_credential("tts", tts_identity.credential_ref, tts_identity.credential_generation)
+                            require_speech_admission(tts_account, tts_identity)
+                            require_route_current(tts_account, "tts", tts_stamp)
+
+                        _authorize_tts = _check_tts
+                        await asyncio.to_thread(_authorize_tts)
                     async with aclosing(
                         speech.synthesize_stream(
                             text, voice=voice, language=language,
@@ -4711,6 +4723,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                         )
                     ) as chunks:
                         async for pcm in chunks:
+                            if _authorize_tts is not None:
+                                await asyncio.to_thread(_authorize_tts)
                             spoke = True
                             yield await self._pcm_frame(pcm, speech.sample_rate, context_id)
                     if spoke:

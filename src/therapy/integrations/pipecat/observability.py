@@ -55,7 +55,7 @@ from pipecat.observers.base_observer import BaseObserver, FrameProcessed, FrameP
 from pipecat.processors.aggregators.llm_context import LLMContext, LLMContextMessage
 from pipecat.processors.frame_processor import FrameDirection
 
-from therapy import llm_defaults
+from therapy import extensions, llm_defaults
 from therapy.dialogue.llm_transport import denial_from_response
 from therapy.extensions import InferenceRouteUnavailable, ProviderQuotaOrAuthError
 from therapy.observability import clock
@@ -695,13 +695,19 @@ def _sanitize_provider_errors(
 
     async def error_frame(error: ErrorFrame) -> None:
         denial = _provider_denial(error)
+        status = getattr(error.exception, "status_code", None)
+        routing_active = any(
+            policy.resolve_llm is not None or policy.report_provider_status is not None
+            for policy in extensions.worker_policies()
+        )
         if (
-            _PRIVATE_PROVIDER_REQUEST.get()
+            status != 400
+            or _PRIVATE_PROVIDER_REQUEST.get()
             or denial is not None
             or bool(route_id)
             or active_metadata_capture.get() is not None
+            or routing_active
         ):
-            status = getattr(error.exception, "status_code", None)
             error.error = (
                 f"LLM provider returned HTTP {status}"
                 if type(status) is int and 400 <= status <= 599
