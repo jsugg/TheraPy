@@ -150,8 +150,13 @@ async def post_completion(
     generation = route.credential_generation if route else ""
     async def before_send() -> None:
         await asyncio.to_thread(require_credential, "llm", ref, generation)
-        if scope is not None and route is not None:
-            await asyncio.to_thread(require_route_current, scope.account_id, scope.purpose, route.route_stamp)
+        if scope is not None:
+            await asyncio.to_thread(
+                require_route_current,
+                scope.account_id,
+                scope.purpose,
+                route.route_stamp if route is not None else "",
+            )
 
     async with _http_client(route, endpoint) as http:
         for attempt in range(2):

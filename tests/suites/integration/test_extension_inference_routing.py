@@ -779,3 +779,116 @@ def test_unrouted_voice_http_errors_are_sanitized_in_error_frames(status_code: i
     assert emitted[0].error == f"LLM provider returned HTTP {status_code}"
     assert emitted[0].exception is None
     assert "sk-secret-token" not in emitted[0].error
+
+
+def test_inherited_post_completion_invokes_is_route_current(monkeypatch: pytest.MonkeyPatch) -> None:
+    from therapy.dialogue.llm_transport import llm_request_scope, post_completion
+    from therapy.extensions import WorkerPolicy
+
+    calls: list[tuple[str, str, str]] = []
+
+    async def receive(_transport: httpx.AsyncHTTPTransport, _request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={})
+
+    def current(account: str, slot: str, stamp: str) -> bool:
+        calls.append((account, slot, stamp))
+        return True
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", receive)
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(is_route_current=current),))
+    with llm_request_scope("synthetic-account", "chat"):
+        response = asyncio.run(post_completion("https://fixture.invalid/v1", {}, None, route=None))
+    assert response.status_code == 200
+    assert calls == [("synthetic-account", "chat", "")]
+
+
+def test_same_host_ollama_rejects_mismatched_model_revision(monkeypatch: pytest.MonkeyPatch) -> None:
+    from therapy.extensions import InferenceRouteUnavailable, LLMRoute, WorkerPolicy
+    from therapy.inference_routing import resolve_llm
+
+    base = "http://localhost:11434/v1"
+    monkeypatch.setenv("THERAPY_LLM_MODEL", "loaded")
+    monkeypatch.setenv("OLLAMA_BASE_URL", base)
+    monkeypatch.delenv("THERAPY_OLLAMA_REMOTE_BASE_URL", raising=False)
+    candidate = LLMRoute(
+        "ollama", "loaded", base_url=base, model_revision="other-revision",
+        allow_opaque_failover=False, retention_policy="local_only",
+    )
+    def resolve_candidate(_acct: str, _purpose: str) -> LLMRoute:
+        return candidate
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(resolve_llm=resolve_candidate),))
+    with pytest.raises(InferenceRouteUnavailable, match="not_admitted"):
+        resolve_llm("fixture", "chat")
+
+
+def test_inherited_openrouter_streaming_checks_credential_before_each_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import Any, cast
+
+    from therapy.extensions import WorkerPolicy
+    from therapy.integrations.pipecat import pipeline
+
+    monkeypatch.setenv("THERAPY_LLM", "openrouter")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-key")
+    monkeypatch.setenv("THERAPY_LLM_CREDENTIAL_REF", "synthetic-ref")
+    monkeypatch.delenv("THERAPY_LLM_API_KEY_FILE", raising=False)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+    checked: list[tuple[str, str, str]] = []
+    requests: list[str] = []
+
+    def available(slot: str, ref: str, gen: str) -> bool:
+        checked.append((slot, ref, gen))
+        return True
+
+    async def receive(_transport: httpx.AsyncHTTPTransport, req: httpx.Request) -> httpx.Response:
+        requests.append(req.url.host)
+        return httpx.Response(200, json={
+            "id": "fixture", "model": "fixture", "object": "chat.completion", "created": 0,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        })
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(is_credential_available=available),))
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", receive)
+    service = cast(Any, pipeline.make_llm_service())
+
+    async def send() -> None:
+        try:
+            for _ in range(2):
+                await service._client.chat.completions.create(
+                    model="fixture", messages=[{"role": "user", "content": "ordinary request"}],
+                )
+        finally:
+            await service._client.close()
+
+    asyncio.run(send())
+    assert requests == ["openrouter.ai", "openrouter.ai"]
+    assert checked == [("llm", "synthetic-ref", ""), ("llm", "synthetic-ref", "")]
+
+
+def test_for_route_preserves_scribe_network_circuit_breaker_without_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.extensions import STTRoute
+    from therapy.speech import scribe
+
+    route = STTRoute(
+        "elevenlabs", api_key="synthetic-inherited-key", credential_ref="default-stt",
+        credential_generation="", model="scribe_v3_live", allow_local_fallback=True,
+        route_id="server-stt", route_revision="1", route_stamp="server-stt:1::1",
+    )
+    first = scribe.for_route(route)
+    assert first is not None
+
+    def connection_refused(*_args: object) -> object:
+        raise ConnectionRefusedError("synthetic outage")
+
+    monkeypatch.setattr(first, "_connect", connection_refused)
+    with pytest.raises(scribe.ScribeError):
+        asyncio.run(first.transcribe(b"\x77\x77" * 1600))
+    assert not first.available
+    second = scribe.for_route(route)
+    assert second is first
+    assert second is not None
+    assert not second.available

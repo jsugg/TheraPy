@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import json
 import math
 import os
@@ -457,7 +458,8 @@ def configured() -> ScribeSTT | None:
     return _configured
 
 
-_routed_stt: OrderedDict[tuple[str, str, str, tuple[tuple[str, str | bool], ...]], ScribeSTT] = OrderedDict()
+_ROUTE_CACHE_SALT = os.urandom(32)
+_routed_stt: OrderedDict[tuple[str, str, str, str, tuple[tuple[str, str | bool], ...]], ScribeSTT] = OrderedDict()
 _routed_stt_lock = Lock()
 
 
@@ -472,13 +474,18 @@ def for_route(route: STTRoute | None, default: ScribeSTT | None = None) -> Scrib
     if not route.api_key:
         raise InferenceRouteUnavailable("credential_unavailable")
     model = route.model or SCRIBE_MODEL
-    if not route.credential_ref or not route.credential_generation:
+    if not route.credential_ref and not route.route_id:
         return ScribeSTT(
             route.api_key, model=model, zero_retention_params=route.zero_retention_params,
             credential_ref=route.credential_ref,
         )
+    key_tag = (
+        route.credential_generation
+        or hmac.digest(_ROUTE_CACHE_SALT, route.api_key.encode("utf-8"), "sha256").hex()
+    )
     key = (
-        route.credential_ref, route.credential_generation, model, tuple(sorted((route.zero_retention_params or {}).items())),
+        route.credential_ref or "", key_tag, route.route_id, model,
+        tuple(sorted((route.zero_retention_params or {}).items())),
     )
     with _routed_stt_lock:
         stt = _routed_stt.pop(key, None)

@@ -61,9 +61,10 @@ def resolve_llm(account_id: str, purpose: InferencePurpose) -> LLMRoute | None:
         default_model = os.environ.get("THERAPY_LLM_MODEL") or llm_defaults.OLLAMA_MODEL
         local_base = os.environ.get("OLLAMA_BASE_URL") or llm_defaults.OLLAMA_BASE_URL
         direct_base = llm_defaults.ollama_direct_base_url()
-        if route.model != default_model and origin(route.base_url or direct_base) in {
-            origin(local_base), origin(direct_base),
-        }:
+        effective_model = route.model_revision or route.model
+        if (route.model != default_model or effective_model != default_model) and origin(
+            route.base_url or direct_base
+        ) in {origin(local_base), origin(direct_base)}:
             raise InferenceRouteUnavailable("not_admitted")
     return route
 

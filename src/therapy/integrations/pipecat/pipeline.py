@@ -13646,6 +13646,11 @@ def _local_reply_service() -> type[OLLamaLLMService]:
     return cast("type[OLLamaLLMService]", found)
 
 
+_openrouter_before_request: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar(
+    "openrouter_before_request", default=None,
+)
+
+
 def _hosted_free_reply_service() -> type[OpenRouterLLMService]:
     """pipecat's OpenRouter service, building its client over the shared TLS."""
     found = _reply_services.get("openrouter")
@@ -13664,6 +13669,7 @@ def _hosted_free_reply_service() -> type[OpenRouterLLMService]:
                 return _openai_compatible_client(
                     base_url=base_url,
                     default_headers=cast("Mapping[str, str] | None", kwargs.get("default_headers")),
+                    before_request=_openrouter_before_request.get(),
                     **options,
                 )
 
@@ -13709,8 +13715,13 @@ def _route_for_provider(
 
     async def authorize() -> None:
         await asyncio.to_thread(require_credential, "llm", ref, generation)
-        if route is not None and account_id is not None:
-            await asyncio.to_thread(require_route_current, account_id, "chat", route.route_stamp)
+        if account_id is not None:
+            await asyncio.to_thread(
+                require_route_current,
+                account_id,
+                "chat",
+                route.route_stamp if route is not None else "",
+            )
 
     return authorize
 
@@ -13826,18 +13837,22 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
     if provider == "openrouter":
         from pipecat.services.openrouter.llm import OpenRouterLLMService
 
-        return _hosted_free_reply_service()(
-            api_key=key,
-            settings=OpenRouterLLMService.Settings(
-                model=model or llm_defaults.OPENROUTER_MODEL,
-                max_tokens=SPOKEN_REPLY_MAX_TOKENS,
-            ),
-        )
+        token = _openrouter_before_request.set(_route_for_provider(None, account_id))
+        try:
+            return _hosted_free_reply_service()(
+                api_key=key,
+                settings=OpenRouterLLMService.Settings(
+                    model=model or llm_defaults.OPENROUTER_MODEL,
+                    max_tokens=SPOKEN_REPLY_MAX_TOKENS,
+                ),
+            )
+        finally:
+            _openrouter_before_request.reset(token)
     if provider == "openai_compatible":
         return _streaming_route_service(LLMRoute(
             "openai_compatible", model or "gpt-4o-mini", api_key=llm_key(provider),
             base_url=os.getenv("OPENAI_BASE_URL"), credential_ref=default_credential_ref("llm"),
-        ), None)
+        ), account_id)
     if provider == "ollama":
         from pipecat.services.ollama.llm import OLLamaLLMService
 
