@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import os
+import socket
 import stat
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
@@ -96,17 +98,52 @@ def resolve_stt(account_id: str) -> STTRoute | None:
     )
 
 
-_LOOPBACK_HOSTS = frozenset(("localhost", "127.0.0.1", "::1"))
+def canonical_host(host: str) -> str:
+    stripped = host.strip().lower().rstrip(".")
+    if not stripped:
+        return ""
+    if stripped.startswith("[") and stripped.endswith("]"):
+        stripped = stripped[1:-1]
+    try:
+        address: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(stripped)
+    except ValueError:
+        try:
+            address = ipaddress.IPv4Address(socket.inet_aton(stripped))
+        except OSError:
+            try:
+                return stripped.encode("idna").decode("ascii").lower()
+            except UnicodeError:
+                return stripped
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return str(address)
+
+
+def is_loopback_host(host: str) -> bool:
+    normalized = canonical_host(host)
+    if not normalized:
+        return False
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
 
 
 def origin(endpoint: str) -> tuple[str, str, int | None]:
     parts = urlsplit(endpoint)
-    return parts.scheme, (parts.hostname or "").rstrip("."), parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+    scheme = parts.scheme.lower()
+    return (
+        scheme,
+        canonical_host(parts.hostname or ""),
+        parts.port or {"http": 80, "https": 443, "ws": 80, "wss": 443}.get(scheme),
+    )
 
 
 def ollama_origin(endpoint: str) -> tuple[str, str, int | None]:
     scheme, host, port = origin(endpoint)
-    return scheme, ("loopback" if host in _LOOPBACK_HOSTS else host), port
+    return scheme, ("loopback" if is_loopback_host(host) else host), port
 
 
 def safe_ollama_origins(*endpoints: str | None) -> set[tuple[str, str, int | None]]:

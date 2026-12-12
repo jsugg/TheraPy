@@ -994,17 +994,26 @@ def test_explicit_route_refuses_network_in_test_mode(monkeypatch: pytest.MonkeyP
         assert dns.call_count == 0
 
 
+@pytest.mark.parametrize(("server_url", "candidate_url"), [
+    ("http://localhost:11434/v1", "http://127.0.0.1:11434/v1"),
+    ("http://[0:0:0:0:0:0:0:1]:11434/v1", "http://[::1]:11434/v1"),
+    ("http://[::1]:11434/v1", "http://[0:0:0:0:0:0:0:1]:11434/v1"),
+    ("http://[::ffff:127.0.0.1]:11434/v1", "http://127.0.0.1:11434/v1"),
+    ("http://127.0.0.2:11434/v1", "http://[::1]:11434/v1"),
+    ("http://[0:0:0:0:0:ffff:10.0.0.5]:11434/v1", "http://10.0.0.5:11434/v1"),
+    ("http://[2001:db8:0:0::1]:11434/v1", "http://[2001:db8::1]:11434/v1"),
+])
 def test_same_host_ollama_guard_treats_loopback_aliases_as_one_origin(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, server_url: str, candidate_url: str,
 ) -> None:
     from therapy.extensions import InferenceRouteUnavailable, LLMRoute, WorkerPolicy
     from therapy.inference_routing import resolve_llm
 
-    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+    monkeypatch.setenv("OLLAMA_BASE_URL", server_url)
     monkeypatch.delenv("THERAPY_OLLAMA_REMOTE_BASE_URL", raising=False)
     monkeypatch.setenv("THERAPY_LLM_MODEL", "loaded")
     candidate = LLMRoute(
-        "ollama", "loaded", model_revision="different", base_url="http://127.0.0.1:11434/v1",
+        "ollama", "loaded", model_revision="different", base_url=candidate_url,
         retention_policy="local_only", allow_opaque_failover=False,
     )
 
