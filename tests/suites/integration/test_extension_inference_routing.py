@@ -267,24 +267,39 @@ def test_server_key_file_does_not_follow_a_replacement_symlink(
     from therapy.extensions import InferenceRouteUnavailable
     from therapy.inference_routing import llm_key
 
+    secret_dir = (tmp_path / "secrets").resolve()
+    secret_dir.mkdir(mode=0o700)
+    secret_dir.chmod(0o700)
+    fixture_ancestors = {
+        (info.st_dev, info.st_ino)
+        for ancestor in secret_dir.parents
+        for info in (ancestor.stat(),)
+    }
     actual_fstat = os.fstat
 
     def trusted_fixture_ancestors(fd: int) -> os.stat_result:
         info = actual_fstat(fd)
-        if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid():
-            return os.stat_result((info.st_mode & ~0o020, *info[1:]))
+        if stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) in fixture_ancestors:
+            return os.stat_result((info.st_mode & ~0o022, *info[1:]))
         return info
 
     monkeypatch.setattr(os, "fstat", trusted_fixture_ancestors)
     monkeypatch.setenv("THERAPY_LLM", "anthropic")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "environment-key")
-    key = tmp_path / "key"
+    key = secret_dir / "key"
     key.write_text("file-key\n")
     key.chmod(0o600)
     monkeypatch.setenv("THERAPY_LLM_API_KEY_FILE", str(key))
     assert llm_key("anthropic") == "file-key"
 
-    replacement = tmp_path / "replacement-key"
+    secret_dir.chmod(0o770)
+    try:
+        with pytest.raises(InferenceRouteUnavailable, match="credential_unavailable"):
+            llm_key("anthropic")
+    finally:
+        secret_dir.chmod(0o700)
+
+    replacement = secret_dir / "replacement-key"
     key.rename(replacement)
     key.symlink_to(replacement)
     with pytest.raises(InferenceRouteUnavailable, match="credential_unavailable"):
@@ -1357,6 +1372,7 @@ def test_live_scribe_refuses_network_in_test_mode_and_healthy_inherited_skips_lo
     monkeypatch.delenv("THERAPY_ELEVENLABS_API_KEY_FILE", raising=False)
     monkeypatch.delenv("THERAPY_ELEVENLABS_STT_API_KEY_FILE", raising=False)
     monkeypatch.setattr(scribe, "_resolved", False)
+    monkeypatch.setattr(scribe, "_configured", None)
     explicit = STTRoute("elevenlabs", api_key="synthetic")
 
     def resolve_target(_acct: str) -> STTRoute | None:
@@ -1427,6 +1443,7 @@ def test_global_scribe_respects_test_mode_injected_stub_and_skips_local_cuts_wit
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(extensions, "_worker_policies", ())
     monkeypatch.setattr(scribe, "_resolved", False)
+    monkeypatch.setattr(scribe, "_configured", None)
 
     # 1. attach(hub) in test mode with no extension never subscribes network Scribe.
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
@@ -1444,6 +1461,7 @@ def test_global_scribe_respects_test_mode_injected_stub_and_skips_local_cuts_wit
     monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
     monkeypatch.setenv("THERAPY_STREAMING_STT", "1")
     monkeypatch.setattr(scribe, "_resolved", False)
+    monkeypatch.setattr(scribe, "_configured", None)
     decoder = _Decoder()
 
     async def transcribe(

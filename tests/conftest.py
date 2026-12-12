@@ -620,6 +620,36 @@ def foreground_isolation() -> Iterator[None]:
     )
 
 
+@pytest.fixture(autouse=True)
+def scribe_isolation() -> Iterator[None]:
+    """Blame the test that leaves a cached Scribe client behind, not its next victim.
+
+    `scribe.configured()` caches `_configured` and `_resolved` process-wide. A test
+    that monkeypatches `_resolved` without `_configured` leaks its `ScribeSTT` into
+    every later voice test after teardown restores `_resolved` to True.
+    """
+    before_mod = sys.modules.get("therapy.speech.scribe")
+    configured_before = getattr(before_mod, "_configured", None)
+    yield
+    if "therapy.speech.scribe" not in sys.modules:
+        return
+    from therapy.speech import scribe
+
+    with scribe._routed_stt_lock:  # pyright: ignore[reportPrivateUsage]
+        scribe._routed_stt.clear()  # pyright: ignore[reportPrivateUsage]
+    leaked = scribe._configured  # pyright: ignore[reportPrivateUsage]
+    stt_mode = os.environ.get("THERAPY_STT", "").strip().lower()
+    if leaked is not configured_before and stt_mode in ("", "local"):
+        scribe._configured = configured_before  # pyright: ignore[reportPrivateUsage]
+        scribe._resolved = False  # pyright: ignore[reportPrivateUsage]
+        pytest.fail(
+            f"this test left therapy.speech.scribe._configured={leaked!r} behind; "
+            "pair monkeypatch.setattr(scribe, '_resolved', False) with "
+            "monkeypatch.setattr(scribe, '_configured', None)",
+            pytrace=False,
+        )
+
+
 # --- Common building blocks -------------------------------------------------
 
 
