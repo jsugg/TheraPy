@@ -2415,7 +2415,8 @@ def test_queued_in_process_stt_rechecks_route_stamp_before_decoder_starts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import threading
-    from concurrent.futures import ThreadPoolExecutor
+    from collections.abc import Callable
+    from concurrent.futures import Future, ThreadPoolExecutor
 
     from therapy.extensions import SpeechProviderIdentity, STTRoute, WorkerPolicy
     from therapy.inference.types import DecodedUtterance
@@ -2426,21 +2427,21 @@ def test_queued_in_process_stt_rechecks_route_stamp_before_decoder_starts(
     monkeypatch.delenv("THERAPY_INFERENCE_SOCKET", raising=False)
     monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
 
-    strict_now = False
-    local_route = STTRoute("local", retention_policy="local_only", route_id="local-stt", route_stamp="local-stt:1::8")
     strict_route = STTRoute(
         "elevenlabs", api_key="synthetic", allow_local_fallback=False,
         route_id="strict-stt", route_stamp="strict-stt:1:g:9",
     )
+    active_route = STTRoute("local", retention_policy="local_only", route_id="local-stt", route_stamp="local-stt:1::8")
+    allow_local_admit = True
 
     def resolve_stt(_acct: str) -> STTRoute:
-        return strict_route if strict_now else local_route
+        return active_route
 
     def admit(_acct: str, ident: SpeechProviderIdentity) -> bool:
-        return not strict_now if ident.endpoint is None else True
+        return allow_local_admit if ident.endpoint is None else True
 
     def current(_acct: str, _slot: str, stamp: str) -> bool:
-        return stamp == (strict_route.route_stamp if strict_now else local_route.route_stamp)
+        return stamp == active_route.route_stamp
 
     monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
         resolve_stt=resolve_stt, admit_speech_provider=admit, is_route_current=current,
@@ -2454,48 +2455,96 @@ def test_queued_in_process_stt_rechecks_route_stamp_before_decoder_starts(
         nonlocal decoder_calls
         decoder_calls += 1
         return DecodedUtterance(
-            text="should not decode", language="en", language_probability=1.0,
+            text="decoded text", language="en", language_probability=1.0,
             segments=1, implausible=0, rejected=False, no_speech_threshold=no_speech,
         )
 
     monkeypatch.setattr(pipeline, "_transcribe_utterance", spy_transcribe)
 
-    gate_entered = threading.Event()
-    gate_release = threading.Event()
-    pool = ThreadPoolExecutor(max_workers=1)
+    class _SignalingPool(ThreadPoolExecutor):
+        def __init__(self) -> None:
+            super().__init__(max_workers=1)
+            self.submitted: threading.Event | None = None
+
+        def submit[R, **P](self, fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> Future[R]:
+            future = super().submit(fn, *args, **kwargs)
+            if self.submitted is not None:
+                self.submitted.set()
+            return future
+
+    pool = _SignalingPool()
 
     def one_worker_pool(_wc: object) -> ThreadPoolExecutor:
         return pool
 
     monkeypatch.setattr(telemetry, "executor_for", one_worker_pool)
 
-    def hold_executor() -> None:
-        gate_entered.set()
-        assert gate_release.wait(timeout=5.0)
-
     stt_service = object.__new__(pipeline.MultilingualWhisperSTTService)
     stt_service._model = object()  # type: ignore[assignment]
 
-    async def run_queued_inproc() -> None:
-        nonlocal strict_now
+    async def exercise_queued(after_submit: Callable[[], None], *, expect_unavailable: bool) -> None:
+        gate_entered = threading.Event()
+        gate_release = threading.Event()
+
+        def hold_executor() -> None:
+            gate_entered.set()
+            assert gate_release.wait(timeout=5.0)
+
         own_session("inproc-session", account_id="example")
+        pool.submitted = None
         blocker = pool.submit(hold_executor)
-        assert await asyncio.to_thread(gate_entered.wait, 5.0)
-        decode_task = asyncio.create_task(
-            stt_service._decode_audio(  # pyright: ignore[reportPrivateUsage]
-                b"\x01\x10" * 1600, None, 0.5, remote=False, claim=None, language="en",
+        try:
+            assert await asyncio.to_thread(gate_entered.wait, 5.0)
+            submitted = threading.Event()
+            pool.submitted = submitted
+            decode_task = asyncio.create_task(
+                stt_service._decode_audio(  # pyright: ignore[reportPrivateUsage]
+                    b"\x01\x10" * 1600, None, 0.5, remote=False, claim=None, language="en",
+                )
             )
+            assert await asyncio.to_thread(submitted.wait, 5.0)
+            after_submit()
+            gate_release.set()
+            blocker.result(timeout=5.0)
+            if expect_unavailable:
+                with pytest.raises(pipeline._TranscriptionUnavailable):  # pyright: ignore[reportPrivateUsage]
+                    await decode_task
+            else:
+                decoded = await decode_task
+                assert decoded.text == "decoded text"
+        finally:
+            pool.submitted = None
+            gate_release.set()
+
+    def switch_to_strict() -> None:
+        nonlocal active_route, allow_local_admit
+        active_route = strict_route
+        allow_local_admit = False
+
+    def bump_local_epoch_only() -> None:
+        nonlocal active_route
+        active_route = STTRoute(
+            "local", retention_policy="local_only", route_id="local-stt", route_stamp="local-stt:1::10",
         )
-        await asyncio.sleep(0.05)
-        strict_now = True
-        gate_release.set()
-        blocker.result(timeout=5.0)
-        with pytest.raises(pipeline._TranscriptionUnavailable):  # pyright: ignore[reportPrivateUsage]
-            await decode_task
+
+    def keep_unchanged() -> None:
+        return None
 
     try:
-        asyncio.run(run_queued_inproc())
+        # 1. Queued local decode switched to strict STT after executor submission -> 0 decoder calls.
+        asyncio.run(exercise_queued(switch_to_strict, expect_unavailable=True))
+        assert decoder_calls == 0
+
+        # 2. Queued local decode with stamp-only epoch bump (admission still True) -> 0 decoder calls.
+        active_route = STTRoute(
+            "local", retention_policy="local_only", route_id="local-stt", route_stamp="local-stt:1::8",
+        )
+        allow_local_admit = True
+        asyncio.run(exercise_queued(bump_local_epoch_only, expect_unavailable=True))
+        assert decoder_calls == 0
+
+        # 3. Control: unchanged epoch after executor submission -> decodes once.
+        asyncio.run(exercise_queued(keep_unchanged, expect_unavailable=False))
+        assert decoder_calls == 1
     finally:
-        gate_release.set()
         pool.shutdown(wait=True)
-    assert decoder_calls == 0
