@@ -12,8 +12,8 @@ turn never opens a connection. A turn cancelled mid-way, refused, or trimmed
 to other audio than Scribe heard keeps nothing. A Scribe failure is reported as
 `stt.provider_fallback` and the worker decodes the turn without it.
 
-Off unless `THERAPY_STT=elevenlabs` in the main process, and only with the
-inference service, which is where the worker finds the transcript.
+Enabled by the server STT setting or an extension resolver. The inference
+service keeps the transcript for the worker.
 """
 
 from __future__ import annotations
@@ -28,6 +28,13 @@ from typing import Final, Protocol
 
 import numpy as np
 
+from therapy import extensions
+from therapy.extensions import InferenceRouteUnavailable, STTRoute
+from therapy.inference_routing import (
+    require_route_current,
+    resolve_stt,
+    voice_account_id,
+)
 from therapy.observability.logging import emit_event
 from therapy.perception.stt import TranscriptQuality
 from therapy.speech import scribe
@@ -48,16 +55,28 @@ def _first_loud(pcm: bytes) -> int:
 class LiveScribe:
     """One turn's frames to Scribe as they arrive; its transcript to `remember` on acceptance."""
 
-    def __init__(self, stt: scribe.ScribeSTT, remember: Remember) -> None:
+    def __init__(
+        self, stt: scribe.ScribeSTT, remember: Remember, *,
+        account_id: str | None = None, route: STTRoute | None = None,
+    ) -> None:
         self._stt = stt
         self._remember = remember
+        self._account_id = account_id
+        self._route = route
+
+    async def _check_route(self) -> None:
+        if self._account_id is not None and self._route is not None:
+            await asyncio.to_thread(require_route_current, self._account_id, "live_stt", self._route.route_stamp)
 
     async def run(self, stream: TurnAudioStream) -> None:
         if stream.rate != RATE:
             return
         try:
             await self._run(stream)
+        except InferenceRouteUnavailable:
+            return
         except scribe.ScribeError as failure:
+            await asyncio.to_thread(scribe.report_route_failure, self._route, failure)
             emit_event(
                 "stt.provider_fallback",
                 severity=logging.WARNING,
@@ -72,11 +91,13 @@ class LiveScribe:
     async def _run(self, stream: TurnAudioStream) -> None:
         heard = await self._hear(stream)
         if heard is not None:
+            await self._check_route()
             await self._remember(*heard)
 
     async def _hear(self, stream: TurnAudioStream) -> _LiveTranscript | None:
         held: list[bytes] = []
         events = stream.events()
+        now = asyncio.get_running_loop().time
         async for item in events:
             if isinstance(item, SpanMark) and item.kind == "cancelled" or isinstance(item, TurnEnded):
                 return None
@@ -90,7 +111,17 @@ class LiveScribe:
             first_loud = sum(len(pcm) for pcm in held[:-1]) // 2 + _first_loud(item.pcm)
             digest = hashlib.sha256()
             samples = 0
-            async with self._stt.session() as session:
+            if self._account_id is not None:
+                await asyncio.to_thread(scribe.admit_route, self._account_id, "live_stt", self._route, self._stt)
+            checked_at = now()
+
+            async def authorize_send(commit: bool) -> None:
+                nonlocal checked_at
+                if commit or now() - checked_at >= 0.25:
+                    checked_at = now()
+                    await self._check_route()
+
+            async with self._stt.session(authorize_send=authorize_send) as session:
                 for pcm in held:
                     await session.send(pcm)
                     digest.update(pcm)
@@ -115,13 +146,21 @@ class LiveScribe:
         return None
 
 
-async def _watch(stream: TurnAudioStream, stt: scribe.ScribeSTT) -> None:
+async def _watch(stream: TurnAudioStream, default: scribe.ScribeSTT | None) -> None:
     from therapy.inference.client import InferenceUnavailable, inference_client
 
     session_id = getattr(stream, "session_id", None)
     account_id = getattr(stream, "account_id", DEFAULT_ACCOUNT_ID)
     if isinstance(session_id, str) and isinstance(account_id, str):
         own_session(session_id, account_id=account_id)
+    try:
+        owner = await asyncio.to_thread(voice_account_id, account_id)
+        route = await asyncio.to_thread(resolve_stt, owner)
+        stt = scribe.for_route(route, default)
+    except InferenceRouteUnavailable:
+        return
+    if stt is None:
+        return
     client = inference_client()
 
     async def remember(
@@ -129,11 +168,11 @@ async def _watch(stream: TurnAudioStream, stt: scribe.ScribeSTT) -> None:
     ) -> None:
         await client.remember_transcript(
             stream.turn_id, sha256=sha256, samples=samples, first_loud=first_loud, text=text, language=language,
-            quality=quality,
+            quality=quality, route_stamp=route.route_stamp if route else None,
         )
 
     with contextlib.suppress(InferenceUnavailable):
-        await LiveScribe(stt, remember).run(stream)
+        await LiveScribe(stt, remember, account_id=owner, route=route).run(stream)
 
 
 class IngestHub(Protocol):
@@ -142,9 +181,12 @@ class IngestHub(Protocol):
 
 def attach(hub: IngestHub, stt: scribe.ScribeSTT | None = None) -> Callable[[], None] | None:
     """Stream every live turn on `hub` to Scribe; None when Scribe or the service is off."""
-    stt = stt or scribe.configured()
-    if stt is None or not os.environ.get("THERAPY_INFERENCE_SOCKET"):
+    if not os.environ.get("THERAPY_INFERENCE_SOCKET"):
         return None
+    if stt is None and not any(policy.resolve_stt is not None for policy in extensions.worker_policies()):
+        stt = scribe.configured()
+        if stt is None:
+            return None
     watching: set[asyncio.Task[None]] = set()
 
     def on_turn(stream: TurnAudioStream) -> None:

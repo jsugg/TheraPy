@@ -1940,6 +1940,30 @@ class InferenceService:
             return
         await self._end_recall(job, None)
 
+    def _transcript_cache(self, frame: Frame) -> tuple[str, str | None, TranscriptQuality] | None:
+        from therapy.inference_routing import stt_route_is_current, voice_account_id
+
+        header = frame.header
+        account = cast(str, header["account_id"])
+        turn_key = (account, cast(str | None, header.get("session_id")), cast(str, header["turn_id"]))
+        stamp = cast(str | None, header.get("route_stamp"))
+
+        def current(candidate: str | None) -> bool:
+            return stt_route_is_current(voice_account_id(account), candidate)
+
+        if header["type"] == "remember_transcript":
+            self._streamed_turns.remember_transcript(
+                turn_key, sha256=cast(str, header["sha256"]), samples=cast(int, header["samples"]),
+                first_loud=cast(int, header["first_loud"]), text=cast(str, header["text"]),
+                language=cast(str | None, header["language"]),
+                quality=cast(TranscriptQuality, header.get("quality", "unknown")),
+                route_stamp=stamp, route_current=current,
+            )
+            return None
+        return self._streamed_turns.recall_transcript(
+            turn_key, frame.payload, route_stamp=stamp, route_current=current,
+        )
+
     async def _connection(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
@@ -1965,29 +1989,10 @@ class InferenceService:
                     self._expedite(frame, connection)
                 elif message_type == "cancel":
                     await self._cancel(cast(str, frame.header["id"]), connection)
-                elif message_type == "remember_transcript":
-                    self._streamed_turns.remember_transcript(
-                        (
-                            cast(str, frame.header["account_id"]),
-                            cast(str | None, frame.header.get("session_id")),
-                            cast(str, frame.header["turn_id"]),
-                        ),
-                        sha256=cast(str, frame.header["sha256"]),
-                        samples=cast(int, frame.header["samples"]),
-                        first_loud=cast(int, frame.header["first_loud"]),
-                        text=cast(str, frame.header["text"]),
-                        language=cast(str | None, frame.header["language"]),
-                        quality=cast(TranscriptQuality, frame.header.get("quality", "unknown")),
-                    )
-                elif message_type == "recall_transcript":
-                    recalled = self._streamed_turns.recall_transcript(
-                        (
-                            cast(str, frame.header["account_id"]),
-                            cast(str | None, frame.header.get("session_id")),
-                            cast(str, frame.header["turn_id"]),
-                        ),
-                        frame.payload,
-                    )
+                elif message_type in {"remember_transcript", "recall_transcript"}:
+                    recalled = await asyncio.to_thread(self._transcript_cache, frame)
+                    if message_type == "remember_transcript":
+                        continue
                     await connection.send({
                         "type": "recalled_transcript", "id": frame.header["id"],
                         "text": None if recalled is None else recalled[0],

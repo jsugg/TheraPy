@@ -28,7 +28,14 @@ import httpx
 import numpy as np
 from numpy.typing import NDArray
 
+from therapy.dialogue.llm_transport import denial_from_response
 from therapy.dialogue.persona import persona_for
+from therapy.extensions import (
+    InferenceRouteUnavailable,
+    SpeechProviderIdentity,
+    TTSRoute,
+)
+from therapy.inference_routing import report_provider_status, require_credential
 from therapy.speech import tts
 
 if TYPE_CHECKING:
@@ -194,6 +201,9 @@ class ElevenLabsProvider:
         base_url: str = ELEVENLABS_URL,
         transport: httpx.AsyncBaseTransport | None = None,
         sync_transport: httpx.BaseTransport | None = None,
+        credential_ref: str | None = None,
+        credential_generation: str = "",
+        zero_retention_params: Mapping[str, str | bool] | None = None,
     ) -> None:
         self._api_key = api_key
         self._model = model
@@ -203,6 +213,9 @@ class ElevenLabsProvider:
         self._sync_transport = sync_transport
         self._client: httpx.AsyncClient | None = None
         self._resting_until = 0.0
+        self._credential_ref = credential_ref
+        self._credential_generation = credential_generation
+        self._zero_retention_params = dict(zero_retention_params or {})
 
     def __repr__(self) -> str:
         return f"ElevenLabsProvider(model={self._model!r})"
@@ -210,6 +223,17 @@ class ElevenLabsProvider:
     @property
     def name(self) -> str:
         return "elevenlabs"
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    def identity(self, route: TTSRoute | None, voice: str) -> SpeechProviderIdentity:
+        return SpeechProviderIdentity(
+            "tts", f"{self._base_url.rstrip('/')}/v1/text-to-speech/{voice}/stream", self._model,
+            route.retention_policy if route else None, self._credential_ref, self._credential_generation,
+            zero_retention_enforced=disables_retention(self._zero_retention_params),
+        )
 
     @property
     def sample_rate(self) -> int:
@@ -238,10 +262,10 @@ class ElevenLabsProvider:
             body["language_code"] = _primary_language(language)
         return body
 
-    def _stream_args(self, voice: str) -> tuple[str, dict[str, str], dict[str, str]]:
+    def _stream_args(self, voice: str) -> tuple[str, dict[str, str | bool], dict[str, str]]:
         return (
             f"/v1/text-to-speech/{voice}/stream",
-            {"output_format": f"pcm_{PCM_SAMPLE_RATE}"},
+            {**self._zero_retention_params, "output_format": f"pcm_{PCM_SAMPLE_RATE}"},
             {"xi-api-key": self._api_key},
         )
 
@@ -259,15 +283,21 @@ class ElevenLabsProvider:
             return None
         return self._failed(f"HTTP {response.status_code}", response.status_code)
 
+    def _report_denial(self, response: httpx.Response) -> None:
+        if (denial := denial_from_response(response)) is not None:
+            report_provider_status("tts", self._credential_ref, self._credential_generation, denial)
+
     async def synthesize_stream(
         self, text: str, *, voice: str, language: str, speed: float = 1.0
     ) -> AsyncGenerator[bytes, None]:
+        await asyncio.to_thread(require_credential, "tts", self._credential_ref, self._credential_generation)
         if self._client is None:
             self._client = httpx.AsyncClient(
                 base_url=self._base_url,
                 timeout=_ELEVENLABS_TIMEOUT,
                 verify=self._verify(),
                 transport=self._transport,
+                trust_env=False, follow_redirects=False,
             )
         failure: SpeechProviderError | None = None
         samples = _WholeSamples()
@@ -281,7 +311,9 @@ class ElevenLabsProvider:
                 json=self._body(text, language, speed),
             ) as response:
                 failure = self._refusal(response)
-                if failure is None:
+                if failure is not None:
+                    await asyncio.to_thread(self._report_denial, response)
+                else:
                     async for chunk in response.aiter_bytes():
                         if pcm := samples.feed(chunk):
                             yield pcm
@@ -291,6 +323,7 @@ class ElevenLabsProvider:
             raise failure
 
     def synthesize(self, text: str, *, voice: str, language: str, speed: float = 1.0) -> bytes:
+        require_credential("tts", self._credential_ref, self._credential_generation)
         failure: SpeechProviderError | None = None
         samples = _WholeSamples()
         pcm = b""
@@ -302,6 +335,7 @@ class ElevenLabsProvider:
                     timeout=_ELEVENLABS_TIMEOUT,
                     verify=self._verify(),
                     transport=self._sync_transport,
+                    trust_env=False, follow_redirects=False,
                 ) as client,
                 client.stream(
                     "POST",
@@ -312,7 +346,9 @@ class ElevenLabsProvider:
                 ) as response,
             ):
                 failure = self._refusal(response)
-                if failure is None:
+                if failure is not None:
+                    self._report_denial(response)
+                else:
                     pcm = b"".join(
                         samples.feed(chunk) for chunk in response.iter_bytes()
                     )
@@ -387,7 +423,27 @@ def provider_from_environment(
             model=environ.get("THERAPY_ELEVENLABS_MODEL", "").strip()
             or ELEVENLABS_MODEL,
             voices=_elevenlabs_voices(environ),
+            credential_ref=environ.get("THERAPY_ELEVENLABS_TTS_CREDENTIAL_REF") or None,
         )
     raise ValueError(
         f"THERAPY_TTS must be one of {', '.join(_PROVIDERS)}, not {name!r}"
     )
+
+
+def provider_for_route(route: TTSRoute | None) -> SpeechProvider:
+    if route is None:
+        return provider_from_environment()
+    if route.provider == "kokoro":
+        return KokoroProvider()
+    if not route.api_key:
+        raise InferenceRouteUnavailable("credential_unavailable")
+    return ElevenLabsProvider(
+        route.api_key, model=route.model or ELEVENLABS_MODEL,
+        voices=route.voices or ELEVENLABS_VOICES,
+        credential_ref=route.credential_ref, credential_generation=route.credential_generation,
+        zero_retention_params=route.zero_retention_params,
+    )
+
+
+def disables_retention(params: Mapping[str, str | bool]) -> bool:
+    return params.get("enable_logging") in (False, "false")

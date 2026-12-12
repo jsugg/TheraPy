@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, cast
 import httpx
 import pytest
 
+from therapy.dialogue.policy_completion import ProviderRequestFailed
 from therapy.dialogue.responder import make_text_responder
 from therapy.memory import summarizer
 
@@ -254,7 +255,7 @@ def test_session_summary_does_not_retry_unrelated_bad_request(
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama.test/v1")
     requests = _stub_responses(monkeypatch, [(400, {"error": "model not found"})])
 
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(ProviderRequestFailed, match="provider_http_400"):
         asyncio.run(
             summarizer.complete(
                 "Summarize.", "Hello.", provider="ollama", max_tokens=200
@@ -300,7 +301,7 @@ def test_session_summary_does_not_retry_max_tokens_error_with_echoed_reasoning_e
         ],
     )
 
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(ProviderRequestFailed, match="provider_http_400"):
         asyncio.run(
             summarizer.complete(
                 "Summarize.", "Hello.", provider="ollama", max_tokens=91

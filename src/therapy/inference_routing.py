@@ -1,0 +1,221 @@
+"""Resolve inference routes and enforce extension hooks at provider boundaries."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import stat
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import ExitStack
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from therapy import extensions, llm_defaults
+from therapy.extensions import (
+    CredentialSlot,
+    InferencePurpose,
+    InferenceRouteUnavailable,
+    LLMRoute,
+    ProviderQuotaOrAuthError,
+    RouteSlot,
+    SpeechProviderIdentity,
+    STTRoute,
+    TTSRoute,
+)
+
+
+def canonical_account_id(account_id: str, data_dir: Path) -> str:
+    from therapy.lifecycle import account_for_root
+    from therapy.voice.fence import DEFAULT_ACCOUNT_ID
+
+    return account_for_root(data_dir) if account_id == DEFAULT_ACCOUNT_ID else account_id
+
+
+def _resolve[T](resolvers: Iterable[Callable[[], T | None]]) -> T | None:
+    selected: T | None = None
+    for resolve in resolvers:
+        failure: InferenceRouteUnavailable | None = None
+        try:
+            route = resolve()
+        except InferenceRouteUnavailable as error:
+            route = None
+            failure = InferenceRouteUnavailable(error.reason)
+        except Exception:
+            route = None
+            failure = InferenceRouteUnavailable("resolver_error")
+        if failure is not None:
+            raise failure
+        if route is not None:
+            if selected is not None:
+                raise InferenceRouteUnavailable("multiple_routes")
+            selected = route
+    return selected
+
+
+def resolve_llm(account_id: str, purpose: InferencePurpose) -> LLMRoute | None:
+    route = _resolve(
+        lambda hook=hook: hook(account_id, purpose)
+        for policy in extensions.worker_policies() if (hook := policy.resolve_llm) is not None
+    )
+    if route is not None and route.provider == "ollama":
+        default_model = os.environ.get("THERAPY_LLM_MODEL") or llm_defaults.OLLAMA_MODEL
+        local_base = os.environ.get("OLLAMA_BASE_URL") or llm_defaults.OLLAMA_BASE_URL
+        direct_base = llm_defaults.ollama_direct_base_url()
+        if route.model != default_model and origin(route.base_url or direct_base) in {
+            origin(local_base), origin(direct_base),
+        }:
+            raise InferenceRouteUnavailable("not_admitted")
+    return route
+
+
+def resolve_tts(account_id: str) -> TTSRoute | None:
+    return _resolve(
+        lambda hook=hook: hook(account_id)
+        for policy in extensions.worker_policies() if (hook := policy.resolve_tts) is not None
+    )
+
+
+def resolve_stt(account_id: str) -> STTRoute | None:
+    return _resolve(
+        lambda hook=hook: hook(account_id)
+        for policy in extensions.worker_policies() if (hook := policy.resolve_stt) is not None
+    )
+
+
+def origin(endpoint: str) -> tuple[str, str, int | None]:
+    parts = urlsplit(endpoint)
+    return parts.scheme, (parts.hostname or "").rstrip("."), parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+
+
+def require_route_current(account_id: str, slot: RouteSlot, stamp: str) -> None:
+    try:
+        if all(
+            hook(account_id, slot, stamp)
+            for policy in extensions.worker_policies() if (hook := policy.is_route_current) is not None
+        ):
+            return
+    except Exception:
+        pass
+    raise InferenceRouteUnavailable("route_revoked")
+
+
+def require_credential(slot: CredentialSlot, ref: str | None, generation: str) -> None:
+    try:
+        if ref is None or all(
+            hook(slot, ref, generation)
+            for policy in extensions.worker_policies() if (hook := policy.is_credential_available) is not None
+        ):
+            return
+    except Exception:
+        pass
+    raise InferenceRouteUnavailable("credential_unavailable")
+
+
+def require_speech_admission(account_id: str, identity: SpeechProviderIdentity) -> None:
+    try:
+        if all(
+            hook(account_id, identity)
+            for policy in extensions.worker_policies() if (hook := policy.admit_speech_provider) is not None
+        ):
+            return
+    except Exception:
+        pass
+    raise InferenceRouteUnavailable("not_admitted")
+
+
+def report_provider_status(
+    slot: CredentialSlot, ref: str | None, generation: str, error: ProviderQuotaOrAuthError,
+) -> None:
+    if ref is None:
+        return
+    for policy in extensions.worker_policies():
+        if policy.report_provider_status is not None:
+            try:
+                policy.report_provider_status(slot, ref, generation, error.status, error.retry_after_s)
+            except Exception:
+                continue
+
+
+def _secret_file(path: Path) -> str:
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("Invalid credential path")
+    owners = {0, os.geteuid()}
+    with ExitStack() as stack:
+        parent = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+        stack.callback(os.close, parent)
+        for part in path.parts[1:-1]:
+            parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, parent)
+            info = os.fstat(parent)
+            if info.st_uid not in owners or info.st_mode & 0o022:
+                raise ValueError("Untrusted credential directory")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid not in owners or info.st_mode & 0o077:
+            raise ValueError("Untrusted credential file")
+        key = os.read(fd, 16_385)
+        if len(key) > 16_384:
+            raise ValueError("Credential too large")
+        return key.decode().strip()
+
+
+def environment_key(
+    file_var: str, key_var: str, environ: Mapping[str, str] = os.environ,
+) -> str | None:
+    path = environ.get(file_var)
+    if not path:
+        return environ.get(key_var) or None
+    try:
+        key = _secret_file(Path(path))
+        if key:
+            return key
+    except (ValueError, OSError):
+        pass
+    raise InferenceRouteUnavailable("credential_unavailable")
+
+
+def llm_key(provider: str) -> str | None:
+    key_var = {
+        "anthropic": "ANTHROPIC_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
+        "openai_compatible": "OPENAI_API_KEY",
+    }.get(provider)
+    if key_var is None:
+        return None
+    if provider == os.getenv("THERAPY_LLM", "anthropic").lower():
+        return environment_key("THERAPY_LLM_API_KEY_FILE", key_var)
+    return os.getenv(key_var) or None
+
+
+def default_credential_ref(slot: CredentialSlot) -> str | None:
+    return os.getenv({
+        "llm": "THERAPY_LLM_CREDENTIAL_REF",
+        "tts": "THERAPY_ELEVENLABS_TTS_CREDENTIAL_REF",
+        "stt": "THERAPY_ELEVENLABS_STT_CREDENTIAL_REF",
+    }[slot]) or None
+
+
+async def resolve_chat_route(account_id: str) -> LLMRoute | None:
+    return await asyncio.to_thread(resolve_llm, account_id, "chat")
+
+
+def report_speech_status(
+    slot: CredentialSlot, ref: str | None, generation: str, status: int | None, retry_after_s: float | None = None,
+) -> None:
+    if status == 401 or status == 402 or status == 403 or status == 429:
+        report_provider_status(slot, ref, generation, ProviderQuotaOrAuthError(status, retry_after_s=retry_after_s))
+
+
+def voice_account_id(account_id: str) -> str:
+    return canonical_account_id(account_id, Path(os.getenv("THERAPY_DATA_DIR", "data")))
+
+
+def stt_route_is_current(account_id: str, stamp: str | None) -> bool:
+    try:
+        if stamp is None:
+            return resolve_stt(account_id) is None
+        require_route_current(account_id, "live_stt", stamp)
+    except InferenceRouteUnavailable:
+        return False
+    return True

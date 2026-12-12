@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 from therapy import llm_defaults
 from therapy.dialogue.dispatch import (
@@ -22,6 +22,7 @@ from therapy.dialogue.dispatch import (
     active_reply_dispatch,
     admit_provider,
 )
+from therapy.dialogue.llm_transport import post_completion
 from therapy.dialogue.policy import (
     build_system_prompt,
     plain_text_reply_note,
@@ -34,14 +35,11 @@ from therapy.dialogue.policy_completion import (
     messages_with_metadata,
 )
 from therapy.dialogue.styles import DEFAULT_CONVERSATION_STYLE, ConversationStyle
+from therapy.extensions import InferenceRouteUnavailable, LLMRoute
+from therapy.inference_routing import llm_key
 from therapy.knowledge.context import TurnContext
-from therapy.llm_compat import post_ollama_completion
 from therapy.memory.summarizer import LOCAL_REPLY_MAX_TOKENS
 from therapy.observability.capture_policy import active_metadata_capture
-from therapy.observability.telemetry import outbound_tls_context
-
-if TYPE_CHECKING:
-    from anthropic.types import MessageParam
 
 # One prior conversation turn as the chat APIs expect it: a role and its text.
 Message = dict[str, str]
@@ -141,11 +139,13 @@ class _AnthropicResponder:
     built per call without one, it parsed the CA bundle on main's loop (R27b).
     """
 
-    def __init__(self, model: str) -> None:
+    def __init__(self, model: str, route: LLMRoute | None = None) -> None:
         self._model = model
+        self._route = route
+        self._endpoint = anthropic_messages_endpoint(route.base_url if route else None)
 
     def check_policy(self) -> None:
-        check_completion_policy(anthropic_messages_endpoint())
+        check_completion_policy(self._endpoint, self._route)
 
     async def respond(
         self,
@@ -165,28 +165,28 @@ class _AnthropicResponder:
     async def complete_messages(self, messages: list[Message]) -> str:
         system = "\n\n".join(message["content"] for message in messages if message["role"] == "system")
         conversation = [message for message in messages if message["role"] in ("user", "assistant")]
-        if active_metadata_capture.get() is not None:
+        route = self._route
+        max_tokens = (route.max_tokens if route else None) or 1_024
+        if active_metadata_capture.get() is not None or route is not None:
+            if route is not None:
+                self.check_policy()
             identity = active_admitted_provider.get()
             if identity is None:
                 raise ProviderNotAdmitted("Provider admission denied")
-            return await messages_with_metadata(identity.endpoint, system, conversation, max_tokens=1_024)
-
-        from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
-
-        # The SDK's own client defaults (timeouts, limits, keep-alive), over the
-        # shared context; closed with the call, as its own client never was.
-        async with AsyncAnthropic(
-            api_key=os.environ["ANTHROPIC_API_KEY"],
-            http_client=DefaultAsyncHttpxClient(verify=outbound_tls_context()),
-        ) as client:
-            message = await client.messages.create(
-                model=self._model,
-                system=system,
-                messages=cast("list[MessageParam]", conversation),
-                max_tokens=1_024,
+            return await messages_with_metadata(
+                identity.endpoint, system, conversation, max_tokens=max_tokens, route=route,
             )
+        key = llm_key("anthropic")
+        if not key:
+            raise InferenceRouteUnavailable("credential_unavailable")
+        response = await post_completion(
+            self._endpoint,
+            {"model": self._model, "system": system, "messages": conversation, "max_tokens": max_tokens},
+            {"x-api-key": key, "anthropic-version": "2023-06-01"},
+            route=None,
+        )
         return "".join(
-            block.text for block in message.content if block.type == "text"
+            str(block["text"]) for block in response.json()["content"] if block["type"] == "text"
         ).strip()
 
 
@@ -205,15 +205,17 @@ class _OpenAICompatibleResponder:
         *,
         thinking_off: bool = False,
         max_tokens: int | None = None,
+        route: LLMRoute | None = None,
     ) -> None:
         self._model = model
         self._base_url = base_url
         self._api_key = api_key
         self._thinking_off = thinking_off
         self._max_tokens = max_tokens
+        self._route = route
 
     def check_policy(self) -> None:
-        check_completion_policy(self._base_url.rstrip("/") + "/chat/completions")
+        check_completion_policy(self._base_url.rstrip("/") + "/chat/completions", self._route)
 
     async def respond(
         self,
@@ -234,38 +236,23 @@ class _OpenAICompatibleResponder:
         ])
 
     async def complete_messages(self, messages: list[Message]) -> str:
-        import httpx
-
-        metadata = active_metadata_capture.get()
+        route = self._route
+        endpoint = self._base_url.rstrip("/") + "/chat/completions"
         payload: dict[str, object] = {"model": self._model, "messages": messages}
         if self._thinking_off:
             payload["reasoning_effort"] = "none"
         if self._max_tokens is not None:
             payload["max_tokens"] = self._max_tokens
         headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
-        if metadata is not None:
-            return await complete_with_metadata(
-                self._base_url.rstrip("/") + "/chat/completions", payload, headers=headers,
-            )
-        async with httpx.AsyncClient(
-            base_url=self._base_url, timeout=60, verify=outbound_tls_context()
-        ) as http:
-            if self._thinking_off:
-                response, _ = await post_ollama_completion(
-                    http, "/chat/completions", payload
-                )
-            else:
-                response = await http.post(
-                    "/chat/completions",
-                    json=payload,
-                    headers=headers,
-                )
-            response.raise_for_status()
-            data = response.json()
-        return str(data["choices"][0]["message"]["content"]).strip()
+        if active_metadata_capture.get() is not None or route is not None:
+            if route is not None:
+                self.check_policy()
+            return await complete_with_metadata(endpoint, payload, headers=headers, route=route)
+        response = await post_completion(endpoint, payload, headers, route=None, ollama_compat=self._thinking_off)
+        return str(response.json()["choices"][0]["message"]["content"]).strip()
 
 
-def make_text_responder() -> _DeterministicResponder | _AnthropicResponder | _OpenAICompatibleResponder:
+def make_text_responder(route: LLMRoute | None = None) -> _DeterministicResponder | _AnthropicResponder | _OpenAICompatibleResponder:
     """Select the request/response responder the way ``make_llm_service`` does.
 
     ``THERAPY_LLM`` chooses the provider and ``THERAPY_LLM_MODEL`` overrides the
@@ -273,6 +260,24 @@ def make_text_responder() -> _DeterministicResponder | _AnthropicResponder | _Op
     turn speak through the same model. Test mode short-circuits to a deterministic
     reply that needs no provider or credentials.
     """
+    if route is not None:
+        if route.provider == "anthropic":
+            return _AnthropicResponder(route.model, route)
+        if route.provider == "openrouter":
+            if not route.api_key:
+                raise InferenceRouteUnavailable("credential_unavailable")
+            base = route.base_url or "https://openrouter.ai/api/v1"
+        elif route.provider == "ollama":
+            base = route.base_url or llm_defaults.ollama_direct_base_url()
+        else:
+            base = route.base_url or "https://api.openai.com/v1"
+        return _OpenAICompatibleResponder(
+            route.model, base, route.api_key,
+            thinking_off=route.thinking_mode == "off" or (
+                route.provider == "ollama" and route.thinking_mode == "default"
+            ),
+            max_tokens=route.max_tokens, route=route,
+        )
     if os.environ.get("THERAPY_TEST_MODE") == "1":
         return _DeterministicResponder()
     provider = os.environ.get("THERAPY_LLM", "anthropic")
@@ -283,7 +288,12 @@ def make_text_responder() -> _DeterministicResponder | _AnthropicResponder | _Op
         return _OpenAICompatibleResponder(
             model or llm_defaults.OPENROUTER_MODEL,
             "https://openrouter.ai/api/v1",
-            os.environ["OPENROUTER_API_KEY"],
+            llm_key("openrouter"),
+        )
+    if provider == "openai_compatible":
+        return _OpenAICompatibleResponder(
+            model or "gpt-4o-mini", os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+            llm_key("openai_compatible"),
         )
     if provider == "ollama":
         raw_budget = os.environ.get(
@@ -307,9 +317,12 @@ def make_text_responder() -> _DeterministicResponder | _AnthropicResponder | _Op
     raise ValueError(f"Unknown THERAPY_LLM provider: {provider!r}")
 
 
-async def complete_policy_reply(messages: Callable[[], list[Message]]) -> str:
-    responder = make_text_responder()
-    responder.check_policy()
+async def complete_policy_reply(
+    messages: Callable[[], list[Message]], route: LLMRoute | None = None,
+) -> str:
+    responder = make_text_responder() if route is None else make_text_responder(route)
+    if route is None:
+        responder.check_policy()
     return await responder.complete_messages(messages())
 
 

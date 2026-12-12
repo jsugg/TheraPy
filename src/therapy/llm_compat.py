@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import cast
 
 import httpx
@@ -49,11 +49,16 @@ async def post_ollama_completion(
     client: httpx.AsyncClient,
     url: str,
     payload: Mapping[str, object],
+    *,
+    headers: Mapping[str, str] | None = None,
+    before_retry: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[httpx.Response, bool]:
-    response = await client.post(url, json=dict(payload))
+    response = await client.post(url, json=dict(payload), headers=headers)
     if not rejects_reasoning_effort(response):
         return response, False
 
     fallback = dict(payload)
     fallback.pop("reasoning_effort", None)
-    return await client.post(url, json=fallback), True
+    if before_retry is not None:
+        await before_retry()
+    return await client.post(url, json=fallback, headers=headers), True

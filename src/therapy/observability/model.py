@@ -120,6 +120,7 @@ class Provider(StrEnum):
 
     ANTHROPIC = "anthropic"
     OPENROUTER = "openrouter"
+    OPENAI_COMPATIBLE = "openai_compatible"
     OLLAMA = "ollama"
     UNKNOWN = "unknown"
 
@@ -192,6 +193,7 @@ class Destination(StrEnum):
 
     ANTHROPIC = "anthropic"
     OPENROUTER = "openrouter"
+    OPENAI_COMPATIBLE = "openai_compatible"
     OLLAMA = "ollama"
     WEBPUSH = "webpush"
     EMBEDDING_DOWNLOAD = "embedding_download"

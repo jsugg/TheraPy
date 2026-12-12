@@ -64,6 +64,9 @@ async def _serve_until_terminated(service: WorkerService, index: int) -> None:
         if hold is not None:
             hold.cancel()
             await asyncio.gather(hold, return_exceptions=True)
+        from therapy.dialogue.llm_transport import close_llm_clients
+
+        await close_llm_clients()
 
 
 def _parent_to_watch(parent_pid_env: str) -> int:

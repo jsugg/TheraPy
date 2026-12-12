@@ -42,6 +42,7 @@ def main() -> int:
     _die_with_parent()
     os.environ["THERAPY_INFERENCE_PROCESS"] = "1"
     from therapy import __version__
+    from therapy.extensions import load_worker_policy_extensions
     from therapy.inference.service import (
         HangSettings,
         InferenceService,
@@ -61,6 +62,7 @@ def main() -> int:
         service_version=__version__,
         environment=config.environment,
     )
+    load_worker_policy_extensions()
     # This loop's own heartbeat, beside the server's, at the server's cadence.
     beacon = open_supervisor_channel(INFERENCE_LOOP, component="inference")
     service = InferenceService(

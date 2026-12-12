@@ -576,3 +576,47 @@ def test_elevenlabs_applies_speed_to_each_stream_and_returns_the_audio() -> None
     assert [
         json.loads(request.content)["voice_settings"]["speed"] for request in recorder.requests
     ] == [0.85, 1.15, 0.85]
+
+
+def test_explicit_elevenlabs_route_uses_stock_voice_and_separate_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.extensions import TTSRoute
+    from therapy.speech.providers import provider_for_route
+
+    _elevenlabs(monkeypatch)
+    monkeypatch.setenv("THERAPY_ELEVENLABS_VOICE_LUNA", "env-voice")
+    route = TTSRoute("elevenlabs", api_key="foreign-key", model="test-model")
+    provider = provider_for_route(route)
+    other = provider_for_route(route)
+    assert isinstance(provider, ElevenLabsProvider)
+    assert other is not provider
+    assert provider.model == "test-model"
+    assert provider.voice_for("en", "luna") == _LUNA
+
+
+def test_denied_tts_without_local_fallback_keeps_the_reply_text_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    from therapy import extensions
+    from therapy.extensions import TTSRoute, WorkerPolicy
+
+    _elevenlabs(monkeypatch)
+    synthesis = _AnsweringSynthesis()
+    _delegated_voice(monkeypatch, synthesis)
+    route = TTSRoute("elevenlabs", api_key="foreign-key", route_stamp="voice:3:1:1", allow_local_fallback=False)
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        is_route_current=lambda _account, _slot, _stamp: False,
+    ),))
+    voice = pipeline._bind_connection_voice(
+        KokoroTTSSettings(voice="af_heart", language=Language.EN), account_id="account", route=route,
+    )
+    recorder = _Recorder(_pcm(b"\x01\x00"))
+    speech = voice._speech
+    assert isinstance(speech, ElevenLabsProvider)
+    speech._transport = recorder.transport
+
+    [frames] = _speak(voice, "The words are still here.")
+    assert _audio(frames) == []
+    [terminal] = [frame for frame in frames if isinstance(frame, pipeline._SynthesisTruncatedFrame)]
+    assert terminal.text_only
+    assert recorder.requests == []
+    assert synthesis.requests == []

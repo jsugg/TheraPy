@@ -1188,7 +1188,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         _expensive_limits = None
         app.state.offer_snapshot_reader = None
         try:
-            await reader.close()
+            from therapy.dialogue.llm_transport import close_llm_clients
+
+            try:
+                await close_llm_clients()
+            finally:
+                await reader.close()
         finally:
             _let_go_of_the_data_dir()
 

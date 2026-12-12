@@ -327,6 +327,7 @@ function audioTurnOutcome(r) {
   if (typeof status !== "string" || !OUTCOME_STATUSES.has(status)) throw new WireError("field", "status");
   message.status = status;
   message.revision = r.integer("revision");
+  if (r.has("reason")) message.reason = r.matching("reason", WORD);
   if (r.has("retryable")) message.retryable = r.boolean("retryable");
   if (r.has("quiet")) message.quiet = r.boolean("quiet");
   return message;

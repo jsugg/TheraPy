@@ -12,23 +12,29 @@ import asyncio
 import uuid
 from dataclasses import dataclass
 
+from therapy import extensions
 from therapy.accounts.scope import current_account
 from therapy.dialogue.dispatch import (
     ReplyDispatch,
     admit_provider,
     qualified_reply_outcome,
     resolve_reply_dispatch,
+    unavailable_reply,
 )
 from therapy.dialogue.language_choice import dominant_language, label_language
+from therapy.dialogue.llm_transport import llm_request_scope
 from therapy.dialogue.policy import request_crisis_country
 from therapy.dialogue.publication import reserve_display
 from therapy.dialogue.responder import Message, TextResponder, make_text_responder
 from therapy.extensions import (
     AssistantTurnCommit,
+    InferenceRouteUnavailable,
+    ProviderQuotaOrAuthError,
     ReplyPolicyContext,
     safety_action_turns,
 )
 from therapy.inference.client import warm_timeout_s
+from therapy.inference_routing import canonical_account_id, resolve_chat_route
 from therapy.knowledge.context import ContextAssembler
 from therapy.knowledge.embeddings import recall_priority
 from therapy.knowledge.user_model import UserModel
@@ -85,7 +91,7 @@ class TextTurnService:
         self.model = model or UserModel()
         self.store = store or MemoryStore(self.model.data_dir)
         self.context = context or ContextAssembler(self.model, self.store)
-        self.responder = responder or make_text_responder()
+        self.responder = responder
 
     async def turn(
         self,
@@ -167,6 +173,8 @@ class TextTurnService:
         safety_action = False
         account = current_account.get()
         owner = account.account_id if account else DEFAULT_ACCOUNT_ID
+        if extensions.worker_policies():
+            owner = await asyncio.to_thread(canonical_account_id, owner, self.store.data_dir)
         try:
             try:
                 async with asyncio.timeout_at(deadline):
@@ -188,27 +196,32 @@ class TextTurnService:
                     ))
 
                 dispatch = resolve()
-                if dispatch is None:
-                    dispatched = True
-                    async with asyncio.timeout_at(deadline):
-                        reply = await self.responder.respond(
-                            text, context, history=history, language=language, persona=persona,
-                            style=self.store.get_conversation_style(),
-                        )
-                else:
-                    async def generate(effective: ReplyDispatch) -> str:
-                        nonlocal dispatched
-                        check = getattr(self.responder, "check_policy", None)
+                async def generate(effective: ReplyDispatch | None) -> str:
+                    nonlocal dispatched
+                    route = await resolve_chat_route(owner) if self.responder is None else None
+                    responder = self.responder
+                    if responder is None:
+                        responder = make_text_responder() if route is None else make_text_responder(route)
+                    if effective is not None and route is None:
+                        check = getattr(responder, "check_policy", None)
                         if callable(check):
                             check()
                         else:
                             admit_provider(effective, None, metadata_only_supported=False)
-                        dispatched = True
-                        return await self.responder.respond(
+                    dispatched = True
+                    with llm_request_scope(owner, "chat", deadline):
+                        return await responder.respond(
                             text, context, history=history, language=language, persona=persona,
-                            style=effective.context.style,
+                            style=effective.context.style if effective else self.store.get_conversation_style(),
                         )
 
+                if dispatch is None:
+                    try:
+                        async with asyncio.timeout_at(deadline):
+                            reply = await generate(None)
+                    except (InferenceRouteUnavailable, ProviderQuotaOrAuthError):
+                        reply = unavailable_reply(language)
+                else:
                     outcome = await qualified_reply_outcome(dispatch, generate, resolve, deadline=deadline)
                     reply, safety_action = outcome.text, outcome.safety_action
                 if not reply.strip():

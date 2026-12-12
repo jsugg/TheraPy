@@ -405,6 +405,7 @@ async def _finalize_under_one_lease(
     test_mode: bool,
     is_hosted: Callable[[str], bool],
     granted_lease: int | None = None,
+    account_id: str | None = None,
 ) -> bool:
     """Generate all artifacts and close the session; whether its lease refused that.
 
@@ -506,7 +507,7 @@ async def _finalize_under_one_lease(
         else:
             from therapy.dialogue.dispatch import background_reply_source
 
-            with background_reply_source(store.data_dir, session_id):
+            with background_reply_source(store.data_dir, session_id, account_id=account_id):
                 artifacts = await generate_session_artifacts(
                     turns, user_model, session_id, distill=_distillation_under(lease_g)
                 )
@@ -614,6 +615,7 @@ def finalize_on_mains_word(
     stores: FinalizerStores,
     test_mode: bool,
     done: Callable[[str], None],
+    account_id: str | None = None,
 ) -> None:
     """Run the one pass main granted, under the lease it read; a worker's `finalize_start`.
 
@@ -648,6 +650,7 @@ def finalize_on_mains_word(
                     test_mode=test_mode,
                     is_hosted=_held_by_nobody,
                     granted_lease=lease_g,
+                    account_id=account_id,
                 )
             )
 

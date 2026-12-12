@@ -21,7 +21,8 @@ import json
 import math
 import os
 import time
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections import OrderedDict
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import (
     AbstractAsyncContextManager,
     AsyncExitStack,
@@ -30,11 +31,25 @@ from contextlib import (
 )
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Final, Protocol, cast
 from urllib.parse import urlencode
 
 import numpy as np
 
+from therapy.extensions import (
+    InferenceRouteUnavailable,
+    SpeechProviderIdentity,
+    SpeechSlot,
+    STTRoute,
+)
+from therapy.inference_routing import (
+    default_credential_ref,
+    report_speech_status,
+    require_credential,
+    require_route_current,
+    require_speech_admission,
+)
 from therapy.perception.stt import TranscriptQuality
 from therapy.speech import providers
 
@@ -137,8 +152,13 @@ type Connect = Callable[[str, dict[str, str]], AbstractAsyncContextManager[_Sock
 def _websockets_connect(url: str, headers: dict[str, str]) -> AbstractAsyncContextManager[_Socket]:
     from websockets.asyncio.client import connect
 
-    return connect(
-        url, additional_headers=headers, open_timeout=None, close_timeout=_CLOSE_TIMEOUT_S, max_size=2**20,
+    class NoRedirect(connect):
+        def process_redirect(self, exc: Exception) -> Exception | str:
+            return exc
+
+    return NoRedirect(
+        url, additional_headers=headers, open_timeout=None, close_timeout=_CLOSE_TIMEOUT_S,
+        max_size=2**20, proxy=None,
     )
 
 
@@ -166,8 +186,8 @@ def _message(raw: str | bytes) -> dict[str, object]:
         raise ScribeError("bad_message")
     fields = cast(dict[str, object], message)
     kind = fields.get("message_type")
-    if kind in _ERRORS:
-        raise ScribeError(str(kind))
+    if isinstance(kind, str) and kind in _ERRORS:
+        raise ScribeError(kind, {"auth_error": 401, "quota_exceeded": 402, "rate_limited": 429}.get(kind))
     return fields
 
 
@@ -178,9 +198,13 @@ class ScribeSession:
     transcripts never back up and a server error ends the next send.
     """
 
-    def __init__(self, socket: _Socket, result_timeout_s: float, *, language: str | None) -> None:
+    def __init__(
+        self, socket: _Socket, result_timeout_s: float, *, language: str | None,
+        authorize_send: Callable[[bool], Awaitable[None]] | None = None,
+    ) -> None:
         self._socket = socket
         self._result_timeout_s = result_timeout_s
+        self._authorize_send = authorize_send
         #: A forced language: Scribe then sends no `committed_transcript_with_timestamps`.
         self._language = language
         self._transcript: ScribeTranscript | None = None
@@ -225,6 +249,9 @@ class ScribeSession:
 
     async def send(self, pcm: bytes, *, commit: bool = False) -> None:
         self._raise_failure()
+        if self._authorize_send is not None:
+            await self._authorize_send(commit)
+            self._raise_failure()
         async with asyncio.timeout(self._result_timeout_s):
             await self._socket.send(json.dumps({
                 "message_type": "input_audio_chunk",
@@ -256,6 +283,7 @@ class ScribeSTT:
         connect_timeout_s: float = CONNECT_TIMEOUT_S,
         result_timeout_s: float = RESULT_TIMEOUT_S,
         clock: Callable[[], float] = time.monotonic,
+        zero_retention_params: Mapping[str, str | bool] | None = None,
     ) -> None:
         self._api_key = api_key
         self._model = model
@@ -264,6 +292,7 @@ class ScribeSTT:
         self._connect_timeout_s = connect_timeout_s
         self._result_timeout_s = result_timeout_s
         self._clock = clock
+        self._zero_retention_params = dict(zero_retention_params or {})
         self._resting_until = float("-inf")
 
     def __repr__(self) -> str:
@@ -277,6 +306,14 @@ class ScribeSTT:
     def model(self) -> str:
         return self._model
 
+    def identity(self, slot: SpeechSlot, route: STTRoute | None) -> SpeechProviderIdentity:
+        return SpeechProviderIdentity(
+            slot, self._url, self._model, route.retention_policy if route else None,
+            route.credential_ref if route else default_credential_ref("stt"),
+            route.credential_generation if route else "",
+            zero_retention_enforced=providers.disables_retention(self._zero_retention_params),
+        )
+
     @property
     def available(self) -> bool:
         return self._clock() >= self._resting_until
@@ -286,6 +323,8 @@ class ScribeSTT:
 
     def _session_url(self, language: str | None) -> str:
         query: dict[str, str] = {
+            **{key: str(value).lower() if isinstance(value, bool) else value
+               for key, value in self._zero_retention_params.items()},
             "model_id": self._model,
             "audio_format": f"pcm_{RATE}",
             "commit_strategy": "manual",
@@ -298,7 +337,10 @@ class ScribeSTT:
         return f"{self._url}?{urlencode(query)}"
 
     @asynccontextmanager
-    async def session(self, language: str | None = None) -> AsyncGenerator[ScribeSession]:
+    async def session(
+        self, language: str | None = None, *,
+        authorize_send: Callable[[bool], Awaitable[None]] | None = None,
+    ) -> AsyncGenerator[ScribeSession]:
         """A started session; raises `ScribeError` (and rests Scribe) on any failure."""
         failure: ScribeError | None = None
         try:
@@ -312,9 +354,12 @@ class ScribeSTT:
                     raise ScribeError("no_session")
                 session = ScribeSession(
                     socket, self._result_timeout_s, language=_language_code(language) if language else None,
+                    authorize_send=authorize_send,
                 )
                 stack.push_async_callback(session.close)
                 yield session
+        except InferenceRouteUnavailable:
+            raise
         except Exception as exc:  # noqa: BLE001 - every failure falls back
             failure = _failure(exc)
         if failure is not None:
@@ -396,3 +441,45 @@ def configured() -> ScribeSTT | None:
         _configured = stt_from_environment()
         _resolved = True
     return _configured
+
+
+_routed_stt: OrderedDict[tuple[str, str, str, tuple[tuple[str, str | bool], ...]], ScribeSTT] = OrderedDict()
+_routed_stt_lock = Lock()
+
+
+def for_route(route: STTRoute | None, default: ScribeSTT | None = None) -> ScribeSTT | None:
+    if route is None:
+        return default if default is not None else configured()
+    if route.provider == "local":
+        return None
+    if not route.api_key:
+        raise InferenceRouteUnavailable("credential_unavailable")
+    model = route.model or SCRIBE_MODEL
+    if not route.credential_ref or not route.credential_generation:
+        return ScribeSTT(route.api_key, model=model, zero_retention_params=route.zero_retention_params)
+    key = (
+        route.credential_ref, route.credential_generation, model, tuple(sorted((route.zero_retention_params or {}).items())),
+    )
+    with _routed_stt_lock:
+        stt = _routed_stt.pop(key, None)
+        if stt is None:
+            stt = ScribeSTT(route.api_key, model=model, zero_retention_params=route.zero_retention_params)
+        _routed_stt[key] = stt
+        if len(_routed_stt) > 16:
+            _routed_stt.popitem(last=False)
+        return stt
+
+
+def admit_route(account_id: str, slot: SpeechSlot, route: STTRoute | None, stt: ScribeSTT) -> None:
+    identity = stt.identity(slot, route)
+    require_credential("stt", identity.credential_ref, identity.credential_generation)
+    require_speech_admission(account_id, identity)
+    if route is not None:
+        require_route_current(account_id, slot, route.route_stamp)
+
+
+def report_route_failure(route: STTRoute | None, failure: ScribeError) -> None:
+    report_speech_status(
+        "stt", route.credential_ref if route else default_credential_ref("stt"),
+        route.credential_generation if route else "", failure.status,
+    )
