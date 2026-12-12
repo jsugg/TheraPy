@@ -1838,3 +1838,143 @@ def test_complete_policy_reply_preserves_ollama_fallback_and_rechecks_stamp(
     with pytest.raises(ProviderRequestFailed):
         asyncio.run(run_with_dispatch(d_all, keyed_without_ref))
     assert calls == ["primary.example.test"]
+
+
+def test_open_voice_rechecks_local_tts_admission_after_policy_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pipecat.frames.frames import Frame
+    from pipecat.services.kokoro.tts import KokoroTTSSettings
+    from pipecat.transcriptions.language import Language
+
+    from tests.suites.unit.test_tts_providers import (
+        _AnsweringSynthesis,  # pyright: ignore[reportPrivateUsage]
+        _audio,  # pyright: ignore[reportPrivateUsage]
+        _delegated_voice,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.extensions import SpeechProviderIdentity, WorkerPolicy
+    from therapy.integrations.pipecat import pipeline
+
+    allow_local = False
+
+    def admit(_acct: str, identity: SpeechProviderIdentity) -> bool:
+        return allow_local and identity.endpoint is None and identity.slot == "tts"
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(admit_speech_provider=admit),))
+    synthesis = _AnsweringSynthesis()
+    _delegated_voice(monkeypatch, synthesis)
+    voice = pipeline._bind_connection_voice(  # pyright: ignore[reportPrivateUsage]
+        KokoroTTSSettings(voice="af_heart", language=Language.EN),
+        account_id="example", route_unavailable=True,
+    )
+    voice._sample_rate = 16000  # pyright: ignore[reportPrivateUsage]
+
+    async def speak_turns() -> tuple[list[Frame | None], list[Frame | None]]:
+        nonlocal allow_local
+        first = [frame async for frame in voice.run_tts("Silent while blocked.", "turn-1")]
+        allow_local = True
+        second = [frame async for frame in voice.run_tts("Spoken guidance on the same connection.", "turn-2")]
+        return first, second
+
+    first_frames, second_frames = asyncio.run(speak_turns())
+    assert len(_audio(first_frames)) == 0
+    assert len(synthesis.requests) > 0
+    assert len(_audio(second_frames)) > 0
+
+
+def test_inflight_batch_and_live_stt_recheck_local_admission_on_strict_switch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from tests.suites.unit.test_live_speech_is_read_while_it_is_spoken import (
+        PAUSED,
+        _Decoder,  # pyright: ignore[reportPrivateUsage]
+        _pcm,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.suites.unit.test_live_speech_is_read_while_it_is_spoken import (
+        _Stream as _StreamingStream,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.extensions import SpeechProviderIdentity, STTRoute, WorkerPolicy
+    from therapy.inference import client
+    from therapy.integrations.pipecat import pipeline
+    from therapy.speech import scribe
+    from therapy.voice import streaming_stt
+    from therapy.voice.fence import own_session
+
+    # 1. Batch STT: started with allow_local_fallback=True, switched to strict before Scribe 402.
+    strict_now = False
+    route_permissive = STTRoute(
+        "elevenlabs", api_key="synthetic", credential_ref="stt-ref",
+        allow_local_fallback=True, route_id="stt-a", route_stamp="stt-a:1:g:1",
+    )
+
+    def resolve_batch(_acct: str) -> STTRoute:
+        return route_permissive
+
+    def admit_speech(_acct: str, identity: SpeechProviderIdentity) -> bool:
+        if identity.endpoint is None:
+            return not strict_now
+        return True
+
+    def current(_acct: str, _slot: str, _stamp: str) -> bool:
+        return True
+
+    async def fail_after_switch(*_args: object, **_kwargs: object) -> scribe.ScribeTranscript:
+        nonlocal strict_now
+        strict_now = True
+        raise scribe.ScribeError("quota_exceeded", status=402)
+
+    def fake_for_route(_route: STTRoute | None, _default: scribe.ScribeSTT | None = None) -> scribe.ScribeSTT:
+        return fake_stt
+
+    fake_stt = scribe.ScribeSTT("synthetic", credential_ref="stt-ref")
+    monkeypatch.setattr(fake_stt, "transcribe", fail_after_switch)
+    monkeypatch.setattr(scribe, "for_route", fake_for_route)
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        resolve_stt=resolve_batch, admit_speech_provider=admit_speech, is_route_current=current,
+    ),))
+
+    async def run_batch() -> None:
+        own_session("batch-session", account_id="example")
+        with pytest.raises(pipeline._TranscriptionUnavailable):  # pyright: ignore[reportPrivateUsage]
+            await pipeline._heard_by_scribe(b"\x01\x10" * 1600, "en", 0.5, turn_id=None)  # pyright: ignore[reportPrivateUsage]
+
+    asyncio.run(run_batch())
+
+    # 2. Live streaming STT: started local, reassigned to strict STT before piece dispatch.
+    strict_now = False
+    monkeypatch.setenv("THERAPY_INFERENCE_SOCKET", str(tmp_path / "infer.sock"))
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        resolve_stt=lambda _acct: STTRoute("local", retention_policy="local_only", route_id="local-stt"),
+        admit_speech_provider=admit_speech,
+    ),))
+    decoder = _Decoder()
+    forgotten: list[str] = []
+
+    async def transcribe(
+        pcm: bytes, *, no_speech: float, language: str | None, **_kwargs: object,
+    ) -> object:
+        return decoder(pcm, no_speech, language)
+
+    async def forget_turn(turn_id: str) -> None:
+        forgotten.append(turn_id)
+
+    monkeypatch.setattr(client, "inference_client", lambda: SimpleNamespace(
+        transcribe=transcribe, forget_turn=forget_turn,
+    ))
+    class _SwitchingStream(_StreamingStream):
+        async def events(self):
+            nonlocal strict_now
+            async for event in super().events():
+                strict_now = True
+                yield event
+
+    pcm = _pcm(PAUSED)
+    live_stream = _SwitchingStream(pcm, (0, len(pcm) // 2))
+    live_stream.account_id = "example"  # type: ignore[attr-defined]
+    live_stream.session_id = "live-session"  # type: ignore[attr-defined]
+    asyncio.run(streaming_stt._watch(live_stream))  # pyright: ignore[reportPrivateUsage]
+    assert len(decoder.calls) == 0
+    assert forgotten == [live_stream.turn_id]

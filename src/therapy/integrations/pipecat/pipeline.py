@@ -3093,8 +3093,9 @@ async def _heard_by_scribe(
     if the inference service kept one for exactly this audio (`live_scribe`).
     A Scribe failure is reported and the local recogniser decodes instead.
     """
-    from therapy.extensions import InferenceRouteUnavailable
+    from therapy.extensions import InferenceRouteUnavailable, SpeechProviderIdentity
     from therapy.inference_routing import (
+        require_speech_admission,
         resolve_stt,
         voice_account_id,
     )
@@ -3103,19 +3104,44 @@ async def _heard_by_scribe(
 
     route = None
     owner = session_owner().account_id
-    if any(policy.resolve_stt is not None or policy.admit_speech_provider is not None
-           for policy in extensions.worker_policies()):
+    has_speech_policy = any(
+        policy.resolve_stt is not None or policy.admit_speech_provider is not None
+        for policy in extensions.worker_policies()
+    )
+
+    async def _local_stt_permitted() -> bool:
+        if not has_speech_policy:
+            return True
+
+        def _check_local() -> bool:
+            if any(policy.admit_speech_provider is not None for policy in extensions.worker_policies()):
+                require_speech_admission(owner, SpeechProviderIdentity("batch_stt", None, "local", "local_only", None))
+                return True
+            try:
+                current = resolve_stt(owner)
+            except InferenceRouteUnavailable as error:
+                return error.allow_local_fallback
+            return current is None or current.provider == "local" or current.allow_local_fallback
+
+        try:
+            return await asyncio.to_thread(_check_local)
+        except InferenceRouteUnavailable:
+            return False
+
+    if has_speech_policy:
         owner = await asyncio.to_thread(voice_account_id, owner)
         try:
             route = await asyncio.to_thread(resolve_stt, owner)
         except InferenceRouteUnavailable as error:
-            if not error.allow_local_fallback:
+            if not error.allow_local_fallback or not await _local_stt_permitted():
                 raise _TranscriptionUnavailable from None
             return None
     fallback = route is None or route.allow_local_fallback
     try:
         stt = scribe.for_route(route)
         if stt is None:
+            if not await _local_stt_permitted():
+                raise _TranscriptionUnavailable
             return None
         heard: scribe.ScribeTranscript | None = None
         await asyncio.to_thread(scribe.admit_route, owner, "batch_stt", route, stt)
@@ -3140,21 +3166,22 @@ async def _heard_by_scribe(
             await asyncio.to_thread(scribe.check_route_current, owner, "batch_stt", route, stt)
     except scribe.ScribeError as failure:
         await asyncio.to_thread(scribe.report_route_failure, route, failure)
+        allow_local = fallback and await _local_stt_permitted()
         emit_event(
             "stt.provider_fallback",
             severity=logging.WARNING,
             component="voice",
             operation="elevenlabs",
-            outcome="fallback" if fallback else "unavailable",
+            outcome="fallback" if allow_local else "unavailable",
             error_type=failure.reason,
             http_status=failure.status,
             turn_id=turn_id,
         )
-        if fallback:
+        if allow_local:
             return None
         raise _TranscriptionUnavailable from None
     except InferenceRouteUnavailable:
-        if fallback:
+        if fallback and await _local_stt_permitted():
             return None
         raise _TranscriptionUnavailable from None
     detected = heard.language or language
@@ -4702,6 +4729,24 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 self._allow_local_fallback if route is None
                 else (route.provider == "kokoro" or route.allow_local_fallback)
             )
+            has_speech_admission = self._speech_account is not None and any(
+                policy.admit_speech_provider is not None for policy in extensions.worker_policies()
+            )
+
+            async def _recheck_local_tts(current: bool) -> bool:
+                if not has_speech_admission or self._speech_account is None:
+                    return current
+                from therapy.inference_routing import require_speech_admission
+
+                try:
+                    await asyncio.to_thread(
+                        require_speech_admission, self._speech_account,
+                        SpeechProviderIdentity("tts", None, "kokoro", "local_only", None),
+                    )
+                    return True
+                except InferenceRouteUnavailable:
+                    return False
+
             if speech is not None and speech.available:
                 spoke = False
                 try:
@@ -4744,6 +4789,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                     if spoke:
                         return
                 except (SpeechProviderError, InferenceRouteUnavailable) as failure:
+                    if not spoke:
+                        permit_local = await _recheck_local_tts(permit_local)
                     emit_event(
                         "tts.provider_fallback",
                         severity=logging.WARNING,
@@ -4757,16 +4804,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                         self._speech_cutoffs.add(context_id)
                         yield _SynthesisTruncatedFrame(context_id=context_id)
                         return
-            if permit_local and self._speech_account is not None:
-                from therapy.inference_routing import require_speech_admission
-
-                try:
-                    await asyncio.to_thread(
-                        require_speech_admission, self._speech_account,
-                        SpeechProviderIdentity("tts", None, "kokoro", "local_only", None),
-                    )
-                except InferenceRouteUnavailable:
-                    permit_local = False
+            permit_local = await _recheck_local_tts(permit_local)
             if not permit_local:
                 self._speech_cutoffs.add(context_id)
                 yield _SynthesisTruncatedFrame(context_id=context_id, text_only=True)
