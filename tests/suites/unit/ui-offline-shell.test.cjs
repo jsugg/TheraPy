@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const { createHash, webcrypto } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
@@ -6,87 +7,77 @@ const vm = require("node:vm");
 
 const staticDir = path.resolve(__dirname, "../../../src/therapy/server/static");
 const html = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");
-const uiScripts = [...html.matchAll(/<script src="(\/ui\/[^\"]+)"/g)].map((match) => match[1]);
+const uiScripts = [...html.matchAll(/<script src="(\/ui\/[^"]+)"/g)].map((match) => match[1]);
+const source = fs.readFileSync(process.env.THERAPY_SW_MUTANT || path.join(staticDir, "sw.js"), "utf8");
+const cacheName = source.match(/const CACHE = "([^"]+)"/)[1];
+const manifest = cacheName.slice("therapy-shell-".length);
+const HEADER = "X-Therapy-Shell-Manifest";
+const OLD = "therapy-shell-previous";
 
-test("a cold service-worker install caches every UI script the page loads", async () => {
+function asset(body = "shell", version = manifest, status = 200) {
+  return new Response(body, { status, headers: version ? { [HEADER]: version } : {} });
+}
+
+function worker(options = {}) {
   const handlers = new Map();
-  const cached = new Set();
-  const context = vm.createContext({
-    caches: { open: async () => ({ addAll: async (urls) => urls.forEach((url) => cached.add(url)) }) },
-    self: {
-      addEventListener: (name, handler) => handlers.set(name, handler),
-      skipWaiting: async () => {},
-      clients: { matchAll: async () => [{ postMessage() {} }] },
-    },
-  });
-  vm.runInContext(fs.readFileSync(path.join(staticDir, "sw.js"), "utf8"), context);
-  let installed;
-  handlers.get("install")({ waitUntil: (promise) => { installed = promise; } });
-  await installed;
-  assert.ok(uiScripts.length > 0, "the page must declare UI scripts");
-  const missing = uiScripts.filter((url) => !cached.has(url));
-  assert.deepEqual(missing, [], "UI modules missing from the cold offline shell");
-});
-
-test("cold install caches account-gate.js when served (200) and skips it on 404 (accounts off)", async () => {
-  for (const status of [200, 404]) {
-    const handlers = new Map();
-    const put = [];
-    const context = vm.createContext({
-      fetch: async (url) => new Response("gate", { status, headers: { "X-Url": url } }),
-      caches: {
-        open: async () => ({
-          addAll: async () => {},
-          put: async (url) => put.push(url),
-        }),
-      },
-      self: {
-        addEventListener: (name, handler) => handlers.set(name, handler),
-        skipWaiting: async () => {},
-        clients: { matchAll: async () => [{ postMessage() {} }] },
-      },
-    });
-    vm.runInContext(fs.readFileSync(path.join(staticDir, "sw.js"), "utf8"), context);
-    let installed;
-    handlers.get("install")({ waitUntil: (promise) => { installed = promise; } });
-    await installed;
-    assert.deepEqual(put, status === 200 ? ["/ui/account-gate.js"] : []);
-  }
-});
-
-function worker(status, shell) {
-  const handlers = new Map();
-  const cached = [];
+  const version = options.version ?? manifest;
+  const current = "therapy-shell-" + version;
+  const previous = new Map([["/", asset("previous shell", "previous")]]);
+  const stores = options.stores ?? new Map([[OLD, previous]]);
+  if (!stores.has(current)) stores.set(current, new Map());
+  const active = stores.get(current);
+  const windows = options.windows ?? [];
   const messages = [];
   const timers = [];
-  let claimed = false;
-  const optionsSeen = [];
-  vm.runInNewContext(fs.readFileSync(path.join(staticDir, "sw.js"), "utf8"), {
-    URL, AbortSignal,
+  const registration = options.registration ?? {};
+  let skips = 0;
+  let claims = 0;
+  let updated = 0;
+  let globalMatches = 0;
+  let cacheScans = 0;
+  const cacheKey = (input) => {
+    const url = new URL(typeof input === "string" ? input : input.url, "https://example.test");
+    return url.pathname + url.search;
+  };
+  vm.runInNewContext((options.source ?? source).replace(`const CACHE = "${cacheName}"`, `const CACHE = "${current}"`), {
+    URL, URLSearchParams, AbortSignal, Response, crypto: webcrypto,
     setTimeout: (callback) => timers.push(callback),
-    fetch: async () => new Response("deploy response", { status }),
+    fetch: options.fetch ?? (async () => asset("shell", version)),
     caches: {
-      keys: async () => [],
-      match: async (key) => {
-        assert.equal(key, "/");
-        return shell;
+      keys: async () => { cacheScans += 1; options.onCacheScan?.(); return [...stores.keys()]; },
+      delete: async (name) => stores.delete(name),
+      match: async (input) => {
+        globalMatches += 1;
+        return previous.get(cacheKey(input))?.clone();
       },
-      open: async () => ({ put: async (...args) => cached.push(args) }),
+      open: async (name) => {
+        if (!stores.has(name)) stores.set(name, new Map());
+        const cache = stores.get(name);
+        return {
+          addAll: async (paths) => paths.forEach((url) => cache.set(url, asset())),
+          match: async (input) => cache.get(cacheKey(input))?.clone(),
+          put: async (input, response) => cache.set(cacheKey(input), response),
+        };
+      },
     },
     self: {
+      location: { origin: "https://example.test" },
+      registration: Object.assign(registration, { update: async () => { updated += 1; } }),
       addEventListener: (name, handler) => handlers.set(name, handler),
+      skipWaiting: async () => { skips += 1; },
       clients: {
-        claim: async () => { claimed = true; },
-        matchAll: async (options) => {
-          optionsSeen.push(options);
-          return [1, 2].map((id) => ({ postMessage: (data) => {
-            if (data.type === "sw_activated") assert.equal(claimed, true);
-            messages.push([id, JSON.parse(JSON.stringify(data))]);
-          } }));
-        },
+        claim: async () => { claims += 1; },
+        matchAll: async () => windows.map((id) => ({ id, postMessage: (data) => {
+          messages.push([id, JSON.parse(JSON.stringify(data))]);
+        } })),
       },
     },
   });
+  function event(name, args = {}) {
+    let promise;
+    handlers.get(name)({ ...args, waitUntil: (result) => { promise = result; } });
+    return promise;
+  }
   function request(pathname, mode = "navigate") {
     let response;
     handlers.get("fetch")({
@@ -95,60 +86,204 @@ function worker(status, shell) {
     });
     return response;
   }
-  return { handlers, request, cached, messages, optionsSeen, timers };
+  return {
+    active, stores, windows, messages, timers, event, request,
+    get skips() { return skips; },
+    get claims() { return claims; },
+    get updated() { return updated; },
+    get globalMatches() { return globalMatches; },
+    get cacheScans() { return cacheScans; },
+  };
 }
 
-for (const status of [502, 503]) {
-  test(`a navigation served HTTP ${status} opens the cached shell`, async () => {
-    const shell = new Response("cached shell");
-    const { request, cached, messages, timers } = worker(status, shell);
-    const response = await request("/conversation?from=push");
-    assert.equal(response.status, 200);
-    assert.equal(await response.text(), "cached shell");
-    assert.deepEqual(cached, []);
-    assert.equal(timers.length, 1);
-    timers[0]();
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(messages[0]?.[1], {
-      type: "telemetry",
-      event: { name: "shell_fetch", outcome: "error", dropped_events: 1 },
-    });
+for (const legacyVersion of ["v101", "v103"]) {
+  test(`an installed ${legacyVersion} client receives the first manifest-v2 activation without SKIP_WAITING`, async () => {
+    const old = "therapy-shell-" + legacyVersion;
+    const version = "b".repeat(64);
+    const probe = worker({ version, stores: new Map([[old, new Map()]]), windows: [1] });
+    await probe.event("install");
+    assert.equal(probe.skips, 1, "legacy pages cannot ask a waiting worker to activate");
+    assert.equal((await probe.active.get("/").text()), "shell");
+    await probe.event("activate");
+    assert.equal(probe.claims, 0);
+    assert.ok(probe.stores.has(old));
+    assert.deepEqual(probe.messages.filter(([, data]) => data.type === "sw_activated"),
+      [[1, { type: "sw_activated", version: "therapy-shell-" + version }]]);
   });
 }
-test("5xx subresources, shell cache misses and navigation 4xx return the origin response", async () => {
-  for (const [status, mode, shell] of [
-    [503, "cors", new Response("cached shell")],
-    [502, "navigate", undefined],
-    [404, "navigate", new Response("cached shell")],
-  ]) {
-    const { request, cached } = worker(status, shell);
-    assert.equal((await request("/", mode)).status, status);
-    assert.deepEqual(cached, []);
+
+test("a cold service-worker install caches every UI script the page loads", async () => {
+  const probe = worker();
+  await probe.event("install");
+  assert.ok(uiScripts.length > 0, "the page must declare UI scripts");
+  assert.deepEqual(uiScripts.filter((url) => !probe.active.has(url)), []);
+});
+
+test("cold install caches account-gate.js when present and skips it on 404", async () => {
+  for (const status of [200, 404]) {
+    const probe = worker({ fetch: async (url) => asset("gate", manifest,
+      url === "/ui/account-gate.js" ? status : 200) });
+    await probe.event("install");
+    assert.equal(probe.active.has("/ui/account-gate.js"), status === 200);
   }
 });
+
+for (const url of ["/", "/ui/account-gate.js"]) {
+  test("9a: install rejects a successful headerless response at " + url, async () => {
+    const probe = worker({ fetch: async (path) => asset("bytes", path === url ? null : manifest) });
+    await assert.rejects(probe.event("install"), /manifest/i);
+    assert.equal(probe.skips, 0);
+  });
+}
+
+test("9a: install rejects changed bytes even with the correct manifest header", async () => {
+  const digest = createHash("sha256").update("expected").digest("hex");
+  const probe = worker({ source: source.replace("const ASSET_DIGESTS = null;",
+    'const ASSET_DIGESTS = {"/": "' + digest + '"};'), fetch: async () => asset("tampered") });
+  await assert.rejects(probe.event("install"), /digest/i);
+});
+
+test("9b: mismatched network bytes never reach the page or replace its cache", async () => {
+  const probe = worker({ fetch: async () => asset("tomorrow", "next-manifest") });
+  probe.active.set("/app.js", asset("active bytes"));
+  const response = await probe.request("/app.js", "cors");
+  assert.equal(await response.text(), "active bytes");
+  assert.equal(await probe.active.get("/app.js").text(), "active bytes");
+  assert.equal(probe.updated, 1);
+});
+
+for (const failure of ["http", "network"]) {
+  function failedOrigin() {
+    return worker({
+      windows: [1],
+      fetch: async () => {
+        if (failure === "network") throw new Error("offline");
+        return asset("origin failure", manifest, 502);
+      },
+    });
+  }
+
+  test("9c: " + failure + " fallback never opens another release's cache", async () => {
+    const probe = failedOrigin();
+    assert.equal((await probe.request("/")).status, 503);
+    assert.equal(probe.globalMatches, 0);
+  });
+
+  test("9d: " + failure + " fallback rejects cached bytes with no manifest header", async () => {
+    const probe = failedOrigin();
+    probe.active.set("/", asset("damaged cache", null));
+    assert.equal((await probe.request("/")).status, 503);
+    assert.equal(probe.globalMatches, 0);
+  });
+
+  test(failure + " navigation fallback returns only its verified active shell", async () => {
+    const probe = failedOrigin();
+    probe.active.set("/", asset("active shell"));
+    assert.equal(await (await probe.request("/")).text(), "active shell");
+    assert.equal(probe.globalMatches, 0);
+  });
+
+  test(failure + " navigation fallback serves precached sign-in with a return query", async () => {
+    const probe = failedOrigin();
+    probe.active.set("/signin.html", asset("sign-in shell"));
+    const response = await probe.request("/signin.html?return_to=%2F");
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "sign-in shell");
+  });
+}
+
+test("HTTP subresource failures and navigation 4xx preserve the origin response", async () => {
+  for (const [status, mode] of [[503, "cors"], [404, "navigate"]]) {
+    const probe = worker({ fetch: async () => asset("origin failure", manifest, status) });
+    probe.active.set("/", asset("active shell"));
+    assert.equal((await probe.request("/", mode)).status, status);
+  }
+});
+
 test("health, readiness and version requests go directly to the server", () => {
-  const { request } = worker(200);
+  const { request } = worker();
   for (const pathname of ["/health", "/ready", "/api/version"]) {
     assert.equal(request(pathname), undefined, pathname);
   }
 });
-test("activation announces CACHE to every window and the controller answers version queries", async () => {
-  const source = fs.readFileSync(path.join(staticDir, "sw.js"), "utf8");
-  const version = source.match(/const CACHE = "([^"]+)"/)[1];
-  const { handlers, messages, optionsSeen } = worker(200);
-  let activated;
-  handlers.get("activate")({ waitUntil: (promise) => { activated = promise; } });
-  await activated;
-  assert.deepEqual(messages.filter(([, data]) => data.type === "sw_activated"),
-    [1, 2].map((id) => [id, { type: "sw_activated", version }]));
-  assert.ok(optionsSeen.every(({ type, includeUncontrolled }) => type === "window" && includeUncontrolled));
+
+test("manifest-v2 takeover waits for an explicit request and protects other open windows", async () => {
+  const previous = "therapy-shell-" + "a".repeat(64);
+  const version = "b".repeat(64);
+  const current = "therapy-shell-" + version;
+  const stores = new Map([[previous, new Map()], ["therapy-shell-v101", new Map()]]);
+  const probe = worker({ version, stores, windows: [1, 2] });
   const replies = [];
-  handlers.get("message")({ data: { type: "sw_version" } });
-  handlers.get("message")({
-    data: { type: "sw_version" },
-    ports: [{ postMessage: (data) => replies.push(JSON.parse(JSON.stringify(data))) }],
+  const ports = [{ postMessage: (data) => replies.push(JSON.parse(JSON.stringify(data))) }];
+  await probe.event("install");
+  assert.equal(probe.skips, 0, "install leaves the worker waiting");
+  await probe.event("message", { data: { type: "SKIP_WAITING" }, source: { id: 1 }, ports });
+  assert.equal(probe.skips, 0, "another window still has an older manifest");
+  assert.deepEqual(replies.pop(), { accepted: false, reason: "other_tabs" });
+  probe.windows.pop();
+  await probe.event("message", { data: { type: "SKIP_WAITING" }, source: { id: 1 }, ports });
+  assert.equal(probe.skips, 1);
+  assert.deepEqual(replies.pop(), { accepted: true, reason: "ok" });
+  await probe.event("activate");
+  assert.equal(probe.claims, 0, "activate does not take over an open older page");
+  assert.ok(probe.stores.has(previous));
+  assert.deepEqual(probe.messages.filter(([, data]) => data.type === "sw_activated"),
+    [[1, { type: "sw_activated", version: current }]]);
+  await probe.event("message", {
+    data: { type: "sw_version", pageVersion: current }, source: { id: 1 }, ports,
   });
-  assert.deepEqual(replies, [{ version }]);
+  assert.deepEqual(replies, [{ version: current }]);
+  assert.deepEqual([...probe.stores.keys()], [current], "old caches survive until the last old window leaves");
+});
+
+test("a restarted active worker recovers old cache retirement once per wake", async () => {
+  const old = "therapy-shell-" + "a".repeat(64);
+  const version = "b".repeat(64);
+  const current = "therapy-shell-" + version;
+  const windows = [1, 2];
+  const stores = new Map([[old, new Map()]]);
+  const running = worker({ version, windows, stores });
+  await running.event("activate");
+  const restarted = worker({ version, windows, stores });
+  const hello = (id, pageVersion) => restarted.event("message", {
+    data: { type: "sw_version", pageVersion }, source: { id },
+  });
+  await hello(1);
+  assert.equal(restarted.cacheScans, 0, "waiting-worker version queries never retire caches");
+  await hello(1, current);
+  assert.ok(stores.has(old), "the second window has yet to confirm its version");
+  await hello(2, current);
+  assert.equal(stores.has(old), false);
+  assert.equal(restarted.cacheScans, 1);
+});
+
+test("a restarted worker preserves an installing or waiting successor's precache", async () => {
+  const next = "therapy-shell-" + "b".repeat(64);
+  const version = "a".repeat(64);
+  for (const state of ["installing", "waiting"]) {
+    const stores = new Map([[next, new Map()]]);
+    const registration = { [state]: {} };
+    const probe = worker({ version, stores, windows: [1], registration });
+    await probe.event("message", {
+      data: { type: "sw_version", pageVersion: "therapy-shell-" + version }, source: { id: 1 },
+    });
+    assert.ok(stores.has(next), state);
+  }
+});
+
+test("retirement stops if a successor starts installing during cache discovery", async () => {
+  const next = "therapy-shell-" + "b".repeat(64);
+  const version = "a".repeat(64);
+  const stores = new Map();
+  const registration = {};
+  const probe = worker({ version, stores, windows: [1], registration, onCacheScan: () => {
+    registration.installing = {};
+    stores.set(next, new Map());
+  } });
+  await probe.event("message", {
+    data: { type: "sw_version", pageVersion: "therapy-shell-" + version }, source: { id: 1 },
+  });
+  assert.ok(stores.has(next));
 });
 
 test("the voice outbox stays pending from an upload through retry backoff", async () => {

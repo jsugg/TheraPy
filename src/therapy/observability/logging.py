@@ -25,6 +25,7 @@ from collections.abc import Sequence
 from typing import Final, Literal
 
 from therapy.observability import clock
+from therapy.observability.capture_policy import METADATA_LOGGER_NAME
 from therapy.observability.context import TraceContext
 from therapy.observability.loop_heartbeat import MAX_WORKER_LOOPS
 
@@ -434,6 +435,8 @@ class BroadJsonFormatter(logging.Formatter):
         }
 
     def format(self, record: logging.LogRecord) -> str:
+        if record.name == METADATA_LOGGER_NAME:
+            return record.getMessage()
         payload: dict[str, object] = {
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(record.created))
             + f".{int(record.msecs):03d}Z",
@@ -1000,6 +1003,8 @@ class BroadAttributeAllowlist(logging.Filter):
     )
 
     def filter(self, record: logging.LogRecord) -> bool:
+        if record.name == METADATA_LOGGER_NAME:
+            return False
         for key in set(record.__dict__) - self._KEEP:
             del record.__dict__[key]
         return True

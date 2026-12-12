@@ -11,11 +11,30 @@ from therapy.observability import logging as event_log
 from therapy.server import app as app_mod
 
 
+def test_disabled_smart_turn_prewarm_does_not_call_the_analyzer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.integrations.pipecat import pipeline
+
+    calls: list[bytes] = []
+
+    def predict(pcm: bytes) -> tuple[bool, float]:
+        calls.append(pcm)
+        return True, 0.9
+
+    monkeypatch.setenv("THERAPY_SMART_TURN_PREWARM", "0")
+    monkeypatch.setattr(pipeline, "predict_turn_completion", predict)
+    app_mod._warm_http_smart_turn()  # pyright: ignore[reportPrivateUsage]
+    assert calls == []
+
+
 def test_missing_punkt_does_not_strand_main_prewarm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Use the real splitter with an isolated, missing resource."""
     from nltk import tokenize
+
+    from therapy.integrations.pipecat import pipeline
 
     data = import_module("nltk.data")
     order: list[str] = []
@@ -30,6 +49,14 @@ def test_missing_punkt_does_not_strand_main_prewarm(
         if event == "app.prewarm_failed":
             events.append(fields)
 
+    def warm_smart_turn(pcm: bytes) -> tuple[bool, float]:
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        assert pcm
+        assert len(pcm) % 2 == 0
+        order.append("smart_turn")
+        return True, 0.9
+
     def warmer(phase: str) -> None:
         async def warm() -> bool:
             order.append(phase)
@@ -40,11 +67,13 @@ def test_missing_punkt_does_not_strand_main_prewarm(
     async def nothing() -> None:
         pass
 
+    monkeypatch.setenv("THERAPY_SMART_TURN_PREWARM", "1")
     monkeypatch.setattr(data, "find", missing_english)
     monkeypatch.setattr(event_log, "emit_event", record)
     monkeypatch.setattr(app_mod, "_observe_model_builds", lambda: None)
     monkeypatch.setattr(app_mod, "_bring_the_voice_gateway_up", nothing)
     monkeypatch.setattr(app_mod, "_preload_the_language_detector", lambda: None)
+    monkeypatch.setattr(pipeline, "predict_turn_completion", warm_smart_turn)
     monkeypatch.setattr(app_mod, "_freeze_the_startup_heap", nothing)
     monkeypatch.setattr(app_mod, "_prewarm_done", False)
     monkeypatch.setattr(app_mod, "_inference_readiness_active", False)
@@ -62,7 +91,7 @@ def test_missing_punkt_does_not_strand_main_prewarm(
     finally:
         clear_punkt()
 
-    assert order == ["splitter", "llm", "stt", "memory"]
+    assert order == ["splitter", "smart_turn", "llm", "stt", "memory"]
     assert [(e["operation"], e["error_type"]) for e in events] == [
         ("sentence_splitter", "LookupError")
     ]

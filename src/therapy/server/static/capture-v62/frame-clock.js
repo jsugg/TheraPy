@@ -1,3 +1,9 @@
+export function conservativeOnsetUs(lowerUs, upperUs) {
+  if (!Number.isFinite(lowerUs) || !Number.isFinite(upperUs)
+    || upperUs < lowerUs || upperUs - lowerUs > 250_000) return undefined;
+  return Math.floor(lowerUs);
+}
+
 /* Both bounds use the worklet's corrected coordinate within one source epoch. */
 export class FrameClock {
   #blocks = [];

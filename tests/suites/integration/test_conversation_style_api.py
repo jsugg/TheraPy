@@ -56,7 +56,8 @@ def recorder(monkeypatch: pytest.MonkeyPatch) -> _Recorder:
 def test_get_answers_standard_until_a_style_is_chosen(client: HttpTestClient) -> None:
     response = client.get("/api/preferences")
     assert response.status_code == 200
-    assert response.json() == {"conversation_style": "standard", "styles": STYLES}
+    assert response.json() == {"conversation_style": "standard", "conversation_style_user_set": False, "styles": STYLES,
+                               "voice_timing": "normal", "voice_speed": 1.0, "reading_comfort": "normal"}
 
 
 @pytest.mark.parametrize("style", STYLES)
@@ -65,7 +66,8 @@ def test_put_stores_the_style_and_answers_the_same_shape(
 ) -> None:
     response = client.put("/api/preferences/conversation-style", json={"style": style})
     assert response.status_code == 200, response.text
-    assert response.json() == {"conversation_style": style, "styles": STYLES}
+    assert response.json() == {"conversation_style": style, "conversation_style_user_set": True, "styles": STYLES,
+                               "voice_timing": "normal", "voice_speed": 1.0, "reading_comfort": "normal"}
     assert client.get("/api/preferences").json()["conversation_style"] == style
     assert MemoryStore(data_dir).get_conversation_style() == style
 
@@ -121,3 +123,13 @@ def test_one_accounts_style_never_reaches_another_accounts_turn(
         assert "# Conversation style: Short and clear" in recorder.prompts[-1]
         assert MemoryStore(accounts.member_root).get_conversation_style() == "short_clear"
         assert MemoryStore(data_dir).get_conversation_style() == "standard"
+
+
+def test_accessibility_preferences_are_synced_and_persisted(client: HttpTestClient, data_dir: Path) -> None:
+    values = {"voice_timing": "extra_patient", "voice_speed": 0.85, "reading_comfort": "spacious"}
+    result = client.patch("/api/preferences", json=values)
+    assert result.status_code == 200
+    assert {key: result.json()[key] for key in values} == values
+    assert {key: client.get("/api/preferences").json()[key] for key in values} == values
+    assert client.patch("/api/preferences", json={"voice_timing": "other"}).status_code == 422
+    assert MemoryStore(data_dir).get_voice_speed() == 0.85

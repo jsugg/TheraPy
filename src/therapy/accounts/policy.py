@@ -9,7 +9,10 @@ need a sign-in or unlock from the last ten minutes.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Final, Literal
+
+from therapy.extensions import ExtensionRouteDescriptor
 
 Access = Literal["public", "account", "owner"]
 
@@ -53,6 +56,7 @@ RECENT_UNLOCK_ROUTES: Final[tuple[tuple[str, str], ...]] = (
     ("GET", "/api/data/export"),
     ("POST", "/api/data/restore"),
     ("DELETE", "/api/data"),
+    ("DELETE", "/api/auth/account"),
     ("DELETE", "/api/auth/accounts/{account_id}"),
     ("PUT", "/api/auth/pin"),
     ("POST", "/api/auth/passkeys/options"),
@@ -108,7 +112,36 @@ def _matches(
     )
 
 
+_extension_routes: tuple[tuple[ExtensionRouteDescriptor, re.Pattern[str]], ...] = ()
+
+
+def register_extension_route_policy(
+    routes: tuple[tuple[ExtensionRouteDescriptor, re.Pattern[str]], ...],
+) -> Callable[[], None]:
+    global _extension_routes
+    previous = _extension_routes
+    _extension_routes = (*previous, *routes)
+
+    def restore() -> None:
+        global _extension_routes
+        _extension_routes = previous
+
+    return restore
+
+
+def extension_route_for(method: str, path: str) -> ExtensionRouteDescriptor | None:
+    lookup = "GET" if method == "HEAD" else method
+    return next(
+        (route for route, pattern in _extension_routes
+         if route.method == lookup and pattern.fullmatch(path.rstrip("/"))),
+        None,
+    )
+
+
 def access_for(method: str, path: str) -> Access:
+    extension = extension_route_for(method, path)
+    if extension is not None:
+        return extension.access
     if _matches(_OWNER, method, path):
         return "owner"
     if _matches(_PUBLIC, method, path) or not path.startswith(_GUARDED_PREFIXES):
@@ -117,4 +150,5 @@ def access_for(method: str, path: str) -> Access:
 
 
 def needs_recent_unlock(method: str, path: str) -> bool:
-    return _matches(_RECENT_UNLOCK, method, path)
+    extension = extension_route_for(method, path)
+    return extension.recent_unlock if extension is not None else _matches(_RECENT_UNLOCK, method, path)

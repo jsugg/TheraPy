@@ -174,6 +174,22 @@ def test_the_language_hint_reaches_the_decoder(
     assert (hinted, plain) == ("es", "en")
 
 
+def test_the_decode_wire_carries_confidence_and_accepts_older_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def exercise() -> tuple[str, str]:
+        async with _service(tmp_path, monkeypatch) as (_, socket_path, _log, _rel):
+            client = InferenceClient(socket_path, deadline_s=5.0)
+            try:
+                scored = await client.transcribe(_pcm("low-words"), no_speech=0.6, priority="live_stt")
+                older = await client.transcribe(_pcm("plain"), no_speech=0.6, priority="live_stt")
+            finally:
+                await client.close()
+            return scored.quality, older.quality
+
+    assert asyncio.run(exercise()) == ("low", "unknown")
+
+
 def test_a_caller_that_gives_up_frees_its_queued_decode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

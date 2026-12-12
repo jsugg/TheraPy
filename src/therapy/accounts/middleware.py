@@ -15,6 +15,7 @@ from therapy.accounts.policy import (
     CROSS_SITE_ALLOWED,
     LOCK_EXEMPT,
     access_for,
+    extension_route_for,
     needs_recent_unlock,
 )
 from therapy.accounts.scope import auth_required, current_account
@@ -104,12 +105,19 @@ class AccountMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or not auth_required():
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         path = str(scope.get("path", ""))
         method = str(scope.get("method", "GET"))
-        access = access_for(method, path)
+        extension = extension_route_for(method, path)
+        if not auth_required():
+            if extension is not None and extension.access != "public":
+                await _refuse(send, 404, "not_available")
+            else:
+                await self.app(scope, receive, send)
+            return
+        access = extension.access if extension is not None else access_for(method, path)
         if path not in CROSS_SITE_ALLOWED and not _from_this_origin(
             scope, method, guarded=access != "public" or path.startswith("/api")
         ):
@@ -118,9 +126,13 @@ class AccountMiddleware:
         signed_in: SignedIn | None = None
         token = request_cookie(scope, SESSION_COOKIE)
         if token is not None:
-            signed_in = await anyio.to_thread.run_sync(
-                catalog_for().resolve_session, token
+            catalog = catalog_for()
+            lookup = (
+                catalog.resolve_session_read_only
+                if extension is not None and extension.no_touch_session
+                else catalog.resolve_session
             )
+            signed_in = await anyio.to_thread.run_sync(lookup, token)
         if access != "public" and signed_in is None:
             await _refuse(send, 401, "signed_out")
             return
@@ -132,6 +144,7 @@ class AccountMiddleware:
             and signed_in is not None
             and signed_in.locked
             and (method.upper(), path.rstrip("/")) not in LOCK_EXEMPT
+            and not (extension is not None and extension.lock_exempt)
         ):
             await _refuse(send, 423, "locked")
             return

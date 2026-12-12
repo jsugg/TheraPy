@@ -18,7 +18,7 @@ from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, TypedDict, cast
 
 import numpy as np
 import pytest
@@ -57,7 +57,14 @@ if TYPE_CHECKING:
     )
 
 _FIXTURE = "tests.suites.integration.inference_synthesizer_fixture"
-_VOICE = {"language": "en-us", "voice": "af_heart"}
+
+
+class _VoiceOptions(TypedDict):
+    language: str
+    voice: str
+
+
+_VOICE: _VoiceOptions = {"language": "en-us", "voice": "af_heart"}
 
 
 def _pcm(marker: str) -> bytes:
@@ -3473,7 +3480,11 @@ class _WiredVoice:
 
     async def speak(self, text: str) -> None:
         """Have the voice speak `text` as the wired reply turn's execution."""
-        from pipecat.frames.frames import TTSSpeakFrame
+        from pipecat.frames.frames import (
+            LLMFullResponseEndFrame,
+            LLMFullResponseStartFrame,
+            LLMTextFrame,
+        )
 
         from therapy.integrations.pipecat import pipeline
 
@@ -3484,7 +3495,9 @@ class _WiredVoice:
                     claim_token=None,
                     execution_id=_WIRED_EXECUTION,
                 ),
-                TTSSpeakFrame(text),
+                LLMFullResponseStartFrame(),
+                LLMTextFrame(text),
+                LLMFullResponseEndFrame(),
             ]
         )
 

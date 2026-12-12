@@ -298,6 +298,22 @@ class RemoteOllamaTransport(httpx.AsyncBaseTransport):
         )
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        from therapy.dialogue.dispatch import active_reply_dispatch
+        from therapy.observability.capture_policy import active_metadata_capture
+
+        dispatch = active_reply_dispatch.get()
+        remote_only = active_metadata_capture.get() is not None or (
+            dispatch is not None and not dispatch.override.allow_opaque_failover
+        )
+        if remote_only:
+            if request.method != "POST" or not request.url.path.endswith("/chat/completions"):
+                raise httpx.TransportError("Remote provider route unavailable")
+            try:
+                body = await request.aread()
+                remote = self._request(body, request.extensions)
+                return await self._buffer(remote)
+            except Exception:
+                raise httpx.TransportError("Remote provider request failed") from None
         if (
             request.method != "POST"
             or not request.url.path.endswith("/chat/completions")

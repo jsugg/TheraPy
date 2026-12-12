@@ -124,6 +124,31 @@ greeting standing as a serif heading over the same words as a bubble.
 3. Repeat on a large phone.
    - ✅ Content is centred/bounded, not stretched edge to edge past readability.
 
+## 8. Time fields stay in their own columns on iPhone
+
+`test_channel_fields_fit_their_grid_cells` checks both channels in
+Chromium and WebKit, including when a time field asks for more than its column.
+
+1. In Safari and the installed PWA on a narrow iPhone, switch to Portuguese and
+   open Check-ins. Set Resumo to daily and Saudação to weekly.
+2. Check that both quiet-hour fields stay inside their card and clear of each
+   other. Check the same for delivery time and day.
+3. Tap each time, change it, then reopen Check-ins and confirm it was saved.
+
+## 9. Crisis contacts follow the app language
+
+`test_open_crisis_dialog_follows_the_ui_language` checks the rendered
+copy and dialog bounds. `test_crisis_snapshot_translates_every_vetted_contact`
+and `test_crisis_snapshot_translates_nunavut_emergency_guidance` check the API.
+
+1. On a narrow iPhone, set the app to Portuguese and choose Brazil in Ajuda em
+   crise. Check that the CVV and SAMU names are in Portuguese and that the links
+   show 188 and 192 inside the dialog.
+2. Reopen after switching to Spanish and then English. Check both labels and
+   the numbers each time.
+3. With Nunavut detected, check that the dialog shows 988 and local emergency
+   instructions in the chosen language.
+
 ---
 
 ## Why these can't be automated here

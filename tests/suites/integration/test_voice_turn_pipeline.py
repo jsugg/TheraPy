@@ -204,6 +204,7 @@ class _DecodedTranscriptionFrameFactory(Protocol):
         client_turn_id: str | None,
         provenance: Literal["live", "scheduler"],
         claim_token: str | None = None,
+        quality: Literal["high", "low", "empty", "unknown"] = "unknown",
     ) -> TranscriptionFrame: ...
 
 
@@ -1752,6 +1753,7 @@ def _simulate_stt_on_release(
     *,
     delay_s: float = 0.0,
     blocked_until: asyncio.Event | None = None,
+    quality: Literal["high", "low", "empty", "unknown"] = "unknown",
 ) -> None:
     """Make the test-mode speech boundary transcribe each replayed held turn.
 
@@ -1788,11 +1790,13 @@ def _simulate_stt_on_release(
         text: str,
         language: str,
         client_turn_id: str | None = None,
+        *,
+        quality: Literal["high", "low", "empty", "unknown"] = "unknown",
     ) -> None:
         if text == unheard_boundary_text:
             buffer.note_rejection(client_turn_id)
             return
-        real_add_text(buffer, text, language, client_turn_id)
+        real_add_text(buffer, text, language, client_turn_id, quality=quality)
 
     monkeypatch.setattr(pipeline.UserTurnBuffer, "add_text", add_text_with_unheard)
 
@@ -1828,25 +1832,15 @@ def _simulate_stt_on_release(
             # The recogniser carries the recording's claim to its words, where the
             # marker names one (C3 R3 follow-through 5 §1).
             claim = getattr(frame, "claim_token", None)
-            decoded = (
-                decoded_transcription(
-                    text=words,
-                    user_id="owner",
-                    timestamp="2026-07-25T00:00:00.000Z",
-                    language=None,
-                    client_turn_id=client_turn_id,
-                    provenance=typed_provenance,
-                    claim_token=claim,
-                )
-                if isinstance(claim, str)
-                else decoded_transcription(
-                    text=words,
-                    user_id="owner",
-                    timestamp="2026-07-25T00:00:00.000Z",
-                    language=None,
-                    client_turn_id=client_turn_id,
-                    provenance=typed_provenance,
-                )
+            decoded = decoded_transcription(
+                text=words,
+                user_id="owner",
+                timestamp="2026-07-25T00:00:00.000Z",
+                language=None,
+                client_turn_id=client_turn_id,
+                provenance=typed_provenance,
+                claim_token=claim if isinstance(claim, str) else None,
+                quality=quality,
             )
             await processor.push_frame(decoded, FrameDirection.DOWNSTREAM)
             if typed_provenance == "live":
@@ -1865,6 +1859,7 @@ async def _deliver_audio_turn(
     turn_id: str,
     *,
     session_id: object = None,
+    capture_mode: str | None = None,
     audio: bytes = b"\x10\x27\xf0\xd8" * 800,
 ) -> None:
     """Deliver one whole held turn (begin, one chunk, end) for `turn_id`."""
@@ -1876,6 +1871,8 @@ async def _deliver_audio_turn(
         "rate": 16_000,
         "turn_id": turn_id,
     }
+    if capture_mode is not None:
+        begin["capture_mode"] = capture_mode
     if session_id is not None:
         begin["session_id"] = session_id
     await handler(
@@ -4022,6 +4019,50 @@ def test_a_recovery_job_answers_its_sessions_accepted_turns_in_order_and_ends_it
     assert to_u1[0].said("user")[-1] == first_words, "U1 not its input"
     assert states == ["completed", "completed"], states
     assert claims == [None, None], f"the job left claims behind: {claims}"
+
+
+def test_first_outbox_upload_recovers_as_the_selected_companion(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, client: object,
+) -> None:
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.server import app as app_module
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setattr(app_module, "_voice_gateway", None)
+    words = "E aí, Alder? Beleza?"
+    _simulate_stt_on_release(monkeypatch, words)
+    peers = _HandOffPeers()
+    peers.install(monkeypatch)
+    dispatched = _record_dispatches(monkeypatch)
+    session = uuid.uuid4().hex
+    pcm = b"\x10\x27\xf0\xd8" * 800
+    store = MemoryStore(data_dir)
+    api = cast(HttpTestClient, client)
+    url = f"/api/sessions/{session}/voice-turns"
+    assert api.post(f"{url}/first?persona=alder", content=pcm).status_code == 202
+    assert store.session_persona(session) == "alder"
+    intake = store.voice_intake("first")
+    assert intake is not None
+    assert intake.pcm == pcm
+
+    async def recover() -> None:
+        gateway = peers.gateway()
+        job = "recover-outbox-alder"
+        try:
+            await gateway.recover(job, session)
+            await _until(lambda: _answered(session), "first turn answered", 10.0)
+            await _until(lambda: not gateway.holds_departure(job), "recovery ended", 10.0)
+        finally:
+            await gateway.close()
+
+    with finalizing_runner(5.0) as runner:
+        runner.run(recover())
+
+    first = next(dispatch for dispatch in dispatched if dispatch.boundary == ("first",))
+    assert first.said("user")[-1] == words
+    assert any("You are Alder." in prompt for prompt in first.said("system"))
+    assert api.post(f"{url}/second?persona=luna", content=pcm).status_code == 202
+    assert store.session_persona(session) == "alder"
 
 
 def test_a_peer_close_while_a_claimed_recognition_is_read_departs_and_answers_it(

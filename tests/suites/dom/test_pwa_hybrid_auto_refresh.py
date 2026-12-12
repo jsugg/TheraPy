@@ -313,7 +313,7 @@ def test_visible_discovery_and_ending_a_conversation_keep_the_page_open(
         pytest.param("pushToTalk = false", id="hands-free"),
         pytest.param("voiceInputRequested = true", id="voice-request"),
         pytest.param("Turn.capture()", id="active-turn"),
-        pytest.param("audioTurnOutbox.set('saved', {})", id="voice-outbox"),
+        pytest.param("audioTurnOutbox.set('saved', {turnId: 'saved', messages: []})", id="voice-outbox"),
         pytest.param("pendingDurableAudioTurns.set('saved', {})", id="durable-turn"),
         pytest.param("unsentAudioTurnDrafts.set('draft', {record: {}})", id="unsent-audio"),
         pytest.param("Object.defineProperty(botAudio, 'paused', {value: false})", id="playing"),
@@ -345,7 +345,7 @@ def test_visible_discovery_and_ending_a_conversation_keep_the_page_open(
                 pytest.param("nativeGesture = {}", id="native-capture"),
                 pytest.param("nativeRows.set('row', {})", id="native-rows"),
                 pytest.param("waitingAudioTurnBubbles.set('bubble', {})", id="waiting-bubble"),
-                pytest.param("captureRuntime = {hydrated: false}", id="hydrating"),
+                pytest.param("Object.defineProperty(captureRuntime, 'hydrated', {value: false})", id="hydrating"),
                 pytest.param("captureRecoveryStore = {items: () => [{}]}", id="recovered-draft"),
                 pytest.param("Object.defineProperty(captureRecoveryStore, 'discardPending', {value: true})", id="discarding"),
                 pytest.param("voiceOutbox = {hasPending: () => true}", id="sending-voice"),
@@ -599,3 +599,33 @@ def test_update_copy_fits_toast_and_menu_at_each_width(
                 child,
             )
             assert sizes == {"fits": True, "overflow": False}, (width, locale, child, sizes)
+
+
+def test_open_dialog_defers_notice_and_manual_refresh_until_close(update_app: UpdateApp) -> None:
+    page = update_app.page
+    page.evaluate("""(next) => {
+      const dialog = document.createElement("dialog");
+      dialog.id = "update-blocking-dialog";
+      document.body.append(dialog);
+      dialog.showModal();
+      updateFixture.setVersion(next);
+    }""", NEXT)
+    expect(page.locator(UPDATE)).to_have_count(0)
+    page.evaluate("AppUpdate.applyManualRefresh()")
+    assert update_app.calls == []
+    page.evaluate("document.getElementById('update-blocking-dialog').close()")
+    expect(page.locator(UPDATE)).to_be_visible()
+
+
+def test_extension_can_defer_refresh_for_its_own_pending_view(update_app: UpdateApp) -> None:
+    page = update_app.page
+    page.evaluate("""(next) => {
+      AppUpdate.registerGuard(() => location.hash === "#extension/pending");
+      location.hash = "#extension/pending";
+      updateFixture.setVersion(next);
+    }""", NEXT)
+    expect(page.locator(UPDATE)).to_have_count(0)
+    page.evaluate("AppUpdate.applyManualRefresh()")
+    assert update_app.calls == []
+    page.evaluate("location.hash = ''")
+    expect(page.locator(UPDATE)).to_be_visible()

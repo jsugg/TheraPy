@@ -12,13 +12,27 @@ import asyncio
 import uuid
 from dataclasses import dataclass
 
+from therapy.accounts.scope import current_account
+from therapy.dialogue.dispatch import (
+    ReplyDispatch,
+    admit_provider,
+    qualified_reply_outcome,
+    resolve_reply_dispatch,
+)
 from therapy.dialogue.language_choice import dominant_language, label_language
+from therapy.dialogue.policy import request_crisis_country
 from therapy.dialogue.publication import reserve_display
 from therapy.dialogue.responder import Message, TextResponder, make_text_responder
+from therapy.extensions import (
+    AssistantTurnCommit,
+    ReplyPolicyContext,
+    safety_action_turns,
+)
 from therapy.inference.client import warm_timeout_s
 from therapy.knowledge.context import ContextAssembler
 from therapy.knowledge.embeddings import recall_priority
 from therapy.knowledge.user_model import UserModel
+from therapy.lifecycle import wake_assistant_commit
 from therapy.memory import MemoryStore
 from therapy.memory.store import (
     CONNECT_TIMEOUT_S,
@@ -31,6 +45,7 @@ from therapy.observability.logging import emit_event
 from therapy.observability.model import WorkloadClass
 from therapy.observability.telemetry import run_in_thread
 from therapy.perception.stt import DEFAULT_LANGUAGE, clamp_language
+from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 from therapy.voice.recovery_policy import (
     FOREGROUND_REPLY_DEADLINE_S,
     recognized_reply_observation_s,
@@ -49,6 +64,7 @@ class TextTurnResult:
     deferred: bool = False
     display_token: str | None = None
     processing_failed: bool = False
+    safety_action: bool = False
 
 
 class _ProviderAttemptFailed(Exception):
@@ -94,6 +110,7 @@ class TextTurnService:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + recognized_reply_observation_s()
         processing_failed = False
+        safety_action = False
         while True:
             if self.store.transcript_generation() != generation:
                 raise StaleTranscriptGenerationError("Transcript changed during admission")
@@ -113,13 +130,17 @@ class TextTurnService:
                 refund_window_seconds=warm_timeout_s(), expected_generation=generation, oldest_first=True,
             ):
                 try:
-                    answer = await self._answer(
+                    answer, safety_action = await self._answer(
                         active, accepted.turn_id, text, language, generation, attempt, loop.time() + provider_budget,
                     )
                 except _ProviderAttemptFailed:
                     continue
                 break
             await asyncio.sleep(min(0.05, remaining))
+        if not safety_action:
+            account = current_account.get()
+            owner = account.account_id if account else DEFAULT_ACCOUNT_ID
+            safety_action = answer.turn_id in safety_action_turns(owner, active)
         state, token = await reserve_display(
             self.store, active, answer.turn_id, generation, http_receipts=http_receipts,
         )
@@ -127,7 +148,7 @@ class TextTurnService:
             if receipt_after_response:
                 return TextTurnResult(
                     active, answer.text, answer.turn_id, generation,
-                    display_token=token, processing_failed=processing_failed,
+                    display_token=token, processing_failed=processing_failed, safety_action=safety_action,
                 )
             handed_off = self.store.acknowledge_answer_display(active, answer.turn_id, token, generation)
         else:
@@ -135,14 +156,17 @@ class TextTurnService:
         return TextTurnResult(
             session_id=active, reply=answer.text if handed_off else "",
             answer_id=answer.turn_id, generation=generation, deferred=not handed_off,
-            processing_failed=processing_failed,
+            processing_failed=processing_failed, safety_action=handed_off and safety_action,
         )
 
     async def _answer(
         self, session_id: str, turn_id: int, text: str, language: str,
         generation: str, attempt: str, deadline: float,
-    ) -> VoiceReplyWriteResult:
+    ) -> tuple[VoiceReplyWriteResult, bool]:
         dispatched = False
+        safety_action = False
+        account = current_account.get()
+        owner = account.account_id if account else DEFAULT_ACCOUNT_ID
         try:
             try:
                 async with asyncio.timeout_at(deadline):
@@ -152,15 +176,43 @@ class TextTurnService:
                             WorkloadClass.REALTIME, self.context.assemble, text, session_id,
                             require_stored_session=True,
                         )
-                    persona = self.store.session_persona(session_id)
-                    style = self.store.get_conversation_style()
+                persona = self.store.session_persona(session_id)
+
+                def resolve() -> ReplyDispatch | None:
+                    style, explicitly_set = self.store.get_conversation_style_state()
+                    return resolve_reply_dispatch(ReplyPolicyContext(
+                        account_id=owner,
+                        session_id=session_id, locale=language, country=request_crisis_country.get(),
+                        style=style, style_user_set=explicitly_set, user_text=text,
+                        user_turn_id=turn_id, generation=generation,
+                    ))
+
+                dispatch = resolve()
+                if dispatch is None:
                     dispatched = True
-                    reply = await self.responder.respond(
-                        text, context, history=history, language=language, persona=persona,
-                        style=style,
-                    )
-                    if not reply.strip():
-                        raise ValueError("Provider returned an empty HTTP reply")
+                    async with asyncio.timeout_at(deadline):
+                        reply = await self.responder.respond(
+                            text, context, history=history, language=language, persona=persona,
+                            style=self.store.get_conversation_style(),
+                        )
+                else:
+                    async def generate(effective: ReplyDispatch) -> str:
+                        nonlocal dispatched
+                        check = getattr(self.responder, "check_policy", None)
+                        if callable(check):
+                            check()
+                        else:
+                            admit_provider(effective, None, metadata_only_supported=False)
+                        dispatched = True
+                        return await self.responder.respond(
+                            text, context, history=history, language=language, persona=persona,
+                            style=effective.context.style,
+                        )
+
+                    outcome = await qualified_reply_outcome(dispatch, generate, resolve, deadline=deadline)
+                    reply, safety_action = outcome.text, outcome.safety_action
+                if not reply.strip():
+                    raise ValueError("Provider returned an empty HTTP reply")
             except Exception as error:
                 if not dispatched:
                     raise
@@ -170,17 +222,22 @@ class TextTurnService:
                 )
                 raise _ProviderAttemptFailed from error
             with track_display_delivery():
-                return self.store.commit_answer(
+                answer = self.store.commit_answer(
                     session_id, turn_id, "text", language, reply,
                     reconnect_token=attempt, expected_generation=generation,
                 )
+            if answer.inserted and answer.verdict == "won":
+                wake_assistant_commit(AssistantTurnCommit(owner, generation, session_id, answer.turn_id, safety_action))
+            return answer, safety_action and answer.verdict == "won"
         finally:
             # A successful commit consumes the token. A losing or interrupted
             # attempt can release only its own reservation.
             with track_display_delivery():
-                self.store.release_reconnect_answer(
+                failure = self.store.release_reconnect_answer(
                     session_id, turn_id, attempt, language=language, never_dispatched=not dispatched,
                 )
+            if failure is not None:
+                wake_assistant_commit(AssistantTurnCommit(owner, generation, session_id, failure[0]))
 
     def _history(self, session_id: str, *, before_turn_id: int) -> list[Message]:
         return [

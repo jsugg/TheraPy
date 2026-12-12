@@ -45,8 +45,8 @@ export class CaptureSession {
       for (const source of this.#counters.keys()) this.sampleCounter(source);
     }
     if (type === "arm" || type === "late-input") {
-      const {owner, session} = this.#route();
-      this.#journal.record({...event, owner, session});
+      const {owner, session, persona, accountId} = this.#route();
+      this.#journal.record({...event, owner, session, persona, accountId});
       return;
     }
     this.#journal.record(event);

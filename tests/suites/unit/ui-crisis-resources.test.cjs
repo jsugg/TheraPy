@@ -4,9 +4,9 @@ const path = require("node:path");
 const { test } = require("node:test");
 const vm = require("node:vm");
 
-const source = readFileSync(path.resolve(
-  __dirname, "../../../src/therapy/server/static/ui/crisis-resources.js",
-), "utf8");
+const staticDir = path.resolve(__dirname, "../../../src/therapy/server/static/ui");
+const source = readFileSync(path.join(staticDir, "crisis-resources.js"), "utf8");
+const bundle = readFileSync(path.join(staticDir, "crisis-contacts-bundle.js"), "utf8");
 
 class Element extends EventTarget {
   children = [];
@@ -35,7 +35,7 @@ const contactsFor = (country) => ({
 });
 const json = (data) => new Response(JSON.stringify(data));
 
-function controller(initial) {
+function controller(initial, { earlyOpen = false } = {}) {
   const elements = new Map();
   function element(id) {
     if (!elements.has(id)) elements.set(id, new Element());
@@ -43,6 +43,8 @@ function controller(initial) {
   }
   const document = Object.assign(new EventTarget(), {
     getElementById: element,
+    documentElement: { classList: { contains: () => earlyOpen } },
+    querySelector: () => null,
     createElement: () => new Element(),
   });
   const fake = { fetch: async () => json(initial) };
@@ -51,9 +53,12 @@ function controller(initial) {
     Event,
     Option: class { constructor(text, value) { Object.assign(this, { text, value }); } },
     I18n: { locale: () => "en", t: (key) => key },
+    localStorage: { getItem: () => "BR" },
     fetch: (...args) => fake.fetch(...args),
   });
   context.window = context;
+  if (earlyOpen) element("crisis-resources").showModal();
+  vm.runInContext(bundle, context);
   vm.runInContext(source, context);
   const resources = context.CrisisResources;
   function country() {
@@ -79,6 +84,11 @@ function controller(initial) {
     ),
   };
 }
+
+test("initialization fills public contacts for a covered dialog that is already open", () => {
+  const app = controller(null, { earlyOpen: true });
+  assert.deepEqual(app.numbers(), ["tel:188", "tel:192"]);
+});
 
 test("a failed country save keeps the confirmed contacts and its error", async () => {
   const app = controller(contactsFor("BR"));

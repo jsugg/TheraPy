@@ -2,6 +2,8 @@
   "AR": [
     {
       "label": "National mental-health crisis line",
+      "label_es": "Línea nacional de atención en crisis de salud mental",
+      "label_pt": "Linha nacional de atendimento a crises de saúde mental",
       "value": "0800-999-0091",
       "kind": "crisis",
       "source": "https://www.argentina.gob.ar/salud/hospitalbonaparte/hospital-en-red/dispositivo-0800",
@@ -9,6 +11,8 @@
     },
     {
       "label": "Emergency services",
+      "label_es": "Servicios de emergencia",
+      "label_pt": "Serviços de emergência",
       "value": "911",
       "kind": "emergency",
       "source": "https://www.argentina.gob.ar/tema/emergencias",
@@ -18,6 +22,8 @@
   "AU": [
     {
       "label": "Lifeline crisis support",
+      "label_es": "Lifeline, apoyo en situaciones de crisis",
+      "label_pt": "Lifeline, apoio em situações de crise",
       "value": "13 11 14",
       "kind": "crisis",
       "source": "https://www.lifeline.org.au/chat",
@@ -25,6 +31,8 @@
     },
     {
       "label": "Triple Zero emergency services",
+      "label_es": "Triple Zero, servicios de emergencia",
+      "label_pt": "Triple Zero, serviços de emergência",
       "value": "000",
       "kind": "emergency",
       "source": "https://www.lifeline.org.au/chat",
@@ -34,6 +42,8 @@
   "BR": [
     {
       "label": "CVV crisis support",
+      "label_es": "CVV, apoyo en situaciones de crisis",
+      "label_pt": "CVV, apoio em situações de crise",
       "value": "188",
       "kind": "crisis",
       "source": "https://cvv.org.br/",
@@ -41,6 +51,8 @@
     },
     {
       "label": "SAMU emergency ambulance (free, 24/7 where SAMU operates)",
+      "label_es": "Ambulancia de urgencias del SAMU (gratuita, las 24 horas donde opera el servicio)",
+      "label_pt": "Ambulância de emergência do SAMU (gratuita, 24 horas por dia onde o serviço opera)",
       "value": "192",
       "kind": "emergency",
       "source": "https://www.gov.br/saude/pt-br/composicao/saes/samu-192",
@@ -50,6 +62,8 @@
   "CA": [
     {
       "label": "9-8-8 Suicide Crisis Helpline (24/7, toll-free calls, carrier text charges may apply)",
+      "label_es": "9-8-8, línea de ayuda en crisis suicidas (24 horas, llamadas gratuitas, el operador puede cobrar por SMS)",
+      "label_pt": "9-8-8, linha de apoio em crises suicidas (24 horas, ligações gratuitas, a operadora pode cobrar por SMS)",
       "value": "988",
       "kind": "crisis",
       "source": "https://988.ca/get-help/what-to-expect",
@@ -57,6 +71,8 @@
     },
     {
       "label": "Emergency services (where available)",
+      "label_es": "Servicios de emergencia (donde estén disponibles)",
+      "label_pt": "Serviços de emergência (onde estiverem disponíveis)",
       "value": "911",
       "kind": "emergency",
       "source": "https://www.gov.uk/foreign-travel-advice/canada/getting-help#emergency-services-in-canada",
@@ -66,6 +82,8 @@
   "CL": [
     {
       "label": "Suicide prevention line (free, 24/7)",
+      "label_es": "Línea de prevención del suicidio (gratuita, las 24 horas)",
+      "label_pt": "Linha de prevenção do suicídio (gratuita, 24 horas por dia)",
       "value": "*4141",
       "kind": "crisis",
       "source": "https://findahelpline.com/organizations/4141-linea-de-prevencion-del-suicidio-y-saludablemente",
@@ -73,6 +91,8 @@
     },
     {
       "label": "Emergency ambulance",
+      "label_es": "Ambulancia de urgencias",
+      "label_pt": "Ambulância de emergência",
       "value": "131",
       "kind": "emergency",
       "source": "https://www.gov.uk/foreign-travel-advice/chile/getting-help#emergency-services-in-chile",
@@ -82,6 +102,8 @@
   "CO": [
     {
       "label": "Línea Nacional 106 mental-health support (24/7)",
+      "label_es": "Línea Nacional 106 de apoyo en salud mental (24 horas)",
+      "label_pt": "Linha Nacional 106 de apoio em saúde mental (24 horas)",
       "value": "106",
       "kind": "crisis",
       "source": "https://www.minsalud.gov.co/sites/rid/Lists/BibliotecaDigital/RIDE/VS/PP/ET/directorio-salud-mental-prevencion-suicidio-minsalud.pdf",
@@ -89,6 +111,8 @@
     },
     {
       "label": "Police emergency line",
+      "label_es": "Línea de emergencias de la policía",
+      "label_pt": "Linha de emergência da polícia",
       "value": "123",
       "kind": "emergency",
       "source": "https://www.policia.gov.co/",
@@ -98,6 +122,8 @@
   "DE": [
     {
       "label": "TelefonSeelsorge crisis support",
+      "label_es": "TelefonSeelsorge, apoyo en situaciones de crisis",
+      "label_pt": "TelefonSeelsorge, apoio em situações de crise",
       "value": "116 123",
       "kind": "crisis",
       "source": "https://www.telefonseelsorge.de/",
@@ -105,6 +131,8 @@
     },
     {
       "label": "Emergency services",
+      "label_es": "Servicios de emergencia",
+      "label_pt": "Serviços de emergência",
       "value": "112",
       "kind": "emergency",
       "source": "https://digital-strategy.ec.europa.eu/en/policies/112",
@@ -114,6 +142,8 @@
   "ES": [
     {
       "label": "Suicide prevention line",
+      "label_es": "Línea de prevención del suicidio",
+      "label_pt": "Linha de prevenção do suicídio",
       "value": "024",
       "kind": "crisis",
       "source": "https://www.sanidad.gob.es/linea024/home.htm",
@@ -121,6 +151,8 @@
     },
     {
       "label": "Emergency services",
+      "label_es": "Servicios de emergencia",
+      "label_pt": "Serviços de emergência",
       "value": "112",
       "kind": "emergency",
       "source": "https://www.sanidad.gob.es/linea024/home.htm",
@@ -130,6 +162,8 @@
   "FR": [
     {
       "label": "National suicide prevention line",
+      "label_es": "Línea nacional de prevención del suicidio",
+      "label_pt": "Linha nacional de prevenção do suicídio",
       "value": "3114",
       "kind": "crisis",
       "source": "https://3114.fr/",
@@ -137,6 +171,8 @@
     },
     {
       "label": "Emergency services",
+      "label_es": "Servicios de emergencia",
+      "label_pt": "Serviços de emergência",
       "value": "112",
       "kind": "emergency",
       "source": "https://digital-strategy.ec.europa.eu/en/policies/112",
@@ -146,6 +182,8 @@
   "GB": [
     {
       "label": "Samaritans crisis support",
+      "label_es": "Samaritans, apoyo en situaciones de crisis",
+      "label_pt": "Samaritans, apoio em situações de crise",
       "value": "116 123",
       "kind": "crisis",
       "source": "https://www.samaritans.org/how-we-can-help/contact-samaritan/",
@@ -153,6 +191,8 @@
     },
     {
       "label": "Emergency services",
+      "label_es": "Servicios de emergencia",
+      "label_pt": "Serviços de emergência",
       "value": "999",
       "kind": "emergency",
       "source": "https://www.nhs.uk/nhs-services/urgent-and-emergency-care-services/when-to-call-999/",
@@ -162,6 +202,8 @@
   "IE": [
     {
       "label": "Samaritans crisis support",
+      "label_es": "Samaritans, apoyo en situaciones de crisis",
+      "label_pt": "Samaritans, apoio em situações de crise",
       "value": "116 123",
       "kind": "crisis",
       "source": "https://www.samaritans.org/samaritans-ireland/",
@@ -169,6 +211,8 @@
     },
     {
       "label": "Emergency services",
+      "label_es": "Servicios de emergencia",
+      "label_pt": "Serviços de emergência",
       "value": "112",
       "kind": "emergency",
       "source": "https://www.gov.uk/foreign-travel-advice/ireland/getting-help#emergency-services-in-ireland",
@@ -178,6 +222,8 @@
   "IN": [
     {
       "label": "Tele-MANAS mental-health support",
+      "label_es": "Tele-MANAS, apoyo en salud mental",
+      "label_pt": "Tele-MANAS, apoio em saúde mental",
       "value": "14416",
       "kind": "crisis",
       "source": "https://findahelpline.com/organizations/tele-manas",
@@ -185,6 +231,8 @@
     },
     {
       "label": "Emergency services",
+      "label_es": "Servicios de emergencia",
+      "label_pt": "Serviços de emergência",
       "value": "112",
       "kind": "emergency",
       "source": "https://www.gov.uk/foreign-travel-advice/india/getting-help#emergency-services-in-india",
@@ -194,6 +242,8 @@
   "IT": [
     {
       "label": "Telefono Amico Italia crisis support (24/7, carrier landline charges may apply)",
+      "label_es": "Telefono Amico Italia, apoyo en crisis (24 horas, el operador puede cobrar la tarifa de telefonía fija)",
+      "label_pt": "Telefono Amico Italia, apoio em crises (24 horas, a operadora pode cobrar a tarifa de telefone fixo)",
       "value": "02 2327 2327",
       "kind": "crisis",
       "source": "https://www.telefonoamico.it/cosa-facciamo/come-contattarci/",
@@ -201,6 +251,8 @@
     },
     {
       "label": "Emergency services",
+      "label_es": "Servicios de emergencia",
+      "label_pt": "Serviços de emergência",
       "value": "112",
       "kind": "emergency",
       "source": "https://digital-strategy.ec.europa.eu/en/policies/112",
@@ -210,6 +262,8 @@
   "JP": [
     {
       "label": "Inochi SOS suicide prevention",
+      "label_es": "Inochi SOS, prevención del suicidio",
+      "label_pt": "Inochi SOS, prevenção do suicídio",
       "value": "0120-061-338",
       "kind": "crisis",
       "source": "https://www.mhlw.go.jp/mamorouyokokoro/soudan/tel/",
@@ -217,6 +271,8 @@
     },
     {
       "label": "Emergency ambulance",
+      "label_es": "Ambulancia de urgencias",
+      "label_pt": "Ambulância de emergência",
       "value": "119",
       "kind": "emergency",
       "source": "https://www.gov.uk/foreign-travel-advice/japan/getting-help#emergency-services-in-japan",
@@ -226,6 +282,8 @@
   "MX": [
     {
       "label": "Línea de la Vida crisis support",
+      "label_es": "Línea de la Vida, apoyo en situaciones de crisis",
+      "label_pt": "Línea de la Vida, apoio em situações de crise",
       "value": "800-911-2000",
       "kind": "crisis",
       "source": "https://www.gob.mx/lineadelavida",
@@ -233,6 +291,8 @@
     },
     {
       "label": "Emergency services",
+      "label_es": "Servicios de emergencia",
+      "label_pt": "Serviços de emergência",
       "value": "911",
       "kind": "emergency",
       "source": "https://www.gob.mx/911",
@@ -242,6 +302,8 @@
   "NL": [
     {
       "label": "113 Zelfmoordpreventie suicide prevention",
+      "label_es": "113 Zelfmoordpreventie, prevención del suicidio",
+      "label_pt": "113 Zelfmoordpreventie, prevenção do suicídio",
       "value": "113",
       "kind": "crisis",
       "source": "https://www.113.nl/",
@@ -249,6 +311,8 @@
     },
     {
       "label": "Emergency services",
+      "label_es": "Servicios de emergencia",
+      "label_pt": "Serviços de emergência",
       "value": "112",
       "kind": "emergency",
       "source": "https://digital-strategy.ec.europa.eu/en/policies/112",
@@ -258,6 +322,8 @@
   "NZ": [
     {
       "label": "TAUTOKO suicide crisis helpline (free, daily with reduced hours)",
+      "label_es": "TAUTOKO, línea de ayuda en crisis suicidas (gratuita, todos los días con horario reducido)",
+      "label_pt": "TAUTOKO, linha de apoio em crises suicidas (gratuita, todos os dias em horário reduzido)",
       "value": "0508 828 865",
       "kind": "crisis",
       "source": "https://www.lifeline.org.nz/services/suicide-crisis-helpline",
@@ -265,6 +331,8 @@
     },
     {
       "label": "Emotional support (free, call or text, 24/7)",
+      "label_es": "Apoyo emocional (gratuito, por llamada o mensaje de texto, las 24 horas)",
+      "label_pt": "Apoio emocional (gratuito, por ligação ou mensagem de texto, 24 horas por dia)",
       "value": "1737",
       "kind": "crisis",
       "source": "https://1737.org.nz/",
@@ -272,6 +340,8 @@
     },
     {
       "label": "Emergency services (free)",
+      "label_es": "Servicios de emergencia (gratuitos)",
+      "label_pt": "Serviços de emergência (gratuitos)",
       "value": "111",
       "kind": "emergency",
       "source": "https://www.police.govt.nz/call-111",
@@ -281,6 +351,8 @@
   "PE": [
     {
       "label": "Mental-health support (option 5, free, 24/7)",
+      "label_es": "Apoyo en salud mental (opción 5, gratuito, las 24 horas)",
+      "label_pt": "Apoio em saúde mental (opção 5, gratuito, 24 horas por dia)",
       "value": "113",
       "kind": "crisis",
       "source": "https://www.gob.pe/555-recibir-informacion-y-orientacion-en-salud-linea-113-salud",
@@ -288,6 +360,8 @@
     },
     {
       "label": "SAMU ambulance (Lima and participating regions)",
+      "label_es": "Ambulancia del SAMU (Lima y regiones participantes)",
+      "label_pt": "Ambulância do SAMU (Lima e regiões participantes)",
       "value": "106",
       "kind": "emergency",
       "source": "https://www.gob.pe/547-telefonos-de-emergencia",
@@ -295,6 +369,8 @@
     },
     {
       "label": "Fire and rescue emergencies",
+      "label_es": "Bomberos y rescate de emergencia",
+      "label_pt": "Bombeiros e resgate de emergência",
       "value": "116",
       "kind": "emergency",
       "source": "https://www.gob.pe/547-telefonos-de-emergencia",
@@ -304,6 +380,8 @@
   "PT": [
     {
       "label": "National suicide prevention and psychological support",
+      "label_es": "Línea nacional de prevención del suicidio y apoyo psicológico",
+      "label_pt": "Linha nacional de prevenção do suicídio e apoio psicológico",
       "value": "1411",
       "kind": "crisis",
       "source": "https://www.spms.min-saude.pt/2025/09/lancamento-da-linha-nacional-de-prevencao-do-suicidio-e-apoio-psicologico-1411/",
@@ -311,6 +389,8 @@
     },
     {
       "label": "Emergency services",
+      "label_es": "Servicios de emergencia",
+      "label_pt": "Serviços de emergência",
       "value": "112",
       "kind": "emergency",
       "source": "https://digital-strategy.ec.europa.eu/en/policies/112",
@@ -320,6 +400,8 @@
   "US": [
     {
       "label": "Suicide & Crisis Lifeline",
+      "label_es": "Línea de ayuda en crisis y prevención del suicidio",
+      "label_pt": "Linha de apoio em crises e prevenção do suicídio",
       "value": "988",
       "kind": "crisis",
       "source": "https://www.nimh.nih.gov/health/find-help",
@@ -327,6 +409,8 @@
     },
     {
       "label": "Emergency services",
+      "label_es": "Servicios de emergencia",
+      "label_pt": "Serviços de emergência",
       "value": "911",
       "kind": "emergency",
       "source": "https://www.nimh.nih.gov/health/find-help",
@@ -336,6 +420,8 @@
   "UY": [
     {
       "label": "Suicide prevention line",
+      "label_es": "Línea de prevención del suicidio",
+      "label_pt": "Linha de prevenção do suicídio",
       "value": "0800 0767",
       "kind": "crisis",
       "source": "https://www.gub.uy/ministerio-salud-publica/salud-mental",
@@ -343,6 +429,8 @@
     },
     {
       "label": "Suicide prevention short code",
+      "label_es": "Número corto de prevención del suicidio",
+      "label_pt": "Número curto de prevenção do suicídio",
       "value": "*0767",
       "kind": "crisis",
       "source": "https://www.gub.uy/ministerio-salud-publica/salud-mental",
@@ -350,6 +438,8 @@
     },
     {
       "label": "Emergency services",
+      "label_es": "Servicios de emergencia",
+      "label_pt": "Serviços de emergência",
       "value": "911",
       "kind": "emergency",
       "source": "https://www.gov.uk/foreign-travel-advice/uruguay/getting-help#emergency-services-in-uruguay",

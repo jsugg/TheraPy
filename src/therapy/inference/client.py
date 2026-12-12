@@ -26,6 +26,7 @@ from therapy.inference.protocol import (
     write_frame,
 )
 from therapy.inference.types import DecodedUtterance
+from therapy.perception.stt import TranscriptQuality
 from therapy.voice.fence import session_owner
 
 type SynthesisBatch = tuple[NDArray[np.float32], int]
@@ -518,14 +519,18 @@ class InferenceClient:
 
     async def remember_transcript(
         self, turn_id: str, *, sha256: str, samples: int, first_loud: int, text: str, language: str | None,
+        quality: TranscriptQuality = "unknown",
     ) -> None:
         """Keep a live turn's Scribe transcript for the caller's conversation (`live_scribe`)."""
         await self._send({
             "type": "remember_transcript", **owner_fields(), "turn_id": turn_id,
             "sha256": sha256, "samples": samples, "first_loud": first_loud, "text": text, "language": language,
+            "quality": quality,
         })
 
-    async def recall_transcript(self, audio_int16: bytes, *, turn_id: str) -> tuple[str, str | None] | None:
+    async def recall_transcript(
+        self, audio_int16: bytes, *, turn_id: str,
+    ) -> tuple[str, str | None, TranscriptQuality] | None:
         """The Scribe transcript kept for this turn if `audio_int16` is the audio it was made of."""
         request_id = uuid.uuid4().hex
         future: asyncio.Future[Frame] = asyncio.get_running_loop().create_future()
@@ -549,7 +554,9 @@ class InferenceClient:
         text = frame.header["text"]
         if text is None:
             return None
-        return cast(str, text), cast(str | None, frame.header["language"])
+        return cast(str, text), cast(str | None, frame.header["language"]), cast(
+            TranscriptQuality, frame.header.get("quality", "unknown"),
+        )
 
     async def _send_expedite(self, request_id: str, shown_ms_ago: float) -> None:
         with contextlib.suppress(InferenceUnavailable):
@@ -657,6 +664,7 @@ class InferenceClient:
             no_speech_threshold=float(
                 cast(int | float, frame.header["no_speech_threshold"])
             ),
+            quality=cast(TranscriptQuality, frame.header.get("quality", "unknown")),
         )
 
     def synthesize(
@@ -666,6 +674,7 @@ class InferenceClient:
         language: str,
         voice: str,
         priority: str,
+        speed: float = 1.0,
     ) -> SynthesisStream:
         """Stream float32 synthesis batches, each as the service finishes it.
 
@@ -683,6 +692,7 @@ class InferenceClient:
             "text": text,
             "language": language,
             "voice": voice,
+            **({"speed": speed} if speed != 1.0 else {}),
             "deadline_s": self._deadline_s,
             "report_state": True,
         }

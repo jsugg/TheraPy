@@ -209,6 +209,7 @@ function transcriptEventInSnapshot(message) {
   // that this particular event was represented in the adopted rows.
   return snapshot.rows.some(row => row.id === message.id && row.role === message.role
     && row.text === message.text && row.language === message.language
+    && (message.safety_action !== true || row.safety_action === true)
     && (message.type !== "transcript_audio" || (row.has_audio && row.peaks === message.peaks))
     && (!Number.isSafeInteger(message.audio_duration_ms)
       || row.audio_duration_ms === message.audio_duration_ms));

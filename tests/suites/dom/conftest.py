@@ -566,7 +566,7 @@ def app(
         # built for: a test sees the shipped mobile layout unless it widens the
         # viewport itself. Desktop behaviour is opted into (see test_desktop_layout).
         context = dom_browser.new_context(
-            permissions=["microphone"],
+            permissions=[] if dom_browser.browser_type.name == "webkit" else ["microphone"],
             viewport={"width": 390, "height": 844},
         )
         context.route("**/*", handle)

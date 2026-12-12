@@ -21,7 +21,7 @@ from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, TypedDict, cast
 
 from therapy.dialogue.persona import persona_for
 from therapy.dialogue.register import Register, register_profile
@@ -31,6 +31,7 @@ from therapy.dialogue.styles import (
     conversation_style_section,
     resolve_conversation_style,
 )
+from therapy.extensions import ReplyPolicyOverride
 
 if TYPE_CHECKING:
     from therapy.knowledge.user_model import GraphContextProvider
@@ -58,10 +59,37 @@ _NUNAVUT_TIMEZONES = frozenset({
     "America/Cambridge_Bay",
     "America/Resolute",
 })
+_NUNAVUT_EMERGENCY_GUIDANCE = {
+    "en": "Emergency numbers differ by community. Call your local emergency number.",
+    "es": "Los números de emergencia varían según la comunidad. Llama al número de emergencias local.",
+    "pt": "Os números de emergência variam de acordo com a comunidade. Ligue para o número de emergência local.",
+}
 _COUNTRY_CONTACTS = cast(
     dict[str, list[dict[str, str]]],
     json.loads(Path(__file__).with_name("crisis_contacts.json").read_text(encoding="utf-8")),
 )
+
+
+def public_crisis_contacts() -> dict[str, object]:
+    """Localizable public contact data for the offline shell."""
+    fields = ("label", "label_es", "label_pt", "value", "kind")
+    contacts = {
+        country: [{field: entry[field] for field in fields} for entry in entries]
+        for country, entries in _COUNTRY_CONTACTS.items()
+    }
+    contacts[NUNAVUT_CRISIS_LOCATION] = [
+        entry for entry in contacts["CA"] if entry["kind"] == "crisis"
+    ]
+    locations: dict[str, str | None] = {}
+    for country, zones in _COUNTRY_ZONES.items():
+        for zone in zones:
+            locations[zone] = None if zone in locations else country
+    timezones = {
+        zone: country for zone, country in locations.items() if country in contacts
+    }
+    timezones.update(dict.fromkeys(_NUNAVUT_TIMEZONES, NUNAVUT_CRISIS_LOCATION))
+    return {"contacts": contacts, "timezones": timezones, "nunavutGuidance": _NUNAVUT_EMERGENCY_GUIDANCE}
+
 logger = logging.getLogger(__name__)
 
 
@@ -159,12 +187,18 @@ def crisis_contacts() -> list[dict[str, str]]:
     return contacts
 
 
+class CrisisTranslation(TypedDict):
+    labels: dict[str, str]
+    emergency_guidance: str | None
+
+
 @dataclass(frozen=True)
 class CrisisResources:
     contacts: list[dict[str, str]]
     text: str
     directory: str | None = None
     emergency_guidance: str | None = None
+    translations: dict[str, CrisisTranslation] | None = None
 
 
 def select_crisis_resources(
@@ -172,29 +206,40 @@ def select_crisis_resources(
 ) -> CrisisResources:
     contacts = configured
     emergency_guidance = None
+    translations: dict[str, CrisisTranslation] | None = None
     if not contacts:
         legacy = os.environ.get("THERAPY_CRISIS_RESOURCES", "").strip()
         if legacy and len(legacy) <= 2_000:
             return CrisisResources([], legacy)
         if legacy:
             logger.error("THERAPY_CRISIS_RESOURCES exceeds 2000 characters; using default")
-        if country == NUNAVUT_CRISIS_LOCATION:
-            country = "CA"
-            emergency_guidance = (
-                "Emergency numbers differ by community. Call your local emergency number."
-            )
+        nunavut = country == NUNAVUT_CRISIS_LOCATION
+        if nunavut:
+            emergency_guidance = _NUNAVUT_EMERGENCY_GUIDANCE["en"]
+        entries = [
+            contact for contact in _COUNTRY_CONTACTS.get("CA" if nunavut else country or "", ())
+            if not nunavut or contact["kind"] == "crisis"
+        ]
         contacts = [
             {"label": contact["label"], "value": contact["value"]}
-            for contact in _COUNTRY_CONTACTS.get(country or "", ())
-            if emergency_guidance is None or contact["kind"] == "crisis"
+            for contact in entries
         ]
+        if entries:
+            translations = {
+                locale: {
+                    "labels": {entry["value"]: entry[f"label_{locale}"] for entry in entries},
+                    "emergency_guidance": _NUNAVUT_EMERGENCY_GUIDANCE[locale] if nunavut else None,
+                }
+                for locale in ("es", "pt")
+            }
     text = "; ".join(f"{c['label']}: {c['value']}" for c in contacts)
     if emergency_guidance:
         return CrisisResources(
-            contacts, f"{emergency_guidance} {text}".strip(), CRISIS_DIRECTORY, emergency_guidance
+            contacts, f"{emergency_guidance} {text}".strip(), CRISIS_DIRECTORY,
+            emergency_guidance, translations,
         )
     if contacts:
-        return CrisisResources(contacts, text)
+        return CrisisResources(contacts, text, translations=translations)
     return CrisisResources([], CRISIS_RESOURCES_DEFAULT, CRISIS_DIRECTORY)
 
 
@@ -253,7 +298,7 @@ but you never bring up a topic they have asked you not to raise.
 If the user describes being hurt, unsafe, or carrying something heavy alone,
 you may mention once, in one sentence, that telling someone they trust can
 help. Never assume that is family, never make it a condition, never promise
-secrecy, and never imply you can contact anyone. During a crisis or safety
+secrecy, {external_contact_clause} During a crisis or safety
 check, # Boundaries applies in full and reply-length limits do not apply.
 """
 
@@ -277,6 +322,8 @@ def build_system_prompt(
     style: ConversationStyle = DEFAULT_CONVERSATION_STYLE,
     register: Register = "neutral",
     crisis_country: str | None = None,
+    style_user_set: bool = False,
+    override: ReplyPolicyOverride | None = None,
 ) -> str:
     """Render the system prompt for a persona with runtime configuration.
 
@@ -289,12 +336,20 @@ def build_system_prompt(
     style = resolve_conversation_style(style)
     # The register instruction coaches ("validate first, check readiness before
     # pushing"), which the plain styles forbid; only the open style keeps it.
+    suppress_register = (
+        override is not None and override.suppress_standard_coaching_register and not style_user_set
+    )
     register_instruction = (
-        register_profile(register).instruction + "\n" if style == "standard" else ""
+        register_profile(register).instruction + "\n"
+        if style == "standard" and not suppress_register else ""
     )
     try:
         rendered = _SYSTEM_PROMPT_TEMPLATE.format(
             character=resolved.character,
+            external_contact_clause=(
+                override.external_contact_clause if override and override.external_contact_clause is not None
+                else "and never imply you can contact anyone."
+            ),
             register_instruction=register_instruction,
             conversation_style_section=conversation_style_section(style),
             crisis_resources=(
@@ -304,7 +359,10 @@ def build_system_prompt(
     except Exception:
         _count_prompt_build("fallback", 0)
         raise
-    _count_prompt_build("success", 1)
+    sections = override.extra_prompt_sections if override else ()
+    if sections:
+        rendered += "\n# Communication defaults\n" + "\n".join(sections)
+    _count_prompt_build("success", 1 + len(sections))
     return rendered
 
 

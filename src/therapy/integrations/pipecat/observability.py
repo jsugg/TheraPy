@@ -304,6 +304,10 @@ class InteractionCaptureObserver(BaseObserver):
         ):
             return
         self._pending_request = None
+        from therapy.observability.capture_policy import active_metadata_capture
+
+        if active_metadata_capture.get() is not None:
+            return
         try:
             system, messages = _context_messages(data.frame)
             self._pending_request = (system, messages, _context_turn_ids(data.frame))
@@ -312,6 +316,10 @@ class InteractionCaptureObserver(BaseObserver):
 
     async def on_push_frame(self, data: FramePushed) -> None:
         frame = data.frame
+        from therapy.observability.capture_policy import active_metadata_capture
+
+        if active_metadata_capture.get() is not None:
+            return
         try:
             if (
                 isinstance(frame, LLMFullResponseStartFrame)
@@ -633,7 +641,9 @@ _PRIVATE_PROVIDER_REQUEST = ContextVar("provider_request_has_private_notes", def
 
 class _PrivateProviderLogFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
-        return not _PRIVATE_PROVIDER_REQUEST.get()
+        from therapy.observability.capture_policy import active_metadata_capture
+
+        return not _PRIVATE_PROVIDER_REQUEST.get() and active_metadata_capture.get() is None
 
 
 _PRIVATE_PROVIDER_LOGS = _PrivateProviderLogFilter()

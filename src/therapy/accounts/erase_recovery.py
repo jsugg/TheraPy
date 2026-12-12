@@ -28,7 +28,7 @@ async def recover_erase(
             account_id,
             str(timeout),
             str(lock_fd),
-            env={**os.environ, _PARENT_PID: str(os.getpid())},
+            env={**os.environ, _PARENT_PID: str(os.getpid()), "THERAPY_EXTENSIONS": ""},
             pass_fds=ownership_fds,
         )
         try:

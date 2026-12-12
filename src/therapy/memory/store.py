@@ -45,6 +45,19 @@ from therapy.dialogue.styles import (
     ConversationStyle,
     resolve_conversation_style,
 )
+from therapy.extensions import (
+    LifecycleOperation,
+    ReadingComfort,
+    VoiceTiming,
+    worker_policies,
+)
+from therapy.lifecycle import (
+    account_for_root,
+    begin_operation,
+    complete_operation,
+    lifecycle_enabled,
+    wake_user_commit,
+)
 from therapy.memory.display_lease import publisher_alive, publisher_identity
 from therapy.memory.lease import SessionStanding
 from therapy.memory.search import (
@@ -3618,12 +3631,15 @@ class MemoryStore:
         return projected
 
     def get_conversation_style(self) -> ConversationStyle:
-        """The account's conversation style; the default when unset or unknown."""
+        return self.get_conversation_style_state()[0]
+
+    def get_conversation_style_state(self) -> tuple[ConversationStyle, bool]:
+        """Return the style and whether the account has explicitly saved it."""
         with self._connect() as connection:
             row = connection.execute(
                 "SELECT value FROM account_preferences WHERE key = 'conversation_style'"
             ).fetchone()
-        return resolve_conversation_style(row["value"] if row is not None else None)
+        return resolve_conversation_style(row["value"] if row is not None else None), row is not None
 
     def set_conversation_style(self, style: ConversationStyle) -> ConversationStyle:
         if style not in CONVERSATION_STYLES:
@@ -3640,6 +3656,53 @@ class MemoryStore:
                     (style, _utc_now()),
                 )
         return style
+
+    def saved_preference_keys(self) -> set[str]:
+        with self._connect() as connection:
+            return {str(row["key"]) for row in connection.execute("SELECT key FROM account_preferences")}
+
+    def get_accessibility_preferences(self) -> tuple[VoiceTiming, float, ReadingComfort]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT key, value FROM account_preferences"
+                " WHERE key IN ('voice_timing', 'voice_speed', 'reading_comfort')"
+            )
+            values = {str(row["key"]): str(row["value"]) for row in rows}
+        timing = values.get("voice_timing", "normal")
+        speed = values.get("voice_speed", "1.0")
+        return (
+            cast("VoiceTiming", timing) if timing in {"quick", "normal", "patient", "extra_patient"} else "normal",
+            float(speed) if speed in {"0.85", "1.0", "1.15"} else 1.0,
+            "spacious" if values.get("reading_comfort") == "spacious" else "normal",
+        )
+
+    def get_voice_timing(self) -> VoiceTiming:
+        return self.get_accessibility_preferences()[0]
+
+    def get_voice_speed(self) -> float:
+        return self.get_accessibility_preferences()[1]
+
+    def set_accessibility_preferences(
+        self, *, voice_timing: VoiceTiming | None = None, voice_speed: float | None = None,
+        reading_comfort: ReadingComfort | None = None,
+    ) -> None:
+        values = {
+            "voice_timing": voice_timing,
+            "voice_speed": float(voice_speed) if voice_speed is not None else None,
+            "reading_comfort": reading_comfort,
+        }
+        if voice_speed is not None and voice_speed not in (0.85, 1.0, 1.15):
+            raise ValueError("unsupported voice speed")
+        now = _utc_now()
+        with self._connect() as connection, connection:
+            connection.executemany(
+                """
+                INSERT INTO account_preferences (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                [(key, str(value), now) for key, value in values.items() if value is not None],
+            )
 
     def session_persona(self, session_id: str) -> str:
         """The persona this session was opened under, resolved to a real id.
@@ -3803,6 +3866,7 @@ class MemoryStore:
     @_traced_storage("memory", "delete_session")
     def delete_session(
         self, session_id: str, *, track_physical_erase: bool = False, mode: str = "keep_knowledge",
+        notify_extension: bool = True,
     ) -> bool:
         """Delete one session, its turns (FK cascade), and its audio archive.
 
@@ -3813,6 +3877,11 @@ class MemoryStore:
             True when a session row was deleted, False for an unknown id.
         """
         from therapy.observability.telemetry import broad_span
+
+        operation = None
+        if notify_extension and lifecycle_enabled():
+            operation = self.session_delete_operation(session_id, mode)
+            begin_operation(operation)
 
         # Distinct db-delete/audio-delete children — the two can
         # fail independently and the waterfall must show which.
@@ -3854,8 +3923,27 @@ class MemoryStore:
         with broad_span(
             "session_delete.audio_delete", component="memory", operation="delete"
         ):
-            shutil.rmtree(self._audio_dir / session_id, ignore_errors=True)
+            if lifecycle_enabled():
+                with suppress(FileNotFoundError):
+                    shutil.rmtree(self._audio_dir / session_id)
+            else:
+                shutil.rmtree(self._audio_dir / session_id, ignore_errors=True)
+        if operation is not None:
+            complete_operation(operation)
         return cursor.rowcount > 0
+
+    def session_delete_operation(self, session_id: str, mode: str | None) -> LifecycleOperation:
+        if mode not in (None, "keep_knowledge", "remove_derived"):
+            raise ValueError("Invalid session deletion mode")
+        generation = self.transcript_generation()
+        return LifecycleOperation(
+            operation_id=f"session_delete:{generation}:{session_id}",
+            kind="session_delete",
+            account_id=account_for_root(self.data_dir),
+            session_id=session_id,
+            delete_mode=mode,
+            source_restore_token=generation,
+        )
 
     def session_delete_pending(self, session_id: str) -> str | None:
         with self._connect() as connection:
@@ -4120,7 +4208,9 @@ class MemoryStore:
             title = provisional_title(text)
             if title:
                 connection.execute("UPDATE sessions SET title = ? WHERE id = ? AND title IS NULL", (title, session_id))
-            return session_id, TurnWriteResult(row["id"], True), text, language
+            turn_id = cast(int, row["id"])
+        wake_user_commit(self.data_dir, session_id, turn_id, expected_generation)
+        return session_id, TurnWriteResult(turn_id, True), text, language
 
     @_traced_storage("memory", "add_turn")
     def add_turn_once(
@@ -4193,6 +4283,8 @@ class MemoryStore:
             and audio is not None and recording.audio_from(audio, sample_rate) is not None
         )
         anchor = None
+        generation = None
+        notify = role == "user" and any(policy.on_user_turn_committed for policy in worker_policies())
         with self._connect() as connection, ExitStack() as publication:
             with _voice_write(connection, enforce_process=voice_intake_claim is not None or audio is not None):
                 if expected_generation is not None and owner_generation(connection) != expected_generation:
@@ -4252,6 +4344,8 @@ class MemoryStore:
                         turn_id=cast(int, existing_row["id"]), inserted=False
                     )
                 turn_id = cast(int, inserted_row["id"])
+                if notify:
+                    generation = owner_generation(connection)
                 if can_anchor and recording is not None and _emotion_intake_matches(connection, recording):
                     anchor = EmotionAnchor(
                         turn_id, session_id, ts, client_turn_id, recording.generation,
@@ -4297,6 +4391,8 @@ class MemoryStore:
                             (turn_id,),
                         )
 
+        if generation is not None:
+            wake_user_commit(self.data_dir, session_id, turn_id, generation)
         if role == "user" and archive_path is not None:
             observe_archived_audio(self._quality_archive, wake_root=self._quality_wake_root)
         return TurnWriteResult(turn_id=turn_id, inserted=True, emotion_anchor=anchor)
@@ -4860,6 +4956,15 @@ class MemoryStore:
     def transcript_generation(self) -> str:
         with self._connect() as connection:
             return owner_generation(connection)
+
+    def presentation_generation(self, session_id: str, answer_turn_id: int) -> str | None:
+        """Read an answer's membership and generation from the same snapshot."""
+        with self.read_snapshot(), self._connect() as connection:
+            answer = connection.execute(
+                "SELECT 1 FROM turns WHERE session_id = ? AND id = ? AND role = 'assistant'",
+                (session_id, answer_turn_id),
+            ).fetchone()
+            return None if answer is None else owner_generation(connection)
 
     def pending_http_display_token(self, session_id: str, answer_id: int, generation: str | None) -> str | None:
         """Replay a negotiated HTTP receipt from this publisher, without extending the bound."""

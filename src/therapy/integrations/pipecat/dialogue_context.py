@@ -118,12 +118,16 @@ class DialogueContext(LLMContext):
             default=None,
         )
 
-    def matches_words(self, row: int, role: str, words: str) -> bool:
+    def words_for(self, row: int, role: str) -> str | None:
         message = self._rows.get(row)
-        return (
-            isinstance(message, dict)
-            and message.get("role") == role and message.get("content") == words
-        )
+        if isinstance(message, dict) and message.get("role") == role:
+            content = message.get("content")
+            if isinstance(content, str):
+                return content
+        return None
+
+    def matches_words(self, row: int, role: str, words: str) -> bool:
+        return self.words_for(row, role) == words
 
     def merge(self, rows: Sequence[DialogueRow], *, through: int | None = None) -> tuple[DialogueRow, ...]:
         """Install the eligible rows of this history, by its own membership."""

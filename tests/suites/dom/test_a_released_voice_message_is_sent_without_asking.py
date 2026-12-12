@@ -18,12 +18,13 @@ ledger could not confirm (`unsent-incomplete`), which is what the field card was
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import cast
 
 import pytest
 from playwright.sync_api import Request, Route
 
-from tests.suites.dom.harness import AppHarness
+from tests.suites.dom.harness import ORIGIN, AppHarness
 
 pytestmark = pytest.mark.dom
 
@@ -170,3 +171,56 @@ def test_a_hold_that_was_never_released_is_not_sent(app: AppHarness) -> None:
     app.page.wait_for_timeout(500)
     assert deliveries.bodies == [], "a message the owner never finished was sent"
     _no_card(app, "after an unreleased hold")
+
+
+def test_a_kept_alder_message_returns_only_to_the_account_that_recorded_it(
+    app: AppHarness, repo_root: Path,
+) -> None:
+    shell = (repo_root / "src/therapy/server/static/index.html").read_text()
+    shell = shell.replace("<script", '<script src="/ui/account-gate.js"></script><script', 1)
+    app.page.set_viewport_size({"width": 360, "height": 780})
+    app.page.route(ORIGIN, lambda route: route.fulfill(status=200, content_type="text/html", body=shell))
+    account = "acct_a"
+    uploads: list[tuple[str, str | None, bytes]] = []
+
+    def me(route: Route) -> None:
+        route.fulfill(json={"mode": "required", "signed_in": True, "locked": False,
+                            "pin_set": True, "account_id": account})
+
+    def deliver(route: Route) -> None:
+        request = route.request
+        uploads.append((request.url, request.header_value("X-Therapy-Account"), request.post_data_buffer or b""))
+        route.fulfill(status=503)
+
+    app.page.route("**/api/auth/me", me)
+    app.page.route("**/api/auth/presence", me)
+    app.page.route("**/api/auth/sign-out", lambda route: route.fulfill(status=200))
+    app.page.route("**/api/sessions/*/voice-turns/*", deliver)
+    app.reopen()
+    with app.page.expect_response(lambda response: "/voice-turns/" in response.url) as retry:
+        app.page.evaluate("""async ({id, session}) => {
+          await captureRecoveryStore.ready;
+          await Companion.selectAvatar('alder', {persist: true});
+          captureRecoveryStore.retain({...captureRoute(), id, session, type: 'draft',
+            disposition: 'unsent-complete', rate: 16000, pcm: new Int16Array([200, 0, -200])});
+          await captureRecoveryStore.flush();
+        }""", {"id": TURN, "session": SESSION})
+    assert retry.value.status == 503
+    app.page.evaluate("() => TherapyAccountGate.signOut().catch(() => {})")
+    app.page.wait_for_url("**/signin.html")
+    before_switch = list(uploads)
+
+    account = "acct_b"
+    app.reopen()
+    assert app.page.evaluate("() => captureRecoveryStore.ready") is True
+    assert app.page.evaluate("() => Companion.pickedPersona()") == "luna"
+    assert app.page.evaluate("() => captureRecoveryStore.items().length") == 0
+    assert uploads == before_switch
+
+    account = "acct_a"
+    deliveries = _Deliveries(app, [202])
+    app.reopen()
+    assert app.page.evaluate("() => Companion.pickedPersona()") == "alder"
+    app.page.wait_for_function("() => captureRecoveryStore.items().length === 0")
+    assert deliveries.bodies == [(f"{ORIGIN}api/sessions/{SESSION}/voice-turns/{TURN}?persona=alder",
+                                  b"\xc8\x00\x00\x00\x38\xff")]

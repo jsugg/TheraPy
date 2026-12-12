@@ -144,6 +144,7 @@ def main() -> int:
     die_with_parent(PARENT_PID_ENV)
 
     from therapy import __version__
+    from therapy.extensions import load_worker_policy_extensions
     from therapy.observability.capture import open_supervisor_channel
     from therapy.observability.config import ObservabilityConfig
     from therapy.observability.logging import configure_stdout_json_logging
@@ -161,6 +162,7 @@ def main() -> int:
         service_version=__version__,
         environment=config.environment,
     )
+    load_worker_policy_extensions()
     initialize(config, service_version=__version__, instrument_http=False)
     # This loop's own heartbeat, beside the server's, at the server's cadence.
     beacon = open_supervisor_channel(worker_loop_role(args.index), component="worker")

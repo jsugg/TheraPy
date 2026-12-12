@@ -12,13 +12,36 @@
 (function () {
   "use strict";
 
-  const gate = { settled: false };
+  let resolveAccount;
+  let storageAccountId;
+  const gate = { settled: false, accountId: undefined,
+    accountReady: new Promise(resolve => { resolveAccount = resolve; }) };
   window.TherapyAccountGate = gate;
+
+  function setAccount(accountId) {
+    if (gate.accountId === accountId) return;
+    gate.accountId = accountId;
+    if (accountId !== undefined) resolveAccount(accountId);
+    document.dispatchEvent(new Event("therapy:account-changed"));
+  }
+
+  function confirmAccount(accountId) {
+    if (storageAccountId !== undefined && storageAccountId !== accountId) {
+      accountTransition = "leaving";
+      setAccount(undefined);
+      cover();
+      location.reload();
+      return false;
+    }
+    storageAccountId = accountId;
+    setAccount(accountId);
+    return true;
+  }
 
   const COVERED = "therapy-covered";
   const coverStyle = document.createElement("style");
   coverStyle.textContent =
-    "html." + COVERED + " body > :not([data-therapy-gate]):not(#crisis-resources[open]){visibility:hidden!important}" +
+    "html." + COVERED + " body > :not([data-therapy-gate]):not([data-therapy-onboarding]):not(#crisis-resources[open]){visibility:hidden!important}" +
     "[data-therapy-gate]{position:fixed;inset:0;z-index:2147483647;box-sizing:border-box;display:flex;" +
     "flex-direction:column;gap:1rem;width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;" +
     "padding:calc(1.5rem + env(safe-area-inset-top,0px)) max(1.5rem,env(safe-area-inset-right,0px))" +
@@ -174,7 +197,7 @@
   const OFFER_LATER_MS = 30 * 24 * 3600 * 1000;
   const HEARTBEAT_MS = 60 * 1000;
   const USE_REPORT_MS = 30 * 1000;
-  const MY_DATA = ["data-export", "data-restore", "data-delete"];
+  const MY_DATA = ["data-export", "data-restore", "data-delete", "account-delete"];
   const TAB = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join("");
   const tabs = "BroadcastChannel" in window ? new BroadcastChannel("therapy-lock") : null;
 
@@ -187,6 +210,70 @@
   let usedSince = false;
   let lastUseReport = 0;
   let lockEpoch = 0;
+  let accountTransition = null;
+  const onboardingSteps = new Set();
+  const beforeSignOut = new Set();
+  let onboardingActive;
+  let onboardingDone = false;
+  gate.registerOnboardingStep = (step) => {
+    onboardingSteps.add(step);
+    onboardingDone = false;
+    return () => onboardingSteps.delete(step);
+  };
+  gate.registerBeforeSignOut = (fn) => {
+    beforeSignOut.add(fn);
+    return () => beforeSignOut.delete(fn);
+  };
+
+  function cancelOnboarding() {
+    onboardingActive?.controller.abort();
+    onboardingActive = undefined;
+    for (const dialog of document.querySelectorAll("dialog[data-therapy-onboarding][open]")) dialog.close();
+  }
+
+  function waitForDialog(dialog, signal) {
+    return new Promise((resolve) => {
+      const done = () => {
+        dialog.removeEventListener("close", done);
+        signal.removeEventListener("abort", done);
+        resolve();
+      };
+      if (signal.aborted || !dialog.open) return done();
+      dialog.addEventListener("close", done, { once: true });
+      signal.addEventListener("abort", done, { once: true });
+    });
+  }
+
+  async function runOnboarding() {
+    if (onboardingDone || onboardingSteps.size === 0) return true;
+    if (onboardingActive) return onboardingActive.promise;
+    cover();
+    closeSheet();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const epoch = lockEpoch;
+    const valid = () => !signal.aborted && lockEpoch === epoch && state && !state.locked;
+    const operation = { controller, promise: null };
+    onboardingActive = operation;
+    operation.promise = (async () => {
+      const crisis = document.querySelector("#crisis-resources:modal");
+      if (crisis) await waitForDialog(crisis, signal);
+      for (const step of onboardingSteps) {
+        if (!valid()) return false;
+        await step({ state, signal });
+      }
+      while (valid()) {
+        const modal = document.querySelector("dialog[data-therapy-onboarding]:modal");
+        if (!modal) return onboardingDone = true;
+        await waitForDialog(modal, signal);
+      }
+      return false;
+    })().finally(() => {
+      if (onboardingActive === operation) onboardingActive = undefined;
+    });
+    return operation.promise;
+  }
+
 
   function signInUrl() {
     const back = location.pathname + location.search + location.hash;
@@ -194,6 +281,11 @@
   }
 
   function signIn() {
+    accountTransition = "leaving";
+    lockEpoch += 1;
+    setAccount(undefined);
+    cover();
+    cancelOnboarding();
     location.replace(signInUrl());
   }
 
@@ -266,7 +358,7 @@
     focusReturn = document.activeElement;
     if (keepCrisis) crisis.close();
     for (const node of document.body.children) {
-      if (node !== crisis && !node.inert && node.tagName !== "SCRIPT") {
+      if (node !== crisis && !node.inert && node.matches(":not(script):not([data-therapy-onboarding])")) {
         node.inert = true;
         madeInert.push(node);
       }
@@ -308,7 +400,8 @@
   }
 
   function openLockedCrisis(crisis) {
-    if (typeof window.openCrisisResources === "function") window.openCrisisResources({ inline: true });
+    if (window.CrisisResources?.open) window.CrisisResources.open({ inline: true });
+    else if (typeof window.openCrisisResources === "function") window.openCrisisResources({ inline: true });
     else {
       window.addEventListener("keydown", wrapEarlyCrisisFocus);
       crisis.showModal();
@@ -355,6 +448,7 @@
   }
 
   function reveal() {
+    if (onboardingActive || document.querySelector("dialog[data-therapy-onboarding]:modal")) return;
     if (sheet?.matches(":modal")) closeSheet();
     uncover();
   }
@@ -367,10 +461,11 @@
     stopHeartbeat();
     cover();
     if (document.getElementById("therapy-unreachable")) return;
-    openSheet("therapy-unreachable", t("unreachable"), [
+    cancelOnboarding();
+    openSheet("therapy-unreachable", t("unreachable"), withCrisisButton([
       element("p", { text: t("unreachable_body") }),
       button("therapy-retry", t("retry"), () => { closeSheet(); check(); }, "is-primary"),
-    ], true);
+    ]), true);
   }
 
   async function lockNow() {
@@ -393,9 +488,9 @@
     const next = afterUnlock;
     afterUnlock = null;
     closeSheet();
-    reveal();
-    startHeartbeat();
-    if (next) next();
+    const epoch = lockEpoch;
+    await apply(state);
+    if (epoch === lockEpoch && state && !state.locked && !onboardingActive) next?.();
   }
 
   // The field a lock message is about is marked, described by it and focused.
@@ -485,9 +580,10 @@
   function showLock() {
     stopHeartbeat();
     cover();
+    cancelOnboarding();
     if (document.getElementById("therapy-lock")) return;
     afterUnlock = null;
-    openSheet("therapy-lock", t("locked"), unlockChoices(), true);
+    openSheet("therapy-lock", t("locked"), withCrisisButton(unlockChoices()), true);
   }
 
   function confirmItIsYou(proceed) {
@@ -504,16 +600,7 @@
     });
   }
 
-  let passing = false;
-  document.addEventListener("click", async (event) => {
-    const target = event.target.closest && event.target.closest("button");
-    if (passing || !target || !MY_DATA.includes(target.id)) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    const proceed = () => {
-      passing = true;
-      try { target.click(); } finally { passing = false; }
-    };
+  gate.confirmRecentUnlock = async (proceed) => {
     const epoch = lockEpoch;
     try {
       const response = await api("GET", "/api/auth/me");
@@ -522,12 +609,24 @@
       const verified = await response.json();
       if (epoch !== lockEpoch) return;
       state = verified;
-    } catch (_) {
+    } catch {
       return;
     }
     if (state.locked) return showLock();
     if (state.recently_unlocked) return proceed();
     confirmItIsYou(proceed);
+  };
+
+  let passing = false;
+  document.addEventListener("click", (event) => {
+    const target = event.target.closest && event.target.closest("button");
+    if (passing || !target || !MY_DATA.includes(target.id)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    void gate.confirmRecentUnlock(() => {
+      passing = true;
+      try { target.click(); } finally { passing = false; }
+    });
   }, true);
 
   const pageFetch = window.fetch.bind(window);
@@ -644,12 +743,25 @@
     });
   }
 
-  function apply(body) {
+  async function apply(body) {
+    if (accountTransition) return;
+    if (typeof body.account_id === "string" && body.account_id && !confirmAccount(body.account_id)) return;
     state = body;
-    if (state.locked) showLock();
-    else {
+    const deleteAccount = document.getElementById("account-delete");
+    if (deleteAccount) {
+      deleteAccount.hidden = !(state.mode === "required" && state.signed_in && state.owner === false);
+    }
+    if (state.locked) return showLock();
+    const epoch = lockEpoch;
+    try {
+      if (!await runOnboarding() || lockEpoch !== epoch || state.locked) return;
+      if (document.visibilityState !== "visible") return;
+      const wasCovered = document.documentElement.classList.contains(COVERED);
       reveal();
       startHeartbeat();
+      if (wasCovered && !hasLock() && !document.documentElement.classList.contains(COVERED)) await showOffer();
+    } catch {
+      if (lockEpoch === epoch && !state.locked) showUnreachable();
     }
   }
 
@@ -677,7 +789,7 @@
       if (response.ok) {
         const body = await response.json();
         // An answer to a request sent before a Lock press must not reopen the app.
-        if (epoch === lockEpoch) apply(body);
+        if (epoch === lockEpoch) await apply(body);
         return;
       }
     } catch (_) {
@@ -709,11 +821,16 @@
 
   document.addEventListener("visibilitychange", () => {
     const visible = document.visibilityState === "visible";
-    report(visible, visible);
+    if (visible && !hasLock() && state && !state.locked && document.documentElement.classList.contains(COVERED)) {
+      void apply(state);
+      return;
+    }
+    void report(visible, visible);
   });
 
   if (tabs) {
     tabs.addEventListener("message", (event) => {
+      if (event.data === "signed-out") return signIn();
       if (event.data !== "locked" || !state) return;
       lockEpoch += 1;
       state = Object.assign({}, state, { locked: true });
@@ -723,6 +840,7 @@
 
   async function check() {
     showChecking();
+    const epoch = lockEpoch;
     let response = null;
     let body = null;
     try {
@@ -731,34 +849,56 @@
     } catch (_) {
       response = null;
     }
-    if (response && response.status === 401) return signIn();
     await domReady();
+    if (accountTransition || epoch !== lockEpoch) return;
+    if (response && response.status === 401) return signIn();
     // A server without the account routes runs with accounts off: today's app.
     if (response && (response.status === 404 || (body && body.mode === "legacy"))) {
+      if (!confirmAccount(null)) return;
       closeSheet();
       return uncover();
     }
     if (!body || body.mode !== "required" || !body.signed_in) return showUnreachable();
+    if (typeof body.account_id === "string" && body.account_id && !confirmAccount(body.account_id)) return;
     gate.signedIn = true;
     gate.owner = body.owner === true;
     if (gate.owner) {
       const tools = document.createElement("script");
-      tools.src = "/ui/owner-accounts.js";
+      const version = document.querySelector('meta[name="therapy-shell-version"]')?.content;
+      const digest = /^(?:therapy-shell-)?([a-f0-9]{64})$/.exec(version || "")?.[1];
+      tools.src = digest ? `/_shell/${digest}/ui/owner-accounts.js` : "/ui/owner-accounts.js";
       document.head.append(tools);
     }
-    apply(body);
-    if (!body.locked && !hasLock()) await showOffer();
+    await apply(body);
   }
 
   // Rejects when the server did not sign out, so the caller can say so and the user stays.
   gate.signOut = async () => {
-    const response = await api("POST", "/api/auth/sign-out");
-    if (!response.ok) throw new Error(`Sign-out failed (${response.status})`);
+    if (accountTransition) return;
+    const accountId = gate.accountId;
+    lockEpoch += 1;
+    accountTransition = "signing-out";
+    setAccount(undefined);
+    try {
+      await Promise.allSettled([...beforeSignOut].map(async (before) => before({ state })));
+      const response = await api("POST", "/api/auth/sign-out");
+      if (!response.ok) throw new Error(`Sign-out failed (${response.status})`);
+    } catch (error) {
+      if (accountTransition === "signing-out") {
+        accountTransition = null;
+        setAccount(accountId);
+      }
+      throw error;
+    }
+    accountTransition = "leaving";
+    cover();
+    cancelOnboarding();
     gate.signedIn = false;
     gate.owner = false;
     stopHeartbeat();
     state = null;
     try { localStorage.removeItem(OFFER_LATER_KEY); } catch (_) { /* no storage */ }
+    tabs?.postMessage("signed-out");
     location.replace("/signin.html");
   };
 

@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+
 import pytest
 
 from therapy.perception.stt import clamp_language, is_supported, plausible_segment
@@ -32,6 +34,30 @@ def test_plausible_segment_rejects_hallucination_signatures() -> None:
     # Each alone must not condemn — this is where the false positive lived.
     assert plausible_segment(**{**ok, "avg_logprob": -1.6})
     assert plausible_segment(**{**ok, "no_speech_prob": 0.9})
+
+
+@dataclass(frozen=True)
+class _Segment:
+    no_speech_prob: float
+    avg_logprob: float
+    text: str = "some words"
+
+
+@pytest.mark.parametrize(("segments", "quality"), [
+    ([], "empty"),
+    ([_Segment(0.05, -0.1, " ")], "empty"),
+    ([_Segment(0.9, -1.9)], "empty"),
+    ([_Segment(0.7, -0.1)], "low"),
+    ([_Segment(0.05, -0.91)], "low"),
+    ([_Segment(0.05, -1.21), _Segment(0.05, -0.1)], "low"),
+    ([_Segment(0.6, -0.9)], "high"),
+], ids=["empty", "whitespace", "rejected", "no_speech", "mean", "min", "high"])
+def test_whisper_quality_is_distinct_from_the_decision_to_keep_words(
+    segments: list[_Segment], quality: str,
+) -> None:
+    from therapy.perception.stt import classify_whisper_quality
+
+    assert classify_whisper_quality(segments) == quality
 
 
 def test_voice_map_covers_all_languages(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -239,7 +239,14 @@ test('the native graph renders the relayed microphone, not the raw clone',async 
     assert.equal(attached.relayReadable,raw.readable);
     assert.equal(attached.relayWritable,generator.writable);
     assert.ok(worker.transfers[index].includes(raw.readable)&&worker.transfers[index].includes(generator.writable));
+    const onset = {mode: 'auto', nativeUs: 200_000, source: attached.source,
+      nativeOnsetBounds: {sourceEpoch: attached.sourceEpoch, frameEpoch: attached.frameEpoch,
+        lowerUs: 1_100_000, upperUs: 1_125_000}};
+    assert.equal(graph.onsetEpochUs(onset), 1_100_000);
+    assert.equal(graph.onsetEpochUs({...onset, nativeOnsetBounds: {...onset.nativeOnsetBounds, frameEpoch: 'old'}}),
+      undefined);
     graph.detach();
+    assert.equal(graph.onsetEpochUs(onset), undefined);
     assert.equal(generator.readyState,'ended','the relayed track stops with its source');
     assert.equal(raw.track.readyState,'ended');
   } finally {

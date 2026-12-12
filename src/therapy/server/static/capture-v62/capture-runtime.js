@@ -2,22 +2,28 @@ import {CaptureGraph} from "./capture-graph.js";
 import {OrderedDispatch} from "./ordered-dispatch.js";
 import {pcmDigest} from "./capture-pcm.js";
 
-export const SMART_TURN_TIMEOUT_MS = 350;
+export const SMART_TURN_TIMEOUT_MS = 950;
 
 // A hands-free pause's Smart Turn answer. Anything but a timely "extend" ends the turn.
-export async function turnDecision(checkTurn, pcm, timeoutMs = SMART_TURN_TIMEOUT_MS) {
-  const request = new AbortController();
+export async function turnDecision(checkTurn, pcm, timeoutMs = SMART_TURN_TIMEOUT_MS, request = new AbortController()) {
+  if (request.signal.aborted) return "commit";
   let timer;
+  let onAbort;
   try {
     const decision = await Promise.race([
       Promise.resolve().then(() => checkTurn(pcm, request.signal)),
-      new Promise(resolve => { timer = setTimeout(resolve, timeoutMs); }),
+      new Promise(resolve => {
+        onAbort = () => resolve("commit");
+        request.signal.addEventListener("abort", onAbort, {once: true});
+        timer = setTimeout(onAbort, timeoutMs);
+      }),
     ]);
     return decision === "extend" ? "extend" : "commit";
   } catch {
     return "commit";
   } finally {
     clearTimeout(timer);
+    request.signal.removeEventListener("abort", onAbort);
     request.abort();
   }
 }
@@ -38,14 +44,17 @@ export class CaptureRuntime {
   #backpressureRetry = null;
   #unsubscribe;
   #checkpointWrites = new Map();
+  #captureOnset;
   #joined = false;
   #meterPolicy = null;
   #checkTurn;
+  #turnChecks = new Map();
   #closed = false;
 
-  constructor({store, legacy, route, onEffect, resolutionBudgetMs = 25_000, post = null, checkTurn = null}) {
+  constructor({store, legacy, route, onEffect, resolutionBudgetMs = 25_000, post = null, checkTurn = null, captureOnset = () => undefined}) {
     this.#store = store;
     this.#checkTurn = checkTurn;
+    this.#captureOnset = captureOnset;
     if (checkTurn) this.#meterPolicy = {smartTurn: true};
     this.#route = route;
     this.#onEffect = onEffect;
@@ -138,7 +147,9 @@ export class CaptureRuntime {
       },
       onInput: event => {
         if (event.type === "arm" || event.type === "late-input") {
-          const reserved = this.#dispatch.reserve({...this.#route(), id: event.id, live: false});
+          const reserved = this.#dispatch.reserve({
+            ...this.#route(), id: event.id, onset: this.#captureOnset(graph.onsetEpochUs(event)), live: false,
+          });
           const result = options.onInput?.(event);
           if (!reserved || result?.type === "cancel") graph.input({type: "cancel", id: event.id, atUs: event.deliveredUs});
           return result;
@@ -151,7 +162,9 @@ export class CaptureRuntime {
       canRecover: id => this.#store.hasResendableRecovery(id),
       checkpoint: async effect => {
         const {id} = effect;
-        const write = this.#store.checkpoint(effect.retryProved ? effect : {...effect, safe: null});
+        const onset = this.#dispatch.captureOnset(id);
+        const stamp = {...effect, safe: effect.retryProved ? effect.safe : null, ...(onset ? {onset} : {})};
+        const write = this.#store.checkpoint(stamp);
         const pending = this.#checkpointWrites.get(id) ?? new Set();
         pending.add(write);
         this.#checkpointWrites.set(id, pending);
@@ -171,6 +184,7 @@ export class CaptureRuntime {
       },
       onClose: abandoned => {
         this.#graphs.delete(graph);
+        for (const request of this.#turnChecks.get(graph)?.values() ?? []) request.abort();
         for (const [id, retained] of this.#cardGraphs) {
           if (retained === graph) this.#cardGraphs.delete(id);
         }
@@ -333,7 +347,8 @@ export class CaptureRuntime {
       }
       case "draft":
       case "overlap": {
-        const kept = this.#store.retain(effect);
+        const onset = this.#dispatch.captureOnset(effect.id);
+        const kept = this.#store.retain(onset ? {...effect, onset} : effect);
         if (effect.type === "overlap") {
           if (kept) this.#cardGraphs.set(effect.id, graph);
           else graph.releaseCard(effect.id);
@@ -354,12 +369,20 @@ export class CaptureRuntime {
         break;
       case "sealed": this.#jobs.delete(effect.id); break;
       case "turn-check": void this.#answerTurnCheck(graph, effect); break;
+      case "turn-check-cancel": this.#turnChecks.get(graph)?.get(effect.checkId)?.abort(); break;
     }
     this.#onEffect(effect);
   }
 
-  async #answerTurnCheck(graph, {id, checkId, pcm}) {
-    const decision = this.#checkTurn ? await turnDecision(this.#checkTurn, pcm) : "commit";
+  async #answerTurnCheck(graph, {id, checkId, pcm, timeoutMs}) {
+    const checks = this.#turnChecks.get(graph) ?? new Map();
+    this.#turnChecks.set(graph, checks);
+    const request = new AbortController();
+    checks.set(checkId, request);
+    const decision = this.#checkTurn ? await turnDecision(this.#checkTurn, pcm, timeoutMs, request) : "commit";
+    checks.delete(checkId);
+    if (!checks.size) this.#turnChecks.delete(graph);
+    if (!this.#graphs.has(graph)) return;
     graph.answerTurnCheck({type: "turn-check-result", id, checkId, decision});
   }
 
@@ -395,8 +418,10 @@ export class CaptureRuntime {
     }
     const ordinal = this.#dispatch.ordinal(effect.id);
     if (!ordinal || !effect.session || !graph.canPublish(effect)) return;
-    const {id, owner, session, revision, rate, pcm} = effect;
-    const candidate = {id, owner, session, ordinal, revision, rate, pcm, createdAt: Date.now()};
+    const {id, owner, session, revision, rate, pcm, persona, accountId} = effect;
+    const onset = this.#dispatch.captureOnset(id);
+    const candidate = {id, owner, session, ordinal, revision, rate, pcm, persona, accountId, createdAt: Date.now(),
+      ...(onset ? {onset} : {})};
     const intent = this.#store.storageState === "never-opened"
       ? {...candidate, digest: await pcmDigest(pcm), memoryOnly: true}
       : await this.#store.stagePublication(candidate);

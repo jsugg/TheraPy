@@ -16,6 +16,7 @@ and lives here as server-authoritative state.
 """
 
 import re
+from dataclasses import dataclass
 
 from lingua import Language, LanguageDetector, LanguageDetectorBuilder
 
@@ -117,6 +118,12 @@ def dominant_language(text: str, current: str) -> str:
     return _LINGUA_TO_CODE.get(confidences[0].language, current)
 
 
+@dataclass(frozen=True, slots=True)
+class ReplyLanguageBaseline:
+    auto: str
+    established: bool
+
+
 class ReplyLanguage:
     """Server-authoritative reply-language state: auto tracking + user pin."""
 
@@ -150,6 +157,10 @@ class ReplyLanguage:
     @property
     def pinned(self) -> str | None:
         return self._pin
+
+    @property
+    def baseline(self) -> ReplyLanguageBaseline:
+        return ReplyLanguageBaseline(self._auto, self._established)
 
     @staticmethod
     def _transition(outcome: str) -> None:
@@ -190,17 +201,21 @@ class ReplyLanguage:
         cold-start default must yield to the first detectable phrase, or
         the greeting gets answered in English (field test 2026-07-10).
         """
+        return self.recompute_coalesced_turn(self.baseline, text)
+
+    def recompute_coalesced_turn(self, base: ReplyLanguageBaseline, text: str) -> str:
+        """Read the complete utterance using the state before its first fragment."""
+        auto, established = base.auto, base.established
         counts = word_language_counts(text)
         total = sum(counts.values())
-        if total and (not self._established or total >= self.MIN_WORDS_TO_SWITCH):
+        if total and (not established or total >= self.MIN_WORDS_TO_SWITCH):
             detected = dominant_language(text, current="")
-            if not detected:
-                return self.language
-            previous = self._auto
-            self._auto = detected
-            self._established = True
-            if self._auto != previous:
-                self._transition("changed")
+            if detected:
+                auto, established = detected, True
+        previous = self._auto
+        self._auto, self._established = auto, established
+        if auto != previous:
+            self._transition("changed")
         return self.language
 
 

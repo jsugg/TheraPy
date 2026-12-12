@@ -10,6 +10,7 @@ Unknown values arriving from external boundaries are never turned into labels:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 from typing import Literal
@@ -240,7 +241,19 @@ class RoutePolicy:
     test_only: bool = False
 
 
-HTTP_ROUTE_MANIFEST: tuple[RoutePolicy, ...] = (
+#: Routes added only when accounts are required at process start.
+ACCOUNT_ROUTE_MANIFEST: tuple[RoutePolicy, ...] = (
+    RoutePolicy("DELETE", "/api/auth/account", "delete_account", mutation_audit=True),
+    RoutePolicy(
+        "DELETE",
+        "/api/auth/accounts/{account_id}",
+        "remove_account",
+        mutation_audit=True,
+    ),
+)
+
+
+HTTP_ROUTE_MANIFEST: list[RoutePolicy] = [
     RoutePolicy("GET", "/health", "health", broad_traced=False),
     RoutePolicy("GET", "/ready", "ready", broad_traced=False),
     RoutePolicy("GET", "/api/version", "app_version"),
@@ -357,12 +370,15 @@ HTTP_ROUTE_MANIFEST: tuple[RoutePolicy, ...] = (
     ),
     RoutePolicy("GET", "/api/crisis-resources", "crisis_resources_config"),
     RoutePolicy("PUT", "/api/crisis-resources", "set_crisis_country"),
+    RoutePolicy("POST", "/api/presentation-receipts", "presentation_receipts"),
     RoutePolicy("GET", "/api/preferences", "preferences"),
+    RoutePolicy("PATCH", "/api/preferences", "set_accessibility_preferences"),
     RoutePolicy(
         "PUT", "/api/preferences/conversation-style", "set_conversation_style"
     ),
     RoutePolicy("GET", "/", "index", broad_traced=False),
-)
+    *ACCOUNT_ROUTE_MANIFEST,
+]
 
 
 # --------------------------------------------------------------------------
@@ -478,15 +494,15 @@ LLM_BOUNDARY_MANIFEST: tuple[LLMBoundary, ...] = (
 )
 
 
-#: Routes added only when accounts are required at process start.
-ACCOUNT_ROUTE_MANIFEST: tuple[RoutePolicy, ...] = (
-    RoutePolicy(
-        "DELETE",
-        "/api/auth/accounts/{account_id}",
-        "remove_account",
-        mutation_audit=True,
-    ),
-)
+def register_route_manifest(routes: tuple[RoutePolicy, ...]) -> Callable[[], None]:
+    """Publish extension operations to manifest consumers before serving."""
+    HTTP_ROUTE_MANIFEST.extend(routes)
+
+    def restore() -> None:
+        for route in routes:
+            HTTP_ROUTE_MANIFEST.remove(route)
+
+    return restore
 
 
 def route_manifest_json() -> list[dict[str, object]]:

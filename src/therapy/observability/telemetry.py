@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 from therapy.observability import clock
+from therapy.observability.capture_policy import active_metadata_capture
 from therapy.observability.config import ObservabilityConfig
 from therapy.observability.logging import emit_event
 from therapy.observability.model import TelemetryPlane, WorkloadClass
@@ -683,6 +684,17 @@ async def run_model_load_in_thread[**P, R](
     )
 
 
+def _untraced_route_pattern(path: str) -> str:
+    import re
+
+    public_path = "".join(
+        (r"[^/?]+" if not part.endswith(":path}") else r"[^?]+")
+        if part.startswith("{") else re.escape(part)
+        for part in re.split(r"(\{[^}]+\})", path)
+    )
+    return rf"^https?://[^/]+{public_path}/?(?:\?.*)?$"
+
+
 def _instrument_fastapi() -> None:
     """Explicit FastAPI/ASGI instrumentation.
 
@@ -713,9 +725,17 @@ def _instrument_fastapi() -> None:
         # broad plane would never have been noticed underneath it.
         del span, scope
 
+    from therapy.observability.model import HTTP_ROUTE_MANIFEST
+
+    excluded = ["health", "ready", "metrics", "static/.*", "favicon.ico", "^/$"]
+    excluded.extend(
+        _untraced_route_pattern(route.path)
+        for route in HTTP_ROUTE_MANIFEST
+        if not route.broad_traced and route.path.startswith("/api/")
+    )
     FastAPIInstrumentor.instrument_app(
         app,
-        excluded_urls="health,ready,metrics,static/.*,favicon.ico,^/$",
+        excluded_urls=",".join(excluded),
         server_request_hook=_server_request_hook,
         exclude_spans=["receive", "send"],
     )
@@ -1228,7 +1248,7 @@ class PlaneRoutingSpanProcessor:
         )
         plane = classify_scope(scope_name)
         if plane is TelemetryPlane.RESTRICTED:
-            if self._restricted is not None:
+            if self._restricted is not None and active_metadata_capture.get() is None:
                 self._restricted.on_end(span)
             return
         if plane is TelemetryPlane.BROAD:
@@ -1363,6 +1383,8 @@ class PhoenixInteractionExporter:
 
         row = payload["interaction"]
         events = payload["events"]
+        if active_metadata_capture.get() is not None:
+            return row["span_id"]
 
         def _ns(iso: str | None) -> int:
             if not iso:

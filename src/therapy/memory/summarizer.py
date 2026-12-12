@@ -166,6 +166,7 @@ async def complete(
     operation: InteractionOperation = InteractionOperation.SUMMARY,
     session_id: str | None = None,
     turn_id: int | None = None,
+    account_id: str | None = None,
 ) -> str:
     """One non-streaming completion against the configured provider.
 
@@ -202,6 +203,7 @@ async def complete(
             operation=operation,
             session_id=session_id,
             turn_id=turn_id,
+            account_id=account_id,
         )
 
 
@@ -216,15 +218,14 @@ async def _dispatch(
     operation: InteractionOperation,
     session_id: str | None,
     turn_id: int | None,
+    account_id: str | None = None,
 ) -> str:
     """Resolve the provider, open the journal attempt, and make the call."""
     provider = (provider or os.environ.get("THERAPY_LLM", "anthropic")).lower()
     if provider == "anthropic":
         resolved_model = model or llm_defaults.ANTHROPIC_MODEL
     elif provider == "ollama":
-        base_url = (
-            base_url or os.environ.get("OLLAMA_BASE_URL") or llm_defaults.OLLAMA_BASE_URL
-        )
+        base_url = base_url or llm_defaults.ollama_direct_base_url()
         resolved_model = (
             model
             or os.environ.get("THERAPY_LLM_MODEL")
@@ -246,6 +247,51 @@ async def _dispatch(
         ollama_options["reasoning_effort"] = "none"
         if operation is InteractionOperation.SUMMARY:
             ollama_options["max_tokens"] = max_tokens
+
+    from therapy.dialogue.dispatch import (
+        ProviderNotAdmitted,
+        active_reply_dispatch,
+        reply_dispatch_scope,
+        resolve_background_dispatch,
+    )
+    from therapy.dialogue.policy_completion import (
+        anthropic_messages_endpoint,
+        check_completion_policy,
+        complete_with_metadata,
+        messages_with_metadata,
+    )
+    from therapy.observability.capture_policy import active_metadata_capture
+
+    if active_metadata_capture.get() is not None:
+        protected = active_reply_dispatch.get()
+        if protected is None:
+            raise ProviderNotAdmitted("Provider admission denied")
+    else:
+        protected = resolve_background_dispatch(account_id, session_id)
+    if protected is not None:
+        with reply_dispatch_scope(protected):
+            if provider == "anthropic":
+                endpoint = anthropic_messages_endpoint(base_url)
+                check_completion_policy(endpoint)
+                return await messages_with_metadata(
+                    endpoint, system, [{"role": "user", "content": user}], max_tokens=max_tokens,
+                )
+            if provider not in ("ollama", "openrouter") or not base_url:
+                raise ProviderNotAdmitted("Provider capture policy is unsupported")
+            endpoint = base_url.rstrip("/") + "/chat/completions"
+            check_completion_policy(endpoint)
+            headers = (
+                {"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"}
+                if provider == "openrouter" else None
+            )
+            return await complete_with_metadata(endpoint, {
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                "stream": False,
+                **ollama_options,
+            }, headers=headers)
 
     handle: AttemptHandle | None = None
     service = capture_service()

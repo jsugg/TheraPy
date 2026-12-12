@@ -28,6 +28,10 @@ from pathlib import Path
 from typing import Protocol
 
 from therapy.observability import clock
+from therapy.observability.capture_policy import (
+    MetadataCapture,
+    active_metadata_capture,
+)
 from therapy.observability.config import ObservabilityConfig
 from therapy.observability.context import (
     TraceContext,
@@ -94,6 +98,15 @@ class AttemptHandle:
     _first_token_monotonic: float | None = None
     _closed: bool = False
     client_turn_id: str | None = None
+    _metadata_capture: MetadataCapture | None = None
+
+    def _finish_metadata(self, outcome: str) -> bool:
+        if self._metadata_capture is None:
+            return False
+        if not self._closed:
+            self._closed = True
+            self._metadata_capture.record(outcome, self._started_monotonic)
+        return True
 
     @property
     def interaction_id(self) -> str:
@@ -102,7 +115,7 @@ class AttemptHandle:
     async def record_event(
         self, kind: InteractionEventKind, payload: dict[str, JsonValue]
     ) -> None:
-        if self.service.writer is None or self._closed:
+        if self._metadata_capture is not None or self.service.writer is None or self._closed:
             return
         if (
             kind in (InteractionEventKind.STREAM_DELTA, InteractionEventKind.TOOL_DELTA)
@@ -127,6 +140,8 @@ class AttemptHandle:
         *,
         finish_class: str = "stop",
     ) -> None:
+        if self._finish_metadata("completed"):
+            return
         await self._finish(
             InteractionStatus.SUCCEEDED,
             {
@@ -146,6 +161,8 @@ class AttemptHandle:
         finish_class: str = "provider_error",
         outcome: Outcome = Outcome.ERROR,
     ) -> None:
+        if self._finish_metadata("error"):
+            return
         payload: dict[str, JsonValue] = {
             "error": {
                 "http_status": error.http_status,
@@ -167,6 +184,8 @@ class AttemptHandle:
         )
 
     async def incomplete(self, reason: str) -> None:
+        if self._finish_metadata("cancelled"):
+            return
         if self.service.writer is None or self._closed:
             return
         self._closed = True
@@ -340,6 +359,7 @@ class CaptureService:
         # read the contextvar and got a minted id for the same operation.
         # It now belongs to `current_trace_context()`, so both planes
         # resolve one trace the one way.
+        metadata_capture = active_metadata_capture.get()
         context = current_trace_context()
         record = InteractionRecord(
             interaction_id=new_interaction_id(),
@@ -350,11 +370,11 @@ class CaptureService:
             requested_model=requested_model,
             actual_model="",
             prompt_template_version=prompt_template_version,
-            request=request,
+            request=InteractionRequest("", ()) if metadata_capture is not None else request,
             response=InteractionResponse(),
             stream=(),
             error=None,
-            provider_native=ProviderNative(request=provider_request),
+            provider_native=ProviderNative(request={} if metadata_capture is not None else provider_request),
             language=language,
             modality=modality,
             build_version=self._versions[0],
@@ -371,7 +391,10 @@ class CaptureService:
             record=record,
             _started_monotonic=clock.now(),
             client_turn_id=client_turn_id,
+            _metadata_capture=metadata_capture,
         )
+        if metadata_capture is not None:
+            return handle
         if self.mode is CaptureMode.EVALUATION and self.writer is None:
             raise CaptureUnavailable("evaluation capture requires a journal")
         if self.mode is CaptureMode.DISABLED:

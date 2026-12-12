@@ -8,7 +8,7 @@ import {createCaptureCore} from '../../../src/therapy/server/static/capture-v62/
 import {turnDecision, SMART_TURN_TIMEOUT_MS} from '../../../src/therapy/server/static/capture-v62/capture-runtime.js';
 import {loadSileroVad, VAD_FRAME} from '../../../src/therapy/server/static/capture-v62/silero-vad.js';
 import {PcmResampler, floatToPcm16} from '../../../src/therapy/server/static/capture-v61/mic-capture-pcm.js';
-import {normalizePcm} from '../../../src/therapy/server/static/capture-v62/capture-pcm.js';
+import {encodeMuLaw, normalizePcm} from '../../../src/therapy/server/static/capture-v62/capture-pcm.js';
 
 const STATIC = new URL('../../../src/therapy/server/static/', import.meta.url);
 const AUDIO = new URL('../../data/audio/', import.meta.url);
@@ -18,14 +18,14 @@ after(() => { for (const r of rigs) r.close(); });
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-const POLICIES = {quick: [700, 1800], normal: [1200, 3200], patient: [2500, 5000]};
+const POLICIES = {quick: [700, 1800], normal: [1200, 3200], patient: [2500, 5000], extra_patient: [4000, 8000]};
 
 // One render source fed sample-exact PCM16, with the page's part played the way voice-dock.js
 // and capture-runtime.js play it: an onset arms a hands-free turn, an endpoint releases it, and
 // each turn-check is answered by `answer(check, index)` after `lag` batches. `smartTurn: false`
 // is a page with no checker wired.
 function rig(rate, {loadVad = () => silero, smartTurn = true, endpoint = 'normal', answer = () => 'commit', lag = 2,
-  gesture = 'hands-free', handsFree = true} = {}) {
+  gesture = 'hands-free', handsFree = true, simulateRequestTimeout = false} = {}) {
   const effects = [], input = [], checks = [], queued = [];
   let receiving = null;
   let runner = null, revision = 0, open = null, turns = 0, seenOnsets = 0, seenEndpoints = 0;
@@ -43,8 +43,10 @@ function rig(rate, {loadVad = () => silero, smartTurn = true, endpoint = 'normal
         assert.ok(transfer?.includes(message.effect.pcm), 'turn-check PCM is not transferred');
         const check = {...message.effect, atSample: input.length, atMs: performance.now()};
         checks.push(check);
-        const decision = answer(check, checks.length - 1);
-        if (decision !== null) queued.push({check, decision, due: lag});
+        const budget = Math.ceil((check.timeoutMs ?? 350) * rate / 128000);
+        const overdue = simulateRequestTimeout && lag > budget;
+        const decision = overdue ? 'commit' : answer(check, checks.length - 1);
+        if (decision !== null) queued.push({check, decision, due: overdue ? budget : lag});
       }
     }
     if (message.type === 'pcm') {
@@ -232,15 +234,16 @@ for (const rate of [16000, 48000]) {
     assert.ok(turn.first <= start, `the turn starts at ${turn.first}, after its first syllable at ${start}`);
     assert.ok(turn.end >= end, `the turn ends at ${turn.end}, before its last syllable at ${end}`);
     assertLossless(r, turn);
-    // The check hears the open turn at 16 kHz, up to the pause, at most 8 s of it.
+    // The check hears the open turn at 16 kHz, up to the pause onset, at most 6 s of it.
     for (const check of r.checks) {
       assert.equal(check.pcm.byteLength % 2, 0);
-      assert.ok(check.pcm.byteLength > 0 && check.pcm.byteLength <= 8 * 16000 * 2, `${check.pcm.byteLength} bytes`);
+      assert.ok(check.pcm.byteLength > 0 && check.pcm.byteLength <= 6 * 16000 * 2, `${check.pcm.byteLength} bytes`);
       assert.equal(check.id, 'T1');
     }
     const heard = new Int16Array(r.checks[0].pcm);
-    const expected = rate === 16000 ? Int16Array.from(r.input.slice(0, r.checks[0].atSample))
-      : new PcmResampler(rate, 16000).push(Int16Array.from(r.input.slice(0, r.checks[0].atSample)));
+    const lastVoice = unchecked.detector('endpoint')[0].sample - frames(1200) * rate / 16000;
+    const source = Int16Array.from(r.input.slice(0, lastVoice));
+    const expected = rate === 16000 ? source : new PcmResampler(rate, 16000).push(source);
     const tail = Math.min(heard.length, expected.length) - 400;
     const offset = expected.length - heard.length;
     let energy = 0, error = 0;
@@ -278,6 +281,17 @@ const VOICED = [0, ...run(0.9, 5)];
 const LAST_VOICE = VOICED.length * VAD_FRAME;
 const frames = ms => Math.ceil(ms * 16 / VAD_FRAME) * VAD_FRAME;
 
+test('the browser sends the golden µ-law codes and only the last six seconds', () => {
+  const tail = Int16Array.of(0, 1000, -1000, 32767, -32768);
+  const samples = new Int16Array(8 * 16000);
+  samples.fill(15000, 0, 2 * 16000);
+  samples.set(tail, samples.length - tail.length);
+  const encoded = encodeMuLaw(samples.buffer);
+  assert.equal(encoded.length, 6 * 16000);
+  assert.ok(encoded.subarray(0, -tail.length).every(code => code === 0xff));
+  assert.deepEqual([...encoded.subarray(-tail.length)], [0xff, 0xce, 0x4e, 0x80, 0x00]);
+});
+
 async function scriptedTurn(options, {quietMs = 7000, realTime = false} = {}) {
   const r = rig(16000, {loadVad: scripted([...VOICED, ...run(0, 1000)]), ...options});
   assert.equal(await r.ready(), 'ready');
@@ -286,17 +300,58 @@ async function scriptedTurn(options, {quietMs = 7000, realTime = false} = {}) {
   return r;
 }
 
+test('a 650 ms response keeps a 1.8 s thinking pause inside one recording', async () => {
+  const probs = [...VOICED, ...run(0, 56), ...run(0.9, 20), ...run(0, 80)];
+  const r = rig(16000, {loadVad: scripted(probs), lag: Math.ceil(650 / 8),
+    simulateRequestTimeout: true, answer: (_check, index) => index === 0 ? 'extend' : 'commit'});
+  assert.equal(await r.ready(), 'ready');
+  await r.feed(tone(16000, VOICED.length * 32));
+  await r.feed(silence(16000, 56 * 32));
+  await r.feed(tone(16000, 20 * 32));
+  await r.feed(silence(16000, 80 * 32));
+  const turns = await r.finish();
+  assert.equal(turns.length, 1, 'the slow probe split one thought into two recordings');
+  assert.equal(r.checks.length, 2);
+  assert.equal(r.checks[0].atSample, LAST_VOICE + frames(500));
+  assert.equal(turns[0].end, (VOICED.length + 56 + 20) * VAD_FRAME + frames(1200));
+  assertLossless(r, turns[0]);
+});
+
+test('resuming at about 700 ms aborts the probe and ignores its late commit', async () => {
+  const probs = [...VOICED, ...run(0, 22), ...run(0.9, 20), ...run(0, 80)];
+  const r = rig(16000, {loadVad: scripted(probs), lag: Math.ceil(650 / 8)});
+  assert.equal(await r.ready(), 'ready');
+  await r.feed(tone(16000, probs.length * 32));
+  assert.equal(r.checks.length, 2);
+  const [cancelled] = r.effects.filter(e => e.type === 'turn-check-cancel');
+  assert.equal(cancelled?.checkId, r.checks[0].checkId);
+  assert.equal(cancelled.atSample, (VOICED.length + 23) * VAD_FRAME);
+  const turns = await r.finish();
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].end, (VOICED.length + 22 + 20) * VAD_FRAME + frames(1200));
+  assertLossless(r, turns[0]);
+});
+
+test('a commit received within 700 ms adds no endpoint latency', async () => {
+  const r = await scriptedTurn({lag: Math.ceil(650 / 8)});
+  assert.equal(r.checks[0].atSample, LAST_VOICE + frames(500));
+  const [ended] = r.detector('endpoint');
+  const boundary = LAST_VOICE + frames(1200);
+  assert.equal(ended.atSample, boundary);
+  assert.equal(ended.sample, boundary);
+});
+
 for (const [name, [endpointMs]] of Object.entries(POLICIES)) {
   test(`${name}: "commit" seals at the pause's own sample, with no silence past it`, async () => {
     const reference = await scriptedTurn({endpoint: name, smartTurn: false});
     const [unchecked] = reference.detector('endpoint');
     assert.equal(unchecked.sample, LAST_VOICE + frames(endpointMs));
-    // The answer comes 40 batches (320 ms) of audio after the pause.
+    // The answer comes 40 batches (320 ms) of audio after the early probe.
     const r = await scriptedTurn({endpoint: name, answer: () => 'commit', lag: 40});
     const endpoints = r.detector('endpoint');
     assert.equal(endpoints.length, 1);
     assert.equal(r.checks.length, 1);
-    assert.equal(r.checks[0].atSample - (r.checks[0].atSample % 128), unchecked.atSample - (unchecked.atSample % 128));
+    assert.equal(r.checks[0].atSample, LAST_VOICE + frames(500));
     assert.ok(endpoints[0].atSample >= r.checks[0].atSample + 40 * 128, 'the turn ended before the answer');
     assert.equal(endpoints[0].sample, unchecked.sample, 'the cut moved off the pause');
     assert.equal(endpoints[0].nativeUs, unchecked.nativeUs);
@@ -309,7 +364,7 @@ for (const [name, [endpointMs]] of Object.entries(POLICIES)) {
     const [, capMs] = POLICIES[name];
     const reference = await scriptedTurn({endpoint: name, smartTurn: false});
     const [unchecked] = reference.detector('endpoint');
-    const r = await scriptedTurn({endpoint: name, answer: () => 'extend'});
+    const r = await scriptedTurn({endpoint: name, answer: () => 'extend'}, {quietMs: capMs + 200});
     const endpoints = r.detector('endpoint');
     assert.equal(endpoints.length, 1, 'the extended turn never ended');
     assert.equal(r.checks.length, 1, 'the cap asked again');
@@ -353,17 +408,31 @@ test('the page turns timeout, error, offline and any odd answer into "commit", a
   assert.equal(await turnDecision(() => Promise.resolve('commit'), new ArrayBuffer(2)), 'commit');
 });
 
+test('cancelling a probe aborts its pending upload immediately', async () => {
+  const controller = new AbortController();
+  let upload;
+  const pending = turnDecision((_pcm, signal) => {
+    upload = signal;
+    return new Promise(() => {});
+  }, new ArrayBuffer(2), SMART_TURN_TIMEOUT_MS, controller);
+  await settle();
+  assert.equal(upload.aborted, false);
+  controller.abort();
+  assert.equal(upload.aborted, true);
+  assert.equal(await pending, 'commit');
+});
+
 test('a stale "commit" for a pause the owner spoke through never cuts the resumed speech', async () => {
   // Voice, a pause long enough to ask, voice again before the answer, then a pause that ends it.
-  const probs = [...VOICED, ...run(0, 45), ...run(0.9, 30), ...run(0, 200)];
-  const r = rig(16000, {loadVad: scripted(probs), lag: 60, answer: () => 'commit'});
+  const probs = [...VOICED, ...run(0, 43), ...run(0.9, 30), ...run(0, 200)];
+  const r = rig(16000, {loadVad: scripted(probs), lag: 117, answer: () => 'commit'});
   assert.equal(await r.ready(), 'ready');
   await r.feed(tone(16000, probs.length * 32));
   const endpoints = r.detector('endpoint');
   assert.equal(r.checks.length, 2);
   assert.notEqual(r.checks[0].checkId, r.checks[1].checkId);
   assert.equal(endpoints.length, 1, JSON.stringify(endpoints.map(e => e.sample)));
-  const resumedEnd = (VOICED.length + 45 + 30) * VAD_FRAME;
+  const resumedEnd = (VOICED.length + 43 + 30) * VAD_FRAME;
   assert.equal(endpoints[0].sample, resumedEnd + frames(1200), 'the turn was cut at the first pause');
   const turns = await r.finish();
   assert.equal(turns.length, 1);

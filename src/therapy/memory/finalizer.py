@@ -504,9 +504,12 @@ async def _finalize_under_one_lease(
             recap = f"You reflected on: {last_user_text}"
             title = "Acceptance conversation"
         else:
-            artifacts = await generate_session_artifacts(
-                turns, user_model, session_id, distill=_distillation_under(lease_g)
-            )
+            from therapy.dialogue.dispatch import background_reply_source
+
+            with background_reply_source(store.data_dir, session_id):
+                artifacts = await generate_session_artifacts(
+                    turns, user_model, session_id, distill=_distillation_under(lease_g)
+                )
             summary = artifacts.summary
             recap = artifacts.recap
             title = artifacts.title

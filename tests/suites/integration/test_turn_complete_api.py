@@ -3,20 +3,31 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+from pathlib import Path
 
+import numpy as np
 import pytest
+from starlette.types import Message, Scope
 
 from tests.suites.integration import test_accounts_api
 from tests.suites.integration.test_accounts_api import Accounts
 from tests.suites.unit.test_smart_turn_endpoint import COMPLETE, INCOMPLETE
 from tests.utils.type_contracts import HttpTestClient
 from therapy.integrations.pipecat import pipeline
+from therapy.server.app import app
 
 pytestmark = pytest.mark.integration
 
 accounts = test_accounts_api.accounts
 PATH = "/api/voice/turn-complete"
 PCM = {"Content-Type": "application/octet-stream"}
+PCMU = {"Content-Type": "audio/pcmu"}
+
+
+@pytest.fixture(autouse=True)
+def skip_startup_prewarm(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
 
 
 def _ask(client: HttpTestClient, pcm: bytes, headers: dict[str, str] = PCM):
@@ -77,8 +88,79 @@ def test_a_body_that_is_not_pcm16_is_refused(
     assert scored == []
 
 
-def test_only_raw_pcm_is_accepted(client: HttpTestClient, scored: list[bytes]) -> None:
+def test_other_media_types_are_refused(client: HttpTestClient, scored: list[bytes]) -> None:
     assert _ask(client, b"\0\0", {"Content-Type": "application/json"}).status_code == 415
+    assert scored == []
+
+
+def test_mulaw_decodes_to_exact_pcm_and_limits_by_sample_count(
+    client: HttpTestClient, scored: list[bytes]
+) -> None:
+    assert _ask(client, bytes.fromhex("ff7fce4e8000"), PCMU).status_code == 200
+    assert np.frombuffer(scored[0], dtype="<i2").tolist() == [0, 0, 988, -988, 32124, -32124]
+    assert _ask(client, b"\xff" * (8 * 16_000), PCMU).status_code == 200
+    assert scored[1] == bytes(8 * 16_000 * 2)
+    assert _ask(client, b"\xff" * (8 * 16_000 + 1), PCMU).status_code == 413
+    assert _ask(client, b"", PCMU).status_code == 400
+    assert len(scored) == 2
+
+
+def _browser_mulaw(pcm: bytes) -> bytes:
+    encoder = Path("src/therapy/server/static/capture-v62/capture-pcm.js").resolve().as_uri()
+    return subprocess.run(
+        ["node", "--input-type=module", "-e", f"""
+        import {{readFileSync}} from 'node:fs';
+        import {{encodeMuLaw}} from {encoder!r};
+        const bytes = readFileSync(0);
+        process.stdout.write(encodeMuLaw(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length)));
+        """],
+        input=pcm, capture_output=True, check=True,
+    ).stdout
+
+
+@pytest.mark.parametrize("pcm", [COMPLETE, INCOMPLETE], ids=["complete", "incomplete"])
+def test_browser_mulaw_preserves_signal_and_real_model_decision(
+    client: HttpTestClient, monkeypatch: pytest.MonkeyPatch, pcm: bytes
+) -> None:
+    heard: list[bytes] = []
+    predict = pipeline.predict_turn_completion
+
+    def score(audio: bytes) -> tuple[bool, float]:
+        heard.append(audio)
+        return predict(audio)
+
+    monkeypatch.setattr(pipeline, "predict_turn_completion", score)
+    wire = _browser_mulaw(pcm)
+    assert len(wire) == len(pcm) // 2
+    raw, encoded = _ask(client, pcm), _ask(client, wire, PCMU)
+    assert raw.status_code == encoded.status_code == 200
+    assert raw.json()["decision"] == encoded.json()["decision"]
+    assert heard[0] == pcm
+    signal, decoded = [np.frombuffer(audio, dtype="<i2").astype(float) for audio in heard]
+    snr_db = 10 * np.log10(np.sum(signal**2) / np.sum((signal - decoded)**2))
+    assert snr_db > 32, snr_db
+
+
+def test_an_interrupted_upload_ends_quietly(client: HttpTestClient, scored: list[bytes]) -> None:
+    del client  # Use the fixture's app state, with an ASGI transport that can disconnect.
+    messages: list[Message] = [
+        {"type": "http.request", "body": b"\0\0", "more_body": True},
+        {"type": "http.disconnect"},
+    ]
+    sent: list[Message] = []
+    scope: Scope = {
+        "type": "http", "method": "POST", "path": PATH, "query_string": b"",
+        "scheme": "http", "headers": [(b"content-type", b"application/octet-stream")],
+    }
+
+    async def receive() -> Message:
+        return messages.pop(0)
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    asyncio.run(app(scope, receive, send))
+    assert [message["status"] for message in sent if message["type"] == "http.response.start"] == [499]
     assert scored == []
 
 

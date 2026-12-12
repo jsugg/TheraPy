@@ -29,14 +29,15 @@ from typing import Final, Protocol
 import numpy as np
 
 from therapy.observability.logging import emit_event
+from therapy.perception.stt import TranscriptQuality
 from therapy.speech import scribe
 from therapy.voice.fence import DEFAULT_ACCOUNT_ID, own_session
 from therapy.voice.stream_wire import PcmFrame, SpanMark, TurnAudioStream, TurnEnded
 
 RATE: Final = scribe.RATE
 
-#: Takes the turn's transcript: (sha256 hex of the audio heard, samples, its first loud sample, text, language).
-type Remember = Callable[[str, int, int, str, str | None], Awaitable[None]]
+type _LiveTranscript = tuple[str, int, int, str, str | None, TranscriptQuality]
+type Remember = Callable[[str, int, int, str, str | None, TranscriptQuality], Awaitable[None]]
 
 
 def _first_loud(pcm: bytes) -> int:
@@ -73,7 +74,7 @@ class LiveScribe:
         if heard is not None:
             await self._remember(*heard)
 
-    async def _hear(self, stream: TurnAudioStream) -> tuple[str, int, int, str, str | None] | None:
+    async def _hear(self, stream: TurnAudioStream) -> _LiveTranscript | None:
         held: list[bytes] = []
         events = stream.events()
         async for item in events:
@@ -106,7 +107,10 @@ class LiveScribe:
                             return None
                         await session.send(b"", commit=True)
                         transcript = await session.result()
-                        return digest.hexdigest(), samples, first_loud, transcript.text, transcript.language
+                        return (
+                            digest.hexdigest(), samples, first_loud,
+                            transcript.text, transcript.language, transcript.quality,
+                        )
             return None
         return None
 
@@ -120,9 +124,12 @@ async def _watch(stream: TurnAudioStream, stt: scribe.ScribeSTT) -> None:
         own_session(session_id, account_id=account_id)
     client = inference_client()
 
-    async def remember(sha256: str, samples: int, first_loud: int, text: str, language: str | None) -> None:
+    async def remember(
+        sha256: str, samples: int, first_loud: int, text: str, language: str | None, quality: TranscriptQuality,
+    ) -> None:
         await client.remember_transcript(
             stream.turn_id, sha256=sha256, samples=samples, first_loud=first_loud, text=text, language=language,
+            quality=quality,
         )
 
     with contextlib.suppress(InferenceUnavailable):

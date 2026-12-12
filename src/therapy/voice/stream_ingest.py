@@ -16,6 +16,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Coroutine
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
@@ -226,24 +227,38 @@ class StoreAcceptor:
         store: Callable[[], MemoryStore],
         wake: Callable[[str], None],
         frozen: Callable[[], bool] = lambda: False,
+        *,
+        writer: Callable[[], AbstractContextManager[bool]] | None = None,
     ) -> None:
         self._store = store
         self._wake = wake
-        self._frozen = frozen
+        self._writer = writer or (lambda: contextlib.nullcontext(not frozen()))
 
-    async def accept(self, session_id: str, turn_id: str, pcm: bytes, record: Message) -> Message:
+    def admit_onset(
+        self, session_id: str, turn_id: str, epoch: str, onset_mono_ms: float,
+    ) -> str | None:
+        from therapy.presentation import record_capture_onset
+
+        with self._writer() as admitted:
+            if not admitted:
+                raise BlockingIOError("Data write freeze")
+            return record_capture_onset(self._store(), session_id, turn_id, epoch, onset_mono_ms)
+
+    def _accept(self, session_id: str, turn_id: str, pcm: bytes, record: Message) -> Message:
         from therapy.memory.store import SessionDeletedError, VoiceIntakeCapacityError
 
-        if self._frozen():
-            return audio_turn_ack(turn_id, "retryable", "warming")
-        store = self._store()
-        provenance = json.dumps(record, separators=(",", ":"))
         try:
-            intake = await asyncio.to_thread(store.accept_voice_intake, session_id, turn_id, pcm, RATE)
-            if intake.session_id == session_id:
-                await asyncio.to_thread(
-                    store.record_stream_provenance, session_id, turn_id, intake.sha256, provenance
-                )
+            with self._writer() as admitted:
+                if not admitted:
+                    return audio_turn_ack(turn_id, "retryable", "warming")
+                store = self._store()
+                generation = record.pop("capture_onset_generation", None)
+                if generation is not None and generation != store.transcript_generation():
+                    return audio_turn_ack(turn_id, "rejected", "stale")
+                provenance = json.dumps(record, separators=(",", ":"))
+                intake = store.accept_voice_intake(session_id, turn_id, pcm, RATE)
+                if intake.session_id == session_id:
+                    store.record_stream_provenance(session_id, turn_id, intake.sha256, provenance)
         except SessionDeletedError:
             return audio_turn_ack(turn_id, "rejected", "conversation_deleted")
         except VoiceIntakeCapacityError:
@@ -252,8 +267,13 @@ class StoreAcceptor:
             return audio_turn_ack(turn_id, "rejected", "conflict" if "conflicts" in str(exc) else "invalid")
         if intake.session_id != session_id:
             return audio_turn_ack(turn_id, "rejected", "conflict")
-        self._wake(intake.session_id)
         return durable_ack(turn_id, intake.session_id)
+
+    async def accept(self, session_id: str, turn_id: str, pcm: bytes, record: Message) -> Message:
+        ack = await asyncio.to_thread(self._accept, session_id, turn_id, pcm, record)
+        if ack["status"] == "accepted":
+            self._wake(session_id)
+        return ack
 
     async def stored(self, turn_id: str) -> StoredTurn | None:
         store = self._store()
@@ -294,6 +314,7 @@ class _Turn:
     ending: asyncio.Task[Message] | None = None
     told_refusal: bool = False
     account_id: str = DEFAULT_ACCOUNT_ID
+    capture_onset_generation: str | None = None
 
     @property
     def session_id(self) -> str:
@@ -366,8 +387,10 @@ class IngestHub:
         send_timeout: float = SEND_TIMEOUT_S,
         max_sockets_per_sign_in: int = MAX_SOCKETS_PER_SIGN_IN,
         table: TurnTable | None = None,
+        admit_onset: Callable[[str, str, str, float], str | None] | None = None,
     ) -> None:
         self.acceptor = acceptor
+        self.admit_onset = admit_onset
         self.abandon_after = abandon_after
         self.progress_interval = progress_interval
         self.idle_after = idle_after
@@ -744,8 +767,20 @@ class _Connection:
             account_id=self.account_id,
         )
         spool = self.hub.table.spools[key]
-        if outcome == "opened" and not await asyncio.to_thread(self.admits):
-            spool.refuse("locked")
+        if outcome == "opened":
+            if not await asyncio.to_thread(self.admits):
+                spool.refuse("locked")
+            elif (admit := self.hub.admit_onset) is not None:
+                epoch = message.get("client_session_epoch_id")
+                onset = message.get("onset_mono_ms")
+                if isinstance(epoch, str) and isinstance(onset, (int, float)):
+                    try:
+                        turn.capture_onset_generation = await asyncio.to_thread(
+                            admit, session_id, turn_id, epoch, onset,
+                        )
+                    except Exception as exc:
+                        logger.warning("Voice capture onset unavailable (%s)", type(exc).__name__)
+                        spool.refuse("warming")
         turn.stream.publish(CaptureChange(0, capture))
         self.hub.opened(turn)
         turn.told_refusal = spool.refused is not None
@@ -842,13 +877,15 @@ class _Connection:
         self, turn: _Turn, end: SpoolEnd, first_sample: int, end_sample: int, sha256: str
     ) -> Message:
         if end.outcome != "accepted":
-            status = "retryable" if end.outcome == "retryable" else "rejected"
+            status = "retryable" if end.outcome == "retryable" or end.reason == "warming" else "rejected"
             turn.stream.publish(TurnEnded(status, end.reason, None, None, 0, None))
             return audio_turn_ack(turn.turn_id, status, end.reason)
         for mark in end.marks:
             if mark.kind == "trimmed":
                 turn.stream.publish(mark)
         record = _provenance(turn, end, first_sample, end_sample, sha256)
+        if turn.capture_onset_generation is not None:
+            record["capture_onset_generation"] = turn.capture_onset_generation
         try:
             ack = await self.hub.acceptor.accept(turn.session_id, turn.turn_id, end.pcm, record)
         except Exception:

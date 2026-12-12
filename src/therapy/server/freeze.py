@@ -12,6 +12,8 @@ handed back from wherever the operation ends.
 from __future__ import annotations
 
 import threading
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import final
 
 
@@ -28,16 +30,18 @@ class DestructiveFreeze:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._holder: FreezeToken | None = None
+        self._writers = 0
 
     @property
     def held(self) -> bool:
         """Whether a destructive operation holds the freeze now."""
-        return self._holder is not None
+        with self._lock:
+            return self._holder is not None
 
     def acquire(self) -> FreezeToken | None:
         """Take the freeze with a fresh token, or None while another holds it."""
         with self._lock:
-            if self._holder is not None:
+            if self._holder is not None or self._writers:
                 return None
             self._holder = FreezeToken()
             return self._holder
@@ -49,3 +53,17 @@ class DestructiveFreeze:
                 return False
             self._holder = None
             return True
+
+    @contextmanager
+    def writer(self) -> Generator[bool]:
+        """Admit one canonical writer or report that a destructive operation won."""
+        with self._lock:
+            admitted = self._holder is None
+            if admitted:
+                self._writers += 1
+        try:
+            yield admitted
+        finally:
+            if admitted:
+                with self._lock:
+                    self._writers -= 1

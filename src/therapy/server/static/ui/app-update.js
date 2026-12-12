@@ -16,18 +16,44 @@
   let hiddenAt = null;
   let wake = null;
   let registration;
+  let waitingWorker;
   let lastUpdateAt = -Infinity;
   let checkingWorker = false;
   let preflighting = false;
   let reloading = false;
   let notice;
   const announced = new Set();
+  const guards = new Set();
 
   const visible = () => document.visibilityState === "visible";
   const covered = () => document.documentElement.classList.contains("therapy-covered");
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  window.AppUpdate = Object.freeze({ start, isAvailable, applyManualRefresh });
+  function registerGuard(guard) {
+    if (typeof guard !== "function") throw new TypeError("Update guard must be a function");
+    guards.add(guard);
+    offerUpdate();
+    return () => {
+      guards.delete(guard);
+      offerUpdate();
+    };
+  }
+
+  function blocked() {
+    if (covered() || document.querySelector("dialog[open], [data-therapy-onboarding]:not(dialog):not([hidden])")) return true;
+    for (const guard of guards) {
+      try {
+        if (guard()) return true;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  window.AppUpdate = Object.freeze({
+    start, isAvailable, applyManualRefresh, registerGuard, recheck: offerUpdate,
+  });
 
   function start(options) {
     const worker = navigator.serviceWorker;
@@ -49,11 +75,23 @@
       if (event.persisted && visible()) beginWake();
     });
     document.addEventListener("therapy:uncovered", offerUpdate);
+    document.addEventListener("therapy:covered", offerUpdate);
+    document.addEventListener("close", offerUpdate, true);
+    window.addEventListener("hashchange", offerUpdate);
+    new MutationObserver(offerUpdate).observe(document.body, {
+      subtree: true, attributes: true, attributeFilter: ["open", "data-therapy-onboarding", "hidden"],
+    });
 
     if (!visible()) markHidden();
     void queryController();
     void worker.register("/sw.js").then(
-      (result) => { registration = result; config.reportRegistration("success"); },
+      (result) => {
+        registration = result;
+        config.reportRegistration("success");
+        registration.addEventListener?.("updatefound", watchInstalling);
+        watchInstalling();
+        void queryWaiting();
+      },
       () => config.reportRegistration("error"),
     );
   }
@@ -67,32 +105,74 @@
     versionRevision += 1;
     if (targetVersion !== version) {
       notice?.cancel();
+      notice = null;
       targetVersion = version;
     }
     offerUpdate();
   }
 
-  async function queryController() {
-    const controller = navigator.serviceWorker?.controller;
-    if (!hadController || !controller?.postMessage || typeof MessageChannel === "undefined") return;
-    const revision = versionRevision;
+  async function queryWorker(worker, message, timeoutMs = VERSION_REPLY_MS) {
+    if (!worker?.postMessage || typeof MessageChannel === "undefined") return;
     const { port1, port2 } = new MessageChannel();
     let timeout;
     try {
-      const version = await new Promise((resolve) => {
-        timeout = setTimeout(resolve, VERSION_REPLY_MS);
-        port1.onmessage = (event) => resolve(event.data?.version);
-        controller.postMessage({ type: "sw_version" }, [port2]);
+      return await new Promise((resolve) => {
+        timeout = setTimeout(resolve, timeoutMs);
+        port1.onmessage = (event) => resolve(event.data);
+        worker.postMessage(message, [port2]);
       });
-      if (navigator.serviceWorker?.controller === controller && versionRevision === revision) {
-        acceptVersion(version);
-      }
     } catch {
-      // An older or retiring worker may have no version to report.
+      return undefined;
     } finally {
       clearTimeout(timeout);
       port1.close();
     }
+  }
+
+  async function queryWaiting() {
+    const worker = registration?.waiting;
+    if (!worker || !hadController) return;
+    const response = await queryWorker(worker, { type: "sw_version" });
+    if (registration.waiting !== worker || typeof response?.version !== "string") return;
+    waitingWorker = worker;
+    acceptVersion(response.version);
+  }
+
+  function watchInstalling() {
+    const installing = registration?.installing;
+    installing?.addEventListener?.("statechange", () => {
+      if (installing.state === "installed") void queryWaiting();
+    });
+  }
+
+  async function queryController() {
+    const controller = navigator.serviceWorker?.controller;
+    if (!controller) return;
+    const revision = versionRevision;
+    const response = await queryWorker(controller, { type: "sw_version", pageVersion: pageShellVersion });
+    if (navigator.serviceWorker?.controller === controller && versionRevision === revision && !registration?.waiting) {
+      acceptVersion(response?.version);
+    }
+    if (registration?.waiting) await queryWaiting();
+  }
+
+  async function activateWaiting(worker) {
+    const response = await queryWorker(worker, { type: "SKIP_WAITING" }, SERVER_TIMEOUT_MS);
+    if (!response?.accepted) return response?.reason === "other_tabs" ? "other_tabs" : "failed";
+    if (worker.state === "activated") return "ok";
+    return new Promise((resolve) => {
+      const done = (activated) => {
+        clearTimeout(timeout);
+        worker.removeEventListener("statechange", check);
+        resolve(activated ? "ok" : "failed");
+      };
+      const check = () => {
+        if (worker.state === "activated" || worker.state === "redundant") done(worker.state === "activated");
+      };
+      const timeout = setTimeout(() => done(false), SERVER_TIMEOUT_MS);
+      worker.addEventListener("statechange", check);
+      check();
+    });
   }
 
   function markHidden() {
@@ -152,6 +232,7 @@
       if (!allowed()) return;
       lastUpdateAt = Date.now();
       await registration.update();
+      await queryWaiting();
     } catch {
       // A subsequent foreground can check again after the normal interval.
     } finally {
@@ -160,8 +241,16 @@
   }
 
   function offerUpdate() {
-    if (!isAvailable() || !visible() || covered() || wake || reloading
-        || announced.has(targetVersion) || !window.Toast || !window.I18n) return;
+    if (!isAvailable() || !visible() || wake || reloading || !window.Toast || !window.I18n) return;
+    if (blocked()) {
+      if (notice) {
+        notice.cancel();
+        notice = null;
+        announced.delete(targetVersion);
+      }
+      return;
+    }
+    if (announced.has(targetVersion)) return;
     announced.add(targetVersion);
     notice = window.Toast.show({
       message: window.I18n.t("updateReady"),
@@ -212,11 +301,12 @@
     const target = targetVersion;
     const manual = foreground === null;
     const failed = () => { if (manual) feedback("requestFailed", "request-failed-update"); };
-    const safe = () => visible() && (manual
+    const safe = () => visible() && !blocked() && (manual
       ? config.isSafeToRefresh()
       : wake === foreground && (foreground.longAbsence || config.isEmptyHome()) && config.isSafeToAutoRefresh());
     const busy = () => { if (manual) feedback("updateBusyNotice", "app-update-busy"); };
 
+    if (blocked()) return;
     if (!config.hasNetwork()) return failed();
     if (!safe()) return busy();
     if (!manual && !canAutoReload(target)) return;
@@ -224,7 +314,19 @@
     preflighting = true;
     try {
       if (!await serverHasNewShell() || !config.hasNetwork()) return failed();
+      if (blocked()) return;
       if (targetVersion !== target || !safe()) return busy();
+      if (waitingWorker && registration?.waiting === waitingWorker) {
+        const outcome = await activateWaiting(waitingWorker);
+        if (outcome === "other_tabs") {
+          if (manual) feedback("updateOtherTabsNotice", "app-update-other-tabs");
+          return;
+        }
+        if (outcome !== "ok") return busy();
+        waitingWorker = undefined;
+        if (blocked()) return;
+        if (targetVersion !== target || !safe()) return busy();
+      }
       if (!manual && !canAutoReload(target, true)) return;
       reloading = true;
       void config.flushTelemetry();

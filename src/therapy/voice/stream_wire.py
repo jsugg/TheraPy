@@ -50,6 +50,7 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _CAPABILITY = re.compile(r"[\x20-\x7e]{1,64}")
 _LABEL = re.compile(r"[\x20-\x7e]{1,128}")
 _WORD = re.compile(r"[a-z_]{1,64}")
+_CLIENT_EPOCH_ID = re.compile(r"[A-Za-z0-9:_-]{1,128}")
 _EXTRA_KEY = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
 _FORBIDDEN_CAPTURE_KEYS = frozenset({"deviceId", "groupId"})
 _OUTCOME_STATUSES = frozenset({"unheard", "failed", "audio_failed"})
@@ -327,7 +328,7 @@ def _turn_begin(r: _Reader) -> Message:
     slot = r.integer("slot", 0, 255)
     if r.integer("rate") != RATE:
         raise WireError("field", "rate")
-    return {
+    message: Message = {
         "turn_id": turn_id,
         "session_id": session_id,
         "slot": slot,
@@ -335,6 +336,14 @@ def _turn_begin(r: _Reader) -> Message:
         "live": r.boolean("live"),
         "capture": _capture(r.child("capture")),
     }
+
+    if r.has("client_session_epoch_id") or r.has("onset_mono_ms"):
+        message["client_session_epoch_id"] = r.matching("client_session_epoch_id", _CLIENT_EPOCH_ID)
+        onset = r.get("onset_mono_ms")
+        if type(onset) not in (int, float) or not 0 <= cast(float, onset) <= MAX_SAFE_INTEGER:
+            raise WireError("field", r.field("onset_mono_ms"))
+        message["onset_mono_ms"] = cast(float, onset)
+    return message
 
 
 def _turn_end(r: _Reader) -> Message:

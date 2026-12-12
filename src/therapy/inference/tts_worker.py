@@ -43,7 +43,9 @@ type Audio = tuple[NDArray[np.float32], int]
 class _Synthesizer(Protocol):
     def bind(self, voice: str, /) -> object: ...
 
-    def prepare(self, voice: object, text: str, language: str, /) -> list[object]: ...
+    def prepare(
+        self, voice: object, text: str, language: str, /, *, speed: float = 1.0,
+    ) -> list[object]: ...
 
     def synthesize(self, batch: object, /) -> Audio: ...
 
@@ -192,6 +194,7 @@ class TTSWorker:
         language: str,
         account_id: str,
         session_id: str | None = None,
+        speed: float = 1.0,
     ) -> AsyncGenerator[Audio, None]:
         """Yield float32 audio, pulling only the next requested batch."""
         header: dict[str, object] = {
@@ -202,6 +205,7 @@ class TTSWorker:
             "priority": "live_tts",
             "text": text,
             "voice": voice,
+            **({"speed": speed} if speed != 1.0 else {}),
             "language": language,
             "deadline_s": self._timeout,
         }
@@ -301,10 +305,12 @@ def _serve(factory: str) -> None:
             try:
                 if frame.header["type"] == "synthesize":
                     voice = synthesizer.bind(cast(str, frame.header["voice"]))
+                    speed = float(cast(int | float, frame.header.get("speed", 1.0)))
                     prepared = synthesizer.prepare(
                         voice,
                         cast(str, frame.header["text"]),
                         cast(str, frame.header["language"]),
+                        **({"speed": speed} if speed != 1.0 else {}),
                     )
                     if len(prepared) > _MAX_BATCHES:
                         raise ValueError("TTS preparation exceeds batch limit")
