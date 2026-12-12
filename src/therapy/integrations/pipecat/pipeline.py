@@ -13904,10 +13904,16 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
         base_url, local_model = ollama_endpoint()
         remote_override: str | None = None
         if route is not None:
-            local_base = (os.environ.get("OLLAMA_BASE_URL") or llm_defaults.OLLAMA_BASE_URL).strip()
+            local_base = (
+                route.fallback_base_url
+                or os.environ.get("OLLAMA_BASE_URL")
+                or llm_defaults.OLLAMA_BASE_URL
+            ).strip()
             base_url = local_base
             published = (route.base_url or "").strip()
-            remote_override = published if published and published != local_base else ""
+            remote_override = (
+                published if published and published.rstrip("/") != local_base.rstrip("/") else ""
+            )
         token = _streaming_before_request.set(
             _route_for_provider(route, account_id, use_credential=False)
             if account_id is not None else None
@@ -13917,7 +13923,11 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
             return _local_reply_service()(
                 settings=OLLamaLLMService.Settings(
                     model=(route.model_revision or route.model) if route is not None else local_model,
-                    max_tokens=SPOKEN_REPLY_MAX_TOKENS,
+                    max_tokens=(
+                        route.max_tokens
+                        if route is not None and route.max_tokens is not None
+                        else SPOKEN_REPLY_MAX_TOKENS
+                    ),
                     # Greedy decoding answered three different Portuguese turns with
                     # the same sentence (phone test, 2026-12-07). Replayed against
                     # therapy-smollm3-capped, 0.7 kept 173 of 175 language switches

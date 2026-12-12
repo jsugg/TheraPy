@@ -1486,6 +1486,7 @@ def test_global_scribe_respects_test_mode_injected_stub_and_skips_local_cuts_wit
 def test_server_ollama_route_preserves_remote_to_local_streaming_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import json
     from typing import Any, cast
 
     from tests.suites.unit.test_remote_ollama import delta
@@ -1541,23 +1542,30 @@ def test_server_ollama_route_preserves_remote_to_local_streaming_fallback(
         "current:server-chat:1::0", "local.invalid",
     ]
 
-    # A server Ollama route must honor its published route.base_url even if
-    # THERAPY_OLLAMA_REMOTE_BASE_URL changed in the environment, and keyed
-    # Ollama routes must not fall through to unauthenticated local failover.
+    # A server Ollama route must honor its published base_url, fallback_base_url,
+    # and max_tokens even if env vars changed, and keyed Ollama routes must not
+    # fall through to unauthenticated local failover.
     monkeypatch.setenv("THERAPY_OLLAMA_REMOTE_BASE_URL", "https://unpublished.invalid/v1")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11436/v1")
     published_route = LLMRoute(
         "ollama", "fixture", base_url="https://published.invalid/v1",
-        retention_policy="standard", allow_opaque_failover=True,
+        fallback_base_url="http://127.0.0.1:11434/v1",
+        retention_policy="standard", allow_opaque_failover=True, max_tokens=37,
         route_id="server-chat", route_revision="1", route_stamp="server-chat:1::0",
     )
-    hosts: list[str] = []
+    seen_requests: list[tuple[str, object]] = []
 
     async def capture_host(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
-        hosts.append(request.url.host)
+        if request.url.path.endswith("/api/ps"):
+            return httpx.Response(200, json={"models": []})
+        body = json.loads(request.content)
+        seen_requests.append((request.url.netloc.decode(), body.get("max_tokens", body.get("max_completion_tokens"))))
+        if request.url.host == "published.invalid":
+            return httpx.Response(503)
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
-            content=delta("Published reply.") + delta(finish="stop") + b"data: [DONE]\n\n",
+            content=delta("Published fallback reply.") + delta(finish="stop") + b"data: [DONE]\n\n",
         )
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", capture_host)
@@ -1566,7 +1574,8 @@ def test_server_ollama_route_preserves_remote_to_local_streaming_fallback(
         service = cast(Any, pipeline.make_llm_service(published_route, account_id="example"))
         try:
             reply = await service._client.chat.completions.create(
-                model="fixture", messages=[{"role": "user", "content": "Hello."}], stream=True,
+                model="fixture", messages=[{"role": "user", "content": "Hello."}],
+                max_tokens=service._settings.max_tokens, stream=True,
             )
             async for _ in reply:
                 pass
@@ -1574,7 +1583,7 @@ def test_server_ollama_route_preserves_remote_to_local_streaming_fallback(
             await service._client.close()
 
     asyncio.run(ask_published())
-    assert hosts == ["published.invalid"]
+    assert seen_requests == [("published.invalid", 37), ("127.0.0.1:11434", 37)]
 
     keyed_ollama = LLMRoute(
         "ollama", "fixture", api_key="ollama-secret", credential_ref="server-llm-key",
