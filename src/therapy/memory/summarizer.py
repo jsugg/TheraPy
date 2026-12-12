@@ -430,13 +430,13 @@ async def _complete_anthropic(
     request_id: str | None = None
     retries_taken = 0
     request_started = clock.now()
-    failure: RuntimeError | None = None
+    failure: Exception | None = None
     status: int | None = None
     timed_out = False
     ref = default_credential_ref("llm")
 
     try:
-        async with instrumented_async_client("anthropic", timeout=DEFAULT_TIMEOUT, trust_env=False) as client:
+        async with instrumented_async_client("anthropic", timeout=DEFAULT_TIMEOUT) as client:
             key = await asyncio.to_thread(llm_key, "anthropic")
             if not key:
                 raise InferenceRouteUnavailable("credential_unavailable")
@@ -473,7 +473,7 @@ async def _complete_anthropic(
                 raise AssertionError("Completion attempt did not settle")
         request_id = raw.headers.get("request-id")
         message = raw.parse()
-    except Exception as exc:
+    except (APIError, httpx.HTTPError, ProviderQuotaOrAuthError, InferenceRouteUnavailable) as exc:
         raw_status = getattr(exc, "status_code", None)
         status = exc.status if isinstance(exc, ProviderQuotaOrAuthError) else raw_status
         timed_out = isinstance(exc, (APITimeoutError, httpx.TimeoutException))
@@ -483,6 +483,9 @@ async def _complete_anthropic(
             InferenceRouteUnavailable(exc.reason) if isinstance(exc, InferenceRouteUnavailable)
             else ProviderRequestFailed(status)
         )
+    except Exception as exc:
+        timed_out = isinstance(exc, (APITimeoutError, httpx.TimeoutException))
+        failure = exc
     finally:
         record_outbound_retry_count("anthropic", retries_taken)
     if failure is not None:
@@ -555,7 +558,7 @@ async def _complete_openai_style(
             raise InferenceRouteUnavailable("credential_unavailable")
         if key:
             headers = {"Authorization": f"Bearer {key}"}
-        async with instrumented_async_client(provider, timeout=120.0, trust_env=False) as client:
+        async with instrumented_async_client(provider, timeout=120.0) as client:
             url = f"{base_url.rstrip('/')}/chat/completions"
             payload = {
                 "model": model,
@@ -633,7 +636,7 @@ class LLMSummarizer:
         model: str | None = None,
         base_url: str | None = None,
     ) -> None:
-        self._provider = provider
+        self._provider = provider.lower() if provider is not None else None
         self._model = model
         self._base_url = base_url
 

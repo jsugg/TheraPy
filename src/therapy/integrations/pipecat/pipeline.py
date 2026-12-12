@@ -16553,7 +16553,9 @@ async def run_bot(
         if chat_route is not None and (chat_route.provider_tag or chat_route.provider == "ollama"):
             llm = _UnavailableVoiceLLM()
         else:
-            llm = make_llm_service() if chat_route is None else make_llm_service(chat_route, account_id=policy_account_id)
+            llm_args = () if chat_route is None else (chat_route,)
+            llm_kwargs = {} if chat_route is None else {"account_id": policy_account_id}
+            llm = make_llm_service(*llm_args, **llm_kwargs)
     except InferenceRouteUnavailable:
         route_unavailable = True
         llm = _UnavailableVoiceLLM()

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 from therapy import llm_defaults
 from therapy.dialogue.dispatch import (
@@ -22,7 +22,7 @@ from therapy.dialogue.dispatch import (
     active_reply_dispatch,
     admit_provider,
 )
-from therapy.dialogue.llm_transport import post_completion
+from therapy.dialogue.llm_transport import denial_from_response, post_completion
 from therapy.dialogue.policy import (
     build_system_prompt,
     plain_text_reply_note,
@@ -36,10 +36,19 @@ from therapy.dialogue.policy_completion import (
 )
 from therapy.dialogue.styles import DEFAULT_CONVERSATION_STYLE, ConversationStyle
 from therapy.extensions import InferenceRouteUnavailable, LLMRoute
-from therapy.inference_routing import llm_key
+from therapy.inference_routing import (
+    default_credential_ref,
+    llm_key,
+    report_provider_status,
+    require_credential,
+)
 from therapy.knowledge.context import TurnContext
 from therapy.memory.summarizer import LOCAL_REPLY_MAX_TOKENS
 from therapy.observability.capture_policy import active_metadata_capture
+from therapy.observability.telemetry import outbound_tls_context
+
+if TYPE_CHECKING:
+    from anthropic.types import MessageParam
 
 # One prior conversation turn as the chat APIs expect it: a role and its text.
 Message = dict[str, str]
@@ -179,14 +188,33 @@ class _AnthropicResponder:
         key = llm_key("anthropic")
         if not key:
             raise InferenceRouteUnavailable("credential_unavailable")
-        response = await post_completion(
-            self._endpoint,
-            {"model": self._model, "system": system, "messages": conversation, "max_tokens": max_tokens},
-            {"x-api-key": key, "anthropic-version": "2023-06-01"},
-            route=None,
-        )
+        ref = default_credential_ref("llm")
+        require_credential("llm", ref, "")
+        import httpx
+        from anthropic import APIError, AsyncAnthropic, DefaultAsyncHttpxClient
+
+        async with AsyncAnthropic(
+            api_key=key,
+            base_url=self._endpoint.removesuffix("/v1/messages"),
+            http_client=DefaultAsyncHttpxClient(verify=outbound_tls_context(), trust_env=False),
+            max_retries=0,
+        ) as client:
+            try:
+                message = await client.messages.create(
+                    model=self._model,
+                    system=system,
+                    messages=cast("list[MessageParam]", conversation),
+                    max_tokens=max_tokens,
+                )
+            except APIError as exc:
+                response = getattr(exc, "response", None)
+                denial = denial_from_response(response) if isinstance(response, httpx.Response) else None
+                if denial is not None:
+                    report_provider_status("llm", ref, "", denial)
+                    raise denial from None
+                raise
         return "".join(
-            str(block["text"]) for block in response.json()["content"] if block["type"] == "text"
+            block.text for block in message.content if block.type == "text"
         ).strip()
 
 

@@ -801,7 +801,7 @@ def outbound_tls_context() -> ssl.SSLContext:
 
 
 def instrumented_async_client(
-    destination: str, *, timeout: httpx.Timeout | float = 5.0, trust_env: bool = True,
+    destination: str, *, timeout: httpx.Timeout | float = 5.0, trust_env: bool = False,
 ) -> httpx.AsyncClient:
     """An httpx.AsyncClient for ONE audited outbound destination.
 
