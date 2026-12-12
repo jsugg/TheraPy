@@ -1002,6 +1002,8 @@ def test_explicit_route_refuses_network_in_test_mode(monkeypatch: pytest.MonkeyP
     ("http://127.0.0.2:11434/v1", "http://[::1]:11434/v1"),
     ("http://[0:0:0:0:0:ffff:10.0.0.5]:11434/v1", "http://10.0.0.5:11434/v1"),
     ("http://[2001:db8:0:0::1]:11434/v1", "http://[2001:db8::1]:11434/v1"),
+    ("http://xn--fa-hia.example.test:11434/v1", "http://faß.example.test:11434/v1"),
+    ("http://faß.example.test:11434/v1", "http://FAẞ.example.test:11434/v1"),
 ])
 def test_same_host_ollama_guard_treats_loopback_aliases_as_one_origin(
     monkeypatch: pytest.MonkeyPatch, server_url: str, candidate_url: str,
@@ -1023,6 +1025,27 @@ def test_same_host_ollama_guard_treats_loopback_aliases_as_one_origin(
     monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(resolve_llm=resolve_candidate),))
     with pytest.raises(InferenceRouteUnavailable, match="not_admitted"):
         resolve_llm("example", "chat")
+
+
+def test_same_host_ollama_guard_uses_httpx_idna2008_for_distinct_dedicated_hosts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.extensions import LLMRoute, WorkerPolicy
+    from therapy.inference_routing import resolve_llm
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://fass.example.test:11434/v1")
+    monkeypatch.delenv("THERAPY_OLLAMA_REMOTE_BASE_URL", raising=False)
+    monkeypatch.setenv("THERAPY_LLM_MODEL", "loaded")
+    dedicated = LLMRoute(
+        "ollama", "different", base_url="http://faß.example.test:11434/v1",
+        retention_policy="standard", allow_opaque_failover=False,
+    )
+
+    def resolve_dedicated(_acct: str, _purpose: str) -> LLMRoute:
+        return dedicated
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(resolve_llm=resolve_dedicated),))
+    assert resolve_llm("example", "chat") == dedicated
 
 
 def test_policy_completion_rejects_mismatched_request_route_after_admission(

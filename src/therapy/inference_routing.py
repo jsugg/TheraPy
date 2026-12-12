@@ -12,6 +12,8 @@ from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import httpx
+
 from therapy import extensions, llm_defaults
 from therapy.extensions import (
     CredentialSlot,
@@ -99,21 +101,23 @@ def resolve_stt(account_id: str) -> STTRoute | None:
 
 
 def canonical_host(host: str) -> str:
-    stripped = host.strip().lower().rstrip(".")
+    stripped = host.strip().rstrip(".")
     if not stripped:
         return ""
     if stripped.startswith("[") and stripped.endswith("]"):
         stripped = stripped[1:-1]
+    lowered = stripped.lower()
     try:
-        address: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(stripped)
+        address: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(lowered)
     except ValueError:
         try:
-            address = ipaddress.IPv4Address(socket.inet_aton(stripped))
+            address = ipaddress.IPv4Address(socket.inet_aton(lowered))
         except OSError:
             try:
-                return stripped.encode("idna").decode("ascii").lower()
-            except UnicodeError:
-                return stripped
+                raw_host = httpx.URL(f"http://{stripped}").raw_host.decode("ascii").rstrip(".").lower()
+                return raw_host or lowered
+            except (httpx.InvalidURL, ValueError):
+                return lowered
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
         address = address.ipv4_mapped
     return str(address)
@@ -134,9 +138,15 @@ def is_loopback_host(host: str) -> bool:
 def origin(endpoint: str) -> tuple[str, str, int | None]:
     parts = urlsplit(endpoint)
     scheme = parts.scheme.lower()
+    raw_host = parts.hostname or ""
+    try:
+        if parsed_host := httpx.URL(endpoint).raw_host:
+            raw_host = parsed_host.decode("ascii")
+    except (httpx.InvalidURL, ValueError):
+        pass
     return (
         scheme,
-        canonical_host(parts.hostname or ""),
+        canonical_host(raw_host),
         parts.port or {"http": 80, "https": 443, "ws": 80, "wss": 443}.get(scheme),
     )
 
