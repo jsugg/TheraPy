@@ -333,7 +333,7 @@ _DECODE_FIELDS: Final = {
 
 
 def _validate_transcript(header: Mapping[str, object], payload: bytes) -> None:
-    _require_exact_keys(header, {"type", "id", *_DECODE_FIELDS}, frozenset({"quality"}))
+    _require_exact_keys(header, {"type", "id", *_DECODE_FIELDS}, frozenset({"quality", "recognizer"}))
     _require_id(header)
     if payload:
         raise _fail("transcript does not carry a binary payload")
@@ -369,6 +369,9 @@ def _validate_transcript(header: Mapping[str, object], payload: bytes) -> None:
         if not _is_number(header[field]):
             raise _fail(f"{field} must be finite")
     _require_transcript_quality(header)
+    recognizer = header.get("recognizer")
+    if recognizer is not None and (not isinstance(recognizer, str) or not 0 < len(recognizer) <= 64):
+        raise _fail("recognizer must be a bounded string")
 
 
 def _require_transcript_quality(header: Mapping[str, object]) -> None:
@@ -384,12 +387,19 @@ def _require_transcript_language(header: Mapping[str, object]) -> None:
         raise _fail("language must be null or a bounded string")
 
 
+def _validate_route_stamp(header: Mapping[str, object]) -> None:
+    if "route_stamp" in header:
+        stamp = header["route_stamp"]
+        if not isinstance(stamp, str) or len(stamp) > 512 or (stamp and (not stamp.isascii() or not stamp.isprintable())):
+            raise _fail("route_stamp must be a bounded string")
+
+
 def _validate_remember_transcript(header: Mapping[str, object], payload: bytes) -> None:
     """A live turn's Scribe transcript, under the digest of exactly the audio Scribe heard."""
     _require_exact_keys(
         header,
         {"type", "account_id", "turn_id", "sha256", "samples", "first_loud", "text", "language"},
-        frozenset({"session_id", "quality"}),
+        frozenset({"session_id", "quality", "route_stamp"}),
     )
     _require_owner(header)
     _require_turn_id(header)
@@ -409,13 +419,15 @@ def _validate_remember_transcript(header: Mapping[str, object], payload: bytes) 
         raise _fail("text must be a bounded string")
     _require_transcript_language(header)
     _require_transcript_quality(header)
+    _validate_route_stamp(header)
 
 
 def _validate_recall_transcript(header: Mapping[str, object], payload: bytes) -> None:
-    _require_exact_keys(header, {"type", "id", "account_id", "turn_id"}, frozenset({"session_id"}))
+    _require_exact_keys(header, {"type", "id", "account_id", "turn_id"}, frozenset({"session_id", "route_stamp"}))
     _require_id(header)
     _require_owner(header)
     _require_turn_id(header)
+    _validate_route_stamp(header)
     if not payload or len(payload) % 2:
         raise _fail("recall_transcript payload must contain int16 samples")
 

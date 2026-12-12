@@ -3,25 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import uuid
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
-
-if TYPE_CHECKING:
-    from pathlib import Path
+from pathlib import Path
+from typing import Literal
 
 from therapy import extensions
 from therapy.extensions import (
+    InferenceRouteUnavailable,
     ProviderIdentity,
+    ProviderQuotaOrAuthError,
     ReplyDraft,
     ReplyPolicyContext,
     ReplyPolicyOverride,
     ReplyQualification,
     WorkerPolicy,
 )
+from therapy.inference_routing import canonical_account_id
 from therapy.observability.capture_policy import capture_scope
 
 
@@ -131,6 +133,19 @@ _REPLY_FALLBACKS = {
 }
 
 
+_UNAVAILABLE_REPLIES = {
+    "en": "I can't answer right now. Please try again in a little while.",
+    "es": "No puedo responder ahora mismo. Inténtalo de nuevo en un momento.",
+    "pt": "Não consigo responder agora. Tente novamente daqui a pouco.",
+}
+
+
+def unavailable_reply(language: str, dispatch: ReplyDispatch | None = None) -> str:
+    if dispatch is not None and dispatch.override.fallback_reply is not None:
+        return dispatch.override.fallback_reply
+    return _UNAVAILABLE_REPLIES.get(language, _UNAVAILABLE_REPLIES["en"])
+
+
 def reply_fallback(language: str, dispatch: ReplyDispatch | None = None) -> str:
     if dispatch is not None and dispatch.override.fallback_reply:
         return dispatch.override.fallback_reply
@@ -181,46 +196,65 @@ async def qualified_reply_outcome(
                         return QualifiedReply(result.replacement, safety_action or result.safety_action)
                 dispatch = refreshed
                 safety_action |= dispatch.override.safety_action
+    except (InferenceRouteUnavailable, ProviderQuotaOrAuthError):
+        return QualifiedReply(unavailable_reply(dispatch.context.locale, dispatch), safety_action)
     except Exception:
         # Provider and verifier failures can contain request data.
         pass
     return QualifiedReply(reply_fallback(dispatch.context.locale, dispatch), safety_action)
 
 
-_background_source: ContextVar[tuple[str, str | None] | None] = ContextVar(
+_background_source: ContextVar[tuple[str, str | None, Path] | None] = ContextVar(
     "background_reply_source", default=None,
 )
 
 
 @contextmanager
-def background_reply_source(data_dir: Path, session_id: str | None) -> Generator[None]:
-    if not any(hook.background_capture_policy is not None for hook in extensions.worker_policies()):
+def background_reply_source(
+    data_dir: Path, session_id: str | None, *, account_id: str | None = None,
+) -> Generator[None]:
+    if not any(
+        hook.background_capture_policy is not None or hook.resolve_llm is not None
+        for hook in extensions.worker_policies()
+    ):
         yield
         return
-    from therapy.lifecycle import account_for_root
+    from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 
-    token = _background_source.set((account_for_root(data_dir), session_id))
+    previous = _background_source.get()
+    inherited = previous[0] if previous is not None and previous[2] == data_dir else DEFAULT_ACCOUNT_ID
+    token = _background_source.set((account_id or inherited, session_id, data_dir))
     try:
         yield
     finally:
         _background_source.reset(token)
 
 
-def resolve_background_dispatch(
-    account_id: str | None, session_id: str | None,
-) -> ReplyDispatch | None:
+def resolve_background_account_id(account_id: str | None) -> str:
     from therapy.accounts.scope import current_account
     from therapy.voice.fence import session_owner
 
+    source = _background_source.get()
+    account = current_account.get()
+    source_id = source[0] if source else None
+    owner = account_id or source_id or (account.account_id if account else session_owner().account_id)
+    root = source[2] if source else (account.data_dir if account else None)
+    root = root or Path(os.getenv("THERAPY_DATA_DIR", "data"))
+    return canonical_account_id(owner, root)
+
+
+def resolve_background_dispatch(
+    account_id: str | None, session_id: str | None,
+    *,
+    canonical: bool = False,
+) -> ReplyDispatch | None:
     hooks = extensions.worker_policies()
     if not any(hook.background_capture_policy is not None for hook in hooks):
         return None
     source = _background_source.get()
-    account = current_account.get()
-    if source is not None:
-        owner, session_id = source
-    else:
-        owner = account_id or (account.account_id if account else session_owner().account_id)
+    if source is not None and session_id is None:
+        session_id = source[1]
+    owner = account_id if canonical and account_id is not None else resolve_background_account_id(account_id)
     protected = [
         policy
         for hook in hooks if hook.background_capture_policy is not None

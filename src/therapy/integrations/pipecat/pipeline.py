@@ -201,6 +201,7 @@ from therapy.dialogue.dispatch import (
     qualified_reply_outcome,
     reply_fallback,
     resolve_reply_dispatch,
+    unavailable_reply,
 )
 from therapy.dialogue.language_choice import (
     ReplyLanguage,
@@ -209,6 +210,7 @@ from therapy.dialogue.language_choice import (
     label_language,
     reply_language_override_effect,
 )
+from therapy.dialogue.llm_transport import llm_request_scope
 from therapy.dialogue.modality import TEXT, VOICE, ReplyModality
 from therapy.dialogue.policy import (
     build_system_prompt,
@@ -227,7 +229,12 @@ from therapy.dialogue.responder import Message, complete_policy_reply
 from therapy.dialogue.styles import ConversationStyle, style_switch_note
 from therapy.extensions import (
     AssistantTurnCommit,
+    InferenceRouteUnavailable,
+    LLMRoute,
+    ProviderQuotaOrAuthError,
     ReplyPolicyContext,
+    SpeechProviderIdentity,
+    TTSRoute,
     UnheardCapture,
     VoiceTiming,
 )
@@ -238,6 +245,15 @@ from therapy.inference.decode_progress import (
 )
 from therapy.inference.protocol import JobState
 from therapy.inference.types import DecodedUtterance
+from therapy.inference_routing import (
+    canonical_account_id,
+    default_credential_ref,
+    llm_key,
+    report_provider_status,
+    require_credential,
+    require_route_current,
+    resolve_chat_route,
+)
 from therapy.integrations.pipecat.dialogue_context import DialogueContext, DialogueRow
 from therapy.integrations.pipecat.headless import (
     HeadlessEndpoint,
@@ -246,7 +262,6 @@ from therapy.integrations.pipecat.headless import (
 from therapy.integrations.pipecat.headless import (
     RecoveryPhase as HeadlessRecoveryPhase,
 )
-from therapy.knowledge import distill as knowledge_distill
 from therapy.knowledge.context import (
     MEMORY_MARKER,
     ContextAssembler,
@@ -258,10 +273,9 @@ from therapy.knowledge.embeddings import (
     recall_deadline,
     recall_priority,
 )
-from therapy.knowledge.insight import session_recap
 from therapy.knowledge.user_model import UserModel
 from therapy.lifecycle import user_turn_quality, wake_assistant_commit
-from therapy.memory import MemoryStore, make_summarizer
+from therapy.memory import MemoryStore
 from therapy.memory.finalizer import (
     cancel_session_finalizer,
     finalize_owned_session,
@@ -270,6 +284,9 @@ from therapy.memory.finalizer import (
 )
 from therapy.memory.finalizer import (
     drain_session_finalizers as drain_registered_session_finalizers,
+)
+from therapy.memory.finalizer import (
+    generate_session_artifacts as generate_session_artifacts,
 )
 from therapy.memory.lease import LeaseClock, LeaseSource
 from therapy.memory.store import (
@@ -287,7 +304,6 @@ from therapy.memory.store import (
     resume_window_secs,
     track_display_delivery,
 )
-from therapy.memory.summarizer import entitle
 from therapy.observability import clock, thread_cpu
 from therapy.observability.context import TraceContext, current_trace_context
 from therapy.observability.gc_pauses import thread_gc_ms
@@ -321,10 +337,11 @@ from therapy.perception.stt import (
 )
 from therapy.speech import espeak_copies
 from therapy.speech.providers import (
+    ElevenLabsProvider,
     KokoroProvider,
     SpeechProvider,
     SpeechProviderError,
-    provider_from_environment,
+    provider_for_route,
 )
 from therapy.speech.spoken_text import has_spoken_words, spoken_text
 from therapy.speech.tts import voice_for
@@ -656,12 +673,6 @@ _kokoro_session: InferenceSession | None = None
 _kokoro_session_lock = threading.Lock()
 _remote_tts_warm = False
 
-type SessionTurns = Sequence[Mapping[str, object]]
-type SummaryGenerator = Callable[[SessionTurns], Awaitable[str]]
-type DistillationGenerator = Callable[
-    [UserModel, SessionTurns, str], Awaitable[knowledge_distill.DistillResult]
-]
-type TextArtifactGenerator = Callable[[SessionTurns], Awaitable[str | None]]
 type PendingTurnAcceptanceWaiter = Callable[
     [frozenset[str]], Coroutine[object, object, None]
 ]
@@ -1651,102 +1662,6 @@ class _OpeningMemoryNote:
         self._task.cancel()
         with suppress(asyncio.CancelledError):
             await self._task
-
-
-@dataclass(frozen=True, slots=True)
-class _SessionArtifacts:
-    summary: str | None
-    distillation: knowledge_distill.DistillResult
-    recap: str | None
-    title: str | None
-
-
-async def _default_summary(turns: SessionTurns) -> str:
-    return await make_summarizer().summarize(turns)
-
-
-async def _default_distillation(
-    model: UserModel, turns: SessionTurns, session_id: str
-) -> knowledge_distill.DistillResult:
-    return await knowledge_distill.distill_session(model, turns, session_id)
-
-
-async def generate_session_artifacts(
-    turns: SessionTurns,
-    model: UserModel,
-    session_id: str,
-    *,
-    summarize: SummaryGenerator = _default_summary,
-    distill: DistillationGenerator = _default_distillation,
-    recap: TextArtifactGenerator = session_recap,
-    title: TextArtifactGenerator = entitle,
-) -> _SessionArtifacts:
-    """Generate independent finalization artifacts without failure coupling."""
-
-    def _artifact_outcome(artifact: str, outcome: str) -> None:
-        """Per-artifact finalization evidence — success AND
-        failure, so a silently skipped artifact is visible."""
-        from therapy.observability.telemetry import record_metric
-
-        record_metric(
-            "therapy_session_finalizations_total",
-            1,
-            {"artifact": artifact, "outcome": outcome},
-        )
-
-    def _artifact_failed(artifact: str, exc: Exception) -> None:
-        _artifact_outcome(artifact, "error")
-        emit_event(
-            "finalizer.artifact_failed",
-            severity=logging.WARNING,
-            component="voice",
-            operation=artifact,
-            outcome="error",
-            error_type=type(exc).__name__,
-        )
-
-    summary_value: str | None = None
-    distilled = knowledge_distill.DistillResult(run_id="not-run")
-    recap_value: str | None = None
-    title_value: str | None = None
-    # One span per artifact rather than one for the set. The four are
-    # deliberately uncoupled, so a shared span would report ERROR over three
-    # successes and hide which one actually failed — the exact question the
-    # field report's 18 `finalizer.artifact_failed` records could not answer.
-    # Each span sits INSIDE its `try`, so the exception passes through it and
-    # is recorded before the handler swallows it.
-    try:
-        with broad_span("voice.finalize", component="voice", operation="summary"):
-            summary_value = (await summarize(turns)).strip() or None
-        _artifact_outcome("summary", "success")
-    except Exception as exc:
-        _artifact_failed("summary", exc)
-    try:
-        with broad_span("voice.finalize", component="voice", operation="distill"):
-            distilled = await distill(model, turns, session_id)
-        _artifact_outcome("distill", "success")
-    except Exception as exc:
-        _artifact_failed("distill", exc)
-    try:
-        with broad_span("voice.finalize", component="voice", operation="recap"):
-            recap_result = await recap(turns)
-        recap_value = recap_result.strip() or None if recap_result else None
-        _artifact_outcome("recap", "success")
-    except Exception as exc:
-        _artifact_failed("recap", exc)
-    try:
-        with broad_span("voice.finalize", component="voice", operation="title"):
-            title_result = await title(turns)
-        title_value = title_result.strip() or None if title_result else None
-        _artifact_outcome("title", "success")
-    except Exception as exc:
-        _artifact_failed("title", exc)
-    return _SessionArtifacts(
-        summary=summary_value,
-        distillation=distilled,
-        recap=recap_value,
-        title=title_value,
-    )
 
 
 def _count_data_channel(type_class: str, outcome: str) -> None:
@@ -3006,6 +2921,7 @@ def _transcribe_utterance(
         ),
         no_speech_threshold=no_speech_threshold,
         quality=classify_whisper_quality(decoded_segments, no_speech_threshold=no_speech_threshold),
+        recognizer="faster-whisper",
     )
 
 
@@ -3164,6 +3080,10 @@ async def _within_the_decode_deadline[T](decoding: Awaitable[T]) -> T:
     return await asyncio.wait_for(decoding, configured_deadline_s())
 
 
+class _TranscriptionUnavailable(RuntimeError):
+    pass
+
+
 async def _heard_by_scribe(
     pcm_int16: bytes, language: str | None, no_speech: float, *, turn_id: str | None,
 ) -> DecodedUtterance | None:
@@ -3173,36 +3093,70 @@ async def _heard_by_scribe(
     if the inference service kept one for exactly this audio (`live_scribe`).
     A Scribe failure is reported and the local recogniser decodes instead.
     """
+    from therapy.extensions import InferenceRouteUnavailable
+    from therapy.inference_routing import (
+        resolve_stt,
+        voice_account_id,
+    )
     from therapy.speech import scribe
+    from therapy.voice.fence import session_owner
 
-    stt = scribe.configured()
-    if stt is None:
-        return None
-    heard: scribe.ScribeTranscript | None = None
-    if turn_id is not None and language is None:
-        from therapy.inference.client import InferenceUnavailable, inference_client
-
-        with suppress(InferenceUnavailable):
-            recalled = await inference_client().recall_transcript(pcm_int16, turn_id=turn_id)
-            if recalled is not None:
-                heard = scribe.ScribeTranscript(*recalled)
-    if heard is None:
-        if not stt.available:
-            return None
+    route = None
+    owner = session_owner().account_id
+    if any(policy.resolve_stt is not None or policy.admit_speech_provider is not None
+           for policy in extensions.worker_policies()):
+        owner = await asyncio.to_thread(voice_account_id, owner)
         try:
-            heard = await stt.transcribe(pcm_int16, language)
-        except scribe.ScribeError as failure:
-            emit_event(
-                "stt.provider_fallback",
-                severity=logging.WARNING,
-                component="voice",
-                operation=stt.name,
-                outcome="fallback",
-                error_type=failure.reason,
-                http_status=failure.status,
-                turn_id=turn_id,
-            )
+            route = await asyncio.to_thread(resolve_stt, owner)
+        except InferenceRouteUnavailable as error:
+            if not error.allow_local_fallback:
+                raise _TranscriptionUnavailable from None
             return None
+    fallback = route is None or route.allow_local_fallback
+    try:
+        stt = scribe.for_route(route)
+        if stt is None:
+            return None
+        heard: scribe.ScribeTranscript | None = None
+        await asyncio.to_thread(scribe.admit_route, owner, "batch_stt", route, stt)
+        if turn_id is not None and language is None:
+            from therapy.inference.client import InferenceUnavailable, inference_client
+
+            with suppress(InferenceUnavailable):
+                recalled = await inference_client().recall_transcript(
+                    pcm_int16, turn_id=turn_id, **({"route_stamp": route.route_stamp} if route else {}),
+                )
+                if recalled is not None:
+                    heard = scribe.ScribeTranscript(*recalled)
+        if heard is None:
+            if not stt.available:
+                raise InferenceRouteUnavailable("credential_unavailable")
+            await asyncio.to_thread(scribe.admit_route, owner, "batch_stt", route, stt)
+
+            async def _authorize_batch_send(_commit: bool) -> None:
+                await asyncio.to_thread(scribe.check_route_current, owner, "batch_stt", route, stt)
+
+            heard = await stt.transcribe(pcm_int16, language, authorize_send=_authorize_batch_send)
+            await asyncio.to_thread(scribe.check_route_current, owner, "batch_stt", route, stt)
+    except scribe.ScribeError as failure:
+        await asyncio.to_thread(scribe.report_route_failure, route, failure)
+        emit_event(
+            "stt.provider_fallback",
+            severity=logging.WARNING,
+            component="voice",
+            operation="elevenlabs",
+            outcome="fallback" if fallback else "unavailable",
+            error_type=failure.reason,
+            http_status=failure.status,
+            turn_id=turn_id,
+        )
+        if fallback:
+            return None
+        raise _TranscriptionUnavailable from None
+    except InferenceRouteUnavailable:
+        if fallback:
+            return None
+        raise _TranscriptionUnavailable from None
     detected = heard.language or language
     return DecodedUtterance(
         text=heard.text,
@@ -3213,6 +3167,7 @@ async def _heard_by_scribe(
         rejected=False,
         no_speech_threshold=no_speech,
         quality=heard.quality,
+        recognizer="elevenlabs-scribe",
     )
 
 
@@ -3233,6 +3188,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         *,
         claim_is_current: Callable[[str, str], bool] | None = None,
         on_decode_started: Callable[[str | None, str | None], None] | None = None,
+        on_transcription_unavailable: Callable[[str | None, str | None], Awaitable[Frame | None]] | None = None,
         on_reply_ingress: Callable[[VoiceReplyRecovery, _DecodeBlockers], None] | None = None,
     ) -> None:
         _initialize_whisper_service(self)
@@ -3241,6 +3197,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         #: as a whole (D6), to be decoded again from its durable intake once the
         #: service is back; False when it cannot, and the failure stands.
         self._on_outage = on_outage
+        self._on_transcription_unavailable = on_transcription_unavailable
         #: The claims under which a decode was handed to the service (answered,
         #: or lost on its way): the latest few, which is every one still decoding.
         self._claims_handed_over: deque[str] = deque(maxlen=32)
@@ -3546,6 +3503,10 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                                 pcm_int16, audio_float, no_speech, remote=remote,
                                 claim=decoding_claim, turn_id=decoding_for_turn,
                             )
+                        except _TranscriptionUnavailable:
+                            await self._transcription_unavailable(decoding_for_turn, decoding_claim)
+                            await self.stop_processing_metrics()
+                            return
                         except InferenceUnavailable as failure:
                             heard.missing = failure.decode_failure_evidence
                             if not self._deferred_for_outage(failure, decoding_for_turn, decoding_claim):
@@ -3568,6 +3529,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
             decode.language_probability,
         )
         quality = decode.quality
+        recognizer = decode.recognizer
         if audio_seconds > 0:
             record_metric(
                 "therapy_stt_realtime_factor",
@@ -3631,6 +3593,10 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                                     pcm_int16, audio_float, no_speech, remote=remote,
                                     claim=decoding_claim, language=self.current_language,
                                 )
+                            except _TranscriptionUnavailable:
+                                await self._transcription_unavailable(decoding_for_turn, decoding_claim)
+                                await self.stop_processing_metrics()
+                                return
                             except InferenceUnavailable as failure:
                                 heard_again.missing = failure.decode_failure_evidence
                                 if not self._deferred_for_outage(failure, decoding_for_turn, decoding_claim):
@@ -3648,6 +3614,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                     return
                 text = redecode.text
                 quality = redecode.quality
+                recognizer = redecode.recognizer
                 detected = self.current_language
             language = clamp_language(detected, self.current_language)
             self.current_language = language
@@ -3726,7 +3693,16 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                 provenance=provenance,
                 claim_token=decoding_claim,
                 quality=quality,
+                recognizer=recognizer,
             )
+
+    async def _transcription_unavailable(self, turn_id: str | None, claim: str | None) -> None:
+        if self._turn_buffer is not None and turn_id is not None:
+            self._turn_buffer.forget_turn(turn_id)
+        if self._on_transcription_unavailable is not None:
+            frame = await self._on_transcription_unavailable(turn_id, claim)
+            if frame is not None:
+                await self.push_frame(frame)
 
     def _deferred_for_outage(
         self,
@@ -3830,6 +3806,9 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                     turn.audio, None, no_speech, remote=_uses_inference_service(),
                     claim=claim, language=self.current_language,
                 )
+            except _TranscriptionUnavailable:
+                await self._transcription_unavailable(turn_id, claim)
+                return _WholeTurnRecovery.WITHDRAWN
             except Exception as failure:
                 heard.missing = "result_unknown"
                 if not self._owns_decode(turn_id, claim):
@@ -4188,9 +4167,19 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
     """A Kokoro voice that borrows the process-wide ONNX session."""
 
     def __init__(
-        self, *, settings: KokoroTTSSettings, persona: str | None = None
+        self, *, settings: KokoroTTSSettings, persona: str | None = None,
+        account_id: str | None = None, route: TTSRoute | None = None,
+        route_unavailable: bool = False, allow_local_fallback: bool | None = None,
     ) -> None:
-        speech = provider_from_environment()
+        self._speech_route = route
+        self._speech_account = account_id
+        self._allow_local_fallback = (
+            (not route_unavailable) if allow_local_fallback is None else allow_local_fallback
+        )
+        try:
+            speech = KokoroProvider() if route_unavailable else provider_for_route(route)
+        except InferenceRouteUnavailable:
+            speech = KokoroProvider()
         #: An external provider speaks first; Kokoro answers whenever it fails.
         self._speech: SpeechProvider | None = (
             None if isinstance(speech, KokoroProvider) else speech
@@ -4198,6 +4187,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         self._persona = persona
         self.get_synthesis_speed: Callable[[], float] | None = None
         self._context_speeds: dict[str, float] = {}
+        self._speech_cutoffs: set[str] = set()
         if _uses_inference_service():
             self._initialize_delegated_voice(settings)
         else:
@@ -4688,7 +4678,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
     ) -> AsyncGenerator[Frame | None, None]:
         """Synthesize with a service-owned producer for this context."""
         text = spoken_text(text)
-        if not has_spoken_words(text):
+        if context_id in self._speech_cutoffs or not has_spoken_words(text):
             return
         try:
             await self.start_tts_usage_metrics(text)
@@ -4707,38 +4697,80 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 )
                 self._context_speeds[context_id] = speed
             speech = self._speech
+            route = self._speech_route
+            permit_local = (
+                self._allow_local_fallback if route is None
+                else (route.provider == "kokoro" or route.allow_local_fallback)
+            )
             if speech is not None and speech.available:
                 spoke = False
                 try:
-                    async with aclosing(
-                        speech.synthesize_stream(
-                            text,
-                            voice=speech.voice_for(language, self._persona),
-                            language=language,
-                            **({"speed": speed} if speed != 1.0 else {}),
+                    voice = speech.voice_for(language, self._persona)
+                    _authorize_tts: Callable[[], Awaitable[None]] | None = None
+                    if self._speech_account is not None and isinstance(speech, ElevenLabsProvider):
+                        from therapy.inference_routing import (
+                            require_credential,
+                            require_route_current,
+                            require_speech_admission,
                         )
-                    ) as chunks:
-                        async for pcm in chunks:
-                            spoke = True
-                            yield await self._pcm_frame(
-                                pcm, speech.sample_rate, context_id
+
+                        tts_account = self._speech_account
+                        tts_identity = speech.identity(route, voice)
+                        tts_stamp = route.route_stamp if route is not None else ""
+
+                        def _check_tts() -> None:
+                            require_credential("tts", tts_identity.credential_ref, tts_identity.credential_generation)
+                            require_speech_admission(tts_account, tts_identity)
+                            require_route_current(tts_account, "tts", tts_stamp)
+
+                        async def _authorize_tts_async() -> None:
+                            await asyncio.to_thread(_check_tts)
+
+                        _authorize_tts = _authorize_tts_async
+                    from therapy.speech.providers import elevenlabs_before_request
+
+                    with elevenlabs_before_request(_authorize_tts):
+                        async with aclosing(
+                            speech.synthesize_stream(
+                                text, voice=voice, language=language,
+                                **({"speed": speed} if speed != 1.0 else {}),
                             )
-                    return
-                except SpeechProviderError as failure:
-                    # Kokoro speaks a sentence the provider never started; one it
-                    # cut off ends there rather than being heard twice.
+                        ) as chunks:
+                            async for pcm in chunks:
+                                if _authorize_tts is not None:
+                                    await _authorize_tts()
+                                spoke = True
+                                yield await self._pcm_frame(pcm, speech.sample_rate, context_id)
+                    if spoke:
+                        return
+                except (SpeechProviderError, InferenceRouteUnavailable) as failure:
                     emit_event(
                         "tts.provider_fallback",
                         severity=logging.WARNING,
                         component="voice",
                         operation=speech.name,
-                        outcome="truncated" if spoke else "fallback",
+                        outcome="truncated" if spoke else "fallback" if permit_local else "text_only",
                         error_type=failure.reason,
-                        http_status=failure.status,
+                        http_status=failure.status if isinstance(failure, SpeechProviderError) else None,
                     )
                     if spoke:
+                        self._speech_cutoffs.add(context_id)
                         yield _SynthesisTruncatedFrame(context_id=context_id)
                         return
+            if permit_local and self._speech_account is not None:
+                from therapy.inference_routing import require_speech_admission
+
+                try:
+                    await asyncio.to_thread(
+                        require_speech_admission, self._speech_account,
+                        SpeechProviderIdentity("tts", None, "kokoro", "local_only", None),
+                    )
+                except InferenceRouteUnavailable:
+                    permit_local = False
+            if not permit_local:
+                self._speech_cutoffs.add(context_id)
+                yield _SynthesisTruncatedFrame(context_id=context_id, text_only=True)
+                return
 
             if _uses_inference_service():
                 from therapy.inference.client import (
@@ -4825,7 +4857,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             raise
         except Exception as exc:
             yield _SynthesisTruncatedFrame(context_id=context_id)
-            yield ErrorFrame(error=f"Unknown error occurred: {exc}")
+            yield ErrorFrame(error=f"Synthesis failed ({type(exc).__name__})")
 
     async def _push_tts_frames(
         self,
@@ -4889,6 +4921,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             self._execution_turns.pop(execution_id, None)
         self._context_runways.pop(context_id, None)
         self._context_speeds.pop(context_id, None)
+        self._speech_cutoffs.discard(context_id)
         await super().on_audio_context_completed(context_id)
 
     async def process_ttfa_metrics(self, frame: TTSAudioRawFrame) -> None:
@@ -4897,7 +4930,9 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
 
 
 def _bind_connection_voice(
-    settings: KokoroTTSSettings, *, persona: str | None = None
+    settings: KokoroTTSSettings, *, persona: str | None = None,
+    account_id: str | None = None, route: TTSRoute | None = None,
+    route_unavailable: bool = False, allow_local_fallback: bool | None = None,
 ) -> _SharedVoiceKokoroTTSService:
     """Bind one connection's voice: the one per-connection voice build (AC-14).
 
@@ -4914,14 +4949,20 @@ def _bind_connection_voice(
     (``therapy.inference.service._bind_voice``, owner ruling 2026-11-04).
     """
     if _uses_inference_service():
-        return _SharedVoiceKokoroTTSService(settings=settings, persona=persona)
+        return _SharedVoiceKokoroTTSService(
+            settings=settings, persona=persona, account_id=account_id, route=route,
+            route_unavailable=route_unavailable, allow_local_fallback=allow_local_fallback,
+        )
     started = time.perf_counter()
     cpu_started = time.thread_time()
     gc_started = thread_gc_ms()
     threads_before = thread_cpu.snapshot()
     outcome = "error"
     try:
-        service = _SharedVoiceKokoroTTSService(settings=settings, persona=persona)
+        service = _SharedVoiceKokoroTTSService(
+            settings=settings, persona=persona, account_id=account_id, route=route,
+            route_unavailable=route_unavailable, allow_local_fallback=allow_local_fallback,
+        )
         outcome = "success"
         return service
     finally:
@@ -6269,6 +6310,7 @@ class _SynthesisTruncatedFrame(ControlFrame):
     """The provider cut off this context before all the words were voiced."""
 
     context_id: str
+    text_only: bool = False
 
 
 @dataclass
@@ -6712,6 +6754,7 @@ class DrainedTurn:
     #: Whether a named turn took unnamed (live-microphone) fragments with it.
     unnamed_audio: bool = False
     stt_quality: TranscriptQuality = "unknown"
+    recognizer: str | None = None
 
 
 class UserTurnBuffer:
@@ -6735,7 +6778,7 @@ class UserTurnBuffer:
         self, *, on_english_recording: Callable[[str, str, bytes, int], None] | None = None,
     ) -> None:
         self.on_english_recording = on_english_recording
-        self._texts: list[tuple[str, str, str | None, TranscriptQuality]] = []
+        self._texts: list[tuple[str, str, str | None, TranscriptQuality, str | None]] = []
         self._audio: list[tuple[bytes, str | None]] = []
         self._rejected: list[str | None] = []
         self._client_turn_id: str | None = None
@@ -6794,6 +6837,7 @@ class UserTurnBuffer:
     def add_text(
         self, text: str, language: str, client_turn_id: str | None = None, *,
         quality: TranscriptQuality = "unknown",
+        recognizer: str | None = None,
     ) -> None:
         """Hold one fragment's words, for the turn the recogniser decoded them for.
 
@@ -6802,7 +6846,7 @@ class UserTurnBuffer:
         rather than a required argument.
         """
         if text:
-            self._texts.append((text, language, client_turn_id, quality))
+            self._texts.append((text, language, client_turn_id, quality, recognizer))
 
     def has_named_turn_words(self) -> bool:
         """Whether a released turn's words are already in hand.
@@ -6817,7 +6861,7 @@ class UserTurnBuffer:
         consults this on teardown: a turn that complete is owed its durable
         write, while a turn still only half-collected is dropped as partial.
         """
-        return any(turn_id is not None for _, _, turn_id, _ in self._texts)
+        return any(turn_id is not None for _, _, turn_id, _, _ in self._texts)
 
     def add_audio(self, audio: bytes, client_turn_id: str | None = None) -> None:
         if audio:
@@ -6863,7 +6907,7 @@ class UserTurnBuffer:
         turn that has something in it.
         """
         named: list[str | None] = []
-        for _, _, turn_id, _ in self._texts:
+        for _, _, turn_id, _, _ in self._texts:
             if turn_id is not None and turn_id not in named:
                 named.append(turn_id)
         for _, turn_id in self._audio:
@@ -6928,12 +6972,12 @@ class UserTurnBuffer:
             if recovery is not None and self.recording_of(client_turn_id) != recovery:
                 continue
             owns = self._owner_test(client_turn_id, oldest=position == 0)
-            texts: list[tuple[str, str, TranscriptQuality]] = [
-                (text, language, quality)
-                for text, language, turn_id, quality in self._texts
+            texts: list[tuple[str, str, TranscriptQuality, str | None]] = [
+                (text, language, quality, recognizer)
+                for text, language, turn_id, quality, recognizer in self._texts
                 if owns(turn_id)
             ]
-            joined = " ".join(text for text, _, _ in texts).strip()
+            joined = " ".join(text for text, _, _, _ in texts).strip()
             had_rejection = any(owns(turn_id) for turn_id in self._rejected)
             if not joined and not had_rejection and client_turn_id is None:
                 # Pure silence from an open microphone, belonging to no message.
@@ -6961,7 +7005,8 @@ class UserTurnBuffer:
                     else self._claims.pop(client_turn_id, None)
                 ),
                 unnamed_audio=unnamed_audio,
-                stt_quality=joined_transcript_quality([quality for _, _, quality in texts]),
+                stt_quality=joined_transcript_quality([quality for _, _, quality, _ in texts]),
+                recognizer=texts[-1][3] if texts else None,
             )
         if bare_name and recovery is None and recordings is None:
             # Everything pending was read, so whatever is left is residue. With a
@@ -7329,6 +7374,7 @@ class UserTurnAssembler(FrameProcessor):
             return "incomplete"
         text, language, audio = drained.text, drained.language, drained.audio
         quality = drained.stt_quality
+        recognizer = drained.recognizer
         if drained.had_rejection and self._redecode is not None and audio:
             # A quiet fragment was dropped whole. Decode the turn's audio together
             # so `keep_whole_decode` sees the plausible remainder and keeps the
@@ -7349,6 +7395,7 @@ class UserTurnAssembler(FrameProcessor):
                 text = recovered.text
                 language = clamp_language(recovered.language, language)
                 quality = recovered.quality
+                recognizer = recovered.recognizer
                 record_metric(
                     "therapy_stt_redecode_total", 1, {"reason": "quiet_recovery"}
                 )
@@ -7424,7 +7471,7 @@ class UserTurnAssembler(FrameProcessor):
                     )
                     if captured is not None:
                         audio = captured
-            with user_turn_quality(quality):
+            with user_turn_quality(quality, recognizer):
                 persisted = await self._persist_and_confirm(
                     audio,
                     text,
@@ -8000,7 +8047,10 @@ class TurnRelay(FrameProcessor):
                     return
                 self._turn_buffer.file_under(named, getattr(frame, "claim_token", None))
                 quality = frame.quality if isinstance(frame, _DecodedTurnTranscriptionFrame) else "unknown"
-                self._turn_buffer.add_text(frame.text, language, named, quality=quality)
+                if isinstance(frame, _DecodedTurnTranscriptionFrame) and frame.recognizer is not None:
+                    self._turn_buffer.add_text(frame.text, language, named, quality=quality, recognizer=frame.recognizer)
+                else:
+                    self._turn_buffer.add_text(frame.text, language, named, quality=quality)
                 words_filed = True
                 # Filing the words is what makes a decoded turn answerable, and
                 # it was the one step in that journey with no trace. The
@@ -8123,9 +8173,9 @@ class TurnRelay(FrameProcessor):
 # hands the turn straight back: an apology for an empty response is still not an
 # answer, and asking again is the only thing here that moves the conversation.
 _EMPTY_REPLY_NOTES = {
-    "en": "I'm still here — I lost my words for a moment. Could you say that again?",
-    "es": "Sigo aquí — me quedé sin palabras un momento. ¿Me lo dices otra vez?",
-    "pt": "Ainda estou aqui — fiquei sem palavras por um momento. Pode dizer de novo?",
+    "en": "I'm still here. I lost my words for a moment. Could you say that again?",
+    "es": "Sigo aquí. Me quedé sin palabras un momento. ¿Me lo dices otra vez?",
+    "pt": "Ainda estou aqui. Fiquei sem palavras por um momento. Pode dizer de novo?",
 }
 
 # Bounds provider generation and reply finalization at 90 s, leaving 30 s of
@@ -10766,6 +10816,7 @@ class _DecodedTurnTranscriptionFrame(TranscriptionFrame):
     provenance: _HeldTurnProvenance = "live"
     claim_token: str | None = None
     quality: TranscriptQuality = "unknown"
+    recognizer: str | None = None
 
 
 @dataclass
@@ -11468,8 +11519,9 @@ class TurnClock:
 class TTFAMonitor(FrameProcessor):
     """Logs time from end-of-user-speech to first synthesized audio."""
 
-    def __init__(self, clock: TurnClock | None = None) -> None:
+    def __init__(self, clock: TurnClock | None = None, *, provider: str | None = None) -> None:
         _initialize_frame_processor(self)
+        self._provider = _env_provider_label(provider)
         self._turn_clock = clock or TurnClock()
         self._turn_started_at: float | None = None
         # First reply of a pipeline pays model warm-up; label it honestly
@@ -11526,7 +11578,7 @@ class TTFAMonitor(FrameProcessor):
                         "therapy_turn_ttfa_seconds",
                         ttfa,
                         {
-                            "provider": _env_provider_label(),
+                            "provider": self._provider,
                             "mode": "cold" if self._cold else "warm",
                         },
                     )
@@ -11582,6 +11634,7 @@ class _SynthesisBuffer:
     sample_rate: int = 24_000
     progressed_at: float = field(default_factory=lambda: time.monotonic())
     playout_truncated: bool = False
+    text_only: bool = False
 
 
 @dataclass(slots=True)
@@ -11633,6 +11686,7 @@ class AssistantVoiceArchiver(FrameProcessor):
     def __init__(
         self,
         persist: Callable[[int, str | None, bytes, int], bool],
+        settle_text: Callable[[_SynthesisExecutionFrame], bool] | None = None,
         answer_completed: Callable[[_SynthesisExecutionFrame | None], None]
         | None = None,
         preserve_on_supersede: Callable[[], bool] | None = None,
@@ -11645,6 +11699,7 @@ class AssistantVoiceArchiver(FrameProcessor):
         barged_in: Callable[[tuple[tuple[int, str], ...]], None] | None = None,
     ) -> None:
         _initialize_frame_processor(self)
+        self._settle_text = settle_text
         self._persist = persist
         #: Told, as their voice stops, the stored replies (turn, claim) a barge-in
         #: settles as words.
@@ -11901,6 +11956,7 @@ class AssistantVoiceArchiver(FrameProcessor):
                 context = self._contexts.get(frame.context_id)
                 if context is not None:
                     context.playout_truncated = True
+                    context.text_only = frame.text_only
                     if self._playout is not None and self._playout.context is context:
                         await self._finish_playout(completed=False)
                 return
@@ -12328,10 +12384,14 @@ class AssistantVoiceArchiver(FrameProcessor):
                 )
             else:
                 archive_failed = not archived
+        text_settled = (
+            context.text_only and not has_candidate_audio and self._settle_text is not None
+            and await run_in_thread(WorkloadClass.REALTIME, self._settle_text, execution)
+        )
         outcome = (
-            "archived"
-            if archived
-            else ("archive_failed" if archive_failed else "released_no_audio")
+            "archived" if archived else
+            "archive_failed" if archive_failed else
+            "text_only" if text_settled else "released_no_audio"
         )
         self._archive_outcomes[execution_id] = outcome
         await self._wait_for_predecessor(predecessor)
@@ -12540,7 +12600,7 @@ class AssistantVoiceArchiver(FrameProcessor):
         # signal here told a waiter its answer was safe when no answer existed,
         # which ended the wait early and let the cancel kill a reply that was
         # still streaming.
-        if has_audio:
+        if has_audio or outcome == "text_only":
             self._note_answer_complete(execution)
 
     def _flush_finished(self, execution_id: str, finished: asyncio.Task[None]) -> None:
@@ -12744,11 +12804,11 @@ def _text_only(message: Mapping[str, object]) -> dict[str, object]:
     return text
 
 
-def _env_provider_label() -> str:
+def _env_provider_label(provider: str | None = None) -> str:
     from therapy.observability.model import Provider, normalize_enum
 
     return normalize_enum(
-        os.environ.get("THERAPY_LLM", "anthropic"), Provider, Provider.UNKNOWN
+        provider or os.environ.get("THERAPY_LLM", "anthropic"), Provider, Provider.UNKNOWN
     ).value
 
 
@@ -13259,6 +13319,7 @@ def _openai_compatible_client(
     project: str | None,
     default_headers: Mapping[str, str] | None,
     remote_ollama_url: str | None = None,
+    before_request: Callable[[], Awaitable[None]] | None = None,
 ) -> AsyncOpenAI:
     """The client `BaseOpenAILLMService.create_client` builds, over the shared TLS.
 
@@ -13291,7 +13352,12 @@ def _openai_compatible_client(
             local_transport=httpx.AsyncHTTPTransport(limits=limits, verify=tls),
             remote_transport=httpx.AsyncHTTPTransport(verify=tls, retries=0),
             health_transport=httpx.AsyncHTTPTransport(verify=tls, retries=0),
+            before_request=before_request,
         )
+    async def authorize(_request: httpx.Request) -> None:
+        if before_request is not None:
+            await before_request()
+
     return AsyncOpenAI(
         api_key=api_key,
         base_url=base_url,
@@ -13301,19 +13367,26 @@ def _openai_compatible_client(
             limits=limits,
             verify=tls,
             transport=transport,
-            trust_env=not remote_ollama_url,
-            follow_redirects=not remote_ollama_url,
+            trust_env=False,
+            follow_redirects=False,
+            event_hooks={"request": [authorize]} if before_request is not None else None,
         ),
         default_headers=default_headers,
         max_retries=0,
     )
 
 
-def _client_options(options: Mapping[str, object]) -> dict[str, str | None]:
-    """The string options pipecat passes `create_client`, by name."""
+class _ClientOptions(TypedDict):
+    api_key: str | None
+    organization: str | None
+    project: str | None
+
+
+def _client_options(options: Mapping[str, object]) -> _ClientOptions:
     return {
-        name: cast("str | None", options.get(name))
-        for name in ("api_key", "organization", "project")
+        "api_key": cast(str | None, options.get("api_key")),
+        "organization": cast(str | None, options.get("organization")),
+        "project": cast(str | None, options.get("project")),
     }
 
 
@@ -13578,17 +13651,32 @@ def _local_reply_service() -> type[OLLamaLLMService]:
             def create_client(
                 self, base_url: str | None = None, **kwargs: object
             ) -> AsyncOpenAI:
+                override_remote = _streaming_remote_ollama_url.get()
+                remote_url = (
+                    override_remote
+                    if override_remote is not None
+                    else os.environ.get("THERAPY_OLLAMA_REMOTE_BASE_URL", "").strip()
+                )
                 return _openai_compatible_client(
                     base_url=base_url,
-                    remote_ollama_url=os.environ.get("THERAPY_OLLAMA_REMOTE_BASE_URL", "").strip(),
+                    remote_ollama_url=remote_url,
                     default_headers=cast(
                         "Mapping[str, str] | None", kwargs.get("default_headers")
                     ),
+                    before_request=_streaming_before_request.get(),
                     **_client_options(kwargs),
                 )
 
         found = _reply_services.setdefault("ollama", OLLamaLLMService)
     return cast("type[OLLamaLLMService]", found)
+
+
+_streaming_before_request: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar(
+    "streaming_before_request", default=None,
+)
+_streaming_remote_ollama_url: ContextVar[str | None] = ContextVar(
+    "streaming_remote_ollama_url", default=None,
+)
 
 
 def _hosted_free_reply_service() -> type[OpenRouterLLMService]:
@@ -13604,12 +13692,13 @@ def _hosted_free_reply_service() -> type[OpenRouterLLMService]:
                 base_url: str | None = None,
                 **kwargs: object,
             ) -> AsyncOpenAI:
+                options = _client_options(kwargs)
+                options["api_key"] = api_key
                 return _openai_compatible_client(
                     base_url=base_url,
-                    default_headers=cast(
-                        "Mapping[str, str] | None", kwargs.get("default_headers")
-                    ),
-                    **(_client_options(kwargs) | {"api_key": api_key}),
+                    default_headers=cast("Mapping[str, str] | None", kwargs.get("default_headers")),
+                    before_request=_streaming_before_request.get(),
+                    **options,
                 )
 
         found = _reply_services.setdefault("openrouter", OpenRouterLLMService)
@@ -13627,14 +13716,102 @@ def prewarm_reply_client() -> None:
     """
     if os.environ.get("THERAPY_TEST_MODE") == "1":
         return
-    if os.environ.get("THERAPY_LLM", "anthropic") not in {"ollama", "openrouter"}:
+    if os.environ.get("THERAPY_LLM", "anthropic") not in {"ollama", "openrouter", "openai_compatible"} and not any(
+        policy.resolve_llm is not None for policy in extensions.worker_policies()
+    ):
         return
     # For its cost, not a name: the import statement is what the first reply paid.
     __import__("openai.resources.chat")
     outbound_tls_context()
 
 
-def make_llm_service():
+class _UnavailableVoiceLLM(FrameProcessor):
+    def __init__(self) -> None:
+        _initialize_frame_processor(self)
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if not isinstance(frame, LLMContextFrame):
+            await self.push_frame(frame, direction)
+
+
+def _uses_server_ollama_streaming(route: LLMRoute | None) -> bool:
+    return (
+        route is not None
+        and route.provider == "ollama"
+        and route.credential_ref is None
+        and route.api_key is None
+        and route.allow_opaque_failover
+        and route.route_id.startswith("server-")
+    )
+
+
+def _route_for_provider(
+    route: LLMRoute | None,
+    account_id: str | None,
+    *,
+    use_credential: bool = True,
+) -> Callable[[], Awaitable[None]]:
+    ref = (route.credential_ref if route else default_credential_ref("llm")) if use_credential else None
+    generation = route.credential_generation if route else ""
+
+    async def authorize() -> None:
+        await asyncio.to_thread(require_credential, "llm", ref, generation)
+        if account_id is not None:
+            await asyncio.to_thread(
+                require_route_current,
+                account_id,
+                "chat",
+                route.route_stamp if route is not None else "",
+            )
+
+    return authorize
+
+
+def _streaming_route_service(route: LLMRoute, account_id: str | None) -> FrameProcessor:
+    from pipecat.services.openai.llm import OpenAILLMService
+
+    authorize = _route_for_provider(route, account_id)
+
+    class RoutedOpenAILLMService(OpenAILLMService):
+        def create_client(
+            self, api_key: str | None = None, base_url: str | None = None,
+            organization: str | None = None, project: str | None = None,
+            default_headers: Mapping[str, str] | None = None, **kwargs: object,
+        ) -> AsyncOpenAI:
+            return _openai_compatible_client(
+                api_key=api_key, base_url=base_url, organization=organization, project=project,
+                default_headers=default_headers, before_request=authorize,
+            )
+
+        async def cleanup(self) -> None:
+            try:
+                await super().cleanup()
+            finally:
+                await self._client.close()
+
+    extra: dict[str, object]
+    if route.provider == "ollama":
+        base = route.base_url or llm_defaults.ollama_direct_base_url()
+        extra = {"reasoning_effort": "none"} if route.thinking_mode != "adaptive" else {}
+    elif route.provider == "openrouter":
+        base = route.base_url or "https://openrouter.ai/api/v1"
+        extra = {}
+        if not route.allow_opaque_failover:
+            extra["extra_body"] = {"provider": {"allow_fallbacks": False}}
+    else:
+        base = route.base_url or "https://api.openai.com/v1"
+        extra = {"reasoning_effort": "none"} if route.thinking_mode == "off" else {}
+    return RoutedOpenAILLMService(
+        api_key=route.api_key or "local", base_url=base,
+        settings=OpenAILLMService.Settings(
+            model=route.model_revision or route.model, max_tokens=route.max_tokens or SPOKEN_REPLY_MAX_TOKENS,
+            extra=extra,
+        ),
+    )
+
+
+def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = None) -> FrameProcessor:
     """Provider-agnostic LLM factory: claude first, swappable.
 
     THERAPY_LLM selects the provider; THERAPY_LLM_MODEL overrides the model.
@@ -13648,66 +13825,128 @@ def make_llm_service():
     anything the persona would actually write, so a good reply never meets it.
     """
     if os.environ.get("THERAPY_TEST_MODE") == "1":
+        if route is not None:
+            raise InferenceRouteUnavailable("not_admitted")
         return DeterministicTestLLM()
-    provider = os.environ.get("THERAPY_LLM", "anthropic")
-    model = os.environ.get("THERAPY_LLM_MODEL")
+    provider = route.provider if route else os.environ.get("THERAPY_LLM", "anthropic")
+    model = (route.model_revision or route.model) if route else os.environ.get("THERAPY_LLM_MODEL")
+    if provider in {"anthropic", "openrouter"}:
+        key = route.api_key if route else llm_key(provider)
+        if not key:
+            raise InferenceRouteUnavailable("credential_unavailable")
+    else:
+        key = None
     if provider == "anthropic":
+        assert key is not None
+        import httpx
         from anthropic import AsyncAnthropic
         from pipecat.services.anthropic.llm import AnthropicLLMService
 
-        anthropic_model = model or llm_defaults.ANTHROPIC_MODEL
-        # Claude Opus 5 defaults to adaptive thinking, which makes Pipecat append
-        # LLMSpecificMessage thought blocks (no "role" key) to LLMContext and crash
-        # turn 2+ in 3 ms. Disabling thinking on spoken replies also halves latency.
-        anthropic_extra: dict[str, object] = (
-            {"thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}
-            if anthropic_model == "claude-opus-5-5"
-            else {"thinking": {"type": "disabled"}}
-        )
-        return AnthropicLLMService(
-            api_key=os.environ["ANTHROPIC_API_KEY"],
-            client=AsyncAnthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=0),
-            settings=AnthropicLLMService.Settings(
-                model=anthropic_model,
-                extra=anthropic_extra,
+        from therapy.dialogue.policy_completion import anthropic_messages_endpoint
+
+        authorize = _route_for_provider(route, account_id)
+
+        async def check(_request: httpx.Request) -> None:
+            await authorize()
+
+        client = AsyncAnthropic(
+            api_key=key,
+            base_url=anthropic_messages_endpoint(route.base_url if route else None).removesuffix("/v1/messages"),
+            max_retries=0,
+            http_client=httpx.AsyncClient(
+                verify=outbound_tls_context(), trust_env=False, follow_redirects=False,
+                event_hooks={"request": [check]},
             ),
         )
+
+        class RoutedAnthropicLLMService(AnthropicLLMService):
+            async def cleanup(self) -> None:
+                try:
+                    await super().cleanup()
+                finally:
+                    await client.close()
+
+        thinking = route.thinking_mode if route else os.getenv("THERAPY_LLM_THINKING_MODE", "off")
+        anthropic_extra: dict[str, object] = {
+            "thinking": {"type": "adaptive" if thinking == "adaptive" else "disabled"},
+        }
+        settings = AnthropicLLMService.Settings(
+            model=model or llm_defaults.ANTHROPIC_MODEL, extra=anthropic_extra,
+        )
+        if route is not None and route.max_tokens is not None:
+            settings.max_tokens = route.max_tokens
+        return RoutedAnthropicLLMService(api_key=key, client=client, settings=settings)
+    if route is not None and not _uses_server_ollama_streaming(route):
+        return _streaming_route_service(route, account_id)
     if provider == "openrouter":
         from pipecat.services.openrouter.llm import OpenRouterLLMService
 
-        return _hosted_free_reply_service()(
-            api_key=os.environ["OPENROUTER_API_KEY"],
-            # Meta-route to whichever free model is currently available.
-            settings=OpenRouterLLMService.Settings(
-                model=model or llm_defaults.OPENROUTER_MODEL,
-                max_tokens=SPOKEN_REPLY_MAX_TOKENS,
-            ),
-        )
+        token = _streaming_before_request.set(_route_for_provider(None, account_id))
+        try:
+            return _hosted_free_reply_service()(
+                api_key=key,
+                settings=OpenRouterLLMService.Settings(
+                    model=model or llm_defaults.OPENROUTER_MODEL,
+                    max_tokens=SPOKEN_REPLY_MAX_TOKENS,
+                ),
+            )
+        finally:
+            _streaming_before_request.reset(token)
+    if provider == "openai_compatible":
+        return _streaming_route_service(LLMRoute(
+            "openai_compatible", model or "gpt-4o-mini", api_key=llm_key(provider),
+            base_url=os.getenv("OPENAI_BASE_URL"), credential_ref=default_credential_ref("llm"),
+        ), account_id)
     if provider == "ollama":
         from pipecat.services.ollama.llm import OLLamaLLMService
 
         # The same endpoint the startup warm-up reads the persona through, so
         # what it warmed is what answers.
-        base_url, local_model = ollama_endpoint()
-        return _local_reply_service()(
-            settings=OLLamaLLMService.Settings(
-                model=local_model,
-                max_tokens=SPOKEN_REPLY_MAX_TOKENS,
-                # Greedy decoding answered three different Portuguese turns with
-                # the same sentence (phone test, 2026-12-07). Replayed against
-                # therapy-smollm3-capped, 0.7 kept 173 of 175 language switches
-                # with the note in the user turn, and a missed switch is
-                # re-anchored on the next turn. Penalties cost switches and did
-                # not stop repeats.
-                temperature=0.7,
-                # A thinking model reasons before it speaks, and every reasoning
-                # token counts against the ceiling above while none is spoken:
-                # the default local model spent all 256 on reasoning and the
-                # owner got the empty-reply fallback (2026-10-10).
-                extra={"reasoning_effort": "none"},
-            ),
-            base_url=base_url,
+        remote_override: str | None = None
+        if route is not None:
+            published = (route.base_url or "").strip()
+            fallback = (route.fallback_base_url or "").strip()
+            base_url = fallback or published or llm_defaults.OLLAMA_BASE_URL
+            local_model = route.model_revision or route.model
+            remote_override = (
+                published
+                if fallback and published and published.rstrip("/") != fallback.rstrip("/")
+                else ""
+            )
+        else:
+            base_url, local_model = ollama_endpoint()
+        token = _streaming_before_request.set(
+            _route_for_provider(route, account_id, use_credential=False)
+            if account_id is not None else None
         )
+        remote_token = _streaming_remote_ollama_url.set(remote_override)
+        try:
+            return _local_reply_service()(
+                settings=OLLamaLLMService.Settings(
+                    model=(route.model_revision or route.model) if route is not None else local_model,
+                    max_tokens=(
+                        route.max_tokens
+                        if route is not None and route.max_tokens is not None
+                        else SPOKEN_REPLY_MAX_TOKENS
+                    ),
+                    # Greedy decoding answered three different Portuguese turns with
+                    # the same sentence (phone test, 2026-12-07). Replayed against
+                    # therapy-smollm3-capped, 0.7 kept 173 of 175 language switches
+                    # with the note in the user turn, and a missed switch is
+                    # re-anchored on the next turn. Penalties cost switches and did
+                    # not stop repeats.
+                    temperature=0.7,
+                    # A thinking model reasons before it speaks, and every reasoning
+                    # token counts against the ceiling above while none is spoken:
+                    # the default local model spent all 256 on reasoning and the
+                    # owner got the empty-reply fallback (2026-10-10).
+                    extra={"reasoning_effort": "none"},
+                ),
+                base_url=base_url,
+            )
+        finally:
+            _streaming_remote_ollama_url.reset(remote_token)
+            _streaming_before_request.reset(token)
     raise ValueError(f"Unknown THERAPY_LLM provider: {provider!r}")
 
 
@@ -13775,6 +14014,7 @@ def _audio_turn_outcome(
     *,
     revision: int = 2,
     retryable: bool = False,
+    reason: str | None = None,
 ) -> OutputTransportMessageUrgentFrame:
     """Report one terminal processing result after durable acceptance."""
     return OutputTransportMessageUrgentFrame(
@@ -13785,6 +14025,7 @@ def _audio_turn_outcome(
             "status": status,
             "revision": revision,
             **({"retryable": True} if retryable else {}),
+            **({"reason": reason} if reason is not None else {}),
             **(
                 {"quiet": True}
                 if status == "unheard" and turn_id in _quiet_turns
@@ -14081,10 +14322,10 @@ async def run_bot(
         lambda: (_memory_store_for(data_dir), _user_model_for(data_dir))
     )
     policy_account_id = account_id
-    if policy_account_id == DEFAULT_ACCOUNT_ID and extensions.worker_policies():
-        from therapy.lifecycle import account_for_root
-
-        policy_account_id = await run_in_thread(WorkloadClass.REALTIME, account_for_root, store.data_dir)
+    if extensions.worker_policies():
+        policy_account_id = await run_in_thread(
+            WorkloadClass.REALTIME, canonical_account_id, account_id, store.data_dir,
+        )
 
 
     # A dropped connection is not a session boundary: reconnecting within
@@ -15729,6 +15970,21 @@ async def run_bot(
             _voiced(turn_id, claim)
         pipeline_loop.call_soon_threadsafe(intake_scheduler_wakeup.set)
 
+    def _settle_text_synthesis(execution: _SynthesisExecutionFrame) -> bool:
+        turn_id, token = execution.turn_id, execution.claim_token
+        if turn_id is None or token is None:
+            return True
+        if not writes_permitted():
+            return False
+        with session_write_lock:
+            generation = assistant_reply_generations.get(turn_id)
+            if generation is None or generation[1] != token:
+                return False
+            if not store.settle_barge_in_voice_reply(session_id, turn_id, claim_token=token):
+                return False
+            _reply_whole(turn_id, token, generation[0])
+            return True
+
     def _settle_barged_in(voices: tuple[tuple[int, str], ...]) -> None:
         """Settle as words the replies whose voice a barge-in stopped, each under its
         own claim, never to be voiced again. On a store thread."""
@@ -15924,6 +16180,7 @@ async def run_bot(
         intake_claim: str | None,
         *,
         quality: Literal["empty", "unknown"] = "unknown",
+        reason: str | None = None,
     ) -> Frame | None:
         """Persist a terminal outcome under its claim; deferral gives up silence rights."""
         if client_turn_id is None or intake_claim is None or not writes_permitted():
@@ -15972,6 +16229,8 @@ async def run_bot(
         intake_scheduler_wakeup.set()
         await _deliver_unheard_guidance(client_turn_id, intake_claim, guidance)
         if not durable_acceptance_negotiated:
+            if reason is not None:
+                return _audio_turn_ack(client_turn_id, status="rejected", reason=reason)
             if status == "failed":
                 return _audio_turn_ack(client_turn_id)
             return _audio_turn_ack(
@@ -15981,7 +16240,7 @@ async def run_bot(
             )
         return _audio_turn_outcome(
             client_turn_id, intake.session_id, status, revision=intake.revision,
-            retryable=status == "failed",
+            retryable=status == "failed", reason=reason,
         )
 
     async def _reject_unheard_turn(
@@ -16114,6 +16373,12 @@ async def run_bot(
             attention.the_owner_was_answered(client_turn_id)
             _count_unanswered_turn("processing_failed")
         return outcome
+
+    async def _settle_transcription_unavailable(turn_id: str | None, claim: str | None) -> Frame | None:
+        frame = await _settle_accepted_intake(turn_id, "failed", claim, reason="transcription_unavailable")
+        if frame is not None and turn_id is not None:
+            attention.the_owner_was_answered(turn_id)
+        return frame
 
     def _defer_decode_for_outage(
         client_turn_id: str, claim: str | None, kind: str, tried_nothing: bool
@@ -16274,6 +16539,7 @@ async def run_bot(
                 turn_buffer=user_turn_buffer,
                 clock=turn_clock,
                 on_outage=_defer_decode_for_outage,
+                on_transcription_unavailable=_settle_transcription_unavailable,
                 claim_is_current=_claim_is_current,
                 on_decode_started=_a_decode_started,
                 on_reply_ingress=_bind_retry_to_stt,
@@ -16311,13 +16577,24 @@ async def run_bot(
         builds_its_own_session = not _uses_inference_service() and not tts_is_warm()
 
         def build_the_voice() -> _SharedVoiceKokoroTTSService:
-            return _bind_connection_voice(
-                KokoroTTSSettings(
-                    voice=voice_for(initial_language, persona),
-                    language=LANGUAGE_ENUM[initial_language],
-                ),
-                persona=persona,
+            from therapy.inference_routing import resolve_tts
+
+            settings = KokoroTTSSettings(
+                voice=voice_for(initial_language, persona), language=LANGUAGE_ENUM[initial_language],
             )
+            if not any(
+                policy.resolve_tts is not None or policy.admit_speech_provider is not None
+                for policy in extensions.worker_policies()
+            ):
+                return _bind_connection_voice(settings, persona=persona)
+            try:
+                route = resolve_tts(policy_account_id)
+            except InferenceRouteUnavailable as error:
+                return _bind_connection_voice(
+                    settings, persona=persona, account_id=policy_account_id,
+                    route_unavailable=True, allow_local_fallback=error.allow_local_fallback,
+                )
+            return _bind_connection_voice(settings, persona=persona, account_id=policy_account_id, route=route)
 
         try:
             tts = await load_off_the_event_loop(build_the_voice)
@@ -16364,7 +16641,44 @@ async def run_bot(
     )
     if isinstance(tts, _SharedVoiceKokoroTTSService):
         tts.get_synthesis_speed = store.get_voice_speed
-    llm = make_llm_service()
+    chat_route: LLMRoute | None = None
+    route_unavailable = False
+    try:
+        chat_route = await resolve_chat_route(policy_account_id)
+        await asyncio.to_thread(
+            require_credential, "llm", chat_route.credential_ref if chat_route else default_credential_ref("llm"),
+            chat_route.credential_generation if chat_route else "",
+        )
+        if chat_route is not None and (
+            chat_route.provider_tag
+            or (chat_route.provider == "ollama" and not _uses_server_ollama_streaming(chat_route))
+        ):
+            llm = _UnavailableVoiceLLM()
+        else:
+            llm_args = () if chat_route is None else (chat_route,)
+            llm_kwargs = (
+                {"account_id": policy_account_id}
+                if chat_route is not None or any(
+                    policy.resolve_llm is not None
+                    or policy.is_route_current is not None
+                    or policy.is_credential_available is not None
+                    for policy in extensions.worker_policies()
+                )
+                else {}
+            )
+            llm = make_llm_service(*llm_args, **llm_kwargs)
+    except InferenceRouteUnavailable:
+        route_unavailable = True
+        llm = _UnavailableVoiceLLM()
+
+    async def _voice_provider_denied(error: InferenceRouteUnavailable | ProviderQuotaOrAuthError) -> str:
+        if isinstance(error, ProviderQuotaOrAuthError):
+            await asyncio.to_thread(
+                report_provider_status, "llm",
+                chat_route.credential_ref if chat_route else default_credential_ref("llm"),
+                chat_route.credential_generation if chat_route else "", error,
+            )
+        return unavailable_reply(reply_language.language)
 
     # Continuity: current conversation stays verbatim; past context
     # is bounded, semantic, role-separated, and refreshed on every turn. A resumed
@@ -17357,6 +17671,7 @@ async def run_bot(
     held_vad_gate = _HeldTurnVADGate()
     assistant_voice_archiver = AssistantVoiceArchiver(
         persist=record_assistant_audio,
+        settle_text=_settle_text_synthesis,
         answer_completed=note_answer_finished,
         # During an owner-left detach wait (AC-8) the buffered answer must
         # survive a resend/replay superseding it — flush it rather than
@@ -17502,55 +17817,84 @@ async def run_bot(
         return hashlib.blake2s(repr(key).encode(), digest_size=16).hexdigest()
 
     async def _guarded_provider(frame: LLMContextFrame) -> _GuardedVoiceReply | None:
-        if not extensions.worker_policies():
+        if not extensions.worker_policies() and not route_unavailable:
             return None
         try:
             dispatch = await _resolve_voice_reply_dispatch(frame)
         except Exception:
             async def denied(_deadline: float) -> tuple[QualifiedReply, str | None]:
                 return fallback()
+
             def fallback() -> tuple[QualifiedReply, str | None]:
                 return QualifiedReply(reply_fallback(reply_language.language)), None
+
             return _GuardedVoiceReply(denied, fallback)
+
+        def messages(effective: ReplyDispatch | None) -> list[Message]:
+            prompt = (
+                build_system_prompt(
+                    persona, style=effective.context.style, style_user_set=effective.context.style_user_set,
+                    crisis_country=effective.context.country, override=effective.override,
+                ) if effective else None
+            )
+            history = [
+                {"role": message["role"], "content": content}
+                for message in frame.context.get_messages()
+                if isinstance(message, dict) and isinstance(content := message.get("content"), str)
+            ]
+            return [{"role": "system", "content": prompt}, *history[1:]] if prompt is not None else history
+
         if dispatch is None:
-            return None
+            try:
+                resolved = await resolve_chat_route(policy_account_id)
+                streaming = (
+                    not route_unavailable and resolved == chat_route
+                    and (
+                        resolved is None
+                        or (
+                            not resolved.provider_tag
+                            and (resolved.provider != "ollama" or _uses_server_ollama_streaming(resolved))
+                        )
+                    )
+                )
+            except InferenceRouteUnavailable:
+                streaming = False
+            if streaming:
+                return None
+
+            def unavailable() -> tuple[QualifiedReply, None]:
+                return QualifiedReply(unavailable_reply(reply_language.language)), None
+
+            async def request(deadline: float) -> tuple[QualifiedReply, None]:
+                try:
+                    route = await resolve_chat_route(policy_account_id)
+                    with llm_request_scope(policy_account_id, "chat", deadline):
+                        reply = await complete_policy_reply(lambda: messages(None), route)
+                    return QualifiedReply(reply), None
+                except (InferenceRouteUnavailable, ProviderQuotaOrAuthError):
+                    return unavailable()
+
+            return _GuardedVoiceReply(request, unavailable)
 
         current = dispatch
 
         def policy_fallback() -> tuple[QualifiedReply, str | None]:
             return (
-                QualifiedReply(
-                    reply_fallback(reply_language.language, current), current.override.safety_action,
-                ),
+                QualifiedReply(reply_fallback(reply_language.language, current), current.override.safety_action),
                 _voice_dispatch_key(current),
             )
-
-        async def generate(effective: ReplyDispatch) -> str:
-            nonlocal current
-            current = effective
-
-            def messages() -> list[Message]:
-                prompt = build_system_prompt(
-                    persona, style=effective.context.style,
-                    style_user_set=effective.context.style_user_set,
-                    crisis_country=effective.context.country, override=effective.override,
-                )
-                return [
-                    {"role": "system", "content": prompt},
-                    *[
-                        {"role": message["role"], "content": content}
-                        for message in frame.context.get_messages()[1:]
-                        if isinstance(message, dict)
-                        and isinstance(content := message.get("content"), str)
-                    ],
-                ]
-
-            return await complete_policy_reply(messages)
 
         async def refresh() -> ReplyDispatch | None:
             return await _resolve_voice_reply_dispatch(frame)
 
         async def guarded(deadline: float) -> tuple[QualifiedReply, str | None]:
+            async def generate(effective: ReplyDispatch) -> str:
+                nonlocal current
+                current = effective
+                route = await resolve_chat_route(policy_account_id)
+                with llm_request_scope(policy_account_id, "chat", deadline):
+                    return await complete_policy_reply(lambda: messages(effective), route)
+
             reply = await qualified_reply_outcome(dispatch, generate, refresh, deadline=deadline)
             return reply, _voice_dispatch_key(current)
 
@@ -17598,7 +17942,7 @@ async def run_bot(
             # `BotStoppedSpeakingFrame` (which the output emits) reaches it to
             # flush — attaching the reply's audio to the turn text recorded above.
             assistant_voice_archiver,
-            TTFAMonitor(clock=turn_clock),
+            TTFAMonitor(clock=turn_clock, provider=chat_route.provider if chat_route else None),
             presence_relay,
             TurnStateRelay(webrtc_connection.pc_id, clock=turn_clock),
             acceptance_relay,
@@ -17763,7 +18107,11 @@ async def run_bot(
         ),
         cancel_timeout_secs=_PIPELINE_CANCEL_TIMEOUT_S,
         **build_task_telemetry(
-            llm, session_id=session_id, pc_id=webrtc_connection.pc_id
+            llm, session_id=session_id, pc_id=webrtc_connection.pc_id,
+            provider=chat_route.provider if chat_route else None,
+            model=(chat_route.model_revision or chat_route.model) if chat_route else None,
+            route_id=chat_route.route_id if chat_route else "",
+            on_provider_denied=_voice_provider_denied,
         ),
     )
 

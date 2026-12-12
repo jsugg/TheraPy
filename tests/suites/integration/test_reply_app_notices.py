@@ -61,7 +61,7 @@ def test_app_notice_is_stored_shown_and_spoken_once(
 
         monkeypatch.setattr(pipeline.asyncio, "sleep", hold_intake_timer)
     elif notice == "empty_model":
-        expected = "I'm still here — I lost my words for a moment. Could you say that again?"
+        expected = "I'm still here. I lost my words for a moment. Could you say that again?"
     else:
         expected = "I can reply only in English, Spanish, or Portuguese."
 

@@ -15,10 +15,10 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-import httpx
 import pytest
 
 from tests.utils.type_contracts import FreePort, MetricCall, metric_recorder
+from therapy.dialogue.policy_completion import ProviderRequestFailed
 from therapy.memory.summarizer import complete
 from therapy.observability.capture import (
     CaptureService,
@@ -283,7 +283,7 @@ def test_capture_requires_running_loop_setup(
     ("behavior", "expected_status", "expected_type"),
     [("rate_limit", 429, "http_error"), ("error_body", 500, "http_error")],
 )
-def test_provider_error_body_is_captured_exactly(
+def test_upstream_error_body_is_excluded_from_capture(
     provider: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -299,7 +299,7 @@ def test_provider_error_body_is_captured_exactly(
     async def scenario() -> None:
         runtime = await start_capture(config, build_version="test")
         try:
-            with pytest.raises(httpx.HTTPStatusError):
+            with pytest.raises(RuntimeError) as failure:
                 await complete(
                     "sys",
                     "user",
@@ -322,8 +322,8 @@ def test_provider_error_body_is_captured_exactly(
             assert terminal["kind"] == "error"
             assert terminal["error"]["http_status"] == expected_status
             assert terminal["error"]["provider_type"] == expected_type
-            # the exact body is preserved, not paraphrased
-            assert "error" in json.loads(terminal["error"]["provider_error_body"])
+            assert terminal["error"].get("provider_error_body") is None
+            assert failure.value.__context__ is None
         finally:
             await runtime.close()
 
@@ -380,7 +380,8 @@ def test_anthropic_rate_limit_retry_is_captured_before_success(
             retry = json.loads(events[0]["payload_json"])
             assert retry["retry_attempt"] == 0
             assert retry["http_status"] == 429
-            assert "private-rate-limit-canary" in retry["provider_error_body"]
+            assert "private-rate-limit-canary" not in json.dumps(retry)
+            assert retry.get("provider_error_body") is None
         finally:
             await runtime.close()
 
@@ -419,7 +420,7 @@ def test_transport_failure_is_terminal_error(
     async def scenario() -> None:
         runtime = await start_capture(config, build_version="test")
         try:
-            with pytest.raises(httpx.HTTPError):
+            with pytest.raises(ProviderRequestFailed) as failure:
                 await complete(
                     "sys",
                     "user",
@@ -428,6 +429,7 @@ def test_transport_failure_is_terminal_error(
                     model="fake-model",
                     operation=InteractionOperation.RECAP,
                 )
+            assert failure.value.__context__ is None
             assert runtime.writer is not None
             await runtime.writer.flush()
             store = runtime.store
@@ -667,3 +669,36 @@ def test_runtime_mode_without_journal_is_visible_gap_not_crash(
         assert result == COMPLETION_TEXT
     finally:
         set_capture_service(None)
+
+
+@pytest.mark.parametrize("adapter", ["ollama", "anthropic"])
+def test_journal_failure_does_not_chain_the_upstream_response(
+    adapter: str, provider: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.observability.capture import AttemptHandle
+
+    class JournalUnavailable(RuntimeError):
+        pass
+
+    async def broken_journal(_handle: AttemptHandle, *_args: object, **_kwargs: object) -> None:
+        raise JournalUnavailable("Journal unavailable")
+
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("THERAPY_INTERACTION_JOURNAL", raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture-key")
+    monkeypatch.setattr(AttemptHandle, "fail", broken_journal)
+    _FakeProvider.behavior = "error_body"
+
+    async def scenario() -> None:
+        runtime = await start_capture(ObservabilityConfig.from_env(), build_version="test")
+        try:
+            with pytest.raises(JournalUnavailable) as failure:
+                await complete(
+                    "Summarize.", "Synthetic conversation.", provider=adapter, model="fixture",
+                    base_url=provider.removesuffix("/v1") if adapter == "anthropic" else provider,
+                )
+            assert failure.value.__context__ is None
+        finally:
+            await runtime.close()
+
+    _run(scenario())

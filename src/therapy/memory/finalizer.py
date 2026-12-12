@@ -20,7 +20,7 @@ from therapy.memory.summarizer import entitle, make_summarizer
 from therapy.observability import clock
 from therapy.observability.logging import emit_event
 from therapy.observability.model import WorkloadClass
-from therapy.observability.telemetry import run_in_thread
+from therapy.observability.telemetry import broad_span, run_in_thread
 from therapy.voice import floor, live
 
 logger = logging.getLogger(__name__)
@@ -308,29 +308,33 @@ async def generate_session_artifacts(
     # server that answers one request at a time. They wait for the owner, and
     # give way to them mid-sentence — see `_once_nobody_is_waiting`.
     try:
-        summary_value = (
-            await _once_nobody_is_waiting(lambda: summarize(turns))
-        ).strip() or None
+        with broad_span("voice.finalize", component="voice", operation="summary"):
+            summary_value = (
+                await _once_nobody_is_waiting(lambda: summarize(turns))
+            ).strip() or None
         artifact_outcome("summary", "success")
     except Exception as exc:
         artifact_failed("summary", exc)
     try:
-        distilled = await _once_nobody_is_waiting(
-            lambda: distill(model, turns, session_id)
-        )
+        with broad_span("voice.finalize", component="voice", operation="distill"):
+            distilled = await _once_nobody_is_waiting(
+                lambda: distill(model, turns, session_id)
+            )
         artifact_outcome("distill", "success")
     except SessionLeaseRevokedError:
         artifact_outcome("distill", "lease_revoked")
     except Exception as exc:
         artifact_failed("distill", exc)
     try:
-        recap_result = await _once_nobody_is_waiting(lambda: recap(turns))
+        with broad_span("voice.finalize", component="voice", operation="recap"):
+            recap_result = await _once_nobody_is_waiting(lambda: recap(turns))
         recap_value = recap_result.strip() or None if recap_result else None
         artifact_outcome("recap", "success")
     except Exception as exc:
         artifact_failed("recap", exc)
     try:
-        title_result = await _once_nobody_is_waiting(lambda: title(turns))
+        with broad_span("voice.finalize", component="voice", operation="title"):
+            title_result = await _once_nobody_is_waiting(lambda: title(turns))
         title_value = title_result.strip() or None if title_result else None
         artifact_outcome("title", "success")
     except Exception as exc:
@@ -405,6 +409,7 @@ async def _finalize_under_one_lease(
     test_mode: bool,
     is_hosted: Callable[[str], bool],
     granted_lease: int | None = None,
+    account_id: str | None = None,
 ) -> bool:
     """Generate all artifacts and close the session; whether its lease refused that.
 
@@ -506,7 +511,7 @@ async def _finalize_under_one_lease(
         else:
             from therapy.dialogue.dispatch import background_reply_source
 
-            with background_reply_source(store.data_dir, session_id):
+            with background_reply_source(store.data_dir, session_id, account_id=account_id):
                 artifacts = await generate_session_artifacts(
                     turns, user_model, session_id, distill=_distillation_under(lease_g)
                 )
@@ -614,6 +619,7 @@ def finalize_on_mains_word(
     stores: FinalizerStores,
     test_mode: bool,
     done: Callable[[str], None],
+    account_id: str | None = None,
 ) -> None:
     """Run the one pass main granted, under the lease it read; a worker's `finalize_start`.
 
@@ -648,6 +654,7 @@ def finalize_on_mains_word(
                     test_mode=test_mode,
                     is_hosted=_held_by_nobody,
                     granted_lease=lease_g,
+                    account_id=account_id,
                 )
             )
 

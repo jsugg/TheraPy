@@ -25,6 +25,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, S
 from contextvars import ContextVar
 from typing import Any, Protocol, TypedDict, cast
 
+import httpx
 from openai import AsyncStream
 from openai.types.chat import ChatCompletionChunk
 from pipecat.frames.frames import (
@@ -55,6 +56,8 @@ from pipecat.processors.aggregators.llm_context import LLMContext, LLMContextMes
 from pipecat.processors.frame_processor import FrameDirection
 
 from therapy import llm_defaults
+from therapy.dialogue.llm_transport import denial_from_response
+from therapy.extensions import InferenceRouteUnavailable, ProviderQuotaOrAuthError
 from therapy.observability import clock
 from therapy.observability.capture import AttemptHandle, capture_service
 from therapy.observability.interactions import (
@@ -280,10 +283,12 @@ class InteractionCaptureObserver(BaseObserver):
         session_id: str | None,
         provider: str,
         requested_model: str,
+        route_id: str = "",
         language: str = "unknown",
         pc_id: str | None = None,
     ) -> None:
         _initialize_observer(self)
+        self._route_id = route_id
         self._llm = llm_service
         self._session_id = session_id
         self._pc_id = pc_id
@@ -398,6 +403,7 @@ class InteractionCaptureObserver(BaseObserver):
             requested_model=self._requested_model,
             request=request,
             provider_request={
+                **({"route_id": self._route_id} if self._route_id else {}),
                 "model": self._requested_model,
                 "messages": provider_messages,  # exact context as supplied
                 "stream": True,
@@ -468,8 +474,9 @@ class MetricsFrameAdapter(BaseObserver):
         ("llm", "llm"),
     )
 
-    def __init__(self) -> None:
+    def __init__(self, provider: str | None = None) -> None:
         _initialize_observer(self)
+        self._provider = normalize_enum(provider, Provider, Provider.UNKNOWN).value if provider else _env_provider()
         self._tts_audio_seconds = 0.0
         self._tts_processing_seconds = 0.0
         self._tts_started_at: float | None = None
@@ -556,7 +563,7 @@ class MetricsFrameAdapter(BaseObserver):
                             "therapy_llm_time_to_first_token_seconds",
                             item.value,
                             {
-                                "provider": _env_provider(),
+                                "provider": self._provider,
                                 "operation": "reply",
                                 "outcome": "success",
                             },
@@ -581,12 +588,12 @@ class MetricsFrameAdapter(BaseObserver):
                     record_metric(
                         "therapy_llm_input_tokens_total",
                         getattr(usage, "prompt_tokens", 0) or 0,
-                        {"provider": _env_provider(), "operation": "reply"},
+                        {"provider": self._provider, "operation": "reply"},
                     )
                     record_metric(
                         "therapy_llm_output_tokens_total",
                         getattr(usage, "completion_tokens", 0) or 0,
-                        {"provider": _env_provider(), "operation": "reply"},
+                        {"provider": self._provider, "operation": "reply"},
                     )
                 elif isinstance(item, TTSUsageMetricsData):
                     record_metric(
@@ -649,17 +656,82 @@ class _PrivateProviderLogFilter(logging.Filter):
 _PRIVATE_PROVIDER_LOGS = _PrivateProviderLogFilter()
 
 
+type ProviderDenied = InferenceRouteUnavailable | ProviderQuotaOrAuthError
+
+
+def _provider_denial(error: ErrorFrame) -> ProviderDenied | None:
+    exc = error.exception
+    if isinstance(exc, (InferenceRouteUnavailable, ProviderQuotaOrAuthError)):
+        return exc
+    if exc is not None and isinstance(exc.__cause__, InferenceRouteUnavailable):
+        return exc.__cause__
+    response = getattr(exc, "response", None)
+    if isinstance(response, httpx.Response):
+        return denial_from_response(response)
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        match = re.search(r"(?:HTTP |Error code: )(401|402|403|429)\b", error.error)
+        status = int(match.group(1)) if match else None
+    if status == 401 or status == 402 or status == 403 or status == 429:
+        return ProviderQuotaOrAuthError(status)
+    return None
+
+
+def _sanitize_provider_errors(
+    service: object,
+    on_provider_denied: Callable[[ProviderDenied], Awaitable[str]] | None,
+) -> None:
+    emit = getattr(service, "push_error_frame", None)
+    push = getattr(service, "push_frame", None)
+    if not callable(emit) or not callable(push):
+        return
+    emit_error = cast(Callable[[ErrorFrame], Awaitable[None]], emit)
+    push_frame = cast(Callable[[Frame], Awaitable[None]], push)
+    handled: ContextVar[bool] = ContextVar("provider_denial_handled", default=False)
+    process = getattr(service, "process_frame", None)
+
+    async def error_frame(error: ErrorFrame) -> None:
+        denial = _provider_denial(error)
+        status = getattr(error.exception, "status_code", None)
+        error.error = (
+            f"LLM provider returned HTTP {status}"
+            if type(status) is int and 400 <= status <= 599
+            else "LLM provider request failed"
+        )
+        error.exception = None
+        if denial is not None and on_provider_denied is not None:
+            if not handled.get():
+                handled.set(True)
+                text = await on_provider_denied(denial)
+                await push_frame(LLMFullResponseStartFrame())
+                await push_frame(LLMTextFrame(text))
+            return
+        await emit_error(error)
+
+    target = cast(Any, service)
+    target.push_error_frame = error_frame
+    if callable(process):
+        handle = cast(Callable[[Frame, FrameDirection], Awaitable[None]], process)
+
+        async def process_frame(frame: Frame, direction: FrameDirection) -> None:
+            token = handled.set(False)
+            try:
+                await handle(frame, direction)
+            finally:
+                handled.reset(token)
+
+        target.process_frame = process_frame
+
+
 def _exclude_request_notes_from_provider_telemetry(llm_service: object) -> None:
     process = getattr(llm_service, "_process_context", None)
     untraced = getattr(process, "__wrapped__", None)
-    push_error_frame = getattr(llm_service, "push_error_frame", None)
     process_frame = getattr(llm_service, "process_frame", None)
-    if not all(map(callable, (process, untraced, push_error_frame, process_frame))):
+    if not all(map(callable, (process, untraced, process_frame))):
         return
 
     traced_call = cast(Callable[..., Awaitable[object]], process)
     raw_call = cast(Callable[..., Awaitable[object]], untraced)
-    emit_error = cast(Callable[[ErrorFrame], Awaitable[None]], push_error_frame)
     handle_frame = cast(Callable[[Frame, FrameDirection], Awaitable[None]], process_frame)
     for name in ("anthropic._base_client", "openai._base_client", "anthropic._streaming", "openai._streaming"):
         logging.getLogger(name).addFilter(_PRIVATE_PROVIDER_LOGS)
@@ -691,21 +763,9 @@ def _exclude_request_notes_from_provider_telemetry(llm_service: object) -> None:
         finally:
             _PRIVATE_PROVIDER_REQUEST.reset(token)
 
-    async def error_frame(error: ErrorFrame) -> None:
-        if _PRIVATE_PROVIDER_REQUEST.get():
-            status = getattr(error.exception, "status_code", None)
-            error.error = (
-                f"LLM provider returned HTTP {status}"
-                if type(status) is int and 400 <= status <= 599
-                else "LLM provider request failed"
-            )
-            error.exception = None
-        await emit_error(error)
-
     service = cast(Any, llm_service)
     service._process_context = request
     service.process_frame = handle
-    service.push_error_frame = error_frame
 
     adapter_factory = getattr(llm_service, "get_llm_adapter", None)
     if callable(adapter_factory):
@@ -726,6 +786,10 @@ def build_task_telemetry(
     *,
     session_id: str | None,
     pc_id: str,
+    provider: str | None = None,
+    model: str | None = None,
+    route_id: str = "",
+    on_provider_denied: Callable[[ProviderDenied], Awaitable[str]] | None = None,
 ) -> TaskTelemetry:
     """`PipelineWorker` telemetry kwargs (pinned 1.5.0 parameter surface).
 
@@ -741,25 +805,25 @@ def build_task_telemetry(
 
     from therapy.observability.telemetry import state
 
+    provider = provider or os.environ.get("THERAPY_LLM", "anthropic")
     observer = InteractionCaptureObserver(
         llm_service,
         session_id=session_id,
         pc_id=pc_id,
-        provider=os.environ.get("THERAPY_LLM", "anthropic"),
-        requested_model=os.environ.get("THERAPY_LLM_MODEL")
+        provider=provider,
+        route_id=route_id,
+        requested_model=model or os.environ.get("THERAPY_LLM_MODEL")
         or {
             "anthropic": llm_defaults.ANTHROPIC_MODEL,
             "openrouter": llm_defaults.OPENROUTER_MODEL,
-        }.get(
-            os.environ.get("THERAPY_LLM", "anthropic"),
-            llm_defaults.OLLAMA_MODEL,
-        ),
+        }.get(provider, llm_defaults.OLLAMA_MODEL),
     )
     _exclude_request_notes_from_provider_telemetry(llm_service)
+    _sanitize_provider_errors(llm_service, on_provider_denied)
     tracing = state().enabled
     return {
         "enable_tracing": tracing,
         "enable_turn_tracking": tracing,
         "conversation_id": f"tele-{uuid.uuid4().hex}",
-        "observers": [observer, MetricsFrameAdapter()],
+        "observers": [observer, MetricsFrameAdapter(provider)],
     }

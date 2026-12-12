@@ -106,6 +106,99 @@ class ReplyPolicyOverride:
     safety_action: bool = False
 
 
+type InferencePurpose = Literal["chat", "background"]
+type SpeechSlot = Literal["tts", "live_stt", "batch_stt"]
+type RetentionPolicy = Literal["local_only", "zero_retention", "zero_retention_cache_approved", "standard"]
+type RouteSlot = Literal["chat", "background", "tts", "live_stt", "batch_stt"]
+type CredentialSlot = Literal["llm", "tts", "stt"]
+type ProviderDenialStatus = Literal[401, 402, 403, 429]
+
+
+type UnavailableReason = Literal[
+    "profile_missing", "profile_unhealthy", "credential_unavailable",
+    "route_revoked", "not_admitted", "multiple_routes", "resolver_error",
+]
+
+
+class InferenceRouteUnavailable(RuntimeError):
+    def __init__(self, reason: UnavailableReason, *, allow_local_fallback: bool = True) -> None:
+        self.reason: UnavailableReason = reason
+        self.allow_local_fallback = allow_local_fallback
+        super().__init__(reason)
+
+
+class ProviderQuotaOrAuthError(RuntimeError):
+    def __init__(self, status: ProviderDenialStatus, *, retry_after_s: float | None = None) -> None:
+        self.status: ProviderDenialStatus = status
+        self.retry_after_s = retry_after_s
+        super().__init__(f"provider_http_{status}")
+
+
+@dataclass(frozen=True, slots=True)
+class LLMRoute:
+    provider: Literal["anthropic", "openrouter", "openai_compatible", "ollama"]
+    model: str
+    api_key: str | None = field(default=None, repr=False)
+    credential_ref: str | None = None
+    credential_generation: str = ""
+    base_url: str | None = None
+    model_revision: str | None = None
+    retention_policy: RetentionPolicy | None = None
+    provider_tag: str | None = None
+    provider_name: str | None = None
+    allow_opaque_failover: bool = True
+    thinking_mode: Literal["default", "off", "adaptive"] = "default"
+    max_tokens: int | None = None
+    route_id: str = ""
+    route_revision: str = ""
+    route_stamp: str = ""
+    fallback_base_url: str | None = field(default=None, kw_only=True)
+    validated_server_model: str | None = field(default=None, kw_only=True)
+    validated_server_origins: tuple[str, ...] | None = field(default=None, kw_only=True)
+
+
+@dataclass(frozen=True, slots=True)
+class TTSRoute:
+    provider: Literal["kokoro", "elevenlabs"]
+    api_key: str | None = field(default=None, repr=False)
+    credential_ref: str | None = None
+    credential_generation: str = ""
+    model: str | None = None
+    voices: Mapping[str, str] | None = None
+    retention_policy: RetentionPolicy | None = None
+    zero_retention_params: Mapping[str, str | bool] | None = None
+    allow_local_fallback: bool = True
+    route_id: str = ""
+    route_revision: str = ""
+    route_stamp: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class STTRoute:
+    provider: Literal["local", "elevenlabs"]
+    api_key: str | None = field(default=None, repr=False)
+    credential_ref: str | None = None
+    credential_generation: str = ""
+    model: str | None = None
+    retention_policy: RetentionPolicy | None = None
+    zero_retention_params: Mapping[str, str | bool] | None = None
+    allow_local_fallback: bool = True
+    route_id: str = ""
+    route_revision: str = ""
+    route_stamp: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SpeechProviderIdentity:
+    slot: SpeechSlot
+    endpoint: str | None
+    model: str | None
+    retention_policy: RetentionPolicy | None
+    credential_ref: str | None
+    credential_generation: str = ""
+    zero_retention_enforced: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderIdentity:
     endpoint: str
@@ -114,6 +207,9 @@ class ProviderIdentity:
     pinned_backend: str | None = None
     gateway_pinned: bool = False
     pinned_provider_name: str | None = None
+    credential_ref: str | None = None
+    credential_generation: str = ""
+    credential_matches: Callable[[bytes], bool] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +250,15 @@ class WorkerPolicy:
     on_user_turn_committed: Callable[[UserTurnCommit], None] | None = None
     on_capture_onset: Callable[[CaptureOnset], None] | None = None
     on_assistant_turn_committed: Callable[[AssistantTurnCommit], None] | None = field(default=None, kw_only=True)
+    resolve_llm: Callable[[str, InferencePurpose], LLMRoute | None] | None = field(default=None, kw_only=True)
+    resolve_tts: Callable[[str], TTSRoute | None] | None = field(default=None, kw_only=True)
+    resolve_stt: Callable[[str], STTRoute | None] | None = field(default=None, kw_only=True)
+    admit_speech_provider: Callable[[str, SpeechProviderIdentity], bool] | None = field(default=None, kw_only=True)
+    is_route_current: Callable[[str, RouteSlot, str], bool] | None = field(default=None, kw_only=True)
+    is_credential_available: Callable[[CredentialSlot, str, str], bool] | None = field(default=None, kw_only=True)
+    report_provider_status: Callable[[CredentialSlot, str, str, int, float | None], None] | None = field(
+        default=None, kw_only=True,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,6 +313,7 @@ class UserTurnCommit:
     session_id: str
     turn_id: int
     stt_quality: TranscriptQuality = "unknown"
+    recognizer: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

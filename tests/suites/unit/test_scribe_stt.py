@@ -178,7 +178,7 @@ def test_a_silent_clip_never_opens_a_connection() -> None:
         ({"mode": "refuse", "status": 503}, "HTTP 503", 503),
         ({"mode": "close"}, "ws_closed", None),
         ({"mode": "hang"}, "timeout", None),
-        ({"mode": "error", "error": "quota_exceeded"}, "quota_exceeded", None),
+        ({"mode": "error", "error": "quota_exceeded"}, "quota_exceeded", 402),
     ],
     ids=["401", "403", "429", "503", "ws_close", "timeout", "error_message"],
 )
@@ -755,3 +755,134 @@ def test_live_scribe_attaches_only_with_scribe_and_the_service(monkeypatch: pyte
     monkeypatch.setenv("THERAPY_INFERENCE_SOCKET", "/tmp/x.sock")
     assert live_scribe.attach(hub) is not None
     assert len(hub.subscribed) == 1
+
+
+@pytest.mark.parametrize(("kind", "status"), [("auth_error", 401), ("quota_exceeded", 402), ("rate_limited", 429)])
+def test_scribe_in_band_error_carries_http_status(kind: str, status: int) -> None:
+    import json
+
+    with pytest.raises(scribe.ScribeError) as raised:
+        scribe._message(json.dumps({"message_type": kind, "message": KEY}))
+    assert raised.value.status == status
+    assert KEY not in str(raised.value)
+
+
+def test_recall_rejects_an_earlier_assignment_of_the_same_route() -> None:
+    kept = StreamedTurns()
+    pcm = SPEECH
+    original = "route-a:1:key-1:1"
+    reassigned = "route-a:1:key-1:3"
+    kept.remember_transcript(
+        TURN_KEY, sha256=hashlib.sha256(pcm).hexdigest(), samples=len(pcm) // 2,
+        first_loud=_first_loud(pcm), text="Old words", language="en", route_stamp=original,
+    )
+    assert kept.recall_transcript(TURN_KEY, pcm, route_stamp=reassigned) is None
+    assert kept.recall_transcript(
+        TURN_KEY, pcm, route_stamp=original, route_current=lambda _stamp: False,
+    ) is None
+
+
+def test_live_quota_failure_blocks_the_batch_request_for_that_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy import extensions
+    from therapy.extensions import STTRoute, WorkerPolicy
+
+    route = STTRoute(
+        "elevenlabs", api_key=KEY, credential_ref="routed",
+        credential_generation="2", route_stamp="stt:1:2:1",
+        allow_local_fallback=False,
+    )
+    reported: list[tuple[str, str, str, int, float | None]] = []
+
+    def report(slot: str, ref: str, generation: str, status: int, retry_after: float | None) -> None:
+        reported.append((slot, ref, generation, status, retry_after))
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        resolve_stt=lambda _account: route,
+        is_route_current=lambda _account, _slot, stamp: stamp == route.route_stamp,
+        is_credential_available=lambda _slot, ref, generation: not any(
+            old_ref == ref and old_generation == generation for _, old_ref, old_generation, _, _ in reported
+        ),
+        report_provider_status=report,
+    ),))
+
+    async def scenario() -> int:
+        async with scribe_server(mode="error", error="quota_exceeded") as server:
+            stt = _stt(server)
+            replay = _Service()
+            await live_scribe.LiveScribe(
+                stt, replay.remember, account_id="account", route=route,
+            ).run(_Stream(SPEECH, pace_s=0.005))
+            def reopened(*_args: object) -> scribe.ScribeSTT:
+                return _stt(server)
+
+            monkeypatch.setattr(scribe, "for_route", reopened)
+            with pytest.raises(pipeline._TranscriptionUnavailable):
+                await pipeline._heard_by_scribe(SPEECH, None, 0.6, turn_id=None)
+            assert replay.remembered == []
+            return len(server.connections)
+
+    assert asyncio.run(scenario()) == 1
+    assert reported == [("stt", "routed", "2", 402, None)]
+
+
+def test_live_revocation_before_commit_keeps_no_transcript(monkeypatch: pytest.MonkeyPatch) -> None:
+    from therapy import extensions
+    from therapy.extensions import STTRoute, WorkerPolicy
+
+    stamp = "stt:1:2:1"
+    current = stamp
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        is_route_current=lambda _account, _slot, candidate: candidate == current,
+    ),))
+    replay = _Service()
+
+    async def revoke() -> None:
+        nonlocal current
+        current = "stt:1:2:2"
+
+    async def scenario() -> list[int]:
+        async with scribe_server() as server:
+            stream = _Stream(SPEECH)
+            stream.before_end = revoke
+            await live_scribe.LiveScribe(
+                _stt(server), replay.remember, account_id="account",
+                route=STTRoute("elevenlabs", route_stamp=stamp),
+            ).run(stream)
+            [connection] = server.connections
+            return connection.commits
+
+    assert asyncio.run(scenario()) == []
+    assert replay.remembered == []
+
+
+def test_scribe_cannot_send_after_a_pause_and_revocation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from therapy import extensions
+    from therapy.extensions import STTRoute, WorkerPolicy
+
+    route = STTRoute("elevenlabs", route_stamp="stt:1:2:1")
+    current = route.route_stamp
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        is_route_current=lambda _account, _slot, stamp: stamp == current,
+    ),))
+    send = scribe.ScribeSession.send
+
+    async def paused(session: scribe.ScribeSession, pcm: bytes, *, commit: bool = False) -> None:
+        nonlocal current
+        await asyncio.sleep(0.26)
+        current = "stt:1:2:2"
+        await send(session, pcm, commit=commit)
+
+    monkeypatch.setattr(scribe.ScribeSession, "send", paused)
+
+    async def scenario() -> bytes:
+        async with scribe_server() as server:
+            replay = _Service()
+            await live_scribe.LiveScribe(
+                _stt(server), replay.remember, account_id="account", route=route,
+            ).run(_Stream(SPEECH))
+            [connection] = server.connections
+            return connection.audio
+
+    assert asyncio.run(scenario()) == b""

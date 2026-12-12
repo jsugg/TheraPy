@@ -396,3 +396,48 @@ def test_breaker_state_survives_a_worker_event_loop(tmp_path: Path) -> None:
     asyncio.run(turn())
     asyncio.run(turn())
     assert posts == ["remote", "local", "local"]
+
+
+@pytest.mark.parametrize("status", [400, 401, 402, 403, 429])
+def test_remote_4xx_and_quota_denials_never_fall_back_to_local(status: int) -> None:
+    from openai import APIStatusError
+
+    posts: list[str] = []
+
+    async def remote(_request: httpx.Request) -> httpx.Response:
+        posts.append("remote")
+        headers = {"retry-after": "15"} if status == 429 else {}
+        return httpx.Response(status, headers=headers, text="synthetic private error body")
+
+    async def local(_request: httpx.Request) -> httpx.Response:
+        posts.append("local")
+        return httpx.Response(
+            200,
+            content=delta("Local reply.") + delta(finish="stop") + b"data: [DONE]\n\n",
+        )
+
+    async def run_once() -> None:
+        transport = RemoteOllamaTransport(
+            remote_url="http://remote/v1",
+            local_transport=httpx.MockTransport(local),
+            remote_transport=httpx.MockTransport(remote),
+        )
+        async with AsyncOpenAI(
+            api_key="ollama",
+            base_url="http://local/v1",
+            max_retries=0,
+            http_client=httpx.AsyncClient(transport=transport),
+        ) as client:
+            with pytest.raises(APIStatusError) as exc_info:
+                await client.chat.completions.create(
+                    model="therapy-smollm3-capped",
+                    messages=[{"role": "user", "content": "Hi"}],
+                    stream=True,
+                )
+            assert exc_info.value.status_code == status
+            assert "synthetic private error body" not in str(exc_info.value)
+            if status == 429:
+                assert exc_info.value.response.headers.get("retry-after") == "15"
+
+    asyncio.run(run_once())
+    assert posts == ["remote"]

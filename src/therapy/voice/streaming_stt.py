@@ -414,6 +414,28 @@ async def _watch(stream: TurnAudioStream) -> None:
     account_id = getattr(stream, "account_id", DEFAULT_ACCOUNT_ID)
     if isinstance(session_id, str) and isinstance(account_id, str):
         own_session(session_id, account_id=account_id)
+    from therapy import extensions
+    from therapy.extensions import InferenceRouteUnavailable
+    from therapy.inference_routing import resolve_stt, voice_account_id
+    from therapy.speech import scribe
+
+    route = None
+    allow_local = True
+    try:
+        owner = await asyncio.to_thread(voice_account_id, account_id)
+        if any(policy.resolve_stt is not None for policy in extensions.worker_policies()):
+            route = await asyncio.to_thread(resolve_stt, owner)
+        if route is None or route.provider == "elevenlabs":
+            if route is not None:
+                allow_local = route.allow_local_fallback
+            stt = scribe.for_route(route)
+            if stt is not None and stt.available:
+                await asyncio.to_thread(scribe.admit_route, owner, "live_stt", route, stt)
+                return
+    except InferenceRouteUnavailable as error:
+        allow_local = allow_local and error.allow_local_fallback
+    if not allow_local:
+        return
     client = inference_client()
 
     async def decode_piece(pcm: bytes, language: str | None, span: tuple[int, int]) -> DecodedUtterance:

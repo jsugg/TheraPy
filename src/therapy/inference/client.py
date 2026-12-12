@@ -519,17 +519,17 @@ class InferenceClient:
 
     async def remember_transcript(
         self, turn_id: str, *, sha256: str, samples: int, first_loud: int, text: str, language: str | None,
-        quality: TranscriptQuality = "unknown",
+        quality: TranscriptQuality = "unknown", route_stamp: str | None = None,
     ) -> None:
         """Keep a live turn's Scribe transcript for the caller's conversation (`live_scribe`)."""
         await self._send({
             "type": "remember_transcript", **owner_fields(), "turn_id": turn_id,
             "sha256": sha256, "samples": samples, "first_loud": first_loud, "text": text, "language": language,
-            "quality": quality,
+            "quality": quality, **({"route_stamp": route_stamp} if route_stamp is not None else {}),
         })
 
     async def recall_transcript(
-        self, audio_int16: bytes, *, turn_id: str,
+        self, audio_int16: bytes, *, turn_id: str, route_stamp: str | None = None,
     ) -> tuple[str, str | None, TranscriptQuality] | None:
         """The Scribe transcript kept for this turn if `audio_int16` is the audio it was made of."""
         request_id = uuid.uuid4().hex
@@ -538,7 +538,10 @@ class InferenceClient:
         try:
             async with asyncio.timeout(self._deadline_s):
                 await self._send(
-                    {"type": "recall_transcript", "id": request_id, **owner_fields(), "turn_id": turn_id},
+                    {
+                        "type": "recall_transcript", "id": request_id, **owner_fields(), "turn_id": turn_id,
+                        **({"route_stamp": route_stamp} if route_stamp is not None else {}),
+                    },
                     audio_int16,
                 )
                 frame = await future
@@ -665,6 +668,7 @@ class InferenceClient:
                 cast(int | float, frame.header["no_speech_threshold"])
             ),
             quality=cast(TranscriptQuality, frame.header.get("quality", "unknown")),
+            recognizer=cast(str | None, frame.header.get("recognizer")),
         )
 
     def synthesize(

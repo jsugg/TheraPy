@@ -9,6 +9,7 @@
   let retryTimer;
   const visible = () => document.visibilityState === "visible"
     && !document.documentElement.classList.contains("therapy-covered");
+  const focusOpen = () => document.documentElement.classList.contains("focus-active");
 
   function onset(clockUs) {
     if (!epoch || !Number.isFinite(clockUs)) return undefined;
@@ -30,6 +31,7 @@
     if (!pending.has(key)) {
       pending.set(key, {
         inFlight: false,
+        kind,
         body: JSON.stringify({
           kind, session_id: sessionId, answer_turn_id: answerTurnId,
           client_session_epoch_id: epoch, event_mono_ms: performance.now(),
@@ -42,7 +44,7 @@
   }
 
   async function post(key, receipt) {
-    if (receipt.inFlight || !visible()) return;
+    if (receipt.inFlight || !visible() || (receipt.kind === "text_displayed" && focusOpen())) return;
     receipt.inFlight = true;
     try {
       const response = await fetch("/api/presentation-receipts", {
@@ -73,7 +75,8 @@
   }
 
   function textIsShown(node) {
-    if (document.querySelector("dialog[open]") || node.closest("[hidden],[inert]")) return false;
+    if (focusOpen()
+        || document.querySelector("dialog[open]") || node.closest("[hidden],[inert]")) return false;
     const copy = node.dataset.audioUrl ? node.querySelector("details.voice-transcript[open] > p") : node;
     const chat = node.closest("#chat");
     if (!copy || !chat || getComputedStyle(copy).visibility !== "visible") return false;
@@ -91,7 +94,9 @@
     const bounds = chat.getBoundingClientRect();
     return lines.length > 0 && lines.every((line) =>
       line.top >= Math.max(0, bounds.top) && line.bottom <= Math.min(innerHeight, bounds.bottom)
-      && line.left >= Math.max(0, bounds.left) && line.right <= Math.min(innerWidth, bounds.right));
+      && line.left >= Math.max(0, bounds.left) && line.right <= Math.min(innerWidth, bounds.right)
+      && [line.left + 1, (line.left + line.right) / 2, line.right - 1].every((x) =>
+        copy.contains(document.elementFromPoint(x, (line.top + line.bottom) / 2))));
   }
 
   function checkText(node) {
@@ -123,6 +128,9 @@
         for (const node of document.querySelectorAll("#chat .msg.assistant")) checkText(node);
       }
     };
+    new MutationObserver(checkAgain).observe(document.documentElement, {
+      attributes: true, attributeFilter: ["class"],
+    });
     document.addEventListener("visibilitychange", checkAgain);
     document.addEventListener("therapy:uncovered", checkAgain);
     document.addEventListener("close", checkAgain, true);

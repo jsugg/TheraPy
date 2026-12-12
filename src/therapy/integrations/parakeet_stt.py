@@ -60,6 +60,7 @@ def parakeet_decoder(
             implausible=0,
             rejected=False,
             no_speech_threshold=no_speech,
+            recognizer="parakeet",
         )
 
     return decode
