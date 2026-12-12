@@ -1646,3 +1646,21 @@ def test_server_ollama_route_preserves_remote_to_local_streaming_fallback(
     from therapy.inference_routing import resolve_llm
 
     assert resolve_llm("example", "chat") == independent
+
+    # Validated server metadata on a published route isolates it from rejected env edits,
+    # and voice empty-reply notices contain zero em dashes.
+    monkeypatch.setenv("THERAPY_LLM_MODEL", "changed-server-model")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11439/v1")
+    published_indep = LLMRoute(
+        "ollama", "independent-model", base_url="http://127.0.0.1:11439/v1",
+        retention_policy="local_only", allow_opaque_failover=False,
+        validated_server_model="published-model",
+        validated_server_origins=("http://host.docker.internal:11434/v1",),
+    )
+
+    def resolve_published_indep(_acct: str, _purpose: str) -> LLMRoute:
+        return published_indep
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(resolve_llm=resolve_published_indep),))
+    assert resolve_llm("example", "chat") == published_indep
+    assert all("\u2014" not in text for text in pipeline._EMPTY_REPLY_NOTES.values())  # pyright: ignore[reportPrivateUsage]

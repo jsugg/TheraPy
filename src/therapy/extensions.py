@@ -153,6 +153,8 @@ class LLMRoute:
     route_revision: str = ""
     route_stamp: str = ""
     fallback_base_url: str | None = field(default=None, kw_only=True)
+    validated_server_model: str | None = field(default=None, kw_only=True)
+    validated_server_origins: tuple[str, ...] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)

@@ -8173,9 +8173,9 @@ class TurnRelay(FrameProcessor):
 # hands the turn straight back: an apology for an empty response is still not an
 # answer, and asking again is the only thing here that moves the conversation.
 _EMPTY_REPLY_NOTES = {
-    "en": "I'm still here — I lost my words for a moment. Could you say that again?",
-    "es": "Sigo aquí — me quedé sin palabras un momento. ¿Me lo dices otra vez?",
-    "pt": "Ainda estou aqui — fiquei sem palavras por um momento. Pode dizer de novo?",
+    "en": "I'm still here. I lost my words for a moment. Could you say that again?",
+    "es": "Sigo aquí. Me quedé sin palabras un momento. ¿Me lo dices otra vez?",
+    "pt": "Ainda estou aqui. Fiquei sem palavras por um momento. Pode dizer de novo?",
 }
 
 # Bounds provider generation and reply finalization at 90 s, leaving 30 s of

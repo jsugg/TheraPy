@@ -60,16 +60,24 @@ def resolve_llm(account_id: str, purpose: InferencePurpose) -> LLMRoute | None:
         for policy in extensions.worker_policies() if (hook := policy.resolve_llm) is not None
     )
     if route is not None and route.provider == "ollama":
-        default_model = os.environ.get("THERAPY_LLM_MODEL") or llm_defaults.OLLAMA_MODEL
-        local_base = os.environ.get("OLLAMA_BASE_URL") or llm_defaults.OLLAMA_BASE_URL
+        default_model = (
+            route.validated_server_model
+            if route.validated_server_model is not None
+            else (os.environ.get("THERAPY_LLM_MODEL") or llm_defaults.OLLAMA_MODEL)
+        )
         direct_base = llm_defaults.ollama_direct_base_url()
+        server_urls = (
+            route.validated_server_origins
+            if route.validated_server_origins is not None
+            else (os.environ.get("OLLAMA_BASE_URL") or llm_defaults.OLLAMA_BASE_URL, direct_base)
+        )
         effective_model = route.model_revision or route.model
         if route.model != default_model or effective_model != default_model:
             try:
                 target_origin = ollama_origin(route.base_url or direct_base)
             except ValueError:
                 raise InferenceRouteUnavailable("not_admitted") from None
-            if target_origin in safe_ollama_origins(local_base, direct_base):
+            if target_origin in safe_ollama_origins(*server_urls):
                 raise InferenceRouteUnavailable("not_admitted")
     return route
 
