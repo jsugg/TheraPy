@@ -152,7 +152,7 @@ async def _watch(stream: TurnAudioStream, default: scribe.ScribeSTT | None) -> N
     account_id = getattr(stream, "account_id", DEFAULT_ACCOUNT_ID)
     if isinstance(session_id, str) and isinstance(account_id, str):
         own_session(session_id, account_id=account_id)
-    if os.environ.get("THERAPY_TEST_MODE") == "1" and default is None:
+    if os.environ.get("THERAPY_TEST_MODE") == "1" and (default is None or default.uses_network):
         return
     try:
         owner = await asyncio.to_thread(voice_account_id, account_id)
@@ -183,6 +183,8 @@ class IngestHub(Protocol):
 def attach(hub: IngestHub, stt: scribe.ScribeSTT | None = None) -> Callable[[], None] | None:
     """Stream every live turn on `hub` to Scribe; None when Scribe or the service is off."""
     if not os.environ.get("THERAPY_INFERENCE_SOCKET"):
+        return None
+    if os.environ.get("THERAPY_TEST_MODE") == "1" and (stt is None or stt.uses_network):
         return None
     if stt is None and not any(policy.resolve_stt is not None for policy in extensions.worker_policies()):
         stt = scribe.configured()

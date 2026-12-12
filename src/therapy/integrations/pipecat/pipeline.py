@@ -13726,6 +13726,15 @@ class _UnavailableVoiceLLM(FrameProcessor):
             await self.push_frame(frame, direction)
 
 
+def _uses_server_ollama_streaming(route: LLMRoute | None) -> bool:
+    return (
+        route is not None
+        and route.provider == "ollama"
+        and route.allow_opaque_failover
+        and route.route_id.startswith("server-")
+    )
+
+
 def _route_for_provider(
     route: LLMRoute | None,
     account_id: str | None,
@@ -13856,7 +13865,7 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
         if route is not None and route.max_tokens is not None:
             settings.max_tokens = route.max_tokens
         return RoutedAnthropicLLMService(api_key=key, client=client, settings=settings)
-    if route is not None:
+    if route is not None and not _uses_server_ollama_streaming(route):
         return _streaming_route_service(route, account_id)
     if provider == "openrouter":
         from pipecat.services.openrouter.llm import OpenRouterLLMService
@@ -13884,13 +13893,13 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
         # what it warmed is what answers.
         base_url, local_model = ollama_endpoint()
         token = _streaming_before_request.set(
-            _route_for_provider(None, account_id, use_credential=False)
+            _route_for_provider(route, account_id, use_credential=False)
             if account_id is not None else None
         )
         try:
             return _local_reply_service()(
                 settings=OLLamaLLMService.Settings(
-                    model=local_model,
+                    model=(route.model_revision or route.model) if route is not None else local_model,
                     max_tokens=SPOKEN_REPLY_MAX_TOKENS,
                     # Greedy decoding answered three different Portuguese turns with
                     # the same sentence (phone test, 2026-12-07). Replayed against
@@ -16611,7 +16620,10 @@ async def run_bot(
             require_credential, "llm", chat_route.credential_ref if chat_route else default_credential_ref("llm"),
             chat_route.credential_generation if chat_route else "",
         )
-        if chat_route is not None and (chat_route.provider_tag or chat_route.provider == "ollama"):
+        if chat_route is not None and (
+            chat_route.provider_tag
+            or (chat_route.provider == "ollama" and not _uses_server_ollama_streaming(chat_route))
+        ):
             llm = _UnavailableVoiceLLM()
         else:
             llm_args = () if chat_route is None else (chat_route,)
@@ -17808,7 +17820,13 @@ async def run_bot(
                 resolved = await resolve_chat_route(policy_account_id)
                 streaming = (
                     not route_unavailable and resolved == chat_route
-                    and (resolved is None or (not resolved.provider_tag and resolved.provider != "ollama"))
+                    and (
+                        resolved is None
+                        or (
+                            not resolved.provider_tag
+                            and (resolved.provider != "ollama" or _uses_server_ollama_streaming(resolved))
+                        )
+                    )
                 )
             except InferenceRouteUnavailable:
                 streaming = False

@@ -1394,3 +1394,149 @@ def test_live_scribe_refuses_network_in_test_mode_and_healthy_inherited_skips_lo
     live_stream.session_id = "synthetic"  # type: ignore[attr-defined]
     asyncio.run(streaming_stt._watch(live_stream))  # pyright: ignore[reportPrivateUsage]
     assert len(decoder.calls) == 0
+
+
+def test_global_scribe_respects_test_mode_injected_stub_and_skips_local_cuts_without_extension(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import socket
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from tests.suites.unit.test_live_speech_is_read_while_it_is_spoken import (
+        PAUSED,
+        _Decoder,  # pyright: ignore[reportPrivateUsage]
+        _pcm,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.suites.unit.test_live_speech_is_read_while_it_is_spoken import (
+        _Stream as _StreamingStream,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.suites.unit.test_scribe_stt import SPEECH
+    from tests.suites.unit.test_scribe_stt import (
+        _Stream as _ScribeStream,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.extensions import STTRoute, WorkerPolicy
+    from therapy.inference import client
+    from therapy.speech import scribe
+    from therapy.voice import live_scribe, streaming_stt
+
+    monkeypatch.setenv("THERAPY_INFERENCE_SOCKET", str(tmp_path / "infer.sock"))
+    monkeypatch.setenv("THERAPY_STT", "elevenlabs")
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "synthetic")
+    for name in ("THERAPY_ELEVENLABS_STT_API_KEY_FILE", "THERAPY_ELEVENLABS_API_KEY_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(extensions, "_worker_policies", ())
+    monkeypatch.setattr(scribe, "_resolved", False)
+
+    # 1. attach(hub) in test mode with no extension never subscribes network Scribe.
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    callbacks: list[object] = []
+
+    def subscribe(cb: object) -> object:
+        callbacks.append(cb)
+        return lambda: None
+
+    hub = SimpleNamespace(subscribe=subscribe)
+    assert live_scribe.attach(hub) is None  # type: ignore[arg-type]
+    assert callbacks == []
+
+    # 2. Healthy global Scribe skips local pause-cut decodes even with no extension installed.
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+    monkeypatch.setenv("THERAPY_STREAMING_STT", "1")
+    monkeypatch.setattr(scribe, "_resolved", False)
+    decoder = _Decoder()
+
+    async def transcribe(
+        pcm: bytes, *, no_speech: float, language: str | None, **_kwargs: object,
+    ) -> object:
+        return decoder(pcm, no_speech, language)
+
+    monkeypatch.setattr(client, "inference_client", lambda: SimpleNamespace(transcribe=transcribe))
+    pcm = _pcm(PAUSED)
+    paused_stream = _StreamingStream(pcm, (0, len(pcm) // 2))
+    paused_stream.account_id = "example"  # type: ignore[attr-defined]
+    paused_stream.session_id = "r6"  # type: ignore[attr-defined]
+    asyncio.run(streaming_stt._watch(paused_stream))  # pyright: ignore[reportPrivateUsage]
+    assert len(decoder.calls) == 0
+
+    # 3. Explicit route in test mode preserves injected offline Scribe stub without DNS.
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    route = STTRoute("elevenlabs", api_key="fixture")
+
+    def resolve_explicit(_acct: str) -> STTRoute:
+        return route
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(resolve_stt=resolve_explicit),))
+    used: list[bool] = []
+
+    def fake_connect(*_args: object, **_kwargs: object) -> object:
+        used.append(True)
+        raise OSError("injected offline socket")
+
+    stub = scribe.ScribeSTT("fixture", connect=fake_connect)  # type: ignore[arg-type]
+    scribe_stream = _ScribeStream(SPEECH)
+    scribe_stream.account_id = "example"  # type: ignore[attr-defined]
+    scribe_stream.session_id = "r6"  # type: ignore[attr-defined]
+    with patch.object(socket, "getaddrinfo", side_effect=OSError("offline")) as dns:
+        asyncio.run(live_scribe._watch(scribe_stream, stub))  # pyright: ignore[reportPrivateUsage]
+    assert used == [True]
+    assert dns.call_count == 0
+
+
+def test_server_ollama_route_preserves_remote_to_local_streaming_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import Any, cast
+
+    from tests.suites.unit.test_remote_ollama import delta
+    from therapy.dialogue.remote_ollama import CIRCUIT_FILE_ENV
+    from therapy.extensions import LLMRoute, WorkerPolicy
+    from therapy.integrations.pipecat import pipeline
+
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+    monkeypatch.delenv(CIRCUIT_FILE_ENV, raising=False)
+    monkeypatch.setenv("THERAPY_LLM", "ollama")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://local.invalid:11434/v1")
+    monkeypatch.setenv("THERAPY_OLLAMA_REMOTE_BASE_URL", "http://remote.invalid:11434/v1")
+    route = LLMRoute(
+        "ollama", "fixture", base_url="http://remote.invalid:11434/v1",
+        retention_policy="standard", allow_opaque_failover=True,
+        route_id="server-chat", route_revision="1", route_stamp="server-chat:1::0",
+    )
+    events: list[str] = []
+
+    def is_current(_acct: str, _slot: str, stamp: str) -> bool:
+        events.append("current:" + stamp)
+        return stamp == route.route_stamp
+
+    async def provider(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/api/ps"):
+            return httpx.Response(200, json={"models": []})
+        events.append(request.url.host)
+        if request.url.host == "remote.invalid":
+            return httpx.Response(503)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=delta("Local reply.") + delta(finish="stop") + b"data: [DONE]\n\n",
+        )
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(is_route_current=is_current),))
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", provider)
+
+    async def ask() -> None:
+        service = cast(Any, pipeline.make_llm_service(route, account_id="example"))
+        try:
+            reply = await service._client.chat.completions.create(
+                model="fixture", messages=[{"role": "user", "content": "Hello."}], stream=True,
+            )
+            async for _ in reply:
+                pass
+        finally:
+            await service._client.close()
+
+    asyncio.run(ask())
+    assert events == [
+        "current:server-chat:1::0", "remote.invalid",
+        "current:server-chat:1::0", "local.invalid",
+    ]

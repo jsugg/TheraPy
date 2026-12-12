@@ -322,6 +322,22 @@ class ScribeSTT:
     def available(self) -> bool:
         return self._clock() >= self._resting_until
 
+    @property
+    def uses_network(self) -> bool:
+        return self._connect is _websockets_connect
+
+    def with_route(self, route: STTRoute) -> ScribeSTT:
+        if not route.api_key:
+            raise InferenceRouteUnavailable("credential_unavailable")
+        return ScribeSTT(
+            route.api_key,
+            model=route.model or SCRIBE_MODEL,
+            url=self._url,
+            connect=self._connect,
+            zero_retention_params=route.zero_retention_params,
+            credential_ref=route.credential_ref,
+        )
+
     def trip(self) -> None:
         self._resting_until = self._clock() + COOLDOWN_S
 
@@ -474,6 +490,8 @@ def for_route(route: STTRoute | None, default: ScribeSTT | None = None) -> Scrib
     if not route.api_key:
         raise InferenceRouteUnavailable("credential_unavailable")
     model = route.model or SCRIBE_MODEL
+    if default is not None and not default.uses_network:
+        return default.with_route(route)
     if not route.credential_ref and not route.route_id:
         return ScribeSTT(
             route.api_key, model=model, zero_retention_params=route.zero_retention_params,
