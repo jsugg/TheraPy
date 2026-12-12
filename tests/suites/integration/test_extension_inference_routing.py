@@ -1540,3 +1540,46 @@ def test_server_ollama_route_preserves_remote_to_local_streaming_fallback(
         "current:server-chat:1::0", "remote.invalid",
         "current:server-chat:1::0", "local.invalid",
     ]
+
+    # A server Ollama route must honor its published route.base_url even if
+    # THERAPY_OLLAMA_REMOTE_BASE_URL changed in the environment, and keyed
+    # Ollama routes must not fall through to unauthenticated local failover.
+    monkeypatch.setenv("THERAPY_OLLAMA_REMOTE_BASE_URL", "https://unpublished.invalid/v1")
+    published_route = LLMRoute(
+        "ollama", "fixture", base_url="https://published.invalid/v1",
+        retention_policy="standard", allow_opaque_failover=True,
+        route_id="server-chat", route_revision="1", route_stamp="server-chat:1::0",
+    )
+    hosts: list[str] = []
+
+    async def capture_host(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=delta("Published reply.") + delta(finish="stop") + b"data: [DONE]\n\n",
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", capture_host)
+
+    async def ask_published() -> None:
+        service = cast(Any, pipeline.make_llm_service(published_route, account_id="example"))
+        try:
+            reply = await service._client.chat.completions.create(
+                model="fixture", messages=[{"role": "user", "content": "Hello."}], stream=True,
+            )
+            async for _ in reply:
+                pass
+        finally:
+            await service._client.close()
+
+    asyncio.run(ask_published())
+    assert hosts == ["published.invalid"]
+
+    keyed_ollama = LLMRoute(
+        "ollama", "fixture", api_key="ollama-secret", credential_ref="server-llm-key",
+        base_url="https://published.invalid/v1", retention_policy="standard",
+        allow_opaque_failover=True, route_id="server-chat", route_revision="1",
+        route_stamp="server-chat:1::0",
+    )
+    assert not pipeline._uses_server_ollama_streaming(keyed_ollama)  # pyright: ignore[reportPrivateUsage]

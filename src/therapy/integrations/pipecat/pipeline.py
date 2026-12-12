@@ -13651,9 +13651,15 @@ def _local_reply_service() -> type[OLLamaLLMService]:
             def create_client(
                 self, base_url: str | None = None, **kwargs: object
             ) -> AsyncOpenAI:
+                override_remote = _streaming_remote_ollama_url.get()
+                remote_url = (
+                    override_remote
+                    if override_remote is not None
+                    else os.environ.get("THERAPY_OLLAMA_REMOTE_BASE_URL", "").strip()
+                )
                 return _openai_compatible_client(
                     base_url=base_url,
-                    remote_ollama_url=os.environ.get("THERAPY_OLLAMA_REMOTE_BASE_URL", "").strip(),
+                    remote_ollama_url=remote_url,
                     default_headers=cast(
                         "Mapping[str, str] | None", kwargs.get("default_headers")
                     ),
@@ -13667,6 +13673,9 @@ def _local_reply_service() -> type[OLLamaLLMService]:
 
 _streaming_before_request: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar(
     "streaming_before_request", default=None,
+)
+_streaming_remote_ollama_url: ContextVar[str | None] = ContextVar(
+    "streaming_remote_ollama_url", default=None,
 )
 
 
@@ -13730,6 +13739,7 @@ def _uses_server_ollama_streaming(route: LLMRoute | None) -> bool:
     return (
         route is not None
         and route.provider == "ollama"
+        and route.credential_ref is None
         and route.allow_opaque_failover
         and route.route_id.startswith("server-")
     )
@@ -13892,10 +13902,17 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
         # The same endpoint the startup warm-up reads the persona through, so
         # what it warmed is what answers.
         base_url, local_model = ollama_endpoint()
+        remote_override: str | None = None
+        if route is not None:
+            local_base = (os.environ.get("OLLAMA_BASE_URL") or llm_defaults.OLLAMA_BASE_URL).strip()
+            base_url = local_base
+            published = (route.base_url or "").strip()
+            remote_override = published if published and published != local_base else ""
         token = _streaming_before_request.set(
             _route_for_provider(route, account_id, use_credential=False)
             if account_id is not None else None
         )
+        remote_token = _streaming_remote_ollama_url.set(remote_override)
         try:
             return _local_reply_service()(
                 settings=OLLamaLLMService.Settings(
@@ -13917,6 +13934,7 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                 base_url=base_url,
             )
         finally:
+            _streaming_remote_ollama_url.reset(remote_token)
             _streaming_before_request.reset(token)
     raise ValueError(f"Unknown THERAPY_LLM provider: {provider!r}")
 
