@@ -1664,3 +1664,58 @@ def test_server_ollama_route_preserves_remote_to_local_streaming_fallback(
     monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(resolve_llm=resolve_published_indep),))
     assert resolve_llm("example", "chat") == published_indep
     assert all("\u2014" not in text for text in pipeline._EMPTY_REPLY_NOTES.values())  # pyright: ignore[reportPrivateUsage]
+
+
+def test_complete_policy_reply_preserves_ollama_fallback_and_rechecks_stamp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.dialogue.llm_transport import llm_request_scope
+    from therapy.dialogue.responder import complete_policy_reply
+    from therapy.extensions import InferenceRouteUnavailable, LLMRoute, WorkerPolicy
+
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+    route = LLMRoute(
+        "ollama",
+        "loaded",
+        base_url="http://primary.example.test:11435/v1",
+        fallback_base_url="http://local.example.test:11434/v1",
+        retention_policy="standard",
+        allow_opaque_failover=True,
+        route_id="server-chat",
+        route_stamp="server-chat:1::2",
+    )
+    current_stamp = {"value": "server-chat:1::2"}
+    calls: list[str] = []
+
+    def is_current(_acct: str, _slot: str, stamp: str) -> bool:
+        return stamp == current_stamp["value"]
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(is_route_current=is_current),))
+
+    async def provider(_transport: object, request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host or "")
+        if request.url.host == "primary.example.test":
+            return httpx.Response(503)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Local fallback reply."}}]})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", provider)
+
+    async def run_once() -> str:
+        with llm_request_scope("example", "chat", 30.0):
+            return await complete_policy_reply(lambda: [{"role": "user", "content": "Hi"}], route)
+
+    assert asyncio.run(run_once()) == "Local fallback reply."
+    assert calls == ["primary.example.test", "local.example.test"]
+
+    # Revoking the stamp during primary 503 blocks the fallback request before any local call.
+    calls.clear()
+
+    async def revoke_on_primary(_transport: object, request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host or "")
+        current_stamp["value"] = "server-chat:1::3"
+        return httpx.Response(503)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", revoke_on_primary)
+    with pytest.raises(InferenceRouteUnavailable, match="route_revoked"):
+        asyncio.run(run_once())
+    assert calls == ["primary.example.test"]

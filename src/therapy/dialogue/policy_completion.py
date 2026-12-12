@@ -157,6 +157,7 @@ async def _post_with_metadata(
         ):
             raise InferenceRouteUnavailable("credential_unavailable")
     body = {**payload, "model": identity.resolved_model_revision}
+    dispatch = active_reply_dispatch.get()
     if identity.gateway_pinned:
         tag = identity.pinned_backend
         body["provider"] = {
@@ -166,15 +167,38 @@ async def _post_with_metadata(
         body.pop("models", None)
         body.pop("route", None)
     elif route is not None and route.provider == "openrouter":
-        dispatch = active_reply_dispatch.get()
         if not (route.allow_opaque_failover and (dispatch is None or dispatch.override.allow_opaque_failover)):
             body["provider"] = {"allow_fallbacks": False}
+    ollama_compat = route is not None and route.provider == "ollama" and "reasoning_effort" in body
+    fallback_endpoint = (
+        route.fallback_base_url.rstrip("/") + "/chat/completions"
+        if (
+            route is not None
+            and route.provider == "ollama"
+            and route.credential_ref is None
+            and route.allow_opaque_failover
+            and route.fallback_base_url
+            and (dispatch is None or dispatch.override.allow_opaque_failover)
+        )
+        else None
+    )
+    if fallback_endpoint == endpoint:
+        fallback_endpoint = None
     try:
         with metadata_attempt(capture) if capture is not None else nullcontext():
-            response = await post_completion(
-                endpoint, body, headers, route=route,
-                ollama_compat=route is not None and route.provider == "ollama" and "reasoning_effort" in body,
-            )
+            try:
+                response = await post_completion(
+                    endpoint, body, headers, route=route, ollama_compat=ollama_compat,
+                )
+            except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+                if (
+                    fallback_endpoint is None
+                    or (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500)
+                ):
+                    raise
+                response = await post_completion(
+                    fallback_endpoint, body, headers, route=route, ollama_compat=ollama_compat,
+                )
             if identity.gateway_pinned:
                 _verify_gateway_response(response, identity)
             return decode(response).strip()
