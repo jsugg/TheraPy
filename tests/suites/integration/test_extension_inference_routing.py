@@ -1978,3 +1978,274 @@ def test_inflight_batch_and_live_stt_recheck_local_admission_on_strict_switch(
     asyncio.run(streaming_stt._watch(live_stream))  # pyright: ignore[reportPrivateUsage]
     assert len(decoder.calls) == 0
     assert forgotten == [live_stream.turn_id]
+
+
+def test_independent_admission_hook_cannot_override_strict_speech_route(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from pipecat.frames.frames import Frame
+    from pipecat.services.kokoro.tts import KokoroTTSSettings
+    from pipecat.transcriptions.language import Language
+
+    from tests.suites.unit.test_live_speech_is_read_while_it_is_spoken import (
+        PAUSED,
+        _Decoder,  # pyright: ignore[reportPrivateUsage]
+        _pcm,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.suites.unit.test_live_speech_is_read_while_it_is_spoken import (
+        _Stream as _StreamingStream,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.suites.unit.test_tts_providers import (
+        _AnsweringSynthesis,  # pyright: ignore[reportPrivateUsage]
+        _audio,  # pyright: ignore[reportPrivateUsage]
+        _delegated_voice,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.extensions import (
+        SpeechProviderIdentity,
+        STTRoute,
+        TTSRoute,
+        WorkerPolicy,
+    )
+    from therapy.inference import client
+    from therapy.integrations.pipecat import pipeline
+    from therapy.speech import scribe
+    from therapy.voice import streaming_stt
+    from therapy.voice.fence import own_session
+
+    strict_tts = TTSRoute(
+        "elevenlabs", api_key="synthetic", credential_ref="tts-ref",
+        allow_local_fallback=False, route_id="tts-strict", route_stamp="tts-strict:1:g:1",
+    )
+    strict_stt = STTRoute(
+        "elevenlabs", api_key="synthetic", credential_ref="stt-ref",
+        allow_local_fallback=False, route_id="stt-strict", route_stamp="stt-strict:1:g:1",
+    )
+    current_stt: STTRoute = strict_stt
+
+    def admit_all(_acct: str, _ident: SpeechProviderIdentity) -> bool:
+        return True
+
+    async def fail_402(_transport: httpx.AsyncHTTPTransport, _request: httpx.Request) -> httpx.Response:
+        return httpx.Response(402)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", fail_402)
+    monkeypatch.setattr(extensions, "_worker_policies", (
+        WorkerPolicy(resolve_tts=lambda _acct: strict_tts, resolve_stt=lambda _acct: current_stt),
+        WorkerPolicy(admit_speech_provider=admit_all),
+    ))
+
+    # 1. TTS: ElevenLabs 402 must NOT fall back to Kokoro despite independent admit_all policy.
+    synthesis = _AnsweringSynthesis()
+    _delegated_voice(monkeypatch, synthesis)
+    voice = pipeline._bind_connection_voice(  # pyright: ignore[reportPrivateUsage]
+        KokoroTTSSettings(voice="af_heart", language=Language.EN),
+        account_id="example", route=strict_tts,
+    )
+    voice._sample_rate = 16000  # pyright: ignore[reportPrivateUsage]
+
+    async def run_tts() -> list[Frame | None]:
+        return [frame async for frame in voice.run_tts("Strict cloud voice.", "ctx-1")]
+
+    frames = asyncio.run(run_tts())
+    assert len(synthesis.requests) == 0
+    assert len(_audio(frames)) == 0
+
+    # 2. Batch STT: Scribe 402 must raise _TranscriptionUnavailable despite admit_all policy.
+    async def scribe_402(*_args: object, **_kwargs: object) -> scribe.ScribeTranscript:
+        raise scribe.ScribeError("quota_exceeded", status=402)
+
+    fake_stt = scribe.ScribeSTT("synthetic", credential_ref="stt-ref")
+    monkeypatch.setattr(fake_stt, "transcribe", scribe_402)
+
+    def fake_for_route(_route: STTRoute | None, _default: scribe.ScribeSTT | None = None) -> scribe.ScribeSTT:
+        return fake_stt
+
+    monkeypatch.setattr(scribe, "for_route", fake_for_route)
+
+    async def run_batch() -> None:
+        own_session("batch-strict", account_id="example")
+        with pytest.raises(pipeline._TranscriptionUnavailable):  # pyright: ignore[reportPrivateUsage]
+            await pipeline._heard_by_scribe(b"\x01\x10" * 1600, "en", 0.5, turn_id=None)  # pyright: ignore[reportPrivateUsage]
+
+    asyncio.run(run_batch())
+
+    # 3. Live STT: switching resolve_stt to strict mid-stream blocks chunks despite admit_all policy.
+    current_stt = STTRoute("local", retention_policy="local_only", route_id="local-stt")
+    monkeypatch.setenv("THERAPY_INFERENCE_SOCKET", str(tmp_path / "infer.sock"))
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+    decoder = _Decoder()
+
+    async def transcribe(
+        pcm: bytes, *, no_speech: float, language: str | None, **_kwargs: object,
+    ) -> object:
+        return decoder(pcm, no_speech, language)
+
+    async def forget_turn(_turn_id: str) -> None:
+        return None
+
+    monkeypatch.setattr(client, "inference_client", lambda: SimpleNamespace(
+        transcribe=transcribe, forget_turn=forget_turn,
+    ))
+
+    class _SwitchToStrict(_StreamingStream):
+        async def events(self):
+            nonlocal current_stt
+            async for event in super().events():
+                current_stt = strict_stt
+                yield event
+
+    pcm = _pcm(PAUSED)
+    live = _SwitchToStrict(pcm, (0, len(pcm) // 2))
+    live.account_id = "example"  # type: ignore[attr-defined]
+    live.session_id = "live-strict"  # type: ignore[attr-defined]
+    asyncio.run(streaming_stt._watch(live))  # pyright: ignore[reportPrivateUsage]
+    assert len(decoder.calls) == 0
+
+
+def test_queued_local_stt_and_piece_cache_enforce_route_stamp_at_decoder_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tempfile
+    import threading
+    from pathlib import Path as _Path
+
+    from tests.suites.unit.test_live_speech_is_read_while_it_is_spoken import (
+        PAUSED,
+        _pcm,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.extensions import SpeechProviderIdentity, STTRoute, WorkerPolicy
+    from therapy.inference.client import InferenceClient, InferenceUnavailable
+    from therapy.inference.service import InferenceService
+    from therapy.inference.streamed_turns import StreamedTurns
+    from therapy.inference.types import DecodedUtterance
+    from therapy.voice.fence import own_session
+
+    # 1. Piece cache across local (epoch 8) -> strict (epoch 9) -> local (epoch 10):
+    #    cached epoch-8 piece must NOT combine with fresh epoch-10 text.
+    pcm = _pcm(PAUSED)
+    half = len(pcm) // 2
+    half -= half % 2
+    turns = StreamedTurns()
+    active_stamp = "local-stt:1::8"
+
+    def is_stamp_current(candidate: str | None) -> bool:
+        return candidate == active_stamp
+
+    epoch_label = "stale-epoch-8"
+
+    def fake_decoder(_payload: bytes, no_speech: float, language: str | None) -> DecodedUtterance:
+        return DecodedUtterance(
+            text=epoch_label, language=language or "es", language_probability=1.0,
+            segments=1, implausible=0, rejected=False, no_speech_threshold=no_speech,
+        )
+
+    turns.decode(
+        fake_decoder, pcm[:half], 0.5, None,
+        turn_id=("example", "sess", "turn-1"), turn_piece=(0, half // 2),
+        route_stamp="local-stt:1::8", route_current=is_stamp_current,
+    )
+    active_stamp = "local-stt:1::10"
+    epoch_label = "fresh-epoch-10"
+    combined = turns.decode(
+        fake_decoder, pcm, 0.5, None,
+        turn_id=("example", "sess", "turn-1"), turn_piece=None,
+        route_stamp="local-stt:1::10", route_current=is_stamp_current,
+    )
+    assert isinstance(combined, DecodedUtterance)
+    assert "stale-epoch-8" not in combined.text
+    assert "fresh-epoch-10" in combined.text
+
+    # 2. Queued local STT over real Unix socket: switching to strict STT while queued
+    #    must abort BEFORE decoder entry and return InferenceUnavailable("not_admitted").
+    gate_entered = threading.Event()
+    gate_release = threading.Event()
+    decoded_count = 0
+
+    def gated_decoder(payload: bytes, no_speech: float, language: str | None) -> DecodedUtterance:
+        nonlocal decoded_count
+        decoded_count += 1
+        if decoded_count == 1:
+            gate_entered.set()
+            assert gate_release.wait(timeout=5.0)
+        return DecodedUtterance(
+            text=f"decoded-{len(payload)}", language=language or "en", language_probability=1.0,
+            segments=1, implausible=0, rejected=False, no_speech_threshold=no_speech,
+        )
+
+    strict_now = False
+    local_route = STTRoute("local", retention_policy="local_only", route_id="local-stt", route_stamp="local-stt:1::8")
+    strict_route = STTRoute(
+        "elevenlabs", api_key="synthetic", allow_local_fallback=False,
+        route_id="strict-stt", route_stamp="strict-stt:1:g:9",
+    )
+
+    def resolve_stt(acct: str) -> STTRoute:
+        if acct == "other":
+            return STTRoute("local", retention_policy="local_only", route_id="local-stt", route_stamp="local-stt:1::1")
+        return strict_route if strict_now else local_route
+
+    def admit(acct: str, ident: SpeechProviderIdentity) -> bool:
+        if acct == "other":
+            return True
+        return not strict_now if ident.endpoint is None else True
+
+    def current(acct: str, _slot: str, stamp: str) -> bool:
+        if acct == "other":
+            return stamp == "local-stt:1::1"
+        return stamp == (strict_route.route_stamp if strict_now else local_route.route_stamp)
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        resolve_stt=resolve_stt, admit_speech_provider=admit, is_route_current=current,
+    ),))
+
+    async def run_socket_queue() -> None:
+        nonlocal strict_now
+        with tempfile.TemporaryDirectory(prefix="inf-r26-", dir="/tmp") as sock_dir:
+            sock_path = _Path(sock_dir) / "infer.sock"
+            service = InferenceService(sock_path)
+            service._decoder = gated_decoder  # pyright: ignore[reportPrivateUsage]
+            service._model_states["stt"] = "ready"  # pyright: ignore[reportPrivateUsage]
+            server = await asyncio.start_unix_server(
+                service._connection, path=str(sock_path),  # pyright: ignore[reportPrivateUsage]
+            )
+            dispatcher = asyncio.create_task(service._dispatch())  # pyright: ignore[reportPrivateUsage]
+            try:
+                async with server:
+                    c1 = InferenceClient(sock_path, deadline_s=5.0)
+                    c2 = InferenceClient(sock_path, deadline_s=5.0)
+                    try:
+                        async def holder() -> DecodedUtterance:
+                            own_session("s-other", account_id="other")
+                            return await c1.transcribe(
+                                b"\x01\x10" * 800, no_speech=0.5, priority="live_stt", route_stamp="local-stt:1::1",
+                            )
+
+                        async def queued_owner() -> DecodedUtterance:
+                            own_session("s-owner", account_id="example")
+                            return await c2.transcribe(
+                                b"\x01\x10" * 1600, no_speech=0.5, priority="live_stt", route_stamp="local-stt:1::8",
+                            )
+
+                        t1 = asyncio.create_task(holder())
+                        assert await asyncio.to_thread(gate_entered.wait, 5.0)
+                        t2 = asyncio.create_task(queued_owner())
+                        await asyncio.sleep(0.1)
+                        strict_now = True
+                        gate_release.set()
+                        await t1
+                        with pytest.raises(InferenceUnavailable) as exc:
+                            await t2
+                        assert exc.value.kind == "not_admitted"
+                    finally:
+                        gate_release.set()
+                        await c1.close()
+                        await c2.close()
+            finally:
+                gate_release.set()
+                dispatcher.cancel()
+                await asyncio.gather(dispatcher, return_exceptions=True)
+
+    asyncio.run(run_socket_queue())
+    assert decoded_count == 1

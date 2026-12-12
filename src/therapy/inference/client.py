@@ -577,6 +577,7 @@ class InferenceClient:
         ended_ms_ago: float | None = None,
         turn_id: str | None = None,
         turn_piece: tuple[int, int] | None = None,
+        route_stamp: str | None = None,
     ) -> DecodedUtterance:
         """Transcribe mono 16 kHz int16 PCM within admission and decode budgets.
 
@@ -604,6 +605,7 @@ class InferenceClient:
                         "report_decode_progress": True,
                         **({"language": language} if language is not None else {}),
                         **({"turn_id": turn_id} if turn_id is not None else {}),
+                        **({"route_stamp": route_stamp} if route_stamp is not None else {}),
                         **(
                             {
                                 "turn_piece": list(turn_piece),

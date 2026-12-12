@@ -19,6 +19,7 @@ from typing import Final, cast
 
 import numpy as np
 
+from therapy.extensions import InferenceRouteUnavailable
 from therapy.inference.types import DecodedUtterance
 from therapy.perception.stt import TranscriptQuality
 from therapy.voice import streaming_stt
@@ -38,8 +39,12 @@ class _Turn:
     pieces: dict[tuple[bytes, str | None, float], DecodedUtterance] = field(
         default_factory=dict[tuple[bytes, str | None, float], DecodedUtterance]
     )
+    piece_stamps: dict[tuple[bytes, str | None, float], str | None] = field(
+        default_factory=dict[tuple[bytes, str | None, float], str | None]
+    )
     #: The opening samples of the turn's stored audio, from a piece at sample 0.
     probe: bytes | None = None
+    probe_stamp: str | None = None
     #: Scribe's transcript of the turn (`live_scribe`): digest, samples and first loud sample of the
     #: audio it heard, then its text, language and quality.
     transcript: tuple[str, int, int, str, str | None, TranscriptQuality, str | None] | None = None
@@ -65,18 +70,29 @@ class StreamedTurns:
         *,
         turn_id: TurnKey | None,
         turn_piece: tuple[int, int] | None,
+        route_stamp: str | None = None,
+        route_current: Callable[[str | None], bool] | None = None,
     ) -> object:
         """Run one transcribe job, through what this turn already decoded where it applies."""
+        def _require_current(candidate: str | None) -> None:
+            if route_current is not None and not route_current(candidate):
+                raise InferenceRouteUnavailable("not_admitted")
+
+        _require_current(route_stamp)
         if turn_id is None:
             return decoder(payload, no_speech, language)
         if turn_piece is not None:
             result = decoder(payload, no_speech, language)
+            _require_current(route_stamp)
             utterance = _utterance(result)
             if utterance is not None:
-                self._keep(turn_id, turn_piece, payload, no_speech, language, utterance)
+                self._keep(
+                    turn_id, turn_piece, payload, no_speech, language, utterance, route_stamp=route_stamp,
+                )
             return result
-        stored = None if language is not None else self._stored(turn_id, payload)
+        stored = None if language is not None else self._stored(turn_id, payload, route_stamp=route_stamp)
         if stored is None:
+            _require_current(route_stamp)
             return decoder(payload, no_speech, language)
 
         def piece(pcm: bytes, locked: str | None) -> DecodedUtterance:
@@ -84,15 +100,22 @@ class StreamedTurns:
             with self._lock:
                 turn = self._turns.get(turn_id)
                 found = None if turn is None else turn.pieces.get(key)
-            if found is not None:
+                stored_stamp = None if turn is None else turn.piece_stamps.get(key)
+            if found is not None and stored_stamp == route_stamp and (
+                route_current is None or route_current(stored_stamp)
+            ):
                 return found
+            _require_current(route_stamp)
             result = _utterance(decoder(pcm, no_speech, locked))
             if result is None:
                 raise TypeError("decoder did not return an utterance")
             return result
 
         read = streaming_stt.read_stored_turn(stored, piece)
-        return decoder(payload, no_speech, language) if read is None else read
+        if read is not None:
+            return read
+        _require_current(route_stamp)
+        return decoder(payload, no_speech, language)
 
     def remember_transcript(
         self, turn_id: TurnKey, *, sha256: str, samples: int, first_loud: int, text: str, language: str | None,
@@ -151,22 +174,32 @@ class StreamedTurns:
         no_speech: float,
         language: str | None,
         result: DecodedUtterance,
+        *,
+        route_stamp: str | None = None,
     ) -> None:
         with self._lock:
             turn = self._turns.pop(turn_id, None) or _Turn()
             self._turns[turn_id] = turn
-            turn.pieces[(hashlib.sha256(payload).digest(), language, no_speech)] = result
+            if turn.probe is not None and turn.probe_stamp != route_stamp:
+                turn.pieces.clear()
+                turn.piece_stamps.clear()
+                turn.probe = None
+                turn.probe_stamp = None
+            key = (hashlib.sha256(payload).digest(), language, no_speech)
+            turn.pieces[key] = result
+            turn.piece_stamps[key] = route_stamp
             opening = payload[:_PROBE_BYTES]
             if span[0] == 0 and len(opening) == _PROBE_BYTES and not streaming_stt.silent(opening):
                 turn.probe = opening
+                turn.probe_stamp = route_stamp
             while len(self._turns) > _KEPT_TURNS:
                 self._turns.popitem(last=False)
 
-    def _stored(self, turn_id: TurnKey, payload: bytes) -> bytes | None:
+    def _stored(self, turn_id: TurnKey, payload: bytes, *, route_stamp: str | None = None) -> bytes | None:
         """The stored turn inside the worker's audio, which may lead with replay silence."""
         with self._lock:
             turn = self._turns.get(turn_id)
-            probe = None if turn is None else turn.probe
+            probe = None if turn is None or turn.probe_stamp != route_stamp else turn.probe
         if probe is None:
             return None
         at = payload.find(probe)

@@ -436,6 +436,7 @@ class _DecodeJob(_Job):
     #: The live turn this decode is of, and its span when it is one of its pieces.
     turn_id: str | None = None
     turn_piece: tuple[int, int] | None = None
+    route_stamp: str | None = None
     attempt_s: float | None = None
     # A committed terminal result retains the request ID, but never its model slot.
     delivery: asyncio.Task[None] | None = None
@@ -930,6 +931,7 @@ class InferenceService:
             payload=frame.payload,
             turn_id=cast(str | None, frame.header.get("turn_id")),
             turn_piece=_turn_piece(frame.header.get("turn_piece")),
+            route_stamp=cast(str | None, frame.header.get("route_stamp")),
             enqueued_at=now,
             deadline_at=now + admission_s + (attempt_s or 0.0),
             attempt_s=attempt_s,
@@ -1630,9 +1632,12 @@ class InferenceService:
         if decoder is None:
             await asyncio.shield(self._reply_to_decode(job, kind="unavailable"))
             return
+        from therapy.extensions import InferenceRouteUnavailable
+
         job.running = True
         started = time.monotonic()
         native_error: str | None = None
+        not_admitted = False
         transcript: dict[str, object] | None = None
         try:
             result, entered = await self._run_decode(job, decoder)
@@ -1643,6 +1648,9 @@ class InferenceService:
         except asyncio.CancelledError:
             self._finish(job)
             raise
+        except InferenceRouteUnavailable:
+            entered = True
+            not_admitted = True
         except Exception as exc:
             entered = True
             native_error = type(exc).__name__
@@ -1658,8 +1666,10 @@ class InferenceService:
             return
         kind = None
         if transcript is None:
-            kind = "decode" if native_error is not None else (
-                "deadline" if entered else DECODE_ADMISSION_EXPIRED
+            kind = "not_admitted" if not_admitted else (
+                "decode" if native_error is not None else (
+                    "deadline" if entered else DECODE_ADMISSION_EXPIRED
+                )
             )
         await asyncio.shield(
             self._reply_to_decode(job, kind=kind, transcript=transcript, native_error=native_error),
@@ -1704,11 +1714,26 @@ class InferenceService:
         def call_decoder() -> DecodeResult | None:
             if job.cancelled:
                 return None
+            from therapy.extensions import InferenceRouteUnavailable, SpeechSlot
+            from therapy.inference_routing import (
+                local_speech_permitted,
+                voice_account_id,
+            )
+
+            slot: SpeechSlot = "live_stt" if job.turn_piece is not None else "batch_stt"
+
+            def route_current(stamp: str | None) -> bool:
+                return local_speech_permitted(voice_account_id(job.account_id), slot, route_stamp=stamp)
+
+            if not route_current(job.route_stamp):
+                raise InferenceRouteUnavailable("not_admitted")
             return monitor.run(
                 lambda: self._streamed_turns.decode(
                     decoder, job.payload, job.no_speech, job.language,
                     turn_id=None if job.turn_id is None else (job.account_id, job.session_id, job.turn_id),
                     turn_piece=job.turn_piece,
+                    route_stamp=job.route_stamp,
+                    route_current=route_current,
                 ),
                 post_entry,
             )

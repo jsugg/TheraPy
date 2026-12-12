@@ -10,6 +10,7 @@ import stat
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -23,6 +24,7 @@ from therapy.extensions import (
     ProviderQuotaOrAuthError,
     RouteSlot,
     SpeechProviderIdentity,
+    SpeechSlot,
     STTRoute,
     TTSRoute,
 )
@@ -308,3 +310,71 @@ def extension_manages_cooldowns() -> bool:
         policy.is_credential_available is not None and policy.report_provider_status is not None
         for policy in extensions.worker_policies()
     )
+
+
+def local_speech_permitted(
+    account_id: str,
+    slot: SpeechSlot,
+    *,
+    route_stamp: str | None = None,
+) -> bool:
+    policies = extensions.worker_policies()
+    if not policies:
+        return True
+    provider = "kokoro" if slot == "tts" else "local"
+    has_resolver = any(
+        (policy.resolve_tts if slot == "tts" else policy.resolve_stt) is not None
+        for policy in policies
+    )
+    if has_resolver:
+        try:
+            route = resolve_tts(account_id) if slot == "tts" else resolve_stt(account_id)
+        except InferenceRouteUnavailable as error:
+            if not error.allow_local_fallback:
+                return False
+            route = None
+        if route is not None and route.provider != provider and not route.allow_local_fallback:
+            return False
+    if any(policy.admit_speech_provider is not None for policy in policies):
+        try:
+            require_speech_admission(
+                account_id, SpeechProviderIdentity(slot, None, provider, "local_only", None),
+            )
+        except InferenceRouteUnavailable:
+            return False
+    if route_stamp is not None:
+        try:
+            require_route_current(account_id, slot, route_stamp)
+        except InferenceRouteUnavailable:
+            return False
+    return True
+
+
+def local_stt_route_stamp(
+    account_id: str,
+    slot: Literal["live_stt", "batch_stt"],
+    route: STTRoute | None = None,
+) -> str | None:
+    policies = extensions.worker_policies()
+    has_policy = any(
+        policy.resolve_stt is not None
+        or policy.admit_speech_provider is not None
+        or policy.is_route_current is not None
+        for policy in policies
+    )
+    if not has_policy:
+        return None
+    has_current = any(policy.is_route_current is not None for policy in policies)
+    if route is None and any(policy.resolve_stt is not None for policy in policies):
+        try:
+            route = resolve_stt(account_id)
+        except InferenceRouteUnavailable as error:
+            if not error.allow_local_fallback:
+                raise
+            route = None
+    stamp = route.route_stamp if route is not None else ("" if has_current else None)
+    if stamp == "" and not has_current:
+        stamp = None
+    if not local_speech_permitted(account_id, slot, route_stamp=stamp):
+        raise InferenceRouteUnavailable("not_admitted", allow_local_fallback=False)
+    return stamp

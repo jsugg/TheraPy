@@ -142,13 +142,14 @@ def _validate_transcribe(header: Mapping[str, object], payload: bytes) -> None:
         },
         frozenset({
             "session_id", "language", "ended_ms_ago", "report_decode_progress",
-            "turn_id", "turn_piece", "sha256",
+            "turn_id", "turn_piece", "sha256", "route_stamp",
         }),
     )
     _require_id(header)
     _require_owner(header)
     _require_schedule_ms(header, "ended_ms_ago")
     _require_turn_piece(header, payload)
+    _validate_route_stamp(header)
     if "report_decode_progress" in header and not isinstance(
         header["report_decode_progress"], bool
     ):

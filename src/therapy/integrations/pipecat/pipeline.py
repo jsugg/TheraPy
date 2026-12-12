@@ -233,7 +233,6 @@ from therapy.extensions import (
     LLMRoute,
     ProviderQuotaOrAuthError,
     ReplyPolicyContext,
-    SpeechProviderIdentity,
     TTSRoute,
     UnheardCapture,
     VoiceTiming,
@@ -3093,9 +3092,9 @@ async def _heard_by_scribe(
     if the inference service kept one for exactly this audio (`live_scribe`).
     A Scribe failure is reported and the local recogniser decodes instead.
     """
-    from therapy.extensions import InferenceRouteUnavailable, SpeechProviderIdentity
+    from therapy.extensions import InferenceRouteUnavailable
     from therapy.inference_routing import (
-        require_speech_admission,
+        local_speech_permitted,
         resolve_stt,
         voice_account_id,
     )
@@ -3112,21 +3111,7 @@ async def _heard_by_scribe(
     async def _local_stt_permitted() -> bool:
         if not has_speech_policy:
             return True
-
-        def _check_local() -> bool:
-            if any(policy.admit_speech_provider is not None for policy in extensions.worker_policies()):
-                require_speech_admission(owner, SpeechProviderIdentity("batch_stt", None, "local", "local_only", None))
-                return True
-            try:
-                current = resolve_stt(owner)
-            except InferenceRouteUnavailable as error:
-                return error.allow_local_fallback
-            return current is None or current.provider == "local" or current.allow_local_fallback
-
-        try:
-            return await asyncio.to_thread(_check_local)
-        except InferenceRouteUnavailable:
-            return False
+        return await asyncio.to_thread(local_speech_permitted, owner, "batch_stt")
 
     if has_speech_policy:
         owner = await asyncio.to_thread(voice_account_id, owner)
@@ -3784,16 +3769,53 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         if scribed is not None:
             decoded = scribed
         elif remote:
-            from therapy.inference.client import inference_client
-
-            decoded = await inference_client().transcribe(
-                pcm_int16,
-                no_speech=no_speech,
-                priority="live_stt" if session_is_live() else "departing",
-                language=language,
-                ended_ms_ago=self._speech_ended_ms_ago(),
-                turn_id=turn_id,
+            from therapy.extensions import InferenceRouteUnavailable
+            from therapy.inference.client import InferenceUnavailable, inference_client
+            from therapy.inference_routing import (
+                local_stt_route_stamp,
+                voice_account_id,
             )
+            from therapy.voice.fence import session_owner
+
+            local_stamp: str | None = None
+            if any(
+                policy.resolve_stt is not None
+                or policy.admit_speech_provider is not None
+                or policy.is_route_current is not None
+                for policy in extensions.worker_policies()
+            ):
+                owner = await asyncio.to_thread(voice_account_id, session_owner().account_id)
+                try:
+                    local_stamp = await asyncio.to_thread(local_stt_route_stamp, owner, "batch_stt")
+                except InferenceRouteUnavailable:
+                    raise _TranscriptionUnavailable from None
+            try:
+                client = inference_client()
+                priority = "live_stt" if session_is_live() else "departing"
+                ended_ms_ago = self._speech_ended_ms_ago()
+                if local_stamp is not None:
+                    decoded = await client.transcribe(
+                        pcm_int16,
+                        no_speech=no_speech,
+                        priority=priority,
+                        language=language,
+                        ended_ms_ago=ended_ms_ago,
+                        turn_id=turn_id,
+                        route_stamp=local_stamp,
+                    )
+                else:
+                    decoded = await client.transcribe(
+                        pcm_int16,
+                        no_speech=no_speech,
+                        priority=priority,
+                        language=language,
+                        ended_ms_ago=ended_ms_ago,
+                        turn_id=turn_id,
+                    )
+            except InferenceUnavailable as failure:
+                if failure.kind == "not_admitted":
+                    raise _TranscriptionUnavailable from None
+                raise
         else:
             model = self._model
             if model is None:
@@ -4730,22 +4752,16 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 else (route.provider == "kokoro" or route.allow_local_fallback)
             )
             has_speech_admission = self._speech_account is not None and any(
-                policy.admit_speech_provider is not None for policy in extensions.worker_policies()
+                policy.resolve_tts is not None or policy.admit_speech_provider is not None
+                for policy in extensions.worker_policies()
             )
 
             async def _recheck_local_tts(current: bool) -> bool:
                 if not has_speech_admission or self._speech_account is None:
                     return current
-                from therapy.inference_routing import require_speech_admission
+                from therapy.inference_routing import local_speech_permitted
 
-                try:
-                    await asyncio.to_thread(
-                        require_speech_admission, self._speech_account,
-                        SpeechProviderIdentity("tts", None, "kokoro", "local_only", None),
-                    )
-                    return True
-                except InferenceRouteUnavailable:
-                    return False
+                return await asyncio.to_thread(local_speech_permitted, self._speech_account, "tts")
 
             if speech is not None and speech.available:
                 spoke = False

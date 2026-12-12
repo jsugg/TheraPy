@@ -415,9 +415,9 @@ async def _watch(stream: TurnAudioStream) -> None:
     if isinstance(session_id, str) and isinstance(account_id, str):
         own_session(session_id, account_id=account_id)
     from therapy import extensions
-    from therapy.extensions import InferenceRouteUnavailable, SpeechProviderIdentity
+    from therapy.extensions import InferenceRouteUnavailable
     from therapy.inference_routing import (
-        require_speech_admission,
+        local_speech_permitted,
         resolve_stt,
         voice_account_id,
     )
@@ -425,29 +425,18 @@ async def _watch(stream: TurnAudioStream) -> None:
 
     route = None
     allow_local = True
+    policies = extensions.worker_policies()
     has_speech_policy = any(
-        policy.resolve_stt is not None or policy.admit_speech_provider is not None
-        for policy in extensions.worker_policies()
+        policy.resolve_stt is not None
+        or policy.admit_speech_provider is not None
+        or policy.is_route_current is not None
+        for policy in policies
     )
+    has_current = any(policy.is_route_current is not None for policy in policies)
     owner = await asyncio.to_thread(voice_account_id, account_id)
 
-    def _local_live_stt_allowed() -> bool:
-        if not has_speech_policy:
-            return True
-        if any(policy.admit_speech_provider is not None for policy in extensions.worker_policies()):
-            try:
-                require_speech_admission(owner, SpeechProviderIdentity("live_stt", None, "local", "local_only", None))
-                return True
-            except InferenceRouteUnavailable:
-                return False
-        try:
-            current = resolve_stt(owner)
-        except InferenceRouteUnavailable as error:
-            return error.allow_local_fallback
-        return current is None or current.provider == "local" or current.allow_local_fallback
-
     try:
-        if any(policy.resolve_stt is not None for policy in extensions.worker_policies()):
+        if any(policy.resolve_stt is not None for policy in policies):
             route = await asyncio.to_thread(resolve_stt, owner)
         if route is None or route.provider == "elevenlabs":
             if route is not None:
@@ -458,6 +447,19 @@ async def _watch(stream: TurnAudioStream) -> None:
                 return
     except InferenceRouteUnavailable as error:
         allow_local = allow_local and error.allow_local_fallback
+    route_stamp = (
+        (route.route_stamp if route is not None else ("" if has_current else None))
+        if has_speech_policy
+        else None
+    )
+    if route_stamp == "" and not has_current:
+        route_stamp = None
+
+    def _local_live_stt_allowed() -> bool:
+        if not has_speech_policy:
+            return True
+        return local_speech_permitted(owner, "live_stt", route_stamp=route_stamp)
+
     if not allow_local or (has_speech_policy and not await asyncio.to_thread(_local_live_stt_allowed)):
         return
     client = inference_client()
@@ -474,6 +476,11 @@ async def _watch(stream: TurnAudioStream) -> None:
                 revoked_local = True
                 await forget()
             raise InferenceUnavailable("not_admitted")
+        if route_stamp is not None:
+            return await client.transcribe(
+                pcm, no_speech=NO_SPEECH, priority="live_stt", language=language,
+                turn_id=stream.turn_id, turn_piece=span, route_stamp=route_stamp,
+            )
         return await client.transcribe(
             pcm, no_speech=NO_SPEECH, priority="live_stt", language=language,
             turn_id=stream.turn_id, turn_piece=span,
