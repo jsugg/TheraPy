@@ -435,6 +435,7 @@ async def _watch(stream: TurnAudioStream) -> None:
     has_current = any(policy.is_route_current is not None for policy in policies)
     owner = await asyncio.to_thread(voice_account_id, account_id)
 
+    fallback_stamp: str | None = None
     try:
         if any(policy.resolve_stt is not None for policy in policies):
             route = await asyncio.to_thread(resolve_stt, owner)
@@ -447,8 +448,12 @@ async def _watch(stream: TurnAudioStream) -> None:
                 return
     except InferenceRouteUnavailable as error:
         allow_local = allow_local and error.allow_local_fallback
+        fallback_stamp = error.route_stamp
     route_stamp = (
-        (route.route_stamp if route is not None else ("" if has_current else None))
+        (
+            route.route_stamp if route is not None
+            else (fallback_stamp if fallback_stamp is not None else ("" if has_current else None))
+        )
         if has_speech_policy
         else None
     )

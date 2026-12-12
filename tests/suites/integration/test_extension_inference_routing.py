@@ -2120,13 +2120,17 @@ def test_queued_local_stt_and_piece_cache_enforce_route_stamp_at_decoder_entry(
     from therapy.inference.service import InferenceService
     from therapy.inference.streamed_turns import StreamedTurns
     from therapy.inference.types import DecodedUtterance
+    from therapy.voice import streaming_stt
     from therapy.voice.fence import own_session
 
     # 1. Piece cache across local (epoch 8) -> strict (epoch 9) -> local (epoch 10):
-    #    cached epoch-8 piece must NOT combine with fresh epoch-10 text.
+    #    use the real plan_pieces() boundary, verify a same-epoch cache hit first,
+    #    and verify epoch 10 never combines the stale epoch-8 piece with fresh text.
     pcm = _pcm(PAUSED)
-    half = len(pcm) // 2
-    half -= half % 2
+    pieces = streaming_stt.plan_pieces(pcm)
+    assert len(pieces) >= 2
+    first_start, first_end = pieces[0]
+    first_pcm = pcm[first_start * 2 : first_end * 2]
     turns = StreamedTurns()
     active_stamp = "local-stt:1::8"
 
@@ -2142,10 +2146,20 @@ def test_queued_local_stt_and_piece_cache_enforce_route_stamp_at_decoder_entry(
         )
 
     turns.decode(
-        fake_decoder, pcm[:half], 0.5, None,
-        turn_id=("example", "sess", "turn-1"), turn_piece=(0, half // 2),
+        fake_decoder, first_pcm, 0.5, None,
+        turn_id=("example", "sess", "turn-1"), turn_piece=(first_start, first_end),
         route_stamp="local-stt:1::8", route_current=is_stamp_current,
     )
+    epoch_label = "same-epoch-tail"
+    same_epoch = turns.decode(
+        fake_decoder, pcm, 0.5, None,
+        turn_id=("example", "sess", "turn-1"), turn_piece=None,
+        route_stamp="local-stt:1::8", route_current=is_stamp_current,
+    )
+    assert isinstance(same_epoch, DecodedUtterance)
+    assert "stale-epoch-8" in same_epoch.text
+    assert "same-epoch-tail" in same_epoch.text
+
     active_stamp = "local-stt:1::10"
     epoch_label = "fresh-epoch-10"
     combined = turns.decode(
@@ -2249,3 +2263,64 @@ def test_queued_local_stt_and_piece_cache_enforce_route_stamp_at_decoder_entry(
 
     asyncio.run(run_socket_queue())
     assert decoded_count == 1
+
+
+def test_conflicting_strict_speech_resolvers_preserve_local_fallback_denial(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pipecat.frames.frames import Frame
+    from pipecat.services.kokoro.tts import KokoroTTSSettings
+    from pipecat.transcriptions.language import Language
+
+    from tests.suites.unit.test_tts_providers import (
+        _AnsweringSynthesis,  # pyright: ignore[reportPrivateUsage]
+        _audio,  # pyright: ignore[reportPrivateUsage]
+        _delegated_voice,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.extensions import (
+        InferenceRouteUnavailable,
+        STTRoute,
+        TTSRoute,
+        WorkerPolicy,
+    )
+    from therapy.inference_routing import resolve_stt, resolve_tts
+    from therapy.integrations.pipecat import pipeline
+    from therapy.voice.fence import own_session
+
+    strict_tts_a = TTSRoute("elevenlabs", api_key="k-a", allow_local_fallback=False, route_id="tts-a")
+    strict_tts_b = TTSRoute("elevenlabs", api_key="k-b", allow_local_fallback=False, route_id="tts-b")
+    strict_stt_a = STTRoute("elevenlabs", api_key="k-a", allow_local_fallback=False, route_id="stt-a")
+    strict_stt_b = STTRoute("elevenlabs", api_key="k-b", allow_local_fallback=False, route_id="stt-b")
+    monkeypatch.setattr(extensions, "_worker_policies", (
+        WorkerPolicy(resolve_tts=lambda _acct: strict_tts_a, resolve_stt=lambda _acct: strict_stt_a),
+        WorkerPolicy(resolve_tts=lambda _acct: strict_tts_b, resolve_stt=lambda _acct: strict_stt_b),
+    ))
+
+    with pytest.raises(InferenceRouteUnavailable, match="multiple_routes") as tts_err:
+        resolve_tts("example")
+    assert not tts_err.value.allow_local_fallback
+    with pytest.raises(InferenceRouteUnavailable, match="multiple_routes") as stt_err:
+        resolve_stt("example")
+    assert not stt_err.value.allow_local_fallback
+
+    synthesis = _AnsweringSynthesis()
+    _delegated_voice(monkeypatch, synthesis)
+    voice = pipeline._bind_connection_voice(  # pyright: ignore[reportPrivateUsage]
+        KokoroTTSSettings(voice="af_heart", language=Language.EN),
+        account_id="example", route_unavailable=True,
+    )
+    voice._sample_rate = 16000  # pyright: ignore[reportPrivateUsage]
+
+    async def speak() -> list[Frame | None]:
+        return [frame async for frame in voice.run_tts("Conflicting strict resolvers.", "ctx-conflict")]
+
+    frames = asyncio.run(speak())
+    assert len(synthesis.requests) == 0
+    assert len(_audio(frames)) == 0
+
+    async def run_batch() -> None:
+        own_session("conflict-session", account_id="example")
+        with pytest.raises(pipeline._TranscriptionUnavailable):  # pyright: ignore[reportPrivateUsage]
+            await pipeline._heard_by_scribe(b"\x01\x10" * 1600, "en", 0.5, turn_id=None)  # pyright: ignore[reportPrivateUsage]
+
+    asyncio.run(run_batch())

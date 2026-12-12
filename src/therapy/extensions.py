@@ -121,9 +121,16 @@ type UnavailableReason = Literal[
 
 
 class InferenceRouteUnavailable(RuntimeError):
-    def __init__(self, reason: UnavailableReason, *, allow_local_fallback: bool = True) -> None:
+    def __init__(
+        self,
+        reason: UnavailableReason,
+        *,
+        allow_local_fallback: bool = True,
+        route_stamp: str | None = None,
+    ) -> None:
         self.reason: UnavailableReason = reason
         self.allow_local_fallback = allow_local_fallback
+        self.route_stamp = route_stamp
         super().__init__(reason)
 
 

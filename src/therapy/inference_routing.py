@@ -46,16 +46,18 @@ def _resolve[T](resolvers: Iterable[Callable[[], T | None]]) -> T | None:
         except InferenceRouteUnavailable as error:
             route = None
             failure = InferenceRouteUnavailable(
-                error.reason, allow_local_fallback=error.allow_local_fallback,
+                error.reason,
+                allow_local_fallback=error.allow_local_fallback,
+                route_stamp=error.route_stamp,
             )
         except Exception:
             route = None
-            failure = InferenceRouteUnavailable("resolver_error")
+            failure = InferenceRouteUnavailable("resolver_error", allow_local_fallback=False)
         if failure is not None:
             raise failure
         if route is not None:
             if selected is not None:
-                raise InferenceRouteUnavailable("multiple_routes")
+                raise InferenceRouteUnavailable("multiple_routes", allow_local_fallback=False)
             selected = route
     return selected
 
@@ -365,14 +367,19 @@ def local_stt_route_stamp(
     if not has_policy:
         return None
     has_current = any(policy.is_route_current is not None for policy in policies)
+    fallback_stamp: str | None = None
     if route is None and any(policy.resolve_stt is not None for policy in policies):
         try:
             route = resolve_stt(account_id)
         except InferenceRouteUnavailable as error:
             if not error.allow_local_fallback:
                 raise
+            fallback_stamp = error.route_stamp
             route = None
-    stamp = route.route_stamp if route is not None else ("" if has_current else None)
+    stamp = (
+        route.route_stamp if route is not None
+        else (fallback_stamp if fallback_stamp is not None else ("" if has_current else None))
+    )
     if stamp == "" and not has_current:
         stamp = None
     if not local_speech_permitted(account_id, slot, route_stamp=stamp):
