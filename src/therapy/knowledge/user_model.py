@@ -1188,10 +1188,12 @@ class UserModel:
                         (sid, [(col, _hash_text(srow[col])) for col in cols])
                     )
 
-        # Include matched uploaded filenames in sample_statements (up to 5 total)
-        # so confirmation and post-409 re-confirmation dialogs identify which
-        # files will be permanently erased (e.g. notes.txt vs draft.txt).
-        if len(samples) < 5 and research_doc_ids and self._table_exists(connection, "research_documents"):
+        # Include matched uploaded filenames in sample_statements so confirmation
+        # and post-409 re-confirmation dialogs identify which files will be erased
+        # (e.g. notes.txt vs draft.txt). When both derived memories and uploaded
+        # documents match, reserve a slot inside the first 3 displayed samples for
+        # at least one uploaded filename so 3+ claims never hide the sole file.
+        if research_doc_ids and self._table_exists(connection, "research_documents"):
             doc_cols_sample = {
                 str(r["name"])
                 for r in connection.execute("PRAGMA table_info(research_documents)")
@@ -1199,15 +1201,25 @@ class UserModel:
             if "filename" in doc_cols_sample:
                 sample_ids = research_doc_ids[:5]
                 placeholders = ",".join("?" for _ in sample_ids)
+                doc_samples: list[str] = []
                 for sdoc in connection.execute(
                     f"SELECT filename FROM research_documents WHERE id IN ({placeholders}) ORDER BY id",
                     tuple(sample_ids),
                 ):
                     fname = str(sdoc["filename"] or "").strip()
-                    if fname and fname not in samples:
-                        samples.append(fname)
-                    if len(samples) >= 5:
-                        break
+                    if fname and fname not in doc_samples and fname not in samples:
+                        doc_samples.append(fname)
+                if doc_samples:
+                    if samples:
+                        merged_samples = [
+                            *samples[:2],
+                            doc_samples[0],
+                            *samples[2:],
+                            *doc_samples[1:],
+                        ]
+                        samples = merged_samples[:5]
+                    else:
+                        samples = doc_samples[:5]
 
         derived_count = graph_claims + inbox_rows + summaries
         token_payload = json.dumps(
@@ -1763,7 +1775,7 @@ class UserModel:
         if not text_columns and "artifact_path" not in columns:
             return []
         from therapy.knowledge.research_ingest import (
-            ORIGINAL_TEXT_EXTRACTOR_VERSION,
+            min_trusted_original_text_version,
             strip_generated_markdown_markup,
         )
 
@@ -1811,7 +1823,15 @@ class UserModel:
             )
             doc_fmt = str(row["format"] or "").casefold() if "format" in columns else ""
             doc_fname = str(row["filename"] or "").casefold() if "filename" in columns else ""
-            is_html_doc = doc_fmt == "html" or doc_fname.endswith((".html", ".htm"))
+            doc_mtype = str(row["media_type"] or "").casefold() if "media_type" in columns else ""
+            min_ver = min_trusted_original_text_version(
+                fmt=doc_fmt, filename=doc_fname, media_type=doc_mtype
+            )
+            is_html_doc = (
+                doc_fmt == "html"
+                or doc_fname.endswith((".html", ".htm"))
+                or doc_mtype == "text/html"
+            )
             has_disk_artifact = False
             if has_artifact_path and row["artifact_path"]:
                 art_check_path = (self.data_dir / str(row["artifact_path"])).resolve()
@@ -1819,10 +1839,13 @@ class UserModel:
                     art_check_path.is_relative_to(artifact_root)
                     and art_check_path.is_file()
                 )
-            stale_html_on_disk = (
-                is_html_doc
-                and orig_ver < ORIGINAL_TEXT_EXTRACTOR_VERSION
-                and has_disk_artifact
+            cache_is_current = orig_row is not None and orig_ver >= min_ver
+            # For HTML documents with either a current original-text cache or
+            # artifact bytes on disk, ignore unedited generated blocks (which may
+            # predate an HTML extractor upgrade and survive export/restore) and
+            # keep only owner-edited blocks plus authoritative visible HTML text.
+            html_authoritative_orig = is_html_doc and (
+                cache_is_current or has_disk_artifact
             )
             block_match = False
             doc_has_blocks = False
@@ -1840,11 +1863,7 @@ class UserModel:
                 ).fetchall()
                 doc_has_blocks = bool(block_rows)
                 for block in block_rows:
-                    if stale_html_on_disk:
-                        # For stale pre-current HTML documents whose original artifact
-                        # is on disk, ignore stale generated blocks (such as v5
-                        # <template>/<noscript> or v3 merged disclosures) and keep
-                        # only owner-edited blocks authoritative before fresh extraction.
+                    if html_authoritative_orig:
                         is_owner_edit = (
                             has_block_method
                             and str(block["extraction_method"] or "") == "owner_edit"
@@ -1868,7 +1887,7 @@ class UserModel:
                 # "cobalt.pdf" already matches "cobalt" even when OCR is offline).
                 for name in text_columns:
                     if name == "extracted_markdown" and (
-                        doc_has_blocks or stale_html_on_disk
+                        doc_has_blocks or html_authoritative_orig
                     ):
                         continue
                     raw_val = str(row[name] or "")
@@ -1884,7 +1903,7 @@ class UserModel:
                         break
             artifact_match = False
             if not block_match and not doc_text_match:
-                if orig_row is not None and orig_ver >= ORIGINAL_TEXT_EXTRACTOR_VERSION:
+                if cache_is_current and orig_row is not None:
                     artifact_match = boundary_matches(value, str(orig_row["text"]))
                 else:
                     # Stale pre-current cache or missing cache: re-extract the

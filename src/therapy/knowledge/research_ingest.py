@@ -47,8 +47,8 @@ _NON_VISIBLE_HTML: frozenset[str] = frozenset(
 _NON_VISIBLE_INPUT_TYPES: frozenset[str] = frozenset(
     {"hidden", "checkbox", "radio", "file", "range", "color", "password"}
 )
-_TEXT_PLACEHOLDER_INPUT_TYPES: frozenset[str] = frozenset(
-    {"", "text", "search", "url", "tel", "email", "number"}
+_PLACEHOLDER_INPUT_TYPES: frozenset[str] = frozenset(
+    {"", "text", "search", "url", "tel", "email", "number", "password"}
 )
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _SPACE_RE = re.compile(r"\s+")
@@ -363,7 +363,27 @@ class TesseractOCR:
         return result
 
 
-ORIGINAL_TEXT_EXTRACTOR_VERSION = 6
+ORIGINAL_TEXT_EXTRACTOR_VERSION = 7
+_NON_HTML_MIN_ORIGINAL_TEXT_VERSION = 5
+
+
+def min_trusted_original_text_version(
+    *, fmt: str = "", filename: str = "", media_type: str = ""
+) -> int:
+    """Return the minimum cached original-text version trusted for this format.
+
+    HTML extraction evolved through v7 (block separation, visible regions,
+    hidden template/noscript exclusion, and populated placeholder suppression).
+    Non-HTML formats (plain text, Markdown, digital/scanned PDF, PNG/TIFF OCR)
+    have been complete since v5, so an HTML-only bump does not invalidate
+    already-complete offline OCR caches while still rejecting incomplete v1-v4 caches.
+    """
+    f = fmt.casefold()
+    name = filename.casefold()
+    mtype = media_type.casefold()
+    if f == "html" or name.endswith((".html", ".htm")) or mtype == "text/html":
+        return ORIGINAL_TEXT_EXTRACTOR_VERSION
+    return _NON_HTML_MIN_ORIGINAL_TEXT_VERSION
 
 _GENERATED_MARKUP_RE = re.compile(
     r"<!--\s*anchor:[^>]*-->|\[OCR REVIEW REQUIRED\]|^##\s+Page\s+\d+\s*$",
@@ -395,11 +415,19 @@ class _SafeHTMLParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self._ignored_tags = ignored_tags
         self.ignored_depth = 0
+        self._head_depth = 0
+        self._textarea_placeholder = ""
         self.current_tag: str | None = None
         self.current_heading: str | None = None
         self._heading_emitted = True
         self.buffer: list[str] = []
         self.blocks: list[tuple[str | None, str]] = []
+        self.has_body_blocks = False
+
+    def _emit_block(self, heading: str | None, text: str) -> None:
+        self.blocks.append((heading, text))
+        if self._head_depth == 0 and self.current_tag != "title":
+            self.has_body_blocks = True
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in self._ignored_tags:
@@ -407,22 +435,28 @@ class _SafeHTMLParser(HTMLParser):
             return
         if self.ignored_depth:
             return
+        if tag == "head":
+            self._head_depth += 1
         if tag == "input":
             self._flush()
             attr_map = {k.lower(): (v or "") for k, v in attrs if k}
             input_type = attr_map.get("type", "text").strip().lower()
             if input_type != "hidden":
+                raw_value = attr_map.get("value", "")
+                has_value = bool(raw_value)
                 visible_attrs: list[str] = []
-                if input_type not in _NON_VISIBLE_INPUT_TYPES:
-                    visible_attrs.append(attr_map.get("value", ""))
-                if input_type in _TEXT_PLACEHOLDER_INPUT_TYPES:
+                if input_type not in _NON_VISIBLE_INPUT_TYPES and raw_value:
+                    visible_attrs.append(raw_value)
+                # Browsers render placeholder text only when the control's value
+                # is empty (including empty password inputs), and hide it once populated.
+                if input_type in _PLACEHOLDER_INPUT_TYPES and not has_value:
                     visible_attrs.append(attr_map.get("placeholder", ""))
                 if input_type == "image":
                     visible_attrs.append(attr_map.get("alt", ""))
                 for raw_attr in visible_attrs:
                     normalized = _normalize(raw_attr)
                     if normalized:
-                        self.blocks.append((self.current_heading, normalized))
+                        self._emit_block(self.current_heading, normalized)
                         self._heading_emitted = True
             return
         if tag == "img":
@@ -430,7 +464,7 @@ class _SafeHTMLParser(HTMLParser):
             alt = _normalize(attr_map.get("alt", ""))
             if alt:
                 self._flush()
-                self.blocks.append((self.current_heading, alt))
+                self._emit_block(self.current_heading, alt)
                 self._heading_emitted = True
             return
         if tag in _HTML_BLOCK_TAGS:
@@ -438,16 +472,28 @@ class _SafeHTMLParser(HTMLParser):
             self.current_tag = tag
             if tag == "textarea":
                 attr_map = {k.lower(): (v or "") for k, v in attrs if k}
-                placeholder = _normalize(attr_map.get("placeholder", ""))
-                if placeholder:
-                    self.blocks.append((self.current_heading, placeholder))
-                    self._heading_emitted = True
+                self._textarea_placeholder = _normalize(attr_map.get("placeholder", ""))
 
     def handle_endtag(self, tag: str) -> None:
         if tag in self._ignored_tags:
             self.ignored_depth = max(0, self.ignored_depth - 1)
             return
-        if not self.ignored_depth and tag in _HTML_BLOCK_TAGS:
+        if self.ignored_depth:
+            return
+        if tag == "head":
+            self._head_depth = max(0, self._head_depth - 1)
+        if tag == "textarea":
+            body = _normalize("".join(self.buffer))
+            self.buffer.clear()
+            displayed = body or self._textarea_placeholder
+            self._textarea_placeholder = ""
+            if displayed:
+                self._emit_block(self.current_heading, displayed)
+                self._heading_emitted = True
+            if tag == self.current_tag:
+                self.current_tag = None
+            return
+        if tag in _HTML_BLOCK_TAGS:
             self._flush()
             if tag == self.current_tag:
                 self.current_tag = None
@@ -465,17 +511,20 @@ class _SafeHTMLParser(HTMLParser):
             return
         if self.current_tag and self.current_tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
             if self.current_heading is not None and not self._heading_emitted:
-                self.blocks.append((self.current_heading, self.current_heading))
+                self._emit_block(self.current_heading, self.current_heading)
             self.current_heading = text
             self._heading_emitted = False
         else:
-            self.blocks.append((self.current_heading, text))
+            self._emit_block(self.current_heading, text)
             self._heading_emitted = True
 
     def close(self) -> None:
         self._flush()
+        if self._textarea_placeholder:
+            self._emit_block(self.current_heading, self._textarea_placeholder)
+            self._textarea_placeholder = ""
         if self.current_heading is not None and not self._heading_emitted:
-            self.blocks.append((self.current_heading, self.current_heading))
+            self._emit_block(self.current_heading, self.current_heading)
             self._heading_emitted = True
         super().close()
 
@@ -535,11 +584,11 @@ def _html_blocks(text: str) -> list[SourceBlock]:
     parser = _SafeHTMLParser()
     parser.feed(text)
     parser.close()
-    if not parser.blocks:
-        # When an HTML document contains visible text only inside regions
+    if not parser.has_body_blocks:
+        # When an HTML document contains visible body text only inside regions
         # normally skipped for main-content indexing (header/footer/nav/form),
-        # fall back to all visible HTML regions so the upload stays ingestible
-        # while still excluding script/style/noscript/template/svg.
+        # even if a <head><title> block was present, fall back to all visible
+        # HTML regions while still excluding script/style/noscript/template/svg.
         parser = _SafeHTMLParser(ignored_tags=_NON_VISIBLE_HTML)
         parser.feed(text)
         parser.close()
@@ -983,6 +1032,7 @@ __all__ = [
     "TesseractOCR",
     "extract_searchable_source_text",
     "extract_source",
+    "min_trusted_original_text_version",
     "strip_generated_markdown_markup",
     "validate_input",
 ]

@@ -703,13 +703,15 @@ def _extract_possessive_subject_nps(
                     j += 1
                     head = noun
                 # Optional participant name right after a role noun (e.g. "friend Alex",
-                # "amigo Sam", "friend Luca"), stored as exact name tokens.
-                if (
+                # "friend Alex Rivera", "amigo Luca"), capturing multi-word names.
+                while (
                     j < len(norm_tokens)
                     and raw_tokens[j][0].isupper()
                     and norm_tokens[j] not in _SUBJECT_NP_STOP_WORDS
                     and norm_tokens[j] not in _POSSESSIVE_OBJECT_PREPS
                     and norm_tokens[j] not in _STATEMENT_NP_DETS
+                    and norm_tokens[j] not in _TEMPORAL_PROPER_NOUNS
+                    and norm_tokens[j] not in _LANGUAGE_PROPER_NOUNS
                 ):
                     name_tokens.add(norm_tokens[j])
                     j += 1
@@ -726,13 +728,15 @@ def _extract_possessive_subject_nps(
                     j += 1
                     post_steps += 1
                 # Optional participant name after post-nominal qualifiers
-                # (e.g. "tu hermano mayor Alex", "seu irmao mais velho Alex").
-                if (
+                # (e.g. "tu hermano mayor Alex Rivera", "seu irmao mais velho Alex").
+                while (
                     j < len(norm_tokens)
                     and raw_tokens[j][0].isupper()
                     and norm_tokens[j] not in _SUBJECT_NP_STOP_WORDS
                     and norm_tokens[j] not in _POSSESSIVE_OBJECT_PREPS
                     and norm_tokens[j] not in _STATEMENT_NP_DETS
+                    and norm_tokens[j] not in _TEMPORAL_PROPER_NOUNS
+                    and norm_tokens[j] not in _LANGUAGE_PROPER_NOUNS
                 ):
                     name_tokens.add(norm_tokens[j])
                     j += 1
@@ -796,7 +800,20 @@ def _extract_plain_named_subjects(
                     ):
                         after_framing = True
                 if at_clause_start or after_framing:
-                    subjects.append({low})
+                    full_name: set[str] = {low}
+                    k = idx + 1
+                    while (
+                        k < len(norm_tokens)
+                        and raw_tokens[k][0].isupper()
+                        and norm_tokens[k] not in _SUBJECT_NP_STOP_WORDS
+                        and norm_tokens[k] not in _POSSESSIVE_OBJECT_PREPS
+                        and norm_tokens[k] not in _STATEMENT_NP_DETS
+                        and norm_tokens[k] not in _TEMPORAL_PROPER_NOUNS
+                        and norm_tokens[k] not in _LANGUAGE_PROPER_NOUNS
+                    ):
+                        full_name.add(norm_tokens[k])
+                        k += 1
+                    subjects.append(full_name)
                     break
     return subjects
 

@@ -72,6 +72,72 @@ _TEXT_RECALL_DEADLINE_S = 1.5
 _BACKGROUND_RELEASE_TASKS: set[asyncio.Task[object]] = set()
 
 
+def _release_with_retry_sync(
+    release_fn: object,
+    *,
+    owner: str,
+    generation: str,
+    session_id: str,
+) -> None:
+    """Execute reservation release synchronously on a worker thread, retrying past SQLite timeouts."""
+    assert callable(release_fn)
+    retry_deadline = (
+        time.monotonic()
+        + FOREGROUND_REPLY_DEADLINE_S
+        + voice_commit_wait_s(CONNECT_TIMEOUT_S)
+        + 15.0
+    )
+    delay_s = 0.1
+    attempt_num = 0
+    while True:
+        attempt_num += 1
+        try:
+            failure = release_fn()
+        except (OSError, sqlite3.Error) as err:
+            remaining = retry_deadline - time.monotonic()
+            if remaining <= 0:
+                emit_event(
+                    "text_turn.release_failed",
+                    severity=logging.ERROR,
+                    component="dialogue",
+                    operation="release_reconnect_answer",
+                    outcome="exhausted",
+                    session_id=session_id,
+                    error_type=type(err).__name__,
+                    retry_count=attempt_num,
+                )
+                return
+            emit_event(
+                "text_turn.release_retry",
+                severity=logging.WARNING,
+                component="dialogue",
+                operation="release_reconnect_answer",
+                outcome="retry",
+                session_id=session_id,
+                error_type=type(err).__name__,
+                retry_count=attempt_num,
+            )
+            time.sleep(min(delay_s, remaining))
+            delay_s = min(delay_s * 2, 1.0)
+            continue
+        except BaseException as err:
+            emit_event(
+                "text_turn.release_failed",
+                severity=logging.ERROR,
+                component="dialogue",
+                operation="release_reconnect_answer",
+                outcome="error",
+                session_id=session_id,
+                error_type=type(err).__name__,
+            )
+            return
+        if isinstance(failure, tuple) and failure and isinstance(failure[0], int):
+            wake_assistant_commit(
+                AssistantTurnCommit(owner, generation, session_id, failure[0])
+            )
+        return
+
+
 def _schedule_background_release(
     release_fn: object,
     *,
@@ -94,6 +160,20 @@ def _schedule_background_release(
             attempt_num += 1
             try:
                 failure = await asyncio.to_thread(release_fn)
+            except RuntimeError:
+                # Default executor is shutting down: finish release on a dedicated thread
+                # so the reservation is never stranded during service shutdown.
+                threading.Thread(
+                    target=_release_with_retry_sync,
+                    args=(release_fn,),
+                    kwargs={
+                        "owner": owner,
+                        "generation": generation,
+                        "session_id": session_id,
+                    },
+                    name="text-turn-release-shutdown",
+                ).start()
+                return
             except (OSError, sqlite3.Error) as err:
                 remaining = retry_deadline - loop.time()
                 if remaining <= 0:
@@ -347,16 +427,6 @@ class TextTurnService:
                     never_dispatched=True,
                 )
 
-        loop = asyncio.get_running_loop()
-
-        def _schedule_from_worker() -> None:
-            _schedule_background_release(
-                _release_abandoned,
-                owner=owner,
-                generation=expected_generation,
-                session_id=session_id,
-            )
-
         def _admit_worker() -> bool:
             nonlocal admit_acquired, admit_released
             acquired = self.store.admit_reconnect_answer(
@@ -376,27 +446,15 @@ class TextTurnService:
                 if must_release:
                     admit_released = True
             if must_release:
-                try:
-                    loop.call_soon_threadsafe(_schedule_from_worker)
-                except RuntimeError:
-                    # Event loop already closed: perform bounded retry in-thread.
-                    retry_end = (
-                        time.monotonic()
-                        + FOREGROUND_REPLY_DEADLINE_S
-                        + voice_commit_wait_s(CONNECT_TIMEOUT_S)
-                        + 15.0
-                    )
-                    delay = 0.1
-                    while True:
-                        try:
-                            _release_abandoned()
-                            break
-                        except (OSError, sqlite3.Error):
-                            rem = retry_end - time.monotonic()
-                            if rem <= 0:
-                                break
-                            time.sleep(min(delay, rem))
-                            delay = min(delay * 2, 1.0)
+                # Run retryable release directly on this already-running worker
+                # thread so cancellation cleanup survives running loops, draining
+                # default executors, and already-closed loops identically.
+                _release_with_retry_sync(
+                    _release_abandoned,
+                    owner=owner,
+                    generation=expected_generation,
+                    session_id=session_id,
+                )
                 return False
             return True
 

@@ -4678,3 +4678,375 @@ def test_r17_restore_v3_html_form_hidden_roles_edited_token_and_admission_retry(
             assert res.reply == "Okay."
 
         asyncio.run(_run_admit_cancel())
+
+
+def test_r18_backup_roundtrip_placeholders_multiword_names_v5_ocr_shutdown_and_titled_regions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Permanent regressions for all R18 P1/P2 findings and historical mutation guards."""
+    import asyncio
+    import base64
+    import io
+    import json
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from typing import cast
+
+    from fastapi.testclient import TestClient
+    from PIL import Image, ImageDraw
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.suites.integration.test_context import SemanticTestEmbedder
+    from tests.suites.integration.test_research import SemanticEmbedder
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.data import DataSovereignty
+    from therapy.dialogue.text_turn import (
+        TextTurnService,
+        _empty_turn_context,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.knowledge.context import ContextAssembler
+    from therapy.knowledge.insight import InsightService
+    from therapy.knowledge.research import ResearchKB
+    from therapy.server import app as server_app
+
+    def _make_owner(
+        root: Path, mp: pytest.MonkeyPatch
+    ) -> tuple[DataSovereignty, ResearchKB, HttpTestClient]:
+        root.mkdir(parents=True, exist_ok=True)
+        mp.setenv("THERAPY_DATA_DIR", str(root))
+        _reset_app_singletons()
+        data = DataSovereignty(root)
+        kb = ResearchKB(root, embedder=SemanticEmbedder())
+        mp.setattr(server_app, "_model", lambda: data.model)
+        mp.setattr(server_app, "_research", lambda: kb)
+        return data, kb, cast(HttpTestClient, TestClient(server_app.app))
+
+    def _has_bytes(client: HttpTestClient, root: Path, raw: bytes) -> tuple[bool, bool]:
+        exp = cast(dict[str, object], client.get("/api/data/export").json())
+        files = cast(list[dict[str, object]], exp["files"])
+        in_export = any(
+            base64.b64decode(str(f["content_base64"])) == raw for f in files
+        )
+        docs = cast(
+            list[dict[str, object]],
+            ResearchKB(root, embedder=SemanticEmbedder()).export_all()["documents"],
+        )
+        in_lib = any(
+            base64.b64decode(str(d["artifact_base64"])) == raw for d in docs
+        )
+        return in_export, in_lib
+
+    def _apply_with_token(client: HttpTestClient, term: str) -> tuple[int, int]:
+        rule = {"kind": "never_store", "value": term}
+        prev = cast(
+            dict[str, object],
+            client.post("/api/graph/boundaries/preview", json=rule).json()["preview"],
+        )
+        resp = client.post(
+            "/api/graph/boundaries",
+            json={
+                **rule,
+                "expected_total": prev["total"],
+                "expected_research_documents": prev["research_documents"],
+                "expected_approval_token": prev["approval_token"],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        removed = cast(dict[str, int], resp.json()["removed"])
+        return (
+            cast(int, prev["research_documents"]),
+            int(removed["research_documents_removed"]),
+        )
+
+    # 1. P1 #1 + historical live/restore mutation guards:
+    #    Stale v5 generated HTML <template> block ("Cobalt") is ignored on live preview,
+    #    on same-owner export -> restore round trip, and on restore of a stale backup,
+    #    while an owner_edit "Cobalt" block IS matched and filtered.
+    for owner_edit in (False, True):
+        with monkeypatch.context() as mp:
+            root = tmp_path / f"r18-roundtrip-{owner_edit}"
+            data, kb, client = _make_owner(root, mp)
+            raw_tpl = (
+                b"<main>Garden checklist.</main><template><p>Cobalt</p></template>"
+            )
+            doc_id = int(
+                kb.ingest_bytes(raw_tpl, "notes.html", "text/html")["document_id"]
+            )
+            # Simulate a historical v5 generated <template> block alongside v5 cache.
+            with data.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO research_blocks
+                          (doc_id, anchor, heading, text, extraction_method, confidence, needs_review)
+                        VALUES (?, 'section-tpl-block-2', NULL, 'Cobalt', ?, 1.0, 0)
+                        """,
+                        (doc_id, "owner_edit" if owner_edit else "digital"),
+                    )
+                    conn.execute(
+                        "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
+                        (doc_id,),
+                    )
+            counts = _apply_with_token(client, "cobalt")
+            if owner_edit:
+                assert counts == (1, 1)
+                assert _has_bytes(client, root, raw_tpl) == (False, False)
+            else:
+                assert counts == (0, 0)
+                assert _has_bytes(client, root, raw_tpl) == (True, True)
+                downloaded = client.get("/api/data/export").json()
+                restored = client.post(
+                    "/api/data/restore",
+                    files={
+                        "file": (
+                            "backup.json",
+                            json.dumps(downloaded).encode("utf-8"),
+                            "application/json",
+                        )
+                    },
+                )
+                assert restored.status_code == 200, restored.text
+                assert _has_bytes(client, root, raw_tpl) == (True, True)
+                assert _apply_with_token(client, "cobalt") == (0, 0)
+
+    # 2. P1 #2: Populated inputs/textareas suppress placeholders; empty password placeholder matches.
+    form_cases = (
+        ("empty-text", "<input placeholder='Cobalt'>", 1),
+        ("filled-text", "<input value='Garden' placeholder='Cobalt'>", 0),
+        ("empty-textarea", "<textarea placeholder='Cobalt'></textarea>", 1),
+        ("filled-textarea", "<textarea placeholder='Cobalt'>Garden</textarea>", 0),
+        ("empty-password", "<input type='password' placeholder='Cobalt'>", 1),
+        ("filled-password", "<input type='password' value='Cobalt'>", 0),
+    )
+    for cname, markup, want in form_cases:
+        with monkeypatch.context() as mp:
+            root = tmp_path / f"r18-form-{cname}"
+            _data, kb, client = _make_owner(root, mp)
+            raw = f"<main>Garden checklist</main><form>{markup}</form>".encode()
+            kb.ingest_bytes(raw, "notes.html", "text/html")
+            assert _apply_with_token(client, "cobalt") == (want, want), cname
+            assert _has_bytes(client, root, raw) == (not want, not want), cname
+
+    # 3. P1 #3: Same-first-name full participant names (Alex Rivera vs Alex Silva) in EN/ES/PT.
+    name_cases = [
+        ("en", "Alex Rivera teaches Alex Silva French", "Alex Silva teaches Alex Rivera French", "French", ". Is that right?", "Yes", "It sounds like "),
+        ("es", "Alex Rivera enseña francés a Alex Silva", "Alex Silva enseña francés a Alex Rivera", "francés", ". ¿Es correcto?", "Sí", "Parece que "),
+        ("pt", "Alex Rivera ensina francês a Alex Silva", "Alex Silva ensina francês a Alex Rivera", "francês", ". Entendi direito?", "Sim", "Parece que "),
+    ]
+    for idx, (lang, claim, reverse, topic, ending, yes_word, frame) in enumerate(name_cases):
+        for framed in (False, True):
+            for swapped in (False, True):
+                r_dir = tmp_path / f"r18-fullname-{idx}-{framed}-{swapped}"
+                r_dir.mkdir()
+                data_r = DataSovereignty(r_dir)
+                sid_r = data_r.store.create_session()
+                nid: int | None = None
+                for origin in ("one", "one", "two"):
+                    nid = data_r.model.upsert_node("pattern", claim, session_id=origin)
+                assert nid is not None
+                target_id = nid
+                assert data_r.model.propose(target_id)
+                svc_ins = InsightService(data_r.model)
+                ctx_r = ContextAssembler(
+                    data_r.model,
+                    data_r.store,
+                    embedder=SemanticTestEmbedder(),
+                    insight_service=svc_ins,
+                )
+                reflection = (frame if framed else "") + (reverse if swapped else claim) + ending
+
+                class _FullNameResponder:
+                    def __init__(self, expected_topic: str, refl: str) -> None:
+                        self._topic = expected_topic
+                        self._refl = refl
+
+                    async def respond(
+                        self, text: str, context: TurnContext, **_kw: object
+                    ) -> str:
+                        if text == self._topic:
+                            assert context["insight"]
+                            return self._refl
+                        return "OK."
+
+                svc_r = TextTurnService(
+                    store=data_r.store,
+                    model=data_r.model,
+                    context=ctx_r,
+                    responder=_FullNameResponder(topic, reflection),
+                )
+
+                async def _run_full(
+                    service: TextTurnService = svc_r,
+                    t: str = topic,
+                    lg: str = lang,
+                    sid: str = sid_r,
+                    yw: str = yes_word,
+                    node_pk: int = target_id,
+                    expected_refl: str = reflection,
+                    ins: InsightService = svc_ins,
+                    sov: DataSovereignty = data_r,
+                ) -> tuple[str, str]:
+                    first = await service.turn(t, lg, session_id=sid)
+                    assert first.reply == expected_refl
+                    st = str(ins.list()[0]["state"])
+                    await service.turn(yw, lg, session_id=sid)
+                    node_after = sov.model.get_node(node_pk)
+                    assert node_after is not None
+                    return st, str(node_after["status"])
+
+                actual = asyncio.run(_run_full())
+                expected = ("queued", "proposed") if swapped else ("delivered", "confirmed")
+                assert actual == expected, (lang, framed, swapped, actual)
+
+    # 4. P2 #4: Offline v5 PNG OCR cache stays readable without 503; v1 incomplete still returns 503.
+    img = Image.new("RGB", (300, 100), "white")
+    ImageDraw.Draw(img).text((20, 40), "Cobalt", fill="black")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    png_raw = buf.getvalue()
+    for ver, expect_status in ((5, 200), (1, 503)):
+        with monkeypatch.context() as mp:
+            root = tmp_path / f"r18-ocr-v{ver}"
+            data, kb, client = _make_owner(root, mp)
+            doc_id = int(kb.ingest_bytes(png_raw, "scan.png", "image/png")["document_id"])
+            detail = kb.document(doc_id)
+            assert detail is not None
+            for blk in cast(list[dict[str, object]], detail["blocks"]):
+                assert kb.correct_block(doc_id, str(blk["anchor"]), "Reviewed garden worksheet.")
+            with data.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+                with conn:
+                    conn.execute(
+                        "UPDATE research_original_text SET text = 'Cobalt', extractor_version = ? WHERE doc_id = ?",
+                        (ver, doc_id),
+                    )
+            empty_tess = tmp_path / f"r18-empty-tess-{ver}"
+            empty_tess.mkdir()
+            mp.setenv("TESSDATA_PREFIX", str(empty_tess))
+            prev_resp = client.post(
+                "/api/graph/boundaries/preview",
+                json={"kind": "never_store", "value": "cobalt"},
+            )
+            assert prev_resp.status_code == expect_status, (ver, prev_resp.text)
+
+    # 5. P2 #5: Cancelled committed admission during draining executor shutdown still releases lease.
+    d_sh = tmp_path / "r18-shutdown-draining"
+    d_sh.mkdir()
+    data_sh = DataSovereignty(d_sh)
+    sid_sh = data_sh.store.create_session()
+    admitted_sh, return_sh, shutdown_sh, released_sh = Event(), Event(), Event(), Event()
+    resp_sh: list[int] = []
+    real_admit_sh = data_sh.store.admit_reconnect_answer
+    real_rel_sh = data_sh.store.release_reconnect_answer
+
+    def _held_sh(*args: object, **kwargs: object) -> bool:
+        ok = real_admit_sh(*args, **kwargs)  # type: ignore[arg-type]
+        if ok and not admitted_sh.is_set():
+            admitted_sh.set()
+            assert return_sh.wait(8.0)
+        return ok
+
+    def _rel_sh(*args: object, **kwargs: object) -> tuple[int, str] | None:
+        try:
+            return real_rel_sh(*args, **kwargs)  # type: ignore[arg-type]
+        finally:
+            released_sh.set()
+
+    class _CtxSh:
+        def assemble(self, *_a: object, **_kw: object) -> TurnContext:
+            return _empty_turn_context()
+
+    class _ReplySh:
+        async def respond(self, *_a: object, **_kw: object) -> str:
+            resp_sh.append(1)
+            return "Okay."
+
+    class _ObservedExec(ThreadPoolExecutor):
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            shutdown_sh.set()
+            super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    def _drain_job() -> None:
+        assert shutdown_sh.wait(8.0)
+        return_sh.set()
+        time.sleep(0.3)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(data_sh.store, "admit_reconnect_answer", _held_sh)
+        mp.setattr(data_sh.store, "release_reconnect_answer", _rel_sh)
+
+        async def _first_sh() -> None:
+            loop = asyncio.get_running_loop()
+            loop.set_default_executor(_ObservedExec(max_workers=3))
+            loop.run_in_executor(None, _drain_job)
+            svc_sh = TextTurnService(
+                store=data_sh.store,
+                model=data_sh.model,
+                context=_CtxSh(),  # type: ignore[arg-type]
+                responder=_ReplySh(),
+            )
+            task = asyncio.create_task(
+                svc_sh.turn("Hello", "en", session_id=sid_sh, submission_id="r18-sh")
+            )
+            assert await asyncio.to_thread(admitted_sh.wait, 5.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(_first_sh())
+        assert released_sh.is_set()
+        assert resp_sh == []
+        svc_retry = TextTurnService(
+            store=data_sh.store,
+            model=data_sh.model,
+            context=_CtxSh(),  # type: ignore[arg-type]
+            responder=_ReplySh(),
+        )
+        retry_res = asyncio.run(
+            asyncio.wait_for(
+                svc_retry.turn("Hello", "en", session_id=sid_sh, submission_id="r18-sh"),
+                3.0,
+            )
+        )
+        assert retry_res.reply == "Okay."
+
+    # 7. P2 #7: 3 matching claims + 1 upload reserves a visible slot in samples[:3] for filename.
+    with monkeypatch.context() as mp:
+        root_m = tmp_path / "r18-mixed-samples"
+        data_m, kb_m, client_m = _make_owner(root_m, mp)
+        for text_m in ("Study cobalt", "Paint with cobalt", "Read about cobalt"):
+            data_m.model.add_user_statement("goal", text_m)
+        kb_m.ingest_bytes(b"Cobalt worksheet.", "notes.txt", "text/plain")
+        prev_m = cast(
+            dict[str, object],
+            client_m.post(
+                "/api/graph/boundaries/preview",
+                json={"kind": "never_store", "value": "cobalt"},
+            ).json()["preview"],
+        )
+        samples_m = cast(list[str], prev_m["sample_statements"])
+        assert "notes.txt" in samples_m[:3], samples_m
+
+    # 8. P2 #8: Titled HTML with body inside form/header/footer/nav indexes its body paragraph.
+    for tag in ("form", "header", "footer", "nav"):
+        with monkeypatch.context() as mp:
+            root_t = tmp_path / f"r18-titled-{tag}"
+            _data_t, _kb_t, client_t = _make_owner(root_t, mp)
+            body_text = "My garden worksheet describes cobalt pigments."
+            raw_t = (
+                f"<html><head><title>Worksheet</title></head><body><{tag}><p>{body_text}</p></{tag}></body></html>"
+            ).encode()
+            up_t = client_t.post(
+                "/api/research/ingest",
+                files={"file": ("notes.html", raw_t, "text/html")},
+            )
+            assert up_t.status_code == 200, (tag, up_t.text)
+            did_t = int(cast(dict[str, object], up_t.json()["ingest"])["document_id"])  # type: ignore[arg-type]
+            doc_t = cast(
+                dict[str, object],
+                client_t.get(f"/api/research/{did_t}").json()["document"],
+            )
+            blks_t = [str(b["text"]) for b in cast(list[dict[str, object]], doc_t["blocks"])]
+            assert any(body_text in b for b in blks_t), (tag, blks_t)

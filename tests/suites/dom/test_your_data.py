@@ -828,6 +828,7 @@ def test_erasure_reconfirms_when_restore_reuses_previewed_document_id_at_320px(
         first_dialog = sheet.inner_text()
         assert "1 uploaded document" in sheet.locator("h3").inner_text()
         assert "notes.txt" in first_dialog
+        assert "Matching items changed" not in first_dialog
 
         restored = cast(
             httpx.Response,
@@ -853,6 +854,7 @@ def test_erasure_reconfirms_when_restore_reuses_previewed_document_id_at_320px(
         )
         second_dialog = sheet.inner_text()
         assert first_dialog != second_dialog
+        assert "Matching items changed" in second_dialog
         assert "draft.txt" in second_dialog
         assert calls[-1][0] == "/api/graph/boundaries"
         assert calls[-1][2] == 409

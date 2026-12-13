@@ -678,6 +678,7 @@ class DataSovereignty:
                 from therapy.knowledge.research_ingest import (
                     ORIGINAL_TEXT_EXTRACTOR_VERSION,
                     extract_searchable_source_text,
+                    min_trusted_original_text_version,
                 )
 
                 research_original_texts: dict[str, str] = {}
@@ -711,7 +712,12 @@ class DataSovereignty:
                     if not isinstance(raw_doc_id, int):
                         continue
                     key_id = str(raw_doc_id)
-                    if cached_versions.get(key_id, 0) >= ORIGINAL_TEXT_EXTRACTOR_VERSION:
+                    min_ver = min_trusted_original_text_version(
+                        fmt=str(doc_row.get("format") or ""),
+                        filename=str(doc_row.get("filename") or ""),
+                        media_type=str(doc_row.get("media_type") or ""),
+                    )
+                    if cached_versions.get(key_id, 0) >= min_ver:
                         continue
                     rel_art = doc_row.get("artifact_path")
                     if not isinstance(rel_art, str) or not rel_art:
@@ -1425,6 +1431,7 @@ class DataSovereignty:
         from therapy.knowledge.research_ingest import (
             ORIGINAL_TEXT_EXTRACTOR_VERSION,
             extract_searchable_source_text,
+            min_trusted_original_text_version,
             strip_generated_markdown_markup,
         )
 
@@ -1434,31 +1441,7 @@ class DataSovereignty:
             for row in filtered["research_blocks"]
             if isinstance(row.get("doc_id"), int)
         }
-        doc_text_cols = (
-            "source_title",
-            "source_ref",
-            "filename",
-            "extracted_markdown",
-        )
-        for row in filtered["research_documents"]:
-            raw_id = row.get("id")
-            if not isinstance(raw_id, int):
-                continue
-            for col in doc_text_cols:
-                if col == "extracted_markdown" and raw_id in docs_with_blocks:
-                    continue
-                raw_col = row.get(col)
-                if not isinstance(raw_col, str) or not raw_col:
-                    continue
-                candidate = (
-                    strip_generated_markdown_markup(raw_col)
-                    if col == "extracted_markdown"
-                    else raw_col
-                )
-                if matches_any(candidate):
-                    matched_doc_ids.add(raw_id)
-                    break
-        stale_html_with_bytes: set[int] = set()
+        html_authoritative_orig: set[int] = set()
         research_root = (
             (data_dir / "research" / "sources").resolve()
             if data_dir is not None
@@ -1478,7 +1461,18 @@ class DataSovereignty:
             )
             fmt = str(row.get("format") or "").casefold()
             fname = str(row.get("filename") or "").casefold()
-            is_html = fmt == "html" or fname.endswith((".html", ".htm"))
+            mtype = str(row.get("media_type") or "").casefold()
+            is_html = fmt == "html" or fname.endswith((".html", ".htm")) or mtype == "text/html"
+            if not is_html:
+                continue
+            min_ver = min_trusted_original_text_version(
+                fmt=fmt, filename=fname, media_type=mtype
+            )
+            has_current_cache = (
+                research_original_texts is not None
+                and key_id in research_original_texts
+                and doc_ver >= min_ver
+            )
             artifact_path = row.get("artifact_path")
             has_bytes = False
             if isinstance(artifact_path, str):
@@ -1490,16 +1484,45 @@ class DataSovereignty:
                         staged_path.is_relative_to(research_root)
                         and staged_path.is_file()
                     )
-            if is_html and doc_ver < ORIGINAL_TEXT_EXTRACTOR_VERSION and has_bytes:
-                stale_html_with_bytes.add(raw_id)
+            # For HTML documents with a current original-text cache or artifact
+            # bytes, the HTML visible-text extractor is authoritative for all
+            # unedited content; generated blocks from earlier extractor versions
+            # (e.g. v3 joined summary/body or v5 <template>/<noscript>) are ignored
+            # even after an export/restore round trip, while owner-edited blocks
+            # always remain authoritative.
+            if has_current_cache or has_bytes:
+                html_authoritative_orig.add(raw_id)
+        doc_text_cols = (
+            "source_title",
+            "source_ref",
+            "filename",
+            "extracted_markdown",
+        )
+        for row in filtered["research_documents"]:
+            raw_id = row.get("id")
+            if not isinstance(raw_id, int):
+                continue
+            for col in doc_text_cols:
+                if col == "extracted_markdown" and (
+                    raw_id in docs_with_blocks or raw_id in html_authoritative_orig
+                ):
+                    continue
+                raw_col = row.get(col)
+                if not isinstance(raw_col, str) or not raw_col:
+                    continue
+                candidate = (
+                    strip_generated_markdown_markup(raw_col)
+                    if col == "extracted_markdown"
+                    else raw_col
+                )
+                if matches_any(candidate):
+                    matched_doc_ids.add(raw_id)
+                    break
         for row in filtered["research_blocks"]:
             blk_doc_id = row.get("doc_id")
             if not isinstance(blk_doc_id, int):
                 continue
-            if blk_doc_id in stale_html_with_bytes:
-                # Stale pre-current HTML generated blocks (e.g. v3 joined summary/body
-                # or v5 <template>/<noscript>) are re-evaluated from the artifact bytes
-                # below; only owner-edited blocks remain authoritative here.
+            if blk_doc_id in html_authoritative_orig:
                 is_owner_edit = (
                     row.get("extraction_method") == "owner_edit"
                     or bool(row.get("edited_at"))
@@ -1528,7 +1551,12 @@ class DataSovereignty:
                     if research_original_text_versions
                     else research_original_texts_version
                 )
-                cache_is_current = doc_ver >= ORIGINAL_TEXT_EXTRACTOR_VERSION
+                min_ver = min_trusted_original_text_version(
+                    fmt=str(row.get("format") or ""),
+                    filename=str(row.get("filename") or ""),
+                    media_type=str(row.get("media_type") or ""),
+                )
+                cache_is_current = doc_ver >= min_ver
                 if cached_orig is not None and cache_is_current:
                     if matches_any(cached_orig):
                         matched_doc_ids.add(doc_id)
