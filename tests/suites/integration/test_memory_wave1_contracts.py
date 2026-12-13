@@ -3659,3 +3659,262 @@ def test_r14_dispatch_concurrency_sources_formats_and_language_contracts(
         assert edited_after_validate == [True]
         assert target_msgs
         assert goal_v not in str(recall_mod._memory_notes(target_msgs[0]))  # pyright: ignore[reportPrivateUsage]
+
+
+def test_r15_erasure_binding_roles_cancellation_html_history_and_offline_filename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Permanent regression checks for Wave 1 R15 P1 and P2 findings."""
+    import sqlite3
+    import time
+    from threading import Event, Timer
+
+    from tests.suites.integration.test_research import SemanticEmbedder
+    from therapy.data import DataSovereignty
+    from therapy.dialogue.text_turn import (
+        TextTurnService,
+        _empty_turn_context,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.knowledge.insight import DeliveredInsight, reflection_surfaced_in_reply
+    from therapy.knowledge.research import ResearchKB
+    from therapy.knowledge.research_ingest import extract_source
+    from therapy.knowledge.user_model import (
+        BoundaryPreviewMismatch,
+        meaningful_topic_overlap,
+    )
+
+    # 1. R15 P1 #1: add_boundary rejects when a new uploaded original replaces a previewed memory
+    #    with unchanged total == 1 (binding expected_research_documents & expected_research_document_ids).
+    d1 = tmp_path / "r15-erase-bind"
+    d1.mkdir()
+    data1 = DataSovereignty(d1)
+    kb1 = ResearchKB(d1, embedder=SemanticEmbedder())
+    node1 = data1.model.add_user_statement("goal", "Study cobalt paints")
+    assert node1 is not None
+    prev1 = data1.model.preview_boundary("never_store", "cobalt")
+    assert prev1["total"] == 1
+    assert prev1["research_documents"] == 0
+    assert prev1["research_document_ids"] == []
+    assert data1.model.delete_node(node1)
+    kb1.ingest_bytes(b"My cobalt planting worksheet.", "worksheet.txt", "text/plain")
+    with pytest.raises(BoundaryPreviewMismatch) as exc_info:
+        data1.model.add_boundary(
+            "never_store",
+            "cobalt",
+            expected_total=prev1["total"],
+            expected_research_documents=prev1["research_documents"],
+            expected_research_document_ids=prev1["research_document_ids"],
+        )
+    assert exc_info.value.preview["research_documents"] == 1
+    assert len(cast(list[object], kb1.export_all()["documents"])) == 1
+
+    # 2. R15 P1 #2 & P2 #8: Reverse teacher/learner role swaps in EN/ES/PT, grounded older-brother
+    #    family claims, and direct Minecraft questions with helps/ayuda/ajuda paraphrases.
+    def _ins15(claim: str) -> DeliveredInsight:
+        return {
+            "insight_id": "15",
+            "delivery_token": "tok-r15",
+            "claim_kind": "node",
+            "claim_id": 15,
+            "reflection": f"Notice: {claim}",
+        }
+
+    for claim, reply, expected in (
+        ("Your brother is teaching you French", "You are teaching your brother French. Is that right?", False),
+        ("Tu hermano te enseña francés", "Enseñas francés a tu hermano. ¿Es correcto?", False),
+        ("Seu irmão ensina francês para você", "Você ensina francês para seu irmão. Entendi direito?", False),
+        ("Your brother is teaching you French", "Your brother is teaching you French. Is that right?", True),
+        ("Tu hermano te enseña francés", "Tu hermano te enseña francés. ¿Es correcto?", True),
+        ("Seu irmão ensina francês para você", "Seu irmão ensina francês para você. Entendi direito?", True),
+        ("Your older brother is teaching you French", "Your older brother is teaching you French. Is that right?", True),
+        ("Tu hermano mayor te enseña francés", "Tu hermano mayor te enseña francés. ¿Es correcto?", True),
+        ("Seu irmão mais velho ensina francês para você", "Seu irmão mais velho ensina francês para você. Entendi direito?", True),
+    ):
+        assert reflection_surfaced_in_reply(reply, _ins15(claim)) is expected, (claim, reply)
+
+    for stmt, query in (
+        ("Minecraft helps me unwind", "How can I improve my Minecraft builds?"),
+        ("Minecraft me ayuda a relajarme", "¿Cómo puedo mejorar mis mapas de Minecraft?"),
+        ("Minecraft me ajuda a relaxar", "Como posso melhorar meus mapas de Minecraft?"),
+    ):
+        assert meaningful_topic_overlap(query, stmt) is True, (stmt, query)
+
+    # 3. R15 P1 #3: Cancelling during admit_reconnect_answer after SQLite commits but before worker
+    #    returns releases and refunds the token immediately with zero responder calls.
+    d3 = tmp_path / "r15-cancel-admit"
+    d3.mkdir()
+    data3 = DataSovereignty(d3)
+    sid3 = data3.store.create_session()
+    admitted_ev, deliver_ev, done_ev = Event(), Event(), Event()
+    captured_ids: list[int] = []
+    dispatches3: list[int] = []
+
+    class _MinCtx3:
+        def assemble(self, *_a: object, **_kw: object) -> TurnContext:
+            return _empty_turn_context()
+
+    class _Reply3:
+        async def respond(self, *_a: object, **_kw: object) -> str:
+            dispatches3.append(1)
+            return "Okay."
+
+    svc3 = TextTurnService(
+        store=data3.store,
+        model=data3.model,
+        context=_MinCtx3(),  # type: ignore[arg-type]
+        responder=_Reply3(),
+    )
+    orig_admit3 = data3.store.admit_reconnect_answer
+
+    def _recording_admit(s: str, i: int, token: str, **kw: object) -> bool:
+        acquired = orig_admit3(s, i, token, **kw)  # type: ignore[arg-type]
+        if not captured_ids and acquired:
+            captured_ids.append(i)
+            admitted_ev.set()
+            assert deliver_ev.wait(5.0)
+            done_ev.set()
+        return acquired
+
+    with monkeypatch.context() as mp:
+        mp.setattr(data3.store, "admit_reconnect_answer", _recording_admit)
+
+        async def _send_and_cancel() -> None:
+            task = asyncio.create_task(svc3.turn("Hello", "en", session_id=sid3))
+            assert await asyncio.to_thread(admitted_ev.wait, 5.0)
+            task.cancel()
+            deliver_ev.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert await asyncio.to_thread(done_ev.wait, 5.0)
+            await asyncio.sleep(0.1)
+
+        asyncio.run(_send_and_cancel())
+    assert dispatches3 == []
+    with sqlite3.connect(data3.db_path) as conn:
+        row3 = conn.execute(
+            "SELECT reconnect_attempt_count, reconnect_attempt_token FROM turns WHERE id = ?",
+            (captured_ids[0],),
+        ).fetchone()
+    assert row3 == (0, None)
+    assert orig_admit3(sid3, captured_ids[0], "retry-tok", hold_seconds=1.0) is True
+
+    # 4. R15 P2 #5: Cancelling while an external SQLite writer holds BEGIN IMMEDIATE returns
+    #    promptly (< 0.45s) rather than waiting for the 0.9s writer.
+    d5 = tmp_path / "r15-writer-cancel"
+    d5.mkdir()
+    data5 = DataSovereignty(d5)
+    sid5 = data5.store.create_session()
+    svc5 = TextTurnService(
+        store=data5.store,
+        model=data5.model,
+        context=_MinCtx3(),  # type: ignore[arg-type]
+        responder=_Reply3(),
+    )
+    lock_conn = sqlite3.connect(
+        data5.db_path, isolation_level=None, check_same_thread=False
+    )
+    orig_hold5 = data5.store.hold_responder_handoff
+    hold_entered = Event()
+
+    def _hold_and_signal(s: str, g: str) -> object:
+        hold_entered.set()
+        return orig_hold5(s, g)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(data5.store, "hold_responder_handoff", _hold_and_signal)
+
+        async def _cancel_under_writer() -> None:
+            orig_confirm5 = data5.store.confirm_responder_handoff
+
+            def _lock_after_confirm(s: str, g: str) -> tuple[str, int, int]:
+                res = orig_confirm5(s, g)
+                lock_conn.execute("BEGIN IMMEDIATE")
+                return res
+
+            mp.setattr(data5.store, "confirm_responder_handoff", _lock_after_confirm)
+            task = asyncio.create_task(svc5.turn("Hello", "en", session_id=sid5))
+            assert await asyncio.to_thread(hold_entered.wait, 5.0)
+            await asyncio.sleep(0.05)
+            timer = Timer(0.8, lambda: lock_conn.execute("ROLLBACK"))
+            timer.start()
+            try:
+                t0 = time.monotonic()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert time.monotonic() - t0 < 0.45
+            finally:
+                timer.cancel()
+                if lock_conn.in_transaction:
+                    lock_conn.execute("ROLLBACK")
+                lock_conn.close()
+
+        asyncio.run(_cancel_under_writer())
+
+    # 5. R15 P1 #4: HTML <details open><summary>Garden</summary>Cobalt</details> keeps word separation.
+    d4 = tmp_path / "r15-html-details"
+    d4.mkdir()
+    data4 = DataSovereignty(d4)
+    kb4 = ResearchKB(d4, embedder=SemanticEmbedder())
+    html_raw = b"<html><body><details open><summary>Garden</summary>Cobalt</details></body></html>"
+    blocks4 = [b.text for b in extract_source(html_raw, "guide.html", "text/html").blocks]
+    assert blocks4 == ["Garden", "Cobalt"]
+    kb4.ingest_bytes(html_raw, "guide.html", "text/html")
+    prev4 = data4.model.preview_boundary("never_store", "cobalt")
+    assert prev4["research_documents"] == 1
+    assert data4.model.add_boundary("never_store", "cobalt", expected_total=prev4["total"])["research_documents_removed"] == 1
+
+    # 6. R15 P2 #6: TextTurnService runs resolved_http_history off the asyncio event loop.
+    d6 = tmp_path / "r15-history-offloop"
+    d6.mkdir()
+    data6 = DataSovereignty(d6)
+    sid6 = data6.store.create_session()
+    hist_on_loop: list[bool] = []
+    orig_hist6 = data6.store.resolved_http_history
+
+    def _spy_hist(s: str, tid: int) -> list[dict[str, object]]:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            hist_on_loop.append(False)
+        else:
+            hist_on_loop.append(True)
+        return orig_hist6(s, tid)  # type: ignore[return-value]
+
+    svc6 = TextTurnService(
+        store=data6.store,
+        model=data6.model,
+        context=_MinCtx3(),  # type: ignore[arg-type]
+        responder=_Reply3(),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(data6.store, "resolved_http_history", _spy_hist)
+        assert asyncio.run(svc6.turn("Hello", "en", session_id=sid6)).reply == "Okay."
+    assert hist_on_loop == [False]
+
+    # 7. R15 P2 #7: Conclusive filename match ("cobalt.pdf") evaluates cleanly offline without 503.
+    d7 = tmp_path / "r15-filename-offline"
+    d7.mkdir()
+    data7 = DataSovereignty(d7)
+    kb7 = ResearchKB(d7, embedder=SemanticEmbedder())
+    import pymupdf
+
+    with pymupdf.open() as pdf7:
+        p7 = pdf7.new_page()
+        p7.insert_text((30, 60), "Garden notes.", fontsize=14)  # pyright: ignore[reportUnknownMemberType]
+        raw7 = bytes(pdf7.tobytes())  # pyright: ignore[reportUnknownMemberType]
+    doc7 = int(kb7.ingest_bytes(raw7, "cobalt.pdf", "application/pdf")["document_id"])
+    with data7.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+        with conn:
+            conn.execute(
+                "UPDATE research_original_text SET text = 'Garden notes.', extractor_version = 1 WHERE doc_id = ?",
+                (doc7,),
+            )
+    empty_tess7 = tmp_path / "r15-empty-tess"
+    empty_tess7.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("TESSDATA_PREFIX", str(empty_tess7))
+        prev7 = data7.model.preview_boundary("never_store", "cobalt")
+        assert prev7["research_documents"] == 1
+        rem7 = data7.model.add_boundary("never_store", "cobalt", expected_total=prev7["total"])
+        assert rem7["research_documents_removed"] == 1

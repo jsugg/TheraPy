@@ -9,7 +9,9 @@ therefore write the same history into the same store and draw on the same memory
 from __future__ import annotations
 
 import asyncio
+import threading
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass
 
 from therapy.accounts.scope import current_account
@@ -62,6 +64,37 @@ from therapy.voice.recovery_policy import (
 #: Fail-soft recall bound matching the live voice path so slow or unavailable
 #: recall degrades to an empty memory note instead of failing the HTTP turn.
 _TEXT_RECALL_DEADLINE_S = 1.5
+#: Strong references to background cancellation cleanup tasks so Python never
+#: collects an in-flight lease release before SQLite finishes it.
+_BACKGROUND_RELEASE_TASKS: set[asyncio.Task[object]] = set()
+
+
+def _schedule_background_release(
+    release_fn: object,
+    *,
+    owner: str,
+    generation: str,
+    session_id: str,
+) -> asyncio.Task[object]:
+    async def _run() -> None:
+        assert callable(release_fn)
+        failure = await asyncio.to_thread(release_fn)
+        if isinstance(failure, tuple) and failure and isinstance(failure[0], int):
+            wake_assistant_commit(
+                AssistantTurnCommit(owner, generation, session_id, failure[0])
+            )
+
+    task: asyncio.Task[object] = asyncio.create_task(_run())
+    _BACKGROUND_RELEASE_TASKS.add(task)
+
+    def _done(finished: asyncio.Task[object]) -> None:
+        _BACKGROUND_RELEASE_TASKS.discard(finished)
+        if not finished.cancelled():
+            with suppress(BaseException):
+                finished.exception()
+
+    task.add_done_callback(_done)
+    return task
 
 
 def _empty_turn_context() -> TurnContext:
@@ -182,18 +215,18 @@ class TextTurnService:
                 raise AnswerMembershipConflict("The HTTP question already has an active attempt")
             attempt = uuid.uuid4().hex
             provider_budget = min(remaining, FOREGROUND_REPLY_DEADLINE_S)
-            if await run_in_thread(
-                WorkloadClass.REALTIME,
-                self.store.admit_reconnect_answer,
+            hold_seconds = min(
+                remaining, provider_budget + voice_commit_wait_s(CONNECT_TIMEOUT_S)
+            )
+            refund_window = warm_timeout_s()
+            if await self._admit_attempt(
                 active,
                 accepted.turn_id,
                 attempt,
-                hold_seconds=min(
-                    remaining, provider_budget + voice_commit_wait_s(CONNECT_TIMEOUT_S)
-                ),
-                refund_window_seconds=warm_timeout_s(),
+                language=language,
+                hold_seconds=hold_seconds,
+                refund_window_seconds=refund_window,
                 expected_generation=generation,
-                oldest_first=True,
             ):
                 try:
                     answer, safety_action = await self._answer(
@@ -232,12 +265,82 @@ class TextTurnService:
             processing_failed=processing_failed, safety_action=handed_off and safety_action,
         )
 
+    async def _admit_attempt(
+        self,
+        session_id: str,
+        turn_id: int,
+        attempt: str,
+        *,
+        language: str,
+        hold_seconds: float,
+        refund_window_seconds: float,
+        expected_generation: str,
+    ) -> bool:
+        """Reserve an attempt off-loop and release/refund it if cancelled before transfer."""
+        admit_lock = threading.Lock()
+        admit_acquired = False
+        admit_cancelled = False
+        admit_released = False
+        account = current_account.get()
+        owner = account.account_id if account else DEFAULT_ACCOUNT_ID
+
+        def _release_abandoned() -> tuple[int, str] | None:
+            with track_display_delivery():
+                return self.store.release_reconnect_answer(
+                    session_id,
+                    turn_id,
+                    attempt,
+                    language=language,
+                    never_dispatched=True,
+                )
+
+        def _admit_worker() -> bool:
+            nonlocal admit_acquired, admit_released
+            acquired = self.store.admit_reconnect_answer(
+                session_id,
+                turn_id,
+                attempt,
+                hold_seconds=hold_seconds,
+                refund_window_seconds=refund_window_seconds,
+                expected_generation=expected_generation,
+                oldest_first=True,
+            )
+            if not acquired:
+                return False
+            with admit_lock:
+                admit_acquired = True
+                must_release = admit_cancelled and not admit_released
+                if must_release:
+                    admit_released = True
+            if must_release:
+                _release_abandoned()
+                return False
+            return True
+
+        try:
+            return await run_in_thread(WorkloadClass.REALTIME, _admit_worker)
+        except BaseException:
+            with admit_lock:
+                admit_cancelled = True
+                must_release = admit_acquired and not admit_released
+                if must_release:
+                    admit_released = True
+            if must_release:
+                _schedule_background_release(
+                    _release_abandoned,
+                    owner=owner,
+                    generation=expected_generation,
+                    session_id=session_id,
+                )
+            raise
+
     async def _answer(
         self, session_id: str, turn_id: int, text: str, language: str,
         generation: str, attempt: str, deadline: float,
     ) -> tuple[VoiceReplyWriteResult, bool]:
         dispatched = False
         safety_action = False
+        cancelled_in_answer = False
         account = current_account.get()
         owner = account.account_id if account else DEFAULT_ACCOUNT_ID
         try:
@@ -249,7 +352,12 @@ class TextTurnService:
                         return user_model_mod.owner_memory_revision(conn)
 
                 async with asyncio.timeout_at(deadline):
-                    history = self._history(session_id, before_turn_id=turn_id)
+                    history = await run_in_thread(
+                        WorkloadClass.REALTIME,
+                        self._history,
+                        session_id,
+                        before_turn_id=turn_id,
+                    )
                     rev_before_recall = await run_in_thread(
                         WorkloadClass.REALTIME, _read_memory_revision
                     )
@@ -281,22 +389,37 @@ class TextTurnService:
                         error_type=type(recall_error).__name__,
                     )
                     context = _empty_turn_context()
-                if self.store.transcript_generation() != generation:
+
+                def _check_session_state() -> tuple[str, bool, bool]:
+                    return (
+                        self.store.transcript_generation(),
+                        self.store.session_deleted(session_id),
+                        self.store.has_session(session_id),
+                    )
+
+                gen_after, deleted_after, exists_after = await run_in_thread(
+                    WorkloadClass.REALTIME, _check_session_state
+                )
+                if gen_after != generation:
                     raise StaleTranscriptGenerationError(
                         "Transcript changed during recall"
                     )
-                if self.store.session_deleted(session_id) or not self.store.has_session(session_id):
+                if deleted_after or not exists_after:
                     raise AnswerMembershipConflict(
                         "Conversation deleted during recall"
                     )
-                persona = self.store.session_persona(session_id)
+                persona = await run_in_thread(
+                    WorkloadClass.REALTIME, self.store.session_persona, session_id
+                )
 
-                def resolve() -> ReplyDispatch | None:
-                    style, explicitly_set = self.store.get_conversation_style_state()
+                async def resolve() -> ReplyDispatch | None:
+                    style_val, explicitly_set = await run_in_thread(
+                        WorkloadClass.REALTIME, self.store.get_conversation_style_state
+                    )
                     return resolve_reply_dispatch(ReplyPolicyContext(
                         account_id=owner,
                         session_id=session_id, locale=language, country=request_crisis_country.get(),
-                        style=style, style_user_set=explicitly_set, user_text=text,
+                        style=style_val, style_user_set=explicitly_set, user_text=text,
                         user_turn_id=turn_id, generation=generation,
                     ))
 
@@ -304,21 +427,23 @@ class TextTurnService:
 
                 async def _current_context() -> TurnContext:
                     nonlocal used_context
-                    if self.store.transcript_generation() != generation:
+                    if await run_in_thread(
+                        WorkloadClass.REALTIME, self.store.transcript_generation
+                    ) != generation:
                         raise StaleTranscriptGenerationError(
                             "Transcript changed before provider dispatch"
                         )
                     current_rev = await run_in_thread(
                         WorkloadClass.REALTIME, _read_memory_revision
                     )
-                    if (
-                        str(current_rev[0]) != generation
-                        or self.store.transcript_generation() != generation
-                    ):
+                    gen_now, deleted_now, exists_now = await run_in_thread(
+                        WorkloadClass.REALTIME, _check_session_state
+                    )
+                    if str(current_rev[0]) != generation or gen_now != generation:
                         raise StaleTranscriptGenerationError(
                             "Transcript changed before provider dispatch"
                         )
-                    if self.store.session_deleted(session_id) or not self.store.has_session(session_id):
+                    if deleted_now or not exists_now:
                         raise AnswerMembershipConflict(
                             "Conversation deleted before provider dispatch"
                         )
@@ -380,9 +505,11 @@ class TextTurnService:
                         run_worker=run_in_thread,
                     )
 
-                dispatch = resolve()
+                dispatch = await resolve()
                 if dispatch is None:
-                    style = self.store.get_conversation_style()
+                    style = await run_in_thread(
+                        WorkloadClass.REALTIME, self.store.get_conversation_style
+                    )
                     async with asyncio.timeout_at(deadline):
                         active_context = await _current_context()
                         reply = await _dispatch_with_handoff(
@@ -466,11 +593,15 @@ class TextTurnService:
                         await run_in_thread(WorkloadClass.REALTIME, _sync_unsurfaced)
                 wake_assistant_commit(AssistantTurnCommit(owner, generation, session_id, answer.turn_id, safety_action))
             return answer, safety_action and answer.verdict == "won"
+        except asyncio.CancelledError:
+            cancelled_in_answer = True
+            raise
         finally:
             # A successful commit consumes the token. A losing or interrupted
-            # attempt can release only its own reservation. Run off the event
-            # loop on the default thread pool so cancellation never blocks on a
-            # saturated REALTIME executor and never stalls the loop on SQLite.
+            # attempt can release only its own reservation. When cancelled under
+            # an active SQLite writer, schedule background release and give it a
+            # brief grace so normal cancellation returns already-released while
+            # writer-blocked cancellation never stalls the cancelled caller.
             def _release_attempt() -> tuple[int, str] | None:
                 with track_display_delivery():
                     return self.store.release_reconnect_answer(
@@ -481,9 +612,21 @@ class TextTurnService:
                         never_dispatched=not dispatched,
                     )
 
-            failure = await asyncio.shield(asyncio.to_thread(_release_attempt))
-            if failure is not None:
-                wake_assistant_commit(AssistantTurnCommit(owner, generation, session_id, failure[0]))
+            if cancelled_in_answer:
+                bg_task = _schedule_background_release(
+                    _release_attempt,
+                    owner=owner,
+                    generation=generation,
+                    session_id=session_id,
+                )
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait({bg_task}, timeout=0.05)
+            else:
+                failure = await asyncio.shield(asyncio.to_thread(_release_attempt))
+                if failure is not None:
+                    wake_assistant_commit(
+                        AssistantTurnCommit(owner, generation, session_id, failure[0])
+                    )
 
     def _history(self, session_id: str, *, before_turn_id: int) -> list[Message]:
         return [

@@ -10034,11 +10034,18 @@ $("boundary-form").addEventListener("submit", async (event) => {
       })).preview || { total: 0, sample_statements: [] };
       for (let attempt = 0; attempt < 2; attempt += 1) {
         destructiveTotal = Number(preview.total || 0);
-        requestBody = { ...boundary, expected_total: destructiveTotal };
+        const docCount = Number(preview.research_documents || 0);
+        requestBody = {
+          ...boundary,
+          expected_total: destructiveTotal,
+          expected_research_documents: docCount,
+          ...(Array.isArray(preview.research_document_ids)
+            ? { expected_research_document_ids: preview.research_document_ids }
+            : {}),
+        };
         if (destructiveTotal > 0) {
           const sampleItems = (preview.sample_statements || []).slice(0, 3);
           const samplesText = sampleItems.length ? `\n\n${sampleItems.map((s) => `• ${s}`).join("\n")}` : "";
-          const docCount = Number(preview.research_documents || 0);
           const derivedCount = Math.max(0, destructiveTotal - docCount);
           let titleText;
           let descText;
@@ -10056,15 +10063,26 @@ $("boundary-form").addEventListener("submit", async (event) => {
               derivedCount === 1 ? "neverStoreDerivedCount_one" : "neverStoreDerivedCount_other",
               { count: derivedCount },
             );
+            const derivedKind = I18n.t(
+              derivedCount === 1 ? "neverStoreDerivedKind_one" : "neverStoreDerivedKind_other",
+            );
             const docsLabel = I18n.t(
               docCount === 1 ? "neverStoreDocCount_one" : "neverStoreDocCount_other",
               { count: docCount },
+            );
+            const origKind = I18n.t(
+              docCount === 1 ? "neverStoreOrigKind_one" : "neverStoreOrigKind_other",
             );
             titleText = I18n.t("neverStorePreviewMixedTitle", {
               derived: derivedLabel, docs: docsLabel, value: boundary.value,
             });
             descText = I18n.t("neverStorePreviewMixedDesc", {
-              derived: derivedLabel, docs: docsLabel, value: boundary.value, samples: samplesText,
+              derived: derivedLabel,
+              derivedKind,
+              docs: docsLabel,
+              origKind,
+              value: boundary.value,
+              samples: samplesText,
             });
           } else {
             titleText = I18n.t(

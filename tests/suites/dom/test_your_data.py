@@ -17,8 +17,10 @@ These pin that page now that it exists.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 import pytest
+from playwright.sync_api import Route
 
 from tests.suites.dom.harness import AppHarness
 
@@ -515,8 +517,6 @@ def test_never_store_boundary_previews_and_confirms_without_fake_undo_at_mobile_
     app.page.on("pageerror", record_page_error)
     app.page.evaluate("() => Toast.dismiss()")
 
-    from playwright.sync_api import Route
-
     def reject_short(route: Route) -> None:
         route.fulfill(
             status=422,
@@ -648,3 +648,112 @@ def test_never_store_preview_names_uploaded_original_documents_at_320px(
     assert "uploaded original files" in mixed_wording
     sheet.locator("button").last.click()
     sheet.wait_for(state="hidden", timeout=3_000)
+
+    # 3. R15 P3 #9: localized EN/ES/PT singular/plural check across all 6 count combos at 320 px,
+    #    including mixed (1 memory + 1 uploaded document -> singular original-file label).
+    labels = {
+        "en": ("memory", "memories", "uploaded document", "uploaded documents", "uploaded original file", "uploaded original files"),
+        "es": ("recuerdo", "recuerdos", "documento subido", "documentos subidos", "archivo original subido", "archivos originales subidos"),
+        "pt": ("memória", "memórias", "documento enviado", "documentos enviados", "arquivo original enviado", "arquivos originais enviados"),
+    }
+    for locale, (sing, plural, doc, docs, orig, origs) in labels.items():
+        app.page.evaluate("(l) => I18n.setLocale(l)", locale)
+        for mems, files in ((0, 1), (0, 2), (1, 0), (2, 0), (1, 1), (2, 2)):
+            app.api["/api/graph/boundaries/preview"] = {
+                "preview": {
+                    "kind": "never_store",
+                    "value": "cobalt",
+                    "total": mems + files,
+                    "research_documents": files,
+                    "research_document_ids": list(range(1, files + 1)),
+                    "sample_statements": ["cobalt"],
+                }
+            }
+            app.page.click("#boundary-form button[type='submit']")
+            sheet.wait_for(state="visible", timeout=3_000)
+            title = sheet.locator("h3").inner_text()
+            body = sheet.inner_text()
+            if mems:
+                assert f"{mems} {sing if mems == 1 else plural}" in title, (locale, title)
+            if files:
+                assert f"{files} {doc if files == 1 else docs}" in title, (locale, title)
+                expected_orig = orig if files == 1 else origs
+                assert re.search(
+                    r"(?<!\w)" + re.escape(expected_orig) + r"(?!\w)", body
+                ), (locale, mems, files, body)
+            sheet.locator("button").last.click()
+            sheet.wait_for(state="hidden", timeout=3_000)
+    app.page.evaluate("() => I18n.setLocale('en')")
+
+
+def test_erasure_reconfirms_when_new_original_replaces_previewed_memory(
+    app: AppHarness, data_dir: Path
+) -> None:
+    """R15 P1 #1: confirming 'Erase 1 memory' gets 409 and preserves a newly uploaded original with unchanged total."""
+    import base64
+    from typing import cast
+    from urllib.parse import urlsplit
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from tests.suites.integration.test_research import SemanticEmbedder
+    from therapy.data import DataSovereignty
+    from therapy.knowledge.research import ResearchKB
+    from therapy.server import app as server_app
+
+    app.page.set_viewport_size({"width": 320, "height": 740})
+    _stub_workspace(app, claims=1, conversations=0)
+    data = DataSovereignty(data_dir)
+    kb = ResearchKB(data_dir, embedder=SemanticEmbedder())
+    node = data.model.add_user_statement("goal", "Study cobalt paints")
+    assert node is not None
+    raw = b"My cobalt planting worksheet."
+    calls: list[tuple[str, int]] = []
+
+    with TestClient(server_app.app) as client:
+        def _route_graph(route: Route) -> None:
+            req = route.request
+            path = urlsplit(req.url).path
+            resp = cast(
+                httpx.Response,
+                client.request(  # pyright: ignore[reportUnknownMemberType]
+                    req.method, path, json=req.post_data_json if req.post_data else None
+                ),
+            )
+            if req.method == "POST":
+                calls.append((path, resp.status_code))
+            route.fulfill(
+                status=resp.status_code,
+                content_type="application/json",
+                body=resp.content,
+            )
+
+        app.page.route("**/api/graph**", _route_graph)
+        _open_data_panel(app)
+        app.page.select_option("#boundary-kind", "never_store")
+        app.page.fill("#boundary-value", "cobalt")
+        app.page.click("#boundary-form button[type='submit']")
+        sheet = app.page.locator(".sheet[role='dialog']").first
+        sheet.wait_for(state="visible", timeout=3_000)
+        first_text = sheet.inner_text()
+        assert "1 memory" in first_text
+        assert "uploaded" not in first_text.lower()
+
+        # Replace the previewed memory with a newly uploaded original keeping total == 1.
+        assert data.model.delete_node(node)
+        kb.ingest_bytes(raw, "worksheet.txt", "text/plain")
+        sheet.locator("button.danger-hard, button.opt").first.click()
+        app.page.wait_for_function(
+            "() => Boolean(document.querySelector('.sheet[role=dialog] h3')?.textContent.includes('uploaded'))",
+            timeout=5_000,
+        )
+        assert calls[-1] == ("/api/graph/boundaries", 409)
+        export_resp = cast(
+            httpx.Response,
+            client.get("/api/data/export"),  # pyright: ignore[reportUnknownMemberType]
+        )
+        exported_files = cast(list[dict[str, object]], export_resp.json()["files"])
+        assert any(
+            base64.b64decode(str(f["content_base64"])) == raw for f in exported_files
+        )

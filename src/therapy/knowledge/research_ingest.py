@@ -352,7 +352,7 @@ class TesseractOCR:
         return result
 
 
-ORIGINAL_TEXT_EXTRACTOR_VERSION = 3
+ORIGINAL_TEXT_EXTRACTOR_VERSION = 4
 
 _GENERATED_MARKUP_RE = re.compile(
     r"<!--\s*anchor:[^>]*-->|\[OCR REVIEW REQUIRED\]|^##\s+Page\s+\d+\s*$",
@@ -369,8 +369,9 @@ _HTML_BLOCK_TAGS: frozenset[str] = frozenset(
     {
         "h1", "h2", "h3", "h4", "h5", "h6",
         "p", "div", "li", "blockquote", "section", "article", "main",
-        "td", "th", "tr", "dt", "dd", "figcaption", "pre", "address",
-        "caption", "br", "hr",
+        "details", "summary", "figure", "header", "footer", "nav", "aside",
+        "dl", "dt", "dd", "td", "th", "tr", "figcaption", "pre", "address",
+        "caption", "legend", "dialog", "br", "hr",
     }
 )
 

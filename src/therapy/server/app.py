@@ -4006,7 +4006,11 @@ def add_boundary(body: BoundaryRequest) -> dict[str, object]:
 
     try:
         counts, created = _model().add_boundary_with_status(
-            body.kind, body.value, expected_total=body.expected_total
+            body.kind,
+            body.value,
+            expected_total=body.expected_total,
+            expected_research_documents=body.expected_research_documents,
+            expected_research_document_ids=body.expected_research_document_ids,
         )
     except BoundaryEvaluationUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

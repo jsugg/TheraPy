@@ -81,6 +81,7 @@ class BoundaryPreview(TypedDict):
     inbox_rows: int
     summaries: int
     research_documents: int
+    research_document_ids: list[int]
     matching_sessions_kept: int
     total: int
     sample_statements: list[str]
@@ -548,6 +549,39 @@ _STIMULUS_VERBS: frozenset[str] = frozenset(
         "energize", "energizes", "absorb", "absorbs", "engage", "engages",
     }
 )
+_HELP_STIMULUS_VERBS: frozenset[str] = frozenset(
+    {"help", "helps", "ayuda", "ajuda", "makes", "make", "hace", "faz"}
+)
+_WELLBEING_STATE_WORDS: frozenset[str] = frozenset(
+    {
+        "unwind", "unwinding", "relax", "relaxing", "calm", "calming",
+        "decompress", "destress", "focus", "focusing", "sleep", "sleeping",
+        "breathe", "breathing", "cope", "coping", "rest", "resting",
+        "relajar", "relajarme", "relajarse", "calmar", "calmarme", "descansar",
+        "despejar", "despejarme", "desconectar", "desconectarme",
+        "concentrar", "concentrarme", "dormir", "respirar", "lidiar",
+        "relaxar", "acalmar", "focar", "lidar",
+    }
+)
+
+
+def _is_stimulus_subject_statement(raw_words: list[str]) -> bool:
+    """Return True when word 0 is an experiential/wellbeing stimulus rather than an incidental person."""
+    if len(raw_words) < 2:
+        return False
+    folded_tail = [fold_boundary_text(w) for w in raw_words[1:]]
+    if folded_tail[0] in _STIMULUS_VERBS:
+        return True
+    # Handle pronoun-fronted and periphrastic forms such as:
+    # "Minecraft helps me unwind", "Minecraft me ayuda a relajarme",
+    # "Minecraft me ajuda a relaxar", "Minecraft me calma".
+    tail_head = folded_tail[:3]
+    if any(w in _STIMULUS_VERBS for w in tail_head[:2]):
+        return True
+    return bool(
+        any(w in _HELP_STIMULUS_VERBS for w in tail_head)
+        and any(w in _WELLBEING_STATE_WORDS for w in folded_tail)
+    )
 
 
 def _explicit_topic_heads(topic: str) -> set[str]:
@@ -631,11 +665,7 @@ def _core_meaningful_tokens(
         ):
             core.add(low)
             prev2_low = fold_boundary_text(raw_words[i - 2]) if i >= 2 else ""
-            is_stimulus_subject = (
-                i == 0
-                and n >= 2
-                and fold_boundary_text(raw_words[1]) in _STIMULUS_VERBS
-            )
+            is_stimulus_subject = i == 0 and _is_stimulus_subject_statement(raw_words)
             if (
                 (i > 0 and raw[0].isupper() and prev_low in _PERSON_ROLE_NOUNS)
                 or (i >= 2 and raw[0].isupper() and prev2_low in _POSSESSIVE_WORDS)
@@ -1064,6 +1094,9 @@ class UserModel:
             if kind == "never_store"
             else 0
         )
+        research_doc_ids = sorted(
+            int(doc_id) for doc_id in research_ids if isinstance(doc_id, int)
+        )
         return {
             "kind": kind,
             "value": value,
@@ -1071,6 +1104,7 @@ class UserModel:
             "inbox_rows": inbox_rows,
             "summaries": summaries,
             "research_documents": research_documents,
+            "research_document_ids": research_doc_ids,
             "matching_sessions_kept": matching_sessions_kept,
             "total": total,
             "sample_statements": samples,
@@ -1088,10 +1122,16 @@ class UserModel:
         value: str,
         *,
         expected_total: int | None = None,
+        expected_research_documents: int | None = None,
+        expected_research_document_ids: Sequence[int] | None = None,
     ) -> dict[str, int]:
         """Add boundary and synchronously purge matching data for `never_store`."""
         counts, _created = self.add_boundary_with_status(
-            kind, value, expected_total=expected_total
+            kind,
+            value,
+            expected_total=expected_total,
+            expected_research_documents=expected_research_documents,
+            expected_research_document_ids=expected_research_document_ids,
         )
         return counts
 
@@ -1101,6 +1141,8 @@ class UserModel:
         value: str,
         *,
         expected_total: int | None = None,
+        expected_research_documents: int | None = None,
+        expected_research_document_ids: Sequence[int] | None = None,
     ) -> tuple[dict[str, int], bool]:
         """Add boundary, returning `(purge_counts, created)` where `created` is False on duplicates."""
         try:
@@ -1123,11 +1165,30 @@ class UserModel:
                 with connection:
                     if valid_kind == "never_store":
                         connection.execute("BEGIN IMMEDIATE")
-                        if expected_total is not None:
+                        if (
+                            expected_total is not None
+                            or expected_research_documents is not None
+                            or expected_research_document_ids is not None
+                        ):
                             live_preview = self._build_preview(
                                 connection, valid_kind, value
                             )
-                            if live_preview["total"] > expected_total:
+                            total_grew = (
+                                expected_total is not None
+                                and live_preview["total"] > expected_total
+                            )
+                            docs_grew = (
+                                expected_research_documents is not None
+                                and live_preview["research_documents"]
+                                > expected_research_documents
+                            )
+                            new_doc_ids = (
+                                expected_research_document_ids is not None
+                                and not set(live_preview["research_document_ids"]).issubset(
+                                    set(expected_research_document_ids)
+                                )
+                            )
+                            if total_grew or docs_grew or new_doc_ids:
                                 raise BoundaryPreviewMismatch(live_preview)
                     cursor = connection.execute(
                         """
@@ -1573,8 +1634,27 @@ class UserModel:
                     ):
                         block_match = True
                         break
-            artifact_match = False
+            doc_text_match = False
             if not block_match:
+                # Evaluate conclusive metadata and available text matches BEFORE
+                # invoking OCR/re-extraction on stale artifacts (e.g. a file named
+                # "cobalt.pdf" already matches "cobalt" even when OCR is offline).
+                for name in text_columns:
+                    if name == "extracted_markdown" and doc_has_blocks:
+                        continue
+                    raw_val = str(row[name] or "")
+                    if not raw_val:
+                        continue
+                    candidate = (
+                        strip_generated_markdown_markup(raw_val)
+                        if name == "extracted_markdown"
+                        else raw_val
+                    )
+                    if boundary_matches(value, candidate):
+                        doc_text_match = True
+                        break
+            artifact_match = False
+            if not block_match and not doc_text_match:
                 orig_row = (
                     connection.execute(
                         (
@@ -1592,13 +1672,15 @@ class UserModel:
                     if orig_row is not None and has_orig_version
                     else 1
                 )
-                if orig_row is not None and orig_ver >= ORIGINAL_TEXT_EXTRACTOR_VERSION:
-                    artifact_match = boundary_matches(value, str(orig_row["text"]))
+                if orig_row is not None and boundary_matches(value, str(orig_row["text"])):
+                    artifact_match = True
+                elif orig_row is not None and orig_ver >= ORIGINAL_TEXT_EXTRACTOR_VERSION:
+                    artifact_match = False
                 else:
-                    # Stale pre-current cache or missing cache: re-extract the
-                    # preserved artifact via the current format-aware extractor
-                    # and fail closed if extraction/OCR is unavailable so the
-                    # owner is never told 0 matches while an unevaluated original stays.
+                    # Stale pre-current cache or missing cache with no conclusive
+                    # positive match yet: re-extract the preserved artifact via the
+                    # current format-aware extractor and fail closed if OCR is
+                    # unavailable so an unevaluated original is never silently kept.
                     if has_artifact_path and row["artifact_path"]:
                         artifact_match = self._artifact_matches_boundary(
                             artifact_root,
@@ -1608,24 +1690,6 @@ class UserModel:
                             value,
                             raise_on_error=True,
                         )
-                    if not artifact_match and orig_row is not None:
-                        artifact_match = boundary_matches(value, str(orig_row["text"]))
-            doc_text_match = False
-            if not block_match and not artifact_match:
-                for name in text_columns:
-                    if name == "extracted_markdown" and doc_has_blocks:
-                        continue
-                    raw_val = str(row[name] or "")
-                    if not raw_val:
-                        continue
-                    candidate = (
-                        strip_generated_markdown_markup(raw_val)
-                        if name == "extracted_markdown"
-                        else raw_val
-                    )
-                    if boundary_matches(value, candidate):
-                        doc_text_match = True
-                        break
             if block_match or artifact_match or doc_text_match:
                 matched.append(row["id"])
         return matched

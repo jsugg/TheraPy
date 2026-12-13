@@ -564,7 +564,9 @@ def _term_is_subject_in_statement(head: str, statement: str) -> bool:
     """Return True only when ``head`` occupies grammatical subject position in ``statement``.
 
     Rejects both prepositional objects (``Learning French with your teacher``) and
-    direct/indirect verb objects (``Teaching your brother French``).
+    direct/indirect verb objects (``Teaching your brother French``). Allows at
+    most one pre-nominal modifier between a leading determiner and ``head``
+    (e.g. ``Your older brother``).
     """
     clauses = re.split(r"[.;!?]+", statement)
     for clause in clauses:
@@ -577,23 +579,59 @@ def _term_is_subject_in_statement(head: str, statement: str) -> bool:
                     head, {tok}, _stemmed_terms(tok), _concept_tokens(tok)
                 ):
                     continue
-                # Walk backwards from `idx`: in SVO (EN/ES/PT), a subject NP
-                # may only be preceded by clause-leading determiners/articles/
-                # possessives/openers (never by a verb like "teaching" or a
-                # preposition like "with").
                 prefix = s_toks[:idx]
                 if all(
                     w in _STATEMENT_NP_DETS or w in _ARTICLE_A_CLAUSE_OPENERS
                     for w in prefix
                 ):
                     return True
+                # Allow one pre-nominal modifier directly after a leading
+                # determiner/possessive (e.g. "your older brother", "my younger sister").
+                if (
+                    len(prefix) >= 2
+                    and all(
+                        w in _STATEMENT_NP_DETS or w in _ARTICLE_A_CLAUSE_OPENERS
+                        for w in prefix[:-1]
+                    )
+                    and prefix[-2] in _STATEMENT_NP_DETS
+                    and prefix[-1] not in _POSSESSIVE_OBJECT_PREPS
+                ):
+                    return True
     return False
+
+
+def _statement_possessive_subject_roles(statement: str) -> list[str]:
+    """Return third-person possessive subject role heads present at subject position in ``statement``."""
+    roles: list[str] = []
+    for clause in re.split(r"[.;!?]+", statement):
+        for subclause in _COORD_CONJ_RE.split(clause):
+            raw_tokens = _RAW_WORD_RE.findall(subclause)
+            norm_tokens = [_normalize_reply(w) for w in raw_tokens]
+            if len(norm_tokens) < 2:
+                continue
+            for idx in range(len(norm_tokens) - 1):
+                det = norm_tokens[idx]
+                if det not in _POSSESSIVE_SUBJECT_DETS:
+                    continue
+                if det == "tu" and raw_tokens[idx].casefold() == "tú":
+                    continue
+                prefix = norm_tokens[:idx]
+                if not all(
+                    w in _STATEMENT_NP_DETS or w in _ARTICLE_A_CLAUSE_OPENERS
+                    for w in prefix
+                ):
+                    continue
+                head = norm_tokens[idx + 1]
+                if head in _NON_POSSESSIVE_AFTER_TU:
+                    continue
+                roles.append(head)
+    return roles
 
 
 def _has_third_person_possessive_subject(
     statement: str, clause_words: list[str], raw_clause: str
 ) -> bool:
-    """Return True when the clause attributes the claim to 'your/tu/seu <role>' not as subject in `statement`."""
+    """Return True when third-person possessive subject roles disagree between claim and reply."""
     stmt_words = set(_normalize_reply(statement).split())
     stmt_stems = _stemmed_terms(statement)
     stmt_concepts = _concept_tokens(statement)
@@ -607,6 +645,7 @@ def _has_third_person_possessive_subject(
         norm_tokens = list(clause_words)
     if len(norm_tokens) < 2:
         return False
+    # Direction 1: reply puts 'your/tu/seu <role>' at subject position, but claim does not.
     for idx in range(len(norm_tokens) - 1):
         det = norm_tokens[idx]
         if det not in _POSSESSIVE_SUBJECT_DETS:
@@ -635,6 +674,14 @@ def _has_third_person_possessive_subject(
         if _term_is_subject_in_statement(head, statement):
             continue
         return True
+    # Direction 2: claim puts 'your/tu/seu <role>' at subject position
+    # (e.g. "Your brother is teaching you French"), but reply demotes that role
+    # out of subject position (e.g. "You are teaching your brother French").
+    stmt_roles = _statement_possessive_subject_roles(statement)
+    if stmt_roles:
+        reply_text = raw_clause or " ".join(clause_words)
+        if not any(_term_is_subject_in_statement(role, reply_text) for role in stmt_roles):
+            return True
     return False
 
 
