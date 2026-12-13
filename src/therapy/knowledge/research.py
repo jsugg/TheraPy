@@ -10,7 +10,7 @@ import os
 import re
 import shutil
 import sqlite3
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1328,6 +1328,7 @@ class ResearchKB:
             raise ValueError("corrected block must be 1-20000 characters")
         now = _utc_now()
         with self._connect() as connection:
+            refresh_stale_html_documents(connection, self.data_dir, doc_id=document_id)
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 if self._matches_never_store(connection, [normalized]):
@@ -1501,6 +1502,8 @@ def _merge_refreshed_html_blocks(
     existing_blocks: list[sqlite3.Row],
     fresh_blocks: list[SourceBlock],
     visible_text: str,
+    *,
+    visibility_map: Sequence[tuple[bool, str]] = (),
 ) -> list[
     tuple[
         str,
@@ -1516,9 +1519,11 @@ def _merge_refreshed_html_blocks(
 ]:
     """Merge freshly extracted HTML blocks with preserved owner-edited block text.
 
-    Aligns unedited historical blocks against ``fresh_blocks`` by normalized text
-    so owner edits stay attached to the exact visible paragraph they corrected
-    even when preceding hidden template/noscript blocks disappear and shift anchors.
+    Aligns unedited historical blocks against ``visibility_map`` (or ``fresh_blocks``)
+    so hidden duplicate paragraphs (e.g. a template block with the same text as a
+    visible paragraph) are retired without transferring their anchors, and owner
+    edits stay attached to the exact visible paragraph they corrected even when
+    neighboring blocks split, merge, or disappear.
     """
     import difflib
 
@@ -1538,12 +1543,35 @@ def _merge_refreshed_html_blocks(
     fresh_texts = [_norm_blk(fb.text) for fb in fresh_blocks]
 
     anchor_pairs: list[tuple[int, int]] = []
-    matcher = difflib.SequenceMatcher(None, unedited_texts, fresh_texts, autojunk=False)
-    for match in matcher.get_matching_blocks():
-        for offset in range(match.size):
-            old_idx = unedited_positions[match.a + offset]
-            fresh_idx = match.b + offset
-            anchor_pairs.append((old_idx, fresh_idx))
+    if visibility_map:
+        # Map each visible entry in visibility_map to its exact index in fresh_blocks.
+        vis_to_fresh: dict[int, int] = {}
+        f_cursor = 0
+        for v_idx, (is_vis, v_text) in enumerate(visibility_map):
+            if not is_vis:
+                continue
+            v_norm = _norm_blk(v_text)
+            while f_cursor < len(fresh_texts) and fresh_texts[f_cursor] != v_norm:
+                f_cursor += 1
+            if f_cursor < len(fresh_texts):
+                vis_to_fresh[v_idx] = f_cursor
+                f_cursor += 1
+        vis_texts = [_norm_blk(t) for _, t in visibility_map]
+        matcher = difflib.SequenceMatcher(None, unedited_texts, vis_texts, autojunk=False)
+        for match in matcher.get_matching_blocks():
+            for offset in range(match.size):
+                old_idx = unedited_positions[match.a + offset]
+                vis_idx = match.b + offset
+                mapped_fresh = vis_to_fresh.get(vis_idx)
+                if mapped_fresh is not None:
+                    anchor_pairs.append((old_idx, mapped_fresh))
+    else:
+        matcher = difflib.SequenceMatcher(None, unedited_texts, fresh_texts, autojunk=False)
+        for match in matcher.get_matching_blocks():
+            for offset in range(match.size):
+                old_idx = unedited_positions[match.a + offset]
+                fresh_idx = match.b + offset
+                anchor_pairs.append((old_idx, fresh_idx))
 
     merged_rows: list[
         tuple[
@@ -1693,9 +1721,62 @@ def _merge_refreshed_html_blocks(
             for fb in gap_fresh:
                 merged_rows.append(_fresh_tuple(fb))
             return
-        # Pair owner edits with fresh slots strictly in document order (never by
-        # shifted ordinal anchor strings, which can reverse adjacent corrections
-        # when an earlier hidden template block disappears).
+        # First detect any contiguous run of unedited old blocks whose joined text
+        # (with or without space) reconstructs a fresh block (e.g. R20 split
+        # `Co` + `balt` merging into `Cobalt`), so those unedited fresh slots are
+        # never overwritten by a neighboring owner correction.
+        for f_rel, fb in enumerate(gap_fresh):
+            target_norm = _norm_blk(fb.text)
+            if not target_norm:
+                continue
+            found_run: tuple[int, int] | None = None
+            for i in range(old_start, old_end):
+                if _is_edit(existing_blocks[i]):
+                    continue
+                parts: list[str] = []
+                for j in range(i, old_end):
+                    if _is_edit(existing_blocks[j]):
+                        break
+                    piece = _norm_blk(str(existing_blocks[j]["text"] or ""))
+                    if not piece:
+                        continue
+                    parts.append(piece)
+                    joined_tight = "".join(parts)
+                    joined_spaced = " ".join(parts)
+                    if joined_tight == target_norm or joined_spaced == target_norm:
+                        found_run = (i, j + 1)
+                        break
+                    if len(joined_tight) > len(target_norm):
+                        break
+                if found_run is not None:
+                    break
+            if found_run is not None:
+                run_start, run_end = found_run
+                f_abs = fresh_start + f_rel
+                _emit_gap(old_start, run_start, fresh_start, f_abs)
+                merged_rows.append(_fresh_tuple(fb))
+                _emit_gap(run_end, old_end, f_abs + 1, fresh_end)
+                return
+        # Pair owner edits with fresh slots in document order. When preceding
+        # unedited old blocks changed/merged and all edits sit flush against the
+        # right boundary of the gap, right-align them so earlier fresh paragraphs
+        # stay intact.
+        edit_indices = [
+            i for i in range(old_start, old_end) if _is_edit(existing_blocks[i])
+        ]
+        lead_unedited = edit_indices[0] - old_start
+        trail_unedited = (old_end - 1) - edit_indices[-1]
+        if (
+            len(gap_edits) < len(gap_fresh)
+            and lead_unedited > 0
+            and trail_unedited == 0
+        ):
+            offset = len(gap_fresh) - len(gap_edits)
+            for fb in gap_fresh[:offset]:
+                merged_rows.append(_fresh_tuple(fb))
+            for idx, edited in enumerate(gap_edits):
+                merged_rows.append(_edited_on_fresh_tuple(gap_fresh[offset + idx], edited))
+            return
         paired_count = min(len(gap_edits), len(gap_fresh))
         for idx in range(paired_count):
             merged_rows.append(_edited_on_fresh_tuple(gap_fresh[idx], gap_edits[idx]))
@@ -1732,6 +1813,7 @@ def refresh_stale_html_documents(
     """
     from therapy.knowledge.research_ingest import (
         ORIGINAL_TEXT_EXTRACTOR_VERSION,
+        extract_html_visibility_map,
         extract_searchable_source_text,
     )
 
@@ -1814,6 +1896,10 @@ def refresh_stale_html_documents(
             )
         except Exception:
             visible_text = ""
+        try:
+            visibility_map = extract_html_visibility_map(raw_bytes)
+        except Exception:
+            visibility_map = []
         with connection:
             connection.execute("BEGIN IMMEDIATE")
             existing_blocks = connection.execute(
@@ -1822,7 +1908,10 @@ def refresh_stale_html_documents(
                 (did,),
             ).fetchall()
             merged_rows = _merge_refreshed_html_blocks(
-                existing_blocks, fresh_blocks, visible_text
+                existing_blocks,
+                fresh_blocks,
+                visible_text,
+                visibility_map=visibility_map,
             )
             connection.execute("DELETE FROM research_blocks WHERE doc_id = ?", (did,))
             if "research_index" in tables:

@@ -6067,3 +6067,456 @@ def test_r20_html_visibility_stable_anchors_legacy_restore_apostrophes_and_provi
                 break
             time.sleep(0.05)
         assert row_pe == (None,)
+
+
+def test_r21_css_cascade_rcdata_anchor_uniqueness_unicode_names_and_cancel_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Permanent regressions for Wave 1 R21 P1 #1-#5, P2 #6, and all P2 #7 witness mutations."""
+    import base64
+    import json
+    import threading
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.dialogue.text_turn import (
+        _empty_turn_context,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.server import app as server_app
+
+    def _make_owner(
+        root: Path, mp: pytest.MonkeyPatch
+    ) -> tuple[DataSovereignty, ResearchKB, HttpTestClient]:
+        root.mkdir(parents=True, exist_ok=True)
+        mp.setenv("THERAPY_DATA_DIR", str(root))
+        _reset_app_singletons()
+        data = DataSovereignty(root)
+        kb = ResearchKB(root, embedder=SemanticEmbedder())
+        mp.setattr(server_app, "_model", lambda: data.model)
+        mp.setattr(server_app, "_research", lambda: kb)
+        return data, kb, cast(HttpTestClient, TestClient(server_app.app))
+
+    def _has_bytes(client: HttpTestClient, root: Path, raw: bytes) -> tuple[bool, bool]:
+        exp = cast(dict[str, object], client.get("/api/data/export").json())
+        files = cast(list[dict[str, object]], exp["files"])
+        in_export = any(
+            base64.b64decode(str(f["content_base64"])) == raw for f in files
+        )
+        docs = cast(
+            list[dict[str, object]],
+            ResearchKB(root, embedder=SemanticEmbedder()).export_all()["documents"],
+        )
+        in_lib = any(
+            base64.b64decode(str(d["artifact_base64"])) == raw for d in docs
+        )
+        return in_export, in_lib
+
+    def _apply_with_token(client: HttpTestClient, term: str) -> tuple[int, int]:
+        rule = {"kind": "never_store", "value": term}
+        prev = cast(
+            dict[str, object],
+            client.post("/api/graph/boundaries/preview", json=rule).json()["preview"],
+        )
+        resp = client.post(
+            "/api/graph/boundaries",
+            json={
+                **rule,
+                "expected_total": prev["total"],
+                "expected_research_documents": prev["research_documents"],
+                "expected_approval_token": prev["approval_token"],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        removed = cast(dict[str, int], resp.json()["removed"])
+        return (
+            cast(int, prev["research_documents"]),
+            int(removed["research_documents_removed"]),
+        )
+
+    # 1. P1 #1 + P1 #2 + P2 #7 witnesses: CSS cascade, box-free joining, HTML5 scoping,
+    #    single-decode RCDATA, trailing-newline strict match, and 5-digit ISO dates.
+    html_cases = (
+        ("hidden-input", "<p>Co<input type=hidden value=unused>balt</p>", "cobalt", True),
+        ("inline-template", "<p>Co<template>old</template>balt</p>", "cobalt", True),
+        ("inline-script", "<p>Co<script type=application/json>{}</script>balt</p>", "cobalt", True),
+        ("hidden-block", "<div>Co<div hidden>old</div>balt</div>", "cobalt", True),
+        ("css-string", "<p style='--label:\"garden;display:none;\"'>Cobalt</p>", "cobalt", True),
+        ("css-invalid-fallback", '<p style="display:none;display:nonsense">Cobalt</p>', "cobalt", False),
+        ("css-variable", '<p style="--state:none;display:var(--state)">Cobalt</p>', "cobalt", False),
+        ("css-class", '<style>.archived{display:none}</style><p class="archived">Cobalt</p>', "cobalt", False),
+        ("css-visibility", '<p style="visibility:hidden">Cobalt</p>', "cobalt", False),
+        ("css-comments", '<p style="display:/**/none">Cobalt</p>', "cobalt", False),
+        ("css-important", '<p style="display:none !important; display:block">Cobalt</p>', "cobalt", False),
+        ("css-order", '<p style="display:block;display:none">Cobalt</p>', "cobalt", False),
+        ("hidden-override", '<p hidden style="display:block">Cobalt</p>', "cobalt", True),
+        ("inner-template", "<ul><li hidden>Old<template><li>item</li></template>Cobalt</li><li>Garden</li></ul>", "cobalt", False),
+        ("implicit-li-p", "<ul><li><p hidden>Old<li>Cobalt</ul>", "cobalt", True),
+        ("hidden-scope", "<ul><li hidden>Old<ul><li>Cobalt</li></ul></li><li>Garden</li></ul>", "cobalt", False),
+        ("implicit-td", "<table><tr><td hidden>Garden<td>Cobalt</table>", "cobalt", True),
+        ("implicit-dd", "<dl><dt>Title<dd hidden>Garden<dt>Cobalt</dl>", "cobalt", True),
+        ("implicit-option", '<select size="3"><option hidden>Garden<option>Cobalt</select>', "cobalt", True),
+        ("title-single-decode-lit", "<head><title>Co&amp;#98;alt</title></head>", "cobalt", False),
+        ("title-single-decode-vis", "<head><title>Co&#98;alt</title></head>", "cobalt", True),
+        ("textarea-single-decode-lit", "<textarea>Co&amp;#98;alt</textarea>", "cobalt", False),
+        ("textarea-single-decode-vis", "<textarea>Co&#98;alt</textarea>", "cobalt", True),
+        ("number-final-nl", '<input type="number" value="12&#10;" placeholder="Cobalt">', "cobalt", True),
+        ("date-final-nl", '<input type="date" value="2025-07-24&#10;">', "2025", False),
+        ("time-final-nl", '<input type="time" value="15:17&#10;">', "17", False),
+        ("dt-final-nl", '<input type="datetime-local" value="2025-07-24T15:17&#10;">', "2025", False),
+        ("five-digit-date", '<input type="date" value="10000-07-24">', "10000", True),
+    )
+    for cname, frag, term, want in html_cases:
+        with monkeypatch.context() as mp:
+            root = tmp_path / f"r21-html-{cname}"
+            _d, _kb, client = _make_owner(root, mp)
+            raw = f"<!doctype html><main>Garden worksheet.</main>{frag}".encode()
+            up = client.post(
+                "/api/research/ingest",
+                files={"file": ("notes.html", raw, "text/html")},
+            )
+            assert up.status_code == 200, (cname, up.text)
+            assert _apply_with_token(client, term) == (int(want), int(want)), cname
+            assert _has_bytes(client, root, raw) == (not want, not want), cname
+
+    # Cache-version invalidation witness: a v9 cache for a doc hidden by CSS class
+    # is invalidated by v10 so the unrelated upload is preserved.
+    with monkeypatch.context() as mp:
+        root_cv = tmp_path / "r21-cache-v10"
+        d_cv, kb_cv, c_cv = _make_owner(root_cv, mp)
+        raw_cv = b'<style>.archived{display:none}</style><main>Garden worksheet.</main><p class="archived">Cobalt</p>'
+        did_cv = int(kb_cv.ingest_bytes(raw_cv, "notes.html", "text/html")["document_id"])
+        with d_cv.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+            with conn:
+                conn.execute(
+                    "UPDATE research_original_text SET text = 'Garden worksheet. Cobalt', extractor_version = 9 WHERE doc_id = ?",
+                    (did_cv,),
+                )
+        assert _apply_with_token(c_cv, "cobalt") == (0, 0)
+        assert _has_bytes(c_cv, root_cv, raw_cv) == (True, True)
+
+    # 2. P1 #3 + P2 #7 reserve witness:
+    #    (a) Duplicate template + visible paragraph retires template anchor (404)
+    #        both on PATCH-first and read-first, keeping visible anchor intact;
+    #    (b) Historical-anchor reservation prevents a dropped template anchor from
+    #        being reused on a newly-merged visible paragraph (404).
+    for read_first in (False, True):
+        for duplicate_txt in (True, False):
+            with monkeypatch.context() as mp:
+                root_ed = tmp_path / f"r21-old-ed-{read_first}-{duplicate_txt}"
+                d_ed, kb_ed, c_ed = _make_owner(root_ed, mp)
+                tpl_txt = "Daily routine." if duplicate_txt else "Draft item."
+                raw_ed = f"<template><p>{tpl_txt}</p></template><p>Daily routine.</p>".encode()
+                did_ed = int(kb_ed.ingest_bytes(raw_ed, "notes.html", "text/html")["document_id"])
+                with d_ed.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+                    with conn:
+                        conn.execute("DELETE FROM research_blocks WHERE doc_id = ?", (did_ed,))
+                        conn.execute(
+                            """
+                            INSERT INTO research_blocks
+                              (doc_id, anchor, heading, text, extraction_method, confidence, needs_review)
+                            VALUES
+                              (?, 'section-document-block-1', NULL, ?, 'digital', 1.0, 0),
+                              (?, 'section-document-block-2', NULL, 'Daily routine.', 'digital', 1.0, 0)
+                            """,
+                            (did_ed, tpl_txt, did_ed),
+                        )
+                        conn.execute(
+                            "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
+                            (did_ed,),
+                        )
+                if read_first:
+                    assert c_ed.get("/api/research").status_code == 200
+                patch_r = c_ed.patch(
+                    f"/api/research/{did_ed}/blocks/section-document-block-1",
+                    json={"text": "Call Sam at five."},
+                )
+                assert patch_r.status_code == 404, (read_first, duplicate_txt, patch_r.status_code)
+                det_ed = cast(
+                    dict[str, object],
+                    c_ed.get(f"/api/research/{did_ed}").json()["document"],
+                )
+                after_ed = [
+                    (str(b["anchor"]), str(b["text"]))
+                    for b in cast(list[dict[str, object]], det_ed["blocks"])
+                ]
+                assert after_ed == [("section-document-block-2", "Daily routine.")]
+
+    with monkeypatch.context() as mp:
+        root_res = tmp_path / "r21-reserve"
+        d_res, kb_res, c_res = _make_owner(root_res, mp)
+        raw_res = b"<template><p>Draft only.</p></template><p>Co<span hidden>unused</span>balt</p>"
+        did_res = int(kb_res.ingest_bytes(raw_res, "notes.html", "text/html")["document_id"])
+        with d_res.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+            with conn:
+                conn.execute("DELETE FROM research_blocks WHERE doc_id = ?", (did_res,))
+                conn.execute(
+                    """
+                    INSERT INTO research_blocks
+                      (doc_id, anchor, heading, text, extraction_method, confidence, needs_review)
+                    VALUES
+                      (?, 'section-document-block-1', NULL, 'Draft only.', 'digital', 1.0, 0),
+                      (?, 'section-document-block-2', NULL, 'Co', 'digital', 1.0, 0),
+                      (?, 'section-document-block-3', NULL, 'balt', 'digital', 1.0, 0)
+                    """,
+                    (did_res, did_res, did_res),
+                )
+                conn.execute(
+                    "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
+                    (did_res,),
+                )
+        det_res0 = cast(
+            dict[str, object], c_res.get(f"/api/research/{did_res}").json()["document"]
+        )
+        assert [
+            str(b["text"]) for b in cast(list[dict[str, object]], det_res0["blocks"])
+        ] == ["Cobalt"]
+        p_res = c_res.patch(
+            f"/api/research/{did_res}/blocks/section-document-block-1",
+            json={"text": "Edited draft."},
+        )
+        assert p_res.status_code == 404
+        det_res1 = cast(
+            dict[str, object], c_res.get(f"/api/research/{did_res}").json()["document"]
+        )
+        assert [
+            str(b["text"]) for b in cast(list[dict[str, object]], det_res1["blocks"])
+        ] == ["Cobalt"]
+
+    # 3. P1 #4: R20 split `Co` + `balt` followed by edited evening paragraph keeps
+    #    `Cobalt`, `Call Sam at five.`, `Weekly plan.` on both upgrade and restore.
+    raw_gap = b"<p>Co<span hidden>unused</span>balt</p><p>Evening routine.</p><p>Weekly plan.</p>"
+    for mode_g in ("upgrade", "restore"):
+        with monkeypatch.context() as mp:
+            root_g = tmp_path / f"r21-gap-{mode_g}"
+            d_g, kb_g, c_g = _make_owner(root_g, mp)
+            did_g = int(kb_g.ingest_bytes(raw_gap, "notes.html", "text/html")["document_id"])
+            snap_g = d_g.export_snapshot()
+            snap_tables_g = cast(dict[str, list[dict[str, object]]], snap_g["tables"])
+            snap_tables_g["research_blocks"] = [
+                {"id": 1, "doc_id": did_g, "anchor": "section-document-block-1", "page": None, "heading": None, "text": "Co", "extraction_method": "digital", "confidence": 1.0, "needs_review": 0, "bbox_json": None, "edited_at": None},
+                {"id": 2, "doc_id": did_g, "anchor": "section-document-block-2", "page": None, "heading": None, "text": "balt", "extraction_method": "digital", "confidence": 1.0, "needs_review": 0, "bbox_json": None, "edited_at": None},
+                {"id": 3, "doc_id": did_g, "anchor": "section-document-block-3", "page": None, "heading": None, "text": "Call Sam at five.", "extraction_method": "owner_edit", "confidence": 1.0, "needs_review": 0, "bbox_json": None, "edited_at": "2026-12-13T00:00:00Z"},
+                {"id": 4, "doc_id": did_g, "anchor": "section-document-block-4", "page": None, "heading": None, "text": "Weekly plan.", "extraction_method": "digital", "confidence": 1.0, "needs_review": 0, "bbox_json": None, "edited_at": None},
+            ]
+            snap_g["research_original_texts"] = {str(did_g): "Co\nbalt\nEvening routine.\nWeekly plan."}
+            snap_g["research_original_texts_version"] = 8
+            snap_g["research_original_text_versions"] = {str(did_g): 8}
+            if mode_g == "upgrade":
+                with d_g.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+                    with conn:
+                        conn.execute("DELETE FROM research_blocks WHERE doc_id = ?", (did_g,))
+                        for row_g in snap_tables_g["research_blocks"]:
+                            conn.execute(
+                                """
+                                INSERT INTO research_blocks
+                                  (doc_id, anchor, heading, text, extraction_method, confidence, needs_review, edited_at)
+                                VALUES (?, ?, NULL, ?, ?, 1.0, 0, ?)
+                                """,
+                                (did_g, row_g["anchor"], row_g["text"], row_g["extraction_method"], row_g["edited_at"]),
+                            )
+                        conn.execute(
+                            "UPDATE research_original_text SET extractor_version = 8 WHERE doc_id = ?",
+                            (did_g,),
+                        )
+            else:
+                dst_g = tmp_path / "r21-gap-restore-dst"
+                _dg2, _kbg2, c_g = _make_owner(dst_g, mp)
+                res_g = c_g.post(
+                    "/api/data/restore",
+                    files={"file": ("r20.json", json.dumps(snap_g).encode("utf-8"), "application/json")},
+                )
+                assert res_g.status_code == 200, res_g.text
+            det_g = cast(dict[str, object], c_g.get(f"/api/research/{did_g}").json()["document"])
+            assert [
+                str(b["text"]) for b in cast(list[dict[str, object]], det_g["blocks"])
+            ] == ["Cobalt", "Call Sam at five.", "Weekly plan."], mode_g
+
+    # 4. P1 #5 + P2 #7 apostrophe witness: multiscript Unicode surnames (Czech EN/ES/PT,
+    #    Cyrillic, Greek) and U+02BC modifier-letter apostrophe never confirm when reversed.
+    unicode_checks = (
+        ("en", "It sounds like ", ("Alex Černý", "Alex Žlutý"), "{} teaches {} French", "French", ". Is that right?", "Yes"),
+        ("es", "Parece que ", ("Alex Černý", "Alex Žlutý"), "{} enseña francés a {}", "francés", ". ¿Es correcto?", "Sí"),
+        ("pt", "Parece que ", ("Alex Černý", "Alex Žlutý"), "{} ensina francês a {}", "francês", ". Entendi direito?", "Sim"),
+        ("en", "It sounds like ", ("Alex Иванов", "Alex Петров"), "{} teaches {} French", "French", ". Is that right?", "Yes"),
+        ("en", "It sounds like ", ("Alex Νικολάου", "Alex Παππάς"), "{} teaches {} French", "French", ". Is that right?", "Yes"),
+        ("en", "It sounds like ", ("Alex d\u02bcAlmeida", "Alex d\u02bcOliveira"), "{} teaches {} French", "French", ". Is that right?", "Yes"),
+        ("en", "It sounds like ", ("Alex d\u2018Almeida", "Alex d\u2018Oliveira"), "{} teaches {} French", "French", ". Is that right?", "Yes"),
+    )
+    for idx_u, (lang_u, frame_u, pair_u, pat_u, topic_u, end_u, yes_u) in enumerate(unicode_checks):
+        for aligned_u in (False, True):
+            r_dir_u = tmp_path / f"r21-uni-{idx_u}-{aligned_u}"
+            r_dir_u.mkdir()
+            data_u = DataSovereignty(r_dir_u)
+            sid_u = data_u.store.create_session()
+            claim_u = pat_u.format(*pair_u)
+            nid_u: int | None = None
+            for origin in ("one", "one", "two"):
+                nid_u = data_u.model.upsert_node("pattern", claim_u, session_id=origin)
+            assert nid_u is not None
+            assert data_u.model.propose(nid_u)
+            ins_u = InsightService(data_u.model)
+            ctx_u = ContextAssembler(
+                data_u.model,
+                data_u.store,
+                embedder=SemanticTestEmbedder(),
+                insight_service=ins_u,
+            )
+            refl_u = frame_u + pat_u.format(*(pair_u if aligned_u else pair_u[::-1])) + end_u
+
+            class _UniResponder:
+                def __init__(self, expected_topic: str, refl: str) -> None:
+                    self._topic = expected_topic
+                    self._refl = refl
+
+                async def respond(
+                    self, text: str, context: TurnContext, **_kw: object
+                ) -> str:
+                    if text == self._topic:
+                        assert context["insight"]
+                        return self._refl
+                    return "OK."
+
+            svc_u = TextTurnService(
+                store=data_u.store,
+                model=data_u.model,
+                context=ctx_u,
+                responder=_UniResponder(topic_u, refl_u),
+            )
+
+            async def _run_uni(
+                service: TextTurnService = svc_u,
+                t: str = topic_u,
+                lg: str = lang_u,
+                sid: str = sid_u,
+                yw: str = yes_u,
+                node_pk: int = nid_u,
+                expected_refl: str = refl_u,
+                ins: InsightService = ins_u,
+                sov: DataSovereignty = data_u,
+            ) -> tuple[str, str]:
+                first = await service.turn(t, lg, session_id=sid)
+                assert first.reply == expected_refl
+                st = str(ins.list()[0]["state"])
+                await service.turn(yw, lg, session_id=sid)
+                node_after = sov.model.get_node(node_pk)
+                assert node_after is not None
+                return st, str(node_after["status"])
+
+            actual_u = asyncio.run(_run_uni())
+            expected_u = ("delivered", "confirmed") if aligned_u else ("queued", "proposed")
+            assert actual_u == expected_u, (idx_u, lang_u, aligned_u, actual_u)
+
+    # 5. P2 #6: Cancelling while ordinary lease release is blocked on SQLite still
+    #    retries release in the worker thread through unlock, and transient SQLite
+    #    locks during automatic re-admission retry cleanly instead of raising.
+    d_cr = tmp_path / "r21-cancel-during-release"
+    d_cr.mkdir()
+    data_cr = DataSovereignty(d_cr)
+    sid_cr = data_cr.store.create_session()
+    entered_cr = threading.Event()
+    rel_cr_calls = 0
+    orig_rel_cr = data_cr.store.release_reconnect_answer
+    prov_cr_calls = 0
+
+    def _flaky_cancel_rel(*args: object, **kwargs: object) -> tuple[int, str] | None:
+        nonlocal rel_cr_calls
+        rel_cr_calls += 1
+        entered_cr.set()
+        if rel_cr_calls == 1:
+            time.sleep(0.15)
+            raise sqlite3.OperationalError("database is locked")
+        return orig_rel_cr(*args, **kwargs)  # type: ignore[arg-type]
+
+    class _CtxCR:
+        def assemble(self, *_a: object, **_kw: object) -> TurnContext:
+            return _empty_turn_context()
+
+    class _ReplyCR:
+        async def respond(self, *_a: object, **_kw: object) -> str:
+            nonlocal prov_cr_calls
+            prov_cr_calls += 1
+            if prov_cr_calls == 1:
+                raise OSError("temporary provider failure")
+            return "Okay."
+
+    with monkeypatch.context() as mp:
+        mp.setattr(data_cr.store, "release_reconnect_answer", _flaky_cancel_rel)
+        svc_cr = TextTurnService(
+            store=data_cr.store,
+            model=data_cr.model,
+            context=_CtxCR(),  # type: ignore[arg-type]
+            responder=_ReplyCR(),
+        )
+
+        async def _cancel_mid_release() -> None:
+            t_cr = asyncio.create_task(
+                svc_cr.turn("Hello", "en", session_id=sid_cr, submission_id="cr-1")
+            )
+            assert await asyncio.to_thread(entered_cr.wait, 5.0)
+            t_cr.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t_cr
+
+        asyncio.run(_cancel_mid_release())
+        row_cr: object = None
+        deadline_cr = time.monotonic() + 3.0
+        while time.monotonic() < deadline_cr:
+            with sqlite3.connect(data_cr.db_path) as db_cr:
+                row_cr = db_cr.execute(
+                    "SELECT reconnect_attempt_count, reconnect_attempt_token FROM turns WHERE role='user' ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+            if row_cr == (1, None):
+                break
+            time.sleep(0.05)
+        assert row_cr == (1, None)
+        assert rel_cr_calls >= 2
+        retry_cr = asyncio.run(
+            asyncio.wait_for(
+                svc_cr.turn("Hello", "en", session_id=sid_cr, submission_id="cr-1"),
+                3.0,
+            )
+        ).reply
+        assert retry_cr == "Okay."
+        assert prov_cr_calls == 2
+
+    # Drained-executor re-admission lock retry: transient OperationalError inside
+    # _admit_attempt retries cleanly until unlocked instead of surfacing to caller.
+    d_ad = tmp_path / "r21-admit-lock-retry"
+    d_ad.mkdir()
+    data_ad = DataSovereignty(d_ad)
+    sid_ad = data_ad.store.create_session()
+    admit_calls = 0
+    orig_admit = data_ad.store.admit_reconnect_answer
+
+    def _flaky_admit(*args: object, **kwargs: object) -> bool:
+        nonlocal admit_calls
+        admit_calls += 1
+        if admit_calls == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return orig_admit(*args, **kwargs)  # type: ignore[arg-type]
+
+    class _ReplyAD:
+        async def respond(self, *_a: object, **_kw: object) -> str:
+            return "Okay."
+
+    with monkeypatch.context() as mp:
+        mp.setattr(data_ad.store, "admit_reconnect_answer", _flaky_admit)
+        svc_ad = TextTurnService(
+            store=data_ad.store,
+            model=data_ad.model,
+            context=_CtxCR(),  # type: ignore[arg-type]
+            responder=_ReplyAD(),
+        )
+        res_ad = asyncio.run(
+            asyncio.wait_for(
+                svc_ad.turn("Hello", "en", session_id=sid_ad, submission_id="ad-1"),
+                3.0,
+            )
+        )
+        assert res_ad.reply == "Okay."
+        assert admit_calls >= 2

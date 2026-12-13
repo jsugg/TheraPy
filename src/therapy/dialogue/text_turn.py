@@ -286,49 +286,79 @@ class TextTurnService:
         deadline = loop.time() + recognized_reply_observation_s()
         processing_failed = False
         safety_action = False
+        last_store_error: Exception | None = None
         while True:
-            if await run_in_thread(WorkloadClass.REALTIME, self.store.transcript_generation) != generation:
-                raise StaleTranscriptGenerationError("Transcript changed during admission")
-            answer, processing_failed = await run_in_thread(
-                WorkloadClass.REALTIME,
-                self.store.resolved_http_reply,
-                active,
-                accepted.turn_id,
-                generation,
-            )
-            if answer is not None:
-                break
-            if (
-                await run_in_thread(
+            try:
+                if (
+                    await run_in_thread(
+                        WorkloadClass.REALTIME, self.store.transcript_generation
+                    )
+                    != generation
+                ):
+                    raise StaleTranscriptGenerationError(
+                        "Transcript changed during admission"
+                    )
+                answer, processing_failed = await run_in_thread(
                     WorkloadClass.REALTIME,
-                    self.store.owed_reconnect_reply,
+                    self.store.resolved_http_reply,
                     active,
-                    turn_id=accepted.turn_id,
+                    accepted.turn_id,
+                    generation,
                 )
-                is None
-            ):
-                raise AnswerMembershipConflict("The HTTP question is no longer eligible")
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                raise AnswerMembershipConflict("The HTTP question already has an active attempt")
-            attempt = uuid.uuid4().hex
-            provider_budget = min(remaining, FOREGROUND_REPLY_DEADLINE_S)
-            hold_seconds = min(
-                remaining, provider_budget + voice_commit_wait_s(CONNECT_TIMEOUT_S)
-            )
-            refund_window = warm_timeout_s()
-            if await self._admit_attempt(
-                active,
-                accepted.turn_id,
-                attempt,
-                language=language,
-                hold_seconds=hold_seconds,
-                refund_window_seconds=refund_window,
-                expected_generation=generation,
-            ):
+                if answer is not None:
+                    break
+                if (
+                    await run_in_thread(
+                        WorkloadClass.REALTIME,
+                        self.store.owed_reconnect_reply,
+                        active,
+                        turn_id=accepted.turn_id,
+                    )
+                    is None
+                ):
+                    raise AnswerMembershipConflict(
+                        "The HTTP question is no longer eligible"
+                    )
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    if last_store_error is not None:
+                        raise last_store_error
+                    raise AnswerMembershipConflict(
+                        "The HTTP question already has an active attempt"
+                    )
+                attempt = uuid.uuid4().hex
+                provider_budget = min(remaining, FOREGROUND_REPLY_DEADLINE_S)
+                hold_seconds = min(
+                    remaining, provider_budget + voice_commit_wait_s(CONNECT_TIMEOUT_S)
+                )
+                refund_window = warm_timeout_s()
+                admitted = await self._admit_attempt(
+                    active,
+                    accepted.turn_id,
+                    attempt,
+                    language=language,
+                    hold_seconds=hold_seconds,
+                    refund_window_seconds=refund_window,
+                    expected_generation=generation,
+                )
+                last_store_error = None
+            except (OSError, sqlite3.Error) as store_err:
+                last_store_error = store_err
+                rem = deadline - loop.time()
+                if rem <= 0:
+                    raise
+                await asyncio.sleep(min(0.05, rem))
+                continue
+            if admitted:
                 try:
                     answer, safety_action = await self._answer(
-                        active, accepted.turn_id, text, language, generation, attempt, loop.time() + provider_budget,
+                        active,
+                        accepted.turn_id,
+                        text,
+                        language,
+                        generation,
+                        attempt,
+                        loop.time() + provider_budget,
                     )
                 except _ProviderAttemptFailed:
                     continue
@@ -729,13 +759,22 @@ class TextTurnService:
                     await asyncio.wait({bg_task}, timeout=0.05)
             else:
                 try:
-                    failure = await asyncio.shield(asyncio.to_thread(_release_attempt))
-                except (RuntimeError, OSError, sqlite3.Error):
-                    # Either the default executor is already shut down or a long
-                    # SQLite writer lock outlasted the single release timeout:
-                    # keep retrying on a dedicated non-daemon thread until unlock
-                    # so the reservation is never stranded and the caller's
-                    # original provider/service error is preserved.
+                    # Run the complete bounded retry loop inside the worker thread
+                    # so cancelling this coroutine while SQLite is already locked
+                    # (or a >30s writer outlasting a single timeout) still retries
+                    # release through unlock on the worker thread.
+                    await asyncio.shield(
+                        asyncio.to_thread(
+                            _release_with_retry_sync,
+                            _release_attempt,
+                            owner=owner,
+                            generation=generation,
+                            session_id=session_id,
+                        )
+                    )
+                except RuntimeError:
+                    # Default executor is already shut down: finish release on a
+                    # dedicated non-daemon thread so the reservation is never stranded.
                     threading.Thread(
                         target=_release_with_retry_sync,
                         args=(_release_attempt,),
@@ -746,13 +785,6 @@ class TextTurnService:
                         },
                         name="text-turn-release-shutdown",
                     ).start()
-                else:
-                    if failure is not None:
-                        wake_assistant_commit(
-                            AssistantTurnCommit(
-                                owner, generation, session_id, failure[0]
-                            )
-                        )
 
     def _history(self, session_id: str, *, before_turn_id: int) -> list[Message]:
         return [

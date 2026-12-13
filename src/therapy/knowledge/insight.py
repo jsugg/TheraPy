@@ -455,7 +455,8 @@ _COMMON_OPENERS: frozenset[str] = frozenset(
 
 _APOSTROPHE_RE = re.compile(r"[\u2018\u2019\u02bc\u2032]")
 _RAW_WORD_RE = re.compile(
-    r"[A-Za-zÀ-ÖØ-öø-ÿ]+(?:['\u2018\u2019\u02bc\u2032][A-Za-zÀ-ÖØ-öø-ÿ]+)?"
+    r"[^\W\d_]+(?:['\u2018\u2019\u02bc\u2032][^\W\d_]+)*",
+    re.UNICODE,
 )
 
 
