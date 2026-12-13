@@ -1167,6 +1167,8 @@ class MemoryStore:
         if self._voice_intake_max_bytes <= 0 or self._voice_intake_max_turns <= 0:
             raise ValueError("voice intake admission limits must be positive")
         self._thread_local = threading.local()
+        self._admitted_pending_voice_lock = threading.Lock()
+        self._admitted_pending_voice: dict[str, bool] = {}
         self._init_schema()
         self._quality_archive = (self._db_path.absolute(), self.data_dir.absolute())
         self._quality_wake_root = deployment_root(self.data_dir)
@@ -5190,7 +5192,7 @@ class MemoryStore:
             if expected_generation is not None and owner_generation(connection) != expected_generation:
                 raise StaleTranscriptGenerationError("Transcript changed before admission")
             now = time.time()
-            return connection.execute(
+            admitted = connection.execute(
                 """
                 UPDATE turns AS question SET reconnect_attempt_count = reconnect_attempt_count + 1,
                     reconnect_attempt_token = ?, reconnect_attempt_expires = ?,
@@ -5224,6 +5226,34 @@ class MemoryStore:
                     oldest_first, allow_earlier_pending_voice,
                 ),
             ).rowcount == 1
+            if admitted:
+                has_pending_voice = bool(
+                    allow_earlier_pending_voice
+                    and connection.execute(
+                        """
+                        SELECT 1 FROM voice_intake AS intake
+                        JOIN turns AS question
+                          ON question.id = ? AND question.session_id = intake.session_id
+                        WHERE intake.session_id = ?
+                          AND intake.presentation_seq < question.presentation_seq
+                          AND intake.state IN ('pending_transcription', 'transcribing')
+                        LIMIT 1
+                        """,
+                        (user_turn_id, session_id),
+                    ).fetchone()
+                    is not None
+                )
+                with self._admitted_pending_voice_lock:
+                    self._admitted_pending_voice[token] = has_pending_voice
+                    if len(self._admitted_pending_voice) > 512:
+                        oldest_key = next(iter(self._admitted_pending_voice))
+                        self._admitted_pending_voice.pop(oldest_key, None)
+            return admitted
+
+    def consume_admitted_pending_voice(self, token: str) -> bool | None:
+        """Consume whether an earlier pending voice intake existed inside the admission transaction."""
+        with self._admitted_pending_voice_lock:
+            return self._admitted_pending_voice.pop(token, None)
 
     def reconnect_lease_expiry(self, session_id: str, turn_id: int) -> float | None:
         """Read the current reservation, including a reservation on the last attempt."""
@@ -5369,7 +5399,14 @@ class MemoryStore:
 
     def resolved_http_history(self, session_id: str, before_turn_id: int) -> list[RowDict]:
         """Read prior resolved questions and their replies without other owed work."""
-        with self._connect() as connection:
+        history, _ = self.resolved_http_history_with_pending_voice(session_id, before_turn_id)
+        return history
+
+    def resolved_http_history_with_pending_voice(
+        self, session_id: str, before_turn_id: int
+    ) -> tuple[list[RowDict], bool]:
+        """Read prior resolved history and whether an earlier pending voice intake exists in the same snapshot."""
+        with self.read_snapshot(), self._connect() as connection:
             rows = connection.execute(
                 """
                 WITH earlier AS (
@@ -5395,6 +5432,21 @@ class MemoryStore:
                 """,
                 (before_turn_id, session_id, session_id, before_turn_id),
             ).fetchall()
+            has_pending_voice = (
+                connection.execute(
+                    """
+                    SELECT 1 FROM voice_intake AS intake
+                    JOIN turns AS target
+                      ON target.id = ? AND target.session_id = intake.session_id
+                    WHERE intake.session_id = ?
+                      AND intake.presentation_seq < target.presentation_seq
+                      AND intake.state IN ('pending_transcription', 'transcribing')
+                    LIMIT 1
+                    """,
+                    (before_turn_id, session_id),
+                ).fetchone()
+                is not None
+            )
             raw = [dict(row) for row in rows]
         # Order turns in O(N log N) preserving causal reply order, co-covered
         # presentation_seq groups, and late-arriving voice turns answered separately.
@@ -5491,7 +5543,7 @@ class MemoryStore:
             return (unanswered_anchor, 0, pseq, tid)
 
         raw.sort(key=_order_key)
-        return [{"role": item["role"], "text": item["text"]} for item in raw]
+        return [{"role": item["role"], "text": item["text"]} for item in raw], has_pending_voice
 
     def active_later_reconnect_turn_ids(
         self, session_id: str, after_pseq: int

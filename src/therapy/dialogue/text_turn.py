@@ -195,7 +195,6 @@ class TextTurnService:
         processing_failed = False
         safety_action = False
         last_store_error: Exception | None = None
-        blocked_before_voice_deadline = False
         while True:
             try:
                 if self.store.transcript_generation() != generation:
@@ -232,9 +231,6 @@ class TextTurnService:
                     refund_window_seconds=warm_timeout_s(), expected_generation=generation,
                     oldest_first=True, allow_earlier_pending_voice=allow_pending_voice,
                 )
-                if not admitted and not allow_pending_voice:
-                    if self.store.reconnect_lease_expiry(active, accepted.turn_id) is None:
-                        blocked_before_voice_deadline = True
                 last_store_error = None
             except (OSError, sqlite3.Error) as store_error:
                 last_store_error = store_error
@@ -244,38 +240,14 @@ class TextTurnService:
                 await asyncio.sleep(min(0.05, rem))
                 continue
             if admitted:
-                voice_still_transcribing = False
-                if allow_pending_voice:
-                    if typed_pseq is None:
-                        pseq_retry_ok, retry_pseq = await _retry_store_read(
-                            self.store.turn_presentation_seq,
-                            active,
-                            accepted.turn_id,
-                            read_deadline=min(deadline, loop.time() + 0.25),
-                        )
-                        if pseq_retry_ok and retry_pseq is not None:
-                            typed_pseq = retry_pseq
-                    if typed_pseq is not None:
-                        pending_ok, has_pending = await _retry_store_read(
-                            self.store.has_earlier_pending_voice_intakes,
-                            active,
-                            typed_pseq,
-                            read_deadline=min(deadline, loop.time() + 0.25),
-                        )
-                        if pending_ok:
-                            voice_still_transcribing = bool(has_pending)
-                        elif blocked_before_voice_deadline:
-                            # Admission was blocked until allow_earlier_pending_voice
-                            # unlocked at the 8-second hold cap; preserve the
-                            # pending-recording note when the advisory read is busy.
-                            voice_still_transcribing = True
-                    elif blocked_before_voice_deadline:
-                        voice_still_transcribing = True
+                # Immediately enter _answer so EVERY post-admission await (including
+                # optional advisory reads) is covered by release_reconnect_answer cleanup.
                 try:
                     answer, safety_action = await self._answer(
                         active, accepted.turn_id, text, language, generation, attempt,
                         loop.time() + provider_budget,
-                        voice_still_transcribing=voice_still_transcribing,
+                        allow_pending_voice=allow_pending_voice,
+                        typed_pseq=typed_pseq,
                     )
                 except _ProviderAttemptFailed:
                     continue
@@ -316,18 +288,80 @@ class TextTurnService:
     async def _answer(
         self, session_id: str, turn_id: int, text: str, language: str,
         generation: str, attempt: str, deadline: float,
-        *, voice_still_transcribing: bool = False,
+        *,
+        allow_pending_voice: bool = False,
+        typed_pseq: int | None = None,
     ) -> tuple[VoiceReplyWriteResult, bool]:
         dispatched = False
         safety_action = False
         account = current_account.get()
         owner = account.account_id if account else DEFAULT_ACCOUNT_ID
-        if extensions.worker_policies():
-            owner = await asyncio.to_thread(canonical_account_id, owner, self.store.data_dir)
+        admitted_pending_voice = self.store.consume_admitted_pending_voice(attempt)
         try:
+            if extensions.worker_policies():
+                owner = await asyncio.to_thread(canonical_account_id, owner, self.store.data_dir)
             try:
+                loop = asyncio.get_running_loop()
+
+                async def _bounded_advisory[T](
+                    fn: Callable[..., T],
+                    *args: object,
+                    budget_s: float = 0.25,
+                ) -> tuple[bool, T | None]:
+                    bound = min(deadline, loop.time() + budget_s)
+                    delay_s = 0.02
+                    while True:
+                        rem = bound - loop.time()
+                        if rem <= 0:
+                            return False, None
+                        try:
+                            async with asyncio.timeout(rem):
+                                return True, await run_in_thread(
+                                    WorkloadClass.REALTIME, fn, *args
+                                )
+                        except TimeoutError:
+                            return False, None
+                        except (OSError, sqlite3.Error):
+                            rem = bound - loop.time()
+                            if rem <= 0:
+                                return False, None
+                            await asyncio.sleep(min(delay_s, rem))
+                            delay_s = min(delay_s * 2, 0.1)
+
+                advisory_pending: bool | None = None
+                if allow_pending_voice:
+                    if typed_pseq is None:
+                        pseq_ok, retry_pseq = await _bounded_advisory(
+                            self.store.turn_presentation_seq, session_id, turn_id
+                        )
+                        if pseq_ok and retry_pseq is not None:
+                            typed_pseq = retry_pseq
+                    if typed_pseq is not None:
+                        pending_ok, has_pending = await _bounded_advisory(
+                            self.store.has_earlier_pending_voice_intakes,
+                            session_id,
+                            typed_pseq,
+                        )
+                        if pending_ok:
+                            advisory_pending = bool(has_pending)
+
                 async with asyncio.timeout_at(deadline):
-                    history = self._history(session_id, before_turn_id=turn_id)
+                    history, history_has_pending_voice = self._history_with_pending_voice(
+                        session_id, before_turn_id=turn_id
+                    )
+                    # Derive the pending-recording instruction from the same
+                    # canonical state as the provider history (and the admission
+                    # transaction), never contradicting already-transcribed words
+                    # or inventing a recording in a text-only conversation.
+                    voice_still_transcribing = bool(
+                        allow_pending_voice
+                        and history_has_pending_voice
+                        and (
+                            advisory_pending
+                            if advisory_pending is not None
+                            else bool(admitted_pending_voice)
+                        )
+                    )
                     if voice_still_transcribing:
                         history.append(
                             {
@@ -412,12 +446,20 @@ class TextTurnService:
             if failure is not None:
                 wake_assistant_commit(AssistantTurnCommit(owner, generation, session_id, failure[0]))
 
-    def _history(self, session_id: str, *, before_turn_id: int) -> list[Message]:
-        return [
-            {"role": str(turn["role"]), "content": str(turn["text"])}
-            for turn in self.store.resolved_http_history(session_id, before_turn_id)
-            if turn["text"]
-        ]
+    def _history_with_pending_voice(
+        self, session_id: str, *, before_turn_id: int
+    ) -> tuple[list[Message], bool]:
+        turns, has_pending = self.store.resolved_http_history_with_pending_voice(
+            session_id, before_turn_id
+        )
+        return (
+            [
+                {"role": str(turn["role"]), "content": str(turn["text"])}
+                for turn in turns
+                if turn["text"]
+            ],
+            has_pending,
+        )
 
 
 __all__ = ["TextTurnResult", "TextTurnService"]

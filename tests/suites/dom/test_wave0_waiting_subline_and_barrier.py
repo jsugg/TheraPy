@@ -620,3 +620,107 @@ def test_waiting_subline_skips_voice_placeholder_and_keeps_fifo_across_rapid_sen
     )
     assert switched_ids == ["91", "92"]
     assert switched_anchor == [2]
+
+    # 10. R9 P2 #3 (a): restored processing voice intake at position 1 after durable Q(2) & A(3)
+    #     places the arriving voice transcript(4, pseq=1) ahead of Q(2) and A(3), matching reopen.
+    restored_sid = "resume-r9-processing"
+    app.page.evaluate("() => { resetTranscript(true); historyLoaded = false; }")
+    q_r9 = {
+        "id": 2, "session_id": restored_sid, "role": "user", "text": "Did you hear my recording?",
+        "modality": "text", "language": "en", "presentation_seq": 2,
+    }
+    a_r9 = {
+        "id": 3, "session_id": restored_sid, "role": "assistant", "text": "I will answer what you typed.",
+        "modality": "text", "language": "en", "presentation_seq": 3,
+    }
+    v_r9 = {
+        "id": 4, "session_id": restored_sid, "role": "user", "text": "I named him Thor.",
+        "modality": "voice", "language": "en", "presentation_seq": 1,
+        "turn_id": "waiting-r9", "has_audio": True,
+    }
+    app.receive({
+        "type": "session", "session_id": restored_sid, "resumed": True,
+        "turns": [q_r9, a_r9],
+        "voice_intakes": [{"turn_id": "waiting-r9", "session_id": restored_sid, "ordinal": 1, "status": "processing", "outcome": None, "revision": 1}],
+    })
+    assert app.page.locator("[data-client-turn-id='waiting-r9'][data-voice-pending]").count() == 1
+    app.receive({"type": "transcript", **v_r9})
+    live_restored_ids = app.page.locator("#chat .msg[data-turn-id]").evaluate_all(
+        "(els) => els.map((e) => e.dataset.turnId)"
+    )
+    assert live_restored_ids == ["4", "2", "3"]
+
+    # 11. R9 P2 #3 (b): mixed live order: pending recording + earlier reply(11, pseq=1) +
+    #     optimistic typed Q(13) + arriving voice(12, pseq=2) renders ["11", "12", "13"].
+    app.page.evaluate("() => { resetTranscript(true); historyLoaded = false; }")
+    app.receive({"type": "session", "session_id": "mixed-r9", "resumed": False, "turns": []})
+    app.page.evaluate(
+        """() => {
+            const entry = {
+                turnId: "voice-mixed-r9",
+                sessionId: openSessionId,
+                pendingSince: performance.now(),
+                ackTimer: null,
+                resolutionTimer: null,
+            };
+            audioTurnOutbox.set(entry.turnId, entry);
+            ensurePendingAudioTurnBubble(entry);
+        }"""
+    )
+    app.receive({"type": "audio_turn_received", "turn_id": "voice-mixed-r9"})
+    cur_peer = app.peer_id()
+    app.receive({
+        "type": "transcript", "role": "assistant", "modality": "text", "language": "en",
+        "session_id": "mixed-r9", "pc_id": cur_peer, "id": 11, "presentation_seq": 1,
+        "text": "An earlier answer.",
+    })
+    app.type_message("Did you get that?")
+    app.receive({
+        "type": "transcript", "role": "user", "modality": "text", "language": "en",
+        "session_id": "mixed-r9", "pc_id": cur_peer, "row_id": 13, "text": "Did you get that?",
+    })
+    app.receive({
+        "type": "transcript", "role": "user", "modality": "voice", "language": "en",
+        "session_id": "mixed-r9", "pc_id": cur_peer, "id": 12, "presentation_seq": 2,
+        "turn_id": "voice-mixed-r9", "has_audio": True, "text": "Here is my recording.",
+    })
+    mixed_ids = app.page.locator("#chat .msg[data-turn-id]").evaluate_all(
+        "(els) => els.map((e) => e.dataset.turnId)"
+    )
+    assert mixed_ids == ["11", "12", "13"]
+
+    # 12. R9 P2 #5: lost typed echo + same-session reconnect reconciles against offer history
+    #     instead of duplicating the optimistic bubble.
+    reconn_sid = "reconnect-r9"
+    reconn_words = "Can I ask you the same question?"
+    app.page.evaluate("() => { resetTranscript(true); historyLoaded = false; }")
+    initial_turn = {
+        "id": 1, "session_id": reconn_sid, "role": "assistant", "modality": "text",
+        "text": "Welcome back.", "language": "en", "presentation_seq": 1,
+    }
+    app.receive({"type": "session", "session_id": reconn_sid, "resumed": True, "turns": [initial_turn]})
+    app.type_message(reconn_words)
+    app.page.evaluate("() => { historyLoaded = false; }")
+    app.receive({
+        "type": "session", "session_id": reconn_sid, "resumed": True,
+        "turns": [
+            initial_turn,
+            {
+                "id": 41, "session_id": reconn_sid, "role": "user", "modality": "text",
+                "text": reconn_words, "language": "en", "presentation_seq": 2,
+            },
+        ],
+    })
+    app.type_message(reconn_words)
+    app.receive({
+        "type": "transcript", "role": "user", "modality": "text", "language": "en",
+        "session_id": reconn_sid, "pc_id": cur_peer, "row_id": 42, "text": reconn_words,
+    })
+    app.receive({
+        "type": "turn_waiting", "session_id": reconn_sid, "turn_id": 42,
+        "reason": "voice_transcribing", "text": reconn_words,
+    })
+    reconn_ids = app.page.locator(".msg.user[data-typed-turn]").evaluate_all(
+        "(els) => els.map((e) => e.dataset.turnId || null)"
+    )
+    assert reconn_ids == ["41", "42"]

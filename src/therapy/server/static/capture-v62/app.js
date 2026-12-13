@@ -1158,6 +1158,56 @@ function scrollTranscriptToLatest() {
   requestAnimationFrame(scrollChatToEnd);
 }
 
+function placeSettledTranscript(added, sentAt, presentationSeq) {
+  if (!added?.isConnected) return;
+  const msgPseq = Number.isSafeInteger(presentationSeq) ? presentationSeq : null;
+  if (msgPseq === null) {
+    if (sentAt?.isConnected) {
+      sentAt.replaceWith(added);
+      rederiveLanguageDividers();
+    }
+    return;
+  }
+  const nodes = [...chat.childNodes];
+  const sentAtIdx = sentAt?.isConnected ? nodes.indexOf(sentAt) : -1;
+  let lastLeIdx = -1;
+  let lastLeNode = null;
+  let firstGtIdx = -1;
+  let firstGtNode = null;
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i];
+    if (node === added || node.nodeType !== Node.ELEMENT_NODE) continue;
+    if (node.dataset?.presentationSeq === undefined) continue;
+    const seq = Number(node.dataset.presentationSeq);
+    if (seq <= msgPseq) {
+      lastLeIdx = i;
+      lastLeNode = node;
+    } else if (firstGtIdx === -1) {
+      firstGtIdx = i;
+      firstGtNode = node;
+    }
+  }
+  if (sentAtIdx >= 0) {
+    const afterLower = lastLeIdx < sentAtIdx;
+    const beforeUpper = firstGtIdx === -1 || sentAtIdx < firstGtIdx;
+    if (afterLower && beforeUpper) {
+      sentAt.replaceWith(added);
+    } else if (lastLeNode && sentAtIdx < lastLeIdx) {
+      lastLeNode.after(added);
+    } else if (firstGtNode && sentAtIdx > firstGtIdx) {
+      firstGtNode.before(added);
+    } else if (firstGtNode) {
+      firstGtNode.before(added);
+    } else if (lastLeNode) {
+      lastLeNode.after(added);
+    }
+    rederiveLanguageDividers();
+  } else if (firstGtNode) {
+    firstGtNode.before(added);
+    rederiveLanguageDividers();
+  }
+}
+
 function reconcileTypedEcho(text, language, turnId = null, sessionId = null, sourceChannel = null) {
   for (let i = pendingTypedEchoes.length - 1; i >= 0; i -= 1) {
     const p = pendingTypedEchoes[i];
@@ -1242,13 +1292,45 @@ function renderHistoryOnce(
       + ` settled=${settledCount} rebuild=${turns.length > settledCount}`,
     );
     if (turns.length > settledCount) {
+      const priorUserTextCounts = new Map();
+      for (const el of chat.querySelectorAll(
+        ".msg.user[data-typed-turn]:not([data-awaiting-echo]):not([data-queued])",
+      )) {
+        const t = el.textContent || "";
+        priorUserTextCounts.set(t, (priorUserTextCounts.get(t) || 0) + 1);
+      }
       for (const element of awaitingEchoes) element.remove();
       renderedLanguage = "";
       chat.replaceChildren();
       for (const turn of turns) {
         addMessage(turn.role, turn.text, turn.language, turn, persona);
       }
-      for (const element of awaitingEchoes) chat.appendChild(element);
+      const newUserTextCounts = new Map();
+      for (const turn of turns) {
+        if (turn.role === "user" && turn.modality === "text") {
+          const t = turn.text || "";
+          newUserTextCounts.set(t, (newUserTextCounts.get(t) || 0) + 1);
+        }
+      }
+      const newlyLandedByText = new Map();
+      for (const [t, count] of newUserTextCounts.entries()) {
+        const delta = count - (priorUserTextCounts.get(t) || 0);
+        if (delta > 0) newlyLandedByText.set(t, delta);
+      }
+      for (const element of awaitingEchoes) {
+        const t = element.textContent || "";
+        const remaining = newlyLandedByText.get(t) || 0;
+        if (remaining > 0) {
+          newlyLandedByText.set(t, remaining - 1);
+          const pIdx = pendingTypedEchoes.findIndex((p) => p.element === element);
+          if (pIdx >= 0) {
+            clearTimeout(pendingTypedEchoes[pIdx].timer);
+            pendingTypedEchoes.splice(pIdx, 1);
+          }
+        } else {
+          chat.appendChild(element);
+        }
+      }
       drawQueuedMessagesForOpenSession();
       for (const entry of audioTurnOutbox.values()) {
         ensurePendingAudioTurnBubble(entry);
@@ -7614,24 +7696,7 @@ async function connect(
               dataChannel,
             ))) {
           const added = addMessage(msg.role, msg.text, msg.language, msg);
-          if (sentAt?.isConnected && added?.isConnected) {
-            const msgPseq = Number.isSafeInteger(msg.presentation_seq) ? msg.presentation_seq : null;
-            let blockedByDurable = false;
-            if (msgPseq !== null) {
-              for (let node = sentAt.nextElementSibling; node; node = node.nextElementSibling) {
-                if (node === added) continue;
-                if (node.dataset?.presentationSeq !== undefined
-                    && Number(node.dataset.presentationSeq) <= msgPseq) {
-                  blockedByDurable = true;
-                  break;
-                }
-              }
-            }
-            if (!blockedByDurable) {
-              sentAt.replaceWith(added);
-              rederiveLanguageDividers();
-            }
-          }
+          placeSettledTranscript(added, sentAt, msg.presentation_seq);
         }
         persistTranscriptEvent(msg);
         sentAt?.remove();
