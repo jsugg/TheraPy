@@ -496,7 +496,7 @@ class UserModel:
         set[int],
         set[int],
         list[int],
-        list[str],
+        dict[str, set[str]],
         list[object],
         int,
         list[str],
@@ -548,7 +548,7 @@ class UserModel:
             for row in connection.execute("SELECT id, text FROM observation_inbox")
             if boundary_matches(value, str(row["text"]))
         ]
-        summary_session_ids: list[str] = []
+        session_field_matches: dict[str, set[str]] = {}
         matching_sessions_kept = 0
         if self._table_exists(connection, "sessions"):
             session_cols = {
@@ -559,11 +559,13 @@ class UserModel:
             for row in connection.execute(
                 f"SELECT id, summary, title, {recap_expr} FROM sessions"
             ):
-                content = "\n".join(
-                    str(row[col] or "") for col in ("summary", "title", "recap")
-                )
-                if boundary_matches(value, content):
-                    summary_session_ids.append(str(row["id"]))
+                matched_cols: set[str] = set()
+                for col in ("summary", "title", "recap"):
+                    text = str(row[col] or "")
+                    if text and boundary_matches(value, text):
+                        matched_cols.add(col)
+                if matched_cols:
+                    session_field_matches[str(row["id"])] = matched_cols
         if self._table_exists(connection, "turns"):
             kept_sessions: set[str] = set()
             for row in connection.execute("SELECT session_id, text FROM turns"):
@@ -589,7 +591,7 @@ class UserModel:
             node_ids,
             edge_ids,
             inbox_ids,
-            summary_session_ids,
+            session_field_matches,
             research_ids,
             matching_sessions_kept,
             samples,
@@ -605,13 +607,13 @@ class UserModel:
             node_ids,
             edge_ids,
             inbox_ids,
-            summary_session_ids,
+            session_field_matches,
             research_ids,
             matching_sessions_kept,
             samples,
         ) = self._scan_boundary_matches(connection, value)
         graph_claims = len(node_ids) + len(edge_ids)
-        summaries = len(summary_session_ids)
+        summaries = len(session_field_matches)
         research_documents = len(research_ids)
         inbox_rows = len(inbox_ids)
         total = (
@@ -658,6 +660,7 @@ class UserModel:
             "file": 0,
             "turn": 0,
         }
+        paths_to_unlink: list[Path] = []
         try:
             with self._connect() as connection:
                 with connection:
@@ -684,7 +687,7 @@ class UserModel:
                         "research_documents_removed": 0,
                     }
                     if valid_kind == "never_store":
-                        counts = self._purge_boundary(
+                        counts, paths_to_unlink = self._purge_boundary(
                             connection, value, suppression_counts
                         )
                         connection.execute(
@@ -713,6 +716,8 @@ class UserModel:
                     else _graph_error_outcome(error),
                 )
             raise
+        for artifact in paths_to_unlink:
+            artifact.unlink(missing_ok=True)
         if valid_kind == "never_store":
             for table_class, count in suppression_counts.items():
                 _record_suppression(table_class, count)
@@ -741,12 +746,12 @@ class UserModel:
         connection: sqlite3.Connection,
         value: str,
         suppression_counts: dict[SuppressionTableClass, int],
-    ) -> dict[str, int]:
+    ) -> tuple[dict[str, int], list[Path]]:
         (
             node_ids,
             edge_ids,
             inbox_ids,
-            summary_session_ids,
+            session_field_matches,
             research_ids,
             _matching_sessions_kept,
             _samples,
@@ -833,30 +838,48 @@ class UserModel:
                 tuple(inbox_ids),
             )
         summaries_removed = 0
-        if summary_session_ids and self._table_exists(connection, "sessions"):
+        if session_field_matches and self._table_exists(connection, "sessions"):
+            from therapy.memory.store import record_session_artifact_state_tx
+
             session_cols = {
                 str(row["name"])
                 for row in connection.execute("PRAGMA table_info(sessions)")
             }
-            set_clause = (
-                "summary = NULL, title = NULL, recap = NULL"
-                if "recap" in session_cols
-                else "summary = NULL, title = NULL"
-            )
-            for sid in summary_session_ids:
+            episode_summary_ids: list[str] = []
+            for sid, matched_cols in session_field_matches.items():
+                cols_to_clear = [
+                    col for col in ("summary", "title", "recap")
+                    if col in matched_cols and col in session_cols
+                ]
+                if not cols_to_clear:
+                    continue
+                set_clause = ", ".join(f"{col} = NULL" for col in cols_to_clear)
                 connection.execute(
                     f"UPDATE sessions SET {set_clause} WHERE id = ?",
                     (sid,),
                 )
+                for col in cols_to_clear:
+                    artifact_name = cast(
+                        Literal["summary", "recap", "title"], col
+                    )
+                    record_session_artifact_state_tx(
+                        connection, sid, artifact_name, "suppressed"
+                    )
+                if "summary" in cols_to_clear:
+                    episode_summary_ids.append(sid)
                 summaries_removed += 1
-            if self._table_exists(connection, "semantic_embeddings"):
-                placeholders = ",".join("?" for _ in summary_session_ids)
+            if episode_summary_ids and self._table_exists(
+                connection, "semantic_embeddings"
+            ):
+                placeholders = ",".join("?" for _ in episode_summary_ids)
                 connection.execute(
                     f"DELETE FROM semantic_embeddings WHERE entity_kind = 'episode' "
                     f"AND entity_id IN ({placeholders})",
-                    tuple(summary_session_ids),
+                    tuple(episode_summary_ids),
                 )
-        research_removed = self._delete_research_ids(connection, research_ids)
+        research_removed, paths_to_unlink = self._delete_research_ids(
+            connection, research_ids
+        )
         suppression_counts.update(
             {
                 "node": len(node_ids),
@@ -865,12 +888,15 @@ class UserModel:
                 "turn": len(inbox_ids) + summaries_removed,
             }
         )
-        return {
-            "graph_claims_removed": len(node_ids) + len(edge_ids),
-            "inbox_rows_removed": len(inbox_ids),
-            "summaries_removed": summaries_removed,
-            "research_documents_removed": research_removed,
-        }
+        return (
+            {
+                "graph_claims_removed": len(node_ids) + len(edge_ids),
+                "inbox_rows_removed": len(inbox_ids),
+                "summaries_removed": summaries_removed,
+                "research_documents_removed": research_removed,
+            },
+            paths_to_unlink,
+        )
 
     @staticmethod
     def _table_exists(connection: sqlite3.Connection, table: str) -> bool:
@@ -926,13 +952,14 @@ class UserModel:
 
     def _delete_research_ids(
         self, connection: sqlite3.Connection, matched: Sequence[object]
-    ) -> int:
+    ) -> tuple[int, list[Path]]:
         if not matched or not self._table_exists(connection, "research_documents"):
-            return 0
+            return 0, []
         columns = {
             str(row["name"])
             for row in connection.execute("PRAGMA table_info(research_documents)")
         }
+        paths_to_unlink: list[Path] = []
         if "artifact_path" in columns:
             artifact_root = (self.data_dir / "research" / "sources").resolve()
             for document_id in matched:
@@ -943,13 +970,13 @@ class UserModel:
                 if row is not None and row["artifact_path"]:
                     artifact = (self.data_dir / str(row["artifact_path"])).resolve()
                     if artifact.is_relative_to(artifact_root):
-                        artifact.unlink(missing_ok=True)
+                        paths_to_unlink.append(artifact)
         placeholders = ",".join("?" for _ in matched)
         connection.execute(
             f"DELETE FROM research_documents WHERE id IN ({placeholders})",
             tuple(matched),
         )
-        return len(matched)
+        return len(matched), paths_to_unlink
 
     def remove_boundary(self, kind: str, value: str) -> bool:
         """Remove one boundary."""
@@ -1121,6 +1148,21 @@ class UserModel:
         observed_at = (
             quote.get("observed_at", _utc_now()) if quote is not None else _utc_now()
         )
+        if quote_text:
+            duplicate = connection.execute(
+                """
+                SELECT 1 FROM claim_evidence
+                WHERE claim_kind = ? AND claim_id = ?
+                  AND source_session_id IS ?
+                  AND source_turn_id IS ?
+                  AND LOWER(TRIM(quote_text)) = LOWER(TRIM(?))
+                  AND source_state = 'active'
+                LIMIT 1
+                """,
+                (claim_kind, claim_id, session_id, turn_id, quote_text),
+            ).fetchone()
+            if duplicate is not None:
+                return False
         cursor = connection.execute(
             """
             INSERT OR IGNORE INTO claim_evidence (
@@ -1720,7 +1762,22 @@ class UserModel:
                     for index, candidate in enumerate(candidates):
                         if candidate["kind"] != "node":
                             continue
-                        quotes = cast(list[GraphQuote], candidate.get("quotes", []))
+                        raw_quotes = candidate.get("quotes", [])
+                        quotes = [
+                            cast(GraphQuote, q)
+                            for q in (
+                                cast(Sequence[object], raw_quotes)
+                                if isinstance(raw_quotes, Sequence)
+                                and not isinstance(raw_quotes, str)
+                                else ()
+                            )
+                            if isinstance(q, Mapping)
+                            and str(cast(Mapping[str, object], q).get("text", "")).strip()
+                        ]
+                        if not quotes:
+                            raise ValueError(
+                                "inferred node candidate requires at least one verbatim quote"
+                            )
                         try:
                             statement = self._validate_content(
                                 str(candidate["statement"]), quotes
@@ -1748,7 +1805,9 @@ class UserModel:
                             Sequence[Mapping[str, object]], candidate.get("aliases", [])
                         ):
                             alias_text = str(alias["text"]).strip()
-                            if not alias_text or self.is_never_store(alias_text):
+                            if not alias_text or self._is_never_store_tx(
+                                connection, alias_text
+                            ):
                                 if alias_text:
                                     _record_suppression("node")
                                 continue
@@ -1790,7 +1849,22 @@ class UserModel:
                             endpoint_errors.append(error)
                             on_dropped_edge("self_loop")
                             continue
-                        quotes = cast(list[GraphQuote], candidate.get("quotes", []))
+                        raw_quotes = candidate.get("quotes", [])
+                        quotes = [
+                            cast(GraphQuote, q)
+                            for q in (
+                                cast(Sequence[object], raw_quotes)
+                                if isinstance(raw_quotes, Sequence)
+                                and not isinstance(raw_quotes, str)
+                                else ()
+                            )
+                            if isinstance(q, Mapping)
+                            and str(cast(Mapping[str, object], q).get("text", "")).strip()
+                        ]
+                        if not quotes:
+                            raise ValueError(
+                                "inferred edge candidate requires at least one verbatim quote"
+                            )
                         try:
                             edge_statement = self._validate_content(
                                 str(candidate["statement"]), quotes
@@ -1848,6 +1922,15 @@ class UserModel:
                         WHERE id = ?
                         """,
                         (_utc_now(), result, run_id),
+                    )
+                    from therapy.memory.store import record_session_artifact_state_tx
+
+                    record_session_artifact_state_tx(
+                        connection,
+                        session_id,
+                        "distill",
+                        "pending_graduation",
+                        extractor_version=extractor_version,
                     )
             return run_id, node_ids, edge_ids
         except SessionLeaseRevokedError:
@@ -2680,14 +2763,38 @@ class UserModel:
             claim["n_auditable_occurrences"]
         )
 
+    def mark_distillation_graduated(
+        self,
+        session_id: str,
+        *,
+        extractor_version: str = "",
+        lease: SessionLease | None = None,
+    ) -> None:
+        """Record that longitudinal graduation completed for this session's distillation."""
+        from therapy.memory.store import record_session_artifact_state_tx
+
+        with self._connect() as connection:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                self._require_lease(connection, lease)
+                record_session_artifact_state_tx(
+                    connection,
+                    session_id,
+                    "distill",
+                    "succeeded",
+                    extractor_version=extractor_version,
+                )
+
     def defer_proposal(
         self,
         claim_kind: ClaimKind,
         claim_id: int,
         *,
         lease: SessionLease | None = None,
+        evidence_count: int | None = None,
+        session_count: int | None = None,
     ) -> bool:
-        """Durably record negative longitudinal judgment for evidence snapshot."""
+        """Durably record negative longitudinal judgment for the observed evidence snapshot."""
         table = "nodes" if claim_kind == "node" else "edges"
         with self._connect() as connection:
             with connection:
@@ -2698,6 +2805,16 @@ class UserModel:
                 ).fetchone()
                 if row is None or row["status"] != "observation":
                     return False
+                recorded_evidence = (
+                    int(row["n_auditable_occurrences"])
+                    if evidence_count is None
+                    else int(evidence_count)
+                )
+                recorded_sessions = (
+                    int(row["n_auditable_sessions"])
+                    if session_count is None
+                    else int(session_count)
+                )
                 self._record_event(
                     connection,
                     claim_kind,
@@ -2706,8 +2823,8 @@ class UserModel:
                     "observation",
                     "judgment_deferred",
                     details={
-                        "evidence_count": int(row["n_auditable_occurrences"]),
-                        "session_count": int(row["n_auditable_sessions"]),
+                        "evidence_count": recorded_evidence,
+                        "session_count": recorded_sessions,
                     },
                 )
         return True

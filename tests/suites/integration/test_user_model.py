@@ -601,6 +601,7 @@ def test_graph_mutation_metrics_cover_success_rejection_and_cardinality(
                 "kind": "node",
                 "type": "strength",
                 "statement": "Keeps plans concise.",
+                "quotes": [{"text": "I keep my plans concise.", "language": "en"}],
             }
         ],
         inbox_ids=[],
@@ -852,6 +853,7 @@ def test_distillation_filters_private_candidates_and_replays_success(
                 "kind": "node",
                 "type": "thread",
                 "statement": "Plans the coming week.",
+                "quotes": [{"text": "I plan the coming week.", "language": "en"}],
                 "aliases": [
                     {"text": ""},
                     {"text": "restricted planning alias"},
@@ -862,16 +864,19 @@ def test_distillation_filters_private_candidates_and_replays_success(
                 "kind": "node",
                 "type": "strategy",
                 "statement": "Uses concise checklists.",
+                "quotes": [{"text": "I use concise checklists.", "language": "en"}],
             },
             {
                 "kind": "node",
                 "type": "thread",
                 "statement": "A restricted private topic.",
+                "quotes": [{"text": "This is a restricted private topic.", "language": "en"}],
             },
             {
                 "kind": "node",
                 "type": "strategy",
                 "statement": "Retire this draft.",
+                "quotes": [{"text": "Let us retire this draft.", "language": "en"}],
             },
             {
                 "kind": "edge",
@@ -879,6 +884,7 @@ def test_distillation_filters_private_candidates_and_replays_success(
                 "src": "Plans the coming week.",
                 "dst": "Uses concise checklists.",
                 "statement": "Weekly planning supports concise checklists.",
+                "quotes": [{"text": "Weekly planning supports concise checklists.", "language": "en"}],
             },
             {
                 "kind": "edge",
@@ -886,6 +892,7 @@ def test_distillation_filters_private_candidates_and_replays_success(
                 "src": "Plans the coming week.",
                 "dst": "Uses concise checklists.",
                 "statement": "A restricted relationship.",
+                "quotes": [{"text": "This is a restricted relationship.", "language": "en"}],
             },
         ],
         inbox_ids=[],
@@ -942,6 +949,7 @@ def test_distillation_rejects_invalid_scope_and_self_edges_atomically(
                     "kind": "node",
                     "type": "strength",
                     "statement": "This mutation must roll back.",
+                    "quotes": [{"text": "This mutation must roll back.", "language": "en"}],
                 }
             ],
             inbox_ids=[inbox_id],
@@ -1348,3 +1356,58 @@ def test_periodic_maintenance_checkpoints_owner_and_member_account_wals(
     capture_mod._checkpoint_account_stores()  # pyright: ignore[reportPrivateUsage]
     assert tmp_path.resolve() in checkpointed
     assert member_root.resolve() in checkpointed
+
+
+def test_boundary_purge_matches_session_fields_independently_and_unlinks_post_commit(
+    tmp_path: Path,
+) -> None:
+    """Finding #13: independent session field matching + rollback preserves research artifact files."""
+    from therapy.knowledge.research import ResearchKB
+    from therapy.memory import MemoryStore
+
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    s1 = store.create_session()
+    store.add_turn(s1, "user", "text", "en", "Chat about habits.")
+    store.set_auto_title(s1, "Media notes")
+    store.ensure_recap(s1, "Unrelated recap text.")
+    store.end_session(s1, "Focused on being social")
+
+    # Joining summary + title with '\n' used to falsely match "social media"!
+    preview = model.preview_boundary("never_store", "social media")
+    assert preview["summaries"] == 0
+    counts = model.add_boundary("never_store", "social media")
+    assert counts["summaries_removed"] == 0
+    saved = store.session(s1)
+    assert saved is not None
+    assert saved["summary"] == "Focused on being social"
+    assert saved["title"] == "Media notes"
+    assert saved["recap"] == "Unrelated recap text."
+
+    # Matching ONLY title clears ONLY title, leaving summary and recap intact!
+    model.add_boundary("never_store", "media")
+    saved_after = store.session(s1)
+    assert saved_after is not None
+    assert saved_after["title"] is None
+    assert saved_after["summary"] == "Focused on being social"
+    assert saved_after["recap"] == "Unrelated recap text."
+
+    # Rollback on privacy_purge_events insert failure must NOT unlink research artifact file.
+    kb = ResearchKB(tmp_path)
+    doc_id = kb.ingest("Salary handbook", "Ref 2026", "Salary benchmarking guide.")
+    doc = kb.document(doc_id)
+    assert doc is not None
+    artifact = tmp_path / str(doc["artifact_path"])
+    assert artifact.is_file()
+
+    with sqlite3.connect(tmp_path / "therapy-v2.db") as db:
+        db.execute(
+            """
+            CREATE TRIGGER fail_purge_event BEFORE INSERT ON privacy_purge_events
+            BEGIN SELECT RAISE(ABORT, 'injected purge event failure'); END
+            """
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="injected purge event failure"):
+        model.add_boundary("never_store", "salary")
+    assert artifact.is_file(), "rolled-back purge unlinked retained research file"
+    assert kb.document(doc_id) is not None

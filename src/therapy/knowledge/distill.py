@@ -456,18 +456,27 @@ def _verify_candidate(
     user_turns: Sequence[Mapping[str, object]],
     session_id: str,
     *,
-    require_node_quotes: bool = False,
+    require_quotes: bool = True,
 ) -> ValidatedCandidate:
     quotes: list[GraphQuote] = []
+    seen_quotes: set[tuple[int, str]] = set()
     for quote_text in cast(list[str], candidate.get("raw_quotes", [])):
-        match = next(
-            (turn for turn in user_turns if quote_text in str(turn["text"])), None
-        )
+        matched_index = -1
+        match: Mapping[str, object] | None = None
+        for turn_index, turn in enumerate(user_turns):
+            if quote_text in str(turn["text"]):
+                matched_index = turn_index
+                match = turn
+                break
         if match is None:
             raise CandidateValidationError(
                 f"quote is not verbatim in a user turn: {quote_text[:120]!r}",
                 "quote_not_verbatim",
             )
+        dedupe_key = (matched_index, quote_text.strip().casefold())
+        if dedupe_key in seen_quotes:
+            continue
+        seen_quotes.add(dedupe_key)
         quote: GraphQuote = {
             "text": quote_text,
             "language": str(match.get("language", "und")),
@@ -478,12 +487,13 @@ def _verify_candidate(
         if isinstance(match.get("ts"), str):
             quote["observed_at"] = cast(str, match["ts"])
         quotes.append(quote)
+    if require_quotes and not quotes:
+        kind_name = str(candidate["kind"])
+        raise CandidateValidationError(
+            f"{kind_name} candidate requires at least one verbatim user quote",
+            "quote_not_verbatim",
+        )
     if candidate["kind"] == "node":
-        if require_node_quotes and not quotes:
-            raise CandidateValidationError(
-                "node candidate requires at least one verbatim user quote",
-                "quote_not_verbatim",
-            )
         aliases = cast(list[dict[str, str]], candidate.get("aliases", []))
         aliases.extend(
             {"text": quote["text"], "language": quote["language"]} for quote in quotes
@@ -510,11 +520,16 @@ def verify_quotes(
     candidates: Sequence[Mapping[str, object]],
     turns: Sequence[Mapping[str, object]],
     session_id: str,
+    *,
+    require_quotes: bool = True,
 ) -> list[ValidatedCandidate]:
     """Replace model quote metadata with exact user-turn provenance."""
     user_turns = _user_turns(turns)
     return [
-        _verify_candidate(candidate, user_turns, session_id) for candidate in candidates
+        _verify_candidate(
+            candidate, user_turns, session_id, require_quotes=require_quotes
+        )
+        for candidate in candidates
     ]
 
 
@@ -569,7 +584,7 @@ def select_candidates(
                     _validate_candidate(index, candidate),
                     user_turns,
                     session_id,
-                    require_node_quotes=True,
+                    require_quotes=True,
                 )
             )
         except CandidateValidationError as error:
@@ -606,18 +621,28 @@ def select_candidates(
 
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
-_LEADING_WORD_RE = re.compile(r"^\s*[\"'`(\[]*([a-zA-Z]+)")
+_LEADING_YES_RE = re.compile(
+    r"""^\s*["'`(\[]*(yes)(?=$|[\s.,!?:;)\]"'\-])""",
+    re.IGNORECASE,
+)
+_CONFLICTING_VERDICT_RE = re.compile(
+    r"\b(?:no|not|never|nope|false|incorrect|reject|wait|don't|dont|cannot|can't)\b",
+    re.IGNORECASE,
+)
 
 
 def _parse_judge_verdict(raw: str) -> bool:
-    """Fail-closed verdict parser tolerating punctuation/trailing rationale on YES."""
+    """Fail-closed verdict parser accepting complete YES without conflicting negation."""
     cleaned = _THINK_BLOCK_RE.sub("", raw).strip()
     if not cleaned:
         return False
-    match = _LEADING_WORD_RE.match(cleaned)
+    match = _LEADING_YES_RE.match(cleaned)
     if match is None:
         return False
-    return match.group(1).casefold() == "yes"
+    remainder = cleaned[match.end() :]
+    if remainder and _CONFLICTING_VERDICT_RE.search(remainder) is not None:
+        return False
+    return True
 
 
 async def extract_candidates(
@@ -749,6 +774,8 @@ async def graduate(
             claim_kind = cast(Literal["node", "edge"], kind)
             if not model.judgment_needed(claim_kind, claim_id):
                 continue
+            observed_occurrences = int(claim["n_auditable_occurrences"])
+            observed_sessions = int(claim["n_auditable_sessions"])
             if await judge(claim_kind, claim):
                 proposed = (
                     model.propose(claim_id, lease=lease)
@@ -761,19 +788,29 @@ async def graduate(
                     )
                     _record_candidates("proposed", 1)
             else:
-                model.defer_proposal(claim_kind, claim_id, lease=lease)
+                model.defer_proposal(
+                    claim_kind,
+                    claim_id,
+                    lease=lease,
+                    evidence_count=observed_occurrences,
+                    session_count=observed_sessions,
+                )
                 _record_candidates("deferred", 1)
     return proposed_nodes, proposed_edges
 
 
 def promote(
-    model: UserModel, candidates: list[RawCandidate], session_id: str | None
+    model: UserModel,
+    candidates: list[RawCandidate],
+    session_id: str | None,
+    *,
+    turns: Sequence[Mapping[str, object]] = (),
 ) -> tuple[list[int], list[int]]:
     """Compatibility helper; production finalization uses `distill_session`."""
     if session_id is None:
         raise ValueError("session_id is required")
     validated = validate_candidates(candidates)
-    verified = verify_quotes(validated, [], session_id)
+    verified = verify_quotes(validated, turns, session_id, require_quotes=True)
     _, nodes, edges = model.apply_distillation(
         session_id=session_id,
         extractor_version="compat-promote-v2",
@@ -813,10 +850,16 @@ async def distill_session(
             promoted_edges = [
                 _required_int(item, "edge_id") for item in result.get("edge_ids", [])
             ]
+            lease = None if lease_g is None else SessionLease(session_id, lease_g)
             proposed_nodes, proposed_edges = await graduate(
                 model,
                 judger=judger,
-                lease=None if lease_g is None else SessionLease(session_id, lease_g),
+                lease=lease,
+            )
+            model.mark_distillation_graduated(
+                session_id,
+                extractor_version=extractor_version,
+                lease=lease,
             )
             idempotent_result = DistillResult(
                 run_id=run_id,
@@ -867,10 +910,16 @@ async def distill_session(
             _record_drops(apply_drops, len(verified))
         _record_candidates("promoted", len(node_ids) + len(edge_ids))
         with background_reply_source(model.data_dir, session_id):
+            lease = None if lease_g is None else SessionLease(session_id, lease_g)
             proposed_nodes, proposed_edges = await graduate(
                 model,
                 judger=judger,
-                lease=None if lease_g is None else SessionLease(session_id, lease_g),
+                lease=lease,
+            )
+            model.mark_distillation_graduated(
+                session_id,
+                extractor_version=extractor_version,
+                lease=lease,
             )
     except Exception as error:
         _record_run("error", idempotent=False)

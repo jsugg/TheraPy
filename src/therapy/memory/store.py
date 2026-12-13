@@ -935,6 +935,107 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
+def ensure_session_artifact_state_table(connection: sqlite3.Connection) -> None:
+    """Create the auxiliary per-session artifact state table if missing."""
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS session_artifact_state (
+            session_id TEXT NOT NULL
+                REFERENCES sessions(id) ON DELETE CASCADE,
+            artifact TEXT NOT NULL
+                CHECK(artifact IN ('summary','recap','title','distill')),
+            status TEXT NOT NULL
+                CHECK(status IN ('succeeded','failed','suppressed','pending_graduation')),
+            attempts INTEGER NOT NULL DEFAULT 0,
+            extractor_version TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (session_id, artifact)
+        )
+        """
+    )
+
+
+def record_session_artifact_state_tx(
+    connection: sqlite3.Connection,
+    session_id: str,
+    artifact: Literal["summary", "recap", "title", "distill"],
+    status: Literal["succeeded", "failed", "suppressed", "pending_graduation"],
+    *,
+    increment_attempts: bool = False,
+    extractor_version: str = "",
+) -> None:
+    """Upsert one session artifact outcome inside an active SQLite transaction."""
+    has_sessions = (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'"
+        ).fetchone()
+        is not None
+    )
+    if not has_sessions:
+        return
+    if (
+        connection.execute(
+            "SELECT 1 FROM sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+        is None
+    ):
+        return
+    ensure_session_artifact_state_table(connection)
+    now = _utc_now()
+    existing = connection.execute(
+        """
+        SELECT attempts, extractor_version FROM session_artifact_state
+        WHERE session_id = ? AND artifact = ?
+        """,
+        (session_id, artifact),
+    ).fetchone()
+    prev_attempts = int(existing["attempts"]) if existing is not None else 0
+    if increment_attempts:
+        attempts = prev_attempts + 1
+    elif status in {"succeeded", "suppressed"}:
+        attempts = prev_attempts
+    else:
+        attempts = prev_attempts
+    version = (
+        extractor_version
+        if extractor_version
+        else (str(existing["extractor_version"] or "") if existing is not None else "")
+    )
+    connection.execute(
+        """
+        INSERT INTO session_artifact_state (
+            session_id, artifact, status, attempts, extractor_version, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(session_id, artifact) DO UPDATE SET
+            status = excluded.status,
+            attempts = excluded.attempts,
+            extractor_version = excluded.extractor_version,
+            updated_at = excluded.updated_at
+        """,
+        (session_id, artifact, status, attempts, version, now),
+    )
+
+
+def _matches_never_store_tx(connection: sqlite3.Connection, text: str) -> bool:
+    """Check text against active never_store rules inside an open SQLite transaction."""
+    if not text or not text.strip():
+        return False
+    has_boundaries = (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'boundaries'"
+        ).fetchone()
+        is not None
+    )
+    if not has_boundaries:
+        return False
+    from therapy.knowledge.user_model import boundary_matches
+
+    rows = connection.execute(
+        "SELECT value FROM boundaries WHERE kind = 'never_store'"
+    ).fetchall()
+    return any(boundary_matches(str(row["value"]), text) for row in rows)
+
+
 def _row_dict(row: sqlite3.Row) -> RowDict:
     """Convert a SQLite row into a JSON-serializable dictionary."""
     raw = cast(dict[object, object], dict(row))
@@ -1325,6 +1426,23 @@ class MemoryStore:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL,
                     updated_at TEXT NOT NULL
+                );
+
+                -- Per-session background artifact ledger (retryable, exhausted,
+                -- pending_graduation, or deliberately suppressed by privacy rules).
+                -- Created outside schema_migrations like account_preferences so
+                -- schema v7 compatibility stays intact.
+                CREATE TABLE IF NOT EXISTS session_artifact_state (
+                    session_id TEXT NOT NULL
+                        REFERENCES sessions(id) ON DELETE CASCADE,
+                    artifact TEXT NOT NULL
+                        CHECK(artifact IN ('summary','recap','title','distill')),
+                    status TEXT NOT NULL
+                        CHECK(status IN ('succeeded','failed','suppressed','pending_graduation')),
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    extractor_version TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (session_id, artifact)
                 );
 
                 CREATE TABLE IF NOT EXISTS turns (
@@ -3720,6 +3838,73 @@ class MemoryStore:
         stored = row["persona"] if row is not None else None
         return persona_for(stored).id
 
+    @staticmethod
+    def _ensure_artifact_state_table(connection: sqlite3.Connection) -> None:
+        ensure_session_artifact_state_table(connection)
+
+    def artifact_states(
+        self, session_id: str
+    ) -> dict[str, dict[str, object]]:
+        """Return persisted per-artifact outcomes for one session."""
+        with self._connect() as connection:
+            has_table = (
+                connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'session_artifact_state'"
+                ).fetchone()
+                is not None
+            )
+            if not has_table:
+                return {}
+            rows = connection.execute(
+                """
+                SELECT artifact, status, attempts, extractor_version, updated_at
+                FROM session_artifact_state
+                WHERE session_id = ?
+                """,
+                (session_id,),
+            ).fetchall()
+        return {
+            str(row["artifact"]): {
+                "status": str(row["status"]),
+                "attempts": int(row["attempts"]),
+                "extractor_version": str(row["extractor_version"] or ""),
+                "updated_at": str(row["updated_at"]),
+            }
+            for row in rows
+        }
+
+    def record_artifact_state(
+        self,
+        session_id: str,
+        artifact: Literal["summary", "recap", "title", "distill"],
+        status: Literal["succeeded", "failed", "suppressed", "pending_graduation"],
+        *,
+        increment_attempts: bool = False,
+        extractor_version: str = "",
+        lease_g: int | None = None,
+    ) -> bool:
+        """Persist one per-session artifact outcome under optional lease fencing."""
+        with self._connect() as connection:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if lease_g is not None:
+                    row = connection.execute(
+                        "SELECT lease_g FROM sessions WHERE id = ?",
+                        (session_id,),
+                    ).fetchone()
+                    if row is None or int(row["lease_g"]) != lease_g:
+                        return False
+                record_session_artifact_state_tx(
+                    connection,
+                    session_id,
+                    artifact,
+                    status,
+                    increment_attempts=increment_attempts,
+                    extractor_version=extractor_version,
+                )
+        return True
+
     @_traced_storage("memory", "end_session")
     def end_session(
         self,
@@ -3743,6 +3928,14 @@ class MemoryStore:
         """
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                suppressed = False
+                effective_summary = summary
+                if effective_summary is not None and _matches_never_store_tx(
+                    connection, effective_summary
+                ):
+                    effective_summary = None
+                    suppressed = True
                 cursor = connection.execute(
                     """
                     UPDATE sessions
@@ -3750,57 +3943,171 @@ class MemoryStore:
                         summary = COALESCE(?, summary)
                     WHERE id = ? AND (? IS NULL OR lease_g = ?)
                     """,
-                    (_utc_now(), summary, session_id, lease_g, lease_g),
+                    (_utc_now(), effective_summary, session_id, lease_g, lease_g),
                 )
+                if cursor.rowcount > 0 and suppressed:
+                    record_session_artifact_state_tx(
+                        connection, session_id, "summary", "suppressed"
+                    )
         return cursor.rowcount > 0
 
-    def sessions_needing_artifact_retry(self, *, max_attempts: int = 3) -> list[str]:
-        """Ended sessions whose distillation failed or summary is missing."""
+    def sessions_needing_artifact_retry(
+        self,
+        *,
+        max_attempts: int = 3,
+        extractor_version: str | None = None,
+    ) -> list[str]:
+        """Ended sessions with retryable artifact failures or pending graduation."""
+        if max_attempts <= 0:
+            return []
+        from therapy.knowledge.distill import EXTRACTOR_VERSION
+        from therapy.knowledge.user_model import boundary_matches
+
+        current_version = extractor_version or EXTRACTOR_VERSION
         with self._connect() as connection:
+            sessions = connection.execute(
+                """
+                SELECT s.id, s.summary
+                FROM sessions s
+                WHERE s.ended_at IS NOT NULL
+                  AND EXISTS (
+                    SELECT 1 FROM turns t
+                    WHERE t.session_id = s.id AND t.role = 'user'
+                  )
+                ORDER BY s.started_at ASC, s.id ASC
+                """
+            ).fetchall()
+            if not sessions:
+                return []
             has_runs = (
                 connection.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'distillation_runs'"
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'distillation_runs'"
                 ).fetchone()
                 is not None
             )
+            has_state = (
+                connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'session_artifact_state'"
+                ).fetchone()
+                is not None
+            )
+            has_boundaries = (
+                connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'boundaries'"
+                ).fetchone()
+                is not None
+            )
+            never_store = (
+                [
+                    str(row["value"])
+                    for row in connection.execute(
+                        "SELECT value FROM boundaries WHERE kind = 'never_store'"
+                    )
+                ]
+                if has_boundaries
+                else []
+            )
+            states_by_session: dict[str, dict[str, tuple[str, int, str]]] = {}
+            if has_state:
+                for row in connection.execute(
+                    """
+                    SELECT session_id, artifact, status, attempts, extractor_version
+                    FROM session_artifact_state
+                    """
+                ):
+                    states_by_session.setdefault(str(row["session_id"]), {})[
+                        str(row["artifact"])
+                    ] = (
+                        str(row["status"]),
+                        int(row["attempts"]),
+                        str(row["extractor_version"] or ""),
+                    )
+            runs_by_session: dict[str, list[tuple[str, str, int]]] = {}
             if has_runs:
-                rows = connection.execute(
+                for row in connection.execute(
                     """
-                    SELECT s.id
-                    FROM sessions s
-                    WHERE s.ended_at IS NOT NULL
-                      AND EXISTS (
-                        SELECT 1 FROM turns t
-                        WHERE t.session_id = s.id AND t.role = 'user'
-                      )
-                      AND (
-                        s.summary IS NULL
-                        OR EXISTS (
-                            SELECT 1 FROM distillation_runs dr
-                            WHERE dr.session_id = s.id
-                              AND dr.state = 'failed'
-                              AND dr.attempt_count < ?
+                    SELECT session_id, extractor_version, state, attempt_count
+                    FROM distillation_runs
+                    """
+                ):
+                    runs_by_session.setdefault(str(row["session_id"]), []).append(
+                        (
+                            str(row["extractor_version"]),
+                            str(row["state"]),
+                            int(row["attempt_count"]),
                         )
-                      )
-                    ORDER BY s.started_at ASC, s.id ASC
-                    """,
-                    (max_attempts,),
-                ).fetchall()
-            else:
-                rows = connection.execute(
-                    """
-                    SELECT s.id
-                    FROM sessions s
-                    WHERE s.ended_at IS NOT NULL
-                      AND s.summary IS NULL
-                      AND EXISTS (
-                        SELECT 1 FROM turns t
-                        WHERE t.session_id = s.id AND t.role = 'user'
-                      )
-                    ORDER BY s.started_at ASC, s.id ASC
-                    """
-                ).fetchall()
-        return [str(row["id"]) for row in rows]
+                    )
+            eligible: list[str] = []
+            for row in sessions:
+                sid = str(row["id"])
+                s_states = states_by_session.get(sid, {})
+                needs_retry = False
+
+                # 1. Summary
+                summary_state = s_states.get("summary")
+                if summary_state is not None:
+                    if summary_state[0] == "failed" and summary_state[1] < max_attempts:
+                        needs_retry = True
+                elif row["summary"] is None:
+                    if not never_store:
+                        needs_retry = True
+                    else:
+                        user_texts = [
+                            str(t["text"] or "")
+                            for t in connection.execute(
+                                "SELECT text FROM turns WHERE session_id = ? AND role = 'user'",
+                                (sid,),
+                            )
+                        ]
+                        if any(
+                            not any(
+                                boundary_matches(pattern, text)
+                                for pattern in never_store
+                            )
+                            for text in user_texts
+                        ):
+                            needs_retry = True
+
+                # 2. Recap and Title (only retry explicit failures, bounded by max_attempts)
+                if not needs_retry:
+                    for art in ("recap", "title"):
+                        art_state = s_states.get(art)
+                        if (
+                            art_state is not None
+                            and art_state[0] == "failed"
+                            and art_state[1] < max_attempts
+                        ):
+                            needs_retry = True
+                            break
+
+                # 3. Distillation & interrupted graduation
+                if not needs_retry:
+                    distill_state = s_states.get("distill")
+                    if distill_state is not None:
+                        d_status, d_attempts, _ = distill_state
+                        if d_status in {"failed", "pending_graduation"} and d_attempts < max_attempts:
+                            needs_retry = True
+                    if not needs_retry and (
+                        distill_state is None
+                        or distill_state[0] not in {"suppressed", "succeeded"}
+                    ):
+                        runs = runs_by_session.get(sid, [])
+                        current_succeeded = any(
+                            ver == current_version and st == "succeeded"
+                            for ver, st, _ in runs
+                        )
+                        if not current_succeeded and any(
+                            st == "failed" and attempts < max_attempts
+                            for _, st, attempts in runs
+                        ):
+                            needs_retry = True
+
+                if needs_retry:
+                    eligible.append(sid)
+        return eligible
 
     def sessions_awaiting_finalization(self) -> list[str]:
         """Sessions a previous run left unfinished, oldest first.
@@ -4255,7 +4562,11 @@ class MemoryStore:
             ).fetchone()
             assert row is not None
             title = provisional_title(text)
-            if title:
+            if (
+                title
+                and not _matches_never_store_tx(connection, text)
+                and not _matches_never_store_tx(connection, title)
+            ):
                 connection.execute("UPDATE sessions SET title = ? WHERE id = ? AND title IS NULL", (title, session_id))
             turn_id = cast(int, row["id"])
         wake_user_commit(self.data_dir, session_id, turn_id, expected_generation)
@@ -4412,7 +4723,11 @@ class MemoryStore:
                 # what the conversation is about.
                 if role == "user":
                     provisional = provisional_title(text)
-                    if provisional:
+                    if (
+                        provisional
+                        and not _matches_never_store_tx(connection, text)
+                        and not _matches_never_store_tx(connection, provisional)
+                    ):
                         connection.execute(
                             "UPDATE sessions SET title = ? "
                             "WHERE id = ? AND title IS NULL",
@@ -4823,6 +5138,18 @@ class MemoryStore:
         """
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if _matches_never_store_tx(connection, title):
+                    row = connection.execute(
+                        "SELECT lease_g FROM sessions WHERE id = ?", (session_id,)
+                    ).fetchone()
+                    if row is not None and (
+                        lease_g is None or int(row["lease_g"]) == lease_g
+                    ):
+                        record_session_artifact_state_tx(
+                            connection, session_id, "title", "suppressed"
+                        )
+                    return
                 connection.execute(
                     "UPDATE sessions SET title = ? "
                     "WHERE id = ? AND title_source <> 'user' "
@@ -4840,6 +5167,18 @@ class MemoryStore:
         """
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if _matches_never_store_tx(connection, recap):
+                    row = connection.execute(
+                        "SELECT lease_g FROM sessions WHERE id = ?", (session_id,)
+                    ).fetchone()
+                    if row is not None and (
+                        lease_g is None or int(row["lease_g"]) == lease_g
+                    ):
+                        record_session_artifact_state_tx(
+                            connection, session_id, "recap", "suppressed"
+                        )
+                    return
                 connection.execute(
                     "UPDATE sessions SET recap = COALESCE(recap, ?) "
                     "WHERE id = ? AND (? IS NULL OR lease_g = ?)",

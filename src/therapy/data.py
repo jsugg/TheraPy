@@ -893,7 +893,12 @@ class DataSovereignty:
         extra_never_store: Sequence[str],
         preserved_tombstones: Sequence[Mapping[str, object]],
         effective_key: bytes | None,
-    ) -> tuple[dict[str, list[dict[str, object]]], set[str], int]:
+    ) -> tuple[
+        dict[str, list[dict[str, object]]],
+        set[str],
+        int,
+        list[tuple[str, Literal["summary", "title", "recap"]]],
+    ]:
         """Filter derived snapshot rows matching active `never_store` rules before insert."""
         filtered: dict[str, list[dict[str, object]]] = {
             name: [dict(row) for row in rows] for name, rows in tables.items()
@@ -960,7 +965,7 @@ class DataSovereignty:
             if row.get("kind") == "never_store" and str(row.get("value", "")).strip()
         ]
         if not active_patterns:
-            return filtered, set(), 0
+            return filtered, set(), 0, []
 
         def matches_any(text: object) -> bool:
             if not isinstance(text, str) or not text:
@@ -1096,14 +1101,21 @@ class DataSovereignty:
 
         # Filter sessions fields independently (summary, title, recap).
         cleared_summary_sids: set[str] = set()
+        suppressed_session_artifacts: list[
+            tuple[str, Literal["summary", "title", "recap"]]
+        ] = []
         for row in filtered["sessions"]:
+            sid = str(row.get("id"))
             if matches_any(row.get("summary")):
                 row["summary"] = None
-                cleared_summary_sids.add(str(row.get("id")))
+                cleared_summary_sids.add(sid)
+                suppressed_session_artifacts.append((sid, "summary"))
             if matches_any(row.get("title")):
                 row["title"] = None
+                suppressed_session_artifacts.append((sid, "title"))
             if "recap" in row and matches_any(row.get("recap")):
                 row["recap"] = None
+                suppressed_session_artifacts.append((sid, "recap"))
         if cleared_summary_sids:
             drop_where(
                 "semantic_embeddings",
@@ -1136,7 +1148,12 @@ class DataSovereignty:
             drop_where("research_blocks", lambda r: r.get("doc_id") in matched_doc_ids)
             drop_where("research_index", lambda r: r.get("doc_id") in matched_doc_ids)
 
-        return filtered, dropped_artifact_paths, rows_filtered
+        return (
+            filtered,
+            dropped_artifact_paths,
+            rows_filtered,
+            suppressed_session_artifacts,
+        )
 
     def _apply_restore(
         self,
@@ -1187,23 +1204,35 @@ class DataSovereignty:
                     preserved_tombstones.extend(live_tombstones)
                 if effective_key is not None and source_tombstone_key == effective_key:
                     preserved_tombstones.extend(extra_tombstones)
-                retained_tables, dropped_artifact_paths, rows_filtered = (
-                    self._filter_tables_for_never_store(
-                        tables,
-                        live_never_store_rows=live_never_store,
-                        extra_never_store=extra_never_store,
-                        preserved_tombstones=preserved_tombstones,
-                        effective_key=effective_key,
-                    )
+                (
+                    retained_tables,
+                    dropped_artifact_paths,
+                    rows_filtered,
+                    suppressed_session_artifacts,
+                ) = self._filter_tables_for_never_store(
+                    tables,
+                    live_never_store_rows=live_never_store,
+                    extra_never_store=extra_never_store,
+                    preserved_tombstones=preserved_tombstones,
+                    effective_key=effective_key,
                 )
                 with _sovereignty_stage("restore", "database_clear"):
                     had_reading_table = emotion_readings_exist(connection)
                     if had_reading_table:
                         connection.execute("PRAGMA secure_delete=ON")
                         connection.execute(f"DELETE FROM {EMOTION_READINGS}")
+                    if _table_exists(connection, "session_artifact_state"):
+                        connection.execute("DELETE FROM session_artifact_state")
                     for table in reversed(TABLES):
                         connection.execute(f"DELETE FROM {table}")
                 self._insert_snapshot_rows(connection, retained_tables)
+                if suppressed_session_artifacts:
+                    from therapy.memory.store import record_session_artifact_state_tx
+
+                    for sid, artifact_col in suppressed_session_artifacts:
+                        record_session_artifact_state_tx(
+                            connection, sid, artifact_col, "suppressed"
+                        )
                 connection.execute(
                     "CREATE TABLE IF NOT EXISTS owner_restore_generation "
                     "(id INTEGER PRIMARY KEY CHECK(id = 1), token TEXT NOT NULL)"
