@@ -645,6 +645,13 @@ class DataSovereignty:
 
     def export_snapshot(self) -> dict[str, object]:
         """Return complete inspectable personal rows and owner-owned source/audio files."""
+        from therapy.knowledge.research import refresh_stale_html_documents
+
+        with self._connect() as prep_conn:
+            try:
+                refresh_stale_html_documents(prep_conn, self.data_dir)
+            except (OSError, sqlite3.Error):
+                pass
         with _sovereignty_stage("export", "tables"):
             with self._connect() as connection:
                 connection.execute("BEGIN")
@@ -1529,6 +1536,10 @@ class DataSovereignty:
                 )
                 if not is_owner_edit:
                     continue
+                # Owner corrections edit only block text, not inherited generated headings.
+                if matches_any(row.get("text")):
+                    matched_doc_ids.add(blk_doc_id)
+                continue
             if matches_any(row.get("text")) or matches_any(row.get("heading")):
                 matched_doc_ids.add(blk_doc_id)
         extracted_original_texts: dict[str, tuple[str, int]] = {}
@@ -1949,6 +1960,13 @@ class DataSovereignty:
                                     )
             with _sovereignty_stage("restore", "refresh_keys"):
                 self._refresh_keys()
+            from therapy.knowledge.research import refresh_stale_html_documents
+
+            with self._connect() as post_conn:
+                try:
+                    refresh_stale_html_documents(post_conn, self.data_dir)
+                except (OSError, sqlite3.Error):
+                    pass
             if operation is not None:
                 complete_operation(operation)
             retained_table_rows = max(

@@ -639,20 +639,76 @@ _LANGUAGE_PROPER_NOUNS: frozenset[str] = frozenset(
         "arabe",
     }
 )
+_NAME_PARTICLES: frozenset[str] = frozenset(
+    {
+        "da", "de", "do", "das", "dos", "del", "di", "du",
+        "la", "las", "los", "el", "van", "von", "mc", "mac",
+        "der", "den", "ter", "ten", "des", "le",
+    }
+)
+
+
+def _is_name_token(raw: str, norm: str) -> bool:
+    is_cap = bool(raw) and (
+        raw[0].isupper()
+        or (
+            len(raw) >= 3
+            and raw[:2].casefold() in {"d'", "l'", "o'"}
+            and raw[2].isupper()
+        )
+    )
+    return (
+        is_cap
+        and norm not in _SUBJECT_NP_STOP_WORDS
+        and norm not in _POSSESSIVE_OBJECT_PREPS
+        and norm not in _STATEMENT_NP_DETS
+        and norm not in _TEMPORAL_PROPER_NOUNS
+        and norm not in _LANGUAGE_PROPER_NOUNS
+    )
+
+
+def _consume_participant_name(
+    raw_tokens: list[str], norm_tokens: list[str], start: int
+) -> tuple[tuple[str, ...], int]:
+    """Consume an ordered multi-word participant name (including surname particles)."""
+    parts: list[str] = []
+    k = start
+    while k < len(norm_tokens):
+        if _is_name_token(raw_tokens[k], norm_tokens[k]):
+            parts.append(norm_tokens[k])
+            k += 1
+            continue
+        if parts and norm_tokens[k] in _NAME_PARTICLES:
+            look = k + 1
+            while (
+                look < len(norm_tokens)
+                and look - k < 2
+                and norm_tokens[look] in _NAME_PARTICLES
+            ):
+                look += 1
+            if look < len(norm_tokens) and _is_name_token(
+                raw_tokens[look], norm_tokens[look]
+            ):
+                parts.extend(norm_tokens[k : look + 1])
+                k = look + 1
+                continue
+        break
+    return tuple(parts), k
 
 
 def _extract_possessive_subject_nps(
     text: str, *, allow_framing: bool = False
-) -> list[tuple[set[str], set[str]]]:
-    """Extract ``(role_tokens, name_tokens)`` pairs for possessive subject NPs in ``text``.
+) -> list[tuple[set[str], tuple[str, ...]]]:
+    """Extract ``(role_tokens, ordered_name_tokens)`` pairs for possessive subject NPs in ``text``.
 
-    Captures pre-nominal modifiers (``your older brother`` -> ``({'older', 'brother'}, set())``),
-    post-nominal modifiers (``tu hermano mayor`` -> ``({'hermano', 'mayor'}, set())``,
-    ``seu irmão mais velho`` -> ``({'irmao', 'velho'}, set())``), and attached participant
-    names separately (``your friend Luca`` -> ``({'friend'}, {'luca'})``) so participant
-    names are matched exactly rather than singular/plural stemmed (``Luca`` != ``Lucas``).
+    Captures pre-nominal modifiers (``your older brother`` -> ``({'older', 'brother'}, ())``),
+    post-nominal modifiers (``tu hermano mayor`` -> ``({'hermano', 'mayor'}, ())``,
+    ``seu irmão mais velho`` -> ``({'irmao', 'velho'}, ())``), and ordered multi-word
+    participant names separately (``your friend Alex da Silva`` ->
+    ``({'friend'}, ('alex', 'da', 'silva'))``) so names are matched by exact ordered
+    equality rather than singular/plural stemming or unordered token sets.
     """
-    nps: list[tuple[set[str], set[str]]] = []
+    nps: list[tuple[set[str], tuple[str, ...]]] = []
     for clause in re.split(r"[.;!?]+", text):
         for subclause in _COORD_CONJ_RE.split(clause):
             raw_tokens = _RAW_WORD_RE.findall(subclause)
@@ -689,7 +745,7 @@ def _extract_possessive_subject_nps(
                 if head in _NON_POSSESSIVE_AFTER_TU:
                     continue
                 role_tokens: set[str] = {head}
-                name_tokens: set[str] = set()
+                name_parts: list[str] = []
                 j = idx + 2
                 # Pre-nominal modifier + noun (e.g. "older brother").
                 if (
@@ -702,19 +758,9 @@ def _extract_possessive_subject_nps(
                     role_tokens.add(noun)
                     j += 1
                     head = noun
-                # Optional participant name right after a role noun (e.g. "friend Alex",
-                # "friend Alex Rivera", "amigo Luca"), capturing multi-word names.
-                while (
-                    j < len(norm_tokens)
-                    and raw_tokens[j][0].isupper()
-                    and norm_tokens[j] not in _SUBJECT_NP_STOP_WORDS
-                    and norm_tokens[j] not in _POSSESSIVE_OBJECT_PREPS
-                    and norm_tokens[j] not in _STATEMENT_NP_DETS
-                    and norm_tokens[j] not in _TEMPORAL_PROPER_NOUNS
-                    and norm_tokens[j] not in _LANGUAGE_PROPER_NOUNS
-                ):
-                    name_tokens.add(norm_tokens[j])
-                    j += 1
+                # Optional ordered participant name right after a role noun.
+                first_name, j = _consume_participant_name(raw_tokens, norm_tokens, j)
+                name_parts.extend(first_name)
                 # Optional post-nominal qualifiers (e.g. "mayor", "menor",
                 # "mais velho", "mais novo").
                 post_steps = 0
@@ -727,20 +773,10 @@ def _extract_possessive_subject_nps(
                         role_tokens.add(norm_tokens[j])
                     j += 1
                     post_steps += 1
-                # Optional participant name after post-nominal qualifiers
-                # (e.g. "tu hermano mayor Alex Rivera", "seu irmao mais velho Alex").
-                while (
-                    j < len(norm_tokens)
-                    and raw_tokens[j][0].isupper()
-                    and norm_tokens[j] not in _SUBJECT_NP_STOP_WORDS
-                    and norm_tokens[j] not in _POSSESSIVE_OBJECT_PREPS
-                    and norm_tokens[j] not in _STATEMENT_NP_DETS
-                    and norm_tokens[j] not in _TEMPORAL_PROPER_NOUNS
-                    and norm_tokens[j] not in _LANGUAGE_PROPER_NOUNS
-                ):
-                    name_tokens.add(norm_tokens[j])
-                    j += 1
-                nps.append((role_tokens, name_tokens))
+                # Optional ordered participant name after post-nominal qualifiers.
+                post_name, j = _consume_participant_name(raw_tokens, norm_tokens, j)
+                name_parts.extend(post_name)
+                nps.append((role_tokens, tuple(name_parts)))
                 break
     return nps
 
@@ -767,11 +803,11 @@ def _mid_clause_proper_names(text: str) -> set[str]:
 
 def _extract_plain_named_subjects(
     text: str, known_names: set[str], *, allow_framing: bool = False
-) -> list[set[str]]:
-    """Extract plain proper-name subject tokens (e.g. ``Alex teaches Sam``) using ``known_names``."""
+) -> list[tuple[str, ...]]:
+    """Extract ordered plain proper-name subject tuples (e.g. ``('alex', 'da', 'silva')``)."""
     if not known_names:
         return []
-    subjects: list[set[str]] = []
+    subjects: list[tuple[str, ...]] = []
     for clause in re.split(r"[.;!?]+", text):
         for subclause in _COORD_CONJ_RE.split(clause):
             raw_tokens = _RAW_WORD_RE.findall(subclause)
@@ -800,28 +836,18 @@ def _extract_plain_named_subjects(
                     ):
                         after_framing = True
                 if at_clause_start or after_framing:
-                    full_name: set[str] = {low}
-                    k = idx + 1
-                    while (
-                        k < len(norm_tokens)
-                        and raw_tokens[k][0].isupper()
-                        and norm_tokens[k] not in _SUBJECT_NP_STOP_WORDS
-                        and norm_tokens[k] not in _POSSESSIVE_OBJECT_PREPS
-                        and norm_tokens[k] not in _STATEMENT_NP_DETS
-                        and norm_tokens[k] not in _TEMPORAL_PROPER_NOUNS
-                        and norm_tokens[k] not in _LANGUAGE_PROPER_NOUNS
-                    ):
-                        full_name.add(norm_tokens[k])
-                        k += 1
-                    subjects.append(full_name)
+                    ordered_name, _end = _consume_participant_name(
+                        raw_tokens, norm_tokens, idx
+                    )
+                    subjects.append(ordered_name or (low,))
                     break
     return subjects
 
 
 def _np_matches(
-    left: tuple[set[str], set[str]], right: tuple[set[str], set[str]]
+    left: tuple[set[str], tuple[str, ...]], right: tuple[set[str], tuple[str, ...]]
 ) -> bool:
-    """Return True when participant names match exactly and role tokens align in both directions."""
+    """Return True when ordered participant names match exactly and role tokens align in both directions."""
     left_roles, left_names = left
     right_roles, right_names = right
     if left_names != right_names:

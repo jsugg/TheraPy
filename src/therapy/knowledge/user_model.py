@@ -1207,15 +1207,17 @@ class UserModel:
                     tuple(sample_ids),
                 ):
                     fname = str(sdoc["filename"] or "").strip()
-                    if fname and fname not in doc_samples and fname not in samples:
+                    if fname and fname not in doc_samples:
                         doc_samples.append(fname)
                 if doc_samples:
-                    if samples:
+                    lead_doc = doc_samples[0]
+                    other_derived = [s for s in samples if s != lead_doc]
+                    if other_derived:
                         merged_samples = [
-                            *samples[:2],
-                            doc_samples[0],
-                            *samples[2:],
-                            *doc_samples[1:],
+                            *other_derived[:2],
+                            lead_doc,
+                            *other_derived[2:],
+                            *(d for d in doc_samples[1:] if d not in other_derived),
                         ]
                         samples = merged_samples[:5]
                     else:
@@ -1870,6 +1872,13 @@ class UserModel:
                         ) or (has_block_edited and bool(block["edited_at"]))
                         if not is_owner_edit:
                             continue
+                        # Owner corrections edit only block text, never the inherited
+                        # generated heading (which could come from a hidden <template>).
+                        # Visible HTML headings are already covered by visible original text.
+                        if boundary_matches(value, str(block["text"] or "")):
+                            block_match = True
+                            break
+                        continue
                     if boundary_matches(value, str(block["text"] or "")):
                         block_match = True
                         break

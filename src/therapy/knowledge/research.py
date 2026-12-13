@@ -913,7 +913,15 @@ class ResearchKB:
             indexed += len(items)
         return indexed
 
+    def _refresh_stale_html_documents(self, doc_id: int | None = None) -> list[int]:
+        """Rebuild stale pre-current HTML generated blocks while preserving owner edits."""
+        with self._connect() as connection:
+            return refresh_stale_html_documents(
+                connection, self.data_dir, doc_id=doc_id
+            )
+
     def _ensure_current_index(self) -> None:
+        self._refresh_stale_html_documents()
         metadata = self.embedder.metadata
         with self._connect() as connection:
             stale = connection.execute(
@@ -1254,6 +1262,7 @@ class ResearchKB:
 
     def documents(self) -> list[dict[str, object]]:
         """Return corpus metadata and review counts newest first."""
+        self._refresh_stale_html_documents()
         with self._connect() as connection:
             rows = connection.execute(
                 """
@@ -1277,6 +1286,7 @@ class ResearchKB:
 
     def document(self, document_id: int) -> dict[str, object] | None:
         """Return one source plus anchored OCR preview blocks."""
+        self._refresh_stale_html_documents(doc_id=document_id)
         with self._connect() as connection:
             row = connection.execute(
                 "SELECT * FROM research_documents WHERE id = ? AND corpus_state = 'active'",
@@ -1381,19 +1391,7 @@ class ResearchKB:
 
     @staticmethod
     def _render_markdown(blocks: list[SourceBlock]) -> str:
-        sections: list[str] = []
-        page: int | None = None
-        heading: str | None = None
-        for block in blocks:
-            if block.page is not None and block.page != page:
-                sections.append(f"## Page {block.page}")
-                page = block.page
-            if block.heading and block.heading != heading:
-                sections.append(f"### {block.heading}")
-                heading = block.heading
-            review = " [OCR REVIEW REQUIRED]" if block.needs_review else ""
-            sections.append(f"<!-- anchor:{block.anchor} -->\n{block.text}{review}")
-        return "\n\n".join(sections)
+        return _render_research_markdown(blocks)
 
     def delete_document(self, document_id: int) -> bool:
         """Delete one source, extraction, index, and preserved local artifact."""
@@ -1482,10 +1480,415 @@ class ResearchKB:
             raise
 
 
+def _render_research_markdown(blocks: list[SourceBlock]) -> str:
+    """Render deterministic annotated Markdown from research source blocks."""
+    sections: list[str] = []
+    page: int | None = None
+    heading: str | None = None
+    for block in blocks:
+        if block.page is not None and block.page != page:
+            sections.append(f"## Page {block.page}")
+            page = block.page
+        if block.heading and block.heading != heading:
+            sections.append(f"### {block.heading}")
+            heading = block.heading
+        review = " [OCR REVIEW REQUIRED]" if block.needs_review else ""
+        sections.append(f"<!-- anchor:{block.anchor} -->\n{block.text}{review}")
+    return "\n\n".join(sections)
+
+
+def _merge_refreshed_html_blocks(
+    existing_blocks: list[sqlite3.Row],
+    fresh_blocks: list[SourceBlock],
+    visible_text: str,
+) -> list[
+    tuple[
+        str,
+        int | None,
+        str | None,
+        str,
+        str,
+        float | None,
+        int,
+        str | None,
+        str | None,
+    ]
+]:
+    """Merge freshly extracted HTML blocks with preserved owner-edited block text.
+
+    Aligns unedited historical blocks against ``fresh_blocks`` by normalized text
+    so owner edits stay attached to the exact visible paragraph they corrected
+    even when preceding hidden template/noscript blocks disappear and shift anchors.
+    """
+    import difflib
+
+    def _is_edit(blk: sqlite3.Row) -> bool:
+        return (
+            str(blk["extraction_method"] or "") == "owner_edit"
+            or bool(blk["edited_at"])
+        )
+
+    def _norm_blk(text: str) -> str:
+        return " ".join(text.split())
+
+    unedited_positions: list[int] = [
+        i for i, blk in enumerate(existing_blocks) if not _is_edit(blk)
+    ]
+    unedited_texts = [_norm_blk(str(existing_blocks[i]["text"] or "")) for i in unedited_positions]
+    fresh_texts = [_norm_blk(fb.text) for fb in fresh_blocks]
+
+    anchor_pairs: list[tuple[int, int]] = []
+    matcher = difflib.SequenceMatcher(None, unedited_texts, fresh_texts, autojunk=False)
+    for match in matcher.get_matching_blocks():
+        for offset in range(match.size):
+            old_idx = unedited_positions[match.a + offset]
+            fresh_idx = match.b + offset
+            anchor_pairs.append((old_idx, fresh_idx))
+
+    merged_rows: list[
+        tuple[
+            str,
+            int | None,
+            str | None,
+            str,
+            str,
+            float | None,
+            int,
+            str | None,
+            str | None,
+        ]
+    ] = []
+    used_anchors: set[str] = set()
+
+    def _unique_anchor(candidate: str) -> str:
+        if candidate not in used_anchors:
+            used_anchors.add(candidate)
+            return candidate
+        suffix = 2
+        while f"{candidate}-edit-{suffix}" in used_anchors:
+            suffix += 1
+        final = f"{candidate}-edit-{suffix}"
+        used_anchors.add(final)
+        return final
+
+    def _fresh_tuple(
+        fb: SourceBlock,
+    ) -> tuple[
+        str,
+        int | None,
+        str | None,
+        str,
+        str,
+        float | None,
+        int,
+        str | None,
+        str | None,
+    ]:
+        return (
+            _unique_anchor(fb.anchor),
+            fb.page,
+            fb.heading,
+            fb.text,
+            fb.extraction_method,
+            fb.confidence,
+            int(fb.needs_review),
+            None,
+            None,
+        )
+
+    def _edited_on_fresh_tuple(
+        fb: SourceBlock, edited: sqlite3.Row
+    ) -> tuple[
+        str,
+        int | None,
+        str | None,
+        str,
+        str,
+        float | None,
+        int,
+        str | None,
+        str | None,
+    ]:
+        return (
+            _unique_anchor(fb.anchor),
+            fb.page,
+            fb.heading,
+            str(edited["text"]),
+            "owner_edit",
+            1.0,
+            0,
+            str(edited["bbox_json"]) if edited["bbox_json"] is not None else None,
+            str(edited["edited_at"]) if edited["edited_at"] is not None else _utc_now(),
+        )
+
+    def _standalone_edit_tuple(
+        edited: sqlite3.Row,
+    ) -> tuple[
+        str,
+        int | None,
+        str | None,
+        str,
+        str,
+        float | None,
+        int,
+        str | None,
+        str | None,
+    ]:
+        clean_heading = (
+            str(edited["heading"])
+            if edited["heading"]
+            and str(edited["heading"]).casefold() in visible_text.casefold()
+            else None
+        )
+        return (
+            _unique_anchor(str(edited["anchor"])),
+            int(edited["page"]) if edited["page"] is not None else None,
+            clean_heading,
+            str(edited["text"]),
+            "owner_edit",
+            1.0,
+            0,
+            str(edited["bbox_json"]) if edited["bbox_json"] is not None else None,
+            str(edited["edited_at"]) if edited["edited_at"] is not None else _utc_now(),
+        )
+
+    def _emit_gap(
+        old_start: int, old_end: int, fresh_start: int, fresh_end: int
+    ) -> None:
+        gap_edits = [
+            existing_blocks[i]
+            for i in range(old_start, old_end)
+            if _is_edit(existing_blocks[i])
+        ]
+        gap_fresh = fresh_blocks[fresh_start:fresh_end]
+        if not gap_edits:
+            for fb in gap_fresh:
+                merged_rows.append(_fresh_tuple(fb))
+            return
+        # Prefer exact anchor matches within the gap when available, then pair
+        # remaining owner edits with remaining fresh slots in document order.
+        paired_fresh: dict[int, sqlite3.Row] = {}
+        unpaired_edits: list[sqlite3.Row] = []
+        fresh_by_anchor = {fb.anchor: idx for idx, fb in enumerate(gap_fresh)}
+        for edited in gap_edits:
+            fidx = fresh_by_anchor.get(str(edited["anchor"]))
+            if fidx is not None and fidx not in paired_fresh:
+                paired_fresh[fidx] = edited
+            else:
+                unpaired_edits.append(edited)
+        extra_edits: list[sqlite3.Row] = []
+        free_slots = [idx for idx in range(len(gap_fresh)) if idx not in paired_fresh]
+        for edited in unpaired_edits:
+            if free_slots:
+                paired_fresh[free_slots.pop(0)] = edited
+            else:
+                extra_edits.append(edited)
+        for idx, fb in enumerate(gap_fresh):
+            matched_edit = paired_fresh.get(idx)
+            if matched_edit is not None:
+                merged_rows.append(_edited_on_fresh_tuple(fb, matched_edit))
+            else:
+                merged_rows.append(_fresh_tuple(fb))
+        for edited in extra_edits:
+            merged_rows.append(_standalone_edit_tuple(edited))
+
+    prev_old = 0
+    prev_fresh = 0
+    for old_idx, fresh_idx in anchor_pairs:
+        _emit_gap(prev_old, old_idx, prev_fresh, fresh_idx)
+        merged_rows.append(_fresh_tuple(fresh_blocks[fresh_idx]))
+        prev_old = old_idx + 1
+        prev_fresh = fresh_idx + 1
+    _emit_gap(prev_old, len(existing_blocks), prev_fresh, len(fresh_blocks))
+    return merged_rows
+
+
+def refresh_stale_html_documents(
+    connection: sqlite3.Connection,
+    data_dir: Path,
+    *,
+    doc_id: int | None = None,
+) -> list[int]:
+    """Rebuild stale pre-current HTML generated blocks and clear stale search index rows.
+
+    Preserves owner-edited block text while discarding stale generated blocks and
+    stale inherited hidden headings (such as R17 <template>/<noscript> content).
+    Returns the refreshed document IDs.
+    """
+    from therapy.knowledge.research_ingest import (
+        ORIGINAL_TEXT_EXTRACTOR_VERSION,
+        extract_searchable_source_text,
+    )
+
+    tables = {
+        str(r["name"])
+        for r in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    if "research_documents" not in tables or "research_blocks" not in tables:
+        return []
+    has_orig_table = "research_original_text" in tables
+    has_orig_ver = (
+        has_orig_table
+        and "extractor_version"
+        in {
+            str(r["name"])
+            for r in connection.execute("PRAGMA table_info(research_original_text)")
+        }
+    )
+    where = "WHERE corpus_state = 'active'"
+    params: tuple[object, ...] = ()
+    if doc_id is not None:
+        where += " AND id = ?"
+        params = (doc_id,)
+    doc_rows = connection.execute(
+        f"SELECT id, filename, media_type, format, artifact_path FROM research_documents {where} ORDER BY id",
+        params,
+    ).fetchall()
+    artifact_root = (data_dir / "research" / "sources").resolve()
+    refreshed: list[int] = []
+    for drow in doc_rows:
+        did = int(drow["id"])
+        fmt = str(drow["format"] or "").casefold()
+        fname = str(drow["filename"] or "")
+        mtype = str(drow["media_type"] or "")
+        if not (
+            fmt == "html"
+            or fname.casefold().endswith((".html", ".htm"))
+            or mtype.casefold() == "text/html"
+        ):
+            continue
+        orig_ver = 0
+        if has_orig_table:
+            orow = connection.execute(
+                (
+                    "SELECT extractor_version FROM research_original_text WHERE doc_id = ?"
+                    if has_orig_ver
+                    else "SELECT 1 AS extractor_version FROM research_original_text WHERE doc_id = ?"
+                ),
+                (did,),
+            ).fetchone()
+            if orow is not None:
+                orig_ver = int(orow["extractor_version"]) if has_orig_ver else 1
+        if orig_ver >= ORIGINAL_TEXT_EXTRACTOR_VERSION:
+            continue
+        rel_art = str(drow["artifact_path"] or "")
+        if not rel_art:
+            continue
+        art_path = (data_dir / rel_art).resolve()
+        if not art_path.is_relative_to(artifact_root) or not art_path.is_file():
+            continue
+        try:
+            raw_bytes = art_path.read_bytes()
+            extracted = extract_source(raw_bytes, fname or art_path.name, mtype or None)
+            visible_text = extract_searchable_source_text(
+                raw_bytes, fname or art_path.name, mtype or None, raise_on_error=True
+            )
+        except Exception:
+            continue
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing_blocks = connection.execute(
+                "SELECT anchor, page, heading, text, extraction_method, confidence, needs_review, bbox_json, edited_at "
+                "FROM research_blocks WHERE doc_id = ? ORDER BY id",
+                (did,),
+            ).fetchall()
+            merged_rows = _merge_refreshed_html_blocks(
+                existing_blocks, list(extracted.blocks), visible_text
+            )
+            connection.execute("DELETE FROM research_blocks WHERE doc_id = ?", (did,))
+            if "research_index" in tables:
+                connection.execute("DELETE FROM research_index WHERE doc_id = ?", (did,))
+            for (
+                anchor,
+                page,
+                heading,
+                text_val,
+                method,
+                conf,
+                needs_rev,
+                bbox_json,
+                edited_at,
+            ) in merged_rows:
+                connection.execute(
+                    """
+                    INSERT INTO research_blocks
+                      (doc_id, anchor, page, heading, text, extraction_method,
+                       confidence, needs_review, bbox_json, edited_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        did,
+                        anchor,
+                        page,
+                        heading,
+                        text_val,
+                        method,
+                        conf,
+                        needs_rev,
+                        bbox_json,
+                        edited_at,
+                    ),
+                )
+            rendered_blocks = [
+                SourceBlock(
+                    anchor=r[0],
+                    text=r[3],
+                    extraction_method=r[4],
+                    page=r[1],
+                    heading=r[2],
+                    confidence=r[5] if r[5] is not None else 1.0,
+                    needs_review=bool(r[6]),
+                )
+                for r in merged_rows
+            ]
+            markdown = _render_research_markdown(rendered_blocks)
+            status = (
+                "review_required"
+                if any(block.needs_review for block in rendered_blocks)
+                else "indexed"
+            )
+            now = _utc_now()
+            connection.execute(
+                """
+                UPDATE research_documents
+                SET extracted_markdown = ?, status = ?, index_model_name = NULL,
+                    index_model_revision = NULL, index_dimension = NULL,
+                    chunk_policy_version = NULL, updated_at = ?
+                WHERE id = ?
+                """,
+                (markdown, status, now, did),
+            )
+            if has_orig_table:
+                if has_orig_ver:
+                    connection.execute(
+                        """
+                        INSERT INTO research_original_text (doc_id, text, extractor_version)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(doc_id) DO UPDATE
+                        SET text = excluded.text, extractor_version = excluded.extractor_version
+                        """,
+                        (did, visible_text, ORIGINAL_TEXT_EXTRACTOR_VERSION),
+                    )
+                else:
+                    connection.execute(
+                        """
+                        INSERT INTO research_original_text (doc_id, text)
+                        VALUES (?, ?)
+                        ON CONFLICT(doc_id) DO UPDATE SET text = excluded.text
+                        """,
+                        (did, visible_text),
+                    )
+            refreshed.append(did)
+    return refreshed
+
+
 __all__ = [
     "CHUNK_POLICY_VERSION",
     "DEFAULT_RELEVANCE_THRESHOLD",
     "IngestResult",
     "ResearchKB",
     "SearchResult",
+    "refresh_stale_html_documents",
 ]

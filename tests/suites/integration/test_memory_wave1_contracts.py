@@ -5050,3 +5050,579 @@ def test_r18_backup_roundtrip_placeholders_multiword_names_v5_ocr_shutdown_and_t
             )
             blks_t = [str(b["text"]) for b in cast(list[dict[str, object]], doc_t["blocks"])]
             assert any(body_text in b for b in blks_t), (tag, blks_t)
+
+
+def test_r19_inherited_heading_html_visibility_refresh_multipart_names_shutdown_and_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Permanent regressions for all R19 P1/P2 findings and the four surviving mutations."""
+    import asyncio
+    import base64
+    import io
+    import json
+    import sqlite3
+    import threading
+    import time
+    from contextlib import contextmanager
+    from typing import cast
+
+    from fastapi.testclient import TestClient
+    from PIL import Image, ImageDraw
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.suites.integration.test_context import SemanticTestEmbedder
+    from tests.suites.integration.test_research import SemanticEmbedder
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.data import DataSovereignty
+    from therapy.dialogue.text_turn import (
+        TextTurnService,
+        _empty_turn_context,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.knowledge.context import ContextAssembler
+    from therapy.knowledge.insight import InsightService
+    from therapy.knowledge.research import ResearchKB
+    from therapy.server import app as server_app
+
+    def _make_owner(
+        root: Path, mp: pytest.MonkeyPatch
+    ) -> tuple[DataSovereignty, ResearchKB, HttpTestClient]:
+        root.mkdir(parents=True, exist_ok=True)
+        mp.setenv("THERAPY_DATA_DIR", str(root))
+        _reset_app_singletons()
+        data = DataSovereignty(root)
+        kb = ResearchKB(root, embedder=SemanticEmbedder())
+        mp.setattr(server_app, "_model", lambda: data.model)
+        mp.setattr(server_app, "_research", lambda: kb)
+        return data, kb, cast(HttpTestClient, TestClient(server_app.app))
+
+    def _has_bytes(client: HttpTestClient, root: Path, raw: bytes) -> tuple[bool, bool]:
+        exp = cast(dict[str, object], client.get("/api/data/export").json())
+        files = cast(list[dict[str, object]], exp["files"])
+        in_export = any(
+            base64.b64decode(str(f["content_base64"])) == raw for f in files
+        )
+        docs = cast(
+            list[dict[str, object]],
+            ResearchKB(root, embedder=SemanticEmbedder()).export_all()["documents"],
+        )
+        in_lib = any(
+            base64.b64decode(str(d["artifact_base64"])) == raw for d in docs
+        )
+        return in_export, in_lib
+
+    def _apply_with_token(client: HttpTestClient, term: str) -> tuple[int, int]:
+        rule = {"kind": "never_store", "value": term}
+        prev = cast(
+            dict[str, object],
+            client.post("/api/graph/boundaries/preview", json=rule).json()["preview"],
+        )
+        resp = client.post(
+            "/api/graph/boundaries",
+            json={
+                **rule,
+                "expected_total": prev["total"],
+                "expected_research_documents": prev["research_documents"],
+                "expected_approval_token": prev["approval_token"],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        removed = cast(dict[str, int], resp.json()["removed"])
+        return (
+            cast(int, prev["research_documents"]),
+            int(removed["research_documents_removed"]),
+        )
+
+    # 1. P1 #1: Owner correction on a visible paragraph with an inherited stale
+    #    hidden <template> heading does NOT delete the original on live or restore.
+    for case_h in ("hidden-title", "visible-title", "corrected-to-term"):
+        with monkeypatch.context() as mp:
+            root = tmp_path / f"r19-heading-{case_h}"
+            data, kb, client = _make_owner(root, mp)
+            head_tag = (
+                "<h2>Cobalt</h2>"
+                if case_h == "visible-title"
+                else "<template><h2>Cobalt</h2></template>"
+            )
+            raw_h = f"{head_tag}<p>Garden worksheet.</p>".encode()
+            did = int(kb.ingest_bytes(raw_h, "notes.html", "text/html")["document_id"])
+            edited_text = (
+                "Reviewed cobalt worksheet."
+                if case_h == "corrected-to-term"
+                else "Reviewed garden worksheet."
+            )
+            # Simulate R17 edited block inheriting heading='Cobalt' with v5 cache.
+            with data.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+                with conn:
+                    conn.execute(
+                        """
+                        UPDATE research_blocks
+                        SET heading = 'Cobalt', text = ?, extraction_method = 'owner_edit',
+                            edited_at = '2026-12-13T00:00:00Z'
+                        WHERE doc_id = ?
+                        """,
+                        (edited_text, did),
+                    )
+                    conn.execute(
+                        "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
+                        (did,),
+                    )
+            want_delete = case_h != "hidden-title"
+            # Capture a pre-rule backup, then re-stamp stale R17 state in both
+            # the snapshot JSON (restore path) and live SQLite (live erasure path)
+            # because export_snapshot() refreshes stale HTML blocks in place.
+            pre_snap = data.export_snapshot()
+            snap_tables = cast(dict[str, list[dict[str, object]]], pre_snap["tables"])
+            for blk_row in snap_tables.get("research_blocks", []):
+                if blk_row.get("doc_id") == did:
+                    blk_row["heading"] = "Cobalt"
+                    blk_row["text"] = edited_text
+                    blk_row["extraction_method"] = "owner_edit"
+                    blk_row["edited_at"] = "2026-12-13T00:00:00Z"
+            pre_snap["research_original_texts_version"] = 5
+            pre_snap["research_original_text_versions"] = {str(did): 5}
+            with data.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+                with conn:
+                    conn.execute(
+                        """
+                        UPDATE research_blocks
+                        SET heading = 'Cobalt', text = ?, extraction_method = 'owner_edit',
+                            edited_at = '2026-12-13T00:00:00Z'
+                        WHERE doc_id = ?
+                        """,
+                        (edited_text, did),
+                    )
+                    conn.execute(
+                        "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
+                        (did,),
+                    )
+            assert _apply_with_token(client, "cobalt") == (
+                int(want_delete),
+                int(want_delete),
+            ), case_h
+            assert _has_bytes(client, root, raw_h) == (
+                not want_delete,
+                not want_delete,
+            ), case_h
+            # Restore the R17 snapshot under the active rule into a fresh destination.
+            dst_h = tmp_path / f"r19-heading-restore-{case_h}"
+            _d_h, _kb_h, client_h = _make_owner(dst_h, mp)
+            assert _apply_with_token(client_h, "cobalt") == (0, 0)
+            res_h = client_h.post(
+                "/api/data/restore",
+                files={
+                    "file": (
+                        "backup.json",
+                        json.dumps(pre_snap).encode("utf-8"),
+                        "application/json",
+                    )
+                },
+            )
+            assert res_h.status_code == 200, (case_h, res_h.text)
+            assert _has_bytes(client_h, dst_h, raw_h) == (
+                not want_delete,
+                not want_delete,
+            ), (case_h, "restore")
+
+    # 2. P1 #2: HTML control visibility & value sanitization (textarea space/newline/cr,
+    #    invalid number / leading plus, hidden & nested hidden, whitespace email/url,
+    #    newline-only text, invalid date, closed/open dialog, datalist).
+    form_checks = (
+        ("textarea-space", '<textarea placeholder="Cobalt"> </textarea>', False),
+        ("textarea-initial-newline", '<textarea placeholder="Cobalt">\n</textarea>', True),
+        ("textarea-initial-cr", '<textarea placeholder="Cobalt">\r</textarea>', True),
+        ("number-invalid", '<input type="number" value="Garden" placeholder="Cobalt">', True),
+        ("number-plus", '<input type="number" value="+5" placeholder="Cobalt">', True),
+        ("number-invalid-source", '<input type="number" value="Cobalt" placeholder="Garden">', False),
+        ("date-invalid", '<input type="date" value="Cobalt" placeholder="Garden">', False),
+        ("hidden-paragraph", "<p hidden>Cobalt</p>", False),
+        ("hidden-nested", "<div hidden><div>A</div><p>Cobalt</p></div>", False),
+        ("visible-paragraph", "<p>Cobalt</p>", True),
+        ("email-whitespace", '<input type="email" value=" " placeholder="Cobalt">', True),
+        ("url-whitespace", '<input type="url" value="   " placeholder="Cobalt">', True),
+        ("text-newline", '<input type="text" value="&#10;" placeholder="Cobalt">', True),
+        ("dialog-closed", "<dialog><p>Cobalt</p></dialog>", False),
+        ("dialog-open", "<dialog open><p>Cobalt</p></dialog>", True),
+        ("datalist", "<datalist><option>Cobalt</option></datalist>", False),
+    )
+    for cname, el_html, should_match in form_checks:
+        with monkeypatch.context() as mp:
+            root = tmp_path / f"r19-vis-{cname}"
+            _data, _kb, client = _make_owner(root, mp)
+            raw = f"<main>Garden worksheet</main><form>{el_html}</form>".encode()
+            up = client.post(
+                "/api/research/ingest",
+                files={"file": ("notes.html", raw, "text/html")},
+            )
+            assert up.status_code == 200, (cname, up.text)
+            assert _apply_with_token(client, "cobalt") == (
+                int(should_match),
+                int(should_match),
+            ), cname
+            assert _has_bytes(client, root, raw) == (
+                not should_match,
+                not should_match,
+            ), cname
+
+    # 3. P1 #3 + generated-library mutation guard:
+    #    (a) Fresh HTML upload never indexes <template>/<noscript> blocks;
+    #    (b) Stale v5 HTML doc refreshes its preview blocks & search index cleanly.
+    with monkeypatch.context() as mp:
+        root_f = tmp_path / "r19-fresh-lib"
+        _data_f, kb_f, _client_f = _make_owner(root_f, mp)
+        raw_f = b"<main>Garden worksheet.</main><template><p>Cobalt</p></template><noscript><p>Cobalt</p></noscript>"
+        did_f = int(kb_f.ingest_bytes(raw_f, "notes.html", "text/html")["document_id"])
+        doc_f = kb_f.document(did_f)
+        assert doc_f is not None
+        assert all(
+            "cobalt" not in str(b["text"]).casefold()
+            for b in cast(list[dict[str, object]], doc_f["blocks"])
+        )
+
+    with monkeypatch.context() as mp:
+        root_l = tmp_path / "r19-stale-lib"
+        data_l, kb_l, client_l = _make_owner(root_l, mp)
+        raw_l = b"<main>Garden worksheet.</main><template><p>Cobalt sleep entry.</p></template>"
+        did_l = int(kb_l.ingest_bytes(raw_l, "notes.html", "text/html")["document_id"])
+        with data_l.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO research_blocks
+                      (doc_id, anchor, heading, text, extraction_method, confidence, needs_review)
+                    VALUES (?, 'section-tpl-block-2', NULL, 'Cobalt sleep entry.', 'digital', 1.0, 0)
+                    """,
+                    (did_l,),
+                )
+                conn.execute(
+                    "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
+                    (did_l,),
+                )
+        kb_l.reindex(did_l)
+        assert _apply_with_token(client_l, "cobalt") == (0, 0)
+        detail_l = cast(
+            dict[str, object], client_l.get(f"/api/research/{did_l}").json()["document"]
+        )
+        blocks_l = [
+            str(b["text"]) for b in cast(list[dict[str, object]], detail_l["blocks"])
+        ]
+        query_l = cast(
+            dict[str, object],
+            client_l.get("/api/research/query", params={"q": "Cobalt sleep entry"}).json(),
+        )
+        assert all("Cobalt" not in txt for txt in [*blocks_l, str(query_l["answer"])])
+
+    # 3c. Shifted-anchor refresh preserves owner edit on its exact paragraph without
+    #     duplicating the old text or clobbering the following visible paragraph.
+    with monkeypatch.context() as mp:
+        root_sh = tmp_path / "r19-shift-edit"
+        data_sh, kb_sh, client_sh = _make_owner(root_sh, mp)
+        raw_sh = (
+            b"<template><h2>Cobalt</h2><p>Cobalt sleep entry.</p></template>"
+            b"<p>Garden worksheet.</p><p>Afternoon plan.</p>"
+        )
+        did_sh = int(kb_sh.ingest_bytes(raw_sh, "shift.html", "text/html")["document_id"])
+        with data_sh.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+            with conn:
+                conn.execute("DELETE FROM research_blocks WHERE doc_id = ?", (did_sh,))
+                conn.execute(
+                    """
+                    INSERT INTO research_blocks
+                      (doc_id, anchor, heading, text, extraction_method, confidence, needs_review, edited_at)
+                    VALUES
+                      (?, 'section-1', 'Cobalt', 'Cobalt sleep entry.', 'digital', 1.0, 0, NULL),
+                      (?, 'section-2', 'Cobalt', 'Reviewed garden worksheet.', 'owner_edit', 1.0, 0, '2026-12-13T00:00:00Z'),
+                      (?, 'section-3', 'Cobalt', 'Afternoon plan.', 'digital', 1.0, 0, NULL)
+                    """,
+                    (did_sh, did_sh, did_sh),
+                )
+                conn.execute(
+                    "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
+                    (did_sh,),
+                )
+        det_sh = cast(
+            dict[str, object], client_sh.get(f"/api/research/{did_sh}").json()["document"]
+        )
+        sh_blocks = cast(list[dict[str, object]], det_sh["blocks"])
+        assert [str(b["text"]) for b in sh_blocks] == [
+            "Reviewed garden worksheet.",
+            "Afternoon plan.",
+        ]
+        assert all(b["heading"] is None for b in sh_blocks)
+
+    # 4. P1 #4 + possessive-surname mutation guard:
+    #    Ordered multipart names with particles (Alex da Silva / Alex da Costa),
+    #    permuted names (Ana Maria / Maria Ana), and possessive full names.
+    name_checks = [
+        ("en", "It sounds like ", "Alex da Silva teaches Alex da Costa French", "Alex da Costa teaches Alex da Silva French", "French", ". Is that right?", "Yes"),
+        ("es", "Parece que ", "Alex da Silva enseña francés a Alex da Costa", "Alex da Costa enseña francés a Alex da Silva", "francés", ". ¿Es correcto?", "Sí"),
+        ("pt", "Parece que ", "Alex da Silva ensina francês a Alex da Costa", "Alex da Costa ensina francês a Alex da Silva", "francês", ". Entendi direito?", "Sim"),
+        ("en", "It sounds like ", "Ana Maria teaches Maria Ana French", "Maria Ana teaches Ana Maria French", "French", ". Is that right?", "Yes"),
+        ("es", "Parece que ", "Ana Maria enseña francés a Maria Ana", "Maria Ana enseña francés a Ana Maria", "francés", ". ¿Es correcto?", "Sí"),
+        ("pt", "Parece que ", "Ana Maria ensina francês a Maria Ana", "Maria Ana ensina francês a Ana Maria", "francês", ". Entendi direito?", "Sim"),
+        ("en", "", "Your friend Alex Rivera teaches your friend Alex Silva French", "Your friend Alex Silva teaches your friend Alex Rivera French", "French", ". Is that right?", "Yes"),
+    ]
+    for idx, (lang, frame, claim, reverse, topic, ending, yes_word) in enumerate(name_checks):
+        for aligned in (False, True):
+            r_dir = tmp_path / f"r19-name-{idx}-{aligned}"
+            r_dir.mkdir()
+            data_r = DataSovereignty(r_dir)
+            sid_r = data_r.store.create_session()
+            nid: int | None = None
+            for origin in ("one", "one", "two"):
+                nid = data_r.model.upsert_node("pattern", claim, session_id=origin)
+            assert nid is not None
+            target_id = nid
+            assert data_r.model.propose(target_id)
+            svc_ins = InsightService(data_r.model)
+            ctx_r = ContextAssembler(
+                data_r.model,
+                data_r.store,
+                embedder=SemanticTestEmbedder(),
+                insight_service=svc_ins,
+            )
+            reflection = frame + (claim if aligned else reverse) + ending
+
+            class _MultipartResponder:
+                def __init__(self, expected_topic: str, refl: str) -> None:
+                    self._topic = expected_topic
+                    self._refl = refl
+
+                async def respond(
+                    self, text: str, context: TurnContext, **_kw: object
+                ) -> str:
+                    if text == self._topic:
+                        assert context["insight"]
+                        return self._refl
+                    return "OK."
+
+            svc_r = TextTurnService(
+                store=data_r.store,
+                model=data_r.model,
+                context=ctx_r,
+                responder=_MultipartResponder(topic, reflection),
+            )
+
+            async def _run_mp(
+                service: TextTurnService = svc_r,
+                t: str = topic,
+                lg: str = lang,
+                sid: str = sid_r,
+                yw: str = yes_word,
+                node_pk: int = target_id,
+                expected_refl: str = reflection,
+                ins: InsightService = svc_ins,
+                sov: DataSovereignty = data_r,
+            ) -> tuple[str, str]:
+                first = await service.turn(t, lg, session_id=sid)
+                assert first.reply == expected_refl
+                st = str(ins.list()[0]["state"])
+                await service.turn(yw, lg, session_id=sid)
+                node_after = sov.model.get_node(node_pk)
+                assert node_after is not None
+                return st, str(node_after["status"])
+
+            actual = asyncio.run(_run_mp())
+            expected = ("delivered", "confirmed") if aligned else ("queued", "proposed")
+            assert actual == expected, (idx, lang, aligned, actual)
+
+    # 5. P2 #5 + no-fallback mutation guard:
+    #    (a) Cancelling after default executor shutdown uses dedicated-thread fallback;
+    #    (b) Transient SQLite OperationalError during loop shutdown still retries in thread.
+    for shutdown_case in ("executor-drained", "retry-after-loop-exit"):
+        d_s = tmp_path / f"r19-sh-{shutdown_case}"
+        d_s.mkdir()
+        data_s = DataSovereignty(d_s)
+        sid_s = data_s.store.create_session()
+        got_hold = threading.Event()
+        entered_rel = threading.Event()
+        unlocked_s = threading.Event()
+        rel_calls = 0
+        calls_s: list[str] = []
+        orig_hold_s = data_s.store.hold_responder_handoff
+        orig_rel_s = data_s.store.release_reconnect_answer
+        writer_s = sqlite3.connect(
+            data_s.db_path, isolation_level=None, check_same_thread=False
+        )
+
+        @contextmanager
+        def _busy_hold(
+            s: str,
+            g: str,
+            _orig: object = orig_hold_s,
+            _ev: threading.Event = got_hold,
+            _wr: sqlite3.Connection = writer_s,
+        ) -> Generator[object]:
+            if not _ev.is_set():
+                _wr.execute("BEGIN IMMEDIATE")
+                _ev.set()
+            assert callable(_orig)
+            with _orig(s, g) as rev:  # type: ignore[union-attr]
+                yield rev
+
+        def _rel_s(
+            *args: object,
+            _case: str = shutdown_case,
+            _orig: object = orig_rel_s,
+            _ev: threading.Event = entered_rel,
+            **kwargs: object,
+        ) -> tuple[int, str] | None:
+            nonlocal rel_calls
+            rel_calls += 1
+            _ev.set()
+            if _case == "retry-after-loop-exit" and rel_calls == 1:
+                time.sleep(0.15)
+                raise sqlite3.OperationalError("database is locked")
+            assert callable(_orig)
+            return cast(tuple[int, str] | None, _orig(*args, **kwargs))
+
+        class _CtxS:
+            def assemble(self, *_a: object, **_kw: object) -> TurnContext:
+                return _empty_turn_context()
+
+        class _ReplyS:
+            def __init__(self, log: list[str]) -> None:
+                self._log = log
+
+            async def respond(self, *_a: object, **_kw: object) -> str:
+                self._log.append("called")
+                return "Okay."
+
+        def _unlock_writer(
+            _wr: sqlite3.Connection = writer_s, _ev: threading.Event = unlocked_s
+        ) -> None:
+            _wr.close()
+            _ev.set()
+
+        with monkeypatch.context() as mp:
+            mp.setattr(data_s.store, "hold_responder_handoff", _busy_hold)
+            mp.setattr(data_s.store, "release_reconnect_answer", _rel_s)
+            svc_s = TextTurnService(
+                store=data_s.store,
+                model=data_s.model,
+                context=_CtxS(),  # type: ignore[arg-type]
+                responder=_ReplyS(calls_s),
+            )
+
+            async def _run_cancel(
+                service: TextTurnService = svc_s,
+                sid: str = sid_s,
+                case_name: str = shutdown_case,
+                ev_hold: threading.Event = got_hold,
+                ev_rel: threading.Event = entered_rel,
+            ) -> None:
+                q = asyncio.create_task(
+                    service.turn("Hello", "en", session_id=sid, submission_id="sh-retry")
+                )
+                assert await asyncio.to_thread(ev_hold.wait, 5.0)
+                if case_name == "executor-drained":
+                    await asyncio.get_running_loop().shutdown_default_executor()
+                q.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await q
+                threading.Timer(0.2, _unlock_writer).start()
+                if case_name == "retry-after-loop-exit":
+                    assert await asyncio.to_thread(ev_rel.wait, 5.0)
+
+            try:
+                asyncio.run(_run_cancel())
+                assert unlocked_s.wait(5.0)
+                row_s: object = None
+                deadline_s = time.monotonic() + 3.0
+                while time.monotonic() < deadline_s:
+                    with sqlite3.connect(data_s.db_path) as db_s:
+                        row_s = db_s.execute(
+                            "SELECT reconnect_attempt_count, reconnect_attempt_token FROM turns WHERE role='user' ORDER BY id DESC LIMIT 1"
+                        ).fetchone()
+                    if row_s == (0, None):
+                        break
+                    time.sleep(0.05)
+                assert row_s == (0, None), (shutdown_case, row_s)
+                assert calls_s == []
+                reply_s = asyncio.run(
+                    asyncio.wait_for(
+                        svc_s.turn(
+                            "Hello", "en", session_id=sid_s, submission_id="sh-retry"
+                        ),
+                        3.0,
+                    )
+                ).reply
+                assert reply_s == "Okay."
+            finally:
+                if not unlocked_s.is_set():
+                    writer_s.close()
+
+    # 6. P2 #6: Filename duplicated by a later claim sample is still promoted into samples[:3].
+    with monkeypatch.context() as mp:
+        root_c = tmp_path / "r19-collision"
+        data_c, kb_c, client_c = _make_owner(root_c, mp)
+        for text_c in (
+            "Study cobalt",
+            "Paint with cobalt",
+            "Read about cobalt",
+            "cobalt-notes.txt",
+            "cobalt-draft.txt",
+        ):
+            data_c.model.add_user_statement("goal", text_c)
+        raw_c = b"Cobalt worksheet."
+        kb_c.ingest_bytes(raw_c, "cobalt-notes.txt", "text/plain")
+        p1 = cast(
+            dict[str, object],
+            client_c.post(
+                "/api/graph/boundaries/preview",
+                json={"kind": "never_store", "value": "cobalt"},
+            ).json()["preview"],
+        )
+        assert "cobalt-notes.txt" in cast(list[str], p1["sample_statements"])[:3]
+        kb_c.ingest_bytes(raw_c, "cobalt-draft.txt", "text/plain", force=True)
+        p2 = cast(
+            dict[str, object],
+            client_c.post(
+                "/api/graph/boundaries/preview",
+                json={"kind": "never_store", "value": "cobalt"},
+            ).json()["preview"],
+        )
+        assert "cobalt-draft.txt" in cast(list[str], p2["sample_statements"])[:3]
+
+    # 7. backup-offline-cache mutation guard: restoring a v5 PNG backup offline
+    #    under an active rule succeeds (200) rather than failing 503.
+    img = Image.new("RGB", (300, 100), "white")
+    ImageDraw.Draw(img).text((20, 40), "Cobalt", fill="black")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    png_raw = buf.getvalue()
+    for rule_term, keep_file in (("orchid", True), ("cobalt", False)):
+        with monkeypatch.context() as mp:
+            src_o = tmp_path / f"r19-off-src-{rule_term}"
+            src_o.mkdir()
+            d_src = DataSovereignty(src_o)
+            kb_src = ResearchKB(src_o, embedder=SemanticEmbedder())
+            did_o = int(kb_src.ingest_bytes(png_raw, "scan.png", "image/png")["document_id"])
+            det_o = kb_src.document(did_o)
+            assert det_o is not None
+            for blk in cast(list[dict[str, object]], det_o["blocks"]):
+                assert kb_src.correct_block(did_o, str(blk["anchor"]), "Reviewed garden worksheet.")
+            snap_o = d_src.export_snapshot()
+            snap_o["research_original_texts"] = {str(did_o): "Cobalt"}
+            snap_o["research_original_texts_version"] = 5
+            snap_o["research_original_text_versions"] = {str(did_o): 5}
+
+            dst_o = tmp_path / f"r19-off-dst-{rule_term}"
+            _d_dst, _kb_dst, client_o = _make_owner(dst_o, mp)
+            assert _apply_with_token(client_o, rule_term) == (0, 0)
+            empty_o = tmp_path / f"r19-off-tess-{rule_term}"
+            empty_o.mkdir()
+            mp.setenv("TESSDATA_PREFIX", str(empty_o))
+            res_o = client_o.post(
+                "/api/data/restore",
+                files={
+                    "file": (
+                        "backup.json",
+                        json.dumps(snap_o).encode("utf-8"),
+                        "application/json",
+                    )
+                },
+            )
+            assert res_o.status_code == 200, (rule_term, res_o.text)
+            assert _has_bytes(client_o, dst_o, png_raw) == (keep_file, keep_file)

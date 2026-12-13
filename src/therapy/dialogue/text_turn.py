@@ -147,65 +147,30 @@ def _schedule_background_release(
 ) -> asyncio.Task[object]:
     async def _run() -> None:
         assert callable(release_fn)
-        loop = asyncio.get_running_loop()
-        retry_deadline = (
-            loop.time()
-            + FOREGROUND_REPLY_DEADLINE_S
-            + voice_commit_wait_s(CONNECT_TIMEOUT_S)
-            + 15.0
-        )
-        delay_s = 0.1
-        attempt_num = 0
-        while True:
-            attempt_num += 1
-            try:
-                failure = await asyncio.to_thread(release_fn)
-            except RuntimeError:
-                # Default executor is shutting down: finish release on a dedicated thread
-                # so the reservation is never stranded during service shutdown.
-                threading.Thread(
-                    target=_release_with_retry_sync,
-                    args=(release_fn,),
-                    kwargs={
-                        "owner": owner,
-                        "generation": generation,
-                        "session_id": session_id,
-                    },
-                    name="text-turn-release-shutdown",
-                ).start()
-                return
-            except (OSError, sqlite3.Error) as err:
-                remaining = retry_deadline - loop.time()
-                if remaining <= 0:
-                    emit_event(
-                        "text_turn.release_failed",
-                        severity=logging.ERROR,
-                        component="dialogue",
-                        operation="release_reconnect_answer",
-                        outcome="exhausted",
-                        session_id=session_id,
-                        error_type=type(err).__name__,
-                        retry_count=attempt_num,
-                    )
-                    return
-                emit_event(
-                    "text_turn.release_retry",
-                    severity=logging.WARNING,
-                    component="dialogue",
-                    operation="release_reconnect_answer",
-                    outcome="retry",
-                    session_id=session_id,
-                    error_type=type(err).__name__,
-                    retry_count=attempt_num,
-                )
-                await asyncio.sleep(min(delay_s, remaining))
-                delay_s = min(delay_s * 2, 1.0)
-                continue
-            if isinstance(failure, tuple) and failure and isinstance(failure[0], int):
-                wake_assistant_commit(
-                    AssistantTurnCommit(owner, generation, session_id, failure[0])
-                )
-            return
+        try:
+            # Run the complete bounded retry loop inside the worker thread so
+            # event-loop shutdown / coroutine cancellation while SQLite is locked
+            # cannot abort retries before the competing writer releases.
+            await asyncio.to_thread(
+                _release_with_retry_sync,
+                release_fn,
+                owner=owner,
+                generation=generation,
+                session_id=session_id,
+            )
+        except RuntimeError:
+            # Default executor is already shut down: finish release on a
+            # dedicated non-daemon thread so the reservation is never stranded.
+            threading.Thread(
+                target=_release_with_retry_sync,
+                args=(release_fn,),
+                kwargs={
+                    "owner": owner,
+                    "generation": generation,
+                    "session_id": session_id,
+                },
+                name="text-turn-release-shutdown",
+            ).start()
 
     task: asyncio.Task[object] = asyncio.create_task(_run())
     _BACKGROUND_RELEASE_TASKS.add(task)
@@ -763,11 +728,26 @@ class TextTurnService:
                 with suppress(asyncio.CancelledError):
                     await asyncio.wait({bg_task}, timeout=0.05)
             else:
-                failure = await asyncio.shield(asyncio.to_thread(_release_attempt))
-                if failure is not None:
-                    wake_assistant_commit(
-                        AssistantTurnCommit(owner, generation, session_id, failure[0])
-                    )
+                try:
+                    failure = await asyncio.shield(asyncio.to_thread(_release_attempt))
+                except RuntimeError:
+                    threading.Thread(
+                        target=_release_with_retry_sync,
+                        args=(_release_attempt,),
+                        kwargs={
+                            "owner": owner,
+                            "generation": generation,
+                            "session_id": session_id,
+                        },
+                        name="text-turn-release-shutdown",
+                    ).start()
+                else:
+                    if failure is not None:
+                        wake_assistant_commit(
+                            AssistantTurnCommit(
+                                owner, generation, session_id, failure[0]
+                            )
+                        )
 
     def _history(self, session_id: str, *, before_turn_id: int) -> list[Message]:
         return [

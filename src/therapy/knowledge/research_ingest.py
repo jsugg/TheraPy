@@ -39,17 +39,83 @@ SUPPORTED_EXTENSIONS = {
     ".txt": "text",
 }
 _IGNORED_HTML: frozenset[str] = frozenset(
-    {"script", "style", "noscript", "template", "nav", "header", "footer", "form", "svg"}
+    {
+        "script", "style", "noscript", "template", "nav", "header", "footer",
+        "form", "svg", "datalist", "iframe", "canvas", "noframes", "noembed",
+    }
 )
 _NON_VISIBLE_HTML: frozenset[str] = frozenset(
-    {"script", "style", "noscript", "template", "svg"}
+    {
+        "script", "style", "noscript", "template", "svg",
+        "datalist", "iframe", "canvas", "noframes", "noembed",
+    }
+)
+_KNOWN_INPUT_TYPES: frozenset[str] = frozenset(
+    {
+        "hidden", "text", "search", "tel", "url", "email", "password",
+        "date", "month", "week", "time", "datetime-local", "number",
+        "range", "color", "checkbox", "radio", "file", "submit",
+        "image", "reset", "button",
+    }
 )
 _NON_VISIBLE_INPUT_TYPES: frozenset[str] = frozenset(
-    {"hidden", "checkbox", "radio", "file", "range", "color", "password"}
+    {"hidden", "checkbox", "radio", "file", "range", "color", "password", "image"}
 )
 _PLACEHOLDER_INPUT_TYPES: frozenset[str] = frozenset(
-    {"", "text", "search", "url", "tel", "email", "number", "password"}
+    {"text", "search", "url", "tel", "email", "number", "password"}
 )
+_HTML_VOID_TAGS: frozenset[str] = frozenset(
+    {
+        "area", "base", "br", "col", "embed", "hr", "img", "input",
+        "link", "meta", "param", "source", "track", "wbr",
+    }
+)
+_HTML_P_CLOSING_TAGS: frozenset[str] = frozenset(
+    {
+        "address", "article", "aside", "blockquote", "details", "dialog",
+        "div", "dl", "fieldset", "figcaption", "figure", "footer", "form",
+        "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr",
+        "main", "menu", "nav", "ol", "p", "pre", "search", "section",
+        "table", "ul",
+    }
+)
+_HTML_NUMBER_RE = re.compile(r"^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_HTML_TEMPORAL_RES: dict[str, re.Pattern[str]] = {
+    "date": re.compile(r"^\d{4,}-\d{2}-\d{2}$"),
+    "month": re.compile(r"^\d{4,}-\d{2}$"),
+    "week": re.compile(r"^\d{4,}-W\d{2}$"),
+    "time": re.compile(r"^\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?$"),
+    "datetime-local": re.compile(
+        r"^\d{4,}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?$"
+    ),
+}
+
+
+def _normalize_input_type(raw_type: str) -> str:
+    """Resolve an HTML `<input type>` attribute, falling back to `text` per HTML5."""
+    cleaned = raw_type.strip().lower()
+    return cleaned if cleaned in _KNOWN_INPUT_TYPES else "text"
+
+
+def _sanitize_input_value(
+    input_type: str, raw_value: str, *, multiple: bool = False
+) -> str:
+    """Apply HTML5 value sanitization so invalid or whitespace values collapse to empty."""
+    if input_type == "number":
+        return raw_value if _HTML_NUMBER_RE.match(raw_value) else ""
+    if input_type == "email":
+        no_breaks = raw_value.replace("\r", "").replace("\n", "")
+        if multiple:
+            return ",".join(part.strip(" \t\f") for part in no_breaks.split(","))
+        return no_breaks.strip(" \t\f")
+    if input_type == "url":
+        return raw_value.replace("\r", "").replace("\n", "").strip(" \t\f")
+    if input_type in {"text", "search", "tel", "password"}:
+        return raw_value.replace("\r", "").replace("\n", "")
+    temporal_re = _HTML_TEMPORAL_RES.get(input_type)
+    if temporal_re is not None:
+        return raw_value if temporal_re.match(raw_value) else ""
+    return raw_value
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _SPACE_RE = re.compile(r"\s+")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
@@ -363,7 +429,7 @@ class TesseractOCR:
         return result
 
 
-ORIGINAL_TEXT_EXTRACTOR_VERSION = 7
+ORIGINAL_TEXT_EXTRACTOR_VERSION = 8
 _NON_HTML_MIN_ORIGINAL_TEXT_VERSION = 5
 
 
@@ -414,7 +480,7 @@ class _SafeHTMLParser(HTMLParser):
     def __init__(self, *, ignored_tags: frozenset[str] = _IGNORED_HTML) -> None:
         super().__init__(convert_charrefs=True)
         self._ignored_tags = ignored_tags
-        self.ignored_depth = 0
+        self._ignore_stack: list[tuple[str, int]] = []
         self._head_depth = 0
         self._textarea_placeholder = ""
         self.current_tag: str | None = None
@@ -430,25 +496,48 @@ class _SafeHTMLParser(HTMLParser):
             self.has_body_blocks = True
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in self._ignored_tags:
-            self.ignored_depth += 1
+        # HTML5 implicitly closes an open <p> when a block-level element begins.
+        if (
+            self._ignore_stack
+            and self._ignore_stack[-1] == ("p", 1)
+            and tag in _HTML_P_CLOSING_TAGS
+        ):
+            self._ignore_stack.pop()
+        if self._ignore_stack:
+            top_tag, depth = self._ignore_stack[-1]
+            if tag == top_tag and tag not in _HTML_VOID_TAGS:
+                self._ignore_stack[-1] = (top_tag, depth + 1)
             return
-        if self.ignored_depth:
+        attr_names = {k.lower() for k, _ in attrs if k}
+        is_hidden_elem = (
+            tag in self._ignored_tags
+            or "hidden" in attr_names
+            or (tag == "dialog" and "open" not in attr_names)
+        )
+        if is_hidden_elem:
+            self._flush()
+            if tag not in _HTML_VOID_TAGS:
+                self._ignore_stack.append((tag, 1))
             return
         if tag == "head":
             self._head_depth += 1
         if tag == "input":
             self._flush()
             attr_map = {k.lower(): (v or "") for k, v in attrs if k}
-            input_type = attr_map.get("type", "text").strip().lower()
+            input_type = _normalize_input_type(attr_map.get("type", "text"))
             if input_type != "hidden":
-                raw_value = attr_map.get("value", "")
-                has_value = bool(raw_value)
+                sanitized_value = _sanitize_input_value(
+                    input_type,
+                    attr_map.get("value", ""),
+                    multiple="multiple" in attr_names,
+                )
+                has_value = bool(sanitized_value)
                 visible_attrs: list[str] = []
-                if input_type not in _NON_VISIBLE_INPUT_TYPES and raw_value:
-                    visible_attrs.append(raw_value)
-                # Browsers render placeholder text only when the control's value
-                # is empty (including empty password inputs), and hide it once populated.
+                if input_type not in _NON_VISIBLE_INPUT_TYPES and has_value:
+                    visible_attrs.append(sanitized_value)
+                # Browsers render placeholder text only when the sanitized value
+                # is empty (including empty password, invalid number, newline-only
+                # text, or whitespace-only email/url), and hide it once populated.
                 if input_type in _PLACEHOLDER_INPUT_TYPES and not has_value:
                     visible_attrs.append(attr_map.get("placeholder", ""))
                 if input_type == "image":
@@ -475,17 +564,26 @@ class _SafeHTMLParser(HTMLParser):
                 self._textarea_placeholder = _normalize(attr_map.get("placeholder", ""))
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in self._ignored_tags:
-            self.ignored_depth = max(0, self.ignored_depth - 1)
-            return
-        if self.ignored_depth:
+        if self._ignore_stack:
+            top_tag, depth = self._ignore_stack[-1]
+            if tag == top_tag:
+                if depth > 1:
+                    self._ignore_stack[-1] = (top_tag, depth - 1)
+                else:
+                    self._ignore_stack.pop()
             return
         if tag == "head":
             self._head_depth = max(0, self._head_depth - 1)
         if tag == "textarea":
-            body = _normalize("".join(self.buffer))
+            raw_body = "".join(self.buffer)
             self.buffer.clear()
-            displayed = body or self._textarea_placeholder
+            # HTML5 strips at most one single initial newline (\r\n, \n, or \r)
+            # inside <textarea>; any remaining character suppresses placeholder.
+            if raw_body.startswith("\r\n"):
+                raw_body = raw_body[2:]
+            elif raw_body.startswith(("\n", "\r")):
+                raw_body = raw_body[1:]
+            displayed = _normalize(raw_body) if raw_body else self._textarea_placeholder
             self._textarea_placeholder = ""
             if displayed:
                 self._emit_block(self.current_heading, displayed)
@@ -499,7 +597,7 @@ class _SafeHTMLParser(HTMLParser):
                 self.current_tag = None
 
     def handle_data(self, data: str) -> None:
-        if not self.ignored_depth:
+        if not self._ignore_stack:
             self.buffer.append(data)
 
     def _flush(self) -> None:
