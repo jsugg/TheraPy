@@ -2308,3 +2308,218 @@ def test_r9_release_gate_regressions(
     finally:
         gate.set()
         pool.shutdown()
+
+
+def test_r10_release_gate_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R10 P1/P2 regressions: atomic turn admission, preserved-source boundary purge, and EN/ES/PT consent/topic precision."""
+    import base64
+    from datetime import UTC, datetime, timedelta
+
+    from therapy.dialogue import text_turn as text_turn_mod
+    from therapy.knowledge.insight import DeliveredInsight, reflection_surfaced_in_reply
+    from therapy.knowledge.user_model import meaningful_topic_overlap
+    from therapy.memory.store import (
+        AnswerMembershipConflict,
+        StaleTranscriptGenerationError,
+    )
+
+    # 1. R10 P1 #4, #5, P2 #8: negative contractions, substituted objects, shared-object trailing predicates, repeated subject.
+    def _delivered(claim: str) -> DeliveredInsight:
+        return {
+            "insight_id": "1",
+            "delivery_token": "tok-r10",
+            "claim_kind": "node",
+            "claim_id": 1,
+            "reflection": f"Notice: {claim}",
+        }
+
+    consent_cases = [
+        ("Learning French", "You aren't learning French. Is that right?", False),
+        (
+            "Learning French and studying Japanese",
+            "You are learning French and studying Japanese. Is that right?",
+            True,
+        ),
+        (
+            "Learning French and studying Japanese",
+            "You are learning French and studying Italian. Is that right?",
+            False,
+        ),
+        (
+            "Enjoys painting and pottery",
+            "You enjoy painting and pottery and sell pottery. Is that right?",
+            False,
+        ),
+        (
+            "Enjoys painting and teaches pottery",
+            "You enjoy painting and you teach pottery. Is that right?",
+            True,
+        ),
+        (
+            "Estudias francés y practicas japonés",
+            "Estudias francés y practicas japonés. ¿Es correcto?",
+            True,
+        ),
+        (
+            "Estudias francés y practicas japonés",
+            "Estudias francés y practicas italiano. ¿Es correcto?",
+            False,
+        ),
+        (
+            "Disfrutas la pintura y la cerámica",
+            "Disfrutas la pintura y la cerámica y vendes cerámica. ¿Es correcto?",
+            False,
+        ),
+        (
+            "Estuda francês e pratica japonês",
+            "Você estuda francês e pratica japonês. Entendi direito?",
+            True,
+        ),
+        (
+            "Estuda francês e pratica japonês",
+            "Você estuda francês e pratica italiano. Entendi direito?",
+            False,
+        ),
+        (
+            "Gosta de pintura e cerâmica",
+            "Você gosta de pintura e cerâmica e vende cerâmica. Entendi direito?",
+            False,
+        ),
+    ]
+    for claim, reply, expected in consent_cases:
+        assert reflection_surfaced_in_reply(reply, _delivered(claim)) is expected, (
+            claim,
+            reply,
+        )
+
+    # 2. R10 P1 #6, P2 #7: sentence-initial person names, ES/PT light verbs, and Minecraft with purpose modifiers.
+    topic_cases = [
+        ("Alex drives me to piano rehearsals", "What birthday gift should I get Alex?", False),
+        ("Alex me lleva al ensayo de piano", "¿Qué regalo le compro a Alex?", False),
+        ("Alex me leva aos ensaios de piano", "Qual presente devo comprar para Alex?", False),
+        ("I play Minecraft to relax", "Can we talk about Minecraft?", True),
+        ("Juego a Minecraft para relajarme", "Quiero hablar de Minecraft", True),
+        ("Eu jogo Minecraft para relaxar", "Quero falar de Minecraft", True),
+        ("Tomo clases de ballet", "Tomo café después de comer", False),
+        ("Tomo aulas de balé", "Tomo café depois do almoço", False),
+    ]
+    for claim, query, expected in topic_cases:
+        assert meaningful_topic_overlap(query, claim) is expected, (claim, query)
+
+    # 3. R10 P1 #3: never_store matches preserved original source bytes after an OCR edit removes the term.
+    d_src = tmp_path / "r10_source"
+    d_src.mkdir()
+    data_src = DataSovereignty(d_src)
+    kb_src = ResearchKB(d_src, embedder=SemanticEmbedder())
+    raw_src = b"A cobalt guide for the garden."
+    doc_src = int(kb_src.ingest_bytes(raw_src, "guide.txt", "text/plain")["document_id"])
+    detail_src = kb_src.document(doc_src)
+    assert detail_src is not None
+    anchor_src = str(cast(list[dict[str, object]], detail_src["blocks"])[0]["anchor"])
+    assert kb_src.correct_block(doc_src, anchor_src, "A planting guide for the garden.")
+    preview_src = data_src.model.preview_boundary("never_store", "cobalt")
+    assert preview_src["research_documents"] == 1
+    removed_src = data_src.model.add_boundary(
+        "never_store", "cobalt", expected_total=preview_src["total"]
+    )
+    assert removed_src["research_documents_removed"] == 1
+    export_files = cast(list[dict[str, object]], data_src.export_snapshot()["files"])
+    exported_bytes = [
+        base64.b64decode(str(f["content_base64"]))
+        for f in export_files
+        if str(f["path"]).startswith("research/")
+    ]
+    assert raw_src not in exported_bytes
+    assert kb_src.export_all()["documents"] == []
+
+    # 4. R10 P1 #1 & #2: atomic verify_turn_admission catches restore/delete after membership checks
+    #    and drops stale memory note when edit/revalidation commits after the final worker sample.
+    d_adm = tmp_path / "r10_admission"
+    d_adm.mkdir()
+    data_adm = DataSovereignty(d_adm)
+    sid_adm = data_adm.store.create_session()
+    snap_adm = data_adm.export_snapshot()
+    calls_adm: list[str] = []
+
+    class _NoteCapture:
+        async def respond(self, text: str, context: TurnContext, **_kwargs: object) -> str:
+            del text
+            calls_adm.append(context["note"] or "")
+            return "Okay."
+
+    ctx_adm = ContextAssembler(data_adm.model, data_adm.store, embedder=SemanticEmbedder())
+    svc_adm = TextTurnService(
+        store=data_adm.store, model=data_adm.model, context=ctx_adm, responder=_NoteCapture()
+    )
+    orig_del_check = data_adm.store.session_deleted
+    restored_once = False
+
+    def restore_during_membership(session_id: str) -> bool:
+        nonlocal restored_once
+        val = orig_del_check(session_id)
+        if not restored_once:
+            restored_once = True
+            data_adm.restore_snapshot(snap_adm)
+        return val
+
+    with monkeypatch.context() as mp:
+        mp.setattr(data_adm.store, "session_deleted", restore_during_membership)
+        with pytest.raises(StaleTranscriptGenerationError):
+            asyncio.run(svc_adm.turn("Hello", "en", session_id=sid_adm))
+    assert calls_adm == []
+
+    d_del2 = tmp_path / "r10_delete_final"
+    d_del2.mkdir()
+    data_del2 = DataSovereignty(d_del2)
+    sid_del2 = data_del2.store.create_session()
+    ctx_del2 = ContextAssembler(data_del2.model, data_del2.store, embedder=SemanticEmbedder())
+    svc_del2 = TextTurnService(
+        store=data_del2.store, model=data_del2.model, context=ctx_del2, responder=_NoteCapture()
+    )
+    orig_has = data_del2.store.has_session
+    deleted_once = False
+
+    def delete_during_has_session(session_id: str) -> bool:
+        nonlocal deleted_once
+        exists = orig_has(session_id)
+        if exists and not deleted_once:
+            deleted_once = True
+            assert data_del2.store.delete_session(session_id, mode="remove_derived")
+        return exists
+
+    with monkeypatch.context() as mp:
+        mp.setattr(data_del2.store, "has_session", delete_during_has_session)
+        with pytest.raises(AnswerMembershipConflict):
+            asyncio.run(svc_del2.turn("Hello", "en", session_id=sid_del2))
+    assert calls_adm == []
+
+    d_rev = tmp_path / "r10_rev_after_worker"
+    d_rev.mkdir()
+    data_rev = DataSovereignty(d_rev)
+    sid_rev = data_rev.store.create_session()
+    old_stmt = "Make a green garden bench"
+    node_rev = data_rev.model.add_user_statement("thread", old_stmt)
+    assert node_rev is not None
+    ctx_rev = ContextAssembler(data_rev.model, data_rev.store, embedder=SemanticEmbedder())
+    svc_rev = TextTurnService(
+        store=data_rev.store, model=data_rev.model, context=ctx_rev, responder=_NoteCapture()
+    )
+    orig_rit = text_turn_mod.run_in_thread
+    rev_reads = 0
+
+    async def revalidate_behind_worker(lane: object, fn: object, *args: object, **kw: object) -> object:
+        nonlocal rev_reads
+        result = cast(object, await orig_rit(lane, fn, *args, **kw))  # type: ignore[arg-type]
+        if getattr(fn, "__name__", "") == "_read_memory_revision":
+            rev_reads += 1
+            if rev_reads == 2:
+                assert data_rev.model.revalidate_stale(datetime.now(UTC) + timedelta(days=90)) >= 1
+        return result
+
+    with monkeypatch.context() as mp:
+        mp.setattr(text_turn_mod, "run_in_thread", revalidate_behind_worker)
+        asyncio.run(svc_rev.turn("Let's plan the garden bench.", "en", session_id=sid_rev))
+    assert len(calls_adm) == 1
+    assert old_stmt not in calls_adm[0]

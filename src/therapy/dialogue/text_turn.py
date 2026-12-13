@@ -277,7 +277,8 @@ class TextTurnService:
                         raise AnswerMembershipConflict(
                             "Conversation deleted before provider dispatch"
                         )
-                    if current_rev != rev_before_recall:
+                    live_rev = self.store.verify_turn_admission(session_id, generation)
+                    if current_rev != rev_before_recall or live_rev != rev_before_recall:
                         used_context = _empty_turn_context()
                     else:
                         used_context = context

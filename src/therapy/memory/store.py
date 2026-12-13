@@ -5393,6 +5393,31 @@ class MemoryStore:
             ).fetchone()
             return None if answer is None else owner_generation(connection)
 
+    def verify_turn_admission(
+        self, session_id: str, expected_generation: str
+    ) -> tuple[str, int, int]:
+        """Atomically verify generation, session membership, and live memory revision in one snapshot."""
+        from therapy.database import owner_memory_revision as db_owner_memory_revision
+
+        with self.read_snapshot(), self._connect() as connection:
+            live_gen = owner_generation(connection)
+            if live_gen != expected_generation:
+                raise StaleTranscriptGenerationError(
+                    "Transcript changed before provider dispatch"
+                )
+            if _session_deleted(connection, session_id):
+                raise AnswerMembershipConflict(
+                    "Conversation deleted before provider dispatch"
+                )
+            row = connection.execute(
+                "SELECT 1 FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            if row is None:
+                raise AnswerMembershipConflict(
+                    "Conversation deleted before provider dispatch"
+                )
+            return db_owner_memory_revision(connection)
+
     def pending_http_display_token(self, session_id: str, answer_id: int, generation: str | None) -> str | None:
         """Replay a negotiated HTTP receipt from this publisher, without extending the bound."""
         with self.read_snapshot(), self._connect() as connection:

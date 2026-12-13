@@ -200,6 +200,9 @@ _POSITIVE_PREFERENCE_WORDS: frozenset[str] = frozenset(
 _NEGATION_WORDS: frozenset[str] = frozenset(
     {
         "never", "not", "dont", "doesnt", "didnt", "wont", "cannot", "cant",
+        "arent", "isnt", "wasnt", "werent", "havent", "hasnt", "hadnt",
+        "wouldnt", "couldnt", "shouldnt", "mustnt", "neednt", "aint",
+        "without", "sin", "sem",
         "no", "nunca", "nao", "nem", "jamais", "jamas",
     }
 )
@@ -617,7 +620,7 @@ def _required_coordinated_operands(statement: str) -> list[set[str]]:
     )
 
     groups: list[set[str]] = []
-    for idx, part in enumerate(parts):
+    for part in parts:
         toks = [
             tok
             for tok in _TOKEN_RE.findall(fold_boundary_text(part))
@@ -625,7 +628,12 @@ def _required_coordinated_operands(statement: str) -> list[set[str]]:
         ]
         if not toks:
             continue
-        groups.append({toks[-1]} if idx == 0 else set(toks))
+        # Require the head object noun of each coordinated clause, and when a
+        # clause carries its own non-preference predicate (e.g. "studying Japanese"
+        # or "teaches pottery"), require that predicate too.
+        groups.append({toks[-1]})
+        if len(toks) >= 2 and toks[0] not in _POSITIVE_PREFERENCE_WORDS:
+            groups.append({toks[0]})
     return groups if len(groups) >= 2 else []
 
 
@@ -661,20 +669,27 @@ def _is_trailing_proposition(
     claim_terms = meaningful_tokens(statement)
     part_stems = _stemmed_terms(part)
     claim_stems = _stemmed_terms(statement)
+    stmt_concepts = _concept_tokens(statement)
+    part_concepts = _concept_tokens(part)
     shares_claim = bool(
         (part_terms & claim_terms)
         or (part_stems & claim_stems)
-        or (_concept_tokens(part) & _concept_tokens(statement))
+        or (part_concepts & stmt_concepts)
     )
-    if extra_coord and not shares_claim:
-        return True
+    if extra_coord:
+        if not shares_claim:
+            return True
+        return any(
+            not _term_matches_clause(term, claim_terms, claim_stems, stmt_concepts)
+            for term in part_terms
+        )
+    if claim_has_coord:
+        return not shares_claim
     if len(words) <= 2:
         return False
     if words[0] in _CLAUSE_SUBJECT_OPENERS or bool(set(words) & _CLAUSE_FINITE_VERBS):
         return True
-    if not claim_has_coord:
-        return True
-    return not shares_claim
+    return True
 
 
 def _clause_grounds_claim(

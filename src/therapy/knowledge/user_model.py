@@ -436,6 +436,9 @@ _PRIVATE_TOPIC_GENERIC_WORDS: frozenset[str] = frozenset(
         "neighbour", "neighbours", "boss", "roommate", "roommates",
         "person", "people", "hobby", "hobbies",
         "gift", "gifts", "present", "presents", "birthday",
+        "relax", "relaxes", "relaxing", "relaxed", "unwind", "unwinding",
+        "class", "classes", "lesson", "lessons",
+        "study", "studies", "studying", "studied",
         # Spanish
         "aprender", "aprendiendo", "aprendo",
         "manejar", "manejando", "manejo",
@@ -443,25 +446,55 @@ _PRIVATE_TOPIC_GENERIC_WORDS: frozenset[str] = frozenset(
         "lidiar", "lidiando", "trabajar", "trabajando",
         "practicar", "practicando",
         "jugar", "juego", "juega", "juegas", "jugando",
-        "conducir", "conduce", "lleva", "llevar", "llevando",
+        "conducir", "conduce", "lleva", "llevar", "llevando", "llevas", "llevan",
+        "tomar", "tomo", "tomas", "toma", "tomamos", "tomando",
         "disfrutar", "disfruto", "disfruta",
         "gusta", "gustan", "encanta", "encantan",
         "amo", "ama", "odio", "odia", "prefiero", "prefiere",
-        "comprar", "amigo", "amiga", "amigos", "amigas",
+        "comprar", "compro", "compra", "amigo", "amiga", "amigos", "amigas",
         "companero", "companera", "vecino", "vecina",
         "jefe", "jefa", "persona", "personas",
         "pasatiempo", "regalo", "cumpleanos",
+        "relajar", "relajarme", "relajarse", "relajando", "descansar",
+        "clase", "clases", "estudiar", "estudio", "estudia",
         # Portuguese
         "aprendendo", "lidar", "lidando",
         "tentar", "tentando", "tento",
         "trabalhar", "trabalhando", "praticar", "praticando",
-        "jogar", "joga", "jogando",
-        "dirigir", "dirige", "leva", "levar", "levando",
+        "jogar", "joga", "jogando", "jogo",
+        "dirigir", "dirige", "leva", "levar", "levando", "levas", "levam",
         "curtir", "curto", "gosto", "gosta", "gostam",
         "adoro", "adora", "odeio", "odeia", "prefiro",
         "colega", "colegas", "vizinho", "vizinha",
         "chefe", "pessoa", "pessoas",
         "passatempo", "presente", "aniversario",
+        "relaxar", "relaxando", "aula", "aulas",
+        "estudar", "estudo", "estuda",
+    }
+)
+_PERSON_ROLE_NOUNS: frozenset[str] = frozenset(
+    {
+        "friend", "friends", "sister", "brother", "mother", "father", "mom", "dad",
+        "partner", "spouse", "wife", "husband", "coworker", "colleague", "neighbor",
+        "neighbour", "boss", "roommate", "doctor", "therapist",
+        "amigo", "amiga", "hermano", "hermana", "madre", "padre", "pareja",
+        "companero", "companera", "vecino", "vecina", "jefe", "jefa",
+        "irmao", "irma", "mae", "pai", "colega", "vizinho", "vizinha", "chefe",
+    }
+)
+_AGENT_FOLLOW_WORDS: frozenset[str] = frozenset(
+    {
+        "me", "us", "him", "her", "them", "te", "nos", "le", "les", "lhe",
+        "drives", "drove", "takes", "took", "brings", "brought", "helps", "helped",
+        "gives", "gave", "tells", "told", "asks", "asked", "calls", "called",
+        "invited", "sent", "sends", "picks", "picked", "teaches", "taught",
+        "coaches", "coached", "meets", "met", "joins", "joined", "shows", "showed",
+        "lleva", "leva", "ayuda", "ajuda", "trae", "traz", "dio", "deu", "dijo",
+        "disse", "ensena", "ensina", "acompana", "acompanha", "recoge", "busca",
+        "llama", "chama", "invita", "convida", "manda", "envia", "encontra",
+        "lives", "works", "visited", "came", "went",
+        "plays", "reads", "watches", "is", "was", "has", "had", "es", "esta",
+        "tem", "tiene",
     }
 )
 
@@ -469,12 +502,12 @@ _PRIVATE_TOPIC_GENERIC_WORDS: frozenset[str] = frozenset(
 def _core_meaningful_tokens(
     text: str, *, drop_incidental_proper: bool = False
 ) -> set[str]:
-    """Substantive topic tokens excluding adjuncts, generic light verbs, and incidental names."""
+    """Substantive topic tokens excluding adjuncts, generic light verbs, and incidental people."""
     raw_words = _RAW_TOPIC_WORD_RE.findall(text)
     if not raw_words:
         return set()
     core: set[str] = set()
-    mid_proper: set[str] = set()
+    incidental_persons: set[str] = set()
     i = 0
     n = len(raw_words)
     while i < n:
@@ -498,13 +531,17 @@ def _core_meaningful_tokens(
             and low not in _PRIVATE_TOPIC_GENERIC_WORDS
         ):
             core.add(low)
-            if i > 0 and raw[0].isupper():
-                mid_proper.add(low)
+            if raw[0].isupper():
+                next_low = fold_boundary_text(raw_words[i + 1]) if i + 1 < n else ""
+                if (i > 0 and prev_low in _PERSON_ROLE_NOUNS) or (
+                    i == 0 and next_low in _AGENT_FOLLOW_WORDS
+                ):
+                    incidental_persons.add(low)
         i += 1
     if drop_incidental_proper:
-        non_proper = core - mid_proper
-        if non_proper:
-            return non_proper
+        non_person = core - incidental_persons
+        if non_person:
+            return non_person
     if core:
         return core
     return meaningful_tokens(text) - _PRIVATE_TOPIC_GENERIC_WORDS
@@ -1309,6 +1346,42 @@ class UserModel:
             is not None
         )
 
+    def _artifact_matches_boundary(
+        self,
+        artifact_root: Path,
+        artifact_path: str,
+        filename: str,
+        media_type: str,
+        value: str,
+    ) -> bool:
+        artifact = (self.data_dir / artifact_path).resolve()
+        if not artifact.is_relative_to(artifact_root) or not artifact.is_file():
+            return False
+        try:
+            raw = artifact.read_bytes()
+        except OSError:
+            return False
+        decoded = raw.decode("utf-8", errors="ignore")
+        if decoded and boundary_matches(value, decoded):
+            return True
+        suffix = Path(filename or artifact.name).suffix.casefold()
+        if suffix in {".pdf", ".docx"}:
+            try:
+                from therapy.knowledge.research_ingest import extract_source
+
+                extracted = extract_source(
+                    raw,
+                    filename or artifact.name,
+                    media_type or None,
+                )
+                if boundary_matches(value, extracted.markdown) or any(
+                    boundary_matches(value, block.text) for block in extracted.blocks
+                ):
+                    return True
+            except Exception:
+                return False
+        return False
+
     def _matching_research_ids(
         self, connection: sqlite3.Connection, value: str
     ) -> list[object]:
@@ -1332,8 +1405,10 @@ class UserModel:
             )
             if name in columns
         ]
-        if not text_columns:
+        if not text_columns and "artifact_path" not in columns:
             return []
+        artifact_root = (self.data_dir / "research" / "sources").resolve()
+        has_artifact_path = "artifact_path" in columns
         matched: list[object] = []
         for row in connection.execute("SELECT * FROM research_documents"):
             block_match = False
@@ -1345,8 +1420,22 @@ class UserModel:
                         (row["id"],),
                     )
                 )
-            if block_match or any(
-                boundary_matches(value, str(row[name] or "")) for name in text_columns
+            artifact_match = False
+            if not block_match and has_artifact_path and row["artifact_path"]:
+                artifact_match = self._artifact_matches_boundary(
+                    artifact_root,
+                    str(row["artifact_path"]),
+                    str(row["filename"] or "") if "filename" in columns else "",
+                    str(row["media_type"] or "") if "media_type" in columns else "",
+                    value,
+                )
+            if (
+                block_match
+                or artifact_match
+                or any(
+                    boundary_matches(value, str(row[name] or ""))
+                    for name in text_columns
+                )
             ):
                 matched.append(row["id"])
         return matched
@@ -1377,6 +1466,9 @@ class UserModel:
             f"DELETE FROM research_documents WHERE id IN ({placeholders})",
             tuple(matched),
         )
+        from therapy.database import bump_owner_research_revision
+
+        bump_owner_research_revision(connection)
         return len(matched), paths_to_unlink
 
     def remove_boundary(self, kind: str, value: str) -> bool:
