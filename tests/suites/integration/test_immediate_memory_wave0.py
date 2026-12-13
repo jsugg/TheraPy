@@ -1180,3 +1180,33 @@ def test_r5_wave0_read_resilience_snapshot_cutoff_boundary_and_merge(
     assert len(merged) == n + 1
     assert merge_ms < 100.0, f"DialogueContext.merge regressed to O(N^2): {merge_ms:.1f} ms"
     assert [m["content"] for m in ctx.get_messages()] == [str(i) for i in range(1, rid + 1)]  # type: ignore[index]
+
+    # 5. R6 P2 #8 & P3 #10: bulk merge preserves trailing system notes relative to known dialogue
+    #    and stays O(N log N) even when an untracked dialogue message is present.
+    note_ctx = DialogueContext(
+        LLMContext(messages=[{"role": "system", "content": "Opening instructions"}])
+    )
+    note_ctx.install_words(20, "assistant", "The earlier reply", order_key=(20, 1, 20, 20))
+    note_ctx.add_message({"role": "system", "content": "Use Portuguese for the next reply."})
+    note_batch = (
+        DialogueRow(10, "user", "The earlier question", (10, 0, 10, 10)),
+        DialogueRow(30, "user", "The next question", (30, 0, 30, 30)),
+    )
+    assert note_ctx.merge(note_batch) == note_batch
+    assert [m["content"] for m in note_ctx.get_messages()] == [  # type: ignore[index]
+        "Opening instructions",
+        "The earlier question",
+        "The earlier reply",
+        "Use Portuguese for the next reply.",
+        "The next question",
+    ]
+    untracked_ctx = DialogueContext(
+        LLMContext(messages=[{"role": "user", "content": "Untracked user"}])
+    )
+    t_untracked = time.perf_counter()
+    assert len(untracked_ctx.merge(synth_rows)) == n + 1
+    untracked_ms = (time.perf_counter() - t_untracked) * 1000
+    assert untracked_ms < 100.0, f"untracked merge regressed to O(N^2): {untracked_ms:.1f} ms"
+    assert [m["content"] for m in untracked_ctx.get_messages()[1:]] == [  # type: ignore[index]
+        str(i) for i in range(1, rid + 1)
+    ]

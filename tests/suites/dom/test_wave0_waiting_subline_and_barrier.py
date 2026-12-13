@@ -372,3 +372,64 @@ def test_waiting_subline_skips_voice_placeholder_and_keeps_fifo_across_rapid_sen
         "(el) => el.previousElementSibling.textContent"
     )
     assert before_text_matched == "Beta question"
+    app.receive({"type": "turn_waiting", "session_id": sid, "turn_id": 32, "reason": None})
+
+    # 4. R6 P2 #6: voice transcript with identical words never consumes the optimistic typed echo.
+    app.receive(
+        {"type": "transcript", "role": "assistant", "modality": "text", "text": "Ready.", "language": "en"}
+    )
+    same_words = "Are you there?"
+    app.type_message(same_words)
+    app.page.locator(".msg.user[data-typed-turn]").last.evaluate(
+        "(el) => { el.dataset.optimisticMarker = 'typed'; }"
+    )
+    peer_id = app.page.evaluate("() => peerConnectionId")
+    app.receive(
+        {
+            "type": "transcript",
+            "role": "user",
+            "modality": "voice",
+            "turn_id": "voice-same-words",
+            "has_audio": True,
+            "id": 41,
+            "language": "en",
+            "text": same_words,
+            "session_id": sid,
+            "pc_id": peer_id,
+        }
+    )
+    app.receive(
+        {
+            "type": "transcript",
+            "role": "user",
+            "modality": "text",
+            "row_id": 42,
+            "language": "en",
+            "text": same_words,
+        }
+    )
+    rows_state = app.page.locator(".msg.user").evaluate_all(
+        "(els) => els.map((e) => [e.dataset.turnId || null, e.dataset.optimisticMarker || null, Boolean(e.dataset.audioUrl)])"
+    )
+    assert ["41", None, True] in rows_state
+    assert ["42", "typed", False] in rows_state
+
+    # 5. R6 P2 #7: expired 30-second echo timer on Q1 never causes Q2 duplicate notice to label Q1.
+    app.receive(
+        {"type": "transcript", "role": "assistant", "modality": "text", "text": "Next.", "language": "en"}
+    )
+    app.type_message("Which one?")
+    app.page.locator(".msg.user[data-typed-turn]").last.evaluate(
+        "(el) => el.removeAttribute('data-awaiting-echo')"
+    )
+    app.type_message("Which one?")
+    app.receive(
+        {
+            "type": "turn_waiting",
+            "session_id": sid,
+            "turn_id": 52,
+            "text": "Which one?",
+            "reason": "voice_transcribing",
+        }
+    )
+    assert app.page.locator(".msg-waiting-subline").count() == 0

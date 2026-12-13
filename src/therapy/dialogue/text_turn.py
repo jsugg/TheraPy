@@ -9,7 +9,9 @@ therefore write the same history into the same store and draw on the same memory
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from therapy import extensions
@@ -125,8 +127,25 @@ class TextTurnService:
         loop = asyncio.get_running_loop()
         accepted_at = loop.time()
         voice_hold_deadline = accepted_at + _HTTP_VOICE_HOLD_DEADLINE_S
-        typed_pseq = self.store.turn_presentation_seq(active, accepted.turn_id)
         deadline = accepted_at + recognized_reply_observation_s()
+
+        async def _retry_store_read[T](fn: Callable[..., T], *args: object, **kwargs: object) -> tuple[bool, T | None]:
+            delay_s = 0.02
+            while True:
+                try:
+                    return True, fn(*args, **kwargs)
+                except (OSError, sqlite3.Error):
+                    rem = deadline - loop.time()
+                    if rem <= 0:
+                        return False, None
+                    await asyncio.sleep(min(delay_s, rem))
+                    delay_s = min(delay_s * 2, 0.1)
+
+        pseq_ok, typed_pseq = await _retry_store_read(
+            self.store.turn_presentation_seq, active, accepted.turn_id
+        )
+        if not pseq_ok:
+            typed_pseq = None
         obs_task: asyncio.Task[object] | None = None
         if accepted.inserted:
             # Run observation on an independent background lifecycle so a slow
@@ -155,43 +174,53 @@ class TextTurnService:
         processing_failed = False
         safety_action = False
         while True:
-            if self.store.transcript_generation() != generation:
-                raise StaleTranscriptGenerationError("Transcript changed during admission")
-            answer, processing_failed = self.store.resolved_http_reply(active, accepted.turn_id, generation)
-            if answer is not None:
-                break
-            if self.store.owed_reconnect_reply(active, turn_id=accepted.turn_id) is None:
-                # Re-check canonical membership in case the live worker committed a
-                # combined reply right between the two reads.
-                answer, processing_failed = self.store.resolved_http_reply(
-                    active, accepted.turn_id, generation
-                )
+            try:
+                if self.store.transcript_generation() != generation:
+                    raise StaleTranscriptGenerationError("Transcript changed during admission")
+                answer, processing_failed = self.store.resolved_http_reply(active, accepted.turn_id, generation)
                 if answer is not None:
                     break
-                raise AnswerMembershipConflict("The HTTP question is no longer eligible")
-            now_mono = loop.time()
-            remaining = deadline - now_mono
-            if remaining <= 0:
-                answer, processing_failed = self.store.resolved_http_reply(
-                    active, accepted.turn_id, generation
+                if self.store.owed_reconnect_reply(active, turn_id=accepted.turn_id) is None:
+                    # Re-check canonical membership in case the live worker committed a
+                    # combined reply right between the two reads.
+                    answer, processing_failed = self.store.resolved_http_reply(
+                        active, accepted.turn_id, generation
+                    )
+                    if answer is not None:
+                        break
+                    raise AnswerMembershipConflict("The HTTP question is no longer eligible")
+                now_mono = loop.time()
+                remaining = deadline - now_mono
+                if remaining <= 0:
+                    answer, processing_failed = self.store.resolved_http_reply(
+                        active, accepted.turn_id, generation
+                    )
+                    if answer is not None:
+                        break
+                    raise AnswerMembershipConflict("The HTTP question already has an active attempt")
+                if typed_pseq is None:
+                    typed_pseq = self.store.turn_presentation_seq(active, accepted.turn_id)
+                allow_pending_voice = now_mono >= voice_hold_deadline
+                voice_still_transcribing = bool(
+                    allow_pending_voice
+                    and typed_pseq is not None
+                    and self.store.has_earlier_pending_voice_intakes(active, typed_pseq)
                 )
-                if answer is not None:
-                    break
-                raise AnswerMembershipConflict("The HTTP question already has an active attempt")
-            allow_pending_voice = now_mono >= voice_hold_deadline
-            voice_still_transcribing = bool(
-                allow_pending_voice
-                and typed_pseq is not None
-                and self.store.has_earlier_pending_voice_intakes(active, typed_pseq)
-            )
-            attempt = uuid.uuid4().hex
-            provider_budget = min(remaining, FOREGROUND_REPLY_DEADLINE_S)
-            if self.store.admit_reconnect_answer(
-                active, accepted.turn_id, attempt,
-                hold_seconds=min(remaining, provider_budget + voice_commit_wait_s(CONNECT_TIMEOUT_S)),
-                refund_window_seconds=warm_timeout_s(), expected_generation=generation,
-                oldest_first=True, allow_earlier_pending_voice=allow_pending_voice,
-            ):
+                attempt = uuid.uuid4().hex
+                provider_budget = min(remaining, FOREGROUND_REPLY_DEADLINE_S)
+                admitted = self.store.admit_reconnect_answer(
+                    active, accepted.turn_id, attempt,
+                    hold_seconds=min(remaining, provider_budget + voice_commit_wait_s(CONNECT_TIMEOUT_S)),
+                    refund_window_seconds=warm_timeout_s(), expected_generation=generation,
+                    oldest_first=True, allow_earlier_pending_voice=allow_pending_voice,
+                )
+            except (OSError, sqlite3.Error):
+                rem = deadline - loop.time()
+                if rem <= 0:
+                    raise
+                await asyncio.sleep(min(0.05, rem))
+                continue
+            if admitted:
                 try:
                     answer, safety_action = await self._answer(
                         active, accepted.turn_id, text, language, generation, attempt,

@@ -1095,6 +1095,7 @@ function addMessage(role, text, language, turn = null, persona = null) {
   div.className = `msg ${role}`;
   if (role === "user" && turn?.modality === "text") {
     div.dataset.typedTurn = "true";
+    div.dataset.echoReceived = "true";
   }
   const label = languageLabel(language);
   if (label) div.dataset.language = label;
@@ -1156,6 +1157,7 @@ function reconcileTypedEcho(text, language, turnId = null) {
   const [{ element, timer }] = pendingTypedEchoes.splice(index, 1);
   clearTimeout(timer);
   element.removeAttribute("data-awaiting-echo");
+  element.dataset.echoReceived = "true";
   if (turnId != null && !element.dataset.turnId) {
     element.dataset.turnId = String(turnId);
   }
@@ -7578,8 +7580,13 @@ async function connect(
             settleAcceptedAudioTurn(msg.turn_id, { keepFirstRender: durableVoiceNotices.has(msg.turn_id) });
           }
         }
+        const isTypedTranscript =
+          msg.role === "user" &&
+          msg.modality !== "voice" &&
+          !msg.has_audio &&
+          !msg.turn_id;
         if (!transcriptEventInSnapshot(msg) && !upgradePersistedMessage(msg.role, msg.text, msg)
-            && (msg.role !== "user" || !reconcileTypedEcho(msg.text, msg.language, msg.id ?? msg.row_id ?? null))) {
+            && (!isTypedTranscript || !reconcileTypedEcho(msg.text, msg.language, msg.id ?? msg.row_id ?? null))) {
           const before = chat.lastChild;
           addMessage(msg.role, msg.text, msg.language, msg);
           if (sentAt?.isConnected) {
@@ -8003,7 +8010,7 @@ function findWaitingAnchor(chat, turnKey, entry) {
     const byText = eligible.filter((el) => el.textContent === entry.text);
     if (byText.length === 1) return { anchor: byText[0], deferred: false };
   }
-  const echoed = eligible.filter((el) => !el.dataset.awaitingEcho);
+  const echoed = eligible.filter((el) => el.dataset.echoReceived === "true");
   if (echoed.length === 1) return { anchor: echoed[0], deferred: false };
   if (echoed.length > 1 && entry.turnId == null) return { anchor: echoed[0], deferred: false };
   if (eligible.length === 1) return { anchor: eligible[0], deferred: false };

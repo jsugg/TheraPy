@@ -270,7 +270,7 @@ class DialogueContext(LLMContext):
         through: int | None = None,
         through_order: OrderKey | None = None,
     ) -> tuple[DialogueRow, ...]:
-        """Install the eligible rows of this history, by its own membership."""
+        """Install the eligible rows of this history in O(M + N log N), preserving note placement."""
         merged: list[DialogueRow] = []
         unseen: list[DialogueRow] = []
         orders_updated = False
@@ -292,31 +292,76 @@ class DialogueContext(LLMContext):
                 continue
             seen_unseen_ids.add(row.id)
             unseen.append(row)
-        if len(unseen) >= 2:
-            messages = self.get_messages()
-            owned_ids = {id(msg) for msg in self._rows.values()}
-            all_tracked = all(
-                id(item) in owned_ids for item in messages if _is_dialogue(item)
-            )
-            if all_tracked:
-                for row in unseen:
-                    msg = cast(
-                        LLMContextMessage, {"role": row.role, "content": row.words}
-                    )
-                    messages.append(msg)
-                    self._rows[row.id] = msg
-                    if row.order_key is not None:
-                        self._orders[row.id] = row.order_key
-                    merged.append(row)
-                self.reorder_by_orders(force=True)
-                return tuple(merged)
-        for row in unseen:
-            if self.install_words(
-                row.id, row.role, row.words, order_key=row.order_key
-            ):
-                merged.append(row)
         if orders_updated:
             self.reorder_by_orders()
+        if not unseen:
+            return ()
+        if len(unseen) == 1:
+            row = unseen[0]
+            if self.install_words(row.id, row.role, row.words, order_key=row.order_key):
+                return (row,)
+            return ()
+        # Sort incoming unseen rows once (O(N log N)), then perform one linear
+        # merge pass over existing messages (O(M + N)) matching `install()`
+        # placement semantics for both leading/trailing notes and untracked
+        # dialogue rows.
+        unseen_prepared = [
+            (
+                row,
+                row.order_key
+                if row.order_key is not None
+                else _default_order(row.id, row.role),
+                cast(LLMContextMessage, {"role": row.role, "content": row.words}),
+            )
+            for row in unseen
+        ]
+        unseen_prepared.sort(key=lambda item: item[1])
+        messages = self.get_messages()
+        owned = {id(msg): stored for stored, msg in self._rows.items()}
+        anchored_note_ids = {id(note) for _r, note in self._notes}
+        rebuilt: list[LLMContextMessage] = []
+        pending_notes: list[LLMContextMessage] = []
+        seen_dialogue = False
+        u_idx = 0
+        u_total = len(unseen_prepared)
+        for item in messages:
+            stored = owned.get(id(item))
+            if stored is not None:
+                stored_order = self._order_for(stored)
+                while u_idx < u_total:
+                    u_row, u_order, u_msg = unseen_prepared[u_idx]
+                    is_later = (
+                        stored_order > u_order
+                        if (u_row.order_key is not None or stored in self._orders)
+                        else stored > u_row.id
+                    )
+                    if not is_later:
+                        break
+                    rebuilt.append(u_msg)
+                    u_idx += 1
+                rebuilt.extend(pending_notes)
+                pending_notes.clear()
+                rebuilt.append(item)
+                seen_dialogue = True
+            elif _is_dialogue(item):
+                rebuilt.extend(pending_notes)
+                pending_notes.clear()
+                rebuilt.append(item)
+                seen_dialogue = True
+            elif not seen_dialogue and id(item) not in anchored_note_ids:
+                rebuilt.append(item)
+            else:
+                pending_notes.append(item)
+        rebuilt.extend(pending_notes)
+        while u_idx < u_total:
+            rebuilt.append(unseen_prepared[u_idx][2])
+            u_idx += 1
+        for u_row, _u_order, u_msg in unseen_prepared:
+            self._rows[u_row.id] = u_msg
+            if u_row.order_key is not None:
+                self._orders[u_row.id] = u_row.order_key
+            merged.append(u_row)
+        super().set_messages(rebuilt)
         return tuple(merged)
 
     def install_words(
