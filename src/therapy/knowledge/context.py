@@ -26,6 +26,7 @@ from therapy.knowledge.embeddings import (
 from therapy.knowledge.insight import DeliveredInsight, InsightRecord, InsightService
 from therapy.knowledge.research import ResearchKB
 from therapy.knowledge.user_model import (
+    ClaimKind,
     GraphContext,
     GraphEdge,
     GraphNode,
@@ -206,12 +207,38 @@ class ContextAssembler:
                 raise RuntimeError("embedding backend returned wrong batch length")
             with self._connect() as connection:
                 with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    live_never_store = [
+                        str(row["value"])
+                        for row in connection.execute(
+                            "SELECT value FROM boundaries WHERE kind = 'never_store'"
+                        )
+                    ]
                     for (entity_id, content), vector in zip(
                         chunk, embedded, strict=True
                     ):
                         if vector.shape != (metadata.dimension,):
                             raise RuntimeError("embedding backend dimension mismatch")
                         normalized = vector.astype(np.float32, copy=False)
+                        if any(
+                            boundary_matches(pattern, content)
+                            for pattern in live_never_store
+                        ):
+                            continue
+                        if kind == "node":
+                            live = connection.execute(
+                                "SELECT statement FROM nodes WHERE id = ?",
+                                (int(entity_id),),
+                            ).fetchone()
+                            if live is None or str(live["statement"]) != content:
+                                continue
+                        elif kind == "episode":
+                            live = connection.execute(
+                                "SELECT summary FROM sessions WHERE id = ?",
+                                (entity_id,),
+                            ).fetchone()
+                            if live is None or str(live["summary"] or "") != content:
+                                continue
                         connection.execute(
                             """
                             INSERT INTO semantic_embeddings (
@@ -268,7 +295,11 @@ class ContextAssembler:
         )
 
     def assemble(
-        self, topic: str, session_id: str, *, require_stored_session: bool = False
+        self,
+        topic: str,
+        session_id: str,
+        *,
+        require_stored_session: bool = False,
     ) -> TurnContext:
         """Refresh semantic/episodic memory and adjacent insight for one turn."""
         import time as time_module
@@ -309,21 +340,39 @@ class ContextAssembler:
                     "resolution": None,
                     "research": "",
                 }
+            never_initiate = self.model.never_initiate_topics()
+            never_store = self.model.never_store_topics()
             with _context_stage("insight"):
                 resolution = self.insights.resolve_conversational(session_id, topic)
             with _context_stage("embed"):
                 query = self.embedder.embed_query(topic)
             with _context_stage("graph"):
-                graph = self._graph_context(topic, query)
+                graph = self._graph_context(
+                    topic,
+                    query,
+                    never_initiate=never_initiate,
+                    never_store=never_store,
+                )
             with _context_stage("episode"):
-                episodes = self._episodes(topic, query)
-            adjacent_claim_ids = {node["id"] for node in graph["walk_nodes"]}
+                episodes = self._episodes(
+                    topic,
+                    query,
+                    never_initiate=never_initiate,
+                    never_store=never_store,
+                )
+            adjacent_claim_ids: set[tuple[ClaimKind, int]] = set()
+            for node in graph["walk_nodes"]:
+                adjacent_claim_ids.add(("node", node["id"]))
+            for edge in graph["walk_edges"]:
+                adjacent_claim_ids.add(("edge", edge["id"]))
             with _context_stage("insight"):
                 insight = (
                     None
                     if resolution is not None
                     else self.insights.next_for_topic(
-                        topic, session_id, adjacent_claim_ids=adjacent_claim_ids,
+                        topic,
+                        session_id,
+                        adjacent_claim_ids=adjacent_claim_ids,
                         require_stored_session=require_stored_session,
                     )
                 )
@@ -335,6 +384,34 @@ class ContextAssembler:
                     )
             except Exception:
                 research = ""
+            # Final privacy fence against any never_store boundary added mid-recall.
+            latest_never_store = self.model.never_store_topics()
+            if latest_never_store != never_store:
+                def _not_blocked(text: str) -> bool:
+                    return not any(
+                        boundary_matches(pattern, text)
+                        for pattern in latest_never_store
+                    )
+
+                for key in ("identity", "preferences", "goals", "threads", "walk_nodes"):
+                    graph[key] = [n for n in graph[key] if _not_blocked(n["statement"])]
+                live_ids = {
+                    node["id"]
+                    for key in ("identity", "preferences", "goals", "threads", "walk_nodes")
+                    for node in graph[key]
+                }
+                graph["walk_edges"] = [
+                    e
+                    for e in graph["walk_edges"]
+                    if e["src"] in live_ids
+                    and e["dst"] in live_ids
+                    and _not_blocked(e["statement"])
+                ]
+                episodes = [ep for ep in episodes if _not_blocked(ep["summary"])]
+                if insight is not None and not _not_blocked(insight["reflection"]):
+                    insight = None
+                if research and not _not_blocked(research):
+                    research = ""
             graph_item_ids = {
                 node["id"]
                 for key in ("identity", "preferences", "goals", "threads", "walk_nodes")
@@ -367,18 +444,32 @@ class ContextAssembler:
             )
 
     def _allows_node(
-        self, node: GraphNode, topic: str, semantic_similarity: float
+        self,
+        node: GraphNode,
+        topic: str,
+        semantic_similarity: float,
+        *,
+        raised: Sequence[str] | None = None,
+        unraised: Sequence[str] | None = None,
+        never_store: Sequence[str] | None = None,
     ) -> bool:
         statement = node["statement"]
-        private_patterns = self.model.never_initiate_topics()
-        raised = [
-            pattern for pattern in private_patterns if boundary_matches(pattern, topic)
-        ]
-        unraised = [
-            pattern
-            for pattern in private_patterns
-            if not boundary_matches(pattern, topic)
-        ]
+        if never_store is not None and any(
+            boundary_matches(pattern, statement) for pattern in never_store
+        ):
+            return False
+        if raised is None or unraised is None:
+            private_patterns = self.model.never_initiate_topics()
+            raised = [
+                pattern
+                for pattern in private_patterns
+                if boundary_matches(pattern, topic)
+            ]
+            unraised = [
+                pattern
+                for pattern in private_patterns
+                if not boundary_matches(pattern, topic)
+            ]
         if any(boundary_matches(pattern, statement) for pattern in unraised):
             return False
         if not node["never_initiate"]:
@@ -408,7 +499,33 @@ class ContextAssembler:
             int(node["id"]),
         )
 
-    def _graph_context(self, topic: str, query: np.ndarray) -> GraphContext:
+    def _graph_context(
+        self,
+        topic: str,
+        query: np.ndarray,
+        *,
+        never_initiate: Sequence[str] | None = None,
+        never_store: Sequence[str] | None = None,
+    ) -> GraphContext:
+        private_patterns = (
+            list(self.model.never_initiate_topics())
+            if never_initiate is None
+            else list(never_initiate)
+        )
+        blocked_patterns = (
+            list(self.model.never_store_topics())
+            if never_store is None
+            else list(never_store)
+        )
+        raised = [
+            pattern for pattern in private_patterns if boundary_matches(pattern, topic)
+        ]
+        unraised = [
+            pattern
+            for pattern in private_patterns
+            if not boundary_matches(pattern, topic)
+        ]
+
         all_nodes = self.model.nodes(include_evidence=False)
         candidates = [
             node
@@ -419,6 +536,7 @@ class ContextAssembler:
         vectors = self._vectors(
             "node", [(str(node["id"]), node["statement"]) for node in candidates]
         )
+        candidates = [node for node in candidates if str(node["id"]) in vectors]
         raw_scores: dict[int, float] = {
             node["id"]: cosine_similarity(query, vectors[str(node["id"])])
             for node in candidates
@@ -438,7 +556,14 @@ class ContextAssembler:
         allowed_ids = {
             node["id"]
             for _, raw_similarity, node in scored
-            if self._allows_node(node, topic, raw_similarity)
+            if self._allows_node(
+                node,
+                topic,
+                raw_similarity,
+                raised=raised,
+                unraised=unraised,
+                never_store=blocked_patterns,
+            )
         }
         self._record_filtered("graph", "boundary", len(candidates) - len(allowed_ids))
         candidates = [node for node in candidates if node["id"] in allowed_ids]
@@ -455,65 +580,127 @@ class ContextAssembler:
             matching.sort(key=self._standing_rank, reverse=True)
             return matching[:4]
 
-        identity = standing_for("identity_fact")
-        preferences = standing_for("preference")
-        goals = standing_for("goal")
-        threads = standing_for("thread")
+        raw_buckets: dict[str, list[GraphNode]] = {
+            "identity_fact": standing_for("identity_fact"),
+            "preference": standing_for("preference"),
+            "goal": standing_for("goal"),
+            "thread": standing_for("thread"),
+        }
+        all_standing_ids = {
+            node["id"] for bucket in raw_buckets.values() for node in bucket
+        }
+        semantic_pool = [
+            node
+            for _, raw_score, node in scored
+            if node["id"] in allowed_ids
+            and node["id"] not in all_standing_ids
+            and raw_score >= self.budget.node_threshold
+        ]
+        # Strictly enforce max_nodes across standing + semantic while reserving
+        # room for topic-relevant semantic hits so standing memory never starves them.
+        semantic_reserve = (
+            min(len(semantic_pool), max(1, self.budget.max_nodes // 2))
+            if semantic_pool
+            else 0
+        )
+        standing_budget = max(0, self.budget.max_nodes - semantic_reserve)
+        kept_buckets: dict[str, list[GraphNode]] = {
+            key: [] for key in raw_buckets
+        }
+        taken_standing = 0
+        # Round-robin across the 4 standing types so no single category crowds out the rest.
+        for slot_idx in range(4):
+            for key in ("identity_fact", "preference", "goal", "thread"):
+                if taken_standing >= standing_budget:
+                    break
+                bucket = raw_buckets[key]
+                if slot_idx < len(bucket):
+                    kept_buckets[key].append(bucket[slot_idx])
+                    taken_standing += 1
+        identity = kept_buckets["identity_fact"]
+        preferences = kept_buckets["preference"]
+        goals = kept_buckets["goal"]
+        threads = kept_buckets["thread"]
         standing_ids = {
             node["id"] for node in (*identity, *preferences, *goals, *threads)
         }
-        # Reserve explicit room for topic-relevant semantic walk_nodes so growing
-        # standing memory never starves live semantic recall under max_nodes.
-        semantic_budget = max(1, self.budget.max_nodes // 2)
+        remaining_for_semantic = max(0, self.budget.max_nodes - len(standing_ids))
         semantic = [
             node
             for _, raw_score, node in scored
             if node["id"] in allowed_ids
             and node["id"] not in standing_ids
             and raw_score >= self.budget.node_threshold
-        ][:semantic_budget]
+        ][:remaining_for_semantic]
         selected_semantic: list[GraphNode] = list(semantic)
         selected_ids: set[int] = set(standing_ids) | {
             node["id"] for node in selected_semantic
         }
-        edges = [
-            edge
-            for edge in self.model.edges(status="confirmed", include_evidence=False)
-            if edge["src"] in selected_ids or edge["dst"] in selected_ids
-        ]
-        confirmed_by_id = {
-            node["id"]: node for node in candidates if node["status"] == "confirmed"
-        }
+
+        def edge_allowed(edge: GraphEdge) -> bool:
+            stmt = edge["statement"]
+            if any(boundary_matches(pattern, stmt) for pattern in blocked_patterns):
+                return False
+            if any(boundary_matches(pattern, stmt) for pattern in unraised):
+                return False
+            return edge["src"] in allowed_ids and edge["dst"] in allowed_ids
+
         selected_edges: list[GraphEdge] = []
-        for edge in edges:
-            for endpoint in (edge["src"], edge["dst"]):
-                if endpoint in selected_ids:
-                    continue
-                neighbor = confirmed_by_id.get(endpoint)
-                if neighbor is not None and len(selected_semantic) < self.budget.max_nodes:
-                    selected_semantic.append(neighbor)
-                    selected_ids.add(endpoint)
-            if edge["src"] in selected_ids and edge["dst"] in selected_ids:
-                selected_edges.append(edge)
-            if len(selected_edges) >= self.budget.max_edges:
-                break
+        if self.budget.max_edges > 0:
+            edges = [
+                edge
+                for edge in self.model.edges(status="confirmed", include_evidence=False)
+                if (edge["src"] in selected_ids or edge["dst"] in selected_ids)
+                and edge_allowed(edge)
+            ]
+            confirmed_by_id = {
+                node["id"]: node for node in candidates if node["status"] == "confirmed"
+            }
+            for edge in edges:
+                for endpoint in (edge["src"], edge["dst"]):
+                    if endpoint in selected_ids:
+                        continue
+                    neighbor = confirmed_by_id.get(endpoint)
+                    if neighbor is not None and len(selected_ids) < self.budget.max_nodes:
+                        selected_semantic.append(neighbor)
+                        selected_ids.add(endpoint)
+                if edge["src"] in selected_ids and edge["dst"] in selected_ids:
+                    selected_edges.append(edge)
+                if len(selected_edges) >= self.budget.max_edges:
+                    break
         self._record_filtered("graph", "selection", len(allowed_ids - selected_ids))
         return {
             "identity": identity,
             "preferences": preferences,
             "goals": goals,
             "threads": threads,
-            "never_initiate": self.model.never_initiate_topics(),
+            "never_initiate": private_patterns,
             "walk_nodes": selected_semantic,
             "walk_edges": selected_edges,
         }
 
-    def _episodes(self, topic: str, query: np.ndarray) -> list[EpisodicContext]:
+    def _episodes(
+        self,
+        topic: str,
+        query: np.ndarray,
+        *,
+        never_initiate: Sequence[str] | None = None,
+        never_store: Sequence[str] | None = None,
+    ) -> list[EpisodicContext]:
         all_rows = self.store.episodic_summaries()
-        boundary_patterns = list(self.model.never_store_topics())
+        boundary_patterns = (
+            list(self.model.never_store_topics())
+            if never_store is None
+            else list(never_store)
+        )
+        private_topics = (
+            self.model.never_initiate_topics()
+            if never_initiate is None
+            else list(never_initiate)
+        )
         boundary_patterns.extend(
             value
-            for value in self.model.never_initiate_topics()
+            for value in private_topics
             if not boundary_matches(value, topic)
         )
         rows = [
@@ -528,6 +715,7 @@ class ContextAssembler:
         vectors = self._vectors(
             "episode", [(str(row["id"]), str(row["summary"])) for row in rows]
         )
+        rows = [row for row in rows if str(row["id"]) in vectors]
         scored: list[tuple[float, RowDict]] = []
         now = datetime.now(UTC)
         for row in rows:
@@ -657,16 +845,23 @@ class ContextAssembler:
         if never_initiate_guard:
             protected_blocks.append(("graph", never_initiate_guard))
 
-        walk_only_graph: GraphContext = {
-            "identity": [],
-            "preferences": [],
-            "goals": [],
-            "threads": [],
-            "never_initiate": [],
-            "walk_nodes": graph["walk_nodes"],
-            "walk_edges": graph["walk_edges"],
-        }
-        walk_block = render_context(walk_only_graph) or ""
+        all_nodes_by_id: dict[int, GraphNode] = {}
+        for key in ("identity", "preferences", "goals", "threads", "walk_nodes"):
+            for node in graph[key]:
+                all_nodes_by_id[node["id"]] = node
+        walk_lines = [
+            f"- ({node['status']}) {node['statement']}" for node in graph["walk_nodes"]
+        ]
+        for edge in graph["walk_edges"]:
+            src = all_nodes_by_id.get(edge["src"])
+            dst = all_nodes_by_id.get(edge["dst"])
+            if src is not None and dst is not None:
+                walk_lines.append(
+                    f"- {src['statement']} - {edge['statement']} -> {dst['statement']}"
+                )
+        walk_block = (
+            "Relevant now:\n" + "\n".join(walk_lines) if walk_lines else ""
+        )
         standing_only_graph: GraphContext = {
             "identity": graph["identity"],
             "preferences": graph["preferences"],

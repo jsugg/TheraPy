@@ -31,6 +31,7 @@ from therapy.extensions import (
 from therapy.inference.client import warm_timeout_s
 from therapy.knowledge.context import ContextAssembler, TurnContext
 from therapy.knowledge.embeddings import recall_deadline, recall_priority
+from therapy.knowledge.insight import deferred_insight_delivery
 from therapy.knowledge.user_model import UserModel
 from therapy.lifecycle import wake_assistant_commit
 from therapy.memory import MemoryStore
@@ -203,6 +204,7 @@ class TextTurnService:
                         with (
                             recall_priority("live_recall"),
                             recall_deadline(recall_budget),
+                            deferred_insight_delivery(expected_generation=generation),
                         ):
                             context = await run_in_thread(
                                 WorkloadClass.REALTIME,
@@ -272,6 +274,25 @@ class TextTurnService:
                     reconnect_token=attempt, expected_generation=generation,
                 )
             if answer.inserted and answer.verdict == "won":
+                pending_resolution = context.get("resolution")
+                if pending_resolution is not None:
+                    res_state = pending_resolution["state"]
+                    if res_state in ("confirmed", "rejected", "snoozed"):
+                        self.context.insights.commit_resolution(
+                            pending_resolution["id"],
+                            res_state,
+                            session_id,
+                            expected_generation=generation,
+                        )
+                pending_insight = context.get("insight")
+                if pending_insight is not None:
+                    self.context.insights.commit_delivery(
+                        pending_insight["insight_id"],
+                        pending_insight["delivery_token"],
+                        session_id,
+                        require_stored_session=True,
+                        expected_generation=generation,
+                    )
                 wake_assistant_commit(AssistantTurnCommit(owner, generation, session_id, answer.turn_id, safety_action))
             return answer, safety_action and answer.verdict == "won"
         finally:

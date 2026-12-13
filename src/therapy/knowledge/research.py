@@ -418,12 +418,47 @@ class ResearchKB:
             len({block.page for block in extracted.blocks if block.page is not None}),
             {"format": extracted.format},
         )
+        def _matches_never_store(
+            connection: sqlite3.Connection, haystacks: list[str]
+        ) -> bool:
+            from therapy.knowledge.user_model import boundary_matches
+
+            never_store_rows = connection.execute(
+                "SELECT value FROM boundaries WHERE kind = 'never_store'"
+            ).fetchall()
+            if not never_store_rows:
+                return False
+            patterns = [str(row["value"]) for row in never_store_rows]
+            return any(
+                boundary_matches(pattern, text)
+                for pattern in patterns
+                for text in haystacks
+                if text
+            )
+
+        haystacks = [
+            title,
+            reference,
+            filename,
+            extracted.markdown,
+            *(block.text for block in extracted.blocks),
+        ]
+        with self._connect() as connection:
+            if _matches_never_store(connection, haystacks):
+                raise ValueError("Source matches an active never_store boundary")
         artifact = self._write_artifact(digest, filename, data)
         now = _utc_now()
+        blocked_by_boundary = False
         try:
             with _research_stage("db"):
                 with self._connect() as connection:
                     with connection:
+                        connection.execute("BEGIN IMMEDIATE")
+                        if _matches_never_store(connection, haystacks):
+                            blocked_by_boundary = True
+                            raise ValueError(
+                                "Source matches an active never_store boundary"
+                            )
                         if existing is None:
                             cursor = connection.execute(
                                 """
@@ -498,7 +533,10 @@ class ResearchKB:
             except (sqlite3.Error, ValueError):
                 referenced = True
             if not referenced and artifact.exists():
-                _record_divergence("file_without_db", "write")
+                if blocked_by_boundary:
+                    artifact.unlink(missing_ok=True)
+                else:
+                    _record_divergence("file_without_db", "write")
             raise
         if not artifact.exists():
             _record_divergence("db_without_file", "write")
@@ -638,6 +676,38 @@ class ResearchKB:
                 with _research_stage("index"):
                     with self._connect() as connection:
                         with connection:
+                            connection.execute("BEGIN IMMEDIATE")
+                            doc_row = connection.execute(
+                                """
+                                SELECT source_title, source_ref, filename, extracted_markdown
+                                FROM research_documents
+                                WHERE id = ? AND corpus_state = 'active'
+                                """,
+                                (doc_id,),
+                            ).fetchone()
+                            if doc_row is None:
+                                continue
+                            from therapy.knowledge.user_model import boundary_matches
+
+                            never_store_rows = connection.execute(
+                                "SELECT value FROM boundaries WHERE kind = 'never_store'"
+                            ).fetchall()
+                            if never_store_rows:
+                                patterns = [str(r["value"]) for r in never_store_rows]
+                                doc_texts = [
+                                    str(doc_row["source_title"] or ""),
+                                    str(doc_row["source_ref"] or ""),
+                                    str(doc_row["filename"] or ""),
+                                    str(doc_row["extracted_markdown"] or ""),
+                                    *(item[3] for item in items),
+                                ]
+                                if any(
+                                    boundary_matches(pattern, text)
+                                    for pattern in patterns
+                                    for text in doc_texts
+                                    if text
+                                ):
+                                    continue
                             connection.execute(
                                 "DELETE FROM research_index WHERE doc_id = ?",
                                 (doc_id,),

@@ -964,6 +964,29 @@ class UserModel:
     # Inbox and distillation runs
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _is_never_store_tx(
+        connection: sqlite3.Connection,
+        text: str,
+        quotes: Sequence[GraphQuote] = (),
+    ) -> bool:
+        """Check live `never_store` boundaries inside an active write transaction."""
+        patterns = [
+            str(row["value"])
+            for row in connection.execute(
+                "SELECT value FROM boundaries WHERE kind = 'never_store'"
+            )
+        ]
+        if not patterns:
+            return False
+        if any(boundary_matches(pattern, text) for pattern in patterns):
+            return True
+        return any(
+            boundary_matches(pattern, str(quote.get("text", "")))
+            for quote in quotes
+            for pattern in patterns
+        )
+
     def add_observation(
         self,
         text: str,
@@ -976,11 +999,12 @@ class UserModel:
         text = text.strip()
         if not text or len(text) > _MAX_QUOTE_CHARS:
             return None
-        if self.is_never_store(text):
-            _record_suppression("turn")
-            return None
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if self._is_never_store_tx(connection, text):
+                    _record_suppression("turn")
+                    return None
                 cursor = connection.execute(
                     """
                     INSERT INTO observation_inbox
@@ -1253,6 +1277,7 @@ class UserModel:
             return None
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 return self._upsert_node_tx(
                     connection,
                     node_type,
@@ -1280,6 +1305,9 @@ class UserModel:
         evidence_key: str | None,
         direct: bool,
     ) -> int | None:
+        if self._is_never_store_tx(connection, statement, quotes):
+            _record_suppression("node")
+            return None
         signature = self._node_signature(node_type, statement)
         if self._is_tombstoned(connection, "node", signature):
             return None
@@ -1474,6 +1502,7 @@ class UserModel:
             return None
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 return self._upsert_edge_tx(
                     connection,
                     src,
@@ -1503,6 +1532,9 @@ class UserModel:
         evidence_key: str | None,
         direct: bool,
     ) -> int | None:
+        if self._is_never_store_tx(connection, statement, quotes):
+            _record_suppression("edge")
+            return None
         signature = self._edge_signature(connection, src, dst, edge_type, statement)
         base_signature = self._edge_base_signature(connection, src, dst, edge_type)
         if self._is_tombstoned(connection, "edge", signature) or self._is_tombstoned(
@@ -3031,9 +3063,8 @@ class UserModel:
     # ------------------------------------------------------------------
 
     def _topic_explicitly_raises_boundary(self, topic: str) -> bool:
-        lowered = topic.casefold()
         return any(
-            value.casefold() in lowered for value in self.never_initiate_topics()
+            boundary_matches(value, topic) for value in self.never_initiate_topics()
         )
 
     def graph_walk(
@@ -3049,20 +3080,39 @@ class UserModel:
             raise ValueError("k must be between 1 and 50")
         self.revalidate_stale(now)
         topic_tokens = tokens(topic)
+        never_initiate = self.never_initiate_topics()
+        never_store = self.never_store_topics()
+        unraised_private = (
+            []
+            if allow_never_initiate is True
+            else [
+                pattern
+                for pattern in never_initiate
+                if allow_never_initiate is False or not boundary_matches(pattern, topic)
+            ]
+        )
         allow_private = (
-            self._topic_explicitly_raises_boundary(topic)
+            any(boundary_matches(pattern, topic) for pattern in never_initiate)
             if allow_never_initiate is None
             else allow_never_initiate
         )
+
+        def statement_allowed(statement: str, *, node_private: bool = False) -> bool:
+            if any(boundary_matches(pattern, statement) for pattern in never_store):
+                return False
+            if any(boundary_matches(pattern, statement) for pattern in unraised_private):
+                return False
+            if node_private and not allow_private:
+                return False
+            return True
+
         scored: list[tuple[float, GraphNode]] = []
-        for node in self.nodes():
-            if node["status"] in {"rejected", "superseded"}:
+        for node in self.nodes(include_evidence=False):
+            if node["status"] in {"rejected", "superseded", "needs_revalidation"}:
                 continue
-            boundary_match = any(
-                value.casefold() in node["statement"].casefold()
-                for value in self.never_initiate_topics()
-            )
-            if (node["never_initiate"] or boundary_match) and not allow_private:
+            if not statement_allowed(
+                node["statement"], node_private=bool(node["never_initiate"])
+            ):
                 continue
             overlap = len(topic_tokens & tokens(node["statement"]))
             if overlap == 0:
@@ -3074,16 +3124,23 @@ class UserModel:
         selected_ids = {node["id"] for node in selected}
         candidate_edges = [
             edge
-            for edge in self.edges(status="confirmed")
-            if edge["src"] in selected_ids or edge["dst"] in selected_ids
+            for edge in self.edges(status="confirmed", include_evidence=False)
+            if (edge["src"] in selected_ids or edge["dst"] in selected_ids)
+            and statement_allowed(edge["statement"])
         ]
-        by_id = {node["id"]: node for node in self.nodes(status="confirmed")}
+        by_id = {
+            node["id"]: node
+            for node in self.nodes(status="confirmed", include_evidence=False)
+            if statement_allowed(
+                node["statement"], node_private=bool(node["never_initiate"])
+            )
+        }
         for edge in candidate_edges:
             for endpoint in (edge["src"], edge["dst"]):
                 if len(selected) >= k or endpoint in selected_ids:
                     continue
                 node = by_id.get(endpoint)
-                if node is not None and (allow_private or not node["never_initiate"]):
+                if node is not None:
                     selected.append(node)
                     selected_ids.add(endpoint)
         edges = [
@@ -3094,7 +3151,7 @@ class UserModel:
         return {
             "nodes": selected,
             "edges": edges,
-            "never_initiate": self.never_initiate_topics(),
+            "never_initiate": never_initiate,
         }
 
     def assemble_context(
@@ -3102,38 +3159,38 @@ class UserModel:
     ) -> GraphContext:
         """Build bounded per-turn graph context with standing goals/threads."""
         allowed = {"confirmed", "proposed"}
-        allow_private = self._topic_explicitly_raises_boundary(topic)
-        private_patterns = [value.casefold() for value in self.never_initiate_topics()]
+        never_initiate = self.never_initiate_topics()
+        never_store = self.never_store_topics()
+        raised = [
+            pattern for pattern in never_initiate if boundary_matches(pattern, topic)
+        ]
+        unraised = [
+            pattern
+            for pattern in never_initiate
+            if not boundary_matches(pattern, topic)
+        ]
 
         def visible(node: GraphNode) -> bool:
-            return allow_private or (
-                not node["never_initiate"]
-                and not any(
-                    pattern in node["statement"].casefold()
-                    for pattern in private_patterns
+            stmt = node["statement"]
+            if any(boundary_matches(pattern, stmt) for pattern in never_store):
+                return False
+            if any(boundary_matches(pattern, stmt) for pattern in unraised):
+                return False
+            if node["never_initiate"]:
+                return any(boundary_matches(pattern, stmt) for pattern in raised) or bool(
+                    tokens(topic) & tokens(stmt)
                 )
-            )
+            return True
 
-        identity = [
+        all_standing = [
             node
-            for node in self.nodes(type_="identity_fact")
+            for node in self.nodes(include_evidence=False)
             if node["status"] in allowed and visible(node)
-        ][:4]
-        preferences = [
-            node
-            for node in self.nodes(type_="preference")
-            if node["status"] in allowed and visible(node)
-        ][:4]
-        goals = [
-            node
-            for node in self.nodes(type_="goal")
-            if node["status"] in allowed and visible(node)
-        ][:4]
-        threads = [
-            node
-            for node in self.nodes(type_="thread")
-            if node["status"] in allowed and visible(node)
-        ][:4]
+        ]
+        identity = [n for n in all_standing if n["type"] == "identity_fact"][:4]
+        preferences = [n for n in all_standing if n["type"] == "preference"][:4]
+        goals = [n for n in all_standing if n["type"] == "goal"][:4]
+        threads = [n for n in all_standing if n["type"] == "thread"][:4]
         walk = (
             self.graph_walk(topic, k=k, now=now)
             if topic.strip()
@@ -3142,7 +3199,7 @@ class UserModel:
                 {
                     "nodes": [],
                     "edges": [],
-                    "never_initiate": self.never_initiate_topics(),
+                    "never_initiate": never_initiate,
                 },
             )
         )

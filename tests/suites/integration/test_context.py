@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -643,3 +646,137 @@ def test_long_turn_over_2000_chars_and_research_errors_do_not_break_context_asse
     assert degraded["research"] == ""
     assert degraded["note"] is not None
     assert "Keep a planning checklist." in degraded["note"]
+
+
+def test_mid_embed_purge_cannot_reinsert_episode_vector_or_leak_summary(
+    tmp_path: Path,
+) -> None:
+    """Finding #5: a never_store added while embedding cannot reinsert vector or return summary."""
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    sid = store.create_session()
+    store.add_turn(sid, "user", "text", "en", "We discussed salary.")
+    store.end_session(sid, "The user worried about salary negotiations.")
+
+    base = SemanticTestEmbedder()
+    triggered = False
+
+    class _PurgeOnEmbed(SemanticTestEmbedder):
+        def embed_documents(self, texts: list[str]) -> list[np.ndarray]:
+            nonlocal triggered
+            result = base.embed_documents(texts)
+            if not triggered and any("salary" in t.lower() for t in texts):
+                triggered = True
+                model.add_boundary("never_store", "salary")
+            return result
+
+    assembler = ContextAssembler(model, store, embedder=_PurgeOnEmbed())
+    assembled = assembler.assemble("negotiations", "live-session")
+    assert triggered
+    assert assembled["episodes"] == []
+    assert "salary" not in (assembled["note"] or "").lower()
+    with sqlite3.connect(tmp_path / "therapy-v2.db") as db:
+        rows = db.execute(
+            "SELECT entity_id FROM semantic_embeddings WHERE entity_kind = 'episode'"
+        ).fetchall()
+    assert rows == []
+
+
+def test_unraised_boundary_blocks_edges_and_empty_topic_opening_context(
+    tmp_path: Path,
+) -> None:
+    """Finding #10: folded whole-word boundaries filter edge statements and empty-topic opening."""
+    assembler, model, _store = _assembler(tmp_path)
+    model.add_boundary("never_initiate", "salary")
+    model.add_boundary("never_initiate", "irmao")
+    work = model.add_user_statement("thread", "Work schedule at the office.")
+    stress = model.add_user_statement("pattern", "Morning tension before meetings.")
+    assert work is not None
+    assert stress is not None
+    edge = model.add_user_edge(
+        work, stress, "triggers", statement="Salary discussions trigger stress."
+    )
+    assert edge is not None
+    brother = model.add_user_statement("identity_fact", "Meu irmão mora no Porto.")
+    assert brother is not None
+
+    lunch_ctx = assembler.assemble("work morning meetings", "lunch-session")
+    assert lunch_ctx["graph"]["walk_edges"] == []
+    assert "salary" not in (lunch_ctx["note"] or "").lower()
+
+    opening = assembler.assemble("", "opening-session")
+    assert all("irmão" not in n["statement"] for n in opening["graph"]["identity"])
+    assert "irmão" not in (opening["note"] or "").lower()
+
+
+def test_standing_edges_survive_budget_clipping_and_bounds_are_enforced(
+    tmp_path: Path,
+) -> None:
+    """Findings #14 & #15: standing edge survives clipping, bounds hold, boundary reads are O(1)."""
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    src = model.add_user_statement("identity_fact", "Lives in Lisbon.")
+    dst = model.add_user_statement("preference", "Prefers quiet mornings.")
+    assert src is not None
+    assert dst is not None
+    rel = model.add_user_edge(
+        src, dst, "supports", statement="Quiet Lisbon mornings restore energy."
+    )
+    assert rel is not None
+    for idx in range(6):
+        model.add_user_statement(
+            "goal",
+            f"Long standing goal number {idx} with extra descriptive detail " + ("word " * 35),
+        )
+
+    clipped_assembler = ContextAssembler(
+        model,
+        store,
+        embedder=SemanticTestEmbedder(),
+        budget=ContextBudget(max_tokens=250, max_nodes=8, max_edges=4, node_threshold=0.0),
+    )
+    clipped = clipped_assembler.assemble("quiet mornings in Lisbon", "clip-session")
+    assert clipped["graph"]["walk_edges"]
+    assert clipped["note"] is not None
+    assert "Quiet Lisbon mornings restore energy." in clipped["note"]
+
+    tight_assembler = ContextAssembler(
+        model,
+        store,
+        embedder=SemanticTestEmbedder(),
+        budget=ContextBudget(max_nodes=1, max_edges=0, node_threshold=0.0),
+    )
+    tight = tight_assembler.assemble("Lisbon mornings", "tight-session")
+    total_selected = sum(
+        len(tight["graph"][k])
+        for k in ("identity", "preferences", "goals", "threads", "walk_nodes")
+    )
+    assert total_selected <= 1
+    assert tight["graph"]["walk_edges"] == []
+
+    # Finding #15: O(1) boundary queries even with 50 confirmed nodes.
+    d50 = tmp_path / "fifty"
+    d50.mkdir()
+    store50 = MemoryStore(d50)
+    model50 = UserModel(d50)
+    for i in range(50):
+        model50.add_user_statement("pattern", f"Daily habit number {i} around focus.")
+    assembler50 = ContextAssembler(model50, store50, embedder=SemanticTestEmbedder())
+    boundary_queries = 0
+    original_connect = model50._connect  # pyright: ignore[reportPrivateUsage]
+
+    @contextmanager
+    def traced_connect() -> Generator[sqlite3.Connection, None, None]:
+        nonlocal boundary_queries
+        with original_connect() as conn:
+            def _trace(sql: str) -> None:
+                nonlocal boundary_queries
+                if "from boundaries" in sql.lower():
+                    boundary_queries += 1
+
+            conn.set_trace_callback(_trace)
+            yield conn
+
+    model50._connect = traced_connect  # type: ignore[method-assign]
+    assembler50.assemble("focus habits", "perf-session")
+    assert boundary_queries <= 6, f"Expected O(1) boundary queries, saw {boundary_queries}"

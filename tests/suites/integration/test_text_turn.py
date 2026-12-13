@@ -596,3 +596,191 @@ def test_http_text_turn_degrades_softly_when_recall_fails_or_times_out(
         service.turn("Hello after recall timeout.", "en", session_id=first.session_id)
     )
     assert second.reply == "Answered without memory: Hello after recall timeout."
+
+
+def test_http_recall_stays_read_only_across_timeout_cancel_and_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding #3: timed-out, cancelled, or stale-generation HTTP recall never delivers or confirms."""
+    import asyncio
+    import threading
+
+    from tests.suites.integration.test_context import SemanticTestEmbedder
+    from therapy.data import DataSovereignty
+    from therapy.dialogue import text_turn as text_turn_mod
+    from therapy.dialogue.text_turn import TextTurnService
+    from therapy.knowledge.context import ContextAssembler, TurnContext
+    from therapy.knowledge.insight import InsightService
+    from therapy.knowledge.user_model import UserModel
+    from therapy.memory import MemoryStore
+    from therapy.memory.store import StaleTranscriptGenerationError
+
+    # 1. Timeout: delayed worker must not mark insight delivered, so next "Yes" cannot confirm it.
+    d1 = tmp_path / "timeout"
+    d1.mkdir()
+    store = MemoryStore(d1)
+    model = UserModel(d1)
+    session = store.create_session()
+    claim: int | None = None
+    for sid in ("s1", "s1", "s2"):
+        claim = model.upsert_node("pattern", "Skips lunch", session_id=sid)
+    assert claim is not None
+    assert model.propose(claim)
+    insights = InsightService(model)
+    insights.sync_proposals()
+    assembler = ContextAssembler(
+        model, store, embedder=SemanticTestEmbedder(), insight_service=insights
+    )
+    real_assemble = assembler.assemble
+    release = threading.Event()
+    finished = threading.Event()
+
+    def slow_assemble(*args: object, **kwargs: object) -> object:
+        try:
+            assert release.wait(5.0)
+            return real_assemble(*args, **kwargs)  # type: ignore[arg-type]
+        finally:
+            finished.set()
+
+    class _ReflectionResponder:
+        async def respond(
+            self, text: str, context: TurnContext, **_kwargs: object
+        ) -> str:
+            del text
+            ins = context.get("insight")
+            if ins is not None:
+                return ins["reflection"]
+            return "No reflection"
+
+    monkeypatch.setattr(text_turn_mod, "_TEXT_RECALL_DEADLINE_S", 0.08)
+    monkeypatch.setattr(assembler, "assemble", slow_assemble)
+    service = TextTurnService(
+        store=store, model=model, context=assembler, responder=_ReflectionResponder()
+    )
+
+    async def run_timeout_case() -> None:
+        try:
+            res = await service.turn("lunch", "en", session_id=session)
+            assert res.reply == "No reflection"
+        finally:
+            release.set()
+        assert await asyncio.to_thread(finished.wait, 5.0)
+        assert insights.list()[0]["state"] == "queued"
+        monkeypatch.setattr(assembler, "assemble", real_assemble)
+        await service.turn("Yes", "en", session_id=session)
+
+    asyncio.run(run_timeout_case())
+    node = model.get_node(claim)
+    assert node is not None
+    assert node["status"] == "proposed"
+
+    # 2. Cancellation during responder leaves zero assistant turns and zero delivered rows.
+    d2 = tmp_path / "cancel"
+    d2.mkdir()
+    store2 = MemoryStore(d2)
+    model2 = UserModel(d2)
+    session2 = store2.create_session()
+    claim2: int | None = None
+    for sid in ("s1", "s1", "s2"):
+        claim2 = model2.upsert_node("pattern", "Skips lunch", session_id=sid)
+    assert claim2 is not None
+    assert model2.propose(claim2)
+    insights2 = InsightService(model2)
+    insights2.sync_proposals()
+    assembler2 = ContextAssembler(
+        model2, store2, embedder=SemanticTestEmbedder(), insight_service=insights2
+    )
+    entered_responder = asyncio.Event()
+
+    class _CancellingResponder:
+        async def respond(
+            self, text: str, context: TurnContext, **_kwargs: object
+        ) -> str:
+            del text
+            assert context.get("insight") is not None
+            entered_responder.set()
+            await asyncio.sleep(5.0)
+            return "Never sent"
+
+    service2 = TextTurnService(
+        store=store2, model=model2, context=assembler2, responder=_CancellingResponder()
+    )
+
+    async def run_cancel_case() -> None:
+        task = asyncio.create_task(service2.turn("lunch", "en", session_id=session2))
+        await entered_responder.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run_cancel_case())
+    assistant_turns = [
+        t for t in store2.session_transcript(session2) if t["role"] == "assistant"
+    ]
+    assert assistant_turns == []
+    assert insights2.list()[0]["state"] == "queued"
+
+    # 3. Archive restore replacing the generation with the same session_id prevents
+    # stale delivery AND stale conversational resolution in the replacement generation.
+    d3 = tmp_path / "restore"
+    d3.mkdir()
+    data3 = DataSovereignty(d3)
+    session3 = data3.store.create_session()
+    claim3: int | None = None
+    for sid in ("s1", "s1", "s2"):
+        claim3 = data3.model.upsert_node("pattern", "Skips lunch", session_id=sid)
+    assert claim3 is not None
+    assert data3.model.propose(claim3)
+    insights3 = InsightService(data3.model)
+    insights3.sync_proposals()
+    snapshot3 = data3.export_snapshot()
+
+    assembler3 = ContextAssembler(
+        data3.model, data3.store, embedder=SemanticTestEmbedder(), insight_service=insights3
+    )
+
+    class _RestoreMidTurnResponder:
+        async def respond(
+            self, text: str, context: TurnContext, **_kwargs: object
+        ) -> str:
+            del text
+            assert context.get("insight") is not None
+            data3.restore_snapshot(snapshot3)
+            return "Stale reflection"
+
+    service3 = TextTurnService(
+        store=data3.store,
+        model=data3.model,
+        context=assembler3,
+        responder=_RestoreMidTurnResponder(),
+    )
+    with pytest.raises(StaleTranscriptGenerationError):
+        asyncio.run(service3.turn("lunch", "en", session_id=session3))
+    assert insights3.list()[0]["state"] == "queued"
+
+    # Also prove stale "Yes" cannot confirm a delivered insight in a replacement generation.
+    delivered = insights3.next_for_topic("lunch", session3)
+    assert delivered is not None
+    snapshot_with_delivered = data3.export_snapshot()
+
+    class _RestoreOnConfirmResponder:
+        async def respond(
+            self, text: str, context: TurnContext, **_kwargs: object
+        ) -> str:
+            del text
+            assert context.get("resolution") is not None
+            data3.restore_snapshot(snapshot_with_delivered)
+            return "Confirmed stale"
+
+    service3_confirm = TextTurnService(
+        store=data3.store,
+        model=data3.model,
+        context=assembler3,
+        responder=_RestoreOnConfirmResponder(),
+    )
+    with pytest.raises(StaleTranscriptGenerationError):
+        asyncio.run(service3_confirm.turn("Yes", "en", session_id=session3))
+    reopened_node = data3.model.get_node(claim3)
+    assert reopened_node is not None
+    assert reopened_node["status"] == "proposed"
+    assert insights3.list()[0]["state"] == "delivered"

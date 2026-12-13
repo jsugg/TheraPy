@@ -64,7 +64,7 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
         topic: str,
         session_id: str,
         *,
-        adjacent_claim_ids: set[int] | None = None,
+        adjacent_claim_ids: object = None,
         require_stored_session: bool = False,
     ) -> DeliveredInsight | None:
         target.append(session_id)
@@ -73,18 +73,45 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
             result = original_deliver(
                 topic,
                 session_id,
-                adjacent_claim_ids=adjacent_claim_ids,
+                adjacent_claim_ids=adjacent_claim_ids,  # type: ignore[arg-type]
                 require_stored_session=True,
             )
         else:
             result = original_deliver(
-                topic, session_id, adjacent_claim_ids=adjacent_claim_ids
+                topic, session_id, adjacent_claim_ids=adjacent_claim_ids  # type: ignore[arg-type]
             )
         reflections.append(result)
-        if first_commit == "bind":
+        if caller != "http" and first_commit == "bind":
             selected.set()
             assert deleted.wait(3.0)
         return result
+
+    original_commit_delivery = service.commit_delivery
+
+    def commit_http_delivery(
+        insight_id: str,
+        delivery_token: str,
+        session_id: str,
+        *,
+        require_stored_session: bool = False,
+        expected_generation: str | None = None,
+    ) -> bool:
+        if first_commit == "delete":
+            selected.set()
+            assert deleting.wait(3.0)
+        committed = original_commit_delivery(
+            insight_id,
+            delivery_token,
+            session_id,
+            require_stored_session=require_stored_session,
+            expected_generation=expected_generation,
+        )
+        if not committed:
+            reflections[-1] = None
+        if first_commit == "bind":
+            selected.set()
+            assert deleted.wait(3.0)
+        return committed
 
     def assemble(
         self: ContextAssembler,
@@ -103,10 +130,15 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
         else:
             result = original_assemble(self, topic, session_id)
         assert result["insight"] == reflections[-1]
-        raise _RecallFinished()
+        if caller != "http":
+            raise _RecallFinished()
+        return result
 
     monkeypatch.setattr(service, "_connect", connection)
-    monkeypatch.setattr(service, "_eligible_queue", queue)
+    if caller == "http":
+        monkeypatch.setattr(service, "commit_delivery", commit_http_delivery)
+    else:
+        monkeypatch.setattr(service, "_eligible_queue", queue)
     monkeypatch.setattr(service, "next_for_topic", deliver)
     monkeypatch.setattr(ContextAssembler, "assemble", assemble)
 
@@ -127,26 +159,18 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
             assert store.delete_session(target[0])
         deleted.set()
 
-    with ThreadPoolExecutor(max_workers=1) as other:
-        erasing = other.submit(erase)
-        if caller == "http":
-            context = ContextAssembler(model, store, embedder=AcceptanceEmbedding())
-            text = TextTurnService(store=store, model=model, context=context)
-            with pytest.raises(_RecallFinished):
-                asyncio.run(text.turn("lunch", "en"))
-        else:
-            from tests.suites.integration.test_voice_turn_pipeline import (
-                _RecordingTransport,  # pyright: ignore[reportPrivateUsage]
-                _run_bot_with_delivery,  # pyright: ignore[reportPrivateUsage]
-            )
-            from therapy.integrations.pipecat import pipeline
+    if caller != "http":
+        from tests.suites.integration.test_voice_turn_pipeline import (
+            _AppMessageHandler,  # pyright: ignore[reportPrivateUsage]
+            _RecordingTransport,  # pyright: ignore[reportPrivateUsage]
+            _run_bot_with_delivery,  # pyright: ignore[reportPrivateUsage]
+        )
+        from therapy.integrations.pipecat import pipeline
 
+        with ThreadPoolExecutor(max_workers=1) as other:
+            erasing = other.submit(erase)
             monkeypatch.setenv("THERAPY_TEST_MODE", "1")
             monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
-
-            from tests.suites.integration.test_voice_turn_pipeline import (
-                _AppMessageHandler,  # pyright: ignore[reportPrivateUsage]
-            )
 
             async def send(handler: _AppMessageHandler, transport: object) -> None:
                 await handler(
@@ -155,7 +179,24 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
 
             with finalizing_runner(5.0) as runner, suppress(_RecallFinished):
                 _run_bot_with_delivery(monkeypatch, send, runner=runner)
-        erasing.result(timeout=4.0)
+            erasing.result(timeout=4.0)
+    else:
+        with ThreadPoolExecutor(max_workers=1) as other:
+            erasing = other.submit(erase)
+
+            class _StubResponder:
+                async def respond(
+                    self, text: str, context: TurnContext, **_kwargs: object
+                ) -> str:
+                    del text, context
+                    return "Acknowledged."
+
+            context = ContextAssembler(model, store, embedder=AcceptanceEmbedding())
+            text = TextTurnService(
+                store=store, model=model, context=context, responder=_StubResponder()
+            )
+            asyncio.run(text.turn("lunch", "en"))
+            erasing.result(timeout=4.0)
 
     assert not store.has_session(target[0])
     [row] = service.list()
