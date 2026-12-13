@@ -30,6 +30,7 @@ from therapy.knowledge.user_model import (
     GraphEdge,
     GraphNode,
     UserModel,
+    boundary_matches,
     render_context,
     tokens,
 )
@@ -368,18 +369,21 @@ class ContextAssembler:
     def _allows_node(
         self, node: GraphNode, topic: str, semantic_similarity: float
     ) -> bool:
-        lowered = topic.casefold()
-        statement = node["statement"].casefold()
-        private_patterns = [
-            value.casefold() for value in self.model.never_initiate_topics()
+        statement = node["statement"]
+        private_patterns = self.model.never_initiate_topics()
+        raised = [
+            pattern for pattern in private_patterns if boundary_matches(pattern, topic)
         ]
-        raised = [pattern for pattern in private_patterns if pattern in lowered]
-        unraised = [pattern for pattern in private_patterns if pattern not in lowered]
-        if any(pattern in statement for pattern in unraised):
+        unraised = [
+            pattern
+            for pattern in private_patterns
+            if not boundary_matches(pattern, topic)
+        ]
+        if any(boundary_matches(pattern, statement) for pattern in unraised):
             return False
         if not node["never_initiate"]:
             return True
-        if any(pattern in statement for pattern in raised):
+        if any(boundary_matches(pattern, statement) for pattern in raised):
             return True
         if raised:
             return semantic_similarity >= max(0.85, self.budget.node_threshold)
@@ -506,20 +510,17 @@ class ContextAssembler:
 
     def _episodes(self, topic: str, query: np.ndarray) -> list[EpisodicContext]:
         all_rows = self.store.episodic_summaries()
-        boundary_patterns = [
-            value.casefold() for value in self.model.never_store_topics()
-        ]
-        lowered = topic.casefold()
+        boundary_patterns = list(self.model.never_store_topics())
         boundary_patterns.extend(
-            value.casefold()
+            value
             for value in self.model.never_initiate_topics()
-            if value.casefold() not in lowered
+            if not boundary_matches(value, topic)
         )
         rows = [
             row
             for row in all_rows
             if not any(
-                pattern in str(row["summary"] or "").casefold()
+                boundary_matches(pattern, str(row["summary"] or ""))
                 for pattern in boundary_patterns
             )
         ]

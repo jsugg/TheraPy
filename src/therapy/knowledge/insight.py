@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import unicodedata
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -22,9 +23,14 @@ from therapy.knowledge.user_model import (
     GRADUATION_MIN_SESSIONS,
     ClaimKind,
     UserModel,
+    boundary_matches,
     tokens,
 )
-from therapy.memory.summarizer import complete, render_transcript
+from therapy.memory.summarizer import (
+    complete,
+    dominant_turn_language,
+    render_transcript,
+)
 from therapy.observability.model import InteractionOperation
 from therapy.server.data_marker import confined_sqlite_path
 from therapy.write_fence import FencedConnection
@@ -81,10 +87,12 @@ class DeliveredInsight(TypedDict):
     reflection: str
 
 
-RECAP_PROMPT = """Write a brief end-of-session reflection for the user: two or
+RECAP_PROMPT = """Write a brief end-of-session reflection for the user in {language}: two or
 three sentences naming what came up and any thread left open. Address the user
 as "you". Phrase observations as data, never as diagnosis. No advice unless the
 user asked. Plain prose, no lists."""
+
+_RECAP_LANGUAGES = {"en": "English", "es": "Spanish", "pt": "Portuguese"}
 
 _CONFIRM = {
     "yes",
@@ -109,22 +117,18 @@ _REJECT = {
     "no encaja",
     "eso no es correcto",
     "nao",
-    "não",
     "isso nao faz sentido",
-    "isso não faz sentido",
 }
 _SNOOZE = {
     "later",
     "not now",
     "ask me later",
     "despues",
-    "después",
     "ahora no",
     "mais tarde",
     "agora nao",
-    "agora não",
 }
-_PUNCTUATION_RE = re.compile(r"[^\w\sáéíóúüñãõâêôç]", re.UNICODE)
+_PUNCTUATION_RE = re.compile(r"[^\w\s]", re.UNICODE)
 
 
 def _utc_now() -> str:
@@ -132,7 +136,9 @@ def _utc_now() -> str:
 
 
 def _normalize_reply(value: str) -> str:
-    return " ".join(_PUNCTUATION_RE.sub("", value.casefold()).split())
+    decomposed = unicodedata.normalize("NFKD", value)
+    folded = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return " ".join(_PUNCTUATION_RE.sub("", folded.casefold()).split())
 
 
 def cross_session_patterns(model: UserModel) -> list[dict[str, object]]:
@@ -295,14 +301,40 @@ class InsightService:
         if outstanding is not None:
             return None
         topic_tokens = tokens(topic)
+        never_initiate = self.model.never_initiate_topics()
+        unraised_private = [
+            pattern for pattern in never_initiate if not boundary_matches(pattern, topic)
+        ]
+
+        def _insight_permitted(item: InsightRecord) -> bool:
+            stmt = item["statement_snapshot"]
+            if self.model.is_never_store(stmt):
+                return False
+            if any(boundary_matches(pattern, stmt) for pattern in unraised_private):
+                return False
+            if item["claim_kind"] == "node":
+                node = self.model.get_node(item["claim_id"])
+                if node is None or node["status"] != "proposed":
+                    return False
+                if node["never_initiate"] and not any(
+                    boundary_matches(pattern, stmt)
+                    for pattern in never_initiate
+                    if boundary_matches(pattern, topic)
+                ):
+                    return False
+            return True
+
         selected = next(
             (
                 insight
                 for insight in self._eligible_queue()
-                if topic_tokens & tokens(insight["statement_snapshot"])
-                or (
-                    adjacent_claim_ids is not None
-                    and insight["claim_id"] in adjacent_claim_ids
+                if _insight_permitted(insight)
+                and (
+                    topic_tokens & tokens(insight["statement_snapshot"])
+                    or (
+                        adjacent_claim_ids is not None
+                        and insight["claim_id"] in adjacent_claim_ids
+                    )
                 )
             ),
             None,
@@ -645,11 +677,13 @@ async def session_recap(
     if not turns:
         return ""
     transcript = render_transcript(turns)
+    language_code = dominant_turn_language(turns)
+    language_name = _RECAP_LANGUAGES.get(language_code, "the user's language")
     return (
         await recapper(transcript)
         if recapper is not None
         else await complete(
-            RECAP_PROMPT,
+            RECAP_PROMPT.format(language=language_name),
             transcript,
             max_tokens=160,
             operation=InteractionOperation.RECAP,

@@ -242,3 +242,57 @@ def test_insight_unexpected_exception_does_not_emit_content_or_false_state(
         service.sync_proposals()
 
     assert metric_calls == []
+
+
+def test_spanish_si_confirms_insight_never_initiate_blocks_queue_and_recap_targets_language(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = UserModel(tmp_path)
+    service = insight.InsightService(model)
+
+    # 1. Spanish "Sí" (with accent) must confirm a delivered insight.
+    lunch_id: int | None = None
+    for sid in ("s1", "s1", "s2"):
+        lunch_id = model.upsert_node("pattern", "Skips lunch when busy.", session_id=sid)
+    assert lunch_id is not None
+    assert model.propose(lunch_id)
+    delivered = service.next_for_topic("lunch busy", "es-session")
+    assert delivered is not None
+    resolved = service.resolve_conversational("es-session", "¡Sí!")
+    assert resolved is not None
+    assert resolved["state"] == "confirmed"
+    node = model.get_node(lunch_id)
+    assert node is not None
+    assert node["status"] == "confirmed"
+
+    # 2. Queued insight matching an unraised never_initiate boundary (or node flag)
+    # must NOT be delivered via lexical overlap.
+    model.add_boundary("never_initiate", "salary")
+    priv_id: int | None = None
+    for sid in ("s3", "s3", "s4"):
+        priv_id = model.upsert_node(
+            "pattern", "Worries about salary negotiations at work.", session_id=sid
+        )
+    assert priv_id is not None
+    assert model.propose(priv_id)
+    blocked = service.next_for_topic("work negotiations stress", "priv-session")
+    assert blocked is None, "never_initiate topic leaked through queued insight lexical overlap"
+
+    # 3. session_recap targets the dominant user language (Spanish / Portuguese).
+    prompts: list[str] = []
+
+    async def fake_complete(system: str, _user: str, **_kwargs: object) -> str:
+        prompts.append(system)
+        return "Hablamos sobre el trabajo."
+
+    monkeypatch.setattr(insight, "complete", fake_complete)
+    recap = asyncio.run(
+        insight.session_recap(
+            [
+                {"role": "user", "language": "es", "text": "Hoy tuve mucho trabajo."},
+                {"role": "assistant", "language": "es", "text": "Te escucho."},
+            ]
+        )
+    )
+    assert recap == "Hablamos sobre el trabajo."
+    assert "Spanish" in prompts[0]

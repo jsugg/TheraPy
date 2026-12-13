@@ -319,3 +319,109 @@ def test_the_data_page_speaks_in_sentences_not_raw_enums_or_timestamps(
     assert leak is None, f"the data page leaked a schema token: {leak.group(0)!r}"
     stamp = ISO_TIMESTAMP.search(text)
     assert stamp is None, f"the data page shows a raw timestamp: {stamp.group(0)!r}"
+
+
+@pytest.mark.parametrize("width", [320, 414])
+def test_never_store_boundary_previews_and_confirms_without_fake_undo_at_mobile_widths(
+    app: AppHarness, width: int
+) -> None:
+    import json
+
+    app.page.set_viewport_size({"width": width, "height": 740})
+    _stub_workspace(app, claims=2, conversations=1)
+    boundary_posts: list[dict[str, object]] = []
+
+    def record_request(req: object) -> None:
+        method = getattr(req, "method", "")
+        url = str(getattr(req, "url", ""))
+        if method == "POST" and url.endswith("/api/graph/boundaries"):
+            raw = getattr(req, "post_data", None)
+            if isinstance(raw, str) and raw:
+                boundary_posts.append(json.loads(raw))
+
+    app.page.on("request", record_request)
+    app.api["/api/graph/boundaries/preview"] = {
+        "preview": {
+            "kind": "never_store",
+            "value": "ex",
+            "graph_claims": 1,
+            "inbox_rows": 0,
+            "summaries": 1,
+            "research_documents": 0,
+            "matching_sessions_kept": 1,
+            "total": 2,
+            "sample_statements": ["My ex called yesterday."],
+        }
+    }
+    app.api["/api/graph/boundaries"] = {
+        "boundaries": [{"kind": "never_store", "value": "ex"}],
+        "removed": {
+            "graph_claims_removed": 1,
+            "inbox_rows_removed": 0,
+            "summaries_removed": 1,
+            "research_documents_removed": 0,
+        },
+    }
+    _open_data_panel(app)
+
+    # 1. Destructive never_store (total > 0) opens preview sheet with counts + sample + no Undo.
+    app.page.select_option("#boundary-kind", "never_store")
+    app.page.fill("#boundary-value", "ex")
+    app.page.click("#boundary-form button[type='submit']")
+
+    sheet = app.page.locator(".sheet[role='dialog']").first
+    sheet.wait_for(state="visible", timeout=3_000)
+    sheet_text = sheet.text_content() or ""
+    assert "2" in sheet_text
+    assert "My ex called yesterday." in sheet_text
+    # Layout check at 320 and 414 px: every visible sheet element stays inside its container.
+    overflow = app.page.evaluate(
+        """() => {
+            const dialog = document.querySelector(".sheet[role='dialog']");
+            if (!dialog) return { missing: true };
+            const rect = dialog.getBoundingClientRect();
+            const kids = [...dialog.querySelectorAll("button, p, h2, h3, li")];
+            const out = kids.filter((el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && (r.right > rect.right + 1 || r.left < rect.left - 1);
+            }).length;
+            return {
+                missing: false,
+                dialogOverflow: rect.right > window.innerWidth + 1 || rect.left < -1,
+                childOverflow: out,
+            };
+        }"""
+    )
+    assert overflow == {"missing": False, "dialogOverflow": False, "childOverflow": 0}
+
+    # Confirm the destructive purge.
+    sheet.locator("button.danger-hard, button.opt").first.click()
+    sheet.wait_for(state="hidden", timeout=3_000)
+    app.page.wait_for_function("() => document.querySelector('.toast.show') !== null", timeout=3_000)
+    assert len(boundary_posts) == 1
+    assert boundary_posts[0].get("expected_total") == 2
+    # Destructive purge MUST NOT offer a misleading Undo button.
+    visible_undo = app.page.locator(".toast button:visible").count()
+    assert visible_undo == 0, "destructive never_store purge offered a misleading Undo button"
+
+    # 2. Preventative never_store (total == 0) skips modal and offers an honest Undo button.
+    app.page.evaluate("() => Toast.dismiss()")
+    app.api["/api/graph/boundaries/preview"] = {
+        "preview": {
+            "kind": "never_store",
+            "value": "salary",
+            "graph_claims": 0,
+            "inbox_rows": 0,
+            "summaries": 0,
+            "research_documents": 0,
+            "matching_sessions_kept": 0,
+            "total": 0,
+            "sample_statements": [],
+        }
+    }
+    app.page.fill("#boundary-value", "salary")
+    app.page.click("#boundary-form button[type='submit']")
+    app.page.wait_for_function(
+        "() => { const b = document.querySelector('.toast button'); return Boolean(b && !b.hidden); }",
+        timeout=3_000,
+    )

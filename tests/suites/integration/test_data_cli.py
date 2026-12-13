@@ -1176,3 +1176,36 @@ def test_export_keeps_the_audio_version_named_by_its_read_snapshot(
     latest = service.store.turn_audio_path(session, turn)
     assert latest is not None
     assert latest != path
+
+
+def test_restore_re_enforces_active_never_store_boundaries(tmp_path: Path) -> None:
+    service = DataSovereignty(tmp_path)
+    model = UserModel(tmp_path)
+    ex_node = model.add_user_statement("person", "My ex called yesterday.")
+    safe_node = model.add_user_statement("person", "Alex is a close friend.")
+    assert ex_node is not None
+    assert safe_node is not None
+    sid = service.store.create_session()
+    service.store.add_turn(sid, "user", "text", "en", "My ex called yesterday.")
+    service.store.ensure_recap(sid, "You reflected on a call from your ex.")
+    service.store.end_session(sid, "The user mentioned their ex calling.")
+
+    # Export snapshot BEFORE the owner added never_store: "ex".
+    snapshot = service.export_snapshot()
+
+    # Owner adds never_store: "ex" after the export was taken.
+    model.add_boundary("never_store", "ex")
+    assert model.get_node(ex_node) is None
+
+    # Restoring the older snapshot must keep never_store: "ex" active and purge
+    # matching derived memories from the restored snapshot while keeping safe data.
+    service.restore_snapshot(snapshot)
+    restored_model = UserModel(tmp_path)
+    assert "ex" in restored_model.never_store_topics()
+    statements = [node["statement"] for node in restored_model.nodes()]
+    assert "My ex called yesterday." not in statements
+    assert "Alex is a close friend." in statements
+    saved = service.store.session(sid)
+    assert saved is not None
+    assert saved["summary"] is None
+    assert saved["recap"] is None

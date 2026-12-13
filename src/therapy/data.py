@@ -833,6 +833,11 @@ class DataSovereignty:
         target_restore_token: str | None = None,
     ) -> dict[str, int | str]:
         self._check_restore_private_paths()
+        preserved_never_store: list[str] = []
+        try:
+            preserved_never_store = list(self.model.never_store_topics())
+        except sqlite3.Error:
+            preserved_never_store = []
         token = uuid4().hex if target_restore_token is None else target_restore_token
         if len(token) != 32 or any(character not in "0123456789abcdef" for character in token):
             raise ValueError("Invalid target restore token")
@@ -907,6 +912,12 @@ class DataSovereignty:
                     committed = True
             with _sovereignty_stage("restore", "refresh_keys"):
                 self._refresh_keys()
+            # Re-enforce active never_store boundaries (including rules already
+            # set on this account prior to restoring an older archive) so restored
+            # derived memories never resurrect blocked topics.
+            UserModel(self.data_dir).enforce_never_store_boundaries(
+                preserved_never_store
+            )
             if operation is not None:
                 complete_operation(operation)
             restored: dict[str, int | str] = {

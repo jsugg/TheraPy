@@ -12,6 +12,7 @@ import os
 import re
 import sqlite3
 import threading
+import unicodedata
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -44,6 +45,50 @@ STATUSES = CLAIM_STATUSES
 SOURCES: tuple[str, ...] = ("conversation", "user-stated", "ser")
 GRADUATION_MIN_OCCURRENCES = 3
 GRADUATION_MIN_SESSIONS = 2
+MIN_BOUNDARY_ALNUM_CHARS = 2
+
+
+def fold_boundary_text(value: str) -> str:
+    """Fold case, NFKD diacritics, and whitespace for privacy boundary matching."""
+    decomposed = unicodedata.normalize("NFKD", value)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return " ".join(stripped.casefold().split())
+
+
+def boundary_matches(pattern: str, text: str) -> bool:
+    """Return True iff folded `pattern` occurs on whole-word boundaries in `text`."""
+    folded_pattern = fold_boundary_text(pattern)
+    if not folded_pattern or not text:
+        return False
+    folded_text = fold_boundary_text(text)
+    if folded_pattern not in folded_text:
+        return False
+    regex = re.compile(rf"(?<!\w){re.escape(folded_pattern)}(?!\w)", re.UNICODE)
+    return regex.search(folded_text) is not None
+
+
+class BoundaryPreview(TypedDict):
+    """Read-only dry-run impact report for adding a privacy boundary."""
+
+    kind: Literal["never_store", "never_initiate"]
+    value: str
+    graph_claims: int
+    inbox_rows: int
+    summaries: int
+    research_documents: int
+    matching_sessions_kept: int
+    total: int
+    sample_statements: list[str]
+
+
+class BoundaryPreviewMismatch(RuntimeError):
+    """Raised when live boundary matches grew after the user previewed them."""
+
+    def __init__(self, preview: BoundaryPreview) -> None:
+        super().__init__(
+            f"boundary match count changed since preview (now {preview['total']})"
+        )
+        self.preview = preview
 
 _STATUS_WEIGHT = {
     "confirmed": 4.0,
@@ -416,22 +461,192 @@ class UserModel:
 
     def is_never_store(self, text: str) -> bool:
         """Return whether text matches an owner `never_store` boundary."""
-        lowered = text.casefold()
-        return any(pattern in lowered for pattern in self._never_store_patterns())
+        return any(
+            boundary_matches(pattern, text) for pattern in self.never_store_topics()
+        )
 
     def never_initiate_topics(self) -> list[str]:
         """Return topics assistant must not raise unsolicited."""
         return [str(item["value"]) for item in self.boundaries("never_initiate")]
 
-    def add_boundary(self, kind: str, value: str) -> dict[str, int]:
-        """Add boundary and synchronously purge matching data for `never_store`."""
+    @staticmethod
+    def _validate_boundary_inputs(
+        kind: str, value: str
+    ) -> tuple[Literal["never_store", "never_initiate"], str]:
         if kind not in {"never_store", "never_initiate"}:
             raise ValueError(f"Unknown boundary kind: {kind!r}")
-        value = value.strip()
-        if not value or len(value) > 1_000:
+        cleaned = value.strip()
+        if not cleaned or len(cleaned) > 1_000:
+            raise ValueError("Boundary value must contain 1..1000 characters")
+        folded = fold_boundary_text(cleaned)
+        if sum(ch.isalnum() for ch in folded) < MIN_BOUNDARY_ALNUM_CHARS:
+            raise ValueError(
+                f"Boundary value must contain at least {MIN_BOUNDARY_ALNUM_CHARS} letters or digits"
+            )
+        return cast(Literal["never_store", "never_initiate"], kind), cleaned
+
+    def _scan_boundary_matches(
+        self, connection: sqlite3.Connection, value: str
+    ) -> tuple[
+        set[int],
+        set[int],
+        list[int],
+        list[str],
+        list[object],
+        int,
+        list[str],
+    ]:
+        """Compute exact derived-memory targets matched by `value` using whole-word folding."""
+        node_statements: dict[int, str] = {}
+        node_ids: set[int] = set()
+        for row in connection.execute("SELECT id, statement FROM nodes ORDER BY id"):
+            nid = int(row["id"])
+            stmt = str(row["statement"])
+            node_statements[nid] = stmt
+            if boundary_matches(value, stmt):
+                node_ids.add(nid)
+        for row in connection.execute("SELECT node_id, alias FROM node_aliases"):
+            if boundary_matches(value, str(row["alias"])):
+                node_ids.add(int(row["node_id"]))
+        edge_statements: dict[int, str] = {}
+        edge_ids: set[int] = set()
+        for row in connection.execute("SELECT id, statement FROM edges ORDER BY id"):
+            eid = int(row["id"])
+            stmt = str(row["statement"])
+            edge_statements[eid] = stmt
+            if boundary_matches(value, stmt):
+                edge_ids.add(eid)
+        for evidence in connection.execute(
+            """
+            SELECT claim_kind, claim_id, quote_text FROM claim_evidence
+            WHERE quote_text IS NOT NULL
+            """
+        ):
+            if not boundary_matches(value, str(evidence["quote_text"])):
+                continue
+            if evidence["claim_kind"] == "node":
+                node_ids.add(int(evidence["claim_id"]))
+            else:
+                edge_ids.add(int(evidence["claim_id"]))
+        if node_ids:
+            placeholders = ",".join("?" for _ in node_ids)
+            edge_ids.update(
+                int(row["id"])
+                for row in connection.execute(
+                    f"SELECT id FROM edges WHERE src IN ({placeholders}) "
+                    f"OR dst IN ({placeholders})",
+                    (*node_ids, *node_ids),
+                )
+            )
+        inbox_ids = [
+            int(row["id"])
+            for row in connection.execute("SELECT id, text FROM observation_inbox")
+            if boundary_matches(value, str(row["text"]))
+        ]
+        summary_session_ids: list[str] = []
+        matching_sessions_kept = 0
+        if self._table_exists(connection, "sessions"):
+            session_cols = {
+                str(row["name"])
+                for row in connection.execute("PRAGMA table_info(sessions)")
+            }
+            recap_expr = "recap" if "recap" in session_cols else "NULL AS recap"
+            for row in connection.execute(
+                f"SELECT id, summary, title, {recap_expr} FROM sessions"
+            ):
+                content = "\n".join(
+                    str(row[col] or "") for col in ("summary", "title", "recap")
+                )
+                if boundary_matches(value, content):
+                    summary_session_ids.append(str(row["id"]))
+        if self._table_exists(connection, "turns"):
+            kept_sessions: set[str] = set()
+            for row in connection.execute("SELECT session_id, text FROM turns"):
+                if boundary_matches(value, str(row["text"] or "")):
+                    kept_sessions.add(str(row["session_id"]))
+            matching_sessions_kept = len(kept_sessions)
+        research_ids = self._matching_research_ids(connection, value)
+        samples: list[str] = []
+        for nid in sorted(node_ids):
+            stmt = node_statements.get(nid)
+            if stmt and stmt not in samples:
+                samples.append(stmt)
+            if len(samples) >= 5:
+                break
+        if len(samples) < 5:
+            for eid in sorted(edge_ids):
+                stmt = edge_statements.get(eid)
+                if stmt and stmt not in samples:
+                    samples.append(stmt)
+                if len(samples) >= 5:
+                    break
+        return (
+            node_ids,
+            edge_ids,
+            inbox_ids,
+            summary_session_ids,
+            research_ids,
+            matching_sessions_kept,
+            samples,
+        )
+
+    def _build_preview(
+        self,
+        connection: sqlite3.Connection,
+        kind: Literal["never_store", "never_initiate"],
+        value: str,
+    ) -> BoundaryPreview:
+        (
+            node_ids,
+            edge_ids,
+            inbox_ids,
+            summary_session_ids,
+            research_ids,
+            matching_sessions_kept,
+            samples,
+        ) = self._scan_boundary_matches(connection, value)
+        graph_claims = len(node_ids) + len(edge_ids)
+        summaries = len(summary_session_ids)
+        research_documents = len(research_ids)
+        inbox_rows = len(inbox_ids)
+        total = (
+            graph_claims + inbox_rows + summaries + research_documents
+            if kind == "never_store"
+            else 0
+        )
+        return {
+            "kind": kind,
+            "value": value,
+            "graph_claims": graph_claims,
+            "inbox_rows": inbox_rows,
+            "summaries": summaries,
+            "research_documents": research_documents,
+            "matching_sessions_kept": matching_sessions_kept,
+            "total": total,
+            "sample_statements": samples,
+        }
+
+    def preview_boundary(self, kind: str, value: str) -> BoundaryPreview:
+        """Read-only preview of what adding a boundary would match/purge."""
+        valid_kind, cleaned = self._validate_boundary_inputs(kind, value)
+        with self._connect() as connection:
+            return self._build_preview(connection, valid_kind, cleaned)
+
+    def add_boundary(
+        self,
+        kind: str,
+        value: str,
+        *,
+        expected_total: int | None = None,
+    ) -> dict[str, int]:
+        """Add boundary and synchronously purge matching data for `never_store`."""
+        try:
+            valid_kind, cleaned = self._validate_boundary_inputs(kind, value)
+        except ValueError:
             if kind == "never_store":
                 _record_graph_mutation("purge", "rejected")
-            raise ValueError("Boundary value must contain 1..1000 characters")
+            raise
+        value = cleaned
         suppression_counts: dict[SuppressionTableClass, int] = {
             "node": 0,
             "edge": 0,
@@ -441,13 +656,21 @@ class UserModel:
         try:
             with self._connect() as connection:
                 with connection:
+                    if valid_kind == "never_store":
+                        connection.execute("BEGIN IMMEDIATE")
+                        if expected_total is not None:
+                            live_preview = self._build_preview(
+                                connection, valid_kind, value
+                            )
+                            if live_preview["total"] > expected_total:
+                                raise BoundaryPreviewMismatch(live_preview)
                     connection.execute(
                         """
                         INSERT INTO boundaries (kind, value, created_at)
                         VALUES (?, ?, ?)
                         ON CONFLICT(kind, value) DO NOTHING
                         """,
-                        (kind, value, _utc_now()),
+                        (valid_kind, value, _utc_now()),
                     )
                     counts = {
                         "graph_claims_removed": 0,
@@ -455,7 +678,7 @@ class UserModel:
                         "summaries_removed": 0,
                         "research_documents_removed": 0,
                     }
-                    if kind == "never_store":
+                    if valid_kind == "never_store":
                         counts = self._purge_boundary(
                             connection, value, suppression_counts
                         )
@@ -477,14 +700,36 @@ class UserModel:
                             ),
                         )
         except Exception as error:
-            if kind == "never_store":
-                _record_graph_mutation("purge", _graph_error_outcome(error))
+            if valid_kind == "never_store":
+                _record_graph_mutation(
+                    "purge",
+                    "rejected"
+                    if isinstance(error, BoundaryPreviewMismatch)
+                    else _graph_error_outcome(error),
+                )
             raise
-        if kind == "never_store":
+        if valid_kind == "never_store":
             for table_class, count in suppression_counts.items():
                 _record_suppression(table_class, count)
             _record_graph_mutation("purge", "success")
         return counts
+
+    def enforce_never_store_boundaries(
+        self, extra_values: Sequence[str] = ()
+    ) -> dict[str, int]:
+        """Re-apply active (plus optional preserved) `never_store` rules after restore."""
+        totals = {
+            "graph_claims_removed": 0,
+            "inbox_rows_removed": 0,
+            "summaries_removed": 0,
+            "research_documents_removed": 0,
+        }
+        values = list(dict.fromkeys([*self.never_store_topics(), *extra_values]))
+        for value in values:
+            counts = self.add_boundary("never_store", value)
+            for key, amount in counts.items():
+                totals[key] += amount
+        return totals
 
     def _purge_boundary(
         self,
@@ -492,44 +737,15 @@ class UserModel:
         value: str,
         suppression_counts: dict[SuppressionTableClass, int],
     ) -> dict[str, int]:
-        pattern = value.casefold()
-        node_ids = {
-            int(row["id"])
-            for row in connection.execute("SELECT id, statement FROM nodes")
-            if pattern in str(row["statement"]).casefold()
-        }
-        node_ids.update(
-            int(row["node_id"])
-            for row in connection.execute("SELECT node_id, alias FROM node_aliases")
-            if pattern in str(row["alias"]).casefold()
-        )
-        edge_ids = {
-            int(row["id"])
-            for row in connection.execute("SELECT id, statement FROM edges")
-            if pattern in str(row["statement"]).casefold()
-        }
-        for evidence in connection.execute(
-            """
-            SELECT claim_kind, claim_id, quote_text FROM claim_evidence
-            WHERE quote_text IS NOT NULL
-            """
-        ):
-            if pattern not in str(evidence["quote_text"]).casefold():
-                continue
-            if evidence["claim_kind"] == "node":
-                node_ids.add(int(evidence["claim_id"]))
-            else:
-                edge_ids.add(int(evidence["claim_id"]))
-        if node_ids:
-            placeholders = ",".join("?" for _ in node_ids)
-            edge_ids.update(
-                int(row["id"])
-                for row in connection.execute(
-                    f"SELECT id FROM edges WHERE src IN ({placeholders}) "
-                    f"OR dst IN ({placeholders})",
-                    (*node_ids, *node_ids),
-                )
-            )
+        (
+            node_ids,
+            edge_ids,
+            inbox_ids,
+            summary_session_ids,
+            research_ids,
+            _matching_sessions_kept,
+            _samples,
+        ) = self._scan_boundary_matches(connection, value)
         for node_id in node_ids:
             row = connection.execute(
                 "SELECT type, statement FROM nodes WHERE id = ?", (node_id,)
@@ -605,11 +821,6 @@ class UserModel:
             connection.execute(
                 f"DELETE FROM edges WHERE id IN ({placeholders})", tuple(edge_ids)
             )
-        inbox_ids = [
-            int(row["id"])
-            for row in connection.execute("SELECT id, text FROM observation_inbox")
-            if pattern in str(row["text"]).casefold()
-        ]
         if inbox_ids:
             placeholders = ",".join("?" for _ in inbox_ids)
             connection.execute(
@@ -617,16 +828,30 @@ class UserModel:
                 tuple(inbox_ids),
             )
         summaries_removed = 0
-        if self._table_exists(connection, "sessions"):
-            for row in connection.execute("SELECT id, summary, title FROM sessions"):
-                content = f"{row['summary'] or ''}\n{row['title'] or ''}".casefold()
-                if pattern in content:
-                    connection.execute(
-                        "UPDATE sessions SET summary = NULL, title = NULL WHERE id = ?",
-                        (row["id"],),
-                    )
-                    summaries_removed += 1
-        research_removed = self._purge_research(connection, pattern)
+        if summary_session_ids and self._table_exists(connection, "sessions"):
+            session_cols = {
+                str(row["name"])
+                for row in connection.execute("PRAGMA table_info(sessions)")
+            }
+            set_clause = (
+                "summary = NULL, title = NULL, recap = NULL"
+                if "recap" in session_cols
+                else "summary = NULL, title = NULL"
+            )
+            for sid in summary_session_ids:
+                connection.execute(
+                    f"UPDATE sessions SET {set_clause} WHERE id = ?",
+                    (sid,),
+                )
+                summaries_removed += 1
+            if self._table_exists(connection, "semantic_embeddings"):
+                placeholders = ",".join("?" for _ in summary_session_ids)
+                connection.execute(
+                    f"DELETE FROM semantic_embeddings WHERE entity_kind = 'episode' "
+                    f"AND entity_id IN ({placeholders})",
+                    tuple(summary_session_ids),
+                )
+        research_removed = self._delete_research_ids(connection, research_ids)
         suppression_counts.update(
             {
                 "node": len(node_ids),
@@ -652,9 +877,11 @@ class UserModel:
             is not None
         )
 
-    def _purge_research(self, connection: sqlite3.Connection, pattern: str) -> int:
+    def _matching_research_ids(
+        self, connection: sqlite3.Connection, value: str
+    ) -> list[object]:
         if not self._table_exists(connection, "research_documents"):
-            return 0
+            return []
         columns = {
             str(row["name"])
             for row in connection.execute("PRAGMA table_info(research_documents)")
@@ -674,39 +901,49 @@ class UserModel:
             if name in columns
         ]
         if not text_columns:
-            return 0
+            return []
         matched: list[object] = []
         for row in connection.execute("SELECT * FROM research_documents"):
             block_match = False
             if self._table_exists(connection, "research_blocks"):
                 block_match = any(
-                    pattern in str(block["text"]).casefold()
+                    boundary_matches(value, str(block["text"]))
                     for block in connection.execute(
                         "SELECT text FROM research_blocks WHERE doc_id = ?",
                         (row["id"],),
                     )
                 )
             if block_match or any(
-                pattern in str(row[name] or "").casefold() for name in text_columns
+                boundary_matches(value, str(row[name] or "")) for name in text_columns
             ):
                 matched.append(row["id"])
-        if matched:
-            if "artifact_path" in columns:
-                artifact_root = (self.data_dir / "research" / "sources").resolve()
-                for document_id in matched:
-                    row = connection.execute(
-                        "SELECT artifact_path FROM research_documents WHERE id = ?",
-                        (document_id,),
-                    ).fetchone()
-                    if row is not None and row["artifact_path"]:
-                        artifact = (self.data_dir / str(row["artifact_path"])).resolve()
-                        if artifact.is_relative_to(artifact_root):
-                            artifact.unlink(missing_ok=True)
-            placeholders = ",".join("?" for _ in matched)
-            connection.execute(
-                f"DELETE FROM research_documents WHERE id IN ({placeholders})",
-                tuple(matched),
-            )
+        return matched
+
+    def _delete_research_ids(
+        self, connection: sqlite3.Connection, matched: Sequence[object]
+    ) -> int:
+        if not matched or not self._table_exists(connection, "research_documents"):
+            return 0
+        columns = {
+            str(row["name"])
+            for row in connection.execute("PRAGMA table_info(research_documents)")
+        }
+        if "artifact_path" in columns:
+            artifact_root = (self.data_dir / "research" / "sources").resolve()
+            for document_id in matched:
+                row = connection.execute(
+                    "SELECT artifact_path FROM research_documents WHERE id = ?",
+                    (document_id,),
+                ).fetchone()
+                if row is not None and row["artifact_path"]:
+                    artifact = (self.data_dir / str(row["artifact_path"])).resolve()
+                    if artifact.is_relative_to(artifact_root):
+                        artifact.unlink(missing_ok=True)
+        placeholders = ",".join("?" for _ in matched)
+        connection.execute(
+            f"DELETE FROM research_documents WHERE id IN ({placeholders})",
+            tuple(matched),
+        )
         return len(matched)
 
     def remove_boundary(self, kind: str, value: str) -> bool:
@@ -1975,21 +2212,42 @@ class UserModel:
                         self._node_signature(str(row["type"]), str(row["statement"])),
                     )
                 now = _utc_now()
+                next_never_initiate = int(
+                    bool(row["never_initiate"])
+                    if never_initiate is None
+                    else never_initiate
+                )
+                if statement is None:
+                    # Privacy-only toggle: preserve existing claim status/source/user_edited
+                    # so toggling never_initiate never promotes an unconfirmed observation.
+                    connection.execute(
+                        "UPDATE nodes SET never_initiate = ? WHERE id = ?",
+                        (next_never_initiate, node_id),
+                    )
+                    self._record_event(
+                        connection,
+                        "node",
+                        node_id,
+                        str(row["status"]),
+                        str(row["status"]),
+                        "owner_edit",
+                        details={"never_initiate": bool(next_never_initiate)},
+                    )
+                    return True
                 connection.execute(
                     """
                     UPDATE nodes SET statement = ?, statement_key = ?,
                         never_initiate = ?, user_edited = 1, status = 'confirmed',
-                        source = 'user-stated', last_seen = ? WHERE id = ?
+                        source = 'user-stated', last_seen = ?,
+                        revalidation_due_at = ?
+                    WHERE id = ?
                     """,
                     (
                         new_statement,
                         normalize_statement(new_statement),
-                        int(
-                            bool(row["never_initiate"])
-                            if never_initiate is None
-                            else never_initiate
-                        ),
+                        next_never_initiate,
                         now,
+                        self._revalidation_due(str(row["type"]), now),
                         node_id,
                     ),
                 )
@@ -2440,17 +2698,35 @@ class UserModel:
                 row = connection.execute(
                     f"SELECT * FROM {table} WHERE id = ?", (claim_id,)
                 ).fetchone()
-                if row is None or row["status"] != "proposed":
-                    return False
-                connection.execute(
-                    f"UPDATE {table} SET status = ?, last_seen = ? WHERE id = ?",
-                    (target, _utc_now(), claim_id),
+                allowed_from = (
+                    {"proposed", "needs_revalidation"}
+                    if target == "confirmed"
+                    else {"proposed"}
                 )
+                if row is None or str(row["status"]) not in allowed_from:
+                    return False
+                previous_status = str(row["status"])
+                now = _utc_now()
+                if target == "confirmed":
+                    due = (
+                        self._revalidation_due(str(row["type"]), now)
+                        if claim_kind == "node"
+                        else (_parse_timestamp(now) + timedelta(days=56)).isoformat()
+                    )
+                    connection.execute(
+                        f"UPDATE {table} SET status = ?, last_seen = ?, revalidation_due_at = ? WHERE id = ?",
+                        (target, now, due, claim_id),
+                    )
+                else:
+                    connection.execute(
+                        f"UPDATE {table} SET status = ?, last_seen = ? WHERE id = ?",
+                        (target, now, claim_id),
+                    )
                 event_id = self._record_event(
                     connection,
                     claim_kind,
                     claim_id,
-                    "proposed",
+                    previous_status,
                     target,
                     "user_confirmed" if target == "confirmed" else "user_rejected",
                     session_id=session_id,
@@ -3035,6 +3311,8 @@ __all__ = [
     "LEGACY_NODE_TYPE_MAP",
     "NODE_TYPES",
     "STATUSES",
+    "BoundaryPreview",
+    "BoundaryPreviewMismatch",
     "ClaimEvidence",
     "GraphContext",
     "GraphContextProvider",
@@ -3043,5 +3321,7 @@ __all__ = [
     "GraphQuote",
     "GraphWalk",
     "UserModel",
+    "boundary_matches",
+    "fold_boundary_text",
     "render_context",
 ]

@@ -308,19 +308,36 @@ async def generate_session_artifacts(
     distilled = knowledge_distill.DistillResult(run_id="not-run")
     recap_value: str | None = None
     title_value: str | None = None
+    # Filter turns matching active never_store boundaries before any background
+    # prompt reads them, and re-check outputs under the latest boundary state
+    # before returning so concurrent never_store additions fence in-flight writes.
+    eligible_turns = [
+        turn
+        for turn in turns
+        if not model.is_never_store(str(turn.get("text") or ""))
+    ]
+    if not any(turn.get("role") == "user" for turn in eligible_turns):
+        return _SessionArtifacts(
+            summary=None,
+            distillation=distilled,
+            recap=None,
+            title=None,
+        )
     # Every one of these is the reply model under another name, on the one
     # server that answers one request at a time. They wait for the owner, and
     # give way to them mid-sentence — see `_once_nobody_is_waiting`.
     try:
-        summary_value = (
-            await _once_nobody_is_waiting(lambda: summarize(turns))
+        candidate_summary = (
+            await _once_nobody_is_waiting(lambda: summarize(eligible_turns))
         ).strip() or None
+        if candidate_summary and not model.is_never_store(candidate_summary):
+            summary_value = candidate_summary
         artifact_outcome("summary", "success")
     except Exception as exc:
         artifact_failed("summary", exc)
     try:
         distilled = await _once_nobody_is_waiting(
-            lambda: distill(model, turns, session_id)
+            lambda: distill(model, eligible_turns, session_id)
         )
         artifact_outcome("distill", "success")
     except SessionLeaseRevokedError:
@@ -328,17 +345,28 @@ async def generate_session_artifacts(
     except Exception as exc:
         artifact_failed("distill", exc)
     try:
-        recap_result = await _once_nobody_is_waiting(lambda: recap(turns))
-        recap_value = recap_result.strip() or None if recap_result else None
+        recap_result = await _once_nobody_is_waiting(lambda: recap(eligible_turns))
+        candidate_recap = recap_result.strip() or None if recap_result else None
+        if candidate_recap and not model.is_never_store(candidate_recap):
+            recap_value = candidate_recap
         artifact_outcome("recap", "success")
     except Exception as exc:
         artifact_failed("recap", exc)
     try:
-        title_result = await _once_nobody_is_waiting(lambda: title(turns))
-        title_value = title_result.strip() or None if title_result else None
+        title_result = await _once_nobody_is_waiting(lambda: title(eligible_turns))
+        candidate_title = title_result.strip() or None if title_result else None
+        if candidate_title and not model.is_never_store(candidate_title):
+            title_value = candidate_title
         artifact_outcome("title", "success")
     except Exception as exc:
         artifact_failed("title", exc)
+    # Final fence against boundaries added while later stages ran.
+    if summary_value and model.is_never_store(summary_value):
+        summary_value = None
+    if recap_value and model.is_never_store(recap_value):
+        recap_value = None
+    if title_value and model.is_never_store(title_value):
+        title_value = None
     return _SessionArtifacts(
         summary=summary_value,
         distillation=distilled,

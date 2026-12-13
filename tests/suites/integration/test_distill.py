@@ -6,7 +6,7 @@ import asyncio
 import json
 import random
 import string
-from collections.abc import Coroutine, Mapping
+from collections.abc import Coroutine, Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -1047,3 +1047,54 @@ def test_catch_up_retries_failed_distillation_and_missing_summary_after_end_sess
     run_after = model.distillation_run(run_id)
     assert run_after is not None
     assert run_after["state"] == "succeeded"
+
+
+def test_finalizer_filters_never_store_turns_and_fences_in_flight_outputs(
+    tmp_path: Path,
+) -> None:
+    from therapy.memory import finalizer
+
+    model = UserModel(tmp_path)
+    model.add_boundary("never_store", "salary")
+    turns = [
+        {"id": 1, "role": "user", "language": "en", "text": "My salary is confidential."},
+        {"id": 2, "role": "user", "language": "en", "text": "I slept well last night."},
+        {"id": 3, "role": "assistant", "language": "en", "text": "Glad to hear that."},
+    ]
+    seen_summary_texts: list[str] = []
+
+    async def fake_summarize(input_turns: Sequence[Mapping[str, object]]) -> str:
+        seen_summary_texts.extend(str(t["text"]) for t in input_turns)
+        # Simulate a concurrent never_store boundary added mid-flight before write!
+        model.add_boundary("never_store", "migraine")
+        return "The user talked about a migraine."
+
+    async def fake_distill(
+        _model: UserModel, input_turns: Sequence[Mapping[str, object]], _sid: str
+    ) -> distill.DistillResult:
+        assert all("salary" not in str(t["text"]).lower() for t in input_turns)
+        return distill.DistillResult(run_id="ok")
+
+    async def fake_recap(_input_turns: Sequence[Mapping[str, object]]) -> str:
+        return "You mentioned a migraine today."
+
+    async def fake_title(_input_turns: Sequence[Mapping[str, object]]) -> str:
+        return "Migraine check-in"
+
+    artifacts = _run(
+        finalizer.generate_session_artifacts(
+            turns,
+            model,
+            "s-fence",
+            summarize=fake_summarize,
+            distill=fake_distill,
+            recap=fake_recap,
+            title=fake_title,
+        )
+    )
+    assert all("salary" not in text.lower() for text in seen_summary_texts)
+    assert any("slept well" in text.lower() for text in seen_summary_texts)
+    # In-flight boundary "migraine" added during summarize must fence all outputs.
+    assert artifacts.summary is None
+    assert artifacts.recap is None
+    assert artifacts.title is None

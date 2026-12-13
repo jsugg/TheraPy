@@ -1011,11 +1011,10 @@ async def _health_monitor(
                 await run_in_thread(WorkloadClass.MAINTENANCE, store.checkpoint)
                 # AC-1 P1-a: therapy.db runs with `wal_autocheckpoint=0`, so this
                 # is the only thing that truncates its WAL; without it the file
-                # grows unbounded. Fresh connection, independent of any cached
-                # per-thread handle that may be mid-transaction.
-                from therapy.memory.store import MemoryStore
-
-                await run_in_thread(WorkloadClass.MAINTENANCE, MemoryStore().checkpoint)
+                # grows unbounded across both owner and member account roots.
+                await run_in_thread(
+                    WorkloadClass.MAINTENANCE, _checkpoint_account_stores
+                )
                 record_metric(
                     "therapy_sqlite_checkpoint_last_success_unixtime",
                     time.time(),
@@ -1042,6 +1041,27 @@ async def _health_monitor(
                 severity=logging.ERROR,
                 component="journal",
                 operation="maintenance",
+                outcome="error",
+                error_type=type(exc).__name__,
+                rate_limited=True,
+            )
+
+
+def _checkpoint_account_stores() -> None:
+    """Checkpoint owner and every active member account's therapy-v2.db WAL."""
+    from therapy.accounts.catalog import member_accounts
+    from therapy.memory.store import MemoryStore
+
+    MemoryStore().checkpoint()
+    for _account_id, root in member_accounts():
+        try:
+            MemoryStore(root).checkpoint()
+        except Exception as exc:
+            emit_event(
+                "journal.member_checkpoint_failed",
+                severity=logging.WARNING,
+                component="journal",
+                operation="checkpoint",
                 outcome="error",
                 error_type=type(exc).__name__,
                 rate_limited=True,

@@ -8368,8 +8368,12 @@ async function api(path, options = {}) {
   const response = await send(path, options);
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const error = new Error(payload.detail || `Request failed (${response.status})`);
+    const detailMessage = typeof payload.detail === "string"
+      ? payload.detail
+      : payload.detail?.message || `Request failed (${response.status})`;
+    const error = new Error(detailMessage);
     error.status = response.status;
+    error.detail = payload.detail;
     throw error;
   }
   return payload;
@@ -10013,12 +10017,53 @@ $("graph-filters").addEventListener("submit", (event) => {
 });
 $("boundary-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const boundary = { kind: $("boundary-kind").value, value: $("boundary-value").value };
-  await api("/api/graph/boundaries", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(boundary),
-  });
+  const boundary = { kind: $("boundary-kind").value, value: $("boundary-value").value.trim() };
+  if (!boundary.value) return;
+  let destructiveTotal = 0;
+  let requestBody = { ...boundary };
+  if (boundary.kind === "never_store") {
+    let preview = (await api("/api/graph/boundaries/preview", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(boundary),
+    })).preview || { total: 0, sample_statements: [] };
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      destructiveTotal = Number(preview.total || 0);
+      requestBody = { ...boundary, expected_total: destructiveTotal };
+      if (destructiveTotal > 0) {
+        const sampleItems = (preview.sample_statements || []).slice(0, 3);
+        const samplesText = sampleItems.length ? `\n\n${sampleItems.map((s) => `• ${s}`).join("\n")}` : "";
+        const confirmed = await confirmSheet(
+          I18n.t("neverStorePreviewTitle", { count: destructiveTotal, value: boundary.value }),
+          I18n.t("neverStorePreviewDesc", { count: destructiveTotal, value: boundary.value, samples: samplesText }),
+          I18n.t("neverStoreConfirmButton"),
+        );
+        if (!confirmed) return;
+      }
+      try {
+        await api("/api/graph/boundaries", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(requestBody),
+        });
+        break;
+      } catch (err) {
+        if (err?.status === 409 && err?.detail?.preview && attempt === 0) {
+          preview = err.detail.preview;
+          continue;
+        }
+        throw err;
+      }
+    }
+  } else {
+    await api("/api/graph/boundaries", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(requestBody),
+    });
+  }
   $("boundary-value").value = ""; await loadWorkspace();
+  if (boundary.kind === "never_store" && destructiveTotal > 0) {
+    Toast.show({ message: I18n.t("neverStoreAdded"), duration: 4000 });
+    return;
+  }
   Toast.show({
     message: I18n.t("boundaryAdded"), undoLabel: I18n.t("undo"), duration: 5000,
     onUndo: async () => {
