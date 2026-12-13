@@ -6048,7 +6048,9 @@ def _spoken_prefix(words: str, heard_ms: int) -> str:
     return " ".join(said[: min(max(1, heard_ms // _BARGE_IN_MS_PER_WORD), len(said))])
 
 
-def _project_barge_in(context: DialogueContext, reply: _BargedInReply) -> None:
+def _project_barge_in(
+    context: DialogueContext, reply: _BargedInReply, *, include_note: bool = True
+) -> None:
     """Tell this request how much it heard of a reply the owner talked over: unheard,
     it is left out; barely begun or heard in part, only what was heard stays. The
     stored reply and the shared context keep it whole."""
@@ -6067,16 +6069,22 @@ def _project_barge_in(context: DialogueContext, reply: _BargedInReply) -> None:
         prefix = _spoken_prefix(reply.words, reply.heard_ms)
         context.replace_words(row, f"{prefix} [interrupted by user]")
         return
-    if anchor is not None:
+    if include_note and anchor is not None:
         context.note_before(anchor, {"role": "system", "content": note})
 
 
 class _BargeIns:
     """Replies the owner talked over, each waiting for the request that answers the
-    turn they talked over it with; forgotten if that turn comes to nothing."""
+    turn they talked over it with; forgotten if that turn comes to nothing.
+
+    Once projected onto a request, the cut-off/unheard state is also retained for
+    later requests in the same connection so an unheard reply never resurrects
+    verbatim on the next turn.
+    """
 
     def __init__(self) -> None:
         self._waiting: dict[str, tuple[_BargedInReply, ...]] = {}
+        self._projected: dict[int, _BargedInReply] = {}
 
     def note(self, turn_id: str, replies: tuple[_BargedInReply, ...]) -> None:
         self._waiting[turn_id] = (*self._waiting.pop(turn_id, ()), *replies)
@@ -6084,18 +6092,27 @@ class _BargeIns:
             del self._waiting[next(iter(self._waiting))]
 
     def take(self, turn_ids: Iterable[object]) -> tuple[_BargedInReply, ...]:
-        return tuple(
+        taken = tuple(
             reply
             for turn_id in turn_ids
             if isinstance(turn_id, str)
             for reply in self._waiting.pop(turn_id, ())
         )
+        for reply in taken:
+            self._projected[reply.assistant_turn_id] = reply
+            while len(self._projected) > _BARGE_INS_KEPT:
+                del self._projected[next(iter(self._projected))]
+        return taken
+
+    def remembered(self) -> tuple[_BargedInReply, ...]:
+        return tuple(self._projected.values())
 
     def forget(self, turn_id: str) -> None:
         self._waiting.pop(turn_id, None)
 
     def clear(self) -> None:
         self._waiting.clear()
+        self._projected.clear()
 
 
 @dataclass(frozen=True, slots=True)
@@ -6143,7 +6160,11 @@ def _reply_request(frame: LLMContextFrame, generation: int | None) -> LLMContext
     return request
 
 
-def _provider_request(frame: LLMContextFrame) -> LLMContextFrame:
+def _provider_request(
+    frame: LLMContextFrame,
+    *,
+    prior_barged_in: tuple[_BargedInReply, ...] = (),
+) -> LLMContextFrame:
     """The provider's own copy of a request: ordinary, so an interruption cuts it."""
     if not isinstance(frame, _ReplyRequestFrame):
         return frame
@@ -6158,8 +6179,28 @@ def _provider_request(frame: LLMContextFrame) -> LLMContextFrame:
     if frame.history_excluding_rows and isinstance(frame.context, DialogueContext):
         frame.context.omit_rows(frame.history_excluding_rows)
     if isinstance(frame.context, DialogueContext):
+        current_barge_ids = {reply.assistant_turn_id for reply in frame.barged_in}
         for reply in frame.barged_in:
-            _project_barge_in(frame.context, reply)
+            _project_barge_in(frame.context, reply, include_note=True)
+        for prior in prior_barged_in:
+            if prior.assistant_turn_id not in current_barge_ids:
+                _project_barge_in(frame.context, prior, include_note=False)
+        if recovery is None:
+            if frame.voice_turns:
+                first_row: int | None = min(turn.row for turn in frame.voice_turns)
+            else:
+                candidates = [
+                    r
+                    for r in (
+                        *frame.covered_turn_ids,
+                        _answered_turn(frame),
+                        frame.history_through_row,
+                    )
+                    if r is not None
+                ]
+                first_row = min(candidates) if candidates else None
+            if first_row is not None and frame.context.holds(first_row):
+                frame.context.reposition_before(first_row, _is_memory_note)
     request = LLMContextFrame(context=frame.context)
     request.metadata.update(frame.metadata)
     user_turn = recovery.target.id if recovery is not None else _answered_turn(frame) or frame.history_through_row
@@ -7889,7 +7930,10 @@ class TurnRelay(FrameProcessor):
             note = language_pin_note(reply)
         else:
             note = reply_language_reminder(reply)
-        row = request.voice_turns[-1].row
+        row = request.voice_turns[0].row
+        if len(request.voice_turns) > 1:
+            later_rows = frozenset(turn.row for turn in request.voice_turns[1:])
+            context.discard_notes(later_rows)
         language_note: LLMContextMessage = {"role": "system", "content": note}
         if note != language_pin_note(reply) or language_note not in context.get_messages():
             context.note_before(row, language_note)
@@ -9001,18 +9045,28 @@ _CONTINUATION_NOTE: Final = (
 )
 
 
+def _is_continuation_note(message: LLMContextMessage) -> bool:
+    return (
+        isinstance(message, dict)
+        and message.get("role") == "system"
+        and message.get("content") == _CONTINUATION_NOTE
+    )
+
+
 def _carry_the_held_notes(
     frame: _ReplyRequestFrame, held: _ReplyRequestFrame | None, *, notes_allowed: bool
 ) -> None:
     """A request that took a held reply over asks what that one asked too: the tone
-    notes it carried, each before its own message, and, after voice, that the owner's
-    messages are one thought."""
+    notes it carried, each before its own message, and, after voice, one single
+    continuation note ahead of the first piece of the coalesced thought."""
     if held is None or not isinstance(frame.context, DialogueContext):
         return
     context = frame.context
     if notes_allowed and isinstance(held.context, DialogueContext):
         noted = {row for row, _note in context.notes()}
         for row, note in held.context.notes():
+            if _is_continuation_note(note):
+                continue
             if row not in noted and context.note_before(row, deepcopy(note)):
                 noted.add(row)
         anchored = {anchor.turn_id for anchor in frame.emotion_anchors}
@@ -9020,13 +9074,23 @@ def _carry_the_held_notes(
             *frame.emotion_anchors,
             *(anchor for anchor in held.emotion_anchors if anchor.turn_id not in anchored),
         )
-    first = held.history_through_row
+    earliest_candidates = [
+        r
+        for r in (
+            *(t.row for t in held.voice_turns),
+            *(t.row for t in frame.voice_turns),
+            held.history_through_row,
+        )
+        if r is not None
+    ]
+    first = min(earliest_candidates) if earliest_candidates else None
     if (
         held.metadata.get("therapy.client_turn_ids")
         and first is not None
-        and first != frame.history_through_row
+        and held.history_through_row != frame.history_through_row
         and context.holds(first)
     ):
+        context.discard_matching_notes(_is_continuation_note)
         context.note_before(first, {"role": "system", "content": _CONTINUATION_NOTE})
 
 
@@ -9059,12 +9123,14 @@ class _ForegroundReplyDeadline(FrameProcessor):
         notes_allowed: Callable[[], bool] = lambda: True,
         typed_request_arrived: Callable[[], None] = lambda: None,
         barged_in: Callable[[Iterable[object]], tuple[_BargedInReply, ...]] = lambda _turns: (),
+        prior_barged_in: Callable[[], tuple[_BargedInReply, ...]] = lambda: (),
         prepare_voice_reply: Callable[[_ReplyRequestFrame], tuple[Frame, ...]] | None = None,
     ) -> None:
         _initialize_frame_processor(self)
         self._typed_request_arrived = typed_request_arrived
         #: The replies the owner talked over with these turns, taken for their request.
         self._barged_in = barged_in
+        self._prior_barged_in = prior_barged_in
         self._floor = floor
         self._floor_holds = floor_holds
         self._floor_held = floor_held
@@ -9181,9 +9247,8 @@ class _ForegroundReplyDeadline(FrameProcessor):
                     return
                 if epoch != self._finalizer.dispatch_epoch:
                     return
-            withdrawn = self._finalizer.replacement_withdrawn_row
-            if withdrawn is not None and isinstance(frame, _ReplyRequestFrame):
-                frame.history_excluding_rows = frame.history_excluding_rows | {withdrawn}
+            # W0-3: replacing a reconnect courtesy releases U1's courtesy claim without
+            # deleting U1 from V2's LLM conversation history (the user sees U1 above V2).
             if isinstance(frame, _ReplyRequestFrame) and self._prepare_voice_reply is not None:
                 output = self._prepare_voice_reply(frame)
                 self._finalizer.voice_reply_language = frame.voice_reply_language
@@ -9195,7 +9260,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
                             snapshot.metadata[_POLICY_USER_TURN] = frame.metadata[_POLICY_USER_TURN]
                 for settings in output:
                     await self.push_frame(settings, direction)
-            frame = _provider_request(frame)
+            frame = _provider_request(frame, prior_barged_in=self._prior_barged_in())
             if self._guarded_provider is not None:
                 guarded = await self._guarded_provider(frame)
                 if guarded is not None:
@@ -15434,6 +15499,8 @@ async def run_bot(
         `wordless`, one it cut off there before any of its words did."""
         lost = reply_ledger.cut_off_by(interruption, wordless)
         if lost:
+            for turn_id in lost:
+                replies_in_context.never_entered(turn_id)
             _release_off_the_loop(
                 "therapy-reply-release-downstream", _let_go_on_their_way, lost
             )
@@ -16109,7 +16176,12 @@ async def run_bot(
             session_has_user_turn = True
             try:
                 stored_turn_id = store.add_turn(
-                    session_id, "user", TEXT, language, text
+                    session_id,
+                    "user",
+                    TEXT,
+                    language,
+                    text,
+                    client_turn_id=f"webrtc-text:{uuid.uuid4().hex}",
                 )
             except Exception:
                 _persisted("turn", "error")
@@ -17985,6 +18057,7 @@ async def run_bot(
                 notes_allowed=lambda: active_style != "short_clear",
                 typed_request_arrived=_a_typed_request_arrived,
                 barged_in=barge_ins.take,
+                prior_barged_in=barge_ins.remembered,
             ),
             llm,
             foreground_reply_finalizer,

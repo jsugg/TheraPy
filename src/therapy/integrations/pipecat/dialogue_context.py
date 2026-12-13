@@ -1,6 +1,6 @@
 """Stored dialogue identity alongside Pipecat's provider-compatible messages."""
 
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -151,6 +151,49 @@ class DialogueContext(LLMContext):
                 self._notes.append((row, note))
                 return True
         return False
+
+    def reposition_before(
+        self,
+        anchor: int,
+        predicate: Callable[[LLMContextMessage], bool],
+    ) -> bool:
+        """Move matching standalone system notes immediately ahead of `anchor` and its notes."""
+        target = self._rows.get(anchor)
+        if target is None:
+            return False
+        messages = self.get_messages()
+        matching = [item for item in messages if predicate(item)]
+        if not matching:
+            return False
+        matching_ids = {id(item) for item in matching}
+        kept = [item for item in messages if id(item) not in matching_ids]
+        anchor_note_ids = {id(note) for row, note in self._notes if row == anchor}
+        insert_at = next(
+            (
+                index
+                for index, item in enumerate(kept)
+                if item is target or id(item) in anchor_note_ids
+            ),
+            len(kept),
+        )
+        kept[insert_at:insert_at] = matching
+        self._notes = [
+            (row, note) for row, note in self._notes if id(note) not in matching_ids
+        ]
+        super().set_messages(kept)
+        return True
+
+    def discard_matching_notes(
+        self, predicate: Callable[[LLMContextMessage], bool]
+    ) -> None:
+        """Remove request-only notes matching `predicate` without touching dialogue rows."""
+        omitted = {
+            id(note) for _row, note in self._notes if predicate(note)
+        }
+        if omitted:
+            self.set_messages(
+                [item for item in self.get_messages() if id(item) not in omitted]
+            )
 
     def install_words_before(
         self, anchor: int, row: int, role: str, words: str

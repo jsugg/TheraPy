@@ -4197,12 +4197,17 @@ class MemoryStore:
                 )
             elif connection.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is None:
                 raise KeyError(session_id)
+            stored_client_turn_id = (
+                submission_id
+                if submission_id is not None
+                else f"http-text:{uuid.uuid4().hex}"
+            )
             row = connection.execute(
                 """
                 INSERT INTO turns (session_id, ts, role, modality, language, text, client_turn_id, presentation_seq)
                 VALUES (?, ?, 'user', 'text', ?, ?, ?, ?) RETURNING id
                 """,
-                (session_id, now, language, text, submission_id, _next_presentation_seq(connection, session_id)),
+                (session_id, now, language, text, stored_client_turn_id, _next_presentation_seq(connection, session_id)),
             ).fetchone()
             assert row is not None
             title = provisional_title(text)
@@ -6284,6 +6289,7 @@ def _answer_user_turn(
             answers_turn_id=answers_turn_id,
             claim_tokens=claim_tokens,
             unbound_of_the_turn=unbound_of_the_turn,
+            member_turn_ids=(*covered_turn_ids, *claimed_members.values()),
         )
         if previous_head is not None:
             _resume_ordinal_head(connection, session_id, previous_head)
@@ -6349,6 +6355,7 @@ def _answer_with_stored_reply(
     answers_turn_id: int | None,
     claim_tokens: Mapping[str, str],
     unbound_of_the_turn: Sequence[str],
+    member_turn_ids: Sequence[int] = (),
 ) -> VoiceReplyWriteResult:
     """Key a reply stored before its turn was recognized (the intake deadline's note)
     to that turn and bind the turn's intakes to it, in the caller's write transaction.
@@ -6371,6 +6378,10 @@ def _answer_with_stored_reply(
         connection.execute(
             "UPDATE turns SET answers_turn_id = ? WHERE id = ?",
             (answers_turn_id, reply_turn_id),
+        )
+    if member_turn_ids:
+        _settle_answer_members(
+            connection, session_id, reply_turn_id, answers_turn_id, member_turn_ids
         )
     for turn, claim in claim_tokens.items():
         update = connection.execute(
