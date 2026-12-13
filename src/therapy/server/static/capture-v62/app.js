@@ -1208,7 +1208,14 @@ function placeSettledTranscript(added, sentAt, presentationSeq) {
   }
 }
 
-function reconcileTypedEcho(text, language, turnId = null, sessionId = null, sourceChannel = null) {
+function reconcileTypedEcho(
+  text,
+  language,
+  turnId = null,
+  sessionId = null,
+  sourceChannel = null,
+  presentationSeq = null,
+) {
   for (let i = pendingTypedEchoes.length - 1; i >= 0; i -= 1) {
     const p = pendingTypedEchoes[i];
     const staleElement = !p.element?.isConnected;
@@ -1225,14 +1232,25 @@ function reconcileTypedEcho(text, language, turnId = null, sessionId = null, sou
   const [{ element, timer }] = pendingTypedEchoes.splice(index, 1);
   clearTimeout(timer);
   element.removeAttribute("data-awaiting-echo");
+  element.removeAttribute("data-echo-timed-out");
   element.dataset.echoReceived = "true";
   if (turnId != null && !element.dataset.turnId) {
     element.dataset.turnId = String(turnId);
   }
-  // The optimistic bubble was placed before the server named its language, so
-  // a change belongs *above* it rather than as a tag inside it.
-  const divider = languageDivider(language);
-  if (divider) element.before(divider);
+  const effectiveSessionId = sessionId || openSessionId || null;
+  if (effectiveSessionId && !element.dataset.sessionId) {
+    element.dataset.sessionId = String(effectiveSessionId);
+  }
+  if (Number.isSafeInteger(presentationSeq) && element.dataset.presentationSeq === undefined) {
+    element.dataset.presentationSeq = String(presentationSeq);
+  }
+  // Bind the echoed language onto the bubble so subsequent out-of-order
+  // inserts rebuild language dividers identically to a reopened session.
+  const label = languageLabel(language);
+  if (label) {
+    element.dataset.language = label;
+    rederiveLanguageDividers();
+  }
   if (waitingVoiceTurns.size > 0) syncWaitingVoiceIndicator();
   return true;
 }
@@ -1274,9 +1292,11 @@ function renderHistoryOnce(
     renderKeptPublications();
     scrollTranscriptToLatest();
   } else {
-    const awaitingEchoes = [...chat.querySelectorAll(".msg[data-awaiting-echo]")];
+    const awaitingEchoes = [
+      ...chat.querySelectorAll(".msg[data-awaiting-echo], .msg[data-echo-timed-out]"),
+    ];
     const settledCount = chat.querySelectorAll(
-      ".msg:not([data-voice-pending]):not([data-awaiting-echo]):not([data-queued])"
+      ".msg:not([data-voice-pending]):not([data-awaiting-echo]):not([data-echo-timed-out]):not([data-queued])"
       + ":not([data-voice-unheard]):not([data-voice-unsent])"
       + ":not([data-voice-storage-full]):not([data-voice-recovery-unavailable])"
       + ":not([data-voice-kept-publication]):not([data-voice-still-finishing])"
@@ -1294,7 +1314,7 @@ function renderHistoryOnce(
     if (turns.length > settledCount) {
       const priorUserTextCounts = new Map();
       for (const el of chat.querySelectorAll(
-        ".msg.user[data-typed-turn]:not([data-awaiting-echo]):not([data-queued])",
+        ".msg.user[data-typed-turn]:not([data-awaiting-echo]):not([data-echo-timed-out]):not([data-queued])",
       )) {
         const t = el.textContent || "";
         priorUserTextCounts.set(t, (priorUserTextCounts.get(t) || 0) + 1);
@@ -1339,6 +1359,34 @@ function renderHistoryOnce(
       ensureAudioTurnAdmissionNotice();
       renderKeptPublications();
       scrollTranscriptToLatest();
+    } else if (turns.length) {
+      const unresolved = [...chat.querySelectorAll(".msg.user[data-typed-turn]:not([data-turn-id])")];
+      if (unresolved.length) {
+        const knownIds = new Set(
+          [...chat.querySelectorAll(".msg[data-turn-id]")].map((el) => el.dataset.turnId),
+        );
+        const candidates = turns.filter(
+          (turn) => turn.role === "user" && turn.modality === "text"
+            && turn.id != null && !knownIds.has(String(turn.id)),
+        );
+        for (const el of unresolved) {
+          const idx = candidates.findIndex((turn) => (turn.text || "") === (el.textContent || ""));
+          if (idx < 0) continue;
+          const [matched] = candidates.splice(idx, 1);
+          bindMessageTurn(el, matched);
+          el.removeAttribute("data-awaiting-echo");
+          el.removeAttribute("data-echo-timed-out");
+          el.dataset.echoReceived = "true";
+          const label = languageLabel(matched.language);
+          if (label && !el.dataset.language) el.dataset.language = label;
+          const pIdx = pendingTypedEchoes.findIndex((p) => p.element === el);
+          if (pIdx >= 0) {
+            clearTimeout(pendingTypedEchoes[pIdx].timer);
+            pendingTypedEchoes.splice(pIdx, 1);
+          }
+        }
+        rederiveLanguageDividers();
+      }
     }
   }
   reconcileDurableVoiceIntakeHistory(voiceIntakes);
@@ -7681,6 +7729,7 @@ async function connect(
           if (!settleDurableAudioTranscript(msg.turn_id, msg.session_id)) {
             settleAcceptedAudioTurn(msg.turn_id, { keepFirstRender: durableVoiceNotices.has(msg.turn_id) });
           }
+          if (waiting?.isConnected) waiting.remove();
         }
         const isTypedTranscript =
           msg.role === "user" &&
@@ -7694,6 +7743,7 @@ async function connect(
               msg.id ?? msg.row_id ?? null,
               msg.session_id ?? null,
               dataChannel,
+              msg.presentation_seq ?? null,
             ))) {
           const added = addMessage(msg.role, msg.text, msg.language, msg);
           placeSettledTranscript(added, sentAt, msg.presentation_seq);
@@ -8267,6 +8317,9 @@ function sendText(value = $("text").value, waiting = null) {
   };
   pending.timer = setTimeout(() => {
     element.removeAttribute("data-awaiting-echo");
+    if (!element.dataset.turnId && element.dataset.echoReceived !== "true") {
+      element.dataset.echoTimedOut = "true";
+    }
     telemetry.enqueue({ name: "transcript_echo_timeout", outcome: "timeout" });
   }, 30000);
   pendingTypedEchoes.push(pending);

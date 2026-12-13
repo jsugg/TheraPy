@@ -275,7 +275,19 @@ function acceptsTranscriptEvent(message) {
 }
 
 function replaceAuthoritativeTranscript(sessionId, rows, generation, persona, intakes, watermark = 0) {
-  const awaitingEchoes = [...chat.querySelectorAll(".msg[data-awaiting-echo]")];
+  const sameSession = sessionId === openSessionId;
+  const unacknowledgedEchoes = sameSession
+    ? [...chat.querySelectorAll(".msg[data-awaiting-echo], .msg[data-echo-timed-out]")]
+    : [];
+  const priorUserTextCounts = new Map();
+  if (sameSession) {
+    for (const el of chat.querySelectorAll(
+      ".msg.user[data-typed-turn]:not([data-awaiting-echo]):not([data-echo-timed-out]):not([data-queued])",
+    )) {
+      const t = el.textContent || "";
+      priorUserTextCounts.set(t, (priorUserTextCounts.get(t) || 0) + 1);
+    }
+  }
   setOpenSession(sessionId);
   activeTranscriptGeneration = generation;
   pendingAssistantAttachments.clear();
@@ -287,7 +299,36 @@ function replaceAuthoritativeTranscript(sessionId, rows, generation, persona, in
   renderedLanguage = "";
   chat.replaceChildren();
   for (const row of rows) addMessage(row.role, row.text, row.language, row, persona);
-  for (const element of awaitingEchoes) chat.appendChild(element);
+  if (unacknowledgedEchoes.length) {
+    const newUserTextCounts = new Map();
+    for (const row of rows) {
+      if (row.role === "user" && row.modality === "text") {
+        const t = row.text || "";
+        newUserTextCounts.set(t, (newUserTextCounts.get(t) || 0) + 1);
+      }
+    }
+    const newlyLandedByText = new Map();
+    for (const [t, count] of newUserTextCounts.entries()) {
+      const delta = count - (priorUserTextCounts.get(t) || 0);
+      if (delta > 0) newlyLandedByText.set(t, delta);
+    }
+    for (const element of unacknowledgedEchoes) {
+      const t = element.textContent || "";
+      const remaining = newlyLandedByText.get(t) || 0;
+      if (remaining > 0) {
+        newlyLandedByText.set(t, remaining - 1);
+        if (typeof pendingTypedEchoes !== "undefined") {
+          const pIdx = pendingTypedEchoes.findIndex((p) => p.element === element);
+          if (pIdx >= 0) {
+            clearTimeout(pendingTypedEchoes[pIdx].timer);
+            pendingTypedEchoes.splice(pIdx, 1);
+          }
+        }
+      } else {
+        chat.appendChild(element);
+      }
+    }
+  }
   drawQueuedMessagesForOpenSession();
   for (const entry of audioTurnOutbox.values()) ensurePendingAudioTurnBubble(entry);
   ensureUnsentAudioTurnDraftBubbles();
@@ -456,16 +497,31 @@ function reconcileCanonicalVoiceTurns(turns) {
       const existing = chat.querySelector(selector)
         || (pending && !pending.manualRetry && pending.bubble?.isConnected ? pending.bubble : null);
       if (!existing?.dataset.turnId) {
+        const sentAt = existing ? document.createComment("sent") : null;
+        if (sentAt) existing.before(sentAt);
         const before = chat.lastChild;
         const message = addMessage(turn.role, turn.text, turn.language, turn);
-        if (existing && message.dataset.presentationSeq) {
+        if (existing) {
           existing.remove();
-        } else if (existing) {
-          // A language divider travels with the message it introduces.
-          const appended = [];
-          for (let node = before.nextSibling; node; node = node.nextSibling) appended.push(node);
-          existing.replaceWith(...appended);
+          if (typeof waitingAudioTurnBubbles !== "undefined") {
+            const held = waitingAudioTurnBubbles.get(clientTurnId);
+            if (held) {
+              held.bubble?.remove();
+              waitingAudioTurnBubbles.delete(clientTurnId);
+            }
+          }
+          if (typeof placeSettledTranscript === "function") {
+            placeSettledTranscript(message, sentAt, turn.presentation_seq);
+          } else if (sentAt?.isConnected) {
+            // A language divider travels with the message it introduces.
+            const appended = [];
+            for (let node = before?.nextSibling; node; node = node.nextSibling) appended.push(node);
+            sentAt.replaceWith(...appended);
+          }
+        } else if (typeof placeSettledTranscript === "function") {
+          placeSettledTranscript(message, null, turn.presentation_seq);
         }
+        sentAt?.remove();
       } else if (turn.role === "user") {
         upgradePersistedMessage(turn.role, turn.text, turn);
       }
@@ -525,19 +581,39 @@ function markDurableVoiceRetryable(turnId) {
 
 function waitingAudioTurnBubble(turnId) {
   const pending = pendingDurableAudioTurns.get(turnId);
+  const waitingEntry = typeof waitingAudioTurnBubbles !== "undefined"
+    ? waitingAudioTurnBubbles.get(turnId) : null;
+  const waiting = waitingEntry
+    && (typeof conversationOwnershipToken === "undefined"
+      || waitingEntry.owner === conversationOwnershipToken)
+    ? waitingEntry.bubble : null;
   const bubble = (pending?.manualRetry ? null : pending?.bubble)
-    || audioTurnOutbox.get(turnId)?.pendingBubble;
-  return bubble?.isConnected ? bubble : null;
+    || audioTurnOutbox.get(turnId)?.pendingBubble
+    || waiting;
+  if (bubble?.isConnected) return bubble;
+  if (typeof turnId !== "string" || !turnId) return null;
+  return chat.querySelector(
+    `.msg.user[data-client-turn-id="${CSS.escape(turnId)}"]:not([data-turn-id])`,
+  );
 }
 
 function settleDurableAudioTranscript(turnId, sessionId) {
+  let settled = false;
+  if (typeof waitingAudioTurnBubbles !== "undefined") {
+    const held = waitingAudioTurnBubbles.get(turnId);
+    if (held) {
+      held.bubble?.remove();
+      waitingAudioTurnBubbles.delete(turnId);
+      settled = true;
+    }
+  }
   const pending = pendingDurableAudioTurns.get(turnId);
   if (!pending) {
     if (!durableVoiceNotices.has(turnId)) forgetAudioTurnFirstRender(turnId);
-    return false;
+    return settled;
   }
-  if (pending.sessionId && sessionId && pending.sessionId !== sessionId) return false;
-  if (pending.manualRetry) return false;  // Existing words do not settle the new attempt.
+  if (pending.sessionId && sessionId && pending.sessionId !== sessionId) return settled;
+  if (pending.manualRetry) return settled;  // Existing words do not settle the new attempt.
   clearTimeout(pending.statusTimer);
   clearTimeout(pending.deadlineTimer);
   pending.bubble?.remove();

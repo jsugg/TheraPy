@@ -2173,9 +2173,9 @@ def test_r9_http_cancellation_accurate_pending_note_and_blocked_worker_bounds(
             orig_tf = getattr(MemoryStore, typed_field)
 
             def _stall_typed(self: MemoryStore, *args: object) -> object:
-                if not tp_ent.is_set():
+                if args and args[0] == sid_t and not tp_ent.is_set():
                     tp_ent.set()
-                    tp_rel.wait(10.0)
+                    tp_rel.wait(16.0)
                 assert callable(orig_tf)
                 return orig_tf(self, *args)
 
@@ -2190,7 +2190,11 @@ def test_r9_http_cancellation_accurate_pending_note_and_blocked_worker_bounds(
             ) -> None:
                 await vp._deliver_audio_turn(handler, tr, "tp-v1")  # pyright: ignore[reportPrivateUsage]
                 await vp._until(lambda: st_t.voice_intake("tp-v1") is not None, "tp-v1", 4.0)  # pyright: ignore[reportPrivateUsage]
-                await handler(tr, {"type": "user_text", "text": "Typed question"}, "client")
+                # Start user_text concurrently so the assertion proves the answer
+                # arrives BEFORE the blocked worker is released (kills typed-read mutants).
+                send_task = asyncio.create_task(
+                    handler(tr, {"type": "user_text", "text": "Typed question"}, "client")
+                )
                 try:
                     assert await asyncio.to_thread(tp_ent.wait, 5.0)
                     await vp._until(  # pyright: ignore[reportPrivateUsage]
@@ -2198,13 +2202,14 @@ def test_r9_http_cancellation_accurate_pending_note_and_blocked_worker_bounds(
                             r["role"] == "assistant" for r in st_t.session_turns(sid_t)
                         ),
                         "typed question answered while worker still blocked",
-                        4.0,
+                        5.0,
                     )
                     assert calls_t
                     assert calls_t[0].said("user") == ["Typed question"]
                 finally:
                     tp_rel.set()
                     stt_t.set()
+                    await send_task
 
             with finalizing_runner(15.0) as runner_t:
                 vp._run_bot_with_delivery(  # pyright: ignore[reportPrivateUsage]
@@ -2213,3 +2218,330 @@ def test_r9_http_cancellation_accurate_pending_note_and_blocked_worker_bounds(
 
     for typed_field_name in ("turn_presentation_seq", "has_earlier_pending_voice_intakes"):
         _run_typed_worker_case(typed_field_name)
+
+
+def test_r10_cancellation_retry_observation_snapshot_and_absorb_contracts(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """Permanent regressions for Wave 0 R10 Findings #1, #2, #3, #7, and #10."""
+    import asyncio
+    import inspect
+    import sqlite3
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.suites.integration import test_voice_turn_pipeline as vp
+    from tests.utils.type_contracts import HttpTestClient
+    from tests.utils.voice_pipeline_scenario import finalizing_runner
+    from therapy.dialogue import responder, text_turn
+    from therapy.integrations.pipecat import pipeline as p
+    from therapy.memory.store import MemoryStore
+    from therapy.server import app as server_app
+
+    # 1. R10 P1 #2: Cancelling right after durable HTTP acceptance (before
+    #    turn_presentation_seq completes) does not lose the observation on retry.
+    d_obs = data_dir / "r10-obs-cancel"
+    d_obs.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d_obs))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+        svc_obs = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+        st_obs = svc_obs.store
+        sid_obs = st_obs.create_session()
+        words = "My dog is named Lyra."
+        obs_ent, obs_rel = threading.Event(), threading.Event()
+        orig_seq = st_obs.turn_presentation_seq
+
+        def _hold_seq(session_id: str, turn_id: int) -> int | None:
+            obs_ent.set()
+            obs_rel.wait(5.0)
+            return orig_seq(session_id, turn_id)
+
+        mp.setattr(st_obs, "turn_presentation_seq", _hold_seq)
+
+        async def _exercise_obs() -> None:
+            first = asyncio.create_task(
+                svc_obs.turn(words, "en", session_id=sid_obs, submission_id="same-obs")
+            )
+            try:
+                assert await asyncio.to_thread(obs_ent.wait, 4.0)
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+            finally:
+                obs_rel.set()
+            reply = await svc_obs.turn(
+                words, "en", session_id=sid_obs, submission_id="same-obs"
+            )
+            assert reply.answer_id > 0
+            for _ in range(50):
+                if svc_obs.model.pending_observations(sid_obs, include_processed=True):
+                    break
+                await asyncio.sleep(0.02)
+            obs = svc_obs.model.pending_observations(sid_obs, include_processed=True)
+            rows = st_obs.session_turns(sid_obs)
+            assert [r["role"] for r in rows] == ["user", "assistant"]
+            assert [r["text"] for r in obs] == [words]
+
+        asyncio.run(_exercise_obs())
+
+    # 2. R10 P2 #7: Contended SQLite admission runs off-loop so /health stays responsive.
+    d_adm = data_dir / "r10-admit-health"
+    d_adm.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d_adm))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+        st_adm = MemoryStore(d_adm)
+        sid_adm = st_adm.create_session()
+        adm_ent, adm_go, adm_try = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        orig_seq_adm = MemoryStore.turn_presentation_seq
+        orig_admit_adm = MemoryStore.admit_reconnect_answer
+
+        def _seq_adm(self: MemoryStore, s: str, tid: int) -> int | None:
+            if s == sid_adm:
+                adm_ent.set()
+                assert adm_go.wait(4.0)
+            return orig_seq_adm(self, s, tid)
+
+        def _admit_adm(self: MemoryStore, *args: object, **kwargs: object) -> bool:
+            if args and args[0] == sid_adm:
+                adm_try.set()
+            return orig_admit_adm(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        mp.setattr(MemoryStore, "turn_presentation_seq", _seq_adm)
+        mp.setattr(MemoryStore, "admit_reconnect_answer", _admit_adm)
+        lock_db = sqlite3.connect(st_adm._db_path)  # pyright: ignore[reportPrivateUsage]
+        try:
+            with TestClient(server_app.app) as raw_client_adm, ThreadPoolExecutor(2) as pool:
+                client_adm = cast(HttpTestClient, raw_client_adm)
+                post = pool.submit(
+                    client_adm.post,
+                    "/api/turn",
+                    json={"session_id": sid_adm, "text": "A question", "language": "en"},
+                )
+                assert adm_ent.wait(5.0)
+                lock_db.execute("BEGIN IMMEDIATE")
+                adm_go.set()
+                assert adm_try.wait(3.0)
+                t0 = time.monotonic()
+                health = pool.submit(client_adm.get, "/health")
+                health_resp = health.result(timeout=0.8)
+                assert health_resp.status_code == 200
+                assert time.monotonic() - t0 < 0.8
+                lock_db.rollback()
+                post_resp = post.result(timeout=12.0)
+                assert post_resp.status_code == 200
+        finally:
+            adm_go.set()
+            if lock_db.in_transaction:
+                lock_db.rollback()
+            lock_db.close()
+
+    # 3. R10 P1 #1: Cancellation during SQLite writer lock returns CancelledError
+    #    promptly and retries background release past transient OperationalError.
+    d_cln = data_dir / "r10-cleanup-retry"
+    d_cln.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d_cln))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        mp.setattr(text_turn, "_HTTP_VOICE_HOLD_DEADLINE_S", 0.2)
+        _reset_app_singletons()
+        svc_cln = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+        st_cln = svc_cln.store
+        sid_cln = st_cln.create_session()
+        st_cln.accept_voice_intake(sid_cln, "v-cln", b"\x01\x02" * 1600, 16000)
+        cln_ent, cln_rel, cln_done = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        rel_attempts = 0
+        orig_rel_cln = st_cln.release_reconnect_answer
+
+        def _block_adv(_s: str, _p: int) -> bool:
+            cln_ent.set()
+            cln_rel.wait(5.0)
+            return True
+
+        def _flaky_rel(*args: object, **kwargs: object) -> tuple[int, str] | None:
+            nonlocal rel_attempts
+            rel_attempts += 1
+            if rel_attempts == 1:
+                raise sqlite3.OperationalError("database is locked")
+            try:
+                return orig_rel_cln(*args, **kwargs)  # type: ignore[arg-type]
+            finally:
+                cln_done.set()
+
+        mp.setattr(st_cln, "has_earlier_pending_voice_intakes", _block_adv)
+        mp.setattr(st_cln, "release_reconnect_answer", _flaky_rel)
+
+        async def _exercise_cleanup() -> None:
+            t_task = asyncio.create_task(
+                svc_cln.turn(
+                    "Could we talk?", "en", session_id=sid_cln, submission_id="same-cln"
+                )
+            )
+            try:
+                assert await asyncio.to_thread(cln_ent.wait, 5.0)
+                row_id = cast(int, st_cln.session_turns(sid_cln)[0]["id"])
+                assert st_cln.reconnect_lease_expiry(sid_cln, row_id) is not None
+                t_cancel = time.monotonic()
+                t_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await t_task
+                assert time.monotonic() - t_cancel < 0.8
+            finally:
+                cln_rel.set()
+            assert await asyncio.to_thread(cln_done.wait, 5.0)
+            await asyncio.sleep(0.05)
+            assert rel_attempts >= 2
+            assert st_cln.reconnect_lease_expiry(sid_cln, row_id) is None
+            retry_reply = await svc_cln.turn(
+                "Could we talk?", "en", session_id=sid_cln, submission_id="same-cln"
+            )
+            assert retry_reply.answer_id > 0
+
+        asyncio.run(_exercise_cleanup())
+
+    # 4. R10 P1 #3: A failed voice intake retried between the advisory check and
+    #    the canonical history snapshot still supplies the pending-recording note.
+    d_ret = data_dir / "r10-retry-note"
+    d_ret.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d_ret))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        mp.setattr(text_turn, "_HTTP_VOICE_HOLD_DEADLINE_S", 0.25)
+        _reset_app_singletons()
+        st_ret = MemoryStore(d_ret)
+        sid_ret = st_ret.create_session()
+        st_ret.accept_voice_intake(sid_ret, "earlier", b"\x01\x02" * 1600, 16000)
+        claim = st_ret.claim_voice_intake("earlier", claimant="init", lease_seconds=30.0)
+        assert claim is not None
+        assert claim.claim_token is not None
+        assert st_ret.finish_voice_intake("earlier", "failed", claim_token=claim.claim_token)
+        intake_row = st_ret.voice_intake("earlier")
+        assert intake_row is not None
+        revision = intake_row.revision
+        adv_ev, allow_snap = threading.Event(), threading.Event()
+        prompts: dict[str, list[dict[str, object]]] = {}
+        orig_pend_ret = MemoryStore.has_earlier_pending_voice_intakes
+        orig_resp_ret = responder._DeterministicResponder.respond  # pyright: ignore[reportPrivateUsage]
+
+        def _pend_ret(self: MemoryStore, s: str, pseq: int) -> bool:
+            val = orig_pend_ret(self, s, pseq)
+            if s == sid_ret:
+                adv_ev.set()
+                assert allow_snap.wait(5.0)
+            return val
+
+        async def _rec_resp(
+            self: responder._DeterministicResponder,  # pyright: ignore[reportPrivateUsage]
+            words_arg: str,
+            ctx: object,
+            **kw: object,
+        ) -> str:
+            hist = kw.get("history")
+            if isinstance(hist, list):
+                prompts[words_arg] = list(hist)  # type: ignore[arg-type]
+            return await orig_resp_ret(self, words_arg, ctx, **kw)  # type: ignore[arg-type]
+
+        mp.setattr(MemoryStore, "has_earlier_pending_voice_intakes", _pend_ret)
+        mp.setattr(
+            responder._DeterministicResponder,  # pyright: ignore[reportPrivateUsage]
+            "respond",
+            _rec_resp,
+        )
+        with TestClient(server_app.app) as raw_client_ret, ThreadPoolExecutor(1) as pool:
+            client_ret = cast(HttpTestClient, raw_client_ret)
+            st_ret.accept_voice_intake(sid_ret, "short", b"\x01\x02" * 1600, 16000)
+            c2 = st_ret.claim_voice_intake("short", claimant="c2", lease_seconds=30.0)
+            assert c2 is not None
+            assert c2.claim_token is not None
+            post_ret = pool.submit(
+                client_ret.post,
+                "/api/turn",
+                json={"session_id": sid_ret, "text": "Did you hear it?", "language": "en"},
+            )
+            time.sleep(0.35)
+            assert st_ret.finish_voice_intake("short", "failed", claim_token=c2.claim_token)
+            assert adv_ev.wait(5.0)
+            assert st_ret.retry_failed_voice_intake(sid_ret, "earlier", revision=revision) == "queued"
+            allow_snap.set()
+            resp_ret = post_ret.result(timeout=10.0)
+            assert resp_ret.status_code == 200
+        assert any(
+            m.get("content") == text_turn._HTTP_VOICE_STILL_TRANSCRIBING_NOTE  # pyright: ignore[reportPrivateUsage]
+            for m in prompts["Did you hear it?"]
+        )
+
+    # 5. R10 P2 #10: Held typed question + blocked absorb_pending_check still lets
+    #    the voice turn reach the provider BEFORE the blocked absorb worker releases.
+    d_abs = data_dir / "r10-absorb-held"
+    d_abs.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d_abs))
+        mp.setattr(p, "SmallWebRTCTransport", vp._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
+        mp.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
+        st_a = MemoryStore(d_abs)
+        sid_a = st_a.create_session()
+        gate_a = asyncio.Event()
+        abs_ent, abs_rel = threading.Event(), threading.Event()
+        voice_words = "I named the dog Thor."
+        vp._simulate_stt_on_release(mp, [voice_words], blocked_until=gate_a)  # pyright: ignore[reportPrivateUsage]
+        calls_a = vp._answers_by_name(mp)  # pyright: ignore[reportPrivateUsage]
+        orig_rit = p.run_in_thread
+
+        async def _stall_absorb(
+            kind: object, fn: object, *args: object, **kwargs: object
+        ) -> object:
+            frame = inspect.currentframe()
+            caller = frame.f_back if frame is not None else None
+            if (
+                caller is not None
+                and caller.f_locals.get("operation") == "absorb_pending_check"
+            ):
+                def _held() -> object:
+                    abs_ent.set()
+                    abs_rel.wait(16.0)
+                    return fn(*args, **kwargs)  # type: ignore[operator]
+
+                return await orig_rit(kind, _held)  # type: ignore[arg-type]
+            return await orig_rit(kind, fn, *args, **kwargs)  # type: ignore[arg-type]
+
+        mp.setattr(p, "run_in_thread", _stall_absorb)
+
+        async def _deliver_held(
+            handler: vp._AppMessageHandler,  # pyright: ignore[reportPrivateUsage]
+            tr: object,
+        ) -> None:
+            await vp._deliver_audio_turn(handler, tr, "abs-v1")  # pyright: ignore[reportPrivateUsage]
+            await vp._until(lambda: st_a.voice_intake("abs-v1") is not None, "abs-v1", 4.0)  # pyright: ignore[reportPrivateUsage]
+            await handler(tr, {"type": "user_text", "text": "Did you catch his name?"}, "client")
+            gate_a.set()
+            try:
+                assert await asyncio.to_thread(abs_ent.wait, 5.0)
+                await vp._until(  # pyright: ignore[reportPrivateUsage]
+                    lambda: any(voice_words in req.said("user") for req in calls_a),
+                    "voice reaches provider while absorb worker is still blocked",
+                    6.0,
+                )
+            finally:
+                abs_rel.set()
+
+        with finalizing_runner(20.0) as runner_a:
+            vp._run_bot_with_delivery(  # pyright: ignore[reportPrivateUsage]
+                mp, _deliver_held, new_session=False, resume_session_id=sid_a, runner=runner_a
+            )

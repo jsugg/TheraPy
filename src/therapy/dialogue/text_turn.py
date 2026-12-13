@@ -9,9 +9,11 @@ therefore write the same history into the same store and draw on the same memory
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 
 from therapy import extensions
@@ -65,11 +67,91 @@ from therapy.voice.recovery_policy import (
 #: an earlier still-transcribing voice intake.
 _HTTP_VOICE_HOLD_DEADLINE_S = 8.0
 _BACKGROUND_OBSERVATION_TASKS: set[asyncio.Task[object]] = set()
+_BACKGROUND_RELEASE_TASKS: set[asyncio.Task[object]] = set()
 _HTTP_VOICE_STILL_TRANSCRIBING_NOTE = (
     "[An earlier voice message from the user is still being transcribed and is not yet "
     "available. Answer what they just typed without guessing what the voice message says "
     "or claiming they did not send one.]"
 )
+
+
+def _schedule_background_release(
+    release_fn: Callable[[], tuple[int, str] | None],
+    *,
+    owner: str,
+    generation: str,
+    session_id: str,
+) -> asyncio.Task[object]:
+    """Run reservation release off the event loop, retrying past transient SQLite lock contention."""
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        retry_deadline = (
+            loop.time()
+            + FOREGROUND_REPLY_DEADLINE_S
+            + voice_commit_wait_s(CONNECT_TIMEOUT_S)
+            + 15.0
+        )
+        delay_s = 0.05
+        attempt_num = 0
+        while True:
+            attempt_num += 1
+            try:
+                failure = await asyncio.to_thread(release_fn)
+            except (OSError, sqlite3.Error) as err:
+                remaining = retry_deadline - loop.time()
+                if remaining <= 0:
+                    emit_event(
+                        "text_turn.release_failed",
+                        severity=logging.ERROR,
+                        component="dialogue",
+                        operation="release_reconnect_answer",
+                        outcome="exhausted",
+                        session_id=session_id,
+                        error_type=type(err).__name__,
+                        retry_count=attempt_num,
+                    )
+                    return
+                emit_event(
+                    "text_turn.release_retry",
+                    severity=logging.WARNING,
+                    component="dialogue",
+                    operation="release_reconnect_answer",
+                    outcome="retry",
+                    session_id=session_id,
+                    error_type=type(err).__name__,
+                    retry_count=attempt_num,
+                )
+                await asyncio.sleep(min(delay_s, remaining))
+                delay_s = min(delay_s * 2, 0.5)
+                continue
+            if failure is not None:
+                wake_assistant_commit(
+                    AssistantTurnCommit(owner, generation, session_id, failure[0])
+                )
+            return
+
+    task: asyncio.Task[object] = asyncio.create_task(_run())
+    _BACKGROUND_RELEASE_TASKS.add(task)
+
+    def _done(finished: asyncio.Task[object]) -> None:
+        _BACKGROUND_RELEASE_TASKS.discard(finished)
+        if not finished.cancelled():
+            with suppress(BaseException):
+                exc = finished.exception()
+                if exc is not None:
+                    emit_event(
+                        "text_turn.release_failed",
+                        severity=logging.ERROR,
+                        component="dialogue",
+                        operation="release_reconnect_answer",
+                        outcome="error",
+                        session_id=session_id,
+                        error_type=type(exc).__name__,
+                    )
+
+    task.add_done_callback(_done)
+    return task
 
 
 @dataclass(frozen=True)
@@ -155,6 +237,31 @@ class TextTurnService:
                     await asyncio.sleep(min(delay_s, rem))
                     delay_s = min(delay_s * 2, 0.1)
 
+        # Enqueue the observation with a durable per-turn identity immediately after
+        # durable acceptance (before any await that can be cancelled) and on same-ID
+        # retries so a cancelled first attempt never permanently drops a stored fact
+        # while ON CONFLICT(client_turn_id) guarantees at-most-once storage.
+        def _finish_obs(task: asyncio.Task[object]) -> None:
+            _BACKGROUND_OBSERVATION_TASKS.discard(task)
+            if not task.cancelled():
+                with suppress(BaseException):
+                    task.exception()
+
+        obs_task: asyncio.Task[object] | None = asyncio.create_task(
+            run_in_thread(
+                WorkloadClass.REALTIME,
+                self.model.add_observation,
+                text,
+                session_id=active,
+                language=language,
+                client_turn_id=f"http-turn:{active}:{accepted.turn_id}",
+                require_stored_session=True,
+                expected_generation=generation,
+            )
+        )
+        _BACKGROUND_OBSERVATION_TASKS.add(obs_task)
+        obs_task.add_done_callback(_finish_obs)
+
         # Bound optional presentation-sequence lookup off the event loop so a slow
         # or persistently busy read never stalls peer routes (/health), never
         # consumes the observation budget, and falls back to the committed position.
@@ -167,46 +274,46 @@ class TextTurnService:
         )
         if not pseq_ok or typed_pseq is None:
             typed_pseq = accepted.presentation_seq
-        obs_task: asyncio.Task[object] | None = None
-        if accepted.inserted:
-            # Run observation on an independent background lifecycle so a slow
-            # observation write never stretches the 8-second cap or blocks a ready reply.
-            def _finish_obs(task: asyncio.Task[object]) -> None:
-                _BACKGROUND_OBSERVATION_TASKS.discard(task)
-                if not task.cancelled():
-                    try:
-                        task.exception()
-                    except Exception:
-                        pass
-
-            obs_task = asyncio.create_task(
-                run_in_thread(
-                    WorkloadClass.REALTIME,
-                    self.model.add_observation,
-                    text,
-                    session_id=active,
-                    language=language,
-                    require_stored_session=True,
-                    expected_generation=generation,
-                )
-            )
-            _BACKGROUND_OBSERVATION_TASKS.add(obs_task)
-            obs_task.add_done_callback(_finish_obs)
+        account_for_release = current_account.get()
+        owner_for_release = (
+            account_for_release.account_id
+            if account_for_release
+            else DEFAULT_ACCOUNT_ID
+        )
         processing_failed = False
         safety_action = False
         last_store_error: Exception | None = None
         while True:
             try:
-                if self.store.transcript_generation() != generation:
+                current_gen = await run_in_thread(
+                    WorkloadClass.REALTIME, self.store.transcript_generation
+                )
+                if current_gen != generation:
                     raise StaleTranscriptGenerationError("Transcript changed during admission")
-                answer, processing_failed = self.store.resolved_http_reply(active, accepted.turn_id, generation)
+                answer, processing_failed = await run_in_thread(
+                    WorkloadClass.REALTIME,
+                    self.store.resolved_http_reply,
+                    active,
+                    accepted.turn_id,
+                    generation,
+                )
                 if answer is not None:
                     break
-                if self.store.owed_reconnect_reply(active, turn_id=accepted.turn_id) is None:
+                owed = await run_in_thread(
+                    WorkloadClass.REALTIME,
+                    self.store.owed_reconnect_reply,
+                    active,
+                    turn_id=accepted.turn_id,
+                )
+                if owed is None:
                     # Re-check canonical membership in case the live worker committed a
                     # combined reply right between the two reads.
-                    answer, processing_failed = self.store.resolved_http_reply(
-                        active, accepted.turn_id, generation
+                    answer, processing_failed = await run_in_thread(
+                        WorkloadClass.REALTIME,
+                        self.store.resolved_http_reply,
+                        active,
+                        accepted.turn_id,
+                        generation,
                     )
                     if answer is not None:
                         break
@@ -214,8 +321,12 @@ class TextTurnService:
                 now_mono = loop.time()
                 remaining = deadline - now_mono
                 if remaining <= 0:
-                    answer, processing_failed = self.store.resolved_http_reply(
-                        active, accepted.turn_id, generation
+                    answer, processing_failed = await run_in_thread(
+                        WorkloadClass.REALTIME,
+                        self.store.resolved_http_reply,
+                        active,
+                        accepted.turn_id,
+                        generation,
                     )
                     if answer is not None:
                         break
@@ -225,12 +336,51 @@ class TextTurnService:
                 allow_pending_voice = now_mono >= voice_hold_deadline
                 attempt = uuid.uuid4().hex
                 provider_budget = min(remaining, FOREGROUND_REPLY_DEADLINE_S)
-                admitted = self.store.admit_reconnect_answer(
-                    active, accepted.turn_id, attempt,
-                    hold_seconds=min(remaining, provider_budget + voice_commit_wait_s(CONNECT_TIMEOUT_S)),
-                    refund_window_seconds=warm_timeout_s(), expected_generation=generation,
-                    oldest_first=True, allow_earlier_pending_voice=allow_pending_voice,
+                hold_s = min(
+                    remaining, provider_budget + voice_commit_wait_s(CONNECT_TIMEOUT_S)
                 )
+                admit_future = asyncio.ensure_future(
+                    run_in_thread(
+                        WorkloadClass.REALTIME,
+                        self.store.admit_reconnect_answer,
+                        active,
+                        accepted.turn_id,
+                        attempt,
+                        hold_seconds=hold_s,
+                        refund_window_seconds=warm_timeout_s(),
+                        expected_generation=generation,
+                        oldest_first=True,
+                        allow_earlier_pending_voice=allow_pending_voice,
+                    )
+                )
+                try:
+                    admitted = await asyncio.shield(admit_future)
+                except asyncio.CancelledError:
+                    def _cleanup_late_admit(
+                        done: asyncio.Future[bool],
+                        tok: str = attempt,
+                    ) -> None:
+                        with suppress(BaseException):
+                            if not done.cancelled() and done.result():
+                                def _release_late() -> tuple[int, str] | None:
+                                    with track_display_delivery():
+                                        return self.store.release_reconnect_answer(
+                                            active,
+                                            accepted.turn_id,
+                                            tok,
+                                            language=language,
+                                            never_dispatched=True,
+                                        )
+
+                                _schedule_background_release(
+                                    _release_late,
+                                    owner=owner_for_release,
+                                    generation=generation,
+                                    session_id=active,
+                                )
+
+                    admit_future.add_done_callback(_cleanup_late_admit)
+                    raise
                 last_store_error = None
             except (OSError, sqlite3.Error) as store_error:
                 last_store_error = store_error
@@ -256,7 +406,7 @@ class TextTurnService:
             if not allow_pending_voice:
                 sleep_for = min(sleep_for, max(0.0, voice_hold_deadline - now_mono))
             await asyncio.sleep(sleep_for)
-        if obs_task is not None and not obs_task.done():
+        if not obs_task.done():
             # Give a fast local observation write a brief grace without blocking
             # delivery of a ready reply behind a stalled observation.
             try:
@@ -293,10 +443,11 @@ class TextTurnService:
         typed_pseq: int | None = None,
     ) -> tuple[VoiceReplyWriteResult, bool]:
         dispatched = False
+        committed = False
         safety_action = False
         account = current_account.get()
         owner = account.account_id if account else DEFAULT_ACCOUNT_ID
-        admitted_pending_voice = self.store.consume_admitted_pending_voice(attempt)
+        self.store.consume_admitted_pending_voice(attempt)
         try:
             if extensions.worker_policies():
                 owner = await asyncio.to_thread(canonical_account_id, owner, self.store.data_dir)
@@ -328,7 +479,6 @@ class TextTurnService:
                             await asyncio.sleep(min(delay_s, rem))
                             delay_s = min(delay_s * 2, 0.1)
 
-                advisory_pending: bool | None = None
                 if allow_pending_voice:
                     if typed_pseq is None:
                         pseq_ok, retry_pseq = await _bounded_advisory(
@@ -337,30 +487,25 @@ class TextTurnService:
                         if pseq_ok and retry_pseq is not None:
                             typed_pseq = retry_pseq
                     if typed_pseq is not None:
-                        pending_ok, has_pending = await _bounded_advisory(
+                        await _bounded_advisory(
                             self.store.has_earlier_pending_voice_intakes,
                             session_id,
                             typed_pseq,
                         )
-                        if pending_ok:
-                            advisory_pending = bool(has_pending)
 
                 async with asyncio.timeout_at(deadline):
-                    history, history_has_pending_voice = self._history_with_pending_voice(
-                        session_id, before_turn_id=turn_id
+                    history, history_has_pending_voice = await run_in_thread(
+                        WorkloadClass.REALTIME,
+                        self._history_with_pending_voice,
+                        session_id,
+                        before_turn_id=turn_id,
                     )
-                    # Derive the pending-recording instruction from the same
-                    # canonical state as the provider history (and the admission
-                    # transaction), never contradicting already-transcribed words
-                    # or inventing a recording in a text-only conversation.
+                    # Derive the pending-recording instruction from the exact same
+                    # canonical snapshot as the provider history, so a recording
+                    # retried before dispatch is always reflected while completed
+                    # recordings or text-only sessions never invent one.
                     voice_still_transcribing = bool(
-                        allow_pending_voice
-                        and history_has_pending_voice
-                        and (
-                            advisory_pending
-                            if advisory_pending is not None
-                            else bool(admitted_pending_voice)
-                        )
+                        allow_pending_voice and history_has_pending_voice
                     )
                     if voice_still_transcribing:
                         history.append(
@@ -428,23 +573,43 @@ class TextTurnService:
                     outcome="retry", session_id=session_id, error_type=type(error).__name__,
                 )
                 raise _ProviderAttemptFailed from error
-            with track_display_delivery():
-                answer = self.store.commit_answer(
-                    session_id, turn_id, "text", language, reply,
-                    reconnect_token=attempt, expected_generation=generation,
-                )
+            def _commit() -> VoiceReplyWriteResult:
+                with track_display_delivery():
+                    return self.store.commit_answer(
+                        session_id, turn_id, "text", language, reply,
+                        reconnect_token=attempt, expected_generation=generation,
+                    )
+
+            answer = await run_in_thread(WorkloadClass.REALTIME, _commit)
+            committed = answer.verdict == "won"
             if answer.inserted and answer.verdict == "won":
                 wake_assistant_commit(AssistantTurnCommit(owner, generation, session_id, answer.turn_id, safety_action))
             return answer, safety_action and answer.verdict == "won"
         finally:
-            # A successful commit consumes the token. A losing or interrupted
-            # attempt can release only its own reservation.
-            with track_display_delivery():
-                failure = self.store.release_reconnect_answer(
-                    session_id, turn_id, attempt, language=language, never_dispatched=not dispatched,
+            if not committed:
+                # A successful commit consumes the token. A losing or interrupted
+                # attempt releases only its own reservation off the event loop and
+                # retains retry ownership across transient SQLite write contention.
+                never_dispatched = not dispatched
+
+                def _release() -> tuple[int, str] | None:
+                    with track_display_delivery():
+                        return self.store.release_reconnect_answer(
+                            session_id,
+                            turn_id,
+                            attempt,
+                            language=language,
+                            never_dispatched=never_dispatched,
+                        )
+
+                release_task = _schedule_background_release(
+                    _release,
+                    owner=owner,
+                    generation=generation,
+                    session_id=session_id,
                 )
-            if failure is not None:
-                wake_assistant_commit(AssistantTurnCommit(owner, generation, session_id, failure[0]))
+                with suppress(BaseException):
+                    await asyncio.wait_for(asyncio.shield(release_task), timeout=0.15)
 
     def _history_with_pending_voice(
         self, session_id: str, *, before_turn_id: int
