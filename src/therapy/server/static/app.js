@@ -8869,6 +8869,9 @@ $("boundary-form").addEventListener("submit", async (event) => {
               { count: derivedCount, value: boundary.value, samples: samplesText },
             );
           }
+          if (attempt > 0) {
+            descText = `${I18n.t("neverStorePreviewChanged")}\n\n${descText}`;
+          }
           const confirmed = await confirmSheet(
             titleText,
             descText,

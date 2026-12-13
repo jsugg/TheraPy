@@ -4331,3 +4331,350 @@ def test_r16_approval_token_stale_html_regions_roles_and_cleanup_contracts(
                 db8.execute("SELECT COUNT(*) FROM research_documents").fetchone()[0]
             )
         assert remaining8 == 0
+
+
+def test_r17_restore_v3_html_form_hidden_roles_edited_token_and_admission_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Permanent regressions for all R17 P1 and P2 findings."""
+    import asyncio
+    import base64
+    import json
+    import sqlite3
+    from threading import Event
+    from typing import cast
+
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.suites.integration.test_context import SemanticTestEmbedder
+    from tests.suites.integration.test_research import SemanticEmbedder
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.data import DataSovereignty
+    from therapy.dialogue.text_turn import (
+        TextTurnService,
+        _empty_turn_context,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.knowledge.context import ContextAssembler
+    from therapy.knowledge.insight import InsightService
+    from therapy.knowledge.research import ResearchKB
+    from therapy.server import app as server_app
+
+    def _make_owner(
+        root: Path, mp: pytest.MonkeyPatch
+    ) -> tuple[DataSovereignty, ResearchKB, HttpTestClient]:
+        root.mkdir(parents=True, exist_ok=True)
+        mp.setenv("THERAPY_DATA_DIR", str(root))
+        _reset_app_singletons()
+        data = DataSovereignty(root)
+        kb = ResearchKB(root, embedder=SemanticEmbedder())
+        mp.setattr(server_app, "_model", lambda: data.model)
+        mp.setattr(server_app, "_research", lambda: kb)
+        return data, kb, cast(HttpTestClient, TestClient(server_app.app))
+
+    def _has_bytes(client: HttpTestClient, root: Path, raw: bytes) -> tuple[bool, bool]:
+        exp = cast(dict[str, object], client.get("/api/data/export").json())
+        files = cast(list[dict[str, object]], exp["files"])
+        in_export = any(
+            base64.b64decode(str(f["content_base64"])) == raw for f in files
+        )
+        docs = cast(
+            list[dict[str, object]],
+            ResearchKB(root, embedder=SemanticEmbedder()).export_all()["documents"],
+        )
+        in_lib = any(
+            base64.b64decode(str(d["artifact_base64"])) == raw for d in docs
+        )
+        return in_export, in_lib
+
+    def _apply_with_token(client: HttpTestClient, term: str) -> tuple[int, int]:
+        rule = {"kind": "never_store", "value": term}
+        prev = cast(
+            dict[str, object],
+            client.post("/api/graph/boundaries/preview", json=rule).json()["preview"],
+        )
+        resp = client.post(
+            "/api/graph/boundaries",
+            json={
+                **rule,
+                "expected_total": prev["total"],
+                "expected_research_documents": prev["research_documents"],
+                "expected_approval_token": prev["approval_token"],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        removed = cast(dict[str, int], resp.json()["removed"])
+        return (
+            cast(int, prev["research_documents"]),
+            int(removed["research_documents_removed"]),
+        )
+
+    # 1. P1 #1: Restoring a backup with a stale v3 HTML cache ("Carpet" for Car/pet)
+    #    under an active "carpet" rule preserves the file; "pet" drops it.
+    for term, keep in (("carpet", True), ("pet", False)):
+        with monkeypatch.context() as mp:
+            src_root = tmp_path / f"r17-v3-src-{term}"
+            src_root.mkdir()
+            src_data = DataSovereignty(src_root)
+            src_kb = ResearchKB(src_root, embedder=SemanticEmbedder())
+            raw_v3 = (
+                b"<html><body><details open><summary>Car</summary>pet</details></body></html>"
+            )
+            doc_id = int(
+                src_kb.ingest_bytes(raw_v3, "notes.html", "text/html")["document_id"]
+            )
+            detail = src_kb.document(doc_id)
+            assert detail is not None
+            for blk in cast(list[dict[str, object]], detail["blocks"]):
+                assert src_kb.correct_block(doc_id, str(blk["anchor"]), "Corrected.")
+            snap = src_data.export_snapshot()
+            snap["research_original_texts"] = {str(doc_id): "Carpet"}
+            snap["research_original_texts_version"] = 3
+            snap["research_original_text_versions"] = {str(doc_id): 3}
+
+            dst_root = tmp_path / f"r17-v3-dst-{term}"
+            _dst_data, _dst_kb, client = _make_owner(dst_root, mp)
+            assert _apply_with_token(client, term) == (0, 0)
+            restored = client.post(
+                "/api/data/restore",
+                files={
+                    "file": (
+                        "backup.json",
+                        json.dumps(snap).encode("utf-8"),
+                        "application/json",
+                    )
+                },
+            )
+            assert restored.status_code == 200, restored.text
+            assert _has_bytes(client, dst_root, raw_v3) == (keep, keep)
+
+    # 2 & 3. P1 #2 & #3: Visible form inputs match; hidden inputs, template, and noscript do not.
+    #        Single-region HTML uploads (<form>/<header>/<footer>/<nav>) succeed with 200.
+    for tag, want in (
+        ("input-text", 1),
+        ("input-submit", 1),
+        ("textarea", 1),
+        ("input-hidden", 0),
+        ("template", 0),
+        ("noscript", 0),
+        ("nav", 1),
+    ):
+        with monkeypatch.context() as mp:
+            root = tmp_path / f"r17-html-{tag}"
+            _data, kb, client = _make_owner(root, mp)
+            markup = (
+                f'<form><input type="{tag[6:]}" value="Cobalt"></form>'
+                if tag.startswith("input-")
+                else f"<{tag}><p>Cobalt</p></{tag}>"
+            )
+            raw = (
+                f"<html><body><main>Garden checklist.</main>{markup}</body></html>"
+            ).encode()
+            kb.ingest_bytes(raw, "worksheet.html", "text/html")
+            assert _apply_with_token(client, "cobalt") == (want, want)
+            assert _has_bytes(client, root, raw) == (not want, not want)
+
+    for single_tag in ("form", "header", "footer", "nav"):
+        with monkeypatch.context() as mp:
+            root = tmp_path / f"r17-single-{single_tag}"
+            _data, _kb, client = _make_owner(root, mp)
+            raw = (
+                f"<html><body><{single_tag}><p>Garden checklist.</p></{single_tag}></body></html>"
+            ).encode()
+            up = client.post(
+                "/api/research/ingest",
+                files={"file": ("worksheet.html", raw, "text/html")},
+            )
+            assert up.status_code == 200, (single_tag, up.text)
+
+    # 4. P1 #4: Exact name matching (Luca vs Lucas) and plain-name subject swaps in EN/ES/PT.
+    role_cases = [
+        ("en", "Your friend Luca teaches your friend Lucas French", "Your friend Lucas teaches your friend Luca French", "French", ". Is that right?", "Yes"),
+        ("es", "Tu amigo Luca enseña francés a tu amigo Lucas", "Tu amigo Lucas enseña francés a tu amigo Luca", "francés", ". ¿Es correcto?", "Sí"),
+        ("pt", "Seu amigo Luca ensina francês ao seu amigo Lucas", "Seu amigo Lucas ensina francês ao seu amigo Luca", "francês", ". Entendi direito?", "Sim"),
+        ("en", "Alex teaches Sam French", "Sam teaches Alex French", "French", ". Is that right?", "Yes"),
+        ("es", "Alex enseña francés a Sam", "Sam enseña francés a Alex", "francés", ". ¿Es correcto?", "Sí"),
+        ("pt", "Alex ensina francês ao Sam", "Sam ensina francês ao Alex", "francês", ". Entendi direito?", "Sim"),
+    ]
+    for idx, (lang, claim, reverse, topic, ending, yes_word) in enumerate(role_cases):
+        for swapped in (False, True):
+            r_dir = tmp_path / f"r17-role-{idx}-{swapped}"
+            r_dir.mkdir()
+            data_r = DataSovereignty(r_dir)
+            sid_r = data_r.store.create_session()
+            node_id: int | None = None
+            for origin in ("one", "one", "two"):
+                node_id = data_r.model.upsert_node("pattern", claim, session_id=origin)
+            assert node_id is not None
+            target_id = node_id
+            assert data_r.model.propose(target_id)
+            svc_ins = InsightService(data_r.model)
+            ctx_r = ContextAssembler(
+                data_r.model,
+                data_r.store,
+                embedder=SemanticTestEmbedder(),
+                insight_service=svc_ins,
+            )
+            reflection = (reverse if swapped else claim) + ending
+
+            class _RoleResponder:
+                def __init__(self, expected_topic: str, refl: str) -> None:
+                    self._topic = expected_topic
+                    self._refl = refl
+
+                async def respond(
+                    self, text: str, context: TurnContext, **_kw: object
+                ) -> str:
+                    if text == self._topic:
+                        assert context["insight"]
+                        return self._refl
+                    return "OK."
+
+            svc_r = TextTurnService(
+                store=data_r.store,
+                model=data_r.model,
+                context=ctx_r,
+                responder=_RoleResponder(topic, reflection),
+            )
+
+            async def _run_role(
+                service: TextTurnService = svc_r,
+                t: str = topic,
+                lg: str = lang,
+                sid: str = sid_r,
+                yw: str = yes_word,
+                nid: int = target_id,
+                expected_refl: str = reflection,
+                insight_svc: InsightService = svc_ins,
+                sovereignty: DataSovereignty = data_r,
+            ) -> tuple[str, str]:
+                first = await service.turn(t, lg, session_id=sid)
+                assert first.reply == expected_refl
+                state = str(insight_svc.list()[0]["state"])
+                await service.turn(yw, lg, session_id=sid)
+                node_after = sovereignty.model.get_node(nid)
+                assert node_after is not None
+                return state, str(node_after["status"])
+
+            actual = asyncio.run(_run_role())
+            expected = ("queued", "proposed") if swapped else ("delivered", "confirmed")
+            assert actual == expected, (idx, lang, swapped, actual)
+
+    # 5, 6, 8, 9. R15 totals-only claim deletion rejected; edited statement invalidates
+    #             approval_token; release-base 409 detail is a readable string; preview
+    #             includes uploaded filename in sample_statements.
+    with monkeypatch.context() as mp:
+        root_s = tmp_path / "r17-scope"
+        data_s, kb_s, client_s = _make_owner(root_s, mp)
+        kb_s.ingest_bytes(b"Cobalt notes", "notes.txt", "text/plain")
+        rule_s = {"kind": "never_store", "value": "cobalt"}
+        prev_doc = cast(
+            dict[str, object],
+            client_s.post("/api/graph/boundaries/preview", json=rule_s).json()["preview"],
+        )
+        assert "notes.txt" in cast(list[str], prev_doc["sample_statements"])
+        legacy_resp = client_s.post("/api/graph/boundaries", json=rule_s)
+        assert legacy_resp.status_code == 409
+        assert isinstance(legacy_resp.json()["detail"], str)
+        assert "refresh" in legacy_resp.json()["detail"].lower()
+
+        assert kb_s.delete_document(1)
+        nid_s = data_s.model.add_user_statement("goal", "I collect cobalt pigments")
+        assert nid_s is not None
+        r15_resp = client_s.post(
+            "/api/graph/boundaries", json={**rule_s, "expected_total": 1}
+        )
+        assert r15_resp.status_code == 409
+        assert data_s.model.get_node(nid_s) is not None
+
+        prev_claim = cast(
+            dict[str, object],
+            client_s.post("/api/graph/boundaries/preview", json=rule_s).json()["preview"],
+        )
+        patch_resp = client_s.patch(
+            f"/api/graph/nodes/{nid_s}",
+            json={"statement": "My child has a cobalt allergy"},
+        )
+        assert patch_resp.status_code == 200
+        stale_edit = client_s.post(
+            "/api/graph/boundaries",
+            json={
+                **rule_s,
+                "expected_total": prev_claim["total"],
+                "expected_research_documents": prev_claim["research_documents"],
+                "expected_approval_token": prev_claim["approval_token"],
+            },
+        )
+        assert stale_edit.status_code == 409
+        assert data_s.model.get_node(nid_s) is not None
+
+    # 7. P2 #7: Cancellation during admission retries cleanup past transient SQLite lock.
+    d_adm = tmp_path / "r17-admit-cancel-retry"
+    d_adm.mkdir()
+    data_a = DataSovereignty(d_adm)
+    sid_a = data_a.store.create_session()
+    committed_a, deliver_a, released_a = Event(), Event(), Event()
+    admit_ids: list[int] = []
+    rel_calls = 0
+    resp_calls: list[int] = []
+    orig_admit_a = data_a.store.admit_reconnect_answer
+    orig_rel_a = data_a.store.release_reconnect_answer
+
+    def _hold_admit(s: str, i: int, tok: str, **kw: object) -> bool:
+        ok = orig_admit_a(s, i, tok, **kw)  # type: ignore[arg-type]
+        if ok and not admit_ids:
+            admit_ids.append(i)
+            committed_a.set()
+            assert deliver_a.wait(5.0)
+        return ok
+
+    def _flaky_admit_rel(*args: object, **kwargs: object) -> tuple[int, str] | None:
+        nonlocal rel_calls
+        rel_calls += 1
+        if rel_calls == 1:
+            raise sqlite3.OperationalError("database is locked")
+        try:
+            return orig_rel_a(*args, **kwargs)  # type: ignore[arg-type]
+        finally:
+            released_a.set()
+
+    class _CtxA:
+        def assemble(self, *_a: object, **_kw: object) -> TurnContext:
+            return _empty_turn_context()
+
+    class _ReplyA:
+        async def respond(self, *_a: object, **_kw: object) -> str:
+            resp_calls.append(1)
+            return "Okay."
+
+    svc_a = TextTurnService(
+        store=data_a.store,
+        model=data_a.model,
+        context=_CtxA(),  # type: ignore[arg-type]
+        responder=_ReplyA(),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(data_a.store, "admit_reconnect_answer", _hold_admit)
+        mp.setattr(data_a.store, "release_reconnect_answer", _flaky_admit_rel)
+
+        async def _run_admit_cancel() -> None:
+            task = asyncio.create_task(
+                svc_a.turn("Hello", "en", session_id=sid_a, submission_id="r17-adm-1")
+            )
+            assert await asyncio.to_thread(committed_a.wait, 5.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            deliver_a.set()
+            assert await asyncio.to_thread(released_a.wait, 5.0)
+            await asyncio.sleep(0.05)
+            assert resp_calls == []
+            assert rel_calls >= 2
+            res = await svc_a.turn(
+                "Hello", "en", session_id=sid_a, submission_id="r17-adm-1"
+            )
+            assert res.reply == "Okay."
+
+        asyncio.run(_run_admit_cancel())

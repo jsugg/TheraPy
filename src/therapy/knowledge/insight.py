@@ -629,17 +629,30 @@ _SUBJECT_NP_POST_MODIFIERS: frozenset[str] = frozenset(
 )
 
 
+_LANGUAGE_PROPER_NOUNS: frozenset[str] = frozenset(
+    {
+        "english", "spanish", "portuguese", "french", "german", "italian",
+        "japanese", "chinese", "mandarin", "korean", "russian", "arabic",
+        "hindi", "dutch", "swedish", "polish", "greek", "turkish", "latin",
+        "ingles", "espanol", "portugues", "frances", "aleman", "alemao",
+        "italiano", "japones", "chino", "chines", "coreano", "ruso", "russo",
+        "arabe",
+    }
+)
+
+
 def _extract_possessive_subject_nps(
     text: str, *, allow_framing: bool = False
-) -> list[set[str]]:
-    """Extract distinguishing content-token sets for possessive subject NPs in ``text``.
+) -> list[tuple[set[str], set[str]]]:
+    """Extract ``(role_tokens, name_tokens)`` pairs for possessive subject NPs in ``text``.
 
-    Captures pre-nominal modifiers (``your older brother`` -> ``{'older', 'brother'}``),
-    post-nominal modifiers (``tu hermano mayor`` -> ``{'hermano', 'mayor'}``,
-    ``seu irmão mais velho`` -> ``{'irmao', 'velho'}``), and attached participant
-    names (``your friend Alex`` -> ``{'friend', 'alex'}``).
+    Captures pre-nominal modifiers (``your older brother`` -> ``({'older', 'brother'}, set())``),
+    post-nominal modifiers (``tu hermano mayor`` -> ``({'hermano', 'mayor'}, set())``,
+    ``seu irmão mais velho`` -> ``({'irmao', 'velho'}, set())``), and attached participant
+    names separately (``your friend Luca`` -> ``({'friend'}, {'luca'})``) so participant
+    names are matched exactly rather than singular/plural stemmed (``Luca`` != ``Lucas``).
     """
-    nps: list[set[str]] = []
+    nps: list[tuple[set[str], set[str]]] = []
     for clause in re.split(r"[.;!?]+", text):
         for subclause in _COORD_CONJ_RE.split(clause):
             raw_tokens = _RAW_WORD_RE.findall(subclause)
@@ -675,7 +688,8 @@ def _extract_possessive_subject_nps(
                 head = norm_tokens[idx + 1]
                 if head in _NON_POSSESSIVE_AFTER_TU:
                     continue
-                np_tokens: set[str] = {head}
+                role_tokens: set[str] = {head}
+                name_tokens: set[str] = set()
                 j = idx + 2
                 # Pre-nominal modifier + noun (e.g. "older brother").
                 if (
@@ -685,11 +699,11 @@ def _extract_possessive_subject_nps(
                     and norm_tokens[j] not in _POSSESSIVE_OBJECT_PREPS
                 ):
                     noun = norm_tokens[j]
-                    np_tokens.add(noun)
+                    role_tokens.add(noun)
                     j += 1
                     head = noun
                 # Optional participant name right after a role noun (e.g. "friend Alex",
-                # "amigo Sam", "brother Tom"), matching capitalized names.
+                # "amigo Sam", "friend Luca"), stored as exact name tokens.
                 if (
                     j < len(norm_tokens)
                     and raw_tokens[j][0].isupper()
@@ -697,7 +711,7 @@ def _extract_possessive_subject_nps(
                     and norm_tokens[j] not in _POSSESSIVE_OBJECT_PREPS
                     and norm_tokens[j] not in _STATEMENT_NP_DETS
                 ):
-                    np_tokens.add(norm_tokens[j])
+                    name_tokens.add(norm_tokens[j])
                     j += 1
                 # Optional post-nominal qualifiers (e.g. "mayor", "menor",
                 # "mais velho", "mais novo").
@@ -708,7 +722,7 @@ def _extract_possessive_subject_nps(
                     and norm_tokens[j] in _SUBJECT_NP_POST_MODIFIERS
                 ):
                     if norm_tokens[j] not in {"mais", "mas"}:
-                        np_tokens.add(norm_tokens[j])
+                        role_tokens.add(norm_tokens[j])
                     j += 1
                     post_steps += 1
                 # Optional participant name after post-nominal qualifiers
@@ -720,25 +734,93 @@ def _extract_possessive_subject_nps(
                     and norm_tokens[j] not in _POSSESSIVE_OBJECT_PREPS
                     and norm_tokens[j] not in _STATEMENT_NP_DETS
                 ):
-                    np_tokens.add(norm_tokens[j])
+                    name_tokens.add(norm_tokens[j])
                     j += 1
-                nps.append(np_tokens)
+                nps.append((role_tokens, name_tokens))
                 break
     return nps
 
 
-def _np_matches(left: set[str], right: set[str]) -> bool:
-    """Return True when every distinguishing token of ``left`` matches ``right`` and vice versa."""
-    right_text = " ".join(sorted(right))
+def _mid_clause_proper_names(text: str) -> set[str]:
+    """Return accent-folded capitalized participant names appearing mid-clause."""
+    names: set[str] = set()
+    for clause in re.split(r"[.;!?]+", text):
+        raw_tokens = _RAW_WORD_RE.findall(clause)
+        for idx, raw in enumerate(raw_tokens):
+            if idx == 0 or not raw[0].isupper():
+                continue
+            low = _normalize_reply(raw)
+            if (
+                not low
+                or low in {"i", "ive", "im", "id"}
+                or low in _TEMPORAL_PROPER_NOUNS
+                or low in _LANGUAGE_PROPER_NOUNS
+            ):
+                continue
+            names.add(low)
+    return names
+
+
+def _extract_plain_named_subjects(
+    text: str, known_names: set[str], *, allow_framing: bool = False
+) -> list[set[str]]:
+    """Extract plain proper-name subject tokens (e.g. ``Alex teaches Sam``) using ``known_names``."""
+    if not known_names:
+        return []
+    subjects: list[set[str]] = []
+    for clause in re.split(r"[.;!?]+", text):
+        for subclause in _COORD_CONJ_RE.split(clause):
+            raw_tokens = _RAW_WORD_RE.findall(subclause)
+            norm_tokens = [_normalize_reply(w) for w in raw_tokens]
+            if len(norm_tokens) < 2:
+                continue
+            for idx, low in enumerate(norm_tokens):
+                if low not in known_names or not raw_tokens[idx][0].isupper():
+                    continue
+                prefix = norm_tokens[:idx]
+                at_clause_start = all(
+                    w in _STATEMENT_NP_DETS or w in _ARTICLE_A_CLAUSE_OPENERS
+                    for w in prefix
+                )
+                after_framing = False
+                if allow_framing and not at_clause_start and idx > 0:
+                    prev = norm_tokens[idx - 1]
+                    if prev in _POSSESSIVE_SUBJECT_PRECEDERS:
+                        after_framing = True
+                    elif (
+                        prev in {"a", "o", "as", "os", "el", "la", "los", "las"}
+                        and raw_tokens[idx - 1].casefold() == prev
+                        and idx >= 2
+                        and norm_tokens[idx - 2]
+                        in (_POSSESSIVE_SUBJECT_PRECEDERS | _ARTICLE_A_CLAUSE_OPENERS)
+                    ):
+                        after_framing = True
+                if at_clause_start or after_framing:
+                    subjects.append({low})
+                    break
+    return subjects
+
+
+def _np_matches(
+    left: tuple[set[str], set[str]], right: tuple[set[str], set[str]]
+) -> bool:
+    """Return True when participant names match exactly and role tokens align in both directions."""
+    left_roles, left_names = left
+    right_roles, right_names = right
+    if left_names != right_names:
+        return False
+    right_text = " ".join(sorted(right_roles))
     right_stems = _stemmed_terms(right_text)
     right_concepts = _concept_tokens(right_text)
-    left_text = " ".join(sorted(left))
+    left_text = " ".join(sorted(left_roles))
     left_stems = _stemmed_terms(left_text)
     left_concepts = _concept_tokens(left_text)
     return all(
-        _term_matches_clause(tok, right, right_stems, right_concepts) for tok in left
+        _term_matches_clause(tok, right_roles, right_stems, right_concepts)
+        for tok in left_roles
     ) and all(
-        _term_matches_clause(tok, left, left_stems, left_concepts) for tok in right
+        _term_matches_clause(tok, left_roles, left_stems, left_concepts)
+        for tok in right_roles
     )
 
 
@@ -806,6 +888,25 @@ def _has_third_person_possessive_subject(
             any(_np_matches(r_np, s_np) for s_np in stmt_nps) for r_np in reply_nps
         ):
             return True
+    # Also compare plain proper-name subjects (e.g. "Alex teaches Sam French" vs
+    # "Sam teaches Alex French") when neither side uses possessive role phrases.
+    if not stmt_nps and not reply_nps:
+        known_names = _mid_clause_proper_names(statement) | _mid_clause_proper_names(
+            reply_text
+        )
+        if known_names:
+            stmt_plain = _extract_plain_named_subjects(statement, known_names)
+            reply_plain = _extract_plain_named_subjects(
+                reply_text, known_names, allow_framing=True
+            )
+            if stmt_plain and (
+                not reply_plain
+                or not all(sp in reply_plain for sp in stmt_plain)
+                or not all(rp in stmt_plain for rp in reply_plain)
+            ):
+                return True
+            if reply_plain and not stmt_plain:
+                return True
     return False
 
 

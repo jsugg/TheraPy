@@ -697,11 +697,15 @@ def test_erasure_reconfirms_when_new_original_replaces_previewed_memory(
     import httpx
     from fastapi.testclient import TestClient
 
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
     from tests.suites.integration.test_research import SemanticEmbedder
     from therapy.data import DataSovereignty
     from therapy.knowledge.research import ResearchKB
     from therapy.server import app as server_app
 
+    _reset_app_singletons()
     app.page.set_viewport_size({"width": 320, "height": 740})
     _stub_workspace(app, claims=1, conversations=0)
     data = DataSovereignty(data_dir)
@@ -771,11 +775,15 @@ def test_erasure_reconfirms_when_restore_reuses_previewed_document_id_at_320px(
     import httpx
     from fastapi.testclient import TestClient
 
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
     from tests.suites.integration.test_research import SemanticEmbedder
     from therapy.data import DataSovereignty
     from therapy.knowledge.research import ResearchKB
     from therapy.server import app as server_app
 
+    _reset_app_singletons()
     app.page.set_viewport_size({"width": 320, "height": 740})
     _stub_workspace(app, claims=0, conversations=0)
     kb = ResearchKB(data_dir, embedder=SemanticEmbedder())
@@ -817,7 +825,9 @@ def test_erasure_reconfirms_when_restore_reuses_previewed_document_id_at_320px(
         app.page.click("#boundary-form button[type='submit']")
         sheet = app.page.locator(".sheet[role='dialog']").first
         sheet.wait_for(state="visible", timeout=3_000)
+        first_dialog = sheet.inner_text()
         assert "1 uploaded document" in sheet.locator("h3").inner_text()
+        assert "notes.txt" in first_dialog
 
         restored = cast(
             httpx.Response,
@@ -833,11 +843,17 @@ def test_erasure_reconfirms_when_restore_reuses_previewed_document_id_at_320px(
             ),
         )
         assert restored.status_code == 200, restored.text
-        sheet.locator("button.danger-hard, button.opt").first.click()
+        with app.page.expect_response(
+            lambda r: r.url.endswith("/api/graph/boundaries") and r.request.method == "POST"
+        ):
+            sheet.locator("button.danger-hard, button.opt").first.click()
         app.page.wait_for_function(
-            "() => Boolean(document.querySelector('.toast.show') || document.querySelector('.sheet[role=dialog]'))",
+            "() => Boolean(document.querySelector('.sheet[role=dialog]')?.innerText.includes('draft.txt'))",
             timeout=5_000,
         )
+        second_dialog = sheet.inner_text()
+        assert first_dialog != second_dialog
+        assert "draft.txt" in second_dialog
         assert calls[-1][0] == "/api/graph/boundaries"
         assert calls[-1][2] == 409
         assert calls[-1][1] is not None

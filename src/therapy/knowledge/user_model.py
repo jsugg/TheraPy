@@ -1130,6 +1130,85 @@ class UserModel:
 
         from therapy.database import owner_generation
 
+        def _hash_text(raw: object) -> str:
+            return sha256(str(raw or "").encode("utf-8")).hexdigest()[:16]
+
+        node_fingerprints: list[tuple[int, str]] = []
+        sorted_node_ids = sorted(int(nid) for nid in node_ids)
+        for start in range(0, len(sorted_node_ids), 500):
+            chunk = sorted_node_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for nrow in connection.execute(
+                f"SELECT id, statement FROM nodes WHERE id IN ({placeholders}) ORDER BY id",
+                tuple(chunk),
+            ):
+                node_fingerprints.append((int(nrow["id"]), _hash_text(nrow["statement"])))
+
+        edge_fingerprints: list[tuple[int, str]] = []
+        sorted_edge_ids = sorted(int(eid) for eid in edge_ids)
+        for start in range(0, len(sorted_edge_ids), 500):
+            chunk = sorted_edge_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for erow in connection.execute(
+                f"SELECT id, statement FROM edges WHERE id IN ({placeholders}) ORDER BY id",
+                tuple(chunk),
+            ):
+                edge_fingerprints.append((int(erow["id"]), _hash_text(erow["statement"])))
+
+        inbox_fingerprints: list[tuple[int, str]] = []
+        sorted_inbox_ids = sorted(int(iid) for iid in inbox_ids)
+        for start in range(0, len(sorted_inbox_ids), 500):
+            chunk = sorted_inbox_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for irow in connection.execute(
+                f"SELECT id, text FROM observation_inbox WHERE id IN ({placeholders}) ORDER BY id",
+                tuple(chunk),
+            ):
+                inbox_fingerprints.append((int(irow["id"]), _hash_text(irow["text"])))
+
+        summary_fingerprints: list[tuple[str, list[tuple[str, str]]]] = []
+        if session_field_matches and self._table_exists(connection, "sessions"):
+            session_cols = {
+                str(r["name"])
+                for r in connection.execute("PRAGMA table_info(sessions)")
+            }
+            recap_expr = "recap" if "recap" in session_cols else "NULL AS recap"
+            sorted_sids = sorted(session_field_matches)
+            for start in range(0, len(sorted_sids), 500):
+                chunk = sorted_sids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for srow in connection.execute(
+                    f"SELECT id, summary, title, {recap_expr} FROM sessions "
+                    f"WHERE id IN ({placeholders}) ORDER BY id",
+                    tuple(chunk),
+                ):
+                    sid = str(srow["id"])
+                    cols = sorted(session_field_matches.get(sid, set()))
+                    summary_fingerprints.append(
+                        (sid, [(col, _hash_text(srow[col])) for col in cols])
+                    )
+
+        # Include matched uploaded filenames in sample_statements (up to 5 total)
+        # so confirmation and post-409 re-confirmation dialogs identify which
+        # files will be permanently erased (e.g. notes.txt vs draft.txt).
+        if len(samples) < 5 and research_doc_ids and self._table_exists(connection, "research_documents"):
+            doc_cols_sample = {
+                str(r["name"])
+                for r in connection.execute("PRAGMA table_info(research_documents)")
+            }
+            if "filename" in doc_cols_sample:
+                sample_ids = research_doc_ids[:5]
+                placeholders = ",".join("?" for _ in sample_ids)
+                for sdoc in connection.execute(
+                    f"SELECT filename FROM research_documents WHERE id IN ({placeholders}) ORDER BY id",
+                    tuple(sample_ids),
+                ):
+                    fname = str(sdoc["filename"] or "").strip()
+                    if fname and fname not in samples:
+                        samples.append(fname)
+                    if len(samples) >= 5:
+                        break
+
         derived_count = graph_claims + inbox_rows + summaries
         token_payload = json.dumps(
             {
@@ -1137,13 +1216,10 @@ class UserModel:
                 "kind": kind,
                 "value": value,
                 "derived": derived_count,
-                "nodes": sorted(int(nid) for nid in node_ids),
-                "edges": sorted(int(eid) for eid in edge_ids),
-                "inbox": sorted(int(iid) for iid in inbox_ids),
-                "summaries": sorted(
-                    (str(sid), sorted(str(col) for col in cols))
-                    for sid, cols in session_field_matches.items()
-                ),
+                "nodes": node_fingerprints,
+                "edges": edge_fingerprints,
+                "inbox": inbox_fingerprints,
+                "summaries": summary_fingerprints,
                 "research_documents": research_documents,
                 "docs": doc_fingerprints,
             },
@@ -1241,14 +1317,15 @@ class UserModel:
                                 + live_preview["inbox_rows"]
                                 + live_preview["summaries"]
                             )
-                            # At the HTTP boundary, any matching uploaded original
-                            # requires an affirmative, generation-and-content-bound
-                            # approval_token so older tabs (sending only kind/value
-                            # or expected_total) and post-restore ID reuse cannot
-                            # erase unreviewed files.
+                            # At the HTTP boundary, ANY destructive never_store purge
+                            # (whether uploaded originals or derived memories) requires
+                            # an affirmative, generation-and-content-bound approval_token
+                            # so older tabs (release-base/R15/R16), post-restore ID reuse,
+                            # category swaps, and edited statements cannot erase
+                            # unreviewed items.
                             missing_orig_approval = (
                                 require_original_approval
-                                and live_preview["research_documents"] > 0
+                                and live_preview["total"] > 0
                                 and expected_approval_token is None
                             )
                             token_mismatch = (
@@ -1693,14 +1770,17 @@ class UserModel:
         artifact_root = (self.data_dir / "research" / "sources").resolve()
         has_artifact_path = "artifact_path" in columns
         has_blocks_table = self._table_exists(connection, "research_blocks")
-        has_block_heading = (
-            has_blocks_table
-            and "heading"
-            in {
+        block_cols: set[str] = (
+            {
                 str(r["name"])
                 for r in connection.execute("PRAGMA table_info(research_blocks)")
             }
+            if has_blocks_table
+            else set()
         )
+        has_block_heading = "heading" in block_cols
+        has_block_method = "extraction_method" in block_cols
+        has_block_edited = "edited_at" in block_cols
         has_original_text = self._table_exists(connection, "research_original_text")
         has_orig_version = (
             has_original_text
@@ -1712,19 +1792,65 @@ class UserModel:
         )
         matched: list[object] = []
         for row in connection.execute("SELECT * FROM research_documents"):
+            orig_row = (
+                connection.execute(
+                    (
+                        "SELECT text, extractor_version FROM research_original_text WHERE doc_id = ?"
+                        if has_orig_version
+                        else "SELECT text FROM research_original_text WHERE doc_id = ?"
+                    ),
+                    (row["id"],),
+                ).fetchone()
+                if has_original_text
+                else None
+            )
+            orig_ver = (
+                int(orig_row["extractor_version"])
+                if orig_row is not None and has_orig_version
+                else 1
+            )
+            doc_fmt = str(row["format"] or "").casefold() if "format" in columns else ""
+            doc_fname = str(row["filename"] or "").casefold() if "filename" in columns else ""
+            is_html_doc = doc_fmt == "html" or doc_fname.endswith((".html", ".htm"))
+            has_disk_artifact = False
+            if has_artifact_path and row["artifact_path"]:
+                art_check_path = (self.data_dir / str(row["artifact_path"])).resolve()
+                has_disk_artifact = (
+                    art_check_path.is_relative_to(artifact_root)
+                    and art_check_path.is_file()
+                )
+            stale_html_on_disk = (
+                is_html_doc
+                and orig_ver < ORIGINAL_TEXT_EXTRACTOR_VERSION
+                and has_disk_artifact
+            )
             block_match = False
             doc_has_blocks = False
             if has_blocks_table:
+                block_select = ["text"]
+                if has_block_heading:
+                    block_select.append("heading")
+                if has_block_method:
+                    block_select.append("extraction_method")
+                if has_block_edited:
+                    block_select.append("edited_at")
                 block_rows = connection.execute(
-                    (
-                        "SELECT text, heading FROM research_blocks WHERE doc_id = ?"
-                        if has_block_heading
-                        else "SELECT text FROM research_blocks WHERE doc_id = ?"
-                    ),
+                    f"SELECT {', '.join(block_select)} FROM research_blocks WHERE doc_id = ?",
                     (row["id"],),
                 ).fetchall()
                 doc_has_blocks = bool(block_rows)
                 for block in block_rows:
+                    if stale_html_on_disk:
+                        # For stale pre-current HTML documents whose original artifact
+                        # is on disk, ignore stale generated blocks (such as v5
+                        # <template>/<noscript> or v3 merged disclosures) and keep
+                        # only owner-edited blocks authoritative before fresh extraction.
+                        is_owner_edit = (
+                            has_block_method
+                            and str(block["extraction_method"] or "") == "owner_edit"
+                        ) or (has_block_edited and bool(block["edited_at"]))
+                        if not is_owner_edit:
+                            continue
                     if boundary_matches(value, str(block["text"] or "")):
                         block_match = True
                         break
@@ -1741,7 +1867,9 @@ class UserModel:
                 # invoking OCR/re-extraction on stale artifacts (e.g. a file named
                 # "cobalt.pdf" already matches "cobalt" even when OCR is offline).
                 for name in text_columns:
-                    if name == "extracted_markdown" and doc_has_blocks:
+                    if name == "extracted_markdown" and (
+                        doc_has_blocks or stale_html_on_disk
+                    ):
                         continue
                     raw_val = str(row[name] or "")
                     if not raw_val:
@@ -1756,23 +1884,6 @@ class UserModel:
                         break
             artifact_match = False
             if not block_match and not doc_text_match:
-                orig_row = (
-                    connection.execute(
-                        (
-                            "SELECT text, extractor_version FROM research_original_text WHERE doc_id = ?"
-                            if has_orig_version
-                            else "SELECT text FROM research_original_text WHERE doc_id = ?"
-                        ),
-                        (row["id"],),
-                    ).fetchone()
-                    if has_original_text
-                    else None
-                )
-                orig_ver = (
-                    int(orig_row["extractor_version"])
-                    if orig_row is not None and has_orig_version
-                    else 1
-                )
                 if orig_row is not None and orig_ver >= ORIGINAL_TEXT_EXTRACTOR_VERSION:
                     artifact_match = boundary_matches(value, str(orig_row["text"]))
                 else:
@@ -1782,18 +1893,16 @@ class UserModel:
                     # "Car"+"pet" -> "Carpet") or stale negatives, and fail closed
                     # if extraction/OCR is unavailable on disk.
                     artifact_checked = False
-                    if has_artifact_path and row["artifact_path"]:
-                        art_path = (self.data_dir / str(row["artifact_path"])).resolve()
-                        if art_path.is_relative_to(artifact_root) and art_path.is_file():
-                            artifact_checked = True
-                            artifact_match = self._artifact_matches_boundary(
-                                artifact_root,
-                                str(row["artifact_path"]),
-                                str(row["filename"] or "") if "filename" in columns else "",
-                                str(row["media_type"] or "") if "media_type" in columns else "",
-                                value,
-                                raise_on_error=True,
-                            )
+                    if has_disk_artifact:
+                        artifact_checked = True
+                        artifact_match = self._artifact_matches_boundary(
+                            artifact_root,
+                            str(row["artifact_path"]),
+                            str(row["filename"] or "") if "filename" in columns else "",
+                            str(row["media_type"] or "") if "media_type" in columns else "",
+                            value,
+                            raise_on_error=True,
+                        )
                     if not artifact_checked and orig_row is not None:
                         artifact_match = boundary_matches(value, str(orig_row["text"]))
             if block_match or artifact_match or doc_text_match:

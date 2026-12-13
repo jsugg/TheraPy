@@ -12,6 +12,7 @@ import asyncio
 import logging
 import sqlite3
 import threading
+import time
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass
@@ -346,6 +347,16 @@ class TextTurnService:
                     never_dispatched=True,
                 )
 
+        loop = asyncio.get_running_loop()
+
+        def _schedule_from_worker() -> None:
+            _schedule_background_release(
+                _release_abandoned,
+                owner=owner,
+                generation=expected_generation,
+                session_id=session_id,
+            )
+
         def _admit_worker() -> bool:
             nonlocal admit_acquired, admit_released
             acquired = self.store.admit_reconnect_answer(
@@ -365,7 +376,27 @@ class TextTurnService:
                 if must_release:
                     admit_released = True
             if must_release:
-                _release_abandoned()
+                try:
+                    loop.call_soon_threadsafe(_schedule_from_worker)
+                except RuntimeError:
+                    # Event loop already closed: perform bounded retry in-thread.
+                    retry_end = (
+                        time.monotonic()
+                        + FOREGROUND_REPLY_DEADLINE_S
+                        + voice_commit_wait_s(CONNECT_TIMEOUT_S)
+                        + 15.0
+                    )
+                    delay = 0.1
+                    while True:
+                        try:
+                            _release_abandoned()
+                            break
+                        except (OSError, sqlite3.Error):
+                            rem = retry_end - time.monotonic()
+                            if rem <= 0:
+                                break
+                            time.sleep(min(delay, rem))
+                            delay = min(delay * 2, 1.0)
                 return False
             return True
 

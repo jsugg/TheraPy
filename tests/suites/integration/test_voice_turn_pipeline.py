@@ -1964,10 +1964,10 @@ async def _await_assistant_turns(
     """Wait until the resumed session holds at least `minimum` assistant turns."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
-    turns = _stored_assistant_turn_texts(session_id)
+    turns = await asyncio.to_thread(_stored_assistant_turn_texts, session_id)
     while len(turns) < minimum and loop.time() < deadline:
         await asyncio.sleep(0.01)
-        turns = _stored_assistant_turn_texts(session_id)
+        turns = await asyncio.to_thread(_stored_assistant_turn_texts, session_id)
     return turns
 
 

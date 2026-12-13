@@ -4017,10 +4017,18 @@ def add_boundary(body: BoundaryRequest) -> dict[str, object]:
     except BoundaryEvaluationUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except BoundaryPreviewMismatch as exc:
-        raise HTTPException(
-            status_code=409,
-            detail={"message": str(exc), "preview": exc.preview},
-        ) from exc
+        legacy_no_preview_client = (
+            body.expected_total is None
+            and body.expected_research_documents is None
+            and body.expected_research_document_ids is None
+            and body.expected_approval_token is None
+        )
+        detail: str | dict[str, object] = (
+            "Refresh this page and review matching items before erasing."
+            if legacy_no_preview_client
+            else {"message": str(exc), "preview": exc.preview}
+        )
+        raise HTTPException(status_code=409, detail=detail) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {

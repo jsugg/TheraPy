@@ -39,10 +39,16 @@ SUPPORTED_EXTENSIONS = {
     ".txt": "text",
 }
 _IGNORED_HTML: frozenset[str] = frozenset(
-    {"script", "style", "nav", "header", "footer", "form", "svg"}
+    {"script", "style", "noscript", "template", "nav", "header", "footer", "form", "svg"}
 )
 _NON_VISIBLE_HTML: frozenset[str] = frozenset(
     {"script", "style", "noscript", "template", "svg"}
+)
+_NON_VISIBLE_INPUT_TYPES: frozenset[str] = frozenset(
+    {"hidden", "checkbox", "radio", "file", "range", "color", "password"}
+)
+_TEXT_PLACEHOLDER_INPUT_TYPES: frozenset[str] = frozenset(
+    {"", "text", "search", "url", "tel", "email", "number"}
 )
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _SPACE_RE = re.compile(r"\s+")
@@ -357,7 +363,7 @@ class TesseractOCR:
         return result
 
 
-ORIGINAL_TEXT_EXTRACTOR_VERSION = 5
+ORIGINAL_TEXT_EXTRACTOR_VERSION = 6
 
 _GENERATED_MARKUP_RE = re.compile(
     r"<!--\s*anchor:[^>]*-->|\[OCR REVIEW REQUIRED\]|^##\s+Page\s+\d+\s*$",
@@ -396,15 +402,46 @@ class _SafeHTMLParser(HTMLParser):
         self.blocks: list[tuple[str | None, str]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        del attrs
         if tag in self._ignored_tags:
             self.ignored_depth += 1
             return
         if self.ignored_depth:
             return
+        if tag == "input":
+            self._flush()
+            attr_map = {k.lower(): (v or "") for k, v in attrs if k}
+            input_type = attr_map.get("type", "text").strip().lower()
+            if input_type != "hidden":
+                visible_attrs: list[str] = []
+                if input_type not in _NON_VISIBLE_INPUT_TYPES:
+                    visible_attrs.append(attr_map.get("value", ""))
+                if input_type in _TEXT_PLACEHOLDER_INPUT_TYPES:
+                    visible_attrs.append(attr_map.get("placeholder", ""))
+                if input_type == "image":
+                    visible_attrs.append(attr_map.get("alt", ""))
+                for raw_attr in visible_attrs:
+                    normalized = _normalize(raw_attr)
+                    if normalized:
+                        self.blocks.append((self.current_heading, normalized))
+                        self._heading_emitted = True
+            return
+        if tag == "img":
+            attr_map = {k.lower(): (v or "") for k, v in attrs if k}
+            alt = _normalize(attr_map.get("alt", ""))
+            if alt:
+                self._flush()
+                self.blocks.append((self.current_heading, alt))
+                self._heading_emitted = True
+            return
         if tag in _HTML_BLOCK_TAGS:
             self._flush()
             self.current_tag = tag
+            if tag == "textarea":
+                attr_map = {k.lower(): (v or "") for k, v in attrs if k}
+                placeholder = _normalize(attr_map.get("placeholder", ""))
+                if placeholder:
+                    self.blocks.append((self.current_heading, placeholder))
+                    self._heading_emitted = True
 
     def handle_endtag(self, tag: str) -> None:
         if tag in self._ignored_tags:
@@ -498,6 +535,14 @@ def _html_blocks(text: str) -> list[SourceBlock]:
     parser = _SafeHTMLParser()
     parser.feed(text)
     parser.close()
+    if not parser.blocks:
+        # When an HTML document contains visible text only inside regions
+        # normally skipped for main-content indexing (header/footer/nav/form),
+        # fall back to all visible HTML regions so the upload stays ingestible
+        # while still excluding script/style/noscript/template/svg.
+        parser = _SafeHTMLParser(ignored_tags=_NON_VISIBLE_HTML)
+        parser.feed(text)
+        parser.close()
     counts: dict[str, int] = {}
     blocks: list[SourceBlock] = []
     for heading, body in parser.blocks:

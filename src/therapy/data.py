@@ -1458,18 +1458,58 @@ class DataSovereignty:
                 if matches_any(candidate):
                     matched_doc_ids.add(raw_id)
                     break
+        stale_html_with_bytes: set[int] = set()
+        research_root = (
+            (data_dir / "research" / "sources").resolve()
+            if data_dir is not None
+            else None
+        )
+        for row in filtered["research_documents"]:
+            raw_id = row.get("id")
+            if not isinstance(raw_id, int):
+                continue
+            key_id = str(raw_id)
+            doc_ver = (
+                research_original_text_versions.get(
+                    key_id, research_original_texts_version
+                )
+                if research_original_text_versions
+                else research_original_texts_version
+            )
+            fmt = str(row.get("format") or "").casefold()
+            fname = str(row.get("filename") or "").casefold()
+            is_html = fmt == "html" or fname.endswith((".html", ".htm"))
+            artifact_path = row.get("artifact_path")
+            has_bytes = False
+            if isinstance(artifact_path, str):
+                if files and artifact_path in files:
+                    has_bytes = True
+                elif data_dir is not None and research_root is not None:
+                    staged_path = (data_dir / artifact_path).resolve()
+                    has_bytes = (
+                        staged_path.is_relative_to(research_root)
+                        and staged_path.is_file()
+                    )
+            if is_html and doc_ver < ORIGINAL_TEXT_EXTRACTOR_VERSION and has_bytes:
+                stale_html_with_bytes.add(raw_id)
         for row in filtered["research_blocks"]:
-            if isinstance(row.get("doc_id"), int) and (
-                matches_any(row.get("text")) or matches_any(row.get("heading"))
-            ):
-                matched_doc_ids.add(int(cast(int, row["doc_id"])))
+            blk_doc_id = row.get("doc_id")
+            if not isinstance(blk_doc_id, int):
+                continue
+            if blk_doc_id in stale_html_with_bytes:
+                # Stale pre-current HTML generated blocks (e.g. v3 joined summary/body
+                # or v5 <template>/<noscript>) are re-evaluated from the artifact bytes
+                # below; only owner-edited blocks remain authoritative here.
+                is_owner_edit = (
+                    row.get("extraction_method") == "owner_edit"
+                    or bool(row.get("edited_at"))
+                )
+                if not is_owner_edit:
+                    continue
+            if matches_any(row.get("text")) or matches_any(row.get("heading")):
+                matched_doc_ids.add(blk_doc_id)
         extracted_original_texts: dict[str, tuple[str, int]] = {}
         if active_patterns and (files or data_dir is not None or research_original_texts):
-            research_root = (
-                (data_dir / "research" / "sources").resolve()
-                if data_dir is not None
-                else None
-            )
             for row in filtered["research_documents"]:
                 doc_id = row.get("id")
                 artifact_path = row.get("artifact_path")
@@ -1525,9 +1565,10 @@ class DataSovereignty:
                         searchable,
                         ORIGINAL_TEXT_EXTRACTOR_VERSION,
                     )
-                if (searchable and matches_any(searchable)) or (
-                    cached_orig is not None and matches_any(cached_orig)
-                ):
+                # Once fresh format-aware extraction succeeds from the preserved
+                # bytes, treat it as authoritative rather than ORing with a stale
+                # pre-current cached positive (e.g. R15 v3 HTML "Car"+"pet" -> "Carpet").
+                if searchable and matches_any(searchable):
                     matched_doc_ids.add(doc_id)
         dropped_artifact_paths: set[str] = set()
         if matched_doc_ids:

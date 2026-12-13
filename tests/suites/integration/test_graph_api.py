@@ -454,10 +454,24 @@ def test_boundary_preview_api_stale_count_409_and_needs_revalidation_confirm_api
     assert stale.json()["detail"]["preview"]["total"] == 1
     assert model.get_node(node_id) is not None
 
-    # Exact expected_total succeeds and spares "Alex"; first add sets created=True.
-    ok = client.post(
+    # Missing approval_token on a destructive match must also fail 409 without deleting.
+    missing_token = client.post(
         "/api/graph/boundaries",
         json={"kind": "never_store", "value": "ex", "expected_total": 1},
+    )
+    assert missing_token.status_code == 409, missing_token.text
+    assert model.get_node(node_id) is not None
+
+    # Exact approval_token succeeds and spares "Alex"; first add sets created=True.
+    ok = client.post(
+        "/api/graph/boundaries",
+        json={
+            "kind": "never_store",
+            "value": "ex",
+            "expected_total": 1,
+            "expected_research_documents": 0,
+            "expected_approval_token": body["preview"]["approval_token"],
+        },
     )
     assert ok.status_code == 200, ok.text
     assert ok.json()["created"] is True
