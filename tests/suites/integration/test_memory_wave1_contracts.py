@@ -2686,3 +2686,175 @@ def test_r11_release_gate_regressions(
         asyncio.run(svc_cost.turn("Hello", "en", session_id=sid_cost))
     assert len(on_loop_flags) >= 2
     assert not any(on_loop_flags), on_loop_flags
+
+
+def test_r12_release_gate_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R12 P1/P2 regressions: no generated-anchor false purge, visible HTML & mixed PDF OCR, offline-OCR restore safety, responder handoff & contention, and EN/ES/PT consent/topic precision."""
+    import base64
+    from io import BytesIO
+
+    import pymupdf
+    from PIL import Image, ImageDraw, ImageFont
+
+    from therapy.knowledge.insight import DeliveredInsight, reflection_surfaced_in_reply
+    from therapy.knowledge.user_model import meaningful_topic_overlap
+    from therapy.memory.store import AnswerMembershipConflict
+
+    # 1. R12 P1 #1 & #4: generated <!-- anchor:... --> never triggers never_store 'anchor',
+    #    while visible HTML <div> and inline <b> text DO purge cleanly.
+    d_html = tmp_path / "r12_html"
+    d_html.mkdir()
+    data_html = DataSovereignty(d_html)
+    kb_html = ResearchKB(d_html, embedder=SemanticEmbedder())
+    clean_html = b"<html><body><p>The garden needs more sunlight.</p></body></html>"
+    kb_html.ingest_bytes(clean_html, "garden.html", "text/html")
+    prev_anchor = data_html.model.preview_boundary("never_store", "anchor")
+    assert prev_anchor["research_documents"] == 0
+    rem_anchor = data_html.model.add_boundary(
+        "never_store", "anchor", expected_total=prev_anchor["total"]
+    )
+    assert rem_anchor["research_documents_removed"] == 0
+    assert len(cast(list[object], kb_html.export_all()["documents"])) == 1
+
+    for idx, markup in enumerate(
+        (
+            "<div>cobalt</div><p>The garden needs more sunlight.</p>",
+            "<p>The co<b>ba</b>lt garden.</p>",
+        )
+    ):
+        d_sub = tmp_path / f"r12_html_{idx}"
+        d_sub.mkdir()
+        ds = DataSovereignty(d_sub)
+        kb = ResearchKB(d_sub, embedder=SemanticEmbedder())
+        raw_h = f"<html><body>{markup}</body></html>".encode()
+        kb.ingest_bytes(raw_h, "guide.html", "text/html")
+        pr = ds.model.preview_boundary("never_store", "cobalt")
+        assert pr["research_documents"] == 1
+        rm = ds.model.add_boundary("never_store", "cobalt", expected_total=pr["total"])
+        assert rm["research_documents_removed"] == 1
+        assert kb.export_all()["documents"] == []
+
+    # 2. R12 P1 #5: mixed PDF with >=40-char digital caption AND embedded scanned image of 'cobalt' purges cleanly.
+    d_mix = tmp_path / "r12_mixedpdf"
+    d_mix.mkdir()
+    data_mix = DataSovereignty(d_mix)
+    kb_mix = ResearchKB(d_mix, embedder=SemanticEmbedder())
+    img = Image.new("RGB", (1300, 180), "white")
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 54)
+    draw.text((50, 40), "A cobalt guide for the garden.", font=font, fill="black")
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=860, height=400)
+        page.insert_image(pymupdf.Rect(25, 50, 835, 164), stream=buf.getvalue())  # pyright: ignore[reportUnknownMemberType]
+        page.insert_text(  # pyright: ignore[reportUnknownMemberType]
+            (30, 205),
+            "This caption describes the garden picture printed on this page.",
+            fontsize=14,
+        )
+        mixed_pdf = bytes(pdf.tobytes(deflate=True))  # pyright: ignore[reportUnknownMemberType]
+    kb_mix.ingest_bytes(mixed_pdf, "mixed.pdf", "application/pdf")
+    prev_mix = data_mix.model.preview_boundary("never_store", "cobalt")
+    assert prev_mix["research_documents"] == 1
+    rem_mix = data_mix.model.add_boundary("never_store", "cobalt", expected_total=prev_mix["total"])
+    assert rem_mix["research_documents_removed"] == 1
+    assert kb_mix.export_all()["documents"] == []
+
+    # 3. R12 P1 #3: restore under unavailable Tesseract keeps corrected PNG purged using cached original text.
+    d_ocr = tmp_path / "r12_ocr_restore"
+    d_ocr.mkdir()
+    data_ocr = DataSovereignty(d_ocr)
+    kb_ocr = ResearchKB(d_ocr, embedder=SemanticEmbedder())
+    png_bytes = buf.getvalue()
+    p_doc = int(kb_ocr.ingest_bytes(png_bytes, "scan.png", "image/png")["document_id"])
+    p_detail = kb_ocr.document(p_doc)
+    assert p_detail is not None
+    for blk in cast(list[dict[str, object]], p_detail["blocks"]):
+        if "cobalt" in str(blk["text"]).casefold():
+            assert kb_ocr.correct_block(p_doc, str(blk["anchor"]), "A guide for the garden.")
+    p_backup = data_ocr.export_snapshot()
+    assert data_ocr.model.add_boundary("never_store", "cobalt")["research_documents_removed"] == 1
+    empty_tess = tmp_path / "empty_tessdata"
+    empty_tess.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("TESSDATA_PREFIX", str(empty_tess))
+        data_ocr.restore_snapshot(p_backup)
+    snap_ocr = data_ocr.export_snapshot()
+    files_ocr = cast(list[dict[str, object]], snap_ocr["files"])
+    assert png_bytes not in [base64.b64decode(str(f["content_base64"])) for f in files_ocr]
+    assert kb_ocr.export_all()["documents"] == []
+
+    # 4. R12 P1 #2: writer committing after verify_turn_admission returns is caught by confirm_responder_handoff.
+    d_ho = tmp_path / "r12_handoff"
+    d_ho.mkdir()
+    data_ho = DataSovereignty(d_ho)
+    sid_ho = data_ho.store.create_session()
+    ho_calls: list[str] = []
+
+    class _HoResponder:
+        async def respond(self, text: str, context: TurnContext, **_kwargs: object) -> str:
+            del text
+            ho_calls.append(context["note"] or "")
+            return "Okay."
+
+    ctx_ho = ContextAssembler(data_ho.model, data_ho.store, embedder=SemanticEmbedder())
+    svc_ho = TextTurnService(
+        store=data_ho.store, model=data_ho.model, context=ctx_ho, responder=_HoResponder()
+    )
+    orig_verify = data_ho.store.verify_turn_admission
+
+    def delete_after_verify(session_id: str, expected_generation: str) -> tuple[str, int, int]:
+        res = orig_verify(session_id, expected_generation)
+        assert data_ho.store.delete_session(session_id, mode="remove_derived")
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(data_ho.store, "verify_turn_admission", delete_after_verify)
+        with pytest.raises(AnswerMembershipConflict):
+            asyncio.run(svc_ho.turn("Continue.", "en", session_id=sid_ho))
+    assert ho_calls == []
+
+    # 5. R12 P1 #6, #7, #8 & P2 #10: EN/ES/PT preference-activity swap, adverb/article possessive subjects,
+    #    query-initial/lowercase Alex, modified companions, and statement-initial Minecraft.
+    def _ins(claim: str) -> DeliveredInsight:
+        return {
+            "insight_id": "1",
+            "delivery_token": "tok-r12",
+            "claim_kind": "node",
+            "claim_id": 1,
+            "reflection": f"Notice: {claim}",
+        }
+
+    r12_consent = [
+        ("Enjoys painting and teaches pottery", "You enjoy pottery and you teach painting. Is that right?", False),
+        ("Disfrutas la pintura y enseñas cerámica", "Disfrutas la cerámica y enseñas pintura. ¿Es correcto?", False),
+        ("Te gusta la pintura y enseñas cerámica", "Te gusta la cerámica y enseñas pintura. ¿Es correcto?", False),
+        ("Gosta de pintura e ensina cerâmica", "Você gosta de cerâmica e ensina pintura. Entendi direito?", False),
+        ("Learning French", "Apparently your teacher is learning French. Is that right?", False),
+        ("Aprendiendo francés", "Últimamente tu profesor está aprendiendo francés. ¿Es correcto?", False),
+        ("Aprendendo francês", "O seu professor está aprendendo francês. Entendi direito?", False),
+        ("Aprendiendo francés", "Tú dices que tu profesor está aprendiendo francés. ¿Es correcto?", False),
+        ("Aprendiendo francés", "Tú estás aprendiendo francés. ¿Es correcto?", True),
+        ("Enjoys painting and teaches pottery", "You enjoy painting and you teach pottery. Is that right?", True),
+    ]
+    for claim, reply, expected in r12_consent:
+        assert reflection_surfaced_in_reply(reply, _ins(claim)) is expected, (claim, reply)
+
+    r12_topics = [
+        ("Alex organizes piano rehearsals", "Alex needs a birthday gift. Any ideas?", False),
+        ("Alex organiza ensayos de piano", "Alex necesita un regalo. ¿Alguna idea?", False),
+        ("Alex organiza ensaios de piano", "Alex precisa de um presente. Alguma ideia?", False),
+        ("Alex organizes piano rehearsals", "what gift should i buy alex?", False),
+        ("Minecraft calms me after rehearsals", "Can we talk about Minecraft?", True),
+        ("Minecraft calma mis nervios", "¿Podemos hablar de Minecraft?", True),
+        ("Minecraft acalma meus nervos", "Podemos falar de Minecraft?", True),
+        ("I practice piano with my older aunt", "What gift should I buy my aunt?", False),
+        ("Practico piano con mi querida tía", "¿Qué regalo le compro a mi tía?", False),
+        ("Pratico piano com minha querida tia", "Qual presente devo comprar para minha tia?", False),
+        ("Alex organizes piano rehearsals", "Can we talk about my piano rehearsals?", True),
+    ]
+    for claim, query, expected in r12_topics:
+        assert meaningful_topic_overlap(query, claim) is expected, (claim, query)

@@ -424,7 +424,7 @@ class ResearchKB:
             title,
             reference,
             filename,
-            extracted.markdown,
+            *(block.heading for block in extracted.blocks if block.heading),
             *(block.text for block in extracted.blocks),
         ]
         with self._connect() as connection:
@@ -584,9 +584,11 @@ class ResearchKB:
                             )
                             original_text = "\n".join(
                                 part
+                                for block in extracted.blocks
                                 for part in (
-                                    extracted.markdown,
-                                    *(block.text for block in extracted.blocks),
+                                    (block.heading, block.text)
+                                    if block.heading
+                                    else (block.text,)
                                 )
                                 if part
                             )

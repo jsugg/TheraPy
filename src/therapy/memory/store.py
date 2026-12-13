@@ -87,6 +87,7 @@ from therapy.voice.recovery_policy import (
 from therapy.write_fence import FencedConnection
 
 _track_display_delivery: ContextVar[bool] = ContextVar("track_display_delivery", default=False)
+_snapshot_immediate: ContextVar[bool] = ContextVar("snapshot_immediate", default=False)
 type DisplayReservation = Literal["legacy", "wait", "reserved", "delivered", "deferred"]
 
 
@@ -1321,7 +1322,9 @@ class MemoryStore:
     def read_snapshot(self) -> Generator[None, None, None]:
         """Pin one WAL read view for the caller's read-only work on this thread."""
         with self._connect() as connection:
-            connection.execute("BEGIN")
+            connection.execute(
+                "BEGIN IMMEDIATE" if _snapshot_immediate.get() else "BEGIN"
+            )
             try:
                 yield
             finally:
@@ -5393,49 +5396,61 @@ class MemoryStore:
             ).fetchone()
             return None if answer is None else owner_generation(connection)
 
+    def _check_turn_admission_in_conn(
+        self,
+        connection: sqlite3.Connection,
+        session_id: str,
+        expected_generation: str,
+    ) -> tuple[str, int, int]:
+        from therapy.database import owner_memory_revision as db_owner_memory_revision
+
+        live_gen = owner_generation(connection)
+        if live_gen != expected_generation:
+            raise StaleTranscriptGenerationError(
+                "Transcript changed before provider dispatch"
+            )
+        if _session_deleted(connection, session_id):
+            raise AnswerMembershipConflict(
+                "Conversation deleted before provider dispatch"
+            )
+        row = connection.execute(
+            "SELECT 1 FROM sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+        if row is None:
+            raise AnswerMembershipConflict(
+                "Conversation deleted before provider dispatch"
+            )
+        return db_owner_memory_revision(connection)
+
     def verify_turn_admission(
         self, session_id: str, expected_generation: str
     ) -> tuple[str, int, int]:
-        """Atomically verify generation, session membership, and live memory revision under a cross-process SQLite write lock."""
-        from therapy.database import owner_memory_revision as db_owner_memory_revision
+        """Atomically verify generation, session membership, and live memory revision under BEGIN IMMEDIATE."""
+        # Acquire write intent BEFORE reading via BEGIN IMMEDIATE (honoring
+        # SQLite busy_timeout across concurrent writers instead of failing on a
+        # deferred read-to-write upgrade with immediate SQLITE_BUSY).
+        token = _snapshot_immediate.set(True)
+        try:
+            with self.read_snapshot(), self._connect() as connection:
+                return self._check_turn_admission_in_conn(
+                    connection, session_id, expected_generation
+                )
+        finally:
+            _snapshot_immediate.reset(token)
 
-        with self.read_snapshot(), self._connect() as connection:
-            # Acquire SQLite's cross-process RESERVED write lock inside the
-            # snapshot (rolled back cleanly by read_snapshot on exit) so no
-            # concurrent in-process or CLI writer can commit while admission is
-            # decided and handed off to the responder.
-            if (
-                connection.execute(
-                    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'owner_restore_generation'"
-                ).fetchone()
-                is not None
-            ):
-                connection.execute(
-                    "UPDATE owner_restore_generation SET token = token WHERE id = 1"
+    def confirm_responder_handoff(
+        self, session_id: str, expected_generation: str
+    ) -> tuple[str, int, int]:
+        """Final off-loop BEGIN IMMEDIATE verification right before responder invocation."""
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                return self._check_turn_admission_in_conn(
+                    connection, session_id, expected_generation
                 )
-            else:
-                connection.execute(
-                    "CREATE TABLE IF NOT EXISTS owner_memory_revision ("
-                    "id INTEGER PRIMARY KEY CHECK (id = 1), "
-                    "rev INTEGER NOT NULL DEFAULT 0)"
-                )
-            live_gen = owner_generation(connection)
-            if live_gen != expected_generation:
-                raise StaleTranscriptGenerationError(
-                    "Transcript changed before provider dispatch"
-                )
-            if _session_deleted(connection, session_id):
-                raise AnswerMembershipConflict(
-                    "Conversation deleted before provider dispatch"
-                )
-            row = connection.execute(
-                "SELECT 1 FROM sessions WHERE id = ?", (session_id,)
-            ).fetchone()
-            if row is None:
-                raise AnswerMembershipConflict(
-                    "Conversation deleted before provider dispatch"
-                )
-            return db_owner_memory_revision(connection)
+            finally:
+                if getattr(self._thread_local, "conn", None) is connection:
+                    connection.rollback()
 
     def pending_http_display_token(self, session_id: str, answer_id: int, generation: str | None) -> str | None:
         """Replay a negotiated HTTP receipt from this publisher, without extending the bound."""

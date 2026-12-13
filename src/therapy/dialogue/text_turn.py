@@ -283,7 +283,17 @@ class TextTurnService:
                         session_id,
                         generation,
                     )
-                    if current_rev != rev_before_recall or live_rev != rev_before_recall:
+                    handoff_rev = await run_in_thread(
+                        WorkloadClass.REALTIME,
+                        self.store.confirm_responder_handoff,
+                        session_id,
+                        generation,
+                    )
+                    if (
+                        current_rev != rev_before_recall
+                        or live_rev != rev_before_recall
+                        or handoff_rev != rev_before_recall
+                    ):
                         used_context = _empty_turn_context()
                     else:
                         used_context = context

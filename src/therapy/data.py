@@ -675,6 +675,15 @@ class DataSovereignty:
                     tables[EMOTION_READINGS] = readings
                 preferences = _export_preferences(connection)
                 artifact_states = _export_artifact_states(connection)
+                research_original_texts: dict[str, str] = {}
+                if _table_exists(connection, "research_original_text"):
+                    research_original_texts = {
+                        str(row["doc_id"]): str(row["text"])
+                        for row in connection.execute(
+                            "SELECT doc_id, text FROM research_original_text ORDER BY doc_id"
+                        )
+                        if row["text"]
+                    }
                 key_root = owner_key_directory(self.data_dir, connection)
                 files = self._export_files(tables, key_root)
         snapshot: dict[str, object] = {
@@ -689,6 +698,8 @@ class DataSovereignty:
             snapshot["preferences"] = preferences
         if artifact_states:
             snapshot["artifact_states"] = artifact_states
+        if research_original_texts:
+            snapshot["research_original_texts"] = research_original_texts
         from therapy.accounts.scope import auth_required
 
         if auth_required():
@@ -999,6 +1010,16 @@ class DataSovereignty:
         tables, files, references, preferences, artifact_states = (
             self._validate_snapshot(snapshot)
         )
+        raw_orig = snapshot.get("research_original_texts")
+        research_original_texts: dict[str, str] = (
+            {
+                str(k): str(v)
+                for k, v in cast(dict[object, object], raw_orig).items()
+                if isinstance(k, str) and isinstance(v, str)
+            }
+            if isinstance(raw_orig, dict)
+            else {}
+        )
         return partial(
             self._apply_restore,
             tables,
@@ -1007,6 +1028,7 @@ class DataSovereignty:
             legacy=snapshot["version"] == 1,
             preferences=preferences,
             artifact_states=artifact_states,
+            research_original_texts=research_original_texts,
             target_restore_token=target_restore_token,
             extra_never_store=tuple(extra_never_store),
             extra_tombstones=tuple(dict(row) for row in extra_tombstones),
@@ -1082,6 +1104,7 @@ class DataSovereignty:
         effective_key: bytes | None,
         files: Mapping[str, bytes] | None = None,
         data_dir: Path | None = None,
+        research_original_texts: Mapping[str, str] | None = None,
     ) -> tuple[
         dict[str, list[dict[str, object]]],
         set[str],
@@ -1322,6 +1345,11 @@ class DataSovereignty:
             )
 
         # Filter research documents, blocks, index, and collect their staged artifact paths.
+        from therapy.knowledge.research_ingest import (
+            extract_searchable_source_text,
+            strip_generated_markdown_markup,
+        )
+
         matched_doc_ids: set[int] = set()
         doc_text_cols = (
             "source_title",
@@ -1330,16 +1358,24 @@ class DataSovereignty:
             "extracted_markdown",
         )
         for row in filtered["research_documents"]:
-            if isinstance(row.get("id"), int) and any(
-                matches_any(row.get(col)) for col in doc_text_cols
-            ):
-                matched_doc_ids.add(int(cast(int, row["id"])))
+            if not isinstance(row.get("id"), int):
+                continue
+            for col in doc_text_cols:
+                raw_col = row.get(col)
+                if not isinstance(raw_col, str) or not raw_col:
+                    continue
+                candidate = (
+                    strip_generated_markdown_markup(raw_col)
+                    if col == "extracted_markdown"
+                    else raw_col
+                )
+                if matches_any(candidate):
+                    matched_doc_ids.add(int(cast(int, row["id"])))
+                    break
         for row in filtered["research_blocks"]:
             if isinstance(row.get("doc_id"), int) and matches_any(row.get("text")):
                 matched_doc_ids.add(int(cast(int, row["doc_id"])))
-        if active_patterns and (files or data_dir is not None):
-            from therapy.knowledge.research_ingest import extract_searchable_source_text
-
+        if active_patterns and (files or data_dir is not None or research_original_texts):
             research_root = (
                 (data_dir / "research" / "sources").resolve()
                 if data_dir is not None
@@ -1348,11 +1384,18 @@ class DataSovereignty:
             for row in filtered["research_documents"]:
                 doc_id = row.get("id")
                 artifact_path = row.get("artifact_path")
-                if (
-                    not isinstance(doc_id, int)
-                    or doc_id in matched_doc_ids
-                    or not isinstance(artifact_path, str)
-                ):
+                if not isinstance(doc_id, int) or doc_id in matched_doc_ids:
+                    continue
+                cached_orig = (
+                    research_original_texts.get(str(doc_id))
+                    if research_original_texts
+                    else None
+                )
+                if cached_orig is not None:
+                    if matches_any(strip_generated_markdown_markup(cached_orig)):
+                        matched_doc_ids.add(doc_id)
+                    continue
+                if not isinstance(artifact_path, str):
                     continue
                 raw_bytes: bytes | None = None
                 if files and artifact_path in files:
@@ -1366,10 +1409,14 @@ class DataSovereignty:
                             raw_bytes = None
                 if raw_bytes is None:
                     continue
+                # Fail closed during restore if an active never_store rule
+                # cannot evaluate a preserved source artifact (for example when
+                # OCR data is unavailable for an older backup lacking cached text).
                 searchable = extract_searchable_source_text(
                     raw_bytes,
                     str(row.get("filename") or artifact_path),
                     str(row.get("media_type") or "") or None,
+                    raise_on_error=True,
                 )
                 if searchable and matches_any(searchable):
                     matched_doc_ids.add(doc_id)
@@ -1400,6 +1447,7 @@ class DataSovereignty:
         legacy: bool,
         preferences: Mapping[str, str | float] | None = None,
         artifact_states: Sequence[Mapping[str, object]] = (),
+        research_original_texts: Mapping[str, str] | None = None,
         target_restore_token: str | None = None,
         extra_never_store: tuple[str, ...] = (),
         extra_tombstones: tuple[dict[str, object], ...] = (),
@@ -1470,6 +1518,7 @@ class DataSovereignty:
                     effective_key=effective_key,
                     files=files,
                     data_dir=self.data_dir,
+                    research_original_texts=research_original_texts,
                 )
                 # R2 #9 / R3 #8: if the archive omitted tombstone.key and we have an
                 # effective key (source key for chosen-file recovery or live key for

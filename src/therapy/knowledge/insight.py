@@ -532,33 +532,44 @@ _NON_POSSESSIVE_AFTER_TU: frozenset[str] = frozenset(
 )
 
 
+_POSSESSIVE_OBJECT_PREPS: frozenset[str] = frozenset(
+    {
+        "to", "for", "of", "in", "at", "on", "with", "about", "from", "by",
+        "a", "de", "en", "em", "con", "com", "para", "por", "sobre",
+        "no", "na", "nos", "nas", "do", "da", "dos", "das", "del", "al",
+    }
+)
+
+
 def _has_third_person_possessive_subject(
     statement: str, clause_words: list[str], raw_clause: str
 ) -> bool:
     """Return True when the clause attributes the claim to 'your/tu/seu <role>' not in `statement`."""
-    if len(clause_words) < 2:
-        return False
     stmt_words = set(_normalize_reply(statement).split())
     stmt_stems = _stemmed_terms(statement)
     stmt_concepts = _concept_tokens(statement)
-    raw_words = _RAW_WORD_RE.findall(raw_clause) if raw_clause else []
-    raw_by_norm_pos = [w for w in raw_words]
-    for idx in range(len(clause_words) - 1):
-        det = clause_words[idx]
+    # Use raw-word tokenization so each occurrence of Spanish "tú" vs "tu"
+    # is inspected at its own exact position (e.g. "Tú dices que tu profesor").
+    if raw_clause:
+        raw_tokens = _RAW_WORD_RE.findall(raw_clause)
+        norm_tokens = [_normalize_reply(w) for w in raw_tokens]
+    else:
+        raw_tokens = list(clause_words)
+        norm_tokens = list(clause_words)
+    if len(norm_tokens) < 2:
+        return False
+    for idx in range(len(norm_tokens) - 1):
+        det = norm_tokens[idx]
         if det not in _POSSESSIVE_SUBJECT_DETS:
             continue
-        if idx > 0 and clause_words[idx - 1] not in _POSSESSIVE_SUBJECT_PRECEDERS:
+        if det == "tu" and raw_tokens[idx].casefold() == "tú":
             continue
-        # Distinguish Spanish accented subject pronoun "tú" from possessive "tu".
-        if det == "tu" and raw_by_norm_pos:
-            # Find matching raw occurrence of tu/tú near idx.
-            raw_tu_accented = any(
-                w.casefold() == "tú"
-                for w in raw_by_norm_pos[max(0, idx - 2) : idx + 3]
-            )
-            if raw_tu_accented:
-                continue
-        head = clause_words[idx + 1]
+        prev = norm_tokens[idx - 1] if idx > 0 else ""
+        if prev in _POSSESSIVE_OBJECT_PREPS:
+            continue
+        if prev and _term_matches_clause(prev, stmt_words, stmt_stems, stmt_concepts):
+            continue
+        head = norm_tokens[idx + 1]
         if head in _NON_POSSESSIVE_AFTER_TU:
             continue
         if _term_matches_clause(head, stmt_words, stmt_stems, stmt_concepts):
@@ -733,8 +744,10 @@ def _coordinated_clauses_align(clause: str, statement: str) -> bool:
         _TOPIC_STOPWORDS,  # pyright: ignore[reportPrivateUsage]
     )
 
-    stmt_req_lists: list[list[str]] = []
+    # Each branch requires (obj_term, pred_term, pred_is_positive_pref).
+    stmt_branch_reqs: list[tuple[str, str | None, bool]] = []
     for part in stmt_parts:
+        part_norm_words = _normalize_reply(part).split()
         toks = [
             tok
             for tok in _TOKEN_RE.findall(fold_boundary_text(part))
@@ -742,35 +755,51 @@ def _coordinated_clauses_align(clause: str, statement: str) -> bool:
         ]
         if not toks:
             continue
-        reqs = [toks[-1]]
-        if len(toks) >= 2 and toks[0] not in _POSITIVE_PREFERENCE_WORDS:
-            reqs.append(toks[0])
-        stmt_req_lists.append(reqs)
-    # Only enforce per-clause predicate+object pairing when >=2 coordinated
-    # claim branches each carry both a predicate and an object.
-    if sum(1 for reqs in stmt_req_lists if len(reqs) >= 2) < 2:
+        obj = toks[-1]
+        pred: str | None = toks[0] if len(toks) >= 2 else None
+        has_pref = bool(set(part_norm_words) & _POSITIVE_PREFERENCE_WORDS)
+        stmt_branch_reqs.append((obj, pred, has_pref))
+    # Enforce 1-to-1 branch alignment whenever >=2 coordinated claim branches
+    # each carry both a predicate (including preference predicates like
+    # "enjoys"/"disfrutas"/"te gusta"/"gosta") and an object.
+    if sum(1 for _o, pred, pref in stmt_branch_reqs if pred is not None or pref) < 2:
         return True
     reply_views = [
         (
             meaningful_tokens(rp),
             _stemmed_terms(rp),
             _concept_tokens(rp),
+            set(_normalize_reply(rp).split()),
         )
         for rp in reply_parts
     ]
     used_reply_indices: set[int] = set()
 
+    def _branch_matches(
+        req: tuple[str, str | None, bool],
+        view: tuple[set[str], set[str], set[str], set[str]],
+    ) -> bool:
+        obj, pred, has_pref = req
+        r_terms, r_stems, r_concepts, r_words = view
+        if not _term_matches_clause(obj, r_terms, r_stems, r_concepts):
+            return False
+        if has_pref:
+            return bool(r_words & _POSITIVE_PREFERENCE_WORDS) or (
+                pred is not None
+                and _term_matches_clause(pred, r_terms, r_stems, r_concepts)
+            )
+        if pred is not None:
+            return _term_matches_clause(pred, r_terms, r_stems, r_concepts)
+        return True
+
     def _assign(s_idx: int) -> bool:
-        if s_idx == len(stmt_req_lists):
+        if s_idx == len(stmt_branch_reqs):
             return True
-        reqs = stmt_req_lists[s_idx]
-        for r_idx, (r_terms, r_stems, r_concepts) in enumerate(reply_views):
+        req = stmt_branch_reqs[s_idx]
+        for r_idx, view in enumerate(reply_views):
             if r_idx in used_reply_indices:
                 continue
-            if all(
-                _term_matches_clause(req, r_terms, r_stems, r_concepts)
-                for req in reqs
-            ):
+            if _branch_matches(req, view):
                 used_reply_indices.add(r_idx)
                 if _assign(s_idx + 1):
                     return True

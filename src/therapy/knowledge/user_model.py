@@ -503,11 +503,21 @@ _AGENT_FOLLOW_WORDS: frozenset[str] = frozenset(
 )
 
 
+_COMITATIVE_BOUNDARY_WORDS: frozenset[str] = frozenset(
+    {
+        "and", "or", "but", "for", "to", "in", "at", "on", "near", "from",
+        "about", "after", "before", "when", "while", "because", "since",
+        "y", "o", "pero", "para", "por", "de", "en", "cuando", "mientras", "porque",
+        "e", "ou", "mas", "em", "quando", "enquanto",
+    }
+)
+
+
 def _core_meaningful_tokens(
     text: str,
     *,
     drop_incidental_proper: bool = False,
-    known_proper_names: frozenset[str] = frozenset(),
+    explicit_single_topic: str | None = None,
 ) -> set[str]:
     """Substantive topic tokens excluding adjuncts, generic light verbs, and incidental people."""
     raw_words = _RAW_TOPIC_WORD_RE.findall(text)
@@ -526,14 +536,29 @@ def _core_meaningful_tokens(
             if j < n:
                 next_folded = fold_boundary_text(raw_words[j])
                 if low in _COMITATIVE_PREPS or next_folded not in _POSSESSIVE_WORDS:
-                    if next_folded in _ARTICLE_WORDS or (
+                    has_poss = (
                         low in _COMITATIVE_PREPS and next_folded in _POSSESSIVE_WORDS
-                    ):
+                    )
+                    if next_folded in _ARTICLE_WORDS or has_poss:
                         j += 1
                     if j < n:
                         j += 1
-                        while j < n and raw_words[j][0].isupper():
-                            j += 1
+                        if has_poss:
+                            # Consume short modified possessive companion NPs
+                            # such as "with my older aunt" / "con mi querida tía"
+                            # / "com minha querida tia".
+                            extra = 0
+                            while (
+                                j < n
+                                and extra < 2
+                                and fold_boundary_text(raw_words[j])
+                                not in _COMITATIVE_BOUNDARY_WORDS
+                            ):
+                                j += 1
+                                extra += 1
+                        else:
+                            while j < n and raw_words[j][0].isupper():
+                                j += 1
                         i = j
                         continue
         if (
@@ -543,15 +568,11 @@ def _core_meaningful_tokens(
         ):
             core.add(low)
             if raw[0].isupper():
-                next_low = fold_boundary_text(raw_words[i + 1]) if i + 1 < n else ""
                 prev2_low = fold_boundary_text(raw_words[i - 2]) if i >= 2 else ""
                 if (
                     (i > 0 and prev_low in _PERSON_ROLE_NOUNS)
                     or (i >= 2 and prev2_low in _POSSESSIVE_WORDS)
-                    or (
-                        i == 0
-                        and (low in known_proper_names or next_low in _AGENT_FOLLOW_WORDS)
-                    )
+                    or (i == 0 and low != explicit_single_topic)
                 ):
                     incidental_persons.add(low)
         i += 1
@@ -570,16 +591,13 @@ def meaningful_topic_overlap(topic: str, statement: str) -> bool:
         return False
     if boundary_matches(statement, topic):
         return True
-    topic_mid_proper = frozenset(
-        fold_boundary_text(w)
-        for idx, w in enumerate(_RAW_TOPIC_WORD_RE.findall(topic))
-        if idx > 0 and w[0].isupper()
-    )
+    topic_all = meaningful_tokens(topic)
+    explicit_single = next(iter(topic_all)) if len(topic_all) == 1 else None
     topic_core = _core_meaningful_tokens(topic, drop_incidental_proper=False)
     stmt_core = _core_meaningful_tokens(
         statement,
         drop_incidental_proper=True,
-        known_proper_names=topic_mid_proper,
+        explicit_single_topic=explicit_single,
     )
     if not topic_core or not stmt_core:
         return False
@@ -1421,6 +1439,8 @@ class UserModel:
         ]
         if not text_columns and "artifact_path" not in columns:
             return []
+        from therapy.knowledge.research_ingest import strip_generated_markdown_markup
+
         artifact_root = (self.data_dir / "research" / "sources").resolve()
         has_artifact_path = "artifact_path" in columns
         has_original_text = self._table_exists(connection, "research_original_text")
@@ -1446,7 +1466,9 @@ class UserModel:
                     else None
                 )
                 if orig_row is not None:
-                    artifact_match = boundary_matches(value, str(orig_row["text"]))
+                    artifact_match = boundary_matches(
+                        value, strip_generated_markdown_markup(str(orig_row["text"]))
+                    )
                 elif has_artifact_path and row["artifact_path"]:
                     artifact_match = self._artifact_matches_boundary(
                         artifact_root,
@@ -1455,14 +1477,21 @@ class UserModel:
                         str(row["media_type"] or "") if "media_type" in columns else "",
                         value,
                     )
-            if (
-                block_match
-                or artifact_match
-                or any(
-                    boundary_matches(value, str(row[name] or ""))
-                    for name in text_columns
-                )
-            ):
+            doc_text_match = False
+            if not block_match and not artifact_match:
+                for name in text_columns:
+                    raw_val = str(row[name] or "")
+                    if not raw_val:
+                        continue
+                    candidate = (
+                        strip_generated_markdown_markup(raw_val)
+                        if name == "extracted_markdown"
+                        else raw_val
+                    )
+                    if boundary_matches(value, candidate):
+                        doc_text_match = True
+                        break
+            if block_match or artifact_match or doc_text_match:
                 matched.append(row["id"])
         return matched
 

@@ -352,6 +352,27 @@ class TesseractOCR:
         return result
 
 
+_GENERATED_MARKUP_RE = re.compile(
+    r"<!--\s*anchor:[^>]*-->|\[OCR REVIEW REQUIRED\]",
+    re.IGNORECASE,
+)
+
+
+def strip_generated_markdown_markup(text: str) -> str:
+    """Remove generated anchor comments and OCR-review badges before boundary matching."""
+    return _GENERATED_MARKUP_RE.sub(" ", text)
+
+
+_HTML_BLOCK_TAGS: frozenset[str] = frozenset(
+    {
+        "h1", "h2", "h3", "h4", "h5", "h6",
+        "p", "div", "li", "blockquote", "section", "article", "main",
+        "td", "th", "tr", "dt", "dd", "figcaption", "pre", "address",
+        "caption", "br", "hr",
+    }
+)
+
+
 class _SafeHTMLParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -368,7 +389,7 @@ class _SafeHTMLParser(HTMLParser):
             return
         if self.ignored_depth:
             return
-        if tag in {"h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote"}:
+        if tag in _HTML_BLOCK_TAGS:
             self._flush()
             self.current_tag = tag
 
@@ -376,20 +397,23 @@ class _SafeHTMLParser(HTMLParser):
         if tag in _IGNORED_HTML:
             self.ignored_depth = max(0, self.ignored_depth - 1)
             return
-        if not self.ignored_depth and tag == self.current_tag:
+        if not self.ignored_depth and tag in _HTML_BLOCK_TAGS:
             self._flush()
-            self.current_tag = None
+            if tag == self.current_tag:
+                self.current_tag = None
 
     def handle_data(self, data: str) -> None:
-        if not self.ignored_depth and self.current_tag is not None:
+        if not self.ignored_depth:
             self.buffer.append(data)
 
     def _flush(self) -> None:
-        text = _normalize(" ".join(self.buffer))
+        # Concatenate inline text chunks without injecting spaces so inline
+        # tags like `co<b>ba</b>lt` stay whole words (`cobalt`).
+        text = _normalize("".join(self.buffer))
         self.buffer.clear()
         if not text:
             return
-        if self.current_tag and self.current_tag.startswith("h"):
+        if self.current_tag and self.current_tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
             self.current_heading = text
         else:
             self.blocks.append((self.current_heading, text))
@@ -574,8 +598,14 @@ def _pdf_blocks(
                 text = _normalize(str(block[4]))
                 if text:
                     digital.append(text)
-            if len(" ".join(digital)) >= 40:
-                skipped_ocr_runs += 1
+            get_images_fn = getattr(loaded_page, "get_images", None)
+            raw_images = get_images_fn() if callable(get_images_fn) else ()
+            page_images: list[object] = (
+                list(cast(Sequence[object], raw_images))
+                if isinstance(raw_images, Sequence)
+                else []
+            )
+            if digital and (not page_images or len(" ".join(digital)) >= 40):
                 blocks.extend(
                     SourceBlock(
                         anchor=f"page-{page_index}-block-{index}",
@@ -586,7 +616,52 @@ def _pdf_blocks(
                     )
                     for index, text in enumerate(digital, start=1)
                 )
-                continue
+                if not page_images:
+                    skipped_ocr_runs += 1
+                    continue
+                # Mixed page with digital caption AND embedded raster image(s):
+                # OCR the embedded image(s) too so visible image text is captured.
+                extract_image_fn = getattr(document, "extract_image", None)
+                if callable(extract_image_fn):
+                    seen_xrefs: set[int] = set()
+                    img_ocr_added = False
+                    for img_idx, img_info in enumerate(page_images, start=1):
+                        if (
+                            not isinstance(img_info, Sequence)
+                            or not img_info
+                            or not isinstance(img_info[0], int)
+                        ):
+                            continue
+                        xref = int(img_info[0])
+                        if xref in seen_xrefs:
+                            continue
+                        seen_xrefs.add(xref)
+                        extracted_img = extract_image_fn(xref)
+                        if not isinstance(extracted_img, dict):
+                            continue
+                        img_dict = cast(dict[object, object], extracted_img)
+                        img_bytes = img_dict.get("image")
+                        if not isinstance(img_bytes, bytes) or not img_bytes:
+                            continue
+                        if local_backend is None:
+                            local_backend = TesseractOCR()
+                        emb_image = Image.open(io.BytesIO(img_bytes))
+                        if emb_image.width * emb_image.height > MAX_IMAGE_PIXELS:
+                            continue
+                        ocr_img_blocks = _ocr_blocks(
+                            emb_image,
+                            local_backend,
+                            prefix=f"page-{page_index}-img-{img_idx}",
+                            page=page_index,
+                        )
+                        if ocr_img_blocks:
+                            blocks.extend(ocr_img_blocks)
+                            img_ocr_added = True
+                            if not ocr_metadata:
+                                ocr_metadata = local_backend.metadata
+                    if img_ocr_added:
+                        continue
+                    continue
             if local_backend is None:
                 local_backend = TesseractOCR()
             rendered = loaded_page.get_pixmap(dpi=150, alpha=False, annots=False)
@@ -701,13 +776,14 @@ def extract_searchable_source_text(
     declared_type: str | None = None,
     *,
     ocr_backend: OCRBackend | None = None,
+    raise_on_error: bool = False,
 ) -> str:
     """Return searchable owner-facing text for any supported research file format.
 
     Uses the format-aware extractor (`extract_source`) rather than raw byte decoding
-    so container structure (such as PDF `/Kids` page-tree keys) never causes false
-    boundary matches, while HTML entities, digital PDFs, scanned PDFs, and OCR images
-    are matched accurately.
+    so container structure (such as PDF `/Kids` page-tree keys) and generated Markdown
+    anchor comments never cause false boundary matches, while HTML elements/entities,
+    digital PDFs, mixed PDFs, scanned PDFs, and OCR images are matched accurately.
     """
     suffix = Path(filename).suffix.casefold()
     if suffix not in SUPPORTED_EXTENSIONS:
@@ -717,9 +793,16 @@ def extract_searchable_source_text(
             data, filename, declared_type, ocr_backend=ocr_backend
         )
     except Exception:
+        if raise_on_error:
+            raise
         return ""
-    parts = [extracted.markdown, *(block.text for block in extracted.blocks)]
-    return "\n".join(part for part in parts if part)
+    parts: list[str] = []
+    for block in extracted.blocks:
+        if block.heading:
+            parts.append(block.heading)
+        if block.text:
+            parts.append(block.text)
+    return "\n".join(parts)
 
 
 __all__ = [
@@ -732,5 +815,6 @@ __all__ = [
     "TesseractOCR",
     "extract_searchable_source_text",
     "extract_source",
+    "strip_generated_markdown_markup",
     "validate_input",
 ]
