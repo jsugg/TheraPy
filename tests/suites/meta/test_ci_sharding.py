@@ -866,3 +866,42 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
     helper_paths = set(mount_match.group(1).split())
     assert set(required_mounts) <= helper_paths
     assert 'mounts+=(-v "$worktree/$path:/app/$path:ro")' in helper_text
+
+
+def test_attention_isolation_prevents_conversation_end_from_stalling_later_tests(
+    tmp_path: Path,
+) -> None:
+    prior = tmp_path / "test_prior_conversation_end.py"
+    prior.write_text(
+        "from therapy.voice import attention\n"
+        "def test_ends_conversation() -> None:\n"
+        "    attention.the_conversation_ended()\n",
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [
+            sys.executable, "-m", "pytest",
+            str(prior),
+            "tests/suites/integration/test_the_housekeeping_waits_while_i_wait_for_an_answer.py"
+            "::test_nothing_is_held_up_when_i_am_not_waiting_for_anything",
+            "tests/suites/integration/test_the_housekeeping_waits_while_i_am_still_connecting.py"
+            "::test_the_summary_of_my_last_chat_waits_while_my_next_one_connects",
+            "-p", "no:cacheprovider", "-q",
+        ],
+        cwd=REPO_ROOT,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_spoken_turn_test_allows_cold_ci_hub_download_only_when_network_enabled() -> None:
+    source = (
+        REPO_ROOT / "tests" / "suites" / "integration" / "test_voice_turn_pipeline.py"
+    ).read_text(encoding="utf-8")
+    anchor = "def test_a_spoken_turn_becomes_the_words_that_were_spoken("
+    body = source.split(anchor, 1)[1][:1500]
+    assert 'if os.environ.get("THERAPY_TESTS_ALLOW_NETWORK") != "1":' in body
+    assert 'monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", True)' in body

@@ -603,6 +603,27 @@ def write_fence_isolation() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def attention_isolation() -> Iterator[None]:
+    """Start and end every test with an idle process-wide attention state.
+
+    Ending a voice pipeline sets `_the_last_conversation_ended_at` for 30s so
+    production housekeeping gives the next connection room. Across unrelated
+    tests in a shard that hold leaks into later housekeeping tests as a 30s
+    stall. Defined before `foreground_isolation` so teardown runs after any
+    arbiter has been detached.
+    """
+    from therapy.voice import attention
+
+    attention.the_owner_was_answered()
+    attention.the_owner_is_connected()
+    attention.forget_the_last_conversation_ending()
+    yield
+    attention.the_owner_was_answered()
+    attention.the_owner_is_connected()
+    attention.forget_the_last_conversation_ending()
+
+
+@pytest.fixture(autouse=True)
 def foreground_isolation() -> Iterator[None]:
     """Blame the test that leaves an arbiter installed, not its next victim.
 
