@@ -16952,10 +16952,21 @@ async def run_bot(
     pending_typed_dispatches: dict[int, threading.Event] = {}
 
     def record_user_text(
-        text: str, language: str, dispatch_done: threading.Event, stored: threading.Event,
+        text: str,
+        language: str,
+        dispatch_done: threading.Event,
+        stored: threading.Event,
+        client_turn_id: str | None = None,
     ) -> int:
         """Persist one typed turn, materializing a fresh session if needed; its id."""
         nonlocal session_has_user_turn, pending_typed_dispatches
+        stored_cid = (
+            client_turn_id
+            if isinstance(client_turn_id, str)
+            and client_turn_id.startswith("webrtc-text:")
+            and len(client_turn_id) <= 128
+            else f"webrtc-text:{uuid.uuid4().hex}"
+        )
         with session_write_lock:
             _ensure_session_for_user_turn()
             session_has_user_turn = True
@@ -16966,7 +16977,7 @@ async def run_bot(
                     TEXT,
                     language,
                     text,
-                    client_turn_id=f"webrtc-text:{uuid.uuid4().hex}",
+                    client_turn_id=stored_cid,
                 )
             except Exception:
                 _persisted("turn", "error")
@@ -21834,6 +21845,14 @@ async def run_bot(
                 if owned_batch:
                     _release_batch_entries(owned_batch)
 
+        raw_client_turn_id = message.get("client_turn_id")
+        typed_client_turn_id = (
+            raw_client_turn_id
+            if isinstance(raw_client_turn_id, str)
+            and raw_client_turn_id.startswith("webrtc-text:")
+            and len(raw_client_turn_id) <= 128
+            else f"webrtc-text:{uuid.uuid4().hex}"
+        )
         try:
             typed_turn_id = await run_in_thread(
                 WorkloadClass.REALTIME,
@@ -21842,6 +21861,7 @@ async def run_bot(
                 label,
                 typed_dispatch_done,
                 typed_row_stored,
+                typed_client_turn_id,
             )
             accepted_at = time.monotonic()
             # Echo through presence_relay so PresenceRelay witnesses the typed
@@ -21852,6 +21872,7 @@ async def run_bot(
                     "role": "user",
                     "modality": "text",
                     "row_id": typed_turn_id,
+                    "client_turn_id": typed_client_turn_id,
                     "language": label,
                     "text": text,
                 }

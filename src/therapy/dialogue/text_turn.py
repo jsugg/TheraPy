@@ -307,7 +307,8 @@ class TextTurnService:
                             client_turn_id=f"http-turn:{late_active}:{late_accepted.turn_id}",
                             require_stored_session=True,
                             expected_generation=generation,
-                            adopt_unkeyed=not late_accepted.inserted,
+                            adopt_unkeyed=late_accepted.legacy_observation,
+                            source_turn_id=late_accepted.turn_id,
                         ),
                         session_id=late_active,
                     )
@@ -347,8 +348,10 @@ class TextTurnService:
 
         # Enqueue the observation with a durable per-turn identity immediately after
         # durable acceptance (before any await that can be cancelled), retrying past
-        # transient SQLite write contention and adopting any pre-upgrade unkeyed row
-        # on retry so facts are neither dropped nor duplicated across upgrades.
+        # transient SQLite write contention. Restrict unkeyed adoption strictly to
+        # legacy pre-migration turns (observation_state IS NULL) so retrying a fresh
+        # turn can never steal an unrelated earlier unkeyed observation. Also drain
+        # any earlier turns left pending by an abrupt restart or exhausted lock.
         obs_task = _schedule_background_observation(
             lambda: self.model.add_observation(
                 text,
@@ -357,7 +360,15 @@ class TextTurnService:
                 client_turn_id=f"http-turn:{active}:{accepted.turn_id}",
                 require_stored_session=True,
                 expected_generation=generation,
-                adopt_unkeyed=not accepted.inserted,
+                adopt_unkeyed=accepted.legacy_observation,
+                source_turn_id=accepted.turn_id,
+            ),
+            session_id=active,
+        )
+        prior_obs_task = _schedule_background_observation(
+            lambda: self.model.drain_pending_turn_observations(
+                before_turn_id=accepted.turn_id,
+                expected_generation=generation,
             ),
             session_id=active,
         )
@@ -506,6 +517,9 @@ class TextTurnService:
             if not allow_pending_voice:
                 sleep_for = min(sleep_for, max(0.0, voice_hold_deadline - now_mono))
             await asyncio.sleep(sleep_for)
+        if not prior_obs_task.done():
+            with suppress(TimeoutError, Exception):
+                await asyncio.wait_for(asyncio.shield(prior_obs_task), timeout=1.0)
         if not obs_task.done():
             # Give a fast local observation write a brief grace without blocking
             # delivery of a ready reply behind a stalled observation.

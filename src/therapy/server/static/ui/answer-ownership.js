@@ -274,10 +274,11 @@ function acceptsTranscriptEvent(message) {
     && (!message.session_id || !openSessionId || message.session_id === openSessionId);
 }
 
-function isRtcTypedRow(row) {
-  if (!row || row.role !== "user" || row.modality !== "text") return false;
-  const cid = typeof row.client_turn_id === "string" ? row.client_turn_id : "";
-  return !cid || cid.startsWith("webrtc-text:");
+function isIdentityFreeTypedRow(row) {
+  return Boolean(
+    row && row.role === "user" && row.modality === "text"
+    && !(typeof row.client_turn_id === "string" && row.client_turn_id),
+  );
 }
 
 function replaceAuthoritativeTranscript(sessionId, rows, generation, persona, intakes, watermark = 0) {
@@ -285,15 +286,14 @@ function replaceAuthoritativeTranscript(sessionId, rows, generation, persona, in
   const unacknowledgedEchoes = sameSession
     ? [...chat.querySelectorAll(".msg[data-awaiting-echo], .msg[data-echo-timed-out]")]
     : [];
-  const priorUserTextCounts = new Map();
+  const priorLegacyTextCounts = new Map();
   if (sameSession) {
     for (const el of chat.querySelectorAll(
       ".msg.user[data-typed-turn]:not([data-awaiting-echo]):not([data-echo-timed-out]):not([data-queued])",
     )) {
-      const cid = el.dataset.clientTurnId || "";
-      if (cid && !cid.startsWith("webrtc-text:")) continue;
+      if (el.dataset.clientTurnId) continue;
       const t = el.textContent || "";
-      priorUserTextCounts.set(t, (priorUserTextCounts.get(t) || 0) + 1);
+      priorLegacyTextCounts.set(t, (priorLegacyTextCounts.get(t) || 0) + 1);
     }
   }
   setOpenSession(sessionId);
@@ -308,23 +308,37 @@ function replaceAuthoritativeTranscript(sessionId, rows, generation, persona, in
   chat.replaceChildren();
   for (const row of rows) addMessage(row.role, row.text, row.language, row, persona);
   if (unacknowledgedEchoes.length) {
-    const newUserTextCounts = new Map();
+    const landedClientIds = new Set();
+    const newLegacyTextCounts = new Map();
     for (const row of rows) {
-      if (isRtcTypedRow(row)) {
-        const t = row.text || "";
-        newUserTextCounts.set(t, (newUserTextCounts.get(t) || 0) + 1);
+      if (row.role === "user" && row.modality === "text") {
+        if (typeof row.client_turn_id === "string" && row.client_turn_id) {
+          landedClientIds.add(row.client_turn_id);
+        } else {
+          const t = row.text || "";
+          newLegacyTextCounts.set(t, (newLegacyTextCounts.get(t) || 0) + 1);
+        }
       }
     }
     const newlyLandedByText = new Map();
-    for (const [t, count] of newUserTextCounts.entries()) {
-      const delta = count - (priorUserTextCounts.get(t) || 0);
+    for (const [t, count] of newLegacyTextCounts.entries()) {
+      const delta = count - (priorLegacyTextCounts.get(t) || 0);
       if (delta > 0) newlyLandedByText.set(t, delta);
     }
     for (const element of unacknowledgedEchoes) {
-      const t = element.textContent || "";
-      const remaining = newlyLandedByText.get(t) || 0;
-      if (remaining > 0) {
-        newlyLandedByText.set(t, remaining - 1);
+      const subId = element.dataset.rtcSubmissionId || "";
+      let matched = false;
+      if (subId && landedClientIds.has(subId)) {
+        matched = true;
+      } else {
+        const t = element.textContent || "";
+        const remaining = newlyLandedByText.get(t) || 0;
+        if (remaining > 0) {
+          newlyLandedByText.set(t, remaining - 1);
+          matched = true;
+        }
+      }
+      if (matched) {
         if (typeof pendingTypedEchoes !== "undefined") {
           const pIdx = pendingTypedEchoes.findIndex((p) => p.element === element);
           if (pIdx >= 0) {
@@ -566,6 +580,37 @@ function reconcileCanonicalVoiceTurns(turns) {
     // An identity-free replay cannot prove it is new; the live/history merge
     // already rendered it, so appending would duplicate every legacy payload.
     if (turn?.id == null || !turn.session_id) continue;
+    // If this canonical typed row matches an unacknowledged local RTC bubble by
+    // exact client_turn_id before the live echo arrives, bind it in place.
+    if (
+      turn.role === "user" && turn.modality === "text"
+      && typeof turn.client_turn_id === "string" && turn.client_turn_id
+    ) {
+      const pendingBubble = chat.querySelector(
+        `.msg.user[data-rtc-submission-id="${CSS.escape(turn.client_turn_id)}"]:not([data-turn-id])`,
+      );
+      if (pendingBubble) {
+        if (typeof bindMessageTurn === "function") bindMessageTurn(pendingBubble, turn);
+        pendingBubble.removeAttribute("data-awaiting-echo");
+        pendingBubble.removeAttribute("data-echo-timed-out");
+        pendingBubble.dataset.echoReceived = "true";
+        if (typeof languageLabel === "function") {
+          const label = languageLabel(turn.language);
+          if (label) pendingBubble.dataset.language = label;
+        }
+        if (typeof pendingTypedEchoes !== "undefined") {
+          const pIdx = pendingTypedEchoes.findIndex((p) => p.element === pendingBubble);
+          if (pIdx >= 0) {
+            clearTimeout(pendingTypedEchoes[pIdx].timer);
+            pendingTypedEchoes.splice(pIdx, 1);
+          }
+        }
+        if (typeof placeSettledTranscript === "function") {
+          placeSettledTranscript(pendingBubble, null, turn.presentation_seq);
+        }
+        continue;
+      }
+    }
     addMessage(turn.role, turn.text, turn.language, turn);
   }
 }

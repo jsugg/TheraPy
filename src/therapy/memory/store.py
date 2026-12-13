@@ -193,6 +193,7 @@ class TurnWriteResult:
     inserted: bool
     emotion_anchor: EmotionAnchor | None = None
     presentation_seq: int | None = field(default=None, compare=False)
+    legacy_observation: bool = field(default=False, compare=False)
 
 
 #: A write that answers a user turn either holds the stored answer or lost to it.
@@ -1570,6 +1571,15 @@ class MemoryStore:
             self._install_answers_turn_id_index(connection)
             if "reconnect_history_settled" not in turns_columns:
                 self._settle_legacy_reconnect_history(connection)
+            if "observation_state" not in turns_columns:
+                with _voice_write(connection):
+                    if not any(
+                        row["name"] == "observation_state"
+                        for row in connection.execute("PRAGMA table_info(turns)")
+                    ):
+                        connection.execute(
+                            "ALTER TABLE turns ADD COLUMN observation_state TEXT"
+                        )
             intake_columns = {
                 row["name"]
                 for row in connection.execute("PRAGMA table_info(voice_intake)")
@@ -4192,7 +4202,8 @@ class MemoryStore:
                 raise StaleTranscriptGenerationError("Transcript changed before acceptance")
             if submission_id is not None:
                 row = connection.execute(
-                    "SELECT id, session_id, text, language, presentation_seq FROM turns "
+                    "SELECT id, session_id, text, language, presentation_seq, observation_state "
+                    "FROM turns "
                     "WHERE client_turn_id = ? AND role = 'user' AND modality = 'text'",
                     (submission_id,),
                 ).fetchone()
@@ -4203,6 +4214,7 @@ class MemoryStore:
                             row["id"],
                             False,
                             presentation_seq=cast(int | None, row["presentation_seq"]),
+                            legacy_observation=row["observation_state"] is None,
                         ),
                         row["text"],
                         row["language"],
@@ -4226,8 +4238,11 @@ class MemoryStore:
             presentation_seq = _next_presentation_seq(connection, session_id)
             row = connection.execute(
                 """
-                INSERT INTO turns (session_id, ts, role, modality, language, text, client_turn_id, presentation_seq)
-                VALUES (?, ?, 'user', 'text', ?, ?, ?, ?) RETURNING id
+                INSERT INTO turns (
+                    session_id, ts, role, modality, language, text,
+                    client_turn_id, presentation_seq, observation_state
+                )
+                VALUES (?, ?, 'user', 'text', ?, ?, ?, ?, 'pending') RETURNING id
                 """,
                 (session_id, now, language, text, stored_client_turn_id, presentation_seq),
             ).fetchone()
@@ -4239,7 +4254,12 @@ class MemoryStore:
         wake_user_commit(self.data_dir, session_id, turn_id, expected_generation)
         return (
             session_id,
-            TurnWriteResult(turn_id, True, presentation_seq=presentation_seq),
+            TurnWriteResult(
+                turn_id,
+                True,
+                presentation_seq=presentation_seq,
+                legacy_observation=False,
+            ),
             text,
             language,
         )

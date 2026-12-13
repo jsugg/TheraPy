@@ -902,3 +902,97 @@ def test_waiting_subline_skips_voice_placeholder_and_keeps_fifo_across_rapid_sen
     )
     assert indep_rows == [["2", shared_words], [None, shared_words]]
     app.page.evaluate("() => { activeTranscriptGeneration = null; authoritativeTranscript = null; }")
+
+    # 19. R12 P2 #2: status/session voice recovery arriving BEFORE the separate RTC echo
+    #     must NOT leave duplicate bubbles once the late RTC echo arrives.
+    for late_channel in ("session", "status"):
+        late_sid = f"late-echo-r12-{late_channel}"
+        app.page.evaluate("() => { resetTranscript(true); historyLoaded = false; }")
+        app.receive({
+            "type": "session", "session_id": late_sid, "resumed": True, "turns": [],
+            "voice_intakes": [{"turn_id": "rec-late-r12", "session_id": late_sid, "ordinal": 1, "status": "processing", "revision": 1}],
+        })
+        late_txt = "Did you hear that?"
+        app.type_message(late_txt)
+        v_late = {
+            "id": 2, "session_id": late_sid, "role": "user", "text": "The recording.",
+            "modality": "voice", "language": "en", "presentation_seq": 1,
+            "client_turn_id": "rec-late-r12", "has_audio": True,
+        }
+        q_late = {
+            "id": 1, "session_id": late_sid, "role": "user", "text": late_txt,
+            "modality": "text", "language": "en", "presentation_seq": 2,
+            "client_turn_id": "webrtc-text:servergenerated9999999999999999",
+        }
+        if late_channel == "session":
+            app.receive({"type": "session", "session_id": late_sid, "resumed": True, "turns": [v_late, q_late], "voice_intakes": []})
+        else:
+            app.api[f"/api/sessions/{late_sid}"] = {"session": {"id": late_sid}, "turns": [v_late, q_late], "voice_intakes": []}
+            app.page.evaluate("async () => await refreshDurableVoiceStatus('rec-late-r12', { requested: true })")
+        app.receive({
+            "type": "transcript", "role": "user", "modality": "text", "language": "en",
+            "session_id": late_sid, "pc_id": cur_peer, "row_id": 1, "text": late_txt,
+        })
+        late_ids = app.page.locator("#chat .msg.user[data-turn-id]").evaluate_all(
+            "(els) => els.map((e) => e.dataset.turnId)"
+        )
+        assert late_ids == ["2", "1"], (late_channel, late_ids)
+
+    # 20. R12 P2 #4: another RTC peer's webrtc-text:* row with identical words must NOT
+    #     discard the local unacknowledged RTC bubble, while our own submission ID reconciles.
+    peer2_sid = "peer2-vs-local-r12"
+    peer2_words = "Can you repeat that?"
+    app.page.evaluate("() => { resetTranscript(true); historyLoaded = false; }")
+    app.receive({
+        "type": "session", "session_id": peer2_sid, "resumed": True,
+        "turns": [{"id": 1, "session_id": peer2_sid, "role": "assistant", "modality": "text", "text": "Welcome.", "language": "en", "presentation_seq": 1}],
+    })
+    app.type_message(peer2_words)
+    local_sub_id = app.page.locator("#chat .msg.user[data-typed-turn]").last.evaluate(
+        "(el) => el.dataset.rtcSubmissionId"
+    )
+    assert isinstance(local_sub_id, str)
+    assert local_sub_id.startswith("webrtc-text:")
+    app.page.evaluate(
+        """([sid, words]) => {
+            replaceAuthoritativeTranscript(
+                sid,
+                [
+                    { id: 1, session_id: sid, role: "assistant", modality: "text", text: "Welcome.", language: "en", presentation_seq: 1 },
+                    { id: 2, session_id: sid, role: "user", modality: "text", text: words, language: "en", presentation_seq: 2, client_turn_id: "webrtc-text:otherpeer0000000000000000000000" },
+                ],
+                "gen-r12-peer2",
+                null,
+                [],
+                2,
+            );
+        }""",
+        [peer2_sid, peer2_words],
+    )
+    peer2_rows = app.page.locator("#chat .msg.user[data-typed-turn]").evaluate_all(
+        "(els) => els.map((e) => [e.dataset.turnId || null, e.textContent])"
+    )
+    assert peer2_rows == [["2", peer2_words], [None, peer2_words]]
+    # When our own local_sub_id lands, it reconciles cleanly to [2, 3] with no pending duplicate.
+    app.page.evaluate(
+        """([sid, words, subId]) => {
+            replaceAuthoritativeTranscript(
+                sid,
+                [
+                    { id: 1, session_id: sid, role: "assistant", modality: "text", text: "Welcome.", language: "en", presentation_seq: 1 },
+                    { id: 2, session_id: sid, role: "user", modality: "text", text: words, language: "en", presentation_seq: 2, client_turn_id: "webrtc-text:otherpeer0000000000000000000000" },
+                    { id: 3, session_id: sid, role: "user", modality: "text", text: words, language: "en", presentation_seq: 3, client_turn_id: subId },
+                ],
+                "gen-r12-peer2",
+                null,
+                [],
+                3,
+            );
+        }""",
+        [peer2_sid, peer2_words, local_sub_id],
+    )
+    reconciled_rows = app.page.locator("#chat .msg.user[data-typed-turn]").evaluate_all(
+        "(els) => els.map((e) => [e.dataset.turnId || null, e.textContent])"
+    )
+    assert reconciled_rows == [["2", peer2_words], ["3", peer2_words]]
+    app.page.evaluate("() => { activeTranscriptGeneration = null; authoritativeTranscript = null; }")

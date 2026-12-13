@@ -11,7 +11,7 @@ import sqlite3
 import time
 import wave
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from functools import partial
 from io import BytesIO
@@ -133,7 +133,9 @@ _INTERNAL_COLUMNS: Final[Mapping[str, frozenset[str]]] = {
     "answer_display_outbox": frozenset({"token", "publisher_owner", "publisher_expires"}),
     "voice_intake": frozenset({"claim_token", "claim_expires_at", "recovery_fenced_headless_token"}),
     "sessions": frozenset({"lease_g", "resume_eligible"}),
-    "turns": frozenset({"reconnect_attempt_token", "reconnect_attempt_expires"}),
+    "turns": frozenset(
+        {"reconnect_attempt_token", "reconnect_attempt_expires", "observation_state"}
+    ),
 }
 _PRIVATE_FILES: Final = {"tombstone.key", "vapid-private.pem"}
 _PRIVATE_PREFIXES: Final = ("audio/", "research/sources/")
@@ -539,6 +541,8 @@ class DataSovereignty:
 
     def export_snapshot(self) -> dict[str, object]:
         """Return complete inspectable personal rows and owner-owned source/audio files."""
+        with suppress(OSError, sqlite3.Error):
+            self.model.drain_pending_turn_observations()
         with _sovereignty_stage("export", "tables"):
             with self._connect() as connection:
                 connection.execute("BEGIN")

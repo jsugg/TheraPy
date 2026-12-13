@@ -976,6 +976,7 @@ function reconcileTypedEcho(
   sessionId = null,
   sourceChannel = null,
   presentationSeq = null,
+  clientTurnId = null,
 ) {
   for (let i = pendingTypedEchoes.length - 1; i >= 0; i -= 1) {
     const p = pendingTypedEchoes[i];
@@ -988,19 +989,48 @@ function reconcileTypedEcho(
       pendingTypedEchoes.splice(i, 1);
     }
   }
-  const index = pendingTypedEchoes.findIndex((pending) => pending.text === text);
+  let index = -1;
+  if (typeof clientTurnId === "string" && clientTurnId) {
+    index = pendingTypedEchoes.findIndex((pending) => pending.clientTurnId === clientTurnId);
+  }
+  if (index < 0) {
+    index = pendingTypedEchoes.findIndex((pending) => pending.text === text);
+  }
   if (index < 0) return false;
   const [{ element, timer }] = pendingTypedEchoes.splice(index, 1);
   clearTimeout(timer);
+  const effectiveSessionId = sessionId || openSessionId || null;
+  const alreadyDrawn = turnId != null && effectiveSessionId
+    ? messageForTurn(effectiveSessionId, turnId) : null;
+  if (alreadyDrawn && alreadyDrawn !== element) {
+    // History/status/delta recovery already rendered this canonical turn before
+    // the separate RTC echo arrived: retire the superseded optimistic bubble.
+    element.remove();
+    if (typeof clientTurnId === "string" && clientTurnId && !alreadyDrawn.dataset.clientTurnId) {
+      alreadyDrawn.dataset.clientTurnId = clientTurnId;
+    }
+    if (Number.isSafeInteger(presentationSeq) && alreadyDrawn.dataset.presentationSeq === undefined) {
+      alreadyDrawn.dataset.presentationSeq = String(presentationSeq);
+    }
+    const label = languageLabel(language);
+    if (label && !alreadyDrawn.dataset.language) {
+      alreadyDrawn.dataset.language = label;
+    }
+    rederiveLanguageDividers();
+    if (waitingVoiceTurns.size > 0) syncWaitingVoiceIndicator();
+    return true;
+  }
   element.removeAttribute("data-awaiting-echo");
   element.removeAttribute("data-echo-timed-out");
   element.dataset.echoReceived = "true";
   if (turnId != null && !element.dataset.turnId) {
     element.dataset.turnId = String(turnId);
   }
-  const effectiveSessionId = sessionId || openSessionId || null;
   if (effectiveSessionId && !element.dataset.sessionId) {
     element.dataset.sessionId = String(effectiveSessionId);
+  }
+  if (typeof clientTurnId === "string" && clientTurnId && !element.dataset.clientTurnId) {
+    element.dataset.clientTurnId = clientTurnId;
   }
   if (Number.isSafeInteger(presentationSeq) && element.dataset.presentationSeq === undefined) {
     element.dataset.presentationSeq = String(presentationSeq);
@@ -1070,14 +1100,13 @@ function renderHistoryOnce(
       + ` settled=${settledCount} rebuild=${turns.length > settledCount}`,
     );
     if (turns.length > settledCount) {
-      const priorUserTextCounts = new Map();
+      const priorLegacyTextCounts = new Map();
       for (const el of chat.querySelectorAll(
         ".msg.user[data-typed-turn]:not([data-awaiting-echo]):not([data-echo-timed-out]):not([data-queued])",
       )) {
-        const cid = el.dataset.clientTurnId || "";
-        if (cid && !cid.startsWith("webrtc-text:")) continue;
+        if (el.dataset.clientTurnId) continue;
         const t = el.textContent || "";
-        priorUserTextCounts.set(t, (priorUserTextCounts.get(t) || 0) + 1);
+        priorLegacyTextCounts.set(t, (priorLegacyTextCounts.get(t) || 0) + 1);
       }
       for (const element of awaitingEchoes) element.remove();
       renderedLanguage = "";
@@ -1085,23 +1114,37 @@ function renderHistoryOnce(
       for (const turn of turns) {
         addMessage(turn.role, turn.text, turn.language, turn, persona);
       }
-      const newUserTextCounts = new Map();
+      const landedClientIds = new Set();
+      const newLegacyTextCounts = new Map();
       for (const turn of turns) {
-        if (isRtcTypedRow(turn)) {
-          const t = turn.text || "";
-          newUserTextCounts.set(t, (newUserTextCounts.get(t) || 0) + 1);
+        if (turn.role === "user" && turn.modality === "text") {
+          if (typeof turn.client_turn_id === "string" && turn.client_turn_id) {
+            landedClientIds.add(turn.client_turn_id);
+          } else {
+            const t = turn.text || "";
+            newLegacyTextCounts.set(t, (newLegacyTextCounts.get(t) || 0) + 1);
+          }
         }
       }
       const newlyLandedByText = new Map();
-      for (const [t, count] of newUserTextCounts.entries()) {
-        const delta = count - (priorUserTextCounts.get(t) || 0);
+      for (const [t, count] of newLegacyTextCounts.entries()) {
+        const delta = count - (priorLegacyTextCounts.get(t) || 0);
         if (delta > 0) newlyLandedByText.set(t, delta);
       }
       for (const element of awaitingEchoes) {
-        const t = element.textContent || "";
-        const remaining = newlyLandedByText.get(t) || 0;
-        if (remaining > 0) {
-          newlyLandedByText.set(t, remaining - 1);
+        const subId = element.dataset.rtcSubmissionId || "";
+        let matched = false;
+        if (subId && landedClientIds.has(subId)) {
+          matched = true;
+        } else {
+          const t = element.textContent || "";
+          const remaining = newlyLandedByText.get(t) || 0;
+          if (remaining > 0) {
+            newlyLandedByText.set(t, remaining - 1);
+            matched = true;
+          }
+        }
+        if (matched) {
           const pIdx = pendingTypedEchoes.findIndex((p) => p.element === element);
           if (pIdx >= 0) {
             clearTimeout(pendingTypedEchoes[pIdx].timer);
@@ -1124,14 +1167,27 @@ function renderHistoryOnce(
         const knownIds = new Set(
           [...chat.querySelectorAll(".msg[data-turn-id]")].map((el) => el.dataset.turnId),
         );
+        const keyedCandidates = turns.filter(
+          (turn) => turn.role === "user" && turn.modality === "text"
+            && typeof turn.client_turn_id === "string" && turn.client_turn_id
+            && turn.id != null && !knownIds.has(String(turn.id)),
+        );
         const candidates = turns.filter(
-          (turn) => isRtcTypedRow(turn)
+          (turn) => isIdentityFreeTypedRow(turn)
             && turn.id != null && !knownIds.has(String(turn.id)),
         );
         for (const el of unresolved) {
-          const idx = candidates.findIndex((turn) => (turn.text || "") === (el.textContent || ""));
-          if (idx < 0) continue;
-          const [matched] = candidates.splice(idx, 1);
+          const subId = el.dataset.rtcSubmissionId || "";
+          let matched = null;
+          if (subId) {
+            const kIdx = keyedCandidates.findIndex((turn) => turn.client_turn_id === subId);
+            if (kIdx >= 0) [matched] = keyedCandidates.splice(kIdx, 1);
+          }
+          if (!matched) {
+            const idx = candidates.findIndex((turn) => (turn.text || "") === (el.textContent || ""));
+            if (idx >= 0) [matched] = candidates.splice(idx, 1);
+          }
+          if (!matched) continue;
           bindMessageTurn(el, matched);
           el.removeAttribute("data-awaiting-echo");
           el.removeAttribute("data-echo-timed-out");
@@ -6910,6 +6966,7 @@ async function connect(
               msg.session_id ?? null,
               dataChannel,
               msg.presentation_seq ?? null,
+              msg.client_turn_id ?? null,
             ))) {
           const added = addMessage(msg.role, msg.text, msg.language, msg);
           placeSettledTranscript(added, sentAt, msg.presentation_seq);
@@ -7396,7 +7453,10 @@ function sendText(value = $("text").value, waiting = null) {
   // Typed input must not silently mute the reply. Pin the server to the
   // speaker control's current state before the ordered user_text message.
   sendSpeakerOverride();
-  channel.send(JSON.stringify({ type: "user_text", text }));
+  const clientTurnId = typeof crypto?.randomUUID === "function"
+    ? `webrtc-text:${crypto.randomUUID().replace(/-/g, "")}`
+    : `webrtc-text:${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`;
+  channel.send(JSON.stringify({ type: "user_text", text, client_turn_id: clientTurnId }));
   Turn.send(); // typed turns skip capture: the text exists, then it is away
   // A message that waited already has its place in the transcript; drawing a
   // second one would show the owner their sentence twice for being patient.
@@ -7404,8 +7464,10 @@ function sendText(value = $("text").value, waiting = null) {
   element.removeAttribute("data-queued");
   element.dataset.typedTurn = "true";
   element.dataset.awaitingEcho = "true";
+  element.dataset.rtcSubmissionId = clientTurnId;
   const pending = {
     text,
+    clientTurnId,
     element,
     sessionId: openSessionId,
     ownershipToken: conversationOwnershipToken,

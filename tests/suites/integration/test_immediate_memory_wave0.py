@@ -2365,9 +2365,15 @@ def test_r10_cancellation_retry_observation_snapshot_and_absorb_contracts(
         svc_upg = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
         sid_upg = svc_upg.store.create_session()
         gen_upg = svc_upg.store.transcript_generation()
-        svc_upg.store.accept_http_turn(
+        _, acc_upg, _, _ = svc_upg.store.accept_http_turn(
             sid_upg, "My dog is named Lyra.", "en", submission_id="upg-1", expected_generation=gen_upg
         )
+        with svc_upg.store._connect() as conn_upg:  # pyright: ignore[reportPrivateUsage]
+            with conn_upg:
+                conn_upg.execute(
+                    "UPDATE turns SET observation_state = NULL WHERE id = ?",
+                    (acc_upg.turn_id,),
+                )
         svc_upg.model.add_observation(
             "My dog is named Lyra.", session_id=sid_upg, language="en", client_turn_id=None
         )
@@ -2758,3 +2764,175 @@ def test_r10_cancellation_retry_observation_snapshot_and_absorb_contracts(
             vp._run_bot_with_delivery(  # pyright: ignore[reportPrivateUsage]
                 mp, _deliver_held, new_session=False, resume_session_id=sid_a, runner=runner_a
             )
+
+
+def test_r12_durable_observation_recovery_single_post_retry_and_distinct_upgrade(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """Permanent regressions for Wave 0 R12 P1 #1, P2 #3, and P3 #5."""
+    import asyncio
+    import sqlite3
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.data import DataSovereignty
+    from therapy.server import app as server_app
+
+    # 1. R12 P3 #5: Single POST whose first add_observation fails with OperationalError
+    #    still persists the observation via automatic background retry (no second POST;
+    #    kills r12-no-background-retry mutation).
+    d_one = data_dir / "r12-single-post-retry"
+    d_one.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d_one))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+        svc_one = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+        sid_one = svc_one.store.create_session()
+        orig_one = svc_one.model.add_observation
+        calls_one = 0
+
+        def _flaky_single(*args: object, **kwargs: object) -> int | None:
+            nonlocal calls_one
+            calls_one += 1
+            if calls_one == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return orig_one(*args, **kwargs)  # type: ignore[arg-type]
+
+        mp.setattr(svc_one.model, "add_observation", _flaky_single)
+
+        async def _run_single() -> None:
+            res = await svc_one.turn(
+                "My guitar is named Sol.",
+                "en",
+                session_id=sid_one,
+                submission_id="single-post-1",
+            )
+            assert res.answer_id > 0
+            for _ in range(80):
+                if svc_one.model.pending_observations(sid_one, include_processed=True):
+                    break
+                await asyncio.sleep(0.025)
+            obs = svc_one.model.pending_observations(sid_one, include_processed=True)
+            assert [r["text"] for r in obs] == ["My guitar is named Sol."]
+            assert calls_one >= 2
+
+        asyncio.run(_run_single())
+
+    # 2. R12 P1 #1: Durable pending observation obligation survives process restart
+    #    or retry exhaustion without the client resending the original turn.
+    d_rec = data_dir / "r12-durable-obligation"
+    d_rec.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d_rec))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+        svc_rec = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+        sid_rec = svc_rec.store.create_session()
+        gen_rec = svc_rec.store.transcript_generation()
+        # Accept turn atomically with observation_state='pending' without running in-memory worker.
+        _, acc_rec, _, _ = svc_rec.store.accept_http_turn(
+            sid_rec,
+            "My violin is named Lyra.",
+            "en",
+            submission_id="crash-1",
+            expected_generation=gen_rec,
+        )
+        assert acc_rec.inserted is True
+        assert svc_rec.model.pending_observations(sid_rec, include_processed=True) == []
+        # Fresh service after restart: next unrelated turn drains prior pending turn.
+        _reset_app_singletons()
+        with TestClient(server_app.app) as raw_rec:
+            client_rec = cast(HttpTestClient, raw_rec)
+            next_resp = client_rec.post(
+                "/api/turn", json={"text": "Hello again.", "language": "en"}
+            )
+            assert next_resp.status_code == 200
+            obs_rec = server_app._text_turn_service().model.pending_observations(  # pyright: ignore[reportPrivateUsage]
+                sid_rec, include_processed=True
+            )
+            assert [r["text"] for r in obs_rec] == ["My violin is named Lyra."]
+            snap = DataSovereignty(d_rec).export_snapshot()
+            inbox_rows = cast(
+                list[dict[str, object]],
+                cast(dict[str, object], snap["tables"])["observation_inbox"],
+            )
+            assert any(
+                r.get("session_id") == sid_rec
+                and r.get("text") == "My violin is named Lyra."
+                for r in inbox_rows
+            )
+
+    # 3. R12 P2 #3: Retrying a fresh turn with identical words never steals an
+    #    unrelated pre-migration R10 unkeyed observation row.
+    d_dist = data_dir / "r12-distinct-upgrade"
+    d_dist.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d_dist))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+        with TestClient(server_app.app) as raw_dist:
+            client_dist = cast(HttpTestClient, raw_dist)
+            svc_dist = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+            sid_dist = svc_dist.store.create_session()
+            # Seed a legacy pre-R13 answered turn (observation_state IS NULL) + unkeyed observation.
+            legacy_tid = svc_dist.store.add_turn(
+                sid_dist, "user", "text", "en", "Rio.", client_turn_id="old-submit"
+            )
+            svc_dist.store.commit_answer(sid_dist, legacy_tid, "text", "en", "OK.")
+            with svc_dist.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+                with conn:
+                    conn.execute(
+                        "UPDATE turns SET observation_state = NULL WHERE id = ?",
+                        (legacy_tid,),
+                    )
+            svc_dist.model.add_observation(
+                "Rio.", session_id=sid_dist, language="en", client_turn_id=None
+            )
+            first_ev, rel_ev, done_ev = (
+                threading.Event(),
+                threading.Event(),
+                threading.Event(),
+            )
+            orig_dist_obs = svc_dist.model.add_observation
+
+            def _delayed_obs(*args: object, **kwargs: object) -> int | None:
+                if not first_ev.is_set():
+                    first_ev.set()
+                    assert rel_ev.wait(8.0)
+                    try:
+                        return orig_dist_obs(*args, **kwargs)  # type: ignore[arg-type]
+                    finally:
+                        done_ev.set()
+                return orig_dist_obs(*args, **kwargs)  # type: ignore[arg-type]
+
+            mp.setattr(svc_dist.model, "add_observation", _delayed_obs)
+            body_pt = {
+                "session_id": sid_dist,
+                "text": "Rio.",
+                "language": "pt",
+                "client_turn_id": "new-submit",
+            }
+            with ThreadPoolExecutor(2) as pool:
+                post_fut = pool.submit(client_dist.post, "/api/turn", json=body_pt)
+                try:
+                    assert first_ev.wait(5.0)
+                    r_orig = post_fut.result(timeout=6.0)
+                    r_retry = client_dist.post("/api/turn", json=body_pt)
+                    assert r_orig.status_code == 200
+                    assert r_retry.status_code == 200
+                    assert r_orig.json()["answer_id"] == r_retry.json()["answer_id"]
+                finally:
+                    rel_ev.set()
+            assert done_ev.wait(5.0)
+            all_obs = svc_dist.model.pending_observations(sid_dist, include_processed=True)
+            assert [(r["text"], r["language"]) for r in all_obs] == [
+                ("Rio.", "en"),
+                ("Rio.", "pt"),
+            ]
