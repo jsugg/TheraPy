@@ -146,6 +146,8 @@ class TextTurnService:
                     text,
                     session_id=active,
                     language=language,
+                    require_stored_session=True,
+                    expected_generation=generation,
                 )
             )
             _BACKGROUND_OBSERVATION_TASKS.add(obs_task)

@@ -5374,7 +5374,7 @@ class MemoryStore:
         from bisect import bisect_right
 
         reply_for_user: dict[int, int] = {}
-        users_by_reply: dict[int, list[int]] = {}
+        min_user_by_reply: dict[int, int] = {}
         user_pseq: dict[int, int] = {}
         user_ids: list[int] = []
         legacy_assistants: list[int] = []
@@ -5403,7 +5403,9 @@ class MemoryStore:
         user_ids.sort()
         for uid, rid in reply_for_user.items():
             if uid < rid:
-                users_by_reply.setdefault(rid, []).append(uid)
+                prev_min = min_user_by_reply.get(rid)
+                if prev_min is None or uid < prev_min:
+                    min_user_by_reply[rid] = uid
         # O(N) inversion detection: track the two highest presentation_seq values
         # seen so far from distinct reply groups.
         late_replies: set[int] = set()
@@ -5454,8 +5456,7 @@ class MemoryStore:
                     return (rid, 2, pseq, tid)
                 if rid in late_replies:
                     return (rid, 0, pseq, tid)
-                group = users_by_reply.get(rid, [tid])
-                anchor = min(group) if len(group) > 1 else tid
+                anchor = min_user_by_reply.get(rid, tid)
                 return (anchor, 0, pseq, tid)
             leg_idx = bisect_right(legacy_assistants, tid)
             if leg_idx < len(legacy_assistants):
@@ -5532,7 +5533,34 @@ class MemoryStore:
 
     def session_turns_with_causal_fields(self, session_id: str) -> list[RowDict]:
         """Return durable turns with presentation_seq and reply linkage for context assembly."""
-        return self._session_turn_rows(_SESSION_TURNS_CAUSAL_PROJECTION, session_id)
+        turns = self.session_turns(session_id)
+        if not turns:
+            return turns
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT id, presentation_seq, answers_turn_id, covered_by_reply "
+                "FROM turns WHERE session_id = ? ORDER BY id ASC",
+                (session_id,),
+            ).fetchall()
+        causal_by_id = {
+            int(row["id"]): (
+                row["presentation_seq"],
+                row["answers_turn_id"],
+                row["covered_by_reply"],
+            )
+            for row in rows
+        }
+        enriched: list[RowDict] = []
+        for turn in turns:
+            row_copy: RowDict = dict(turn)
+            tid = turn.get("id")
+            if isinstance(tid, int) and tid in causal_by_id:
+                pseq, answers_id, covered_by = causal_by_id[tid]
+                row_copy["presentation_seq"] = pseq
+                row_copy["answers_turn_id"] = answers_id
+                row_copy["covered_by_reply"] = covered_by
+            enriched.append(row_copy)
+        return enriched
 
     def session_turns_with_emotion_anchors(
         self, session_id: str, anchors: tuple[EmotionAnchor, ...],

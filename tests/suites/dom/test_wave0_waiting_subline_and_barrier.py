@@ -274,3 +274,50 @@ def test_waiting_subline_anchors_to_unanswered_bubble_after_production_typed_ech
     assert anchor_text == "What should I do next?"
     app.receive({"type": "turn_waiting", "session_id": sid, "turn_id": 3, "reason": None})
     assert app.page.locator(".msg-waiting-subline").count() == 0
+
+
+def test_waiting_subline_skips_voice_placeholder_and_keeps_fifo_across_rapid_sends(
+    app: AppHarness,
+) -> None:
+    """R4 P1 UI: waiting subline never attaches to a pending recording bubble and keeps FIFO order across two rapid typed sends."""
+    from tests.suites.dom.test_the_app_stops_asking_once_the_server_has_my_message import (
+        _i_speak_one_message,  # pyright: ignore[reportPrivateUsage]
+        _the_server_says_it_has_it,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    # 1. Pending voice recording placeholder must not capture the typed question's waiting subline.
+    voice_turn_id = _i_speak_one_message(app)
+    _the_server_says_it_has_it(app, voice_turn_id)
+    sid = app.page.evaluate("() => openSessionId")
+    words = "What should I do next?"
+    app.type_message(words)
+    app.receive(
+        {"type": "transcript", "role": "user", "modality": "text", "text": words, "language": "en"}
+    )
+    app.receive(
+        {"type": "turn_waiting", "session_id": sid, "turn_id": 2, "reason": "voice_transcribing"}
+    )
+    anchored = app.page.locator(".msg-waiting-subline").evaluate(
+        "(el) => el.previousElementSibling.textContent"
+    )
+    assert anchored == words
+    app.receive({"type": "turn_waiting", "session_id": sid, "turn_id": 2, "reason": None})
+
+    # 2. Two rapid typed sends before first echo still attach turn 11 to the first typed question.
+    app.receive(
+        {"type": "transcript", "role": "assistant", "modality": "text", "text": "Done.", "language": "en"}
+    )
+    app.type_message("First typed question")
+    app.type_message("Second typed question")
+    for turn_num, text in ((11, "First typed question"), (12, "Second typed question")):
+        app.receive(
+            {"type": "transcript", "role": "user", "modality": "text", "text": text, "language": "en"}
+        )
+        app.receive(
+            {"type": "turn_waiting", "session_id": sid, "turn_id": turn_num, "reason": "voice_transcribing"}
+        )
+    app.receive({"type": "turn_waiting", "session_id": sid, "turn_id": 12, "reason": None})
+    remaining_anchor = app.page.locator(".msg-waiting-subline").evaluate(
+        "(el) => el.previousElementSibling.textContent"
+    )
+    assert remaining_anchor == "First typed question"

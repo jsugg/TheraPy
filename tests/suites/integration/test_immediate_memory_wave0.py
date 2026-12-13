@@ -1003,3 +1003,64 @@ def test_r3_causal_order_scaling_co_covered_late_group_and_http_409_race(
     outcome = asyncio.run(svc.turn("What was my dog's name?", "en", session_id=sid))
     assert committed_between == [True]
     assert outcome.reply == "Combined live answer."
+
+
+def test_r4_observation_delete_safety_deadline_note_cutoff_and_grouped_order_scaling(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """R4 P1/P2: delayed observation never resurrects after session delete, cutoff retains pre-stored deadline note, and 6000-member group sorts linearly."""
+    import time
+
+    from therapy.dialogue.policy import rehydrated_turns
+    from therapy.integrations.pipecat import pipeline as p
+    from therapy.knowledge.user_model import UserModel
+    from therapy.memory.store import RowDict
+
+    # 1. P1 #2: add_observation(require_stored_session=True) skips inserting after session deletion.
+    store = MemoryStore(data_dir)
+    model = UserModel(data_dir)
+    sid = store.create_session()
+    gen = store.transcript_generation()
+    assert store.delete_session(sid, mode="remove_derived")
+    assert (
+        model.add_observation(
+            "Deleted turn text.",
+            session_id=sid,
+            language="en",
+            require_stored_session=True,
+            expected_generation=gen,
+        )
+        is None
+    )
+    assert model.pending_observations(sid, include_processed=True) == []
+
+    # 2. P2 #6: rehydrated_turns retains pre-stored deadline note answering voice rows at the 40-row boundary.
+    turns: list[RowDict] = [
+        {"id": 1, "role": "assistant", "text": "Deadline note.", "answers_turn_id": None, "covered_by_reply": None},
+        {"id": 2, "role": "user", "text": "First piece.", "answers_turn_id": None, "covered_by_reply": 1},
+        {"id": 3, "role": "user", "text": "Second piece.", "answers_turn_id": None, "covered_by_reply": 1},
+    ]
+    next_id = 4
+    for i in range(19):
+        uid = next_id
+        aid = next_id + 1
+        next_id += 2
+        turns.append({"id": uid, "role": "user", "text": f"Q{i}", "answers_turn_id": None, "covered_by_reply": None})
+        turns.append({"id": aid, "role": "assistant", "text": f"A{i}", "answers_turn_id": uid, "covered_by_reply": None})
+    selected = rehydrated_turns(turns, limit=40)
+    selected_ids = [int(t["id"]) for t in selected]  # type: ignore[arg-type]
+    assert 1 in selected_ids
+    assert 2 in selected_ids
+    assert 3 in selected_ids
+
+    # 3. P2 #7: Single 6,000-member co-covered reply group sorts in linear time (< 100 ms).
+    big_group: list[RowDict] = [
+        {"id": i, "role": "user", "presentation_seq": 6001 - i, "covered_by_reply": 6001}
+        for i in range(1, 6001)
+    ]
+    big_group.append({"id": 6001, "role": "assistant", "answers_turn_id": 6000, "presentation_seq": 6001})
+    started = time.perf_counter()
+    orders = p._causal_turn_orders(big_group)  # pyright: ignore[reportPrivateUsage]
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    assert len(orders) == 6001
+    assert elapsed_ms < 100.0, f"grouped _causal_turn_orders regressed to O(N^2): {elapsed_ms:.1f} ms"

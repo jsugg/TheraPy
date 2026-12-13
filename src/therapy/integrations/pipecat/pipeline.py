@@ -5872,6 +5872,11 @@ class _ReplyLedger:
             turn_id = self._delivery_turn_by_gen.get(generation)
             return turn_id is not None and turn_id in self._downstream
 
+    def has_pending_context_delivery(self) -> bool:
+        """True while any committed reply is still handing on or travelling downstream to context."""
+        with self._lock:
+            return bool(self._handing_on or self._downstream)
+
     def interrupted_at_the_relay(self, interruption: int) -> None:
         """An interruption is past the relay: what it handed on ahead of it, or is
         handing on, can be cut off on its way."""
@@ -6249,7 +6254,7 @@ def _causal_turn_orders(turns: Sequence[RowDict]) -> dict[int, tuple[int, int, i
     from bisect import bisect_right
 
     reply_for_user: dict[int, int] = {}
-    users_by_reply: dict[int, list[int]] = {}
+    min_user_by_reply: dict[int, int] = {}
     user_pseq: dict[int, int] = {}
     user_ids: list[int] = []
     legacy_assistants: list[int] = []
@@ -6278,7 +6283,9 @@ def _causal_turn_orders(turns: Sequence[RowDict]) -> dict[int, tuple[int, int, i
     user_ids.sort()
     for user_id, reply_id in reply_for_user.items():
         if user_id < reply_id:
-            users_by_reply.setdefault(reply_id, []).append(user_id)
+            prev_min = min_user_by_reply.get(reply_id)
+            if prev_min is None or user_id < prev_min:
+                min_user_by_reply[reply_id] = user_id
     # O(N) inversion detection: track the two highest presentation_seq values
     # seen so far from distinct reply groups. Any reply group containing a late
     # member shares its reply_id anchor so its members sort together by pseq.
@@ -6336,8 +6343,7 @@ def _causal_turn_orders(turns: Sequence[RowDict]) -> dict[int, tuple[int, int, i
                     # Reply group with a late voice member shares the reply's anchor and orders by pseq.
                     orders[tid] = (reply_id, 0, pseq, tid)
                 else:
-                    group = users_by_reply.get(reply_id, [tid])
-                    anchor = min(group) if len(group) > 1 else tid
+                    anchor = min_user_by_reply.get(reply_id, tid)
                     orders[tid] = (anchor, 0, pseq, tid)
             else:
                 leg_idx = bisect_right(legacy_assistants, tid)
@@ -8753,6 +8759,7 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         self._may_hold = may_hold
         self._validate_before_fallback = validate_before_fallback
         self._pending_request_frame: _ReplyRequestFrame | None = None
+        self._staged_request_frame: tuple[int | None, _ReplyRequestFrame] | None = None
         #: The held reply the last request to begin took over.
         self._taken_from_the_floor: _HeldReply | None = None
         self._provider = provider
@@ -8819,6 +8826,14 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         self.voice_reply_language: str | None = None
         self.replaced_generation: int | None = None
         self._replacement_withdrawn_row: int | None = None
+
+    def stage_pending_request_frame(
+        self, generation: int | None, frame: _ReplyRequestFrame | None
+    ) -> None:
+        """Stage a request frame before `begin()` so it binds atomically under `_turn_lock` before arming the deadline."""
+        self._staged_request_frame = (
+            None if frame is None else (generation, frame)
+        )
 
     def set_pending_request_frame(
         self, epoch: int, frame: _ReplyRequestFrame | None
@@ -9041,7 +9056,13 @@ class _ForegroundReplyFinalizer(FrameProcessor):
                     self._active = True
                     self._idle_event.clear()
                     self._active_user_pseq = None
-                    self._pending_request_frame = None
+                    staged = self._staged_request_frame
+                    self._staged_request_frame = None
+                    self._pending_request_frame = (
+                        staged[1]
+                        if staged is not None and staged[0] == generation
+                        else None
+                    )
                     self._response_started = False
                     self._has_text = False
                     self._started_at = boundary_started_at or time.monotonic()
@@ -9580,6 +9601,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
         prior_barged_in: Callable[[], tuple[_BargedInReply, ...]] = lambda: (),
         prepare_voice_reply: Callable[[_ReplyRequestFrame], tuple[Frame, ...]] | None = None,
         is_generation_open: Callable[[int], bool] = lambda _generation: False,
+        has_pending_delivery: Callable[[], bool] = lambda: False,
         active_later_http_turns: Callable[[int], Awaitable[tuple[int, ...]]] | None = None,
     ) -> None:
         _initialize_frame_processor(self)
@@ -9588,6 +9610,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
         self._barged_in = barged_in
         self._prior_barged_in = prior_barged_in
         self._is_generation_open = is_generation_open
+        self._has_pending_delivery = has_pending_delivery
         self._active_later_http_turns = active_later_http_turns
         self._floor = floor
         self._floor_holds = floor_holds
@@ -9681,6 +9704,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
                         if len(order_items) >= 3 and isinstance(order_items[2], int):
                             incoming_pseq = order_items[2]
                 if frame.voice_turns and incoming_pseq is not None:
+                    delivery_wait_deadline = time.monotonic() + FOREGROUND_REPLY_DEADLINE_S
                     while True:
                         streaming, active_pseq, active_gen = (
                             self._finalizer.streaming_state()
@@ -9693,17 +9717,52 @@ class _ForegroundReplyDeadline(FrameProcessor):
                             break
                         await self._finalizer.wait_until_idle()
                         if active_gen is not None:
-                            settle_deadline = time.monotonic() + 2.0
                             while (
                                 self._is_generation_open(active_gen)
-                                and time.monotonic() < settle_deadline
+                                and time.monotonic() < delivery_wait_deadline
                             ):
                                 await asyncio.sleep(0.01)
+                    # Also wait for any already-committed earlier reply whose frames
+                    # are still travelling downstream to the shared assistant context.
+                    while (
+                        self._has_pending_delivery()
+                        and time.monotonic() < delivery_wait_deadline
+                    ):
+                        await asyncio.sleep(0.01)
                     if self._active_later_http_turns is not None:
                         http_wait_deadline = time.monotonic() + FOREGROUND_REPLY_DEADLINE_S
                         reserved_later: tuple[int, ...] = ()
                         while True:
-                            reserved_later = await self._active_later_http_turns(incoming_pseq)
+                            read_delay = _CONTEXT_RECONCILE_RETRY_BASE_S
+                            read_ok = False
+                            for attempt in range(1, _CONTEXT_RECONCILE_ATTEMPTS + 1):
+                                try:
+                                    reserved_later = await self._active_later_http_turns(
+                                        incoming_pseq
+                                    )
+                                    read_ok = True
+                                    break
+                                except (OSError, sqlite3.Error) as read_error:
+                                    emit_event(
+                                        "voice.reservation_check_failed",
+                                        severity=logging.WARNING,
+                                        component="voice",
+                                        operation="reservation_check",
+                                        outcome="retry"
+                                        if attempt < _CONTEXT_RECONCILE_ATTEMPTS
+                                        else "degraded",
+                                        error_type=type(read_error).__name__,
+                                        retry_count=attempt,
+                                    )
+                                    if attempt < _CONTEXT_RECONCILE_ATTEMPTS:
+                                        await asyncio.sleep(read_delay)
+                                        read_delay = min(
+                                            read_delay * 2,
+                                            _CONTEXT_RECONCILE_RETRY_MAX_S,
+                                        )
+                            if not read_ok:
+                                reserved_later = ()
+                                break
                             if not reserved_later or time.monotonic() >= http_wait_deadline:
                                 break
                             await asyncio.sleep(0.02)
@@ -9720,11 +9779,19 @@ class _ForegroundReplyDeadline(FrameProcessor):
                 if isinstance(frame, _ReplyRequestFrame)
                 else ()
             )
-            if not await self._finalizer.begin(
-                generation, may_replace=not isinstance(frame, _ReconnectCourtesyRequestFrame),
-                covered_turn_ids=initial_covered,
-                boundary_entered_at=entered_at, provider_token=token,
-            ):
+            stage_pending = getattr(self._finalizer, "stage_pending_request_frame", None)
+            if callable(stage_pending) and isinstance(frame, _ReplyRequestFrame):
+                stage_pending(generation, frame)
+            try:
+                admitted = await self._finalizer.begin(
+                    generation, may_replace=not isinstance(frame, _ReconnectCourtesyRequestFrame),
+                    covered_turn_ids=initial_covered,
+                    boundary_entered_at=entered_at, provider_token=token,
+                )
+            finally:
+                if callable(stage_pending):
+                    stage_pending(None, None)
+            if not admitted:
                 if generation is not None and self._on_dropped is not None:
                     deferred = (
                         frame.history_through_row if isinstance(frame, _ReconnectCourtesyRequestFrame) else None
@@ -18723,6 +18790,7 @@ async def run_bot(
                 typed_request_arrived=_a_typed_request_arrived,
                 barged_in=barge_ins.take,
                 is_generation_open=reply_ledger.is_settling_or_delivering,
+                has_pending_delivery=reply_ledger.has_pending_context_delivery,
                 active_later_http_turns=lambda after_pseq: run_in_thread(
                     WorkloadClass.REALTIME,
                     store.active_later_reconnect_turn_ids,
@@ -21378,6 +21446,7 @@ async def run_bot(
                     "type": "transcript",
                     "role": "user",
                     "modality": "text",
+                    "row_id": typed_turn_id,
                     "language": label,
                     "text": text,
                 }

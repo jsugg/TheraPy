@@ -491,11 +491,19 @@ def rehydrated_turns[T: Mapping[str, object]](
                 prev_id = prev.get("id")
                 prev_covered = prev.get("covered_by_reply")
                 belongs = (
-                    isinstance(prev_covered, int) and prev_covered in kept_reply_ids
-                ) or (isinstance(prev_id, int) and prev_id in kept_answered_user_ids)
+                    (isinstance(prev_covered, int) and prev_covered in kept_reply_ids)
+                    or (isinstance(prev_id, int) and prev_id in kept_answered_user_ids)
+                    or (
+                        prev.get("role") == "assistant"
+                        and isinstance(prev_id, int)
+                        and prev_id in kept_reply_ids
+                    )
+                )
                 if belongs:
                     extra_indices.add(idx)
                     changed = True
+                    if prev.get("role") == "assistant" and isinstance(prev_id, int):
+                        kept_reply_ids.add(prev_id)
                     if isinstance(prev_covered, int):
                         kept_reply_ids.add(prev_covered)
                     prev_answered = prev.get("answers_turn_id")

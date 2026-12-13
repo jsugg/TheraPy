@@ -884,6 +884,9 @@ function bindMessageTurn(div, turn) {
   }
   if (Number.isSafeInteger(turn?.presentation_seq)) div.dataset.presentationSeq = String(turn.presentation_seq);
   if (Number.isSafeInteger(turn?.covered_by_reply)) div.dataset.coveredByReply = String(turn.covered_by_reply);
+  if (turn?.row_id != null && !div.dataset.turnId) {
+    div.dataset.turnId = String(turn.row_id);
+  }
   const id = turn?.id ?? turn?.answer_id;
   if (id == null || !turn.session_id) return;
   div.dataset.turnId = String(id);
@@ -1090,6 +1093,9 @@ function addMessage(role, text, language, turn = null, persona = null) {
   appendLanguageDivider(language);
   const div = document.createElement("div");
   div.className = `msg ${role}`;
+  if (role === "user" && turn?.modality === "text") {
+    div.dataset.typedTurn = "true";
+  }
   const label = languageLabel(language);
   if (label) div.dataset.language = label;
   // The persona the conversation was opened under, frozen onto the turn so a
@@ -7573,7 +7579,7 @@ async function connect(
           }
         }
         if (!transcriptEventInSnapshot(msg) && !upgradePersistedMessage(msg.role, msg.text, msg)
-            && (msg.role !== "user" || !reconcileTypedEcho(msg.text, msg.language, msg.id ?? null))) {
+            && (msg.role !== "user" || !reconcileTypedEcho(msg.text, msg.language, msg.id ?? msg.row_id ?? null))) {
           const before = chat.lastChild;
           addMessage(msg.role, msg.text, msg.language, msg);
           if (sentAt?.isConnected) {
@@ -7945,7 +7951,7 @@ function matchingInFlightVoiceUploads() {
     .map((item) => item.promise);
 }
 
-function unansweredUserBubbles(chat) {
+function unansweredTypedBubbles(chat) {
   const messages = [...chat.querySelectorAll(".msg.user, .msg.assistant")];
   let lastAssistant = -1;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -7954,7 +7960,17 @@ function unansweredUserBubbles(chat) {
       break;
     }
   }
-  return messages.slice(lastAssistant + 1).filter((el) => el.classList.contains("user"));
+  const tailUsers = messages.slice(lastAssistant + 1).filter((el) => el.classList.contains("user"));
+  const explicitTyped = tailUsers.filter((el) => el.dataset.typedTurn === "true");
+  if (explicitTyped.length > 0) return explicitTyped;
+  return tailUsers.filter(
+    (el) =>
+      !el.dataset.clientTurnId &&
+      !el.dataset.audioTurnPending &&
+      !el.dataset.voiceStorageFull &&
+      !el.dataset.voiceRecoveryUnavailable &&
+      !el.querySelector("audio, .voice-player"),
+  );
 }
 
 function findWaitingAnchor(chat, turnKey, entry) {
@@ -7964,33 +7980,27 @@ function findWaitingAnchor(chat, turnKey, entry) {
     );
     if (byId) return byId;
   }
-  if (entry.anchor?.isConnected && entry.anchor.parentNode === chat) {
+  if (
+    entry.anchor?.isConnected &&
+    entry.anchor.parentNode === chat &&
+    (!entry.anchor.dataset.turnId ||
+      entry.turnId == null ||
+      entry.anchor.dataset.turnId === String(entry.turnId))
+  ) {
     return entry.anchor;
   }
   const claimed = new Set();
   for (const [otherKey, other] of waitingVoiceTurns.entries()) {
     if (otherKey !== turnKey && other.anchor) claimed.add(other.anchor);
   }
-  const unanswered = unansweredUserBubbles(chat);
-  const unansweredSet = new Set(unanswered);
-  for (const pending of pendingTypedEchoes) {
-    const el = pending.element;
-    if (
-      el?.isConnected &&
-      el.parentNode === chat &&
-      (unansweredSet.size === 0 || unansweredSet.has(el)) &&
-      !claimed.has(el) &&
-      (!el.dataset.turnId || el.dataset.turnId === String(entry.turnId))
-    ) {
-      return el;
-    }
-  }
+  const unanswered = unansweredTypedBubbles(chat);
   const unclaimed = unanswered.find(
     (el) =>
       !claimed.has(el) &&
       (!el.dataset.turnId || el.dataset.turnId === String(entry.turnId)),
   );
   if (unclaimed) return unclaimed;
+  if (unanswered.length > 0) return unanswered[unanswered.length - 1];
   const userBubbles = [...chat.querySelectorAll(".msg.user")];
   return userBubbles.length > 0 ? userBubbles[userBubbles.length - 1] : null;
 }
@@ -8110,6 +8120,7 @@ function sendText(value = $("text").value, waiting = null) {
   // second one would show the owner their sentence twice for being patient.
   const element = waiting || addMessage("user", text, null);
   element.removeAttribute("data-queued");
+  element.dataset.typedTurn = "true";
   element.dataset.awaitingEcho = "true";
   const pending = {
     text,

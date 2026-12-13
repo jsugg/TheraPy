@@ -729,6 +729,8 @@ class UserModel:
         session_id: str | None = None,
         language: str | None = None,
         client_turn_id: str | None = None,
+        require_stored_session: bool = False,
+        expected_generation: str | None = None,
     ) -> int | None:
         """Append or resolve a session-scoped observation unless blocked."""
         text = text.strip()
@@ -739,6 +741,20 @@ class UserModel:
             return None
         with self._connect() as connection:
             with connection:
+                if require_stored_session or expected_generation is not None:
+                    connection.execute("BEGIN IMMEDIATE")
+                    if expected_generation is not None:
+                        from therapy.database import owner_generation
+
+                        if owner_generation(connection) != expected_generation:
+                            return None
+                    if require_stored_session and session_id is not None:
+                        session_row = connection.execute(
+                            "SELECT 1 FROM sessions WHERE id = ?",
+                            (session_id,),
+                        ).fetchone()
+                        if session_row is None:
+                            return None
                 cursor = connection.execute(
                     """
                     INSERT INTO observation_inbox
