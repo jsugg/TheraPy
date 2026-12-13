@@ -513,6 +513,60 @@ def _has_unexpected_named_subject(statement: str, raw_clause: str) -> bool:
     return False
 
 
+_POSSESSIVE_SUBJECT_DETS: frozenset[str] = frozenset(
+    {"your", "tu", "tus", "seu", "sua", "seus", "suas"}
+)
+_POSSESSIVE_SUBJECT_PRECEDERS: frozenset[str] = frozenset(
+    {
+        "that", "que", "like", "notice", "noticed", "seems", "sounds", "feels",
+        "parece", "notado", "notei", "think", "hear", "heard", "when", "if",
+        "because", "whenever", "since", "cuando", "quando", "porque",
+        "and", "y", "e",
+    }
+)
+_NON_POSSESSIVE_AFTER_TU: frozenset[str] = frozenset(
+    {
+        "own", "self", "esta", "estas", "eres", "tienes", "sueles", "tiendes",
+        "vas", "puedes", "quieres", "sientes", "haces", "dices", "hablas",
+    }
+)
+
+
+def _has_third_person_possessive_subject(
+    statement: str, clause_words: list[str], raw_clause: str
+) -> bool:
+    """Return True when the clause attributes the claim to 'your/tu/seu <role>' not in `statement`."""
+    if len(clause_words) < 2:
+        return False
+    stmt_words = set(_normalize_reply(statement).split())
+    stmt_stems = _stemmed_terms(statement)
+    stmt_concepts = _concept_tokens(statement)
+    raw_words = _RAW_WORD_RE.findall(raw_clause) if raw_clause else []
+    raw_by_norm_pos = [w for w in raw_words]
+    for idx in range(len(clause_words) - 1):
+        det = clause_words[idx]
+        if det not in _POSSESSIVE_SUBJECT_DETS:
+            continue
+        if idx > 0 and clause_words[idx - 1] not in _POSSESSIVE_SUBJECT_PRECEDERS:
+            continue
+        # Distinguish Spanish accented subject pronoun "tú" from possessive "tu".
+        if det == "tu" and raw_by_norm_pos:
+            # Find matching raw occurrence of tu/tú near idx.
+            raw_tu_accented = any(
+                w.casefold() == "tú"
+                for w in raw_by_norm_pos[max(0, idx - 2) : idx + 3]
+            )
+            if raw_tu_accented:
+                continue
+        head = clause_words[idx + 1]
+        if head in _NON_POSSESSIVE_AFTER_TU:
+            continue
+        if _term_matches_clause(head, stmt_words, stmt_stems, stmt_concepts):
+            continue
+        return True
+    return False
+
+
 def _clause_contradicts_claim(
     statement: str, normalized_clause: str, *, raw_clause: str = ""
 ) -> bool:
@@ -539,6 +593,8 @@ def _clause_contradicts_claim(
     for phrase, noun in _THIRD_PERSON_SUBJECTS:
         if _contains_phrase(normalized_clause, phrase) and noun not in stmt_words:
             return True
+    if _has_third_person_possessive_subject(statement, clause_words, raw_clause):
+        return True
     if (
         clause_words
         and clause_words[0] == "el"
@@ -648,10 +704,80 @@ def _term_matches_clause(
         or term in clause_stems
         or (len(term) >= 5 and term.endswith("s") and term[:-1] in clause_stems)
         or (len(term) >= 6 and term.endswith("es") and term[:-2] in clause_stems)
+        or (
+            len(term) >= 5
+            and term.endswith("ies")
+            and (term[:-3] + "y") in clause_stems
+        )
+        or (
+            len(term) >= 4
+            and term.endswith("y")
+            and (term[:-1] + "ies") in clause_stems
+        )
     ):
         return True
     term_concepts = _concept_tokens(term)
     return bool(term_concepts and (term_concepts & clause_concepts))
+
+
+def _coordinated_clauses_align(clause: str, statement: str) -> bool:
+    """For multi-predicate coordinated claims, verify 1-to-1 predicate+object pairing per clause."""
+    stmt_parts = [p.strip() for p in _COORD_CONJ_RE.split(statement) if p.strip()]
+    if len(stmt_parts) < 2:
+        return True
+    reply_parts = [p.strip() for p in _COORD_CONJ_RE.split(clause) if p.strip()]
+    if len(reply_parts) < len(stmt_parts):
+        return True
+    from therapy.knowledge.user_model import (
+        _TOKEN_RE,  # pyright: ignore[reportPrivateUsage]
+        _TOPIC_STOPWORDS,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    stmt_req_lists: list[list[str]] = []
+    for part in stmt_parts:
+        toks = [
+            tok
+            for tok in _TOKEN_RE.findall(fold_boundary_text(part))
+            if len(tok) >= 3 and tok not in _TOPIC_STOPWORDS
+        ]
+        if not toks:
+            continue
+        reqs = [toks[-1]]
+        if len(toks) >= 2 and toks[0] not in _POSITIVE_PREFERENCE_WORDS:
+            reqs.append(toks[0])
+        stmt_req_lists.append(reqs)
+    # Only enforce per-clause predicate+object pairing when >=2 coordinated
+    # claim branches each carry both a predicate and an object.
+    if sum(1 for reqs in stmt_req_lists if len(reqs) >= 2) < 2:
+        return True
+    reply_views = [
+        (
+            meaningful_tokens(rp),
+            _stemmed_terms(rp),
+            _concept_tokens(rp),
+        )
+        for rp in reply_parts
+    ]
+    used_reply_indices: set[int] = set()
+
+    def _assign(s_idx: int) -> bool:
+        if s_idx == len(stmt_req_lists):
+            return True
+        reqs = stmt_req_lists[s_idx]
+        for r_idx, (r_terms, r_stems, r_concepts) in enumerate(reply_views):
+            if r_idx in used_reply_indices:
+                continue
+            if all(
+                _term_matches_clause(req, r_terms, r_stems, r_concepts)
+                for req in reqs
+            ):
+                used_reply_indices.add(r_idx)
+                if _assign(s_idx + 1):
+                    return True
+                used_reply_indices.remove(r_idx)
+        return False
+
+    return _assign(0)
 
 
 def _is_trailing_proposition(
@@ -665,6 +791,11 @@ def _is_trailing_proposition(
     words = _normalize_reply(part).split()
     if not words:
         return False
+    if extra_coord:
+        # Reply introduces more coordinated clauses than the claim itself
+        # (e.g. "and sell pottery" or "and teach pottery"): treat as a separate
+        # trailing assertion so "Yes" never rubber-stamps an extended claim.
+        return True
     part_terms = meaningful_tokens(part)
     claim_terms = meaningful_tokens(statement)
     part_stems = _stemmed_terms(part)
@@ -676,13 +807,6 @@ def _is_trailing_proposition(
         or (part_stems & claim_stems)
         or (part_concepts & stmt_concepts)
     )
-    if extra_coord:
-        if not shares_claim:
-            return True
-        return any(
-            not _term_matches_clause(term, claim_terms, claim_stems, stmt_concepts)
-            for term in part_terms
-        )
     if claim_has_coord:
         return not shares_claim
     if len(words) <= 2:
@@ -726,21 +850,18 @@ def _clause_grounds_claim(
             )
             if has_same_lang_overlap or not clause_has_coord:
                 return False
+        if not _coordinated_clauses_align(clause, statement):
+            return False
     if len(claim_terms) >= 2:
         if boundary_matches(statement, clause):
             return True
-        claim_stems = _stemmed_terms(statement)
         overlap = sum(
             1
             for term in claim_terms
-            if term in clause_terms
-            or (len(term) >= 5 and term.endswith("s") and term[:-1] in clause_stems)
-            or (len(term) >= 6 and term.endswith("es") and term[:-2] in clause_stems)
-            or term in clause_stems
+            if _term_matches_clause(term, clause_terms, clause_stems, clause_concepts)
         )
         if overlap >= max(2, (len(claim_terms) * 2 + 2) // 3):
             return True
-        _ = claim_stems
     elif len(claim_terms) == 1:
         return bool(claim_terms <= clause_terms and has_reflective_framing)
     if stmt_concepts:

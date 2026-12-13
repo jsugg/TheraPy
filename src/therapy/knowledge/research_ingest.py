@@ -695,6 +695,33 @@ def extract_source(
     )
 
 
+def extract_searchable_source_text(
+    data: bytes,
+    filename: str,
+    declared_type: str | None = None,
+    *,
+    ocr_backend: OCRBackend | None = None,
+) -> str:
+    """Return searchable owner-facing text for any supported research file format.
+
+    Uses the format-aware extractor (`extract_source`) rather than raw byte decoding
+    so container structure (such as PDF `/Kids` page-tree keys) never causes false
+    boundary matches, while HTML entities, digital PDFs, scanned PDFs, and OCR images
+    are matched accurately.
+    """
+    suffix = Path(filename).suffix.casefold()
+    if suffix not in SUPPORTED_EXTENSIONS:
+        return ""
+    try:
+        extracted = extract_source(
+            data, filename, declared_type, ocr_backend=ocr_backend
+        )
+    except Exception:
+        return ""
+    parts = [extracted.markdown, *(block.text for block in extracted.blocks)]
+    return "\n".join(part for part in parts if part)
+
+
 __all__ = [
     "ExtractedSource",
     "MAX_SOURCE_BYTES",
@@ -703,6 +730,7 @@ __all__ = [
     "SourceBlock",
     "SUPPORTED_EXTENSIONS",
     "TesseractOCR",
+    "extract_searchable_source_text",
     "extract_source",
     "validate_input",
 ]

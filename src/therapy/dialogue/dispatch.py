@@ -181,7 +181,14 @@ async def qualified_reply_outcome(
                         return QualifiedReply(result.replacement, safety_action or result.safety_action)
                 dispatch = refreshed
                 safety_action |= dispatch.override.safety_action
-    except Exception:
+    except Exception as exc:
+        from therapy.memory.store import (
+            AnswerMembershipConflict,
+            StaleTranscriptGenerationError,
+        )
+
+        if isinstance(exc, (AnswerMembershipConflict, StaleTranscriptGenerationError)):
+            raise
         # Provider and verifier failures can contain request data.
         pass
     return QualifiedReply(reply_fallback(dispatch.context.locale, dispatch), safety_action)

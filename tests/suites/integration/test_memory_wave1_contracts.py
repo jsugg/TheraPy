@@ -2523,3 +2523,166 @@ def test_r10_release_gate_regressions(
         asyncio.run(svc_rev.turn("Let's plan the garden bench.", "en", session_id=sid_rev))
     assert len(calls_adm) == 1
     assert old_stmt not in calls_adm[0]
+
+
+def test_r11_release_gate_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R11 P1/P2 regressions: format-aware source matching (no PDF /Kids false purge, HTML/PNG purge, restore filter), off-loop write-locked admission, policy conflict propagation, and EN/ES/PT clause alignment."""
+    import base64
+    import threading
+
+    import pymupdf
+
+    from therapy import database as db_mod
+    from therapy import extensions as ext_mod
+    from therapy.extensions import ReplyPolicyOverride, WorkerPolicy
+    from therapy.knowledge.insight import DeliveredInsight, reflection_surfaced_in_reply
+    from therapy.knowledge.user_model import meaningful_topic_overlap
+    from therapy.memory.store import AnswerMembershipConflict
+
+    # 1. R11 P1 #1 & #4: PDF /Kids schema never triggers never_store 'kids', while HTML entities & corrected TXT/PDF purge cleanly.
+    d_fmt = tmp_path / "r11_formats"
+    d_fmt.mkdir()
+    data_fmt = DataSovereignty(d_fmt)
+    kb_fmt = ResearchKB(d_fmt, embedder=SemanticEmbedder())
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=780, height=180)
+        page.insert_text((35, 65), "The garden needs more sunlight.", fontsize=16)  # pyright: ignore[reportUnknownMemberType]
+        garden_pdf = bytes(pdf.tobytes(deflate=True))  # pyright: ignore[reportUnknownMemberType]
+    assert b"/Kids" in garden_pdf
+    kb_fmt.ingest_bytes(garden_pdf, "garden.pdf", "application/pdf")
+    prev_kids = data_fmt.model.preview_boundary("never_store", "kids")
+    assert prev_kids["research_documents"] == 0
+    rem_kids = data_fmt.model.add_boundary("never_store", "kids", expected_total=prev_kids["total"])
+    assert rem_kids["research_documents_removed"] == 0
+    assert len(cast(list[object], kb_fmt.export_all()["documents"])) == 1
+
+    # HTML entity & corrected TXT restore round-trip preserve never_store 'cobalt'.
+    d_html = tmp_path / "r11_html"
+    d_html.mkdir()
+    data_html = DataSovereignty(d_html)
+    kb_html = ResearchKB(d_html, embedder=SemanticEmbedder())
+    html_raw = b"<html><body><p>A co&#98;alt guide for the garden.</p></body></html>"
+    h_doc = int(kb_html.ingest_bytes(html_raw, "guide.html", "text/html")["document_id"])
+    h_detail = kb_html.document(h_doc)
+    assert h_detail is not None
+    h_anchor = str(cast(list[dict[str, object]], h_detail["blocks"])[0]["anchor"])
+    assert kb_html.correct_block(h_doc, h_anchor, "A guide for the garden.")
+    h_backup = data_html.export_snapshot()
+    h_prev = data_html.model.preview_boundary("never_store", "cobalt")
+    assert h_prev["research_documents"] == 1
+    assert data_html.model.add_boundary("never_store", "cobalt", expected_total=h_prev["total"])["research_documents_removed"] == 1
+    assert kb_html.export_all()["documents"] == []
+    # R11 P1 #3: restoring earlier backup with corrected block keeps original bytes excluded under active rule.
+    data_html.restore_snapshot(h_backup)
+    snap_after = data_html.export_snapshot()
+    files_after = cast(list[dict[str, object]], snap_after["files"])
+    assert html_raw not in [base64.b64decode(str(f["content_base64"])) for f in files_after]
+    assert kb_html.export_all()["documents"] == []
+
+    # 2. R11 P1 #5, #6, P2 #10: EN/ES/PT swapped objects, extra assertions using existing words, possessive role subjects, studies/study inflection.
+    def _ins(claim: str) -> DeliveredInsight:
+        return {
+            "insight_id": "1",
+            "delivery_token": "tok-r11",
+            "claim_kind": "node",
+            "claim_id": 1,
+            "reflection": f"Notice: {claim}",
+        }
+
+    r11_consent = [
+        ("Teaches piano and studies pottery", "You teach pottery and study piano. Is that right?", False),
+        ("Enseñas piano y estudias cerámica", "Enseñas cerámica y estudias piano. ¿Es correcto?", False),
+        ("Ensina piano e estuda cerâmica", "Você ensina cerâmica e estuda piano. Entendi direito?", False),
+        ("Teaches piano and studies pottery", "You teach piano and study pottery and teach pottery. Is that right?", False),
+        ("Teaches piano and studies pottery", "You teach piano and you study pottery. Is that right?", True),
+        ("Enseñas piano y estudias cerámica", "Tú enseñas piano y tú estudias cerámica. ¿Es correcto?", True),
+        ("Ensina piano e estuda cerâmica", "Você ensina piano e você estuda cerâmica. Entendi direito?", True),
+        ("Learning French", "Your teacher is learning French. Is that right?", False),
+        ("Aprendiendo francés", "Tu profesor está aprendiendo francés. ¿Es correcto?", False),
+        ("Aprendendo francês", "Seu professor está aprendendo francês. Entendi direito?", False),
+    ]
+    for claim, reply, expected in r11_consent:
+        assert reflection_surfaced_in_reply(reply, _ins(claim)) is expected, (claim, reply)
+
+    # 3. R11 P1 #7: general initial person, possessive role+name, comitative companion, explicit Minecraft with time modifier.
+    r11_topics = [
+        ("Alex organizes piano rehearsals", "What gift should I buy Alex?", False),
+        ("Alex organiza ensayos de piano", "¿Qué regalo le compro a Alex?", False),
+        ("Alex organiza ensaios de piano", "Qual presente devo comprar para Alex?", False),
+        ("My coach Alex organizes piano rehearsals", "What gift should I buy Alex?", False),
+        ("Mi entrenadora Alex organiza ensayos de piano", "¿Qué regalo le compro a Alex?", False),
+        ("Meu treinador Alex organiza ensaios de piano", "Qual presente devo comprar para Alex?", False),
+        ("I play piano with my aunt", "What gift should I buy my aunt?", False),
+        ("Toco el piano con mi tía", "¿Qué regalo le compro a mi tía?", False),
+        ("Toco piano com minha tia", "Qual presente devo comprar para minha tia?", False),
+        ("I play Minecraft on Tuesdays", "Can we discuss Minecraft?", True),
+        ("Juego a Minecraft los martes", "Quiero hablar de Minecraft", True),
+        ("Eu jogo Minecraft nas terças", "Quero falar de Minecraft", True),
+    ]
+    for claim, query, expected in r11_topics:
+        assert meaningful_topic_overlap(query, claim) is expected, (claim, query)
+
+    # 4. R11 P2 #8 & #9: policy-guarded direct deletion propagates AnswerMembershipConflict (not fallback/500),
+    #    and ALL database.owner_memory_revision reads run off the event loop.
+    d_pol = tmp_path / "r11_policy_del"
+    d_pol.mkdir()
+    data_pol = DataSovereignty(d_pol)
+    sid_pol = data_pol.store.create_session()
+    ctx_pol = ContextAssembler(data_pol.model, data_pol.store, embedder=SemanticEmbedder())
+    pol_calls: list[str] = []
+
+    class _PolResponder:
+        async def respond(self, text: str, context: TurnContext, **_kwargs: object) -> str:
+            del context
+            pol_calls.append(text)
+            return "Okay."
+
+    svc_pol = TextTurnService(
+        store=data_pol.store, model=data_pol.model, context=ctx_pol, responder=_PolResponder()
+    )
+    orig_has_pol = data_pol.store.has_session
+    del_pol_once = False
+
+    def _delete_during_policy_has(session_id: str) -> bool:
+        nonlocal del_pol_once
+        exists = orig_has_pol(session_id)
+        if exists and not del_pol_once:
+            del_pol_once = True
+            assert data_pol.store.delete_session(session_id, mode="remove_derived")
+        return exists
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ext_mod,
+            "worker_policies",
+            lambda: (WorkerPolicy(reply_policy=lambda _ctx: ReplyPolicyOverride()),),
+        )
+        mp.setattr(data_pol.store, "has_session", _delete_during_policy_has)
+        with pytest.raises(AnswerMembershipConflict):
+            asyncio.run(svc_pol.turn("Continue.", "en", session_id=sid_pol))
+    assert pol_calls == []
+
+    # Off-loop check across all database.owner_memory_revision calls.
+    d_cost = tmp_path / "r11_offloop"
+    d_cost.mkdir()
+    data_cost = DataSovereignty(d_cost)
+    sid_cost = data_cost.store.create_session()
+    ctx_cost = ContextAssembler(data_cost.model, data_cost.store, embedder=SemanticEmbedder())
+    svc_cost = TextTurnService(
+        store=data_cost.store, model=data_cost.model, context=ctx_cost, responder=_PolResponder()
+    )
+    loop_ident = threading.get_ident()
+    on_loop_flags: list[bool] = []
+    orig_db_rev = db_mod.owner_memory_revision
+
+    def _measure_rev(conn: sqlite3.Connection) -> tuple[str, int, int]:
+        on_loop_flags.append(threading.get_ident() == loop_ident)
+        return orig_db_rev(conn)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(db_mod, "owner_memory_revision", _measure_rev)
+        asyncio.run(svc_cost.turn("Hello", "en", session_id=sid_cost))
+    assert len(on_loop_flags) >= 2
+    assert not any(on_loop_flags), on_loop_flags

@@ -5396,10 +5396,29 @@ class MemoryStore:
     def verify_turn_admission(
         self, session_id: str, expected_generation: str
     ) -> tuple[str, int, int]:
-        """Atomically verify generation, session membership, and live memory revision in one snapshot."""
+        """Atomically verify generation, session membership, and live memory revision under a cross-process SQLite write lock."""
         from therapy.database import owner_memory_revision as db_owner_memory_revision
 
         with self.read_snapshot(), self._connect() as connection:
+            # Acquire SQLite's cross-process RESERVED write lock inside the
+            # snapshot (rolled back cleanly by read_snapshot on exit) so no
+            # concurrent in-process or CLI writer can commit while admission is
+            # decided and handed off to the responder.
+            if (
+                connection.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'owner_restore_generation'"
+                ).fetchone()
+                is not None
+            ):
+                connection.execute(
+                    "UPDATE owner_restore_generation SET token = token WHERE id = 1"
+                )
+            else:
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS owner_memory_revision ("
+                    "id INTEGER PRIMARY KEY CHECK (id = 1), "
+                    "rev INTEGER NOT NULL DEFAULT 0)"
+                )
             live_gen = owner_generation(connection)
             if live_gen != expected_generation:
                 raise StaleTranscriptGenerationError(

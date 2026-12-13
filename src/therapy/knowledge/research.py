@@ -576,6 +576,25 @@ class ResearchKB:
                             )
                         if concurrent_duplicate is None:
                             self._insert_blocks(connection, document_id, extracted)
+                            connection.execute(
+                                "CREATE TABLE IF NOT EXISTS research_original_text ("
+                                "doc_id INTEGER PRIMARY KEY "
+                                "REFERENCES research_documents(id) ON DELETE CASCADE, "
+                                "text TEXT NOT NULL)"
+                            )
+                            original_text = "\n".join(
+                                part
+                                for part in (
+                                    extracted.markdown,
+                                    *(block.text for block in extracted.blocks),
+                                )
+                                if part
+                            )
+                            connection.execute(
+                                "INSERT OR REPLACE INTO research_original_text (doc_id, text) "
+                                "VALUES (?, ?)",
+                                (document_id, original_text),
+                            )
                             from therapy.database import (
                                 bump_owner_memory_revision,
                                 bump_owner_research_revision,

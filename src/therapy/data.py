@@ -1080,6 +1080,8 @@ class DataSovereignty:
         extra_never_store: Sequence[str],
         preserved_tombstones: Sequence[Mapping[str, object]],
         effective_key: bytes | None,
+        files: Mapping[str, bytes] | None = None,
+        data_dir: Path | None = None,
     ) -> tuple[
         dict[str, list[dict[str, object]]],
         set[str],
@@ -1335,6 +1337,42 @@ class DataSovereignty:
         for row in filtered["research_blocks"]:
             if isinstance(row.get("doc_id"), int) and matches_any(row.get("text")):
                 matched_doc_ids.add(int(cast(int, row["doc_id"])))
+        if active_patterns and (files or data_dir is not None):
+            from therapy.knowledge.research_ingest import extract_searchable_source_text
+
+            research_root = (
+                (data_dir / "research" / "sources").resolve()
+                if data_dir is not None
+                else None
+            )
+            for row in filtered["research_documents"]:
+                doc_id = row.get("id")
+                artifact_path = row.get("artifact_path")
+                if (
+                    not isinstance(doc_id, int)
+                    or doc_id in matched_doc_ids
+                    or not isinstance(artifact_path, str)
+                ):
+                    continue
+                raw_bytes: bytes | None = None
+                if files and artifact_path in files:
+                    raw_bytes = files[artifact_path]
+                elif data_dir is not None and research_root is not None:
+                    staged_path = (data_dir / artifact_path).resolve()
+                    if staged_path.is_relative_to(research_root) and staged_path.is_file():
+                        try:
+                            raw_bytes = staged_path.read_bytes()
+                        except OSError:
+                            raw_bytes = None
+                if raw_bytes is None:
+                    continue
+                searchable = extract_searchable_source_text(
+                    raw_bytes,
+                    str(row.get("filename") or artifact_path),
+                    str(row.get("media_type") or "") or None,
+                )
+                if searchable and matches_any(searchable):
+                    matched_doc_ids.add(doc_id)
         dropped_artifact_paths: set[str] = set()
         if matched_doc_ids:
             for row in filtered["research_documents"]:
@@ -1430,6 +1468,8 @@ class DataSovereignty:
                     extra_never_store=extra_never_store,
                     preserved_tombstones=preserved_tombstones,
                     effective_key=effective_key,
+                    files=files,
+                    data_dir=self.data_dir,
                 )
                 # R2 #9 / R3 #8: if the archive omitted tombstone.key and we have an
                 # effective key (source key for chosen-file recovery or live key for

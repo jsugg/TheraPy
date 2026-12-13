@@ -391,13 +391,17 @@ _ADJUNCT_PREPS: frozenset[str] = frozenset(
         "en", "em", "no", "na", "nos", "nas", "con", "com",
     }
 )
+_COMITATIVE_PREPS: frozenset[str] = frozenset({"with", "con", "com"})
 _TOPIC_INTRO_WORDS: frozenset[str] = frozenset(
     {
         "think", "thinking", "thought", "focus", "focused", "focusing",
         "interested", "interest", "interests",
+        "cope", "coping", "deal", "dealing", "struggle", "struggling",
+        "help", "helping",
         "pensar", "pensando", "penso", "pienso", "concentrar", "enfocar",
         "focar", "focando", "hablar", "hablando", "falar", "falando",
         "interes", "interesado", "interesada", "interesse", "interessado", "interessada",
+        "lidar", "lidando", "lidiar", "lidiando", "manejar",
     }
 )
 _POSSESSIVE_WORDS: frozenset[str] = frozenset(
@@ -500,7 +504,10 @@ _AGENT_FOLLOW_WORDS: frozenset[str] = frozenset(
 
 
 def _core_meaningful_tokens(
-    text: str, *, drop_incidental_proper: bool = False
+    text: str,
+    *,
+    drop_incidental_proper: bool = False,
+    known_proper_names: frozenset[str] = frozenset(),
 ) -> set[str]:
     """Substantive topic tokens excluding adjuncts, generic light verbs, and incidental people."""
     raw_words = _RAW_TOPIC_WORD_RE.findall(text)
@@ -516,15 +523,19 @@ def _core_meaningful_tokens(
         prev_low = fold_boundary_text(raw_words[i - 1]) if i > 0 else ""
         if low in _ADJUNCT_PREPS and prev_low not in _TOPIC_INTRO_WORDS:
             j = i + 1
-            if j < n and fold_boundary_text(raw_words[j]) not in _POSSESSIVE_WORDS:
-                if fold_boundary_text(raw_words[j]) in _ARTICLE_WORDS:
-                    j += 1
-                if j < n:
-                    j += 1
-                    while j < n and raw_words[j][0].isupper():
+            if j < n:
+                next_folded = fold_boundary_text(raw_words[j])
+                if low in _COMITATIVE_PREPS or next_folded not in _POSSESSIVE_WORDS:
+                    if next_folded in _ARTICLE_WORDS or (
+                        low in _COMITATIVE_PREPS and next_folded in _POSSESSIVE_WORDS
+                    ):
                         j += 1
-                    i = j
-                    continue
+                    if j < n:
+                        j += 1
+                        while j < n and raw_words[j][0].isupper():
+                            j += 1
+                        i = j
+                        continue
         if (
             len(low) >= 3
             and low not in _TOPIC_STOPWORDS
@@ -533,8 +544,14 @@ def _core_meaningful_tokens(
             core.add(low)
             if raw[0].isupper():
                 next_low = fold_boundary_text(raw_words[i + 1]) if i + 1 < n else ""
-                if (i > 0 and prev_low in _PERSON_ROLE_NOUNS) or (
-                    i == 0 and next_low in _AGENT_FOLLOW_WORDS
+                prev2_low = fold_boundary_text(raw_words[i - 2]) if i >= 2 else ""
+                if (
+                    (i > 0 and prev_low in _PERSON_ROLE_NOUNS)
+                    or (i >= 2 and prev2_low in _POSSESSIVE_WORDS)
+                    or (
+                        i == 0
+                        and (low in known_proper_names or next_low in _AGENT_FOLLOW_WORDS)
+                    )
                 ):
                     incidental_persons.add(low)
         i += 1
@@ -553,8 +570,17 @@ def meaningful_topic_overlap(topic: str, statement: str) -> bool:
         return False
     if boundary_matches(statement, topic):
         return True
+    topic_mid_proper = frozenset(
+        fold_boundary_text(w)
+        for idx, w in enumerate(_RAW_TOPIC_WORD_RE.findall(topic))
+        if idx > 0 and w[0].isupper()
+    )
     topic_core = _core_meaningful_tokens(topic, drop_incidental_proper=False)
-    stmt_core = _core_meaningful_tokens(statement, drop_incidental_proper=True)
+    stmt_core = _core_meaningful_tokens(
+        statement,
+        drop_incidental_proper=True,
+        known_proper_names=topic_mid_proper,
+    )
     if not topic_core or not stmt_core:
         return False
     return bool(topic_core & stmt_core)
@@ -1361,26 +1387,14 @@ class UserModel:
             raw = artifact.read_bytes()
         except OSError:
             return False
-        decoded = raw.decode("utf-8", errors="ignore")
-        if decoded and boundary_matches(value, decoded):
-            return True
-        suffix = Path(filename or artifact.name).suffix.casefold()
-        if suffix in {".pdf", ".docx"}:
-            try:
-                from therapy.knowledge.research_ingest import extract_source
+        from therapy.knowledge.research_ingest import extract_searchable_source_text
 
-                extracted = extract_source(
-                    raw,
-                    filename or artifact.name,
-                    media_type or None,
-                )
-                if boundary_matches(value, extracted.markdown) or any(
-                    boundary_matches(value, block.text) for block in extracted.blocks
-                ):
-                    return True
-            except Exception:
-                return False
-        return False
+        searchable = extract_searchable_source_text(
+            raw,
+            filename or artifact.name,
+            media_type or None,
+        )
+        return bool(searchable and boundary_matches(value, searchable))
 
     def _matching_research_ids(
         self, connection: sqlite3.Connection, value: str
@@ -1409,6 +1423,7 @@ class UserModel:
             return []
         artifact_root = (self.data_dir / "research" / "sources").resolve()
         has_artifact_path = "artifact_path" in columns
+        has_original_text = self._table_exists(connection, "research_original_text")
         matched: list[object] = []
         for row in connection.execute("SELECT * FROM research_documents"):
             block_match = False
@@ -1421,14 +1436,25 @@ class UserModel:
                     )
                 )
             artifact_match = False
-            if not block_match and has_artifact_path and row["artifact_path"]:
-                artifact_match = self._artifact_matches_boundary(
-                    artifact_root,
-                    str(row["artifact_path"]),
-                    str(row["filename"] or "") if "filename" in columns else "",
-                    str(row["media_type"] or "") if "media_type" in columns else "",
-                    value,
+            if not block_match:
+                orig_row = (
+                    connection.execute(
+                        "SELECT text FROM research_original_text WHERE doc_id = ?",
+                        (row["id"],),
+                    ).fetchone()
+                    if has_original_text
+                    else None
                 )
+                if orig_row is not None:
+                    artifact_match = boundary_matches(value, str(orig_row["text"]))
+                elif has_artifact_path and row["artifact_path"]:
+                    artifact_match = self._artifact_matches_boundary(
+                        artifact_root,
+                        str(row["artifact_path"]),
+                        str(row["filename"] or "") if "filename" in columns else "",
+                        str(row["media_type"] or "") if "media_type" in columns else "",
+                        value,
+                    )
             if (
                 block_match
                 or artifact_match
