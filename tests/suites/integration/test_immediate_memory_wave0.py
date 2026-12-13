@@ -1064,3 +1064,119 @@ def test_r4_observation_delete_safety_deadline_note_cutoff_and_grouped_order_sca
     elapsed_ms = (time.perf_counter() - started) * 1000
     assert len(orders) == 6001
     assert elapsed_ms < 100.0, f"grouped _causal_turn_orders regressed to O(N^2): {elapsed_ms:.1f} ms"
+
+
+def test_r5_wave0_read_resilience_snapshot_cutoff_boundary_and_merge(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """R5 P1/P2 regressions: atomic boundary check, single-snapshot causal read, cutoff primary expansion, and O(N log N) merge."""
+    import time
+
+    from therapy.dialogue.policy import rehydrated_turns
+    from therapy.integrations.pipecat import pipeline as p
+    from therapy.integrations.pipecat.dialogue_context import (
+        DialogueContext,
+        DialogueRow,
+        LLMContext,
+    )
+    from therapy.knowledge.user_model import UserModel
+    from therapy.memory.store import MemoryStore, RowDict
+
+    # 1. R5 P1 #5: add_observation checks never_store inside the BEGIN IMMEDIATE write transaction.
+    store = MemoryStore(data_dir)
+    sid = store.create_session()
+    model = UserModel(data_dir)
+    traced: list[tuple[str, bool]] = []
+    with model._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+        def _trace(stmt: str) -> None:
+            low = stmt.lower()
+            if "from boundaries" in low:
+                traced.append(("boundary", conn.in_transaction))
+            if "insert into observation_inbox" in low:
+                traced.append(("observation", conn.in_transaction))
+
+        conn.set_trace_callback(_trace)
+        try:
+            obs_id = model.add_observation(
+                "Today was sunny.",
+                session_id=sid,
+                require_stored_session=True,
+                expected_generation=store.transcript_generation(),
+            )
+        finally:
+            conn.set_trace_callback(None)
+    assert obs_id is not None
+    assert ("boundary", True) in traced
+    assert ("observation", True) in traced
+
+    # 2. R5 P2 #8: session_turns_with_causal_fields reads a single SQLite snapshot.
+    reader = MemoryStore(data_dir)
+    writer = MemoryStore(data_dir)
+    snap_sid = writer.create_session()
+    u1 = writer.add_turn(snap_sid, "user", "text", "en", "First", client_turn_id="snap-1")
+    u2 = writer.add_turn(snap_sid, "user", "text", "en", "Second", client_turn_id="snap-2")
+    orig_rows = MemoryStore._session_turn_rows  # pyright: ignore[reportPrivateUsage]
+    committed: list[int] = []
+
+    def _commit_after_read(
+        self: MemoryStore, query: str, session_id: str, **kwargs: object
+    ) -> list[RowDict]:
+        rows = orig_rows(self, query, session_id, **kwargs)  # type: ignore[arg-type]
+        if session_id == snap_sid and not committed:
+            committed.append(
+                writer.commit_answer(
+                    snap_sid, u2, "text", "en", "Answer", covered_turn_ids=[u1]
+                ).turn_id
+            )
+        return rows
+
+    with monkeypatch.context() as mp:
+        mp.setattr(MemoryStore, "_session_turn_rows", _commit_after_read)
+        snap_rows = reader.session_turns_with_causal_fields(snap_sid)
+    snap_ids = {int(r["id"]) for r in snap_rows}  # type: ignore[arg-type]
+    assert committed
+    for row in snap_rows:
+        cov = row.get("covered_by_reply")
+        if isinstance(cov, int):
+            assert cov in snap_ids
+
+    # 3. R5 P2 #6: rehydrated_turns expands a 4-piece late-bound deadline group when only the primary survives the cutoff.
+    cutoff_turns: list[RowDict] = [
+        {"id": 1, "role": "assistant", "text": "Deadline note.", "answers_turn_id": 5, "covered_by_reply": None},
+        {"id": 2, "role": "user", "text": "Piece 0.", "answers_turn_id": None, "covered_by_reply": 1},
+        {"id": 3, "role": "user", "text": "Piece 1.", "answers_turn_id": None, "covered_by_reply": 1},
+        {"id": 4, "role": "user", "text": "Piece 2.", "answers_turn_id": None, "covered_by_reply": 1},
+        {"id": 5, "role": "user", "text": "Piece 3.", "answers_turn_id": None, "covered_by_reply": None},
+    ]
+    next_id = 6
+    for i in range(19):
+        uid = next_id
+        aid = next_id + 1
+        next_id += 2
+        cutoff_turns.append({"id": uid, "role": "user", "text": f"Q{i}", "answers_turn_id": None, "covered_by_reply": None})
+        cutoff_turns.append({"id": aid, "role": "assistant", "text": f"A{i}", "answers_turn_id": uid, "covered_by_reply": None})
+    cutoff_turns.append({"id": next_id, "role": "assistant", "text": "Tail note.", "answers_turn_id": None, "covered_by_reply": None})
+    kept = rehydrated_turns(cutoff_turns, limit=40)
+    kept_ids = {int(t["id"]) for t in kept}  # type: ignore[arg-type]
+    assert {1, 2, 3, 4, 5} <= kept_ids
+
+    # 4. R5 catchup: DialogueContext.merge scales in O(N log N) for 2,000 unseen rows (< 100 ms).
+    n = 2000
+    rid = n + 1
+    synth_turns: list[RowDict] = [
+        {"role": "user", "id": k, "presentation_seq": k, "covered_by_reply": rid}
+        for k in range(1, n + 1)
+    ]
+    synth_turns.append({"role": "assistant", "id": rid, "answers_turn_id": n})
+    synth_orders = p._causal_turn_orders(synth_turns)  # pyright: ignore[reportPrivateUsage]
+    synth_rows = [
+        DialogueRow(int(t["id"]), str(t["role"]), str(t["id"]), synth_orders[int(t["id"])])  # type: ignore[arg-type]
+        for t in synth_turns
+    ]
+    ctx = DialogueContext(LLMContext(messages=[]))
+    t0 = time.perf_counter()
+    merged = ctx.merge(synth_rows)
+    merge_ms = (time.perf_counter() - t0) * 1000
+    assert len(merged) == n + 1
+    assert merge_ms < 100.0, f"DialogueContext.merge regressed to O(N^2): {merge_ms:.1f} ms"
+    assert [m["content"] for m in ctx.get_messages()] == [str(i) for i in range(1, rid + 1)]  # type: ignore[index]

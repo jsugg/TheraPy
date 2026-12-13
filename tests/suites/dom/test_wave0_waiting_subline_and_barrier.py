@@ -169,6 +169,12 @@ def test_waiting_subline_binds_per_turn_and_clears_on_session_switch(
     app.type_message("Q2 earlier")
     app.type_message("Q3 later")
     app.receive(
+        {"type": "transcript", "role": "user", "modality": "text", "text": "Q2 earlier", "language": "en", "row_id": 2}
+    )
+    app.receive(
+        {"type": "transcript", "role": "user", "modality": "text", "text": "Q3 later", "language": "en", "row_id": 3}
+    )
+    app.receive(
         {"type": "turn_waiting", "session_id": prev_session, "turn_id": 2, "reason": "voice_transcribing"}
     )
     first_anchor = app.page.locator(".msg-waiting-subline").evaluate(
@@ -321,3 +327,48 @@ def test_waiting_subline_skips_voice_placeholder_and_keeps_fifo_across_rapid_sen
         "(el) => el.previousElementSibling.textContent"
     )
     assert remaining_anchor == "First typed question"
+    app.receive({"type": "turn_waiting", "session_id": sid, "turn_id": 11, "reason": None})
+
+    # 3. R5 P2 #7: waiting notice overtaking echoes never labels the wrong bubble while ambiguous,
+    #    then binds to the exact bubble once row_id echoes arrive (both Q2 and Q1 orderings).
+    app.receive(
+        {"type": "transcript", "role": "assistant", "modality": "text", "text": "Next.", "language": "en"}
+    )
+    app.type_message("Question one")
+    app.type_message("Question two")
+    app.receive(
+        {"type": "turn_waiting", "session_id": sid, "turn_id": 22, "reason": "voice_transcribing"}
+    )
+    assert app.page.locator(".msg-waiting-subline").count() == 0
+    assert app.page.locator("#status").text_content()
+    app.receive(
+        {"type": "transcript", "role": "user", "modality": "text", "text": "Question one", "language": "en", "row_id": 21}
+    )
+    app.receive(
+        {"type": "transcript", "role": "user", "modality": "text", "text": "Question two", "language": "en", "row_id": 22}
+    )
+    after = app.page.locator(".msg-waiting-subline").evaluate(
+        "(el) => el.previousElementSibling.textContent"
+    )
+    assert after == "Question two"
+    app.receive({"type": "turn_waiting", "session_id": sid, "turn_id": 22, "reason": None})
+
+    # Production turn_waiting carrying unique text binds immediately even before echoes.
+    app.receive(
+        {"type": "transcript", "role": "assistant", "modality": "text", "text": "Another.", "language": "en"}
+    )
+    app.type_message("Alpha question")
+    app.type_message("Beta question")
+    app.receive(
+        {
+            "type": "turn_waiting",
+            "session_id": sid,
+            "turn_id": 32,
+            "text": "Beta question",
+            "reason": "voice_transcribing",
+        }
+    )
+    before_text_matched = app.page.locator(".msg-waiting-subline").evaluate(
+        "(el) => el.previousElementSibling.textContent"
+    )
+    assert before_text_matched == "Beta question"

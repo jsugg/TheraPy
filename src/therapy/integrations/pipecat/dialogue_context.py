@@ -142,9 +142,9 @@ class DialogueContext(LLMContext):
             (row, note) for row, note in self._notes if id(note) not in moving_ids
         ] + moving
 
-    def reorder_by_orders(self) -> None:
+    def reorder_by_orders(self, *, force: bool = False) -> None:
         """Physically order tracked dialogue rows (with their anchored and preceding notes) by OrderKey."""
-        if len(self._rows) < 2 or not self._orders:
+        if len(self._rows) < 2 or (not force and not self._orders):
             return
         messages = self.get_messages()
         owned = {id(msg): row for row, msg in self._rows.items()}
@@ -272,7 +272,9 @@ class DialogueContext(LLMContext):
     ) -> tuple[DialogueRow, ...]:
         """Install the eligible rows of this history, by its own membership."""
         merged: list[DialogueRow] = []
+        unseen: list[DialogueRow] = []
         orders_updated = False
+        seen_unseen_ids: set[int] = set()
         for row in rows:
             row_order = row.order_key
             if through_order is not None:
@@ -286,7 +288,32 @@ class DialogueContext(LLMContext):
                     self._orders[row.id] = row_order
                     orders_updated = True
                 continue
-            if self.install_words(row.id, row.role, row.words, order_key=row_order):
+            if row.id in seen_unseen_ids:
+                continue
+            seen_unseen_ids.add(row.id)
+            unseen.append(row)
+        if len(unseen) >= 2:
+            messages = self.get_messages()
+            owned_ids = {id(msg) for msg in self._rows.values()}
+            all_tracked = all(
+                id(item) in owned_ids for item in messages if _is_dialogue(item)
+            )
+            if all_tracked:
+                for row in unseen:
+                    msg = cast(
+                        LLMContextMessage, {"role": row.role, "content": row.words}
+                    )
+                    messages.append(msg)
+                    self._rows[row.id] = msg
+                    if row.order_key is not None:
+                        self._orders[row.id] = row.order_key
+                    merged.append(row)
+                self.reorder_by_orders(force=True)
+                return tuple(merged)
+        for row in unseen:
+            if self.install_words(
+                row.id, row.role, row.words, order_key=row.order_key
+            ):
                 merged.append(row)
         if orders_updated:
             self.reorder_by_orders()

@@ -1496,6 +1496,10 @@ class _RepliesInContext:
         if turn_id not in self._held:
             self._coming.add(turn_id)
 
+    def is_coming(self, turn_id: int) -> bool:
+        """Whether this reply is stored and still travelling downstream without omission."""
+        return turn_id in self._coming and turn_id not in self._omitted
+
     def never_entered(self, turn_id: int) -> None:
         self._coming.discard(turn_id)
 
@@ -6238,6 +6242,7 @@ _ANSWERED_TURN_ORDER: Final = "therapy.answered_turn_order"
 _TYPED_COVERED_TURNS: Final = "therapy.typed_covered_turns"
 _VOICE_STILL_TRANSCRIBING: Final = "therapy.voice_still_transcribing"
 _LATE_VOICE_TURN: Final = "therapy.late_voice_turn"
+_EXCLUDE_LATER_UNANSWERED_PSEQ: Final = "therapy.exclude_later_unanswered_pseq"
 _VOICE_STILL_TRANSCRIBING_NOTE: Final = (
     "[An earlier voice message from the user is still being transcribed and is not yet "
     "available. Answer what they just typed without guessing what the voice message says "
@@ -7005,8 +7010,19 @@ class _CanonicalReplyAwareAssistantAggregator(LLMAssistantAggregator):
                 turn_id = frame.recovery.assistant_turn_id
                 self._muted = turn_id in self._holds_canonical_reply
                 self._holds_canonical_reply.discard(turn_id)
+            elif (
+                self._reply is not None
+                and isinstance(self._context, DialogueContext)
+                and self._context.holds(self._reply)
+            ):
+                self._muted = True
         elif isinstance(frame, TextFrame):
-            if self._muted:
+            if self._muted or (
+                self._reply is not None
+                and isinstance(self._context, DialogueContext)
+                and self._context.holds(self._reply)
+            ):
+                self._muted = True
                 return
             self._reply_words = self._reply_words or _joins_the_context(frame)
         ending = self._ending_reply.set(_stored_reply_id(frame))
@@ -9704,7 +9720,14 @@ class _ForegroundReplyDeadline(FrameProcessor):
                         if len(order_items) >= 3 and isinstance(order_items[2], int):
                             incoming_pseq = order_items[2]
                 if frame.voice_turns and incoming_pseq is not None:
-                    delivery_wait_deadline = time.monotonic() + FOREGROUND_REPLY_DEADLINE_S
+                    coord_headroom = (
+                        FOREGROUND_REPLY_FIRST_WORD_S - 2.0
+                        if FOREGROUND_REPLY_FIRST_WORD_S > 4.0
+                        else FOREGROUND_REPLY_FIRST_WORD_S * 0.5
+                    )
+                    coord_deadline = entered_at + min(
+                        FOREGROUND_REPLY_DEADLINE_S, max(0.2, coord_headroom)
+                    )
                     while True:
                         streaming, active_pseq, active_gen = (
                             self._finalizer.streaming_state()
@@ -9715,58 +9738,73 @@ class _ForegroundReplyDeadline(FrameProcessor):
                             and incoming_pseq < active_pseq
                         ):
                             break
-                        await self._finalizer.wait_until_idle()
+                        remaining = coord_deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(
+                                self._finalizer.wait_until_idle(),
+                                timeout=remaining,
+                            )
                         if active_gen is not None:
+                            grace_end = min(coord_deadline, time.monotonic() + 0.05)
                             while (
                                 self._is_generation_open(active_gen)
-                                and time.monotonic() < delivery_wait_deadline
+                                and time.monotonic() < grace_end
                             ):
                                 await asyncio.sleep(0.01)
-                    # Also wait for any already-committed earlier reply whose frames
-                    # are still travelling downstream to the shared assistant context.
+                    # Brief grace for normal downstream assistant delivery; if the
+                    # aggregator is paused, `_reconcile_context` reconciles the
+                    # already-committed reply directly from SQLite instead of
+                    # exhausting this voice turn's first-word budget.
+                    delivery_grace_end = min(coord_deadline, time.monotonic() + 0.05)
                     while (
                         self._has_pending_delivery()
-                        and time.monotonic() < delivery_wait_deadline
+                        and time.monotonic() < delivery_grace_end
                     ):
                         await asyncio.sleep(0.01)
                     if self._active_later_http_turns is not None:
-                        http_wait_deadline = time.monotonic() + FOREGROUND_REPLY_DEADLINE_S
                         reserved_later: tuple[int, ...] = ()
+                        read_ok = False
+                        read_delay = _CONTEXT_RECONCILE_RETRY_BASE_S
+                        attempt = 0
                         while True:
-                            read_delay = _CONTEXT_RECONCILE_RETRY_BASE_S
-                            read_ok = False
-                            for attempt in range(1, _CONTEXT_RECONCILE_ATTEMPTS + 1):
-                                try:
-                                    reserved_later = await self._active_later_http_turns(
-                                        incoming_pseq
-                                    )
-                                    read_ok = True
+                            try:
+                                reserved_later = await self._active_later_http_turns(
+                                    incoming_pseq
+                                )
+                                read_ok = True
+                                read_delay = _CONTEXT_RECONCILE_RETRY_BASE_S
+                                attempt = 0
+                            except (OSError, sqlite3.Error) as read_error:
+                                attempt += 1
+                                remaining = coord_deadline - time.monotonic()
+                                emit_event(
+                                    "voice.reservation_check_failed",
+                                    severity=logging.WARNING,
+                                    component="voice",
+                                    operation="reservation_check",
+                                    outcome="retry" if remaining > 0 else "degraded",
+                                    error_type=type(read_error).__name__,
+                                    retry_count=attempt,
+                                )
+                                if remaining <= 0:
                                     break
-                                except (OSError, sqlite3.Error) as read_error:
-                                    emit_event(
-                                        "voice.reservation_check_failed",
-                                        severity=logging.WARNING,
-                                        component="voice",
-                                        operation="reservation_check",
-                                        outcome="retry"
-                                        if attempt < _CONTEXT_RECONCILE_ATTEMPTS
-                                        else "degraded",
-                                        error_type=type(read_error).__name__,
-                                        retry_count=attempt,
-                                    )
-                                    if attempt < _CONTEXT_RECONCILE_ATTEMPTS:
-                                        await asyncio.sleep(read_delay)
-                                        read_delay = min(
-                                            read_delay * 2,
-                                            _CONTEXT_RECONCILE_RETRY_MAX_S,
-                                        )
-                            if not read_ok:
-                                reserved_later = ()
+                                await asyncio.sleep(min(read_delay, remaining))
+                                read_delay = min(
+                                    read_delay * 2,
+                                    _CONTEXT_RECONCILE_RETRY_MAX_S,
+                                )
+                                continue
+                            if not reserved_later:
                                 break
-                            if not reserved_later or time.monotonic() >= http_wait_deadline:
+                            remaining = coord_deadline - time.monotonic()
+                            if remaining <= 0:
                                 break
-                            await asyncio.sleep(0.02)
-                        if reserved_later:
+                            await asyncio.sleep(min(0.02, remaining))
+                        if not read_ok:
+                            frame.metadata[_EXCLUDE_LATER_UNANSWERED_PSEQ] = incoming_pseq
+                        elif reserved_later:
                             frame.history_excluding_rows = (
                                 frame.history_excluding_rows | frozenset(reserved_later)
                             )
@@ -17598,7 +17636,10 @@ async def run_bot(
         return None
 
     def _eligible_shared_history(
-        turns: Sequence[RowDict], *, known_unnamed: Container[int] = (),
+        turns: Sequence[RowDict],
+        *,
+        known_unnamed: Container[int] = (),
+        include_coming: Container[int] = (),
     ) -> tuple[DialogueRow, ...]:
         orders = _causal_turn_orders(turns)
         eligible: list[DialogueRow] = []
@@ -17611,8 +17652,13 @@ async def run_bot(
                     continue
             elif role == "assistant":
                 # Respect pending delivery and pre-session words whose slot
-                # predates the stored reply's identity.
-                if row in replies_in_context and not context.holds(row):
+                # predates the stored reply's identity, unless a late voice
+                # turn needs this non-interrupted committed reply directly.
+                if (
+                    row in replies_in_context
+                    and not context.holds(row)
+                    and row not in include_coming
+                ):
                     continue
             else:
                 continue
@@ -17682,12 +17728,12 @@ async def run_bot(
         )
         orders = _causal_turn_orders(turns)
         context.refresh_orders(orders)
-        eligible = _eligible_shared_history(turns)
-        merged = _merge_shared_history(eligible)
         is_late_voice = False
+        reconcilable_coming: set[int] = set()
         if isinstance(request, _ReplyRequestFrame) and request.voice_turns:
             pseq_by_id: dict[int, int] = {}
             answered_user_pseqs: list[int] = []
+            answered_user_ids: set[int] = set()
             for turn_row in turns:
                 raw_tid = turn_row.get("id")
                 raw_pseq = turn_row.get("presentation_seq")
@@ -17695,11 +17741,19 @@ async def run_bot(
                     pseq_by_id[raw_tid] = (
                         raw_pseq if isinstance(raw_pseq, int) else raw_tid
                     )
+                    if turn_row.get("covered_by_reply") is not None:
+                        answered_user_ids.add(raw_tid)
             for turn_row in turns:
                 if turn_row.get("role") == "assistant":
                     ans_tid = turn_row.get("answers_turn_id")
-                    if isinstance(ans_tid, int) and ans_tid in pseq_by_id:
-                        answered_user_pseqs.append(pseq_by_id[ans_tid])
+                    if isinstance(ans_tid, int):
+                        answered_user_ids.add(ans_tid)
+                        if ans_tid in pseq_by_id:
+                            answered_user_pseqs.append(pseq_by_id[ans_tid])
+            min_voice_pseq = min(
+                (pseq_by_id.get(vt.row, vt.row) for vt in request.voice_turns),
+                default=0,
+            )
             max_answered_pseq = max(answered_user_pseqs, default=-1)
             if any(
                 pseq_by_id.get(vt.row, max_answered_pseq + 1) < max_answered_pseq
@@ -17707,6 +17761,19 @@ async def run_bot(
             ):
                 is_late_voice = True
                 request.metadata[_LATE_VOICE_TURN] = True
+                for turn_row in turns:
+                    if turn_row.get("role") != "assistant":
+                        continue
+                    reply_tid = turn_row.get("id")
+                    ans_tid = turn_row.get("answers_turn_id")
+                    if (
+                        isinstance(reply_tid, int)
+                        and isinstance(ans_tid, int)
+                        and pseq_by_id.get(ans_tid, -1) > min_voice_pseq
+                        and replies_in_context.is_coming(reply_tid)
+                        and reply_tid not in barged_in_replies
+                    ):
+                        reconcilable_coming.add(reply_tid)
                 voice_orders = [
                     orders[vt.row] for vt in request.voice_turns if vt.row in orders
                 ]
@@ -17714,6 +17781,27 @@ async def run_bot(
                     voice_orders.append(orders[through])
                 if voice_orders:
                     through_order = max(voice_orders)
+            exclude_after = request.metadata.get(_EXCLUDE_LATER_UNANSWERED_PSEQ)
+            if isinstance(exclude_after, int):
+                covered_set = set(request.covered_turn_ids)
+                isolated_ids: set[int] = set()
+                for turn_row in turns:
+                    if turn_row.get("role") != "user":
+                        continue
+                    raw_tid = turn_row.get("id")
+                    if (
+                        isinstance(raw_tid, int)
+                        and raw_tid not in covered_set
+                        and raw_tid not in answered_user_ids
+                        and pseq_by_id.get(raw_tid, raw_tid) > exclude_after
+                    ):
+                        isolated_ids.add(raw_tid)
+                if isolated_ids:
+                    request.history_excluding_rows = (
+                        request.history_excluding_rows | frozenset(isolated_ids)
+                    )
+        eligible = _eligible_shared_history(turns, include_coming=reconcilable_coming)
+        merged = _merge_shared_history(eligible)
         if isinstance(request.context, DialogueContext):
             request.context.refresh_orders(orders)
             if recovery is not None:
@@ -17724,6 +17812,11 @@ async def run_bot(
                 request.context.merge(eligible, through_order=through_order)
             elif through is not None:
                 request.context.merge(eligible, through=through)
+            if (
+                isinstance(request, _ReplyRequestFrame)
+                and request.history_excluding_rows
+            ):
+                request.context.omit_rows(request.history_excluding_rows)
         emit_event(
             "voice.context_reconcile",
             component="voice",
@@ -20211,6 +20304,32 @@ async def run_bot(
         held_typed_deadline = None
         _release_batch_entries(unqueued)
 
+    async def _retry_store_read[T](
+        operation: str,
+        fn: Callable[..., T],
+        *args: object,
+    ) -> tuple[bool, T | None]:
+        delay_s = _CONTEXT_RECONCILE_RETRY_BASE_S
+        for attempt in range(1, _CONTEXT_RECONCILE_ATTEMPTS + 1):
+            try:
+                return True, await run_in_thread(WorkloadClass.REALTIME, fn, *args)
+            except (OSError, sqlite3.Error) as read_error:
+                emit_event(
+                    "voice.store_read_failed",
+                    severity=logging.WARNING,
+                    component="voice",
+                    operation=operation,
+                    outcome="retry" if attempt < _CONTEXT_RECONCILE_ATTEMPTS else "degraded",
+                    error_type=type(read_error).__name__,
+                    retry_count=attempt,
+                    pc_id=webrtc_connection.pc_id,
+                    session_id=session_id,
+                )
+                if attempt < _CONTEXT_RECONCILE_ATTEMPTS:
+                    await asyncio.sleep(delay_s)
+                    delay_s = min(delay_s * 2, _CONTEXT_RECONCILE_RETRY_MAX_S)
+        return False, None
+
     async def _absorb_held_typed_for_voice(
         generation: int, min_voice_pseq: int
     ) -> list[_HeldTypedEntry]:
@@ -20219,13 +20338,13 @@ async def run_bot(
         absorbed_ids: set[int] = set()
         if held_typed_entries:
             max_pseq = held_typed_entries[-1].pseq
-            still_pending = await run_in_thread(
-                WorkloadClass.REALTIME,
+            ok, still_pending = await _retry_store_read(
+                "absorb_pending_check",
                 store.has_earlier_pending_voice_intakes,
                 session_id,
                 max_pseq,
             )
-            if not still_pending and held_typed_entries:
+            if ok and not still_pending and held_typed_entries:
                 batch = list(held_typed_entries)
                 held_typed_entries.clear()
                 held_typed_deadline = None
@@ -20240,13 +20359,13 @@ async def run_bot(
                 voice_intake_settled_wakeup.set()
         # Also absorb unanswered, unreserved HTTP text turns that arrived while
         # this voice message was transcribing, so HTTP and WebRTC share one reply.
-        later_rows = await run_in_thread(
-            WorkloadClass.REALTIME,
+        later_ok, later_rows = await _retry_store_read(
+            "unanswered_later_text_turns",
             store.unanswered_later_text_turns,
             session_id,
             min_voice_pseq,
         )
-        if later_rows:
+        if later_ok and later_rows:
             owned_rows = reply_ledger.owned_user_rows()
             for row in later_rows:
                 raw_id = row.get("id")
@@ -20260,13 +20379,13 @@ async def run_bot(
                 ):
                     continue
                 row_pseq = raw_pseq if isinstance(raw_pseq, int) else raw_id
-                row_still_pending = await run_in_thread(
-                    WorkloadClass.REALTIME,
+                row_ok, row_still_pending = await _retry_store_read(
+                    "absorb_http_pending_check",
                     store.has_earlier_pending_voice_intakes,
                     session_id,
                     row_pseq,
                 )
-                if row_still_pending:
+                if not row_ok or row_still_pending:
                     continue
                 row_lang = str(row.get("language") or reply_language.language)
                 absorbed.append(
@@ -21373,12 +21492,25 @@ async def run_bot(
                 while held_typed_entries:
                     voice_intake_settled_wakeup.clear()
                     max_pseq = held_typed_entries[-1].pseq
-                    still_waiting = await run_in_thread(
-                        WorkloadClass.REALTIME,
-                        store.has_earlier_pending_voice_intakes,
-                        session_id,
-                        max_pseq,
-                    )
+                    try:
+                        still_waiting = await run_in_thread(
+                            WorkloadClass.REALTIME,
+                            store.has_earlier_pending_voice_intakes,
+                            session_id,
+                            max_pseq,
+                        )
+                    except (OSError, sqlite3.Error) as poll_error:
+                        emit_event(
+                            "voice.typed_hold_poll_failed",
+                            severity=logging.WARNING,
+                            component="voice",
+                            operation="typed_hold_poll",
+                            outcome="retry",
+                            error_type=type(poll_error).__name__,
+                            pc_id=webrtc_connection.pc_id,
+                            session_id=session_id,
+                        )
+                        still_waiting = True
                     if not held_typed_entries:
                         return
                     if not still_waiting:
@@ -21452,21 +21584,25 @@ async def run_bot(
                 }
             )
             await presence_relay.queue_frame(echo_frame)
-            typed_pseq = await run_in_thread(
-                WorkloadClass.REALTIME,
+            pseq_ok, typed_pseq = await _retry_store_read(
+                "typed_turn_presentation_seq",
                 store.turn_presentation_seq,
                 session_id,
                 typed_turn_id,
             )
-            if typed_pseq is not None and (
-                held_typed_entries
-                or await run_in_thread(
-                    WorkloadClass.REALTIME,
-                    store.has_earlier_pending_voice_intakes,
-                    session_id,
-                    typed_pseq,
-                )
-            ):
+            has_earlier_pending = False
+            if pseq_ok and typed_pseq is not None:
+                if held_typed_entries:
+                    has_earlier_pending = True
+                else:
+                    pend_ok, pend_val = await _retry_store_read(
+                        "typed_turn_pending_check",
+                        store.has_earlier_pending_voice_intakes,
+                        session_id,
+                        typed_pseq,
+                    )
+                    has_earlier_pending = bool(pend_ok and pend_val)
+            if pseq_ok and typed_pseq is not None and has_earlier_pending:
                 entry = _HeldTypedEntry(
                     turn_id=typed_turn_id,
                     text=text,
@@ -21489,6 +21625,7 @@ async def run_bot(
                             "type": "turn_waiting",
                             "session_id": session_id,
                             "turn_id": typed_turn_id,
+                            "text": text,
                             "reason": "voice_transcribing",
                         }
                     )

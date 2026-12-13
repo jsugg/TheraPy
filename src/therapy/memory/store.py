@@ -87,6 +87,7 @@ from therapy.voice.recovery_policy import (
 from therapy.write_fence import FencedConnection
 
 _track_display_delivery: ContextVar[bool] = ContextVar("track_display_delivery", default=False)
+_include_causal_fields: ContextVar[bool] = ContextVar("include_causal_fields", default=False)
 type DisplayReservation = Literal["legacy", "wait", "reserved", "delivered", "deferred"]
 
 
@@ -5529,38 +5530,20 @@ class MemoryStore:
         This is causal order -- a reply follows exactly what had been stored
         when it was archived -- which is what model context must rebuild.
         """
-        return self._session_turn_rows(_SESSION_TURNS_BY_INSERTION, session_id)
+        query = (
+            _SESSION_TURNS_CAUSAL_PROJECTION
+            if _include_causal_fields.get()
+            else _SESSION_TURNS_BY_INSERTION
+        )
+        return self._session_turn_rows(query, session_id)
 
     def session_turns_with_causal_fields(self, session_id: str) -> list[RowDict]:
-        """Return durable turns with presentation_seq and reply linkage for context assembly."""
-        turns = self.session_turns(session_id)
-        if not turns:
-            return turns
-        with self._connect() as connection:
-            rows = connection.execute(
-                "SELECT id, presentation_seq, answers_turn_id, covered_by_reply "
-                "FROM turns WHERE session_id = ? ORDER BY id ASC",
-                (session_id,),
-            ).fetchall()
-        causal_by_id = {
-            int(row["id"]): (
-                row["presentation_seq"],
-                row["answers_turn_id"],
-                row["covered_by_reply"],
-            )
-            for row in rows
-        }
-        enriched: list[RowDict] = []
-        for turn in turns:
-            row_copy: RowDict = dict(turn)
-            tid = turn.get("id")
-            if isinstance(tid, int) and tid in causal_by_id:
-                pseq, answers_id, covered_by = causal_by_id[tid]
-                row_copy["presentation_seq"] = pseq
-                row_copy["answers_turn_id"] = answers_id
-                row_copy["covered_by_reply"] = covered_by
-            enriched.append(row_copy)
-        return enriched
+        """Return durable turns with presentation_seq and reply linkage in one snapshot."""
+        token = _include_causal_fields.set(True)
+        try:
+            return self.session_turns(session_id)
+        finally:
+            _include_causal_fields.reset(token)
 
     def session_turns_with_emotion_anchors(
         self, session_id: str, anchors: tuple[EmotionAnchor, ...],

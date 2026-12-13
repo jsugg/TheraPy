@@ -736,13 +736,17 @@ class UserModel:
         text = text.strip()
         if not text or len(text) > _MAX_QUOTE_CHARS:
             return None
-        if self.is_never_store(text):
-            _record_suppression("turn")
-            return None
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                boundary_rows = connection.execute(
+                    "SELECT value FROM boundaries WHERE kind = 'never_store'"
+                ).fetchall()
+                lowered = text.casefold()
+                if any(str(r["value"]).casefold() in lowered for r in boundary_rows):
+                    _record_suppression("turn")
+                    return None
                 if require_stored_session or expected_generation is not None:
-                    connection.execute("BEGIN IMMEDIATE")
                     if expected_generation is not None:
                         from therapy.database import owner_generation
 

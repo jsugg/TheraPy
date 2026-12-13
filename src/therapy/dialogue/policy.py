@@ -471,10 +471,13 @@ def rehydrated_turns[T: Mapping[str, object]](
     if start > 0:
         kept_reply_ids: set[int] = set()
         kept_answered_user_ids: set[int] = set()
+        kept_user_ids: set[int] = set()
         for item in turns[start:]:
             item_id = item.get("id")
             if item.get("role") == "assistant" and isinstance(item_id, int):
                 kept_reply_ids.add(item_id)
+            elif item.get("role") == "user" and isinstance(item_id, int):
+                kept_user_ids.add(item_id)
             covered = item.get("covered_by_reply")
             if isinstance(covered, int):
                 kept_reply_ids.add(covered)
@@ -490,6 +493,7 @@ def rehydrated_turns[T: Mapping[str, object]](
                 prev = turns[idx]
                 prev_id = prev.get("id")
                 prev_covered = prev.get("covered_by_reply")
+                prev_answered = prev.get("answers_turn_id")
                 belongs = (
                     (isinstance(prev_covered, int) and prev_covered in kept_reply_ids)
                     or (isinstance(prev_id, int) and prev_id in kept_answered_user_ids)
@@ -498,15 +502,21 @@ def rehydrated_turns[T: Mapping[str, object]](
                         and isinstance(prev_id, int)
                         and prev_id in kept_reply_ids
                     )
+                    or (
+                        prev.get("role") == "assistant"
+                        and isinstance(prev_answered, int)
+                        and prev_answered in kept_user_ids
+                    )
                 )
                 if belongs:
                     extra_indices.add(idx)
                     changed = True
                     if prev.get("role") == "assistant" and isinstance(prev_id, int):
                         kept_reply_ids.add(prev_id)
+                    elif prev.get("role") == "user" and isinstance(prev_id, int):
+                        kept_user_ids.add(prev_id)
                     if isinstance(prev_covered, int):
                         kept_reply_ids.add(prev_covered)
-                    prev_answered = prev.get("answers_turn_id")
                     if isinstance(prev_answered, int):
                         kept_answered_user_ids.add(prev_answered)
     selected = [

@@ -7072,7 +7072,7 @@ function findWaitingAnchor(chat, turnKey, entry) {
     const byId = [...chat.querySelectorAll(".msg.user")].find(
       (el) => el.dataset.turnId === String(entry.turnId),
     );
-    if (byId) return byId;
+    if (byId) return { anchor: byId, deferred: false };
   }
   if (
     entry.anchor?.isConnected &&
@@ -7081,22 +7081,36 @@ function findWaitingAnchor(chat, turnKey, entry) {
       entry.turnId == null ||
       entry.anchor.dataset.turnId === String(entry.turnId))
   ) {
-    return entry.anchor;
+    return { anchor: entry.anchor, deferred: false };
   }
   const claimed = new Set();
   for (const [otherKey, other] of waitingVoiceTurns.entries()) {
     if (otherKey !== turnKey && other.anchor) claimed.add(other.anchor);
   }
   const unanswered = unansweredTypedBubbles(chat);
-  const unclaimed = unanswered.find(
+  const eligible = unanswered.filter(
     (el) =>
       !claimed.has(el) &&
       (!el.dataset.turnId || el.dataset.turnId === String(entry.turnId)),
   );
-  if (unclaimed) return unclaimed;
-  if (unanswered.length > 0) return unanswered[unanswered.length - 1];
+  if (entry.text) {
+    const byText = eligible.filter((el) => el.textContent === entry.text);
+    if (byText.length === 1) return { anchor: byText[0], deferred: false };
+  }
+  const echoed = eligible.filter((el) => !el.dataset.awaitingEcho);
+  if (echoed.length === 1) return { anchor: echoed[0], deferred: false };
+  if (echoed.length > 1 && entry.turnId == null) return { anchor: echoed[0], deferred: false };
+  if (eligible.length === 1) return { anchor: eligible[0], deferred: false };
+  // Multiple unbound typed bubbles remain and no row_id or unique text match exists yet:
+  // defer the per-bubble subline until the echo supplies the authoritative row_id rather
+  // than attaching the waiting label to the wrong question.
+  if (eligible.length > 1) return { anchor: null, deferred: true };
+  if (unanswered.length > 0) return { anchor: unanswered[unanswered.length - 1], deferred: false };
   const userBubbles = [...chat.querySelectorAll(".msg.user")];
-  return userBubbles.length > 0 ? userBubbles[userBubbles.length - 1] : null;
+  return {
+    anchor: userBubbles.length > 0 ? userBubbles[userBubbles.length - 1] : null,
+    deferred: false,
+  };
 }
 
 function syncWaitingVoiceIndicator() {
@@ -7129,14 +7143,20 @@ function syncWaitingVoiceIndicator() {
     }
   }
   for (const [turnKey, entry] of waitingVoiceTurns.entries()) {
+    const resolved = findWaitingAnchor(chat, turnKey, entry);
+    if (resolved.deferred) {
+      entry.anchor = null;
+      byKey.get(turnKey)?.remove();
+      continue;
+    }
+    const anchor = resolved.anchor;
+    entry.anchor = anchor;
     const subline = byKey.get(turnKey) || document.createElement("div");
     subline.className = "msg-waiting-subline";
     subline.dataset.turnWaiting = "true";
     subline.dataset.waitingTurnKey = turnKey;
     subline.setAttribute("role", "status");
     subline.textContent = label;
-    const anchor = findWaitingAnchor(chat, turnKey, entry);
-    entry.anchor = anchor;
     if (anchor && anchor.parentNode === chat) {
       if (anchor.nextElementSibling !== subline) {
         anchor.insertAdjacentElement("afterend", subline);
@@ -7157,6 +7177,7 @@ function handleTurnWaiting(msg) {
     waitingVoiceTurns.set(turnKey, {
       sessionId: msg.session_id || openSessionId || null,
       turnId: msg.turn_id ?? null,
+      text: typeof msg.text === "string" && msg.text ? msg.text : prev?.text || null,
       anchor: prev?.anchor || null,
     });
     Turn.report("transcribing", "voice_transcribing");
