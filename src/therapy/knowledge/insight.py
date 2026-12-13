@@ -600,10 +600,47 @@ def _term_is_subject_in_statement(head: str, statement: str) -> bool:
     return False
 
 
-def _statement_possessive_subject_roles(statement: str) -> list[str]:
-    """Return third-person possessive subject role heads present at subject position in ``statement``."""
-    roles: list[str] = []
-    for clause in re.split(r"[.;!?]+", statement):
+_SUBJECT_NP_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "is", "are", "was", "were", "has", "have", "had", "will", "would",
+        "can", "could", "should", "may", "might", "must", "does", "do", "did",
+        "te", "me", "se", "le", "lo", "la", "nos", "lhe", "lhes",
+        "esta", "estan", "estao", "estaba", "estava", "es", "son", "sao",
+        "era", "foi", "vai", "va", "tem", "tiene", "pode", "puede",
+        "and", "or", "but", "that", "who", "which", "y", "o", "pero", "que",
+        "e", "ou", "mas",
+    }
+)
+_SUBJECT_NP_PRE_MODIFIERS: frozenset[str] = frozenset(
+    {
+        "older", "younger", "elder", "big", "little", "best", "close",
+        "favorite", "favourite", "new", "old", "other", "first", "second",
+        "mayor", "menor", "mejor", "querido", "querida", "nuevo", "nueva",
+        "viejo", "vieja", "gran", "otro", "otra",
+        "melhor", "velho", "velha", "novo", "nova", "outro", "outra",
+    }
+)
+_SUBJECT_NP_POST_MODIFIERS: frozenset[str] = frozenset(
+    {
+        "mayor", "menor", "mejor", "querido", "querida", "nuevo", "nueva",
+        "viejo", "vieja", "mais", "mas", "velho", "velha", "novo", "nova",
+        "melhor", "junior", "senior", "older", "younger",
+    }
+)
+
+
+def _extract_possessive_subject_nps(
+    text: str, *, allow_framing: bool = False
+) -> list[set[str]]:
+    """Extract distinguishing content-token sets for possessive subject NPs in ``text``.
+
+    Captures pre-nominal modifiers (``your older brother`` -> ``{'older', 'brother'}``),
+    post-nominal modifiers (``tu hermano mayor`` -> ``{'hermano', 'mayor'}``,
+    ``seu irmão mais velho`` -> ``{'irmao', 'velho'}``), and attached participant
+    names (``your friend Alex`` -> ``{'friend', 'alex'}``).
+    """
+    nps: list[set[str]] = []
+    for clause in re.split(r"[.;!?]+", text):
         for subclause in _COORD_CONJ_RE.split(clause):
             raw_tokens = _RAW_WORD_RE.findall(subclause)
             norm_tokens = [_normalize_reply(w) for w in raw_tokens]
@@ -616,22 +653,99 @@ def _statement_possessive_subject_roles(statement: str) -> list[str]:
                 if det == "tu" and raw_tokens[idx].casefold() == "tú":
                     continue
                 prefix = norm_tokens[:idx]
-                if not all(
+                at_clause_start = all(
                     w in _STATEMENT_NP_DETS or w in _ARTICLE_A_CLAUSE_OPENERS
                     for w in prefix
-                ):
+                )
+                after_framing = False
+                if allow_framing and not at_clause_start and idx > 0:
+                    prev = norm_tokens[idx - 1]
+                    if prev in _POSSESSIVE_SUBJECT_PRECEDERS:
+                        after_framing = True
+                    elif (
+                        prev in {"a", "o", "as", "os", "el", "la", "los", "las"}
+                        and raw_tokens[idx - 1].casefold() == prev
+                        and idx >= 2
+                        and norm_tokens[idx - 2]
+                        in (_POSSESSIVE_SUBJECT_PRECEDERS | _ARTICLE_A_CLAUSE_OPENERS)
+                    ):
+                        after_framing = True
+                if not (at_clause_start or after_framing):
                     continue
                 head = norm_tokens[idx + 1]
                 if head in _NON_POSSESSIVE_AFTER_TU:
                     continue
-                roles.append(head)
-    return roles
+                np_tokens: set[str] = {head}
+                j = idx + 2
+                # Pre-nominal modifier + noun (e.g. "older brother").
+                if (
+                    head in _SUBJECT_NP_PRE_MODIFIERS
+                    and j < len(norm_tokens)
+                    and norm_tokens[j] not in _SUBJECT_NP_STOP_WORDS
+                    and norm_tokens[j] not in _POSSESSIVE_OBJECT_PREPS
+                ):
+                    noun = norm_tokens[j]
+                    np_tokens.add(noun)
+                    j += 1
+                    head = noun
+                # Optional participant name right after a role noun (e.g. "friend Alex",
+                # "amigo Sam", "brother Tom"), matching capitalized names.
+                if (
+                    j < len(norm_tokens)
+                    and raw_tokens[j][0].isupper()
+                    and norm_tokens[j] not in _SUBJECT_NP_STOP_WORDS
+                    and norm_tokens[j] not in _POSSESSIVE_OBJECT_PREPS
+                    and norm_tokens[j] not in _STATEMENT_NP_DETS
+                ):
+                    np_tokens.add(norm_tokens[j])
+                    j += 1
+                # Optional post-nominal qualifiers (e.g. "mayor", "menor",
+                # "mais velho", "mais novo").
+                post_steps = 0
+                while (
+                    j < len(norm_tokens)
+                    and post_steps < 2
+                    and norm_tokens[j] in _SUBJECT_NP_POST_MODIFIERS
+                ):
+                    if norm_tokens[j] not in {"mais", "mas"}:
+                        np_tokens.add(norm_tokens[j])
+                    j += 1
+                    post_steps += 1
+                # Optional participant name after post-nominal qualifiers
+                # (e.g. "tu hermano mayor Alex", "seu irmao mais velho Alex").
+                if (
+                    j < len(norm_tokens)
+                    and raw_tokens[j][0].isupper()
+                    and norm_tokens[j] not in _SUBJECT_NP_STOP_WORDS
+                    and norm_tokens[j] not in _POSSESSIVE_OBJECT_PREPS
+                    and norm_tokens[j] not in _STATEMENT_NP_DETS
+                ):
+                    np_tokens.add(norm_tokens[j])
+                    j += 1
+                nps.append(np_tokens)
+                break
+    return nps
+
+
+def _np_matches(left: set[str], right: set[str]) -> bool:
+    """Return True when every distinguishing token of ``left`` matches ``right`` and vice versa."""
+    right_text = " ".join(sorted(right))
+    right_stems = _stemmed_terms(right_text)
+    right_concepts = _concept_tokens(right_text)
+    left_text = " ".join(sorted(left))
+    left_stems = _stemmed_terms(left_text)
+    left_concepts = _concept_tokens(left_text)
+    return all(
+        _term_matches_clause(tok, right, right_stems, right_concepts) for tok in left
+    ) and all(
+        _term_matches_clause(tok, left, left_stems, left_concepts) for tok in right
+    )
 
 
 def _has_third_person_possessive_subject(
     statement: str, clause_words: list[str], raw_clause: str
 ) -> bool:
-    """Return True when third-person possessive subject roles disagree between claim and reply."""
+    """Return True when third-person possessive subject roles or qualifiers disagree between claim and reply."""
     stmt_words = set(_normalize_reply(statement).split())
     stmt_stems = _stemmed_terms(statement)
     stmt_concepts = _concept_tokens(statement)
@@ -645,7 +759,12 @@ def _has_third_person_possessive_subject(
         norm_tokens = list(clause_words)
     if len(norm_tokens) < 2:
         return False
-    # Direction 1: reply puts 'your/tu/seu <role>' at subject position, but claim does not.
+    reply_text = raw_clause or " ".join(clause_words)
+    stmt_nps = _extract_possessive_subject_nps(statement)
+    reply_nps = _extract_possessive_subject_nps(reply_text, allow_framing=True)
+    # Direction 1: reply puts 'your/tu/seu <role>' at subject position, but claim does not
+    # (or claim has a different name/age qualifier on its subject NP, e.g. Alex vs Sam or
+    # older/mayor/mais velho vs younger/menor/mais novo).
     for idx in range(len(norm_tokens) - 1):
         det = norm_tokens[idx]
         if det not in _POSSESSIVE_SUBJECT_DETS:
@@ -671,16 +790,21 @@ def _has_third_person_possessive_subject(
         head = norm_tokens[idx + 1]
         if head in _NON_POSSESSIVE_AFTER_TU:
             continue
-        if _term_is_subject_in_statement(head, statement):
-            continue
-        return True
-    # Direction 2: claim puts 'your/tu/seu <role>' at subject position
-    # (e.g. "Your brother is teaching you French"), but reply demotes that role
-    # out of subject position (e.g. "You are teaching your brother French").
-    stmt_roles = _statement_possessive_subject_roles(statement)
-    if stmt_roles:
-        reply_text = raw_clause or " ".join(clause_words)
-        if not any(_term_is_subject_in_statement(role, reply_text) for role in stmt_roles):
+        if not _term_is_subject_in_statement(head, statement):
+            return True
+    # Compare full distinguishing subject NPs in both directions whenever either side
+    # has a possessive subject NP.
+    if stmt_nps:
+        if not reply_nps:
+            return True
+        if not all(
+            any(_np_matches(s_np, r_np) for r_np in reply_nps) for s_np in stmt_nps
+        ):
+            return True
+    if reply_nps and stmt_nps:
+        if not all(
+            any(_np_matches(r_np, s_np) for s_np in stmt_nps) for r_np in reply_nps
+        ):
             return True
     return False
 

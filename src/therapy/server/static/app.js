@@ -8814,8 +8814,8 @@ $("boundary-form").addEventListener("submit", async (event) => {
           ...boundary,
           expected_total: destructiveTotal,
           expected_research_documents: docCount,
-          ...(Array.isArray(preview.research_document_ids)
-            ? { expected_research_document_ids: preview.research_document_ids }
+          ...(typeof preview.approval_token === "string" && preview.approval_token
+            ? { expected_approval_token: preview.approval_token }
             : {}),
         };
         if (destructiveTotal > 0) {

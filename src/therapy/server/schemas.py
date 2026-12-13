@@ -60,9 +60,8 @@ class BoundaryRequest(APIRequest):
     value: str = Field(min_length=1, max_length=500)
     expected_total: int | None = Field(default=None, ge=0)
     expected_research_documents: int | None = Field(default=None, ge=0)
-    expected_research_document_ids: list[int] | None = Field(
-        default=None, max_length=10_000
-    )
+    expected_research_document_ids: list[int] | None = None
+    expected_approval_token: str | None = Field(default=None, max_length=128)
 
 
 class InsightSnoozeRequest(APIRequest):

@@ -420,12 +420,27 @@ class ResearchKB:
             len({block.page for block in extracted.blocks if block.page is not None}),
             {"format": extracted.format},
         )
+        from therapy.knowledge.research_ingest import extract_searchable_source_text
+
+        visible_original_text = (
+            extract_searchable_source_text(data, filename, extracted.media_type)
+            if extracted.format == "html"
+            else "\n".join(
+                part
+                for block in extracted.blocks
+                for part in (
+                    (block.heading, block.text) if block.heading else (block.text,)
+                )
+                if part
+            )
+        )
         haystacks = [
             title,
             reference,
             filename,
             *(block.heading for block in extracted.blocks if block.heading),
             *(block.text for block in extracted.blocks),
+            *([visible_original_text] if visible_original_text else []),
         ]
         with self._connect() as connection:
             if self._matches_never_store(connection, haystacks):
@@ -598,22 +613,12 @@ class ResearchKB:
                                     "ALTER TABLE research_original_text "
                                     "ADD COLUMN extractor_version INTEGER NOT NULL DEFAULT 1"
                                 )
-                            original_text = "\n".join(
-                                part
-                                for block in extracted.blocks
-                                for part in (
-                                    (block.heading, block.text)
-                                    if block.heading
-                                    else (block.text,)
-                                )
-                                if part
-                            )
                             connection.execute(
                                 "INSERT OR REPLACE INTO research_original_text "
                                 "(doc_id, text, extractor_version) VALUES (?, ?, ?)",
                                 (
                                     document_id,
-                                    original_text,
+                                    visible_original_text,
                                     ORIGINAL_TEXT_EXTRACTOR_VERSION,
                                 ),
                             )

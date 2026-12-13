@@ -38,7 +38,12 @@ SUPPORTED_EXTENSIONS = {
     ".markdown": "markdown",
     ".txt": "text",
 }
-_IGNORED_HTML = {"script", "style", "nav", "header", "footer", "form", "svg"}
+_IGNORED_HTML: frozenset[str] = frozenset(
+    {"script", "style", "nav", "header", "footer", "form", "svg"}
+)
+_NON_VISIBLE_HTML: frozenset[str] = frozenset(
+    {"script", "style", "noscript", "template", "svg"}
+)
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _SPACE_RE = re.compile(r"\s+")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
@@ -352,7 +357,7 @@ class TesseractOCR:
         return result
 
 
-ORIGINAL_TEXT_EXTRACTOR_VERSION = 4
+ORIGINAL_TEXT_EXTRACTOR_VERSION = 5
 
 _GENERATED_MARKUP_RE = re.compile(
     r"<!--\s*anchor:[^>]*-->|\[OCR REVIEW REQUIRED\]|^##\s+Page\s+\d+\s*$",
@@ -368,17 +373,21 @@ def strip_generated_markdown_markup(text: str) -> str:
 _HTML_BLOCK_TAGS: frozenset[str] = frozenset(
     {
         "h1", "h2", "h3", "h4", "h5", "h6",
+        "head", "title", "body",
         "p", "div", "li", "blockquote", "section", "article", "main",
         "details", "summary", "figure", "header", "footer", "nav", "aside",
-        "dl", "dt", "dd", "td", "th", "tr", "figcaption", "pre", "address",
-        "caption", "legend", "dialog", "br", "hr",
+        "form", "fieldset", "dl", "dt", "dd", "table", "thead", "tbody", "tfoot",
+        "td", "th", "tr", "figcaption", "option", "optgroup", "textarea",
+        "menu", "search", "hgroup", "pre", "address", "caption", "legend",
+        "dialog", "br", "hr",
     }
 )
 
 
 class _SafeHTMLParser(HTMLParser):
-    def __init__(self) -> None:
+    def __init__(self, *, ignored_tags: frozenset[str] = _IGNORED_HTML) -> None:
         super().__init__(convert_charrefs=True)
+        self._ignored_tags = ignored_tags
         self.ignored_depth = 0
         self.current_tag: str | None = None
         self.current_heading: str | None = None
@@ -388,7 +397,7 @@ class _SafeHTMLParser(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         del attrs
-        if tag in _IGNORED_HTML:
+        if tag in self._ignored_tags:
             self.ignored_depth += 1
             return
         if self.ignored_depth:
@@ -398,7 +407,7 @@ class _SafeHTMLParser(HTMLParser):
             self.current_tag = tag
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in _IGNORED_HTML:
+        if tag in self._ignored_tags:
             self.ignored_depth = max(0, self.ignored_depth - 1)
             return
         if not self.ignored_depth and tag in _HTML_BLOCK_TAGS:
@@ -879,6 +888,28 @@ def extract_searchable_source_text(
     suffix = Path(filename).suffix.casefold()
     if suffix not in SUPPORTED_EXTENSIONS:
         return ""
+    if SUPPORTED_EXTENSIONS[suffix] == "html":
+        # Preserve ALL rendered visible HTML regions (including <header>,
+        # <footer>, <nav>, <form>, <fieldset>, <details>/<summary>) with block
+        # boundaries for erasure checks, while excluding non-visible tags
+        # (<script>, <style>, <noscript>, <template>, <svg>).
+        try:
+            validate_input(data, filename, declared_type)
+            decoded = data.decode("utf-8", errors="replace")
+            parser = _SafeHTMLParser(ignored_tags=_NON_VISIBLE_HTML)
+            parser.feed(decoded)
+            parser.close()
+        except Exception:
+            if raise_on_error:
+                raise
+            return ""
+        html_parts: list[str] = []
+        for heading, body in parser.blocks:
+            if heading:
+                html_parts.append(heading)
+            if body:
+                html_parts.append(body)
+        return "\n".join(html_parts)
     try:
         extracted = extract_source(
             data, filename, declared_type, ocr_backend=ocr_backend

@@ -9,6 +9,8 @@ therefore write the same history into the same store and draw on the same memory
 from __future__ import annotations
 
 import asyncio
+import logging
+import sqlite3
 import threading
 import uuid
 from contextlib import suppress
@@ -78,11 +80,51 @@ def _schedule_background_release(
 ) -> asyncio.Task[object]:
     async def _run() -> None:
         assert callable(release_fn)
-        failure = await asyncio.to_thread(release_fn)
-        if isinstance(failure, tuple) and failure and isinstance(failure[0], int):
-            wake_assistant_commit(
-                AssistantTurnCommit(owner, generation, session_id, failure[0])
-            )
+        loop = asyncio.get_running_loop()
+        retry_deadline = (
+            loop.time()
+            + FOREGROUND_REPLY_DEADLINE_S
+            + voice_commit_wait_s(CONNECT_TIMEOUT_S)
+            + 15.0
+        )
+        delay_s = 0.1
+        attempt_num = 0
+        while True:
+            attempt_num += 1
+            try:
+                failure = await asyncio.to_thread(release_fn)
+            except (OSError, sqlite3.Error) as err:
+                remaining = retry_deadline - loop.time()
+                if remaining <= 0:
+                    emit_event(
+                        "text_turn.release_failed",
+                        severity=logging.ERROR,
+                        component="dialogue",
+                        operation="release_reconnect_answer",
+                        outcome="exhausted",
+                        session_id=session_id,
+                        error_type=type(err).__name__,
+                        retry_count=attempt_num,
+                    )
+                    return
+                emit_event(
+                    "text_turn.release_retry",
+                    severity=logging.WARNING,
+                    component="dialogue",
+                    operation="release_reconnect_answer",
+                    outcome="retry",
+                    session_id=session_id,
+                    error_type=type(err).__name__,
+                    retry_count=attempt_num,
+                )
+                await asyncio.sleep(min(delay_s, remaining))
+                delay_s = min(delay_s * 2, 1.0)
+                continue
+            if isinstance(failure, tuple) and failure and isinstance(failure[0], int):
+                wake_assistant_commit(
+                    AssistantTurnCommit(owner, generation, session_id, failure[0])
+                )
+            return
 
     task: asyncio.Task[object] = asyncio.create_task(_run())
     _BACKGROUND_RELEASE_TASKS.add(task)
@@ -91,7 +133,17 @@ def _schedule_background_release(
         _BACKGROUND_RELEASE_TASKS.discard(finished)
         if not finished.cancelled():
             with suppress(BaseException):
-                finished.exception()
+                exc = finished.exception()
+                if exc is not None:
+                    emit_event(
+                        "text_turn.release_failed",
+                        severity=logging.ERROR,
+                        component="dialogue",
+                        operation="release_reconnect_answer",
+                        outcome="error",
+                        session_id=session_id,
+                        error_type=type(exc).__name__,
+                    )
 
     task.add_done_callback(_done)
     return task

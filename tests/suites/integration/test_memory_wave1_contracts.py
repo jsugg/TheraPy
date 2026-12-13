@@ -3918,3 +3918,416 @@ def test_r15_erasure_binding_roles_cancellation_html_history_and_offline_filenam
         assert prev7["research_documents"] == 1
         rem7 = data7.model.add_boundary("never_store", "cobalt", expected_total=prev7["total"])
         assert rem7["research_documents_removed"] == 1
+
+
+def test_r16_approval_token_stale_html_regions_roles_and_cleanup_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Permanent regressions for all eight R16 release-gate findings."""
+    import asyncio
+    import base64
+    import sqlite3
+    from threading import Event
+    from typing import cast
+
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.suites.integration.test_context import SemanticTestEmbedder
+    from tests.suites.integration.test_research import SemanticEmbedder
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.data import DataSovereignty
+    from therapy.dialogue.text_turn import (
+        TextTurnService,
+        _empty_turn_context,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.knowledge.context import ContextAssembler
+    from therapy.knowledge.insight import InsightService
+    from therapy.knowledge.research import ResearchKB
+    from therapy.server import app as server_app
+
+    def _make_owner(
+        root: Path, mp: pytest.MonkeyPatch
+    ) -> tuple[DataSovereignty, ResearchKB, HttpTestClient]:
+        root.mkdir(parents=True, exist_ok=True)
+        mp.setenv("THERAPY_DATA_DIR", str(root))
+        _reset_app_singletons()
+        data = DataSovereignty(root)
+        kb = ResearchKB(root, embedder=SemanticEmbedder())
+        mp.setattr(server_app, "_model", lambda: data.model)
+        mp.setattr(server_app, "_research", lambda: kb)
+        return data, kb, cast(HttpTestClient, TestClient(server_app.app))
+
+    def _has_bytes(client: HttpTestClient, root: Path, raw: bytes) -> tuple[bool, bool]:
+        exp = cast(dict[str, object], client.get("/api/data/export").json())
+        files = cast(list[dict[str, object]], exp["files"])
+        in_export = any(
+            base64.b64decode(str(f["content_base64"])) == raw for f in files
+        )
+        docs = cast(
+            list[dict[str, object]],
+            ResearchKB(root, embedder=SemanticEmbedder()).export_all()["documents"],
+        )
+        in_lib = any(
+            base64.b64decode(str(d["artifact_base64"])) == raw for d in docs
+        )
+        return in_export, in_lib
+
+    def _apply_with_token(client: HttpTestClient, term: str) -> tuple[int, int]:
+        rule = {"kind": "never_store", "value": term}
+        prev = cast(
+            dict[str, object],
+            client.post("/api/graph/boundaries/preview", json=rule).json()["preview"],
+        )
+        resp = client.post(
+            "/api/graph/boundaries",
+            json={
+                **rule,
+                "expected_total": prev["total"],
+                "expected_research_documents": prev["research_documents"],
+                "expected_approval_token": prev["approval_token"],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        removed = cast(dict[str, int], resp.json()["removed"])
+        return (
+            cast(int, prev["research_documents"]),
+            int(removed["research_documents_removed"]),
+        )
+
+    # 1, 2, 6. Older clients (release-base/R15/R16), restore reusing ID 1, and
+    #          derived-replaces-original all return 409 and preserve unapproved data.
+    for case in (
+        "no-change",
+        "release-base",
+        "r15-total-only",
+        "r16-ids-without-token",
+        "upload-swap",
+        "restore-swap",
+        "derived-replaces-original",
+    ):
+        with monkeypatch.context() as mp:
+            root = tmp_path / f"r16-scope-{case}"
+            data, kb, client = _make_owner(root, mp)
+            old_raw, new_raw = b"A cobalt worksheet.", b"New cobalt practice sheet."
+            old_id = int(
+                kb.ingest_bytes(old_raw, "old.txt", "text/plain")["document_id"]
+            )
+            rule = {"kind": "never_store", "value": "cobalt"}
+            before = client.post("/api/graph/boundaries/preview", json=rule).json()[
+                "preview"
+            ]
+            if case == "upload-swap":
+                assert kb.delete_document(old_id)
+                kb.ingest_bytes(new_raw, "new.txt", "text/plain")
+            elif case == "restore-swap":
+                other = tmp_path / f"r16-other-{case}"
+                other.mkdir()
+                ResearchKB(other, embedder=SemanticEmbedder()).ingest_bytes(
+                    new_raw, "new.txt", "text/plain"
+                )
+                data.restore_snapshot(DataSovereignty(other).export_snapshot())
+            elif case == "derived-replaces-original":
+                assert kb.delete_document(old_id)
+                data.model.add_user_statement("goal", "Study cobalt pigments")
+            if case == "release-base":
+                body: dict[str, object] = dict(rule)
+            elif case == "r15-total-only":
+                body = {**rule, "expected_total": before["total"]}
+            elif case == "r16-ids-without-token":
+                body = {
+                    **rule,
+                    "expected_total": before["total"],
+                    "expected_research_documents": before["research_documents"],
+                    "expected_research_document_ids": before["research_document_ids"],
+                }
+            else:
+                body = {
+                    **rule,
+                    "expected_total": before["total"],
+                    "expected_research_documents": before["research_documents"],
+                    "expected_approval_token": before["approval_token"],
+                }
+            res = client.post("/api/graph/boundaries", json=body)
+            if case == "no-change":
+                assert res.status_code == 200
+                assert _has_bytes(client, root, old_raw) == (False, False)
+            else:
+                assert res.status_code == 409, (case, res.status_code, res.text)
+                if case in ("release-base", "r15-total-only", "r16-ids-without-token"):
+                    assert _has_bytes(client, root, old_raw) == (True, True)
+                elif case in ("upload-swap", "restore-swap"):
+                    assert _has_bytes(client, root, new_raw) == (True, True)
+                else:
+                    assert len(data.model.nodes()) == 1
+
+    # 3. Stale v3 HTML cache ("Car"+"pet" -> "Carpet") is revalidated before deletion.
+    for term, want in (("carpet", 0), ("pet", 1)):
+        with monkeypatch.context() as mp:
+            root = tmp_path / f"r16-v3-html-{term}"
+            data, kb, client = _make_owner(root, mp)
+            raw = (
+                b"<html><body><details open><summary>Car</summary>pet</details></body></html>"
+            )
+            doc_id = int(kb.ingest_bytes(raw, "notes.html", "text/html")["document_id"])
+            detail = kb.document(doc_id)
+            assert detail is not None
+            blocks = cast(list[dict[str, object]], detail["blocks"])
+            for blk in blocks:
+                assert kb.correct_block(doc_id, str(blk["anchor"]), "Corrected note.")
+            with data.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+                with conn:
+                    conn.execute(
+                        "UPDATE research_original_text SET text = 'Carpet', extractor_version = 3 WHERE doc_id = ?",
+                        (doc_id,),
+                    )
+            assert _apply_with_token(client, term) == (want, want)
+            assert _has_bytes(client, root, raw) == (not want, not want)
+
+    # 4. Adjacent HTML block tags (fieldset/form/details) and visible regions (header/footer/h1 vs style).
+    for tag in ("fieldset", "form", "details"):
+        with monkeypatch.context() as mp:
+            root = tmp_path / f"r16-adj-{tag}"
+            _data, kb, client = _make_owner(root, mp)
+            raw = (
+                f"<html><body><main>Worksheet</main><{tag}>Garden</{tag}><{tag}>Cobalt</{tag}></body></html>"
+            ).encode()
+            kb.ingest_bytes(raw, "worksheet.html", "text/html")
+            assert _apply_with_token(client, "cobalt") == (1, 1)
+            assert _has_bytes(client, root, raw) == (False, False)
+    for tag, want in (("header", 1), ("footer", 1), ("h1", 1), ("style", 0)):
+        with monkeypatch.context() as mp:
+            root = tmp_path / f"r16-region-{tag}"
+            _data, kb, client = _make_owner(root, mp)
+            raw = (
+                f"<html><body><{tag}>Cobalt</{tag}><main>Garden checklist.</main></body></html>"
+            ).encode()
+            kb.ingest_bytes(raw, "worksheet.html", "text/html")
+            assert _apply_with_token(client, "cobalt") == (want, want)
+            assert _has_bytes(client, root, raw) == (not want, not want)
+
+    # 5. Participant-name and age-qualifier swaps are rejected in EN, ES, and PT.
+    role_cases = [
+        (
+            "en",
+            "Your friend Alex teaches your friend Sam French",
+            "Your friend Sam teaches your friend Alex French",
+            "French",
+            ". Is that right?",
+            "Yes",
+        ),
+        (
+            "en",
+            "Your friend Alex teaches your friend Sam French",
+            "It sounds like your friend Sam teaches your friend Alex French",
+            "French",
+            ". Is that right?",
+            "Yes",
+        ),
+        (
+            "es",
+            "Tu amigo Alex enseña francés a tu amigo Sam",
+            "Tu amigo Sam enseña francés a tu amigo Alex",
+            "francés",
+            ". ¿Es correcto?",
+            "Sí",
+        ),
+        (
+            "pt",
+            "Seu amigo Alex ensina francês ao seu amigo Sam",
+            "Seu amigo Sam ensina francês ao seu amigo Alex",
+            "francês",
+            ". Entendi direito?",
+            "Sim",
+        ),
+        (
+            "es",
+            "Tu hermano mayor enseña francés a tu hermano menor",
+            "Tu hermano menor enseña francés a tu hermano mayor",
+            "francés",
+            ". ¿Es correcto?",
+            "Sí",
+        ),
+        (
+            "pt",
+            "Seu irmão mais velho ensina francês ao seu irmão mais novo",
+            "Seu irmão mais novo ensina francês ao seu irmão mais velho",
+            "francês",
+            ". Entendi direito?",
+            "Sim",
+        ),
+    ]
+    for idx, (lang, claim, swapped_claim, topic, ending, yes_word) in enumerate(
+        role_cases
+    ):
+        for swapped in (False, True):
+            r_dir = tmp_path / f"r16-role-{idx}-{swapped}"
+            r_dir.mkdir()
+            data_r = DataSovereignty(r_dir)
+            sid_r = data_r.store.create_session()
+            node_id: int | None = None
+            for origin in ("one", "one", "two"):
+                node_id = data_r.model.upsert_node("pattern", claim, session_id=origin)
+            assert node_id is not None
+            target_node_id = node_id
+            assert data_r.model.propose(target_node_id)
+            svc_ins = InsightService(data_r.model)
+            ctx_r = ContextAssembler(
+                data_r.model,
+                data_r.store,
+                embedder=SemanticTestEmbedder(),
+                insight_service=svc_ins,
+            )
+            reflection = (swapped_claim if swapped else claim) + ending
+
+            class _RoleResponder:
+                def __init__(self, expected_topic: str, refl: str) -> None:
+                    self._topic = expected_topic
+                    self._refl = refl
+
+                async def respond(
+                    self, text: str, context: TurnContext, **_kw: object
+                ) -> str:
+                    if text == self._topic:
+                        assert context["insight"]
+                        return self._refl
+                    return "OK."
+
+            svc_r = TextTurnService(
+                store=data_r.store,
+                model=data_r.model,
+                context=ctx_r,
+                responder=_RoleResponder(topic, reflection),
+            )
+
+            async def _run_role(
+                service: TextTurnService = svc_r,
+                t: str = topic,
+                lg: str = lang,
+                sid: str = sid_r,
+                yw: str = yes_word,
+                nid: int = target_node_id,
+                expected_refl: str = reflection,
+                insight_svc: InsightService = svc_ins,
+                sovereignty: DataSovereignty = data_r,
+            ) -> tuple[str, str]:
+                first = await service.turn(t, lg, session_id=sid)
+                assert first.reply == expected_refl
+                state = str(insight_svc.list()[0]["state"])
+                await service.turn(yw, lg, session_id=sid)
+                node_after = sovereignty.model.get_node(nid)
+                assert node_after is not None
+                return state, str(node_after["status"])
+
+            actual = asyncio.run(_run_role())
+            expected = ("queued", "proposed") if swapped else ("delivered", "confirmed")
+            assert actual == expected, (idx, lang, swapped, actual)
+
+    # 7. Background cancellation cleanup retries past transient SQLite lock contention.
+    d7 = tmp_path / "r16-cleanup-retry"
+    d7.mkdir()
+    data7 = DataSovereignty(d7)
+    sid7 = data7.store.create_session()
+    hold_entered = Event()
+    release_calls = 0
+    release_done = Event()
+    orig_release = data7.store.release_reconnect_answer
+    orig_hold = data7.store.hold_responder_handoff
+
+    def _flaky_release(*args: object, **kwargs: object) -> tuple[int, str] | None:
+        nonlocal release_calls
+        release_calls += 1
+        if release_calls == 1:
+            raise sqlite3.OperationalError("database is locked")
+        try:
+            return orig_release(*args, **kwargs)  # type: ignore[arg-type]
+        finally:
+            release_done.set()
+
+    def _signal_hold(s: str, g: str) -> object:
+        hold_entered.set()
+        return orig_hold(s, g)
+
+    class _Ctx7:
+        def assemble(self, *_a: object, **_kw: object) -> TurnContext:
+            return _empty_turn_context()
+
+    dispatches7: list[int] = []
+
+    class _Reply7:
+        async def respond(self, *_a: object, **_kw: object) -> str:
+            dispatches7.append(1)
+            return "Okay."
+
+    svc7 = TextTurnService(
+        store=data7.store,
+        model=data7.model,
+        context=_Ctx7(),  # type: ignore[arg-type]
+        responder=_Reply7(),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(data7.store, "release_reconnect_answer", _flaky_release)
+        mp.setattr(data7.store, "hold_responder_handoff", _signal_hold)
+
+        async def _run_cancel_retry() -> None:
+            task = asyncio.create_task(svc7.turn("Hello", "en", session_id=sid7))
+            assert await asyncio.to_thread(hold_entered.wait, 5.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert await asyncio.to_thread(release_done.wait, 5.0)
+            await asyncio.sleep(0.05)
+
+        asyncio.run(_run_cancel_retry())
+    assert dispatches7 == []
+    assert release_calls >= 2
+    with sqlite3.connect(data7.db_path) as conn:
+        row7 = conn.execute(
+            "SELECT id, reconnect_attempt_count, reconnect_attempt_token FROM turns WHERE role = 'user' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    assert row7 is not None
+    assert (row7[1], row7[2]) == (0, None)
+    assert data7.store.admit_reconnect_answer(sid7, int(row7[0]), "retry-ok", hold_seconds=1.0) is True
+
+    # 8. 10,001 matching document rows round-trip through approval_token without hitting 422.
+    with monkeypatch.context() as mp:
+        root8 = tmp_path / "r16-cardinality"
+        data8, kb8, client8 = _make_owner(root8, mp)
+        kb8.ingest_bytes(b"Cobalt worksheet", "worksheet.txt", "text/plain")
+        with sqlite3.connect(data8.db_path) as db8:
+            db8.execute(
+                """
+                WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i < 10001)
+                INSERT INTO research_documents
+                  (source_title, source_ref, filename, media_type, format, content_hash,
+                   original_size, extracted_markdown, status, ingested_at, updated_at)
+                SELECT 'Cobalt worksheet', 'worksheet-'||i, 'worksheet-'||i||'.txt',
+                       'text/plain', 'text', printf('%064x', i), 14,
+                       'Cobalt worksheet', 'indexed', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                FROM n
+                """
+            )
+        rule8 = {"kind": "never_store", "value": "cobalt"}
+        prev8 = client8.post("/api/graph/boundaries/preview", json=rule8).json()[
+            "preview"
+        ]
+        assert prev8["research_documents"] == 10001
+        token8 = cast(str, prev8["approval_token"])
+        assert len(token8) == 64
+        saved8 = client8.post(
+            "/api/graph/boundaries",
+            json={
+                **rule8,
+                "expected_total": prev8["total"],
+                "expected_research_documents": prev8["research_documents"],
+                "expected_approval_token": token8,
+            },
+        )
+        assert saved8.status_code == 200, saved8.text
+        with sqlite3.connect(data8.db_path) as db8:
+            remaining8 = int(
+                db8.execute("SELECT COUNT(*) FROM research_documents").fetchone()[0]
+            )
+        assert remaining8 == 0

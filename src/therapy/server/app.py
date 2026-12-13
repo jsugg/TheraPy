@@ -4011,6 +4011,8 @@ def add_boundary(body: BoundaryRequest) -> dict[str, object]:
             expected_total=body.expected_total,
             expected_research_documents=body.expected_research_documents,
             expected_research_document_ids=body.expected_research_document_ids,
+            expected_approval_token=body.expected_approval_token,
+            require_original_approval=True,
         )
     except BoundaryEvaluationUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

@@ -757,3 +757,97 @@ def test_erasure_reconfirms_when_new_original_replaces_previewed_memory(
         assert any(
             base64.b64decode(str(f["content_base64"])) == raw for f in exported_files
         )
+
+
+def test_erasure_reconfirms_when_restore_reuses_previewed_document_id_at_320px(
+    app: AppHarness, data_dir: Path, tmp_path: Path
+) -> None:
+    """R16 P1 #2: restoring a backup that reuses ID 1 returns 409 via approval_token and keeps the restored file."""
+    import base64
+    import json
+    from typing import cast
+    from urllib.parse import urlsplit
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from tests.suites.integration.test_research import SemanticEmbedder
+    from therapy.data import DataSovereignty
+    from therapy.knowledge.research import ResearchKB
+    from therapy.server import app as server_app
+
+    app.page.set_viewport_size({"width": 320, "height": 740})
+    _stub_workspace(app, claims=0, conversations=0)
+    kb = ResearchKB(data_dir, embedder=SemanticEmbedder())
+    kb.ingest_bytes(b"Cobalt conventions", "notes.txt", "text/plain")
+    replacement = b"Cobalt draft written on another installation"
+    other = tmp_path / "other-installation"
+    other.mkdir()
+    ResearchKB(other, embedder=SemanticEmbedder()).ingest_bytes(
+        replacement, "draft.txt", "text/plain"
+    )
+    backup = DataSovereignty(other).export_snapshot()
+    calls: list[tuple[str, dict[str, object] | None, int]] = []
+
+    with TestClient(server_app.app) as client:
+        def _route_graph(route: Route) -> None:
+            req = route.request
+            path = urlsplit(req.url).path
+            payload = (
+                cast(dict[str, object], req.post_data_json) if req.post_data else None
+            )
+            resp = cast(
+                httpx.Response,
+                client.request(  # pyright: ignore[reportUnknownMemberType]
+                    req.method, path, json=payload
+                ),
+            )
+            if req.method == "POST":
+                calls.append((path, payload, resp.status_code))
+            route.fulfill(
+                status=resp.status_code,
+                content_type="application/json",
+                body=resp.content,
+            )
+
+        app.page.route("**/api/graph**", _route_graph)
+        _open_data_panel(app)
+        app.page.select_option("#boundary-kind", "never_store")
+        app.page.fill("#boundary-value", "cobalt")
+        app.page.click("#boundary-form button[type='submit']")
+        sheet = app.page.locator(".sheet[role='dialog']").first
+        sheet.wait_for(state="visible", timeout=3_000)
+        assert "1 uploaded document" in sheet.locator("h3").inner_text()
+
+        restored = cast(
+            httpx.Response,
+            client.post(  # pyright: ignore[reportUnknownMemberType]
+                "/api/data/restore",
+                files={
+                    "file": (
+                        "backup.json",
+                        json.dumps(backup).encode("utf-8"),
+                        "application/json",
+                    )
+                },
+            ),
+        )
+        assert restored.status_code == 200, restored.text
+        sheet.locator("button.danger-hard, button.opt").first.click()
+        app.page.wait_for_function(
+            "() => Boolean(document.querySelector('.toast.show') || document.querySelector('.sheet[role=dialog]'))",
+            timeout=5_000,
+        )
+        assert calls[-1][0] == "/api/graph/boundaries"
+        assert calls[-1][2] == 409
+        assert calls[-1][1] is not None
+        assert "expected_approval_token" in calls[-1][1]
+        export_resp = cast(
+            httpx.Response,
+            client.get("/api/data/export"),  # pyright: ignore[reportUnknownMemberType]
+        )
+        exported_files = cast(list[dict[str, object]], export_resp.json()["files"])
+        assert any(
+            base64.b64decode(str(f["content_base64"])) == replacement
+            for f in exported_files
+        )
