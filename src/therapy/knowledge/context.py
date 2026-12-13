@@ -311,39 +311,6 @@ class ContextAssembler:
         assemble_started = time_module.monotonic()
         outcome = "success"
         try:
-            if not topic.strip():
-                with _context_stage("graph"):
-                    graph = self.model.assemble_context(
-                        "",
-                        max_nodes=self.budget.max_nodes,
-                        max_edges=self.budget.max_edges,
-                    )
-                note = self._render(graph, [], None)
-                graph_count = sum(
-                    len(graph[key])
-                    for key in (
-                        "identity",
-                        "preferences",
-                        "goals",
-                        "threads",
-                        "walk_nodes",
-                    )
-                )
-                self._record_items("graph", graph_count)
-                self._record_items("edge", len(graph["walk_edges"]))
-                self._record_items("episode", 0)
-                self._record_items("insight", 0)
-                self._record_items("research", 0)
-                if note is not None:
-                    record_metric("therapy_context_rendered_chars", len(note))
-                return {
-                    "note": note,
-                    "graph": graph,
-                    "episodes": [],
-                    "insight": None,
-                    "resolution": None,
-                    "research": "",
-                }
             from therapy.database import owner_generation
             from therapy.knowledge.insight import (
                 _DEFER_INSIGHT_GENERATION,  # pyright: ignore[reportPrivateUsage]
@@ -371,6 +338,109 @@ class ContextAssembler:
                     if has_research_table
                     else set()
                 )
+            if not topic.strip():
+                never_store_open = self.model.never_store_topics()
+                with _context_stage("graph"):
+                    graph = self.model.assemble_context(
+                        "",
+                        max_nodes=self.budget.max_nodes,
+                        max_edges=self.budget.max_edges,
+                    )
+                latest_never_store_open = self.model.never_store_topics()
+                with self._connect() as connection:
+                    end_gen_open = owner_generation(connection)
+                    end_purge_open_row = connection.execute(
+                        "SELECT COALESCE(MAX(id), 0) FROM privacy_purge_events"
+                    ).fetchone()
+                    end_purge_open = (
+                        int(end_purge_open_row[0])
+                        if end_purge_open_row is not None
+                        else 0
+                    )
+                    expected_gen_open = _DEFER_INSIGHT_GENERATION.get()
+                    open_gen_changed = end_gen_open != start_gen or (
+                        expected_gen_open is not None
+                        and end_gen_open != expected_gen_open
+                    )
+                    open_purged = (
+                        end_purge_open != start_purge_id
+                        or latest_never_store_open != never_store_open
+                    )
+                    open_surviving_nodes: set[int] = set()
+                    open_surviving_edges: set[int] = set()
+                    if not open_gen_changed and open_purged:
+                        open_surviving_nodes = {
+                            int(row[0])
+                            for row in connection.execute("SELECT id FROM nodes")
+                        }
+                        open_surviving_edges = {
+                            int(row[0])
+                            for row in connection.execute("SELECT id FROM edges")
+                        }
+                if open_gen_changed:
+                    empty_open_graph: GraphContext = {
+                        "identity": [],
+                        "preferences": [],
+                        "goals": [],
+                        "threads": [],
+                        "never_initiate": [],
+                        "walk_nodes": [],
+                        "walk_edges": [],
+                    }
+                    graph = empty_open_graph
+                elif open_purged:
+                    def _open_not_blocked(text: str) -> bool:
+                        return not any(
+                            boundary_matches(pattern, text)
+                            for pattern in latest_never_store_open
+                        )
+
+                    for key in ("identity", "preferences", "goals", "threads", "walk_nodes"):
+                        graph[key] = [
+                            n
+                            for n in graph[key]
+                            if n["id"] in open_surviving_nodes
+                            and _open_not_blocked(n["statement"])
+                        ]
+                    open_live_ids = {
+                        node["id"]
+                        for key in ("identity", "preferences", "goals", "threads", "walk_nodes")
+                        for node in graph[key]
+                    }
+                    graph["walk_edges"] = [
+                        e
+                        for e in graph["walk_edges"]
+                        if e["id"] in open_surviving_edges
+                        and e["src"] in open_live_ids
+                        and e["dst"] in open_live_ids
+                        and _open_not_blocked(e["statement"])
+                    ]
+                note = self._render(graph, [], None)
+                graph_count = sum(
+                    len(graph[key])
+                    for key in (
+                        "identity",
+                        "preferences",
+                        "goals",
+                        "threads",
+                        "walk_nodes",
+                    )
+                )
+                self._record_items("graph", graph_count)
+                self._record_items("edge", len(graph["walk_edges"]))
+                self._record_items("episode", 0)
+                self._record_items("insight", 0)
+                self._record_items("research", 0)
+                if note is not None:
+                    record_metric("therapy_context_rendered_chars", len(note))
+                return {
+                    "note": note,
+                    "graph": graph,
+                    "episodes": [],
+                    "insight": None,
+                    "resolution": None,
+                    "research": "",
+                }
             never_initiate = self.model.never_initiate_topics()
             never_store = self.model.never_store_topics()
             with _context_stage("insight"):
@@ -458,6 +528,7 @@ class ContextAssembler:
                 surviving_edges: set[int] = set()
                 surviving_episodes: set[str] = set()
                 post_research_ids: set[int] = pre_research_ids
+                research_purged_during_recall = False
                 if purge_occurred:
                     surviving_nodes = {
                         int(row[0])
@@ -482,6 +553,14 @@ class ContextAssembler:
                         }
                         if has_research_table
                         else set()
+                    )
+                    research_purged_during_recall = (
+                        connection.execute(
+                            "SELECT 1 FROM privacy_purge_events "
+                            "WHERE id > ? AND research_documents_removed > 0 LIMIT 1",
+                            (start_purge_id,),
+                        ).fetchone()
+                        is not None
                     )
             if purge_occurred:
                 def _not_blocked(text: str) -> bool:
@@ -536,6 +615,7 @@ class ContextAssembler:
                 if research and (
                     not _not_blocked(research)
                     or not post_research_ids
+                    or research_purged_during_recall
                     or bool(pre_research_ids - post_research_ids)
                 ):
                     research = ""

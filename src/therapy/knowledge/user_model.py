@@ -310,6 +310,12 @@ _TOPIC_STOPWORDS: frozenset[str] = frozenset(
         "check", "checking", "bring", "bringing", "hear", "heard", "listen",
         "listening", "share", "sharing", "update", "plan", "planning",
         "question", "questions", "matter", "topic", "subject",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "january", "february", "march", "april", "june", "july", "august",
+        "september", "october", "november", "december",
+        "morning", "afternoon", "evening", "night", "tonight", "weekend",
+        "month", "months", "year", "years", "next", "last", "soon",
+        "later", "hour", "hours", "minute", "minutes",
         # Spanish function words and generic conversational verbs/nouns
         "los", "las", "una", "uno", "unos", "unas", "del", "con", "por", "para",
         "que", "como", "cuando", "donde", "quien", "cual", "pero", "mas", "muy",
@@ -333,6 +339,12 @@ _TOPIC_STOPWORDS: frozenset[str] = frozenset(
         "ellas", "usted", "recordar", "recuerdo", "recuerda", "recuerdas",
         "recordarme", "recordarte", "acordar", "acordarme", "olvidar", "olvidarme",
         "revisar", "escuchar", "compartir", "tema", "asunto", "pregunta", "preguntas",
+        "lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo",
+        "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+        "septiembre", "octubre", "noviembre", "diciembre",
+        "tarde", "noche", "anoche", "mes", "meses", "ano", "anos", "proximo",
+        "proxima", "ultimo", "ultima", "pronto", "luego", "hora", "horas",
+        "minuto", "minutos",
         # Portuguese function words and generic conversational verbs/nouns
         "uma", "uns", "umas", "dos", "das", "nas", "pelo", "pela", "pelos",
         "pelas", "com", "sem", "sob", "quando", "onde",
@@ -351,6 +363,10 @@ _TOPIC_STOPWORDS: frozenset[str] = frozenset(
         "pouco", "menos", "ainda", "entao", "lembrar", "lembro", "lembra",
         "lembras", "lembrarme", "esquecer", "esqueci", "ouvir", "escutar",
         "compartilhar", "pergunta", "perguntas",
+        "segunda", "terca", "quarta", "quinta", "sexta", "feira",
+        "janeiro", "fevereiro", "marco", "maio", "junho", "julho", "setembro",
+        "outubro", "novembro", "dezembro", "manha", "noite",
+        "fim", "logo", "cedo",
     }
 )
 
@@ -414,11 +430,14 @@ class UserModel:
         self.schema_backup_path = migrate_database(self._db_path)
         self._thread_local = threading.local()
         self._tombstone_generation: str | None = None
+        from therapy.database import owner_generation
+
+        with self._connect() as connection:
+            gen_before = owner_generation(connection)
         self._tombstone_key = self._load_tombstone_key()
         with self._connect() as connection:
-            from therapy.database import owner_generation
-
-            self._tombstone_generation = owner_generation(connection)
+            gen_after = owner_generation(connection)
+        self._tombstone_generation = gen_after if gen_before == gen_after else None
         self.migrate_v1_facts()
 
     @contextmanager
@@ -3242,7 +3261,11 @@ class UserModel:
             dst = connection.execute(
                 "SELECT status FROM nodes WHERE id = ?", (int(row["dst"]),)
             ).fetchone()
-            disallowed = {"rejected", "superseded", "needs_revalidation"}
+            disallowed = (
+                {"rejected", "superseded", "needs_revalidation"}
+                if require_proposed or str(row["status"]) == "proposed"
+                else {"rejected", "superseded"}
+            )
             if (
                 src is None
                 or dst is None

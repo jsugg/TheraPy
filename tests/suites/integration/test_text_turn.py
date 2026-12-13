@@ -759,8 +759,23 @@ def test_http_recall_stays_read_only_across_timeout_cancel_and_restore(
     assert insights3.list()[0]["state"] == "queued"
 
     # Also prove stale "Yes" cannot confirm a delivered insight in a replacement generation.
-    delivered = insights3.next_for_topic("lunch", session3)
-    assert delivered is not None
+    row3 = insights3.list()[0]
+    lunch_uid = data3.store.add_turn(session3, "user", "text", "en", "lunch")
+    ans3 = data3.store.commit_answer(
+        session3,
+        lunch_uid,
+        "text",
+        "en",
+        "I have noticed this across 2 conversations: Skips lunch Does that feel accurate to you?",
+    )
+    assert ans3.inserted
+    assert insights3.commit_delivery(
+        row3["id"],
+        "stale-confirm-token",
+        session3,
+        require_stored_session=True,
+        delivery_turn_id=ans3.turn_id,
+    )
     snapshot_with_delivered = data3.export_snapshot()
 
     class _RestoreOnConfirmResponder:

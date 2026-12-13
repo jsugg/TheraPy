@@ -578,7 +578,7 @@ def _archived_artifact_states(
             and isinstance(status, str)
             and status in _VALID_ARTIFACT_STATUSES
             and type(attempts) is int
-            and attempts >= 0
+            and 0 <= attempts <= (1 << 63) - 1
             and isinstance(extractor_version, str)
             and isinstance(updated_at, str)
             and updated_at
@@ -932,7 +932,7 @@ class DataSovereignty:
         self, snapshot: Mapping[str, object], *, verify_constraints: bool = False
     ) -> None:
         """Validate archive structure, payloads, and optionally SQLite constraints."""
-        tables, _files, _refs, _prefs, _artifact_states = self._validate_snapshot(
+        tables, _files, _refs, _prefs, artifact_states = self._validate_snapshot(
             snapshot
         )
         if not verify_constraints:
@@ -944,9 +944,34 @@ class DataSovereignty:
                     connection.execute("PRAGMA defer_foreign_keys=ON")
                     if emotion_readings_exist(connection):
                         connection.execute(f"DELETE FROM {EMOTION_READINGS}")
+                    if _table_exists(connection, "session_artifact_state"):
+                        connection.execute("DELETE FROM session_artifact_state")
                     for table in reversed(TABLES):
                         connection.execute(f"DELETE FROM {table}")
                     self._insert_snapshot_rows(connection, tables)
+                    if artifact_states:
+                        from therapy.memory.store import (
+                            ensure_session_artifact_state_table,
+                        )
+
+                        ensure_session_artifact_state_table(connection)
+                        for item in artifact_states:
+                            connection.execute(
+                                """
+                                INSERT INTO session_artifact_state (
+                                    session_id, artifact, status, attempts,
+                                    extractor_version, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    str(item["session_id"]),
+                                    str(item["artifact"]),
+                                    str(item["status"]),
+                                    int(cast(int, item["attempts"])),
+                                    str(item["extractor_version"]),
+                                    str(item["updated_at"]),
+                                ),
+                            )
                     fk_violations = connection.execute(
                         "PRAGMA foreign_key_check"
                     ).fetchall()
@@ -956,7 +981,7 @@ class DataSovereignty:
                         )
                 finally:
                     connection.rollback()
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, OverflowError) as exc:
             raise _SnapshotRejection(
                 "table", "snapshot violates database constraints"
             ) from exc

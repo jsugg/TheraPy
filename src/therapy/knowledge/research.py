@@ -453,13 +453,19 @@ class ResearchKB:
             if existing is not None and existing["artifact_path"]
             else None
         )
+        reusing_existing_artifact = (
+            existing_artifact is not None and existing_artifact.is_file()
+        )
         artifact = (
             existing_artifact
-            if existing_artifact is not None and existing_artifact.is_file()
+            if reusing_existing_artifact and existing_artifact is not None
             else self._write_artifact(digest, filename, data)
         )
+        wrote_new_artifact = not reusing_existing_artifact
         now = _utc_now()
         blocked_by_boundary = False
+        concurrent_duplicate: IngestResult | None = None
+        document_id = 0
         try:
             with _research_stage("db"):
                 with self._connect() as connection:
@@ -470,7 +476,28 @@ class ResearchKB:
                             raise ValueError(
                                 "Source matches an active never_store boundary"
                             )
-                        if existing is None:
+                        locked_existing = connection.execute(
+                            "SELECT id, status, artifact_path FROM research_documents "
+                            "WHERE content_hash = ? AND corpus_state = 'active'",
+                            (digest,),
+                        ).fetchone()
+                        if locked_existing is not None and not force:
+                            counts = connection.execute(
+                                """
+                                SELECT COUNT(*) AS total,
+                                       COALESCE(SUM(needs_review), 0) AS review
+                                FROM research_blocks WHERE doc_id = ?
+                                """,
+                                (locked_existing["id"],),
+                            ).fetchone()
+                            concurrent_duplicate = IngestResult(
+                                document_id=int(locked_existing["id"]),
+                                deduplicated=True,
+                                status=str(locked_existing["status"]),
+                                blocks=int(counts["total"]),
+                                review_blocks=int(counts["review"]),
+                            )
+                        elif locked_existing is None:
                             cursor = connection.execute(
                                 """
                                 INSERT INTO research_documents (
@@ -502,7 +529,7 @@ class ResearchKB:
                                 )
                             document_id = int(cursor.lastrowid)
                         else:
-                            document_id = int(existing["id"])
+                            document_id = int(locked_existing["id"])
                             connection.execute(
                                 "DELETE FROM research_blocks WHERE doc_id = ?",
                                 (document_id,),
@@ -537,7 +564,8 @@ class ResearchKB:
                                     document_id,
                                 ),
                             )
-                        self._insert_blocks(connection, document_id, extracted)
+                        if concurrent_duplicate is None:
+                            self._insert_blocks(connection, document_id, extracted)
         except Exception:
             try:
                 referenced = self._artifact_has_db_record(artifact)
@@ -546,9 +574,17 @@ class ResearchKB:
             if not referenced and artifact.exists():
                 if blocked_by_boundary:
                     artifact.unlink(missing_ok=True)
+                elif wrote_new_artifact:
+                    _record_divergence("file_without_db", "write")
+                    artifact.unlink(missing_ok=True)
                 else:
                     _record_divergence("file_without_db", "write")
             raise
+        if concurrent_duplicate is not None:
+            if wrote_new_artifact and artifact.exists() and not self._artifact_has_db_record(artifact):
+                artifact.unlink(missing_ok=True)
+            self._ensure_current_index()
+            return concurrent_duplicate
         if not artifact.exists():
             _record_divergence("db_without_file", "write")
         self.reindex(document_id)

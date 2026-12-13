@@ -14231,6 +14231,8 @@ async def run_bot(
     assembler_ref = ref(context_assembler)
 
     latest_memory_note: str | None = None
+    latest_memory_revision: tuple[str, int] | None = None
+    opening_memory_revision: tuple[str, int] | None = None
     memory_refreshed = False
     pending_turn_insights: dict[
         int, tuple[str, DeliveredInsight | None, InsightRecord | None]
@@ -14242,10 +14244,24 @@ async def run_bot(
         tuple[str, DeliveredInsight | None, InsightRecord | None]
     ] = []
 
+    def _memory_privacy_revision() -> tuple[str, int]:
+        from therapy.database import owner_generation
+
+        with user_model._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+            gen = owner_generation(conn)
+            row = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM privacy_purge_events"
+            ).fetchone()
+        return gen, (int(row[0]) if row is not None else 0)
+
     def _assemble_opening_memory(topic: str, sid: str) -> TurnContext:
-        recall_generation = store.transcript_generation()
+        nonlocal opening_memory_revision
+        rev_before = _memory_privacy_revision()
+        recall_generation = rev_before[0]
         with deferred_insight_delivery(expected_generation=recall_generation):
             turn_context = context_assembler.assemble(topic, sid)
+        rev_after = _memory_privacy_revision()
+        opening_memory_revision = rev_after if rev_after == rev_before else None
         pending_opening_insight[:] = [
             (
                 recall_generation,
@@ -14261,13 +14277,14 @@ async def run_bot(
         require_stored_session: bool = False,
         answered_turn_id: int | None = None,
     ) -> str | None:
-        nonlocal latest_memory_note, memory_refreshed
+        nonlocal latest_memory_note, latest_memory_revision, memory_refreshed
         assembler = assembler_ref()
         if assembler is None:
-            return latest_memory_note
+            return None
         opening_memory.supersede()
         pending_opening_insight.clear()
-        recall_generation = store.transcript_generation()
+        rev_before = _memory_privacy_revision()
+        recall_generation = rev_before[0]
 
         async def recall() -> str | None:
             with deferred_insight_delivery(expected_generation=recall_generation):
@@ -14302,11 +14319,29 @@ async def run_bot(
             priority="live_recall" if session_is_live() else "departing",
             session_id=session_id,
         )
+        current_rev = _memory_privacy_revision()
         if answered:
-            latest_memory_note, memory_refreshed = note, True
-            return note
-        # Late or unavailable: the reply goes ahead with the note it already had.
-        return latest_memory_note if memory_refreshed else opening_memory.recalled()
+            if current_rev == rev_before:
+                latest_memory_note, latest_memory_revision, memory_refreshed = (
+                    note,
+                    current_rev,
+                    True,
+                )
+                return note
+            latest_memory_note, latest_memory_revision, memory_refreshed = (
+                None,
+                None,
+                True,
+            )
+            return None
+        # Late or unavailable: reuse cached note ONLY if neither restore nor purge occurred since it was built.
+        if memory_refreshed:
+            return latest_memory_note if latest_memory_revision == current_rev else None
+        return (
+            opening_memory.recalled()
+            if opening_memory_revision == current_rev
+            else None
+        )
 
     def _persisted(artifact: str, outcome: str, size: int | None = None) -> None:
         """Bounded persistence-boundary evidence: artifact class,

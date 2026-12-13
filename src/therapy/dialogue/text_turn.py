@@ -203,6 +203,14 @@ class TextTurnService:
                     _TEXT_RECALL_DEADLINE_S,
                     max(0.05, deadline - asyncio.get_running_loop().time()),
                 )
+                def _latest_purge_id() -> int:
+                    with self.model._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+                        row = conn.execute(
+                            "SELECT COALESCE(MAX(id), 0) FROM privacy_purge_events"
+                        ).fetchone()
+                    return int(row[0]) if row is not None else 0
+
+                purge_id_before_recall = _latest_purge_id()
                 try:
                     async with asyncio.timeout(recall_budget):
                         with (
@@ -243,6 +251,12 @@ class TextTurnService:
                     ))
 
                 dispatch = resolve()
+                if self.store.transcript_generation() != generation:
+                    raise StaleTranscriptGenerationError(
+                        "Transcript changed before provider dispatch"
+                    )
+                if _latest_purge_id() != purge_id_before_recall:
+                    context = _empty_turn_context()
                 if dispatch is None:
                     dispatched = True
                     async with asyncio.timeout_at(deadline):

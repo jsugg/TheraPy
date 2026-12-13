@@ -182,6 +182,10 @@ _AVOIDANCE_STANCE_WORDS: frozenset[str] = frozenset(
         "hate", "hates", "odia", "odeia",
         "dislike", "dislikes", "fear", "fears", "teme", "dread", "dreads",
         "miss", "misses", "missing", "missed",
+        "cancel", "cancels", "cancelled", "canceled", "cancelling",
+        "stop", "stops", "stopped", "quit", "quits", "ended", "dropped",
+        "cancela", "cancelas", "cancelo", "cancelou", "cancelaste",
+        "dejaste", "deixou", "parou",
     }
 )
 
@@ -327,6 +331,23 @@ def _stemmed_terms(text: str) -> set[str]:
     return result
 
 
+_ALLOWED_LEAD_WORDS: frozenset[str] = frozenset(
+    {
+        "you", "your", "youre", "youve", "i", "ive", "it", "its", "sounds",
+        "seems", "feels", "often", "usually", "sometimes", "always", "never",
+        "rarely", "frequently", "lately", "recently", "when", "if", "that",
+        "this", "there", "here", "do", "does", "did", "are", "have", "has",
+        "would", "could", "might", "may", "can", "will", "so", "also", "still",
+        # Spanish
+        "tu", "te", "ti", "usted", "parece", "he", "noto", "a", "menudo",
+        "sueles", "siempre", "nunca", "frecuentemente", "ultimamente", "cuando",
+        "que", "es", "estabas", "estas", "en", "con", "por", "para",
+        # Portuguese
+        "voce", "tenho", "notei", "costuma", "sempre", "frequentemente", "muitas", "vezes", "quando", "em", "com", "o", "os", "as", "um", "uma",
+    }
+)
+
+
 def _clause_contradicts_claim(statement: str, normalized_clause: str) -> bool:
     stmt_words = set(_normalize_reply(statement).split())
     cleaned = normalized_clause
@@ -340,7 +361,7 @@ def _clause_contradicts_claim(statement: str, normalized_clause: str) -> bool:
     clause_likes = bool(clause_set & _POSITIVE_PREFERENCE_WORDS)
     if stmt_avoids and (clause_likes or not clause_avoids):
         return True
-    if stmt_likes and clause_avoids and not clause_likes:
+    if stmt_likes and (clause_avoids or not clause_likes):
         return True
     # Reject polarity inversion across negation in either direction.
     stmt_negated = bool(stmt_words & _NEGATION_WORDS)
@@ -357,6 +378,20 @@ def _clause_contradicts_claim(statement: str, normalized_clause: str) -> bool:
         and clause_words[0] not in stmt_words
     ):
         return True
+    # Reject an unexpected named/third-person lead subject (e.g. "Sam avoids crowded trains").
+    if clause_words:
+        lead = clause_words[0]
+        stmt_stems = _stemmed_terms(statement)
+        lead_matches_claim = (
+            lead in stmt_words
+            or lead in stmt_stems
+            or (
+                _TOKEN_TO_CONCEPT.get(lead) is not None
+                and _TOKEN_TO_CONCEPT.get(lead) in _concept_tokens(statement)
+            )
+        )
+        if lead not in _ALLOWED_LEAD_WORDS and not lead_matches_claim:
+            return True
     return False
 
 
@@ -474,14 +509,19 @@ def reflection_surfaced_in_reply(
     sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(reply) if s.strip()]
     if not sentences:
         return False
-    # The final question the user's "Yes" directly answers must be the confirmation check.
+    # The final question the user's "Yes" directly answers must be the confirmation check,
+    # and the claim must be grounded in that final question or its immediately preceding
+    # sentence (not an earlier sentence before an unrelated question like "Your appointment is on Friday.").
     last_sentence_norm = _normalize_reply(sentences[-1])
     if not any(_contains_phrase(last_sentence_norm, cue) for cue in _CONFIRMATION_CUES):
         return False
+    target_sentences = sentences[-2:] if len(sentences) >= 2 else sentences
+    target_text = ". ".join(target_sentences)
+    target_norm = _normalize_reply(target_text)
     has_reflective_framing = any(
-        _contains_phrase(normalized_reply, cue) for cue in _REFLECTIVE_FRAMING_CUES
+        _contains_phrase(target_norm, cue) for cue in _REFLECTIVE_FRAMING_CUES
     )
-    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(reply) if c.strip()]
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(target_text) if c.strip()]
     return any(
         _clause_grounds_claim(
             clause,
@@ -1116,7 +1156,14 @@ class InsightService:
                 (session_id,),
             ).fetchone()
         if latest_assistant is None:
-            return True
+            has_user_turn = (
+                connection.execute(
+                    "SELECT 1 FROM turns WHERE session_id = ? AND role = 'user' LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+                is not None
+            )
+            return not has_user_turn
         hist = connection.execute(
             """
             SELECT details_json FROM insight_history

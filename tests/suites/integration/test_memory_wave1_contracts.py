@@ -1241,3 +1241,189 @@ def test_r4_legacy_receipt_research_purge_reingest_keys_ledger_and_wal(
     retained8 = sum(len(rows) for rows in tables8.values()) - int(res8.get("rows_filtered", 0))
     assert res8.get("rows_generated") == 1
     assert res8["rows_restored"] == retained8
+
+
+@pytest.mark.parametrize(
+    ("claim", "topic", "lang", "reply", "answer"),
+    [
+        ("Skips lunch", "lunch", "en", "You skip lunch. Your appointment is on Friday. Is that right?", "Yes"),
+        ("Skips lunch", "lunch", "es", "Sueles saltarte el almuerzo. Tu cita es el viernes. ¿Es correcto?", "Sí"),
+        ("Skips lunch", "lunch", "pt", "Você costuma pular o almoço. Sua consulta é na sexta-feira. Entendi direito?", "Sim"),
+        ("Avoids crowded trains", "trains", "en", "Sam avoids crowded trains. Is that right?", "Yes"),
+        ("Likes morning walks", "walks", "en", "You cancelled your morning walks. Is that right?", "Yes"),
+    ],
+)
+def test_r5_final_sentence_subject_and_predicate_consent(
+    tmp_path: Path, claim: str, topic: str, lang: str, reply: str, answer: str
+) -> None:
+    """R5 #1: confirmation must bind to the immediately confirmed claim, subject, and predicate."""
+    test_r3_consent_polarity_paraphrase_and_intervening_turn_contracts(
+        tmp_path, claim, topic, lang, reply, answer, False
+    )
+
+
+def test_r5_legacy_opening_dispatch_parallel_upload_ctor_and_wal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5 #1B, #5, #6, #7, #8, #12: legacy receipt, opening/dispatch purge, weekdays, parallel upload, ctor key, overflow WAL."""
+    import json
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.suites.unit import test_data_operation_root_publication as roots
+
+    # 1. Legacy receipt with zero stored assistant turns refuses Yes on an HTTP turn.
+    d1 = tmp_path / "legacy_empty"
+    d1.mkdir()
+    store1, model1, sid1, claim1, svc1, ctx1 = _make_lunch_fixture(d1)
+    assert svc1.sync_proposals() == 1
+    assert svc1.commit_delivery(svc1.list()[0]["id"], "older-receipt", sid1, require_stored_session=True)
+
+    class _OkReply:
+        async def respond(self, text: str, context: TurnContext, **_kwargs: object) -> str:
+            del text, context
+            return "Okay."
+
+    asyncio.run(
+        TextTurnService(store=store1, model=model1, context=ctx1, responder=_OkReply()).turn(
+            "Yes", "en", session_id=sid1
+        )
+    )
+    n1 = model1.get_node(claim1)
+    assert n1 is not None
+    assert n1["status"] == "proposed"
+
+    # 2. Weekday words in EN/ES/PT never initiate private claims.
+    for idx, (topic, stmt) in enumerate(
+        [
+            ("Will it rain on Monday?", "My divorce hearing is on Monday"),
+            ("¿Va a llover el lunes?", "Mi divorcio se decide el lunes"),
+            ("Vai chover na segunda-feira?", "Meu divórcio será na segunda-feira"),
+        ]
+    ):
+        dw = tmp_path / f"weekday_{idx}"
+        dw.mkdir()
+        data_w = DataSovereignty(dw)
+        sid_w = data_w.store.create_session()
+        cid_w: int | None = None
+        for origin in ("one", "one", "two"):
+            cid_w = data_w.model.upsert_node("pattern", stmt, session_id=origin)
+        assert cid_w is not None
+        assert data_w.model.propose(cid_w)
+        data_w.model.edit_node(cid_w, never_initiate=True)
+        assert InsightService(data_w.model).next_for_topic(topic, sid_w) is None
+
+    # 3. Empty-topic opening recall drops a goal purged mid-read.
+    d3 = tmp_path / "opening_purge"
+    d3.mkdir()
+    data3 = DataSovereignty(d3)
+    sid3 = data3.store.create_session()
+    goal3 = data3.model.add_user_statement("goal", "Visit the cobalt garden")
+    assert goal3 is not None
+    ctx3 = ContextAssembler(data3.model, data3.store, embedder=SemanticTestEmbedder())
+    orig_asm = data3.model.assemble_context
+
+    def purge_after_read(*args: object, **kwargs: object) -> object:
+        old = orig_asm(*args, **kwargs)  # type: ignore[arg-type]
+        data3.model.add_boundary("never_store", "cobalt")
+        return old
+
+    monkeypatch.setattr(data3.model, "assemble_context", purge_after_read)
+    with deferred_insight_delivery(data3.store.transcript_generation()):
+        out3 = ctx3.assemble("", sid3)
+    assert data3.model.get_node(goal3) is None
+    assert "cobalt" not in (out3["note"] or "").casefold()
+
+    # 4. Two identical parallel uploads leave zero unreferenced source files after purge.
+    d4 = tmp_path / "parallel_upload"
+    d4.mkdir()
+    data4 = DataSovereignty(d4)
+    kb4 = ResearchKB(d4, embedder=SemanticEmbedder())
+    orig_write4 = kb4._write_artifact  # pyright: ignore[reportPrivateUsage]
+    barrier4 = threading.Barrier(2)
+
+    def sync_write(digest: str, filename: str, payload: bytes) -> Path:
+        p = orig_write4(digest, filename, payload)
+        barrier4.wait(timeout=15)
+        return p
+
+    monkeypatch.setattr(kb4, "_write_artifact", sync_write)
+    with ThreadPoolExecutor(2) as pool:
+        futs = [
+            pool.submit(kb4.ingest, "Cobalt log", "Sample", "Walk in the park.")
+            for _ in range(2)
+        ]
+        for f in futs:
+            f.result(timeout=20)
+    data4.model.add_boundary("never_store", "cobalt")
+    remaining_files = [p for p in kb4.artifact_dir.rglob("*") if p.is_file()]
+    assert remaining_files == []
+
+    # 5. UserModel constructed across a restore never pairs old key with new generation.
+    d5_tgt = tmp_path / "ctor_tgt"
+    d5_src = tmp_path / "ctor_src"
+    d5_tgt.mkdir()
+    d5_src.mkdir()
+    tgt5 = DataSovereignty(d5_tgt)
+    src5 = DataSovereignty(d5_src)
+    g5 = src5.model.add_user_statement("goal", "Grow flowers")
+    assert g5 is not None
+    assert src5.model.delete_node(g5)
+    snap5 = src5.export_snapshot()
+    orig_load5 = UserModel._load_tombstone_key  # pyright: ignore[reportPrivateUsage]
+    sampled5 = threading.Event()
+    resume5 = threading.Event()
+
+    def pause_ctor_key(model_inst: UserModel) -> bytes:
+        key = orig_load5(model_inst)
+        if threading.current_thread().name.startswith("ctor-race"):
+            sampled5.set()
+            assert resume5.wait(15)
+        return key
+
+    monkeypatch.setattr(UserModel, "_load_tombstone_key", pause_ctor_key)
+    with ThreadPoolExecutor(1, thread_name_prefix="ctor-race") as pool:
+        fut5 = pool.submit(UserModel, d5_tgt)
+        try:
+            assert sampled5.wait(15)
+            tgt5.restore_snapshot(snap5)
+        finally:
+            resume5.set()
+        opened5 = fut5.result(timeout=15)
+    monkeypatch.setattr(UserModel, "_load_tombstone_key", orig_load5)
+    assert opened5.upsert_node("goal", "Grow flowers", session_id="new") is None
+
+    # 6. Overflowing artifact_states.attempts fails preflight before WAL backup.
+    root6 = roots.enroll_source(tmp_path / "overflow_wal", "populated")
+    roots.unsuspend(root6)
+    ops6 = roots.ops.DataOperations(root6)
+    good_file6 = roots.saved_file(tmp_path)
+    bad_snap6 = json.loads(good_file6.read_bytes())
+    s6 = bad_snap6["tables"]["sessions"][0]["id"]
+    bad_snap6["artifact_states"] = [
+        {
+            "session_id": s6,
+            "artifact": "summary",
+            "status": "failed",
+            "attempts": 2**63,
+            "extractor_version": "",
+            "updated_at": "2026-10-10",
+        }
+    ]
+    bad_file6 = tmp_path / "overflow_ledger.json"
+    bad_file6.write_text(json.dumps(bad_snap6))
+    bad_req6 = roots.pending_choice(root6, bad_file6)
+    good_req6 = roots.pending_choice(root6, good_file6)
+    with roots.child_process(roots.write_uncheckpointed_wal, root6) as (w6, p6):
+        assert roots.receive(p6) > 32
+        roots.kill(w6)
+    wal6 = Path(str(ops6.db_path) + "-wal")
+    before6 = wal6.read_bytes()
+    with roots.elected(root6) as owner6:
+        with pytest.raises(roots.ops.StateConflict):
+            ops6.recover_owner(bad_req6, owner6)
+        res6 = ops6.recover_owner(good_req6, owner6)
+    assert isinstance(res6, roots.ops.RootPublication)
+    ev6 = roots.evidence_directory(res6.preserved_root)
+    entry6 = json.loads((ev6 / "manifest.json").read_text())["before_settlement"]["directory"]
+    assert (ev6 / entry6 / wal6.name).read_bytes() == before6
