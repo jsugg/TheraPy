@@ -161,3 +161,35 @@ def bump_owner_memory_revision(connection: sqlite3.Connection) -> None:
         "INSERT INTO owner_memory_revision (id, rev) VALUES (1, 1) "
         "ON CONFLICT(id) DO UPDATE SET rev = rev + 1"
     )
+
+
+def owner_research_revision(connection: sqlite3.Connection) -> int:
+    """O(1) revision of owner-controlled research corpus content.
+
+    Advances on document ingest/reimport, owner OCR block edits, and document
+    deletions, without reacting to lazy semantic index rebuilds.
+    """
+    if (
+        connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'owner_research_revision'"
+        ).fetchone()
+        is None
+    ):
+        return 0
+    row = connection.execute(
+        "SELECT rev FROM owner_research_revision WHERE id = 1"
+    ).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def bump_owner_research_revision(connection: sqlite3.Connection) -> None:
+    """Advance the O(1) owner research content revision counter in the active transaction."""
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS owner_research_revision ("
+        "id INTEGER PRIMARY KEY CHECK (id = 1), "
+        "rev INTEGER NOT NULL DEFAULT 0)"
+    )
+    connection.execute(
+        "INSERT INTO owner_research_revision (id, rev) VALUES (1, 1) "
+        "ON CONFLICT(id) DO UPDATE SET rev = rev + 1"
+    )

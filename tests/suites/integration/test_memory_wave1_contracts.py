@@ -2057,3 +2057,254 @@ def test_r8_research_delete_window_ocr_restart_distillation_revalidation_and_top
         with deferred_insight_delivery(data_b.store.transcript_generation()):
             out_b = ctx_b.assemble("sensory overload", sid_b)
     assert old_o not in (out_b["note"] or "")
+
+
+def test_r9_release_gate_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R9 P1/P2 release-gate regressions across consent, private topics, HTTP handoff, research, and edges."""
+    import threading
+    import time as time_mod
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import UTC, datetime, timedelta
+
+    from therapy.dialogue import text_turn as text_turn_mod
+    from therapy.knowledge.insight import DeliveredInsight, reflection_surfaced_in_reply
+    from therapy.knowledge.user_model import meaningful_topic_overlap
+    from therapy.memory.store import (
+        AnswerMembershipConflict,
+        StaleTranscriptGenerationError,
+    )
+    from therapy.observability import telemetry as telemetry_mod
+
+    # 1. Consent: coordinated claims require all coordinated objects and reject extra propositions (EN/ES/PT);
+    #    two-word "Learning French" claim confirms with or without preamble.
+    def _delivered(claim: str) -> DeliveredInsight:
+        return {
+            "insight_id": "1",
+            "delivery_token": "tok-1",
+            "claim_kind": "node",
+            "claim_id": 1,
+            "reflection": f"Notice: {claim}",
+        }
+
+    consent_cases = [
+        ("Enjoys painting and pottery", "You enjoy painting. Is that right?", False),
+        ("Enjoys painting and pottery", "You enjoy pottery. Is that right?", False),
+        (
+            "Enjoys painting and pottery",
+            "You enjoy painting and pottery and your appointment is tomorrow. Is that right?",
+            False,
+        ),
+        ("Enjoys painting and pottery", "You enjoy painting and pottery. Is that right?", True),
+        ("Learning French", "You are learning French. Is that right?", True),
+        ("Learning French", "I notice you are learning French. Is that right?", True),
+        ("Disfruta la pintura y la ceramica", "Disfrutas la pintura. Es cierto?", False),
+        (
+            "Disfruta la pintura y la ceramica",
+            "Disfrutas la pintura y la ceramica y tu cita es manana. Es cierto?",
+            False,
+        ),
+        (
+            "Disfruta la pintura y la ceramica",
+            "Disfrutas la pintura y la ceramica. Es cierto?",
+            True,
+        ),
+        (
+            "Gosta de pintura e ceramica",
+            "Voce gosta de pintura e ceramica e o compromisso e amanha. Esta certo?",
+            False,
+        ),
+        ("Gosta de pintura e ceramica", "Voce gosta de pintura e ceramica. Esta certo?", True),
+    ]
+    for claim, reply, expected in consent_cases:
+        assert reflection_surfaced_in_reply(reply, _delivered(claim)) is expected, (
+            claim,
+            reply,
+        )
+
+    # 2. Private topics: incidental shared person or shared activity verb never surfaces private memory.
+    topic_cases = [
+        ("My friend Alex drives me to piano rehearsals", "What birthday gift should I get Alex?", False),
+        ("My friend Alex drives me to piano rehearsals", "Can we discuss my piano rehearsals?", True),
+        ("I play Minecraft", "I play tennis", False),
+        ("I play Minecraft", "Can we talk about Minecraft?", True),
+        ("I play Minecraft", "Hablemos de Minecraft", True),
+    ]
+    for claim, query, expected in topic_cases:
+        assert meaningful_topic_overlap(query, claim) is expected, (claim, query)
+
+    # 3. OCR correction respects never_store inside the transaction.
+    d_ocr = tmp_path / "r9_ocr"
+    d_ocr.mkdir()
+    data_ocr = DataSovereignty(d_ocr)
+    kb_ocr = ResearchKB(d_ocr, embedder=SemanticEmbedder())
+    orig_text = "A checklist can help with planning."
+    doc_ocr = int(kb_ocr.ingest_bytes(orig_text.encode(), "guide.txt", "text/plain")["document_id"])
+    doc_detail = kb_ocr.document(doc_ocr)
+    assert doc_detail is not None
+    anchor_ocr = str(cast(list[dict[str, object]], doc_detail["blocks"])[0]["anchor"])
+    data_ocr.model.add_boundary("never_store", "cobalt")
+    with pytest.raises(ValueError, match="never_store"):
+        kb_ocr.correct_block(doc_ocr, anchor_ocr, "A cobalt checklist helps with planning.")
+    after_detail = kb_ocr.document(doc_ocr)
+    assert after_detail is not None
+    assert str(cast(list[dict[str, object]], after_detail["blocks"])[0]["text"]) == orig_text
+
+    # 4. Forced reimport drops removed grounding even when block count and max edited_at stay identical.
+    d_reimp = tmp_path / "r9_reimport"
+    d_reimp.mkdir()
+    data_reimp = DataSovereignty(d_reimp)
+    sid_reimp = data_reimp.store.create_session()
+    emb_reimp = SemanticEmbedder()
+    kb_reimp = ResearchKB(d_reimp, embedder=emb_reimp)
+    restored_text = "A checklist can help with planning."
+    corrected_text = "Deep pressure can help with sensory overload."
+    doc1 = int(kb_reimp.ingest_bytes(restored_text.encode(), "guide.txt", "text/plain")["document_id"])
+    d1_detail = kb_reimp.document(doc1)
+    assert d1_detail is not None
+    a1 = str(cast(list[dict[str, object]], d1_detail["blocks"])[0]["anchor"])
+    assert kb_reimp.correct_block(doc1, a1, corrected_text)
+    doc2 = int(kb_reimp.ingest_bytes(b"An unrelated guide.", "other.txt", "text/plain")["document_id"])
+    d2_detail = kb_reimp.document(doc2)
+    assert d2_detail is not None
+    a2 = str(cast(list[dict[str, object]], d2_detail["blocks"])[0]["anchor"])
+    assert kb_reimp.correct_block(doc2, a2, "Another unrelated passage.")
+    ctx_reimp = ContextAssembler(data_reimp.model, data_reimp.store, embedder=emb_reimp)
+    ctx_reimp.research = kb_reimp
+    orig_ground_r = kb_reimp.grounding_context
+    with monkeypatch.context() as mp:
+        def reimport_mid(*args: object, **kwargs: object) -> str:
+            before = orig_ground_r(*args, **kwargs)  # type: ignore[arg-type]
+            assert corrected_text in before
+            kb_reimp.ingest_bytes(restored_text.encode(), "guide.txt", "text/plain", force=True)
+            return before
+
+        mp.setattr(kb_reimp, "grounding_context", reimport_mid)
+        with deferred_insight_delivery(data_reimp.store.transcript_generation()):
+            out_reimp = ctx_reimp.assemble("sensory overload", sid_reimp)
+    assert corrected_text not in (out_reimp["note"] or "")
+
+    # 5. Mid-recall revalidation sweep excludes due edges.
+    d_edge = tmp_path / "r9_edge"
+    d_edge.mkdir()
+    data_edge = DataSovereignty(d_edge)
+    sid_edge = data_edge.store.create_session()
+    na = data_edge.model.add_user_statement("identity_fact", "Lives in Lisbon.")
+    nb = data_edge.model.add_user_statement("preference", "Prefers quiet mornings.")
+    assert na is not None
+    assert nb is not None
+    edge_stmt = "Quiet Lisbon mornings restore energy."
+    eid = data_edge.model.add_user_edge(na, nb, "supports", statement=edge_stmt)
+    assert eid is not None
+    ctx_edge = ContextAssembler(data_edge.model, data_edge.store, embedder=SemanticEmbedder())
+    with monkeypatch.context() as mp:
+        def sweep_edge(*_args: object, **_kwargs: object) -> str:
+            assert data_edge.model.revalidate_stale(datetime.now(UTC) + timedelta(days=60)) >= 1
+            return ""
+
+        mp.setattr(ctx_edge.research, "grounding_context", sweep_edge)
+        with deferred_insight_delivery(data_edge.store.transcript_generation()):
+            out_edge = ctx_edge.assemble("quiet mornings in Lisbon", sid_edge)
+    assert edge_stmt not in (out_edge["note"] or "")
+
+    # 6. HTTP handoff rejects same-owner restore after final worker read, direct-store session delete,
+    #    and honours FOREGROUND_REPLY_DEADLINE_S on a queued initial revision read.
+    d_rest = tmp_path / "r9_restore"
+    d_rest.mkdir()
+    data_rest = DataSovereignty(d_rest)
+    sid_rest = data_rest.store.create_session()
+    snap_rest = data_rest.export_snapshot()
+    calls_rest: list[str] = []
+
+    class _RecordingResponder:
+        async def respond(self, text: str, context: TurnContext, **_kwargs: object) -> str:
+            del context
+            calls_rest.append(text)
+            return "Okay."
+
+    ctx_rest = ContextAssembler(data_rest.model, data_rest.store, embedder=SemanticEmbedder())
+    svc_rest = TextTurnService(
+        store=data_rest.store, model=data_rest.model, context=ctx_rest, responder=_RecordingResponder()
+    )
+    orig_rit = text_turn_mod.run_in_thread
+    read_count = 0
+
+    async def restore_behind_worker(lane: object, fn: object, *args: object, **kw: object) -> object:
+        nonlocal read_count
+        if getattr(fn, "__name__", "") == "_read_memory_revision":
+            read_count += 1
+            result = cast(object, await orig_rit(lane, fn, *args, **kw))  # type: ignore[arg-type]
+            if read_count == 2:
+                data_rest.restore_snapshot(snap_rest)
+            return result
+        return cast(object, await orig_rit(lane, fn, *args, **kw))  # type: ignore[arg-type]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(text_turn_mod, "run_in_thread", restore_behind_worker)
+        with pytest.raises(StaleTranscriptGenerationError):
+            asyncio.run(svc_rest.turn("Continue please.", "en", session_id=sid_rest))
+    assert calls_rest == []
+
+    # Direct-store deletion before dispatch rejects handoff.
+    d_del = tmp_path / "r9_del"
+    d_del.mkdir()
+    data_del = DataSovereignty(d_del)
+    sid_del = data_del.store.create_session()
+    ctx_del = ContextAssembler(data_del.model, data_del.store, embedder=SemanticEmbedder())
+    svc_del = TextTurnService(
+        store=data_del.store, model=data_del.model, context=ctx_del, responder=_RecordingResponder()
+    )
+    orig_style_del = data_del.store.get_conversation_style
+
+    def delete_before_dispatch() -> str:
+        data_del.model.delete_session_evidence(sid_del, remove_derived=True)
+        assert data_del.store.delete_session(sid_del, mode="remove_derived")
+        return orig_style_del()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(data_del.store, "get_conversation_style", delete_before_dispatch)
+        with pytest.raises(AnswerMembershipConflict):
+            asyncio.run(svc_del.turn("Continue please.", "en", session_id=sid_del))
+    assert calls_rest == []
+
+    # Queued initial revision read respects FOREGROUND_REPLY_DEADLINE_S.
+    d_dl = tmp_path / "r9_deadline"
+    d_dl.mkdir()
+    data_dl = DataSovereignty(d_dl)
+    sid_dl = data_dl.store.create_session()
+    ctx_dl = ContextAssembler(data_dl.model, data_dl.store, embedder=SemanticEmbedder())
+    svc_dl = TextTurnService(
+        store=data_dl.store, model=data_dl.model, context=ctx_dl, responder=_RecordingResponder()
+    )
+    gate = threading.Event()
+    pool = ThreadPoolExecutor(1)
+    default_exec = telemetry_mod.executor_for
+    first_seen = False
+
+    async def queued_first(lane: object, fn: object, *args: object, **kw: object) -> object:
+        nonlocal first_seen
+        if getattr(fn, "__name__", "") == "_read_memory_revision" and not first_seen:
+            first_seen = True
+            pool.submit(gate.wait, 3)
+            asyncio.get_running_loop().call_later(0.85, gate.set)
+        return cast(object, await orig_rit(lane, fn, *args, **kw))  # type: ignore[arg-type]
+
+    def _patched_executor(lane: telemetry_mod.WorkloadClass) -> ThreadPoolExecutor:
+        return pool if lane == telemetry_mod.WorkloadClass.REALTIME else default_exec(lane)
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(text_turn_mod, "FOREGROUND_REPLY_DEADLINE_S", 0.25)
+            mp.setattr(telemetry_mod, "executor_for", _patched_executor)
+            mp.setattr(text_turn_mod, "run_in_thread", queued_first)
+            t0 = time_mod.monotonic()
+            with pytest.raises(TimeoutError):
+                asyncio.run(svc_dl.turn("Hello", "en", session_id=sid_dl))
+            elapsed = time_mod.monotonic() - t0
+        assert first_seen
+        assert calls_rest == []
+        assert elapsed < 0.65, elapsed
+    finally:
+        gate.set()
+        pool.shutdown()

@@ -311,7 +311,7 @@ class ContextAssembler:
         assemble_started = time_module.monotonic()
         outcome = "success"
         try:
-            from therapy.database import owner_generation
+            from therapy.database import owner_generation, owner_research_revision
             from therapy.knowledge.insight import (
                 _DEFER_INSIGHT_GENERATION,  # pyright: ignore[reportPrivateUsage]
             )
@@ -320,6 +320,7 @@ class ContextAssembler:
             with self._connect() as connection:
                 start_gen = owner_generation(connection)
                 start_rev = owner_memory_revision(connection)
+                pre_research_rev = owner_research_revision(connection)
                 purge_row = connection.execute(
                     "SELECT COALESCE(MAX(id), 0) FROM privacy_purge_events"
                 ).fetchone()
@@ -340,19 +341,24 @@ class ContextAssembler:
                     if has_research_table
                     else set()
                 )
-                pre_research_block_sig: tuple[int, str] = (
+                pre_research_block_sig: tuple[int, int, int, int, str] = (
                     (
                         int(r[0]),
-                        str(r[1]),
+                        int(r[1]),
+                        int(r[2]),
+                        int(r[3]),
+                        str(r[4]),
                     )
                     if has_research_table
                     and (
                         r := connection.execute(
-                            "SELECT count(*), COALESCE(MAX(edited_at), '') FROM research_blocks"
+                            "SELECT count(*), COALESCE(MAX(id), 0), COALESCE(SUM(id), 0), "
+                            "COALESCE(SUM(length(text)), 0), COALESCE(MAX(edited_at), '') "
+                            "FROM research_blocks"
                         ).fetchone()
                     )
                     is not None
-                    else (0, "")
+                    else (0, 0, 0, 0, "")
                 )
             if not topic.strip():
                 never_store_open = self.model.never_store_topics()
@@ -454,7 +460,7 @@ class ContextAssembler:
                             continue
                         cur_e_stmt, cur_e_status = live_e
                         if (
-                            cur_e_status in ("rejected", "superseded")
+                            cur_e_status != "confirmed"
                             or e["src"] not in open_live_ids
                             or e["dst"] not in open_live_ids
                             or not _open_not_blocked(cur_e_stmt)
@@ -590,9 +596,13 @@ class ContextAssembler:
                 surviving_edges: set[int] = set()
                 surviving_episodes: set[str] = set()
                 post_research_ids: set[int] = pre_research_ids
-                post_research_block_sig: tuple[int, str] = pre_research_block_sig
+                post_research_rev: int = pre_research_rev
+                post_research_block_sig: tuple[int, int, int, int, str] = (
+                    pre_research_block_sig
+                )
                 research_purged_during_recall = False
                 if purge_occurred:
+                    post_research_rev = owner_research_revision(connection)
                     current_nodes = {
                         int(row[0]): (str(row[1]), str(row[2]), bool(row[3]))
                         for row in connection.execute(
@@ -632,15 +642,23 @@ class ContextAssembler:
                         else set()
                     )
                     post_research_block_sig = (
-                        (int(r2[0]), str(r2[1]))
+                        (
+                            int(r2[0]),
+                            int(r2[1]),
+                            int(r2[2]),
+                            int(r2[3]),
+                            str(r2[4]),
+                        )
                         if has_research_table
                         and (
                             r2 := connection.execute(
-                                "SELECT count(*), COALESCE(MAX(edited_at), '') FROM research_blocks"
+                                "SELECT count(*), COALESCE(MAX(id), 0), COALESCE(SUM(id), 0), "
+                                "COALESCE(SUM(length(text)), 0), COALESCE(MAX(edited_at), '') "
+                                "FROM research_blocks"
                             ).fetchone()
                         )
                         is not None
-                        else (0, "")
+                        else (0, 0, 0, 0, "")
                     )
                     research_purged_during_recall = (
                         connection.execute(
@@ -697,7 +715,7 @@ class ContextAssembler:
                         continue
                     cur_e_stmt, cur_e_status = live_e
                     if (
-                        cur_e_status in ("rejected", "superseded")
+                        cur_e_status != "confirmed"
                         or e["src"] not in live_ids
                         or e["dst"] not in live_ids
                         or not _not_blocked(cur_e_stmt)
@@ -757,6 +775,7 @@ class ContextAssembler:
                     not _not_blocked(research)
                     or not post_research_ids
                     or research_purged_during_recall
+                    or post_research_rev != pre_research_rev
                     or bool(pre_research_ids - post_research_ids)
                     or post_research_block_sig != pre_research_block_sig
                 ):

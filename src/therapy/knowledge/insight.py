@@ -252,6 +252,24 @@ _CONTRAST_CONJ_RE = re.compile(
     re.IGNORECASE,
 )
 _COORD_CONJ_RE = re.compile(r"\b(?:and|y|e)\b", re.IGNORECASE)
+_COORD_ITEM_SPLIT_RE = re.compile(r"\s*(?:,|\b(?:and|y|e)\b)\s*", re.IGNORECASE)
+_CLAUSE_SUBJECT_OPENERS: frozenset[str] = frozenset(
+    {
+        "you", "your", "i", "my", "we", "our", "he", "she", "they", "it",
+        "there", "that", "this", "tu", "tus", "mi", "mis", "su", "sus",
+        "usted", "voce", "seu", "sua", "meu", "minha", "ele", "ela",
+        "ella", "ellos", "ellas", "eles",
+    }
+)
+_CLAUSE_FINITE_VERBS: frozenset[str] = frozenset(
+    {
+        "is", "are", "was", "were", "am", "will", "would", "can", "could",
+        "should", "have", "has", "had", "do", "does", "did",
+        "es", "son", "esta", "estan", "fue", "era", "va", "vas", "vamos",
+        "tiene", "tienes", "hay", "sera",
+        "sao", "estao", "foi", "vai", "tem",
+    }
+)
 _CONFIRMATION_TAG_GLUE: frozenset[str] = frozenset(
     {
         "to", "for", "you", "me", "it", "that", "this", "right", "true",
@@ -451,6 +469,16 @@ def _has_unexpected_named_subject(statement: str, raw_clause: str) -> bool:
             low in stmt_words
             or low in stmt_stems
             or (
+                len(low) >= 5
+                and low.endswith("s")
+                and (low[:-1] in stmt_words or low[:-1] in stmt_stems)
+            )
+            or (
+                len(low) >= 6
+                and low.endswith("es")
+                and (low[:-2] in stmt_words or low[:-2] in stmt_stems)
+            )
+            or (
                 _TOKEN_TO_CONCEPT.get(low) is not None
                 and _TOKEN_TO_CONCEPT.get(low) in stmt_concepts
             )
@@ -575,6 +603,80 @@ def _semantic_reflection_match(
         return False
 
 
+def _required_coordinated_operands(statement: str) -> list[set[str]]:
+    """Return required substantive operand groups for coordinated claims (e.g. 'painting and pottery')."""
+    stmt_words = set(_normalize_reply(statement).split())
+    if not ({"and", "y", "e"} & stmt_words):
+        return []
+    parts = [p.strip() for p in _COORD_ITEM_SPLIT_RE.split(statement) if p.strip()]
+    if len(parts) < 2:
+        return []
+    from therapy.knowledge.user_model import (
+        _TOKEN_RE,  # pyright: ignore[reportPrivateUsage]
+        _TOPIC_STOPWORDS,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    groups: list[set[str]] = []
+    for idx, part in enumerate(parts):
+        toks = [
+            tok
+            for tok in _TOKEN_RE.findall(fold_boundary_text(part))
+            if len(tok) >= 3 and tok not in _TOPIC_STOPWORDS
+        ]
+        if not toks:
+            continue
+        groups.append({toks[-1]} if idx == 0 else set(toks))
+    return groups if len(groups) >= 2 else []
+
+
+def _term_matches_clause(
+    term: str,
+    clause_terms: set[str],
+    clause_stems: set[str],
+    clause_concepts: set[str],
+) -> bool:
+    if (
+        term in clause_terms
+        or term in clause_stems
+        or (len(term) >= 5 and term.endswith("s") and term[:-1] in clause_stems)
+        or (len(term) >= 6 and term.endswith("es") and term[:-2] in clause_stems)
+    ):
+        return True
+    term_concepts = _concept_tokens(term)
+    return bool(term_concepts and (term_concepts & clause_concepts))
+
+
+def _is_trailing_proposition(
+    part: str,
+    statement: str,
+    *,
+    claim_has_coord: bool,
+    extra_coord: bool = False,
+) -> bool:
+    """Whether a trailing coordinated segment introduces a separate proposition."""
+    words = _normalize_reply(part).split()
+    if not words:
+        return False
+    part_terms = meaningful_tokens(part)
+    claim_terms = meaningful_tokens(statement)
+    part_stems = _stemmed_terms(part)
+    claim_stems = _stemmed_terms(statement)
+    shares_claim = bool(
+        (part_terms & claim_terms)
+        or (part_stems & claim_stems)
+        or (_concept_tokens(part) & _concept_tokens(statement))
+    )
+    if extra_coord and not shares_claim:
+        return True
+    if len(words) <= 2:
+        return False
+    if words[0] in _CLAUSE_SUBJECT_OPENERS or bool(set(words) & _CLAUSE_FINITE_VERBS):
+        return True
+    if not claim_has_coord:
+        return True
+    return not shares_claim
+
+
 def _clause_grounds_claim(
     clause: str,
     statement: str,
@@ -589,11 +691,30 @@ def _clause_grounds_claim(
         return False
     claim_terms = meaningful_tokens(statement)
     clause_terms = meaningful_tokens(clause)
+    clause_stems = _stemmed_terms(clause)
+    stmt_concepts = _concept_tokens(statement)
+    clause_concepts = _concept_tokens(clause)
+    coord_groups = _required_coordinated_operands(statement)
+    if coord_groups:
+        all_coord_matched = all(
+            any(
+                _term_matches_clause(term, clause_terms, clause_stems, clause_concepts)
+                for term in group
+            )
+            for group in coord_groups
+        )
+        if not all_coord_matched:
+            clause_has_coord = bool({"and", "y", "e"} & set(normalized_clause.split()))
+            has_same_lang_overlap = any(
+                _term_matches_clause(term, clause_terms, clause_stems, clause_concepts)
+                for term in claim_terms
+            )
+            if has_same_lang_overlap or not clause_has_coord:
+                return False
     if len(claim_terms) >= 2:
         if boundary_matches(statement, clause):
             return True
         claim_stems = _stemmed_terms(statement)
-        clause_stems = _stemmed_terms(clause)
         overlap = sum(
             1
             for term in claim_terms
@@ -607,8 +728,6 @@ def _clause_grounds_claim(
         _ = claim_stems
     elif len(claim_terms) == 1:
         return bool(claim_terms <= clause_terms and has_reflective_framing)
-    stmt_concepts = _concept_tokens(statement)
-    clause_concepts = _concept_tokens(clause)
     if stmt_concepts:
         concept_overlap = len(stmt_concepts & clause_concepts)
         if len(stmt_concepts) >= 2 and concept_overlap >= max(
@@ -712,8 +831,10 @@ def reflection_surfaced_in_reply(
         }
     ):
         selected_punct.append(substantive[-2])
-    stmt_words = set(_normalize_reply(statement).split())
-    claim_has_coord = bool({"and", "y", "e"} & stmt_words)
+    stmt_coord_count = len(
+        [p.strip() for p in _COORD_CONJ_RE.split(statement) if p.strip()]
+    )
+    claim_has_coord = stmt_coord_count > 1
     candidate_clauses: list[str] = []
     for clause in selected_punct:
         contrast_parts = [
@@ -725,12 +846,20 @@ def reflection_surfaced_in_reply(
         ]
         if len(coord_parts) <= 1:
             candidate_clauses.append(active_clause)
-        elif claim_has_coord or len(_normalize_reply(coord_parts[-1]).split()) <= 2:
-            # Preserve coordinated object phrases (e.g. "painting and pottery")
-            # when no contrastive clause switch occurred.
-            candidate_clauses.append(active_clause)
-        else:
+        elif any(
+            _is_trailing_proposition(
+                part,
+                statement,
+                claim_has_coord=claim_has_coord,
+                extra_coord=idx >= stmt_coord_count,
+            )
+            for idx, part in enumerate(coord_parts[1:], start=1)
+        ):
             candidate_clauses.append(coord_parts[-1])
+        else:
+            # Preserve coordinated object phrases (e.g. "painting and pottery")
+            # when no separate trailing proposition was introduced.
+            candidate_clauses.append(active_clause)
     return any(
         _clause_grounds_claim(
             clause,

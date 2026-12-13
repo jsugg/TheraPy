@@ -305,8 +305,6 @@ _TOPIC_STOPWORDS: frozenset[str] = frozenset(
         "much", "many", "lot", "way", "back", "new", "good", "bad", "right",
         "always", "never", "often", "sometimes", "usually", "try", "trying", "tried",
         "start", "started", "starting", "help", "helping", "helped", "use", "using", "used",
-        "learn", "learning", "learned", "learnt", "manage", "managing", "managed",
-        "handle", "handling", "deal", "dealing", "cope", "coping", "working", "practice", "practicing",
         "remind", "reminds", "reminded", "reminding", "remember", "remembers",
         "remembered", "remembering", "forget", "forgets", "forgot", "schedule",
         "check", "checking", "bring", "bringing", "hear", "heard", "listen",
@@ -341,7 +339,6 @@ _TOPIC_STOPWORDS: frozenset[str] = frozenset(
         "ellas", "usted", "recordar", "recuerdo", "recuerda", "recuerdas",
         "recordarme", "recordarte", "acordar", "acordarme", "olvidar", "olvidarme",
         "revisar", "escuchar", "compartir", "tema", "asunto", "pregunta", "preguntas",
-        "aprender", "aprendiendo", "aprendo", "manejar", "manejando", "intentar", "intentando",
         "lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo",
         "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
         "septiembre", "octubre", "noviembre", "diciembre",
@@ -366,7 +363,6 @@ _TOPIC_STOPWORDS: frozenset[str] = frozenset(
         "pouco", "menos", "ainda", "entao", "lembrar", "lembro", "lembra",
         "lembras", "lembrarme", "esquecer", "esqueci", "ouvir", "escutar",
         "compartilhar", "pergunta", "perguntas",
-        "aprendendo", "lidar", "lidando", "tentar", "tentando",
         "segunda", "terca", "quarta", "quinta", "sexta", "feira",
         "janeiro", "fevereiro", "marco", "maio", "junho", "julho", "setembro",
         "outubro", "novembro", "dezembro", "manha", "noite",
@@ -418,16 +414,72 @@ _ARTICLE_WORDS: frozenset[str] = frozenset(
 _RAW_TOPIC_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9]+")
 
 
-def _core_meaningful_tokens(text: str) -> set[str]:
-    """Substantive tokens excluding bare locative/comitative adjuncts (e.g. 'in Boston', 'with Alex')."""
+_PRIVATE_TOPIC_GENERIC_WORDS: frozenset[str] = frozenset(
+    {
+        # Activity/aspectual/relational words too generic to surface a private
+        # memory on their own when the actual subject differs.
+        "learn", "learning", "learned", "learnt",
+        "manage", "managing", "managed",
+        "handle", "handling", "deal", "dealing", "cope", "coping",
+        "work", "working", "worked",
+        "practice", "practicing", "practiced",
+        "play", "plays", "playing", "played",
+        "drive", "drives", "driving", "drove",
+        "enjoy", "enjoys", "enjoying", "enjoyed",
+        "love", "loves", "loving", "loved",
+        "hate", "hates", "hating", "hated",
+        "prefer", "prefers", "preferring", "preferred",
+        "get", "gets", "getting", "got",
+        "buy", "buys", "buying", "bought",
+        "friend", "friends", "coworker", "coworkers",
+        "colleague", "colleagues", "neighbor", "neighbors",
+        "neighbour", "neighbours", "boss", "roommate", "roommates",
+        "person", "people", "hobby", "hobbies",
+        "gift", "gifts", "present", "presents", "birthday",
+        # Spanish
+        "aprender", "aprendiendo", "aprendo",
+        "manejar", "manejando", "manejo",
+        "intentar", "intentando", "intento",
+        "lidiar", "lidiando", "trabajar", "trabajando",
+        "practicar", "practicando",
+        "jugar", "juego", "juega", "juegas", "jugando",
+        "conducir", "conduce", "lleva", "llevar", "llevando",
+        "disfrutar", "disfruto", "disfruta",
+        "gusta", "gustan", "encanta", "encantan",
+        "amo", "ama", "odio", "odia", "prefiero", "prefiere",
+        "comprar", "amigo", "amiga", "amigos", "amigas",
+        "companero", "companera", "vecino", "vecina",
+        "jefe", "jefa", "persona", "personas",
+        "pasatiempo", "regalo", "cumpleanos",
+        # Portuguese
+        "aprendendo", "lidar", "lidando",
+        "tentar", "tentando", "tento",
+        "trabalhar", "trabalhando", "praticar", "praticando",
+        "jogar", "joga", "jogando",
+        "dirigir", "dirige", "leva", "levar", "levando",
+        "curtir", "curto", "gosto", "gosta", "gostam",
+        "adoro", "adora", "odeio", "odeia", "prefiro",
+        "colega", "colegas", "vizinho", "vizinha",
+        "chefe", "pessoa", "pessoas",
+        "passatempo", "presente", "aniversario",
+    }
+)
+
+
+def _core_meaningful_tokens(
+    text: str, *, drop_incidental_proper: bool = False
+) -> set[str]:
+    """Substantive topic tokens excluding adjuncts, generic light verbs, and incidental names."""
     raw_words = _RAW_TOPIC_WORD_RE.findall(text)
     if not raw_words:
         return set()
     core: set[str] = set()
+    mid_proper: set[str] = set()
     i = 0
     n = len(raw_words)
     while i < n:
-        low = fold_boundary_text(raw_words[i])
+        raw = raw_words[i]
+        low = fold_boundary_text(raw)
         prev_low = fold_boundary_text(raw_words[i - 1]) if i > 0 else ""
         if low in _ADJUNCT_PREPS and prev_low not in _TOPIC_INTRO_WORDS:
             j = i + 1
@@ -440,10 +492,22 @@ def _core_meaningful_tokens(text: str) -> set[str]:
                         j += 1
                     i = j
                     continue
-        if len(low) >= 3 and low not in _TOPIC_STOPWORDS:
+        if (
+            len(low) >= 3
+            and low not in _TOPIC_STOPWORDS
+            and low not in _PRIVATE_TOPIC_GENERIC_WORDS
+        ):
             core.add(low)
+            if i > 0 and raw[0].isupper():
+                mid_proper.add(low)
         i += 1
-    return core if core else meaningful_tokens(text)
+    if drop_incidental_proper:
+        non_proper = core - mid_proper
+        if non_proper:
+            return non_proper
+    if core:
+        return core
+    return meaningful_tokens(text) - _PRIVATE_TOPIC_GENERIC_WORDS
 
 
 def meaningful_topic_overlap(topic: str, statement: str) -> bool:
@@ -452,8 +516,8 @@ def meaningful_topic_overlap(topic: str, statement: str) -> bool:
         return False
     if boundary_matches(statement, topic):
         return True
-    topic_core = _core_meaningful_tokens(topic)
-    stmt_core = _core_meaningful_tokens(statement)
+    topic_core = _core_meaningful_tokens(topic, drop_incidental_proper=False)
+    stmt_core = _core_meaningful_tokens(statement, drop_incidental_proper=True)
     if not topic_core or not stmt_core:
         return False
     return bool(topic_core & stmt_core)

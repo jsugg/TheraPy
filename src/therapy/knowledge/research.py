@@ -420,24 +420,6 @@ class ResearchKB:
             len({block.page for block in extracted.blocks if block.page is not None}),
             {"format": extracted.format},
         )
-        def _matches_never_store(
-            connection: sqlite3.Connection, haystacks: list[str]
-        ) -> bool:
-            from therapy.knowledge.user_model import boundary_matches
-
-            never_store_rows = connection.execute(
-                "SELECT value FROM boundaries WHERE kind = 'never_store'"
-            ).fetchall()
-            if not never_store_rows:
-                return False
-            patterns = [str(row["value"]) for row in never_store_rows]
-            return any(
-                boundary_matches(pattern, text)
-                for pattern in patterns
-                for text in haystacks
-                if text
-            )
-
         haystacks = [
             title,
             reference,
@@ -446,7 +428,7 @@ class ResearchKB:
             *(block.text for block in extracted.blocks),
         ]
         with self._connect() as connection:
-            if _matches_never_store(connection, haystacks):
+            if self._matches_never_store(connection, haystacks):
                 raise ValueError("Source matches an active never_store boundary")
         existing_artifact = (
             self.data_dir / str(existing["artifact_path"])
@@ -473,7 +455,7 @@ class ResearchKB:
                 with self._connect() as connection:
                     with connection:
                         connection.execute("BEGIN IMMEDIATE")
-                        if _matches_never_store(connection, haystacks):
+                        if self._matches_never_store(connection, haystacks):
                             blocked_by_boundary = True
                             raise ValueError(
                                 "Source matches an active never_store boundary"
@@ -594,9 +576,13 @@ class ResearchKB:
                             )
                         if concurrent_duplicate is None:
                             self._insert_blocks(connection, document_id, extracted)
-                            from therapy.database import bump_owner_memory_revision
+                            from therapy.database import (
+                                bump_owner_memory_revision,
+                                bump_owner_research_revision,
+                            )
 
                             bump_owner_memory_revision(connection)
+                            bump_owner_research_revision(connection)
         except Exception:
             for candidate in (artifact, written_artifact):
                 if candidate is None:
@@ -1255,6 +1241,25 @@ class ResearchKB:
         result["blocks"] = [dict(block) for block in blocks]
         return result
 
+    @staticmethod
+    def _matches_never_store(
+        connection: sqlite3.Connection, haystacks: list[str]
+    ) -> bool:
+        from therapy.knowledge.user_model import boundary_matches
+
+        never_store_rows = connection.execute(
+            "SELECT value FROM boundaries WHERE kind = 'never_store'"
+        ).fetchall()
+        if not never_store_rows:
+            return False
+        patterns = [str(row["value"]) for row in never_store_rows]
+        return any(
+            boundary_matches(pattern, text)
+            for pattern in patterns
+            for text in haystacks
+            if text
+        )
+
     def correct_block(self, document_id: int, anchor: str, text: str) -> bool:
         """Apply owner OCR correction, rebuild Markdown, and reindex deterministically."""
         normalized = " ".join(text.split())
@@ -1263,6 +1268,9 @@ class ResearchKB:
         now = _utc_now()
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if self._matches_never_store(connection, [normalized]):
+                    raise ValueError("Source matches an active never_store boundary")
                 cursor = connection.execute(
                     """
                     UPDATE research_blocks SET text = ?, extraction_method = 'owner_edit',
@@ -1310,9 +1318,13 @@ class ResearchKB:
                     "updated_at = ? WHERE id = ?",
                     (markdown, status, now, document_id),
                 )
-                from therapy.database import bump_owner_memory_revision
+                from therapy.database import (
+                    bump_owner_memory_revision,
+                    bump_owner_research_revision,
+                )
 
                 bump_owner_memory_revision(connection)
+                bump_owner_research_revision(connection)
         self.reindex(document_id)
         return True
 
@@ -1350,9 +1362,13 @@ class ResearchKB:
                 connection.execute(
                     "DELETE FROM research_documents WHERE id = ?", (document_id,)
                 )
-                from therapy.database import bump_owner_memory_revision
+                from therapy.database import (
+                    bump_owner_memory_revision,
+                    bump_owner_research_revision,
+                )
 
                 bump_owner_memory_revision(connection)
+                bump_owner_research_revision(connection)
         if artifact is not None:
             try:
                 with _research_stage("artifact"):

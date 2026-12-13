@@ -197,21 +197,21 @@ class TextTurnService:
         owner = account.account_id if account else DEFAULT_ACCOUNT_ID
         try:
             try:
-                async with asyncio.timeout_at(deadline):
-                    history = self._history(session_id, before_turn_id=turn_id)
-                recall_budget = min(
-                    _TEXT_RECALL_DEADLINE_S,
-                    max(0.05, deadline - asyncio.get_running_loop().time()),
-                )
                 def _read_memory_revision() -> tuple[object, ...]:
                     from therapy.knowledge import user_model as user_model_mod
 
                     with self.model._connect() as conn:  # pyright: ignore[reportPrivateUsage]
                         return user_model_mod.owner_memory_revision(conn)
 
-                rev_before_recall = await run_in_thread(
-                    WorkloadClass.REALTIME, _read_memory_revision
-                )
+                async with asyncio.timeout_at(deadline):
+                    history = self._history(session_id, before_turn_id=turn_id)
+                    rev_before_recall = await run_in_thread(
+                        WorkloadClass.REALTIME, _read_memory_revision
+                    )
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise TimeoutError("Admitted reply deadline elapsed before recall")
+                recall_budget = min(_TEXT_RECALL_DEADLINE_S, remaining)
                 try:
                     async with asyncio.timeout(recall_budget):
                         with (
@@ -240,6 +240,10 @@ class TextTurnService:
                     raise StaleTranscriptGenerationError(
                         "Transcript changed during recall"
                     )
+                if self.store.session_deleted(session_id) or not self.store.has_session(session_id):
+                    raise AnswerMembershipConflict(
+                        "Conversation deleted during recall"
+                    )
                 persona = self.store.session_persona(session_id)
 
                 def resolve() -> ReplyDispatch | None:
@@ -262,9 +266,16 @@ class TextTurnService:
                     current_rev = await run_in_thread(
                         WorkloadClass.REALTIME, _read_memory_revision
                     )
-                    if str(current_rev[0]) != generation:
+                    if (
+                        str(current_rev[0]) != generation
+                        or self.store.transcript_generation() != generation
+                    ):
                         raise StaleTranscriptGenerationError(
                             "Transcript changed before provider dispatch"
+                        )
+                    if self.store.session_deleted(session_id) or not self.store.has_session(session_id):
+                        raise AnswerMembershipConflict(
+                            "Conversation deleted before provider dispatch"
                         )
                     if current_rev != rev_before_recall:
                         used_context = _empty_turn_context()

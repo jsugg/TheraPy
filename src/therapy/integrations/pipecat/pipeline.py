@@ -9133,6 +9133,8 @@ class _ForegroundReplyDeadline(FrameProcessor):
                         epoch, guarded.generate, fallback_reply=guarded.fallback_reply,
                     )
                     return
+                if self._validate_memory is not None:
+                    self._validate_memory(frame)
             if not self._finalizer.dispatch_provider(epoch):
                 return
             frame.metadata[_PROVIDER_REQUEST_TOKEN] = token
