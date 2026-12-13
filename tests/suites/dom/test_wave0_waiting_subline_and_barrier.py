@@ -433,3 +433,74 @@ def test_waiting_subline_skips_voice_placeholder_and_keeps_fifo_across_rapid_sen
         }
     )
     assert app.page.locator(".msg-waiting-subline").count() == 0
+    app.receive({"type": "turn_waiting", "session_id": sid, "turn_id": 52, "reason": None})
+
+    # 6. R7 P2 #8: legacy row-ID-less echo on Q1 never lets Q2 duplicate waiting notice label Q1.
+    app.receive(
+        {"type": "transcript", "role": "assistant", "modality": "text", "text": "Legacy.", "language": "en"}
+    )
+    app.type_message("Can we go back?")
+    app.receive(
+        {"type": "transcript", "role": "user", "modality": "text", "text": "Can we go back?", "language": "en"}
+    )
+    app.type_message("Can we go back?")
+    app.receive(
+        {
+            "type": "turn_waiting",
+            "session_id": sid,
+            "turn_id": 62,
+            "text": "Can we go back?",
+            "reason": "voice_transcribing",
+        }
+    )
+    assert app.page.locator(".msg-waiting-subline").count() == 0
+    app.receive({"type": "turn_waiting", "session_id": sid, "turn_id": 62, "reason": None})
+
+    # 7. R7 P2 #5: voice transcript with production presentation_seq still settles above later typed bubble.
+    app.receive(
+        {"type": "transcript", "role": "assistant", "modality": "text", "text": "Order.", "language": "en"}
+    )
+    app.page.evaluate(
+        """() => {
+            const entry = {
+                turnId: "voice-order-1",
+                sessionId: openSessionId,
+                pendingSince: performance.now(),
+                ackTimer: null,
+                resolutionTimer: null,
+            };
+            audioTurnOutbox.set(entry.turnId, entry);
+            ensurePendingAudioTurnBubble(entry);
+        }"""
+    )
+    app.receive({"type": "audio_turn_received", "turn_id": "voice-order-1"})
+    app.type_message("Did you hear me?")
+    app.receive(
+        {
+            "type": "transcript",
+            "role": "user",
+            "modality": "text",
+            "row_id": 72,
+            "language": "en",
+            "text": "Did you hear me?",
+        }
+    )
+    app.receive(
+        {
+            "type": "transcript",
+            "role": "user",
+            "modality": "voice",
+            "turn_id": "voice-order-1",
+            "has_audio": True,
+            "id": 73,
+            "presentation_seq": 1,
+            "language": "en",
+            "text": "I named him Thor.",
+            "session_id": sid,
+            "pc_id": peer_id,
+        }
+    )
+    order_ids = app.page.locator(".msg.user").evaluate_all(
+        "(els) => els.slice(-2).map((e) => e.dataset.turnId || null)"
+    )
+    assert order_ids == ["73", "72"]

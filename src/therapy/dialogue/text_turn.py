@@ -129,20 +129,33 @@ class TextTurnService:
         voice_hold_deadline = accepted_at + _HTTP_VOICE_HOLD_DEADLINE_S
         deadline = accepted_at + recognized_reply_observation_s()
 
-        async def _retry_store_read[T](fn: Callable[..., T], *args: object, **kwargs: object) -> tuple[bool, T | None]:
+        async def _retry_store_read[T](
+            fn: Callable[..., T],
+            *args: object,
+            read_deadline: float | None = None,
+            **kwargs: object,
+        ) -> tuple[bool, T | None]:
+            bound = deadline if read_deadline is None else min(deadline, read_deadline)
             delay_s = 0.02
             while True:
                 try:
                     return True, fn(*args, **kwargs)
                 except (OSError, sqlite3.Error):
-                    rem = deadline - loop.time()
+                    rem = bound - loop.time()
                     if rem <= 0:
                         return False, None
                     await asyncio.sleep(min(delay_s, rem))
                     delay_s = min(delay_s * 2, 0.1)
 
+        # Bound optional presentation-sequence lookup so a persistently busy
+        # sequence read never consumes the entire observation budget or turns
+        # into a false "already has an active attempt" conflict.
+        pseq_deadline = min(deadline, accepted_at + min(0.25, _HTTP_VOICE_HOLD_DEADLINE_S * 0.25))
         pseq_ok, typed_pseq = await _retry_store_read(
-            self.store.turn_presentation_seq, active, accepted.turn_id
+            self.store.turn_presentation_seq,
+            active,
+            accepted.turn_id,
+            read_deadline=pseq_deadline,
         )
         if not pseq_ok:
             typed_pseq = None
@@ -173,6 +186,7 @@ class TextTurnService:
             obs_task.add_done_callback(_finish_obs)
         processing_failed = False
         safety_action = False
+        last_store_error: Exception | None = None
         while True:
             try:
                 if self.store.transcript_generation() != generation:
@@ -197,15 +211,21 @@ class TextTurnService:
                     )
                     if answer is not None:
                         break
+                    if last_store_error is not None:
+                        raise last_store_error
                     raise AnswerMembershipConflict("The HTTP question already has an active attempt")
-                if typed_pseq is None:
-                    typed_pseq = self.store.turn_presentation_seq(active, accepted.turn_id)
                 allow_pending_voice = now_mono >= voice_hold_deadline
-                voice_still_transcribing = bool(
-                    allow_pending_voice
-                    and typed_pseq is not None
-                    and self.store.has_earlier_pending_voice_intakes(active, typed_pseq)
-                )
+                voice_still_transcribing = False
+                if allow_pending_voice:
+                    if typed_pseq is None:
+                        try:
+                            typed_pseq = self.store.turn_presentation_seq(active, accepted.turn_id)
+                        except (OSError, sqlite3.Error):
+                            typed_pseq = None
+                    if typed_pseq is not None:
+                        voice_still_transcribing = bool(
+                            self.store.has_earlier_pending_voice_intakes(active, typed_pseq)
+                        )
                 attempt = uuid.uuid4().hex
                 provider_budget = min(remaining, FOREGROUND_REPLY_DEADLINE_S)
                 admitted = self.store.admit_reconnect_answer(
@@ -214,7 +234,9 @@ class TextTurnService:
                     refund_window_seconds=warm_timeout_s(), expected_generation=generation,
                     oldest_first=True, allow_earlier_pending_voice=allow_pending_voice,
                 )
-            except (OSError, sqlite3.Error):
+                last_store_error = None
+            except (OSError, sqlite3.Error) as store_error:
+                last_store_error = store_error
                 rem = deadline - loop.time()
                 if rem <= 0:
                     raise

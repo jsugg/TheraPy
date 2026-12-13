@@ -7557,8 +7557,10 @@ async function connect(
         }
       }
       if (msg.type === "transcript" && msg.text) {
-        // Older servers leave the waiting bubble as our only ordering anchor.
-        const waiting = msg.role === "user" && msg.turn_id && !Number.isSafeInteger(msg.presentation_seq)
+        // Keep the pending voice placeholder as the live send-order anchor even
+        // when the settled voice transcript carries presentation_seq, because a
+        // later typed bubble's live echo may not carry a presentation_seq yet.
+        const waiting = msg.role === "user" && msg.turn_id
           ? waitingAudioTurnBubble(msg.turn_id) : null;
         const sentAt = waiting ? document.createComment("sent") : null;
         if (sentAt) waiting.before(sentAt);
@@ -8009,9 +8011,15 @@ function findWaitingAnchor(chat, turnKey, entry) {
   if (entry.text) {
     const byText = eligible.filter((el) => el.textContent === entry.text);
     if (byText.length === 1) return { anchor: byText[0], deferred: false };
+    if (byText.length > 1) return { anchor: null, deferred: true };
   }
   const echoed = eligible.filter((el) => el.dataset.echoReceived === "true");
-  if (echoed.length === 1) return { anchor: echoed[0], deferred: false };
+  if (
+    echoed.length === 1 &&
+    !eligible.some((el) => el !== echoed[0] && el.textContent === echoed[0].textContent)
+  ) {
+    return { anchor: echoed[0], deferred: false };
+  }
   if (echoed.length > 1 && entry.turnId == null) return { anchor: echoed[0], deferred: false };
   if (eligible.length === 1) return { anchor: eligible[0], deferred: false };
   // Multiple unbound typed bubbles remain and no row_id or unique text match exists yet:

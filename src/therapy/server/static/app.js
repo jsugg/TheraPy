@@ -7103,9 +7103,15 @@ function findWaitingAnchor(chat, turnKey, entry) {
   if (entry.text) {
     const byText = eligible.filter((el) => el.textContent === entry.text);
     if (byText.length === 1) return { anchor: byText[0], deferred: false };
+    if (byText.length > 1) return { anchor: null, deferred: true };
   }
   const echoed = eligible.filter((el) => el.dataset.echoReceived === "true");
-  if (echoed.length === 1) return { anchor: echoed[0], deferred: false };
+  if (
+    echoed.length === 1 &&
+    !eligible.some((el) => el !== echoed[0] && el.textContent === echoed[0].textContent)
+  ) {
+    return { anchor: echoed[0], deferred: false };
+  }
   if (echoed.length > 1 && entry.turnId == null) return { anchor: echoed[0], deferred: false };
   if (eligible.length === 1) return { anchor: eligible[0], deferred: false };
   // Multiple unbound typed bubbles remain and no row_id or unique text match exists yet:

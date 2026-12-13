@@ -6106,6 +6106,7 @@ class _BargedInReply:
     assistant_turn_id: int
     words: str
     heard_ms: int
+    interrupter_turn_id: str | None = field(default=None, compare=False)
 
 
 @dataclass
@@ -6189,7 +6190,16 @@ class _BargeIns:
         self._projected: dict[int, _BargedInReply] = {}
 
     def note(self, turn_id: str, replies: tuple[_BargedInReply, ...]) -> None:
-        self._waiting[turn_id] = (*self._waiting.pop(turn_id, ()), *replies)
+        tagged = tuple(
+            _BargedInReply(
+                assistant_turn_id=r.assistant_turn_id,
+                words=r.words,
+                heard_ms=r.heard_ms,
+                interrupter_turn_id=r.interrupter_turn_id or turn_id,
+            )
+            for r in replies
+        )
+        self._waiting[turn_id] = (*self._waiting.pop(turn_id, ()), *tagged)
         while len(self._waiting) > _BARGE_INS_KEPT:
             del self._waiting[next(iter(self._waiting))]
 
@@ -6425,10 +6435,20 @@ def _provider_request(
         frame.context.omit_rows(frame.history_excluding_rows)
     if isinstance(frame.context, DialogueContext):
         current_barge_ids = {reply.assistant_turn_id for reply in frame.barged_in}
-        barge_anchor = (
+        fallback_anchor = (
             min(turn.row for turn in frame.voice_turns) if frame.voice_turns else None
         )
+        row_by_client_id = {
+            turn.client_turn_id: turn.row
+            for turn in frame.voice_turns
+            if turn.client_turn_id
+        }
         for reply in frame.barged_in:
+            barge_anchor = (
+                row_by_client_id.get(reply.interrupter_turn_id, fallback_anchor)
+                if reply.interrupter_turn_id is not None
+                else fallback_anchor
+            )
             _project_barge_in(
                 frame.context, reply, include_note=True, anchor_row=barge_anchor
             )
@@ -7658,11 +7678,15 @@ class UserTurnAssembler(FrameProcessor):
                     )
                     for _, _, turn in committed
                 )
-                absorbed_typed, absorb_uncertain = await self._absorb_held_typed(
+                absorbed_typed, _absorb_uncertain = await self._absorb_held_typed(
                     generation, min_voice_pseq
                 )
-                if absorb_uncertain:
-                    frame.metadata[_EXCLUDE_LATER_UNANSWERED_PSEQ] = min_voice_pseq
+                # Always isolate voice requests from later unanswered turns that
+                # were NOT absorbed into this request's ownership (whether due to
+                # a second still-pending recording, a transient read error, or an
+                # HTTP arrival after absorption). Covered/absorbed rows and
+                # already-answered rows remain eligible in `_reconcile_context`.
+                frame.metadata[_EXCLUDE_LATER_UNANSWERED_PSEQ] = min_voice_pseq
                 if absorbed_typed:
                     abs_epoch = max(
                         shared_max_asst + 1,
@@ -15730,7 +15754,27 @@ async def run_bot(
                 raise
         else:
             _persisted("observation", "success")
-        stored_pseq = store.turn_presentation_seq(session_id, stored_turn_id)
+        stored_pseq: int | None = None
+        pseq_delay = 0.01
+        for attempt in range(1, _CONTEXT_RECONCILE_ATTEMPTS + 1):
+            try:
+                stored_pseq = store.turn_presentation_seq(session_id, stored_turn_id)
+                break
+            except (OSError, sqlite3.Error) as pseq_error:
+                emit_event(
+                    "voice.store_read_failed",
+                    severity=logging.WARNING,
+                    component="voice",
+                    operation="voice_commit_presentation_seq",
+                    outcome="retry" if attempt < _CONTEXT_RECONCILE_ATTEMPTS else "degraded",
+                    error_type=type(pseq_error).__name__,
+                    retry_count=attempt,
+                    pc_id=webrtc_connection.pc_id,
+                    session_id=session_id,
+                )
+                if attempt < _CONTEXT_RECONCILE_ATTEMPTS:
+                    time.sleep(pseq_delay)
+                    pseq_delay = min(pseq_delay * 2, 0.05)
         return PersistedVoiceTurn(
             id=stored_turn_id, session_id=session_id, text=text, language=language,
             emotion_recording=recording, emotion_anchor=anchor,
@@ -20352,11 +20396,33 @@ async def run_bot(
         operation: str,
         fn: Callable[..., T],
         *args: object,
+        deadline: float | None = None,
     ) -> tuple[bool, T | None]:
         delay_s = _CONTEXT_RECONCILE_RETRY_BASE_S
         for attempt in range(1, _CONTEXT_RECONCILE_ATTEMPTS + 1):
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                return False, None
             try:
-                return True, await run_in_thread(WorkloadClass.REALTIME, fn, *args)
+                if remaining is not None:
+                    async with asyncio.timeout(remaining):
+                        result = await run_in_thread(WorkloadClass.REALTIME, fn, *args)
+                else:
+                    result = await run_in_thread(WorkloadClass.REALTIME, fn, *args)
+                return True, result
+            except TimeoutError:
+                emit_event(
+                    "voice.store_read_failed",
+                    severity=logging.WARNING,
+                    component="voice",
+                    operation=operation,
+                    outcome="timeout",
+                    error_type="TimeoutError",
+                    retry_count=attempt,
+                    pc_id=webrtc_connection.pc_id,
+                    session_id=session_id,
+                )
+                return False, None
             except (OSError, sqlite3.Error) as read_error:
                 emit_event(
                     "voice.store_read_failed",
@@ -20370,7 +20436,13 @@ async def run_bot(
                     session_id=session_id,
                 )
                 if attempt < _CONTEXT_RECONCILE_ATTEMPTS:
-                    await asyncio.sleep(delay_s)
+                    sleep_for = delay_s
+                    if deadline is not None:
+                        rem_after = deadline - time.monotonic()
+                        if rem_after <= 0:
+                            return False, None
+                        sleep_for = min(sleep_for, rem_after)
+                    await asyncio.sleep(sleep_for)
                     delay_s = min(delay_s * 2, _CONTEXT_RECONCILE_RETRY_MAX_S)
         return False, None
 
@@ -20378,6 +20450,9 @@ async def run_bot(
         generation: int, min_voice_pseq: int
     ) -> tuple[list[_HeldTypedEntry], bool]:
         nonlocal held_typed_deadline
+        absorb_deadline = time.monotonic() + min(
+            5.0, max(0.5, FOREGROUND_REPLY_FIRST_WORD_S * 0.2)
+        )
         absorbed: list[_HeldTypedEntry] = []
         absorbed_ids: set[int] = set()
         uncertain = False
@@ -20390,6 +20465,7 @@ async def run_bot(
                         store.turn_presentation_seq,
                         session_id,
                         entry.turn_id,
+                        deadline=absorb_deadline,
                     )
                     if r_ok and r_pseq is not None:
                         entry.pseq = r_pseq
@@ -20406,6 +20482,7 @@ async def run_bot(
                     store.has_earlier_pending_voice_intakes,
                     session_id,
                     max_pseq,
+                    deadline=absorb_deadline,
                 )
                 if not ok:
                     uncertain = True
@@ -20429,6 +20506,7 @@ async def run_bot(
             store.unanswered_later_text_turns,
             session_id,
             min_voice_pseq,
+            deadline=absorb_deadline,
         )
         if not later_ok:
             uncertain = True
@@ -20451,6 +20529,7 @@ async def run_bot(
                     store.has_earlier_pending_voice_intakes,
                     session_id,
                     row_pseq,
+                    deadline=absorb_deadline,
                 )
                 if not row_ok:
                     uncertain = True
@@ -21495,15 +21574,33 @@ async def run_bot(
                     owed_ok = False
                     owed: object = None
                     owed_delay = _CONTEXT_RECONCILE_RETRY_BASE_S
+                    owed_deadline = time.monotonic() + 0.5
                     for attempt in range(1, _CONTEXT_RECONCILE_ATTEMPTS + 1):
+                        rem_owed = owed_deadline - time.monotonic()
+                        if rem_owed <= 0:
+                            break
                         try:
-                            owed = await run_in_thread(
-                                WorkloadClass.REALTIME,
-                                store.owed_reconnect_reply,
-                                session_id,
-                                turn_id=item.turn_id,
-                            )
+                            async with asyncio.timeout(rem_owed):
+                                owed = await run_in_thread(
+                                    WorkloadClass.REALTIME,
+                                    store.owed_reconnect_reply,
+                                    session_id,
+                                    turn_id=item.turn_id,
+                                )
                             owed_ok = True
+                            break
+                        except TimeoutError:
+                            emit_event(
+                                "voice.store_read_failed",
+                                severity=logging.WARNING,
+                                component="voice",
+                                operation="typed_batch_owed_check",
+                                outcome="timeout",
+                                error_type="TimeoutError",
+                                retry_count=attempt,
+                                pc_id=webrtc_connection.pc_id,
+                                session_id=session_id,
+                            )
                             break
                         except (OSError, sqlite3.Error) as owed_error:
                             emit_event(
@@ -21520,7 +21617,10 @@ async def run_bot(
                                 session_id=session_id,
                             )
                             if attempt < _CONTEXT_RECONCILE_ATTEMPTS:
-                                await asyncio.sleep(owed_delay)
+                                rem_after = owed_deadline - time.monotonic()
+                                if rem_after <= 0:
+                                    break
+                                await asyncio.sleep(min(owed_delay, rem_after))
                                 owed_delay = min(
                                     owed_delay * 2, _CONTEXT_RECONCILE_RETRY_MAX_S
                                 )
@@ -21753,17 +21853,23 @@ async def run_bot(
                 }
             )
             await presence_relay.queue_frame(echo_frame)
+            hold_deadline = accepted_at + _TYPED_VOICE_HOLD_DEADLINE_S
+            initial_read_deadline = min(
+                hold_deadline,
+                accepted_at + min(1.5, max(0.2, _TYPED_VOICE_HOLD_DEADLINE_S * 0.25)),
+            )
             pseq_ok, typed_pseq = await _retry_store_read(
                 "typed_turn_presentation_seq",
                 store.turn_presentation_seq,
                 session_id,
                 typed_turn_id,
+                deadline=initial_read_deadline,
             )
             hold_for_voice = False
             if not pseq_ok or typed_pseq is None:
-                # Unknown ordering due to transient SQLite busy: hold under the
-                # typed turn's original 8-second deadline rather than splitting a
-                # live typed/voice pair.
+                # Unknown ordering due to transient SQLite busy or slow read: hold
+                # under the typed turn's original 8-second deadline rather than
+                # splitting a live typed/voice pair or stalling past the cap.
                 hold_for_voice = True
             elif held_typed_entries:
                 hold_for_voice = True
@@ -21773,6 +21879,7 @@ async def run_bot(
                     store.has_earlier_pending_voice_intakes,
                     session_id,
                     typed_pseq,
+                    deadline=initial_read_deadline,
                 )
                 hold_for_voice = (not pend_ok) or bool(pend_val)
             if hold_for_voice:
@@ -21788,7 +21895,9 @@ async def run_bot(
                 )
                 held_typed_entries.append(entry)
                 if held_typed_deadline is None:
-                    held_typed_deadline = accepted_at + _TYPED_VOICE_HOLD_DEADLINE_S
+                    held_typed_deadline = hold_deadline
+                else:
+                    held_typed_deadline = min(held_typed_deadline, hold_deadline)
                 typed_turns_coming[-1] = max(
                     typed_turns_coming[-1], held_typed_deadline + _RECOGNITION_HOLD_S
                 )

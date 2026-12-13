@@ -1210,3 +1210,180 @@ def test_r5_wave0_read_resilience_snapshot_cutoff_boundary_and_merge(
     assert [m["content"] for m in untracked_ctx.get_messages()[1:]] == [  # type: ignore[index]
         str(i) for i in range(1, rid + 1)
     ]
+
+    # 6. R7 P2 #6 & #7: coalesced barge-in targets the actual interrupting recording,
+    #    and rekey + bulk merge preserves untracked opening dialogue while reordering tracked rows.
+    for interrupter in ("early", "late"):
+        b_ctx = DialogueContext(LLMContext(messages=[]))
+        b_ctx.install_words(1, "user", "How did the appointment go?")
+        b_ctx.install_words(2, "assistant", "It was difficult to get started.")
+        b_ctx.install_words(3, "user", "The earlier recording.")
+        b_ctx.install_words(4, "user", "The later recording.")
+        v_turns = (
+            p._VoiceReplyTurn(3, "early", "The earlier recording.", "en", 3),  # pyright: ignore[reportPrivateUsage]
+            p._VoiceReplyTurn(4, "late", "The later recording.", "en", 4),  # pyright: ignore[reportPrivateUsage]
+        )
+        barges = p._BargeIns()  # pyright: ignore[reportPrivateUsage]
+        barges.note(
+            interrupter,
+            (p._BargedInReply(2, "It was difficult to get started.", 300),),  # pyright: ignore[reportPrivateUsage]
+        )
+        b_req = p._ReplyRequestFrame(  # pyright: ignore[reportPrivateUsage]
+            context=b_ctx,
+            voice_turns=v_turns,
+            barged_in=barges.take(t.client_turn_id for t in v_turns),
+        )
+        proj_words = [
+            str(m["content"])  # type: ignore[index]
+            for m in p._provider_request(b_req).context.get_messages()  # pyright: ignore[reportPrivateUsage]
+        ]
+        addressed = proj_words[proj_words.index(p._UNHEARD_CUT_OFF_NOTE) + 1]  # pyright: ignore[reportPrivateUsage]
+        expected_voice = next(t.text for t in v_turns if t.client_turn_id == interrupter)
+        assert addressed == expected_voice
+
+    rk_ctx = DialogueContext(LLMContext(messages=[{"role": "assistant", "content": "Hello."}]))
+    rk_ctx.install_words(1, "user", "Typed question")
+    rk_ctx.install_words(2, "user", "Earlier recording")
+    rk_ctx.note_before(1, {"role": "system", "content": "Question note"})
+    rk_ctx.merge(
+        [
+            DialogueRow(1, "user", "Typed question", (1, 0, 2, 1)),
+            DialogueRow(2, "user", "Earlier recording", (1, 0, 1, 2)),
+            DialogueRow(3, "assistant", "Their combined answer", (1, 1, 3, 3)),
+            DialogueRow(4, "user", "Next question", (4, 0, 4, 4)),
+        ]
+    )
+    assert [m["content"] for m in rk_ctx.get_messages()] == [  # type: ignore[index]
+        "Hello.",
+        "Earlier recording",
+        "Question note",
+        "Typed question",
+        "Their combined answer",
+        "Next question",
+    ]
+
+
+def test_r7_two_recordings_preserve_answer_ownership(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """R7 P1 ownership oracle: with V1, V2, and typed Q, V1 finishing first never answers unabsorbed Q."""
+    import asyncio
+
+    from tests.suites.integration import test_voice_turn_pipeline as vp
+    from tests.utils.voice_pipeline_scenario import finalizing_runner
+    from therapy.integrations.pipecat import pipeline as p
+    from therapy.memory.store import MemoryStore
+
+    monkeypatch.setattr(p, "SmallWebRTCTransport", vp._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
+    v1_text = "My dog is called Thor."
+    v2_text = "The second recording."
+    q_text = "What is the name of my dog?"
+
+    store = MemoryStore(data_dir)
+    sid = store.create_session()
+    first_gate = asyncio.Event()
+    second_gate = asyncio.Event()
+
+    class _TwoDecodes:
+        calls = 0
+
+        async def wait(self) -> None:
+            self.calls += 1
+            await (first_gate if self.calls == 1 else second_gate).wait()
+
+    vp._simulate_stt_on_release(  # pyright: ignore[reportPrivateUsage]
+        monkeypatch, [v1_text, v2_text], blocked_until=cast(asyncio.Event, _TwoDecodes())
+    )
+    requests = vp._answers_by_name(monkeypatch)  # pyright: ignore[reportPrivateUsage]
+
+    async def deliver_two(handler: vp._AppMessageHandler, tr: object) -> None:  # pyright: ignore[reportPrivateUsage]
+        await vp._deliver_audio_turn(handler, tr, "v1")  # pyright: ignore[reportPrivateUsage]
+        await vp._until(lambda: store.voice_intake("v1") is not None, "V1", 4)  # pyright: ignore[reportPrivateUsage]
+        await vp._deliver_audio_turn(handler, tr, "v2")  # pyright: ignore[reportPrivateUsage]
+        await vp._until(lambda: store.voice_intake("v2") is not None, "V2", 4)  # pyright: ignore[reportPrivateUsage]
+        await handler(tr, {"type": "user_text", "text": q_text}, "client")
+        try:
+            first_gate.set()
+            await vp._until(  # pyright: ignore[reportPrivateUsage]
+                lambda: (i := store.voice_intake("v1")) is not None and i.state == "completed",
+                "V1 answered",
+                6,
+            )
+            rows_after_v1 = store.session_turns_with_causal_fields(sid)
+            first_prompt = requests[0].said("user")
+            own_id = next(r["answers_turn_id"] for r in rows_after_v1 if r["role"] == "assistant")
+            own_text = next(r["text"] for r in rows_after_v1 if r["id"] == own_id)
+            assert first_prompt[-1] == own_text
+            assert first_prompt == [v1_text]
+        finally:
+            first_gate.set()
+            second_gate.set()
+        await vp._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: (i := store.voice_intake("v2")) is not None and i.state == "completed",
+            "V2 answered",
+            8,
+        )
+
+    with finalizing_runner(20) as runner:
+        vp._run_bot_with_delivery(  # pyright: ignore[reportPrivateUsage]
+            monkeypatch, deliver_two, new_session=False, resume_session_id=sid, runner=runner
+        )
+    final_rows = store.session_turns_with_causal_fields(sid)
+    q_id = next(r["id"] for r in final_rows if r["text"] == q_text)
+    assert sum(1 for r in final_rows if r["role"] == "assistant" and r["answers_turn_id"] == q_id) == 1
+
+
+def test_r6_exhausted_absorb_preserves_answer_ownership(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """R6 P1 ownership oracle: exhausted unanswered_later_text_turns reads isolate V1 from an accepted HTTP Q."""
+    import asyncio
+    import sqlite3
+
+    from tests.suites.integration import test_voice_turn_pipeline as vp
+    from tests.utils.voice_pipeline_scenario import finalizing_runner
+    from therapy.integrations.pipecat import pipeline as p
+    from therapy.memory.store import MemoryStore, RowDict
+
+    monkeypatch.setattr(p, "SmallWebRTCTransport", vp._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
+    v1_text = "My dog is called Thor."
+    q_text = "What is the name of my dog?"
+    store = MemoryStore(data_dir)
+    sid = store.create_session()
+    stt = asyncio.Event()
+    orig_unanswered = MemoryStore.unanswered_later_text_turns
+    fault_hits: list[int] = []
+
+    def busy_three(self: MemoryStore, session_id: str, after_pseq: int) -> list[RowDict]:
+        if session_id == sid and len(fault_hits) < 3:
+            fault_hits.append(after_pseq)
+            raise sqlite3.OperationalError("database is locked")
+        return orig_unanswered(self, session_id, after_pseq)
+
+    monkeypatch.setattr(MemoryStore, "unanswered_later_text_turns", busy_three)
+    vp._simulate_stt_on_release(monkeypatch, [v1_text], blocked_until=stt)  # pyright: ignore[reportPrivateUsage]
+    requests = vp._answers_by_name(monkeypatch)  # pyright: ignore[reportPrivateUsage]
+
+    async def deliver_fault(handler: vp._AppMessageHandler, tr: object) -> None:  # pyright: ignore[reportPrivateUsage]
+        await vp._deliver_audio_turn(handler, tr, "v-fault")  # pyright: ignore[reportPrivateUsage]
+        await vp._until(lambda: store.voice_intake("v-fault") is not None, "V-fault", 4)  # pyright: ignore[reportPrivateUsage]
+        store.add_turn(sid, "user", "text", "en", q_text, client_turn_id="http-q-fault")
+        stt.set()
+        await vp._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: (i := store.voice_intake("v-fault")) is not None and i.state == "completed",
+            "V-fault answered",
+            6,
+        )
+
+    with finalizing_runner(15) as runner:
+        vp._run_bot_with_delivery(  # pyright: ignore[reportPrivateUsage]
+            monkeypatch, deliver_fault, new_session=False, resume_session_id=sid, runner=runner
+        )
+    rows = store.session_turns_with_causal_fields(sid)
+    assert len(fault_hits) == 3
+    own_id = next(r["answers_turn_id"] for r in rows if r["role"] == "assistant")
+    own_text = next(r["text"] for r in rows if r["id"] == own_id)
+    assert requests[-1].said("user")[-1] == own_text
+    assert requests[-1].said("user") == [v1_text]

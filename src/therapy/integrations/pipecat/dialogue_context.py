@@ -163,11 +163,17 @@ class DialogueContext(LLMContext):
                 seen_dialogue = True
                 blocks.append((row_id, [*pending_notes, item]))
                 pending_notes = []
-            elif _is_dialogue(item):
-                # Untracked dialogue row: keep relative position untouched.
-                return
             elif not seen_dialogue:
+                # Preserve leading system instructions AND any untracked
+                # opening dialogue ahead of the first tracked row while still
+                # allowing tracked rows behind them to reorder cleanly.
                 leading_prefix.append(item)
+            elif _is_dialogue(item):
+                # Untracked dialogue between tracked rows stays attached behind
+                # its preceding tracked block rather than aborting reordering.
+                blocks[-1][1].extend(pending_notes)
+                blocks[-1][1].append(item)
+                pending_notes = []
             else:
                 pending_notes.append(item)
         if len(blocks) < 2:
