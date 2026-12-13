@@ -245,7 +245,12 @@ async def _dispatch(
     ollama_options: dict[str, JsonValue] = {}
     if provider == "ollama":
         ollama_options["reasoning_effort"] = "none"
-        if operation is InteractionOperation.SUMMARY:
+        if operation in {
+            InteractionOperation.SUMMARY,
+            InteractionOperation.JUDGE,
+            InteractionOperation.RECAP,
+            InteractionOperation.TITLE,
+        }:
             ollama_options["max_tokens"] = max_tokens
 
     from therapy.dialogue.dispatch import (

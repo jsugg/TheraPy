@@ -217,8 +217,12 @@ async def finish_what_the_last_run_left(
     waiting = await run_in_thread(
         WorkloadClass.BACKGROUND, store.sessions_awaiting_finalization
     )
+    retriable = await run_in_thread(
+        WorkloadClass.BACKGROUND, store.sessions_needing_artifact_retry
+    )
+    pending_sessions = list(dict.fromkeys([*waiting, *retriable]))
     finished: list[str] = []
-    for session_id in waiting:
+    for session_id in pending_sessions:
         if (
             is_hosted(session_id)
             or is_scheduled(session_id)

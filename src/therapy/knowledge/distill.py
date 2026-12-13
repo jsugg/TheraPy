@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import random
+import re
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -454,6 +455,8 @@ def _verify_candidate(
     candidate: Mapping[str, object],
     user_turns: Sequence[Mapping[str, object]],
     session_id: str,
+    *,
+    require_node_quotes: bool = False,
 ) -> ValidatedCandidate:
     quotes: list[GraphQuote] = []
     for quote_text in cast(list[str], candidate.get("raw_quotes", [])):
@@ -476,6 +479,11 @@ def _verify_candidate(
             quote["observed_at"] = cast(str, match["ts"])
         quotes.append(quote)
     if candidate["kind"] == "node":
+        if require_node_quotes and not quotes:
+            raise CandidateValidationError(
+                "node candidate requires at least one verbatim user quote",
+                "quote_not_verbatim",
+            )
         aliases = cast(list[dict[str, str]], candidate.get("aliases", []))
         aliases.extend(
             {"text": quote["text"], "language": quote["language"]} for quote in quotes
@@ -558,7 +566,10 @@ def select_candidates(
         try:
             valid.append(
                 _verify_candidate(
-                    _validate_candidate(index, candidate), user_turns, session_id
+                    _validate_candidate(index, candidate),
+                    user_turns,
+                    session_id,
+                    require_node_quotes=True,
                 )
             )
         except CandidateValidationError as error:
@@ -594,6 +605,21 @@ def select_candidates(
     return CandidateSelection(kept=kept, dropped=dropped, first_error=first_error)
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_LEADING_WORD_RE = re.compile(r"^\s*[\"'`(\[]*([a-zA-Z]+)")
+
+
+def _parse_judge_verdict(raw: str) -> bool:
+    """Fail-closed verdict parser tolerating punctuation/trailing rationale on YES."""
+    cleaned = _THINK_BLOCK_RE.sub("", raw).strip()
+    if not cleaned:
+        return False
+    match = _LEADING_WORD_RE.match(cleaned)
+    if match is None:
+        return False
+    return match.group(1).casefold() == "yes"
+
+
 async def extract_candidates(
     transcript: str, observations: list[str]
 ) -> list[RawCandidate]:
@@ -602,9 +628,16 @@ async def extract_candidates(
         types=", ".join(NODE_TYPES), edge_types=", ".join(EDGE_TYPES)
     )
     body = transcript
-    if observations:
+    folded_transcript = " ".join(transcript.casefold().split())
+    unique_observations = [
+        item
+        for item in observations
+        if item.strip()
+        and " ".join(item.casefold().split()) not in folded_transcript
+    ]
+    if unique_observations:
         body += "\n\nSession observations:\n" + "\n".join(
-            f"- {item}" for item in observations
+            f"- {item}" for item in unique_observations
         )
     raw = await complete(
         system, body, max_tokens=1_500, operation=InteractionOperation.DISTILL
@@ -616,6 +649,18 @@ async def judge_candidate(
     claim_kind: Literal["node", "edge"], claim: Mapping[str, object]
 ) -> bool:
     """Default longitudinal judgment step after mechanical eligibility."""
+    raw_quotes = claim.get("quotes")
+    quote_texts: list[str] = []
+    if isinstance(raw_quotes, list):
+        for item in cast(list[object], raw_quotes):
+            if isinstance(item, dict):
+                text = cast(dict[object, object], item).get("text")
+                if isinstance(text, str) and text.strip():
+                    quote_texts.append(text.strip()[:300])
+            elif isinstance(item, str) and item.strip():
+                quote_texts.append(item.strip()[:300])
+            if len(quote_texts) >= 3:
+                break
     body = json.dumps(
         {
             "kind": claim_kind,
@@ -623,22 +668,17 @@ async def judge_candidate(
             "occurrences": claim["n_auditable_occurrences"],
             "sessions": claim["n_auditable_sessions"],
             "source": claim["source"],
+            "quotes": quote_texts,
         },
         ensure_ascii=False,
     )
-    answer = (
-        (
-            await complete(
-                JUDGMENT_PROMPT,
-                body,
-                max_tokens=8,
-                operation=InteractionOperation.JUDGE,
-            )
-        )
-        .strip()
-        .casefold()
+    answer = await complete(
+        JUDGMENT_PROMPT,
+        body,
+        max_tokens=8,
+        operation=InteractionOperation.JUDGE,
     )
-    return answer == "yes"
+    return _parse_judge_verdict(answer)
 
 
 async def _extract_with_retry(
@@ -773,10 +813,17 @@ async def distill_session(
             promoted_edges = [
                 _required_int(item, "edge_id") for item in result.get("edge_ids", [])
             ]
+            proposed_nodes, proposed_edges = await graduate(
+                model,
+                judger=judger,
+                lease=None if lease_g is None else SessionLease(session_id, lease_g),
+            )
             idempotent_result = DistillResult(
                 run_id=run_id,
                 promoted_nodes=promoted_nodes,
                 promoted_edges=promoted_edges,
+                proposed_nodes=proposed_nodes,
+                proposed_edges=proposed_edges,
                 processed_observations=[
                     _required_int(row["id"], "observation_id")
                     for row in model.pending_observations(

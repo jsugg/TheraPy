@@ -697,6 +697,7 @@ def test_distillation_candidate_dispositions_are_bounded_and_content_free(
                 "kind": "node",
                 "type": "pattern",
                 "statement": "Checks private mail early.",
+                "quotes": ["pulo o almoço"],
             }
         ]
 
@@ -825,3 +826,224 @@ def test_distillation_retryable_attempt_and_unexpected_error_outcomes(
     encoded = json.dumps(metric_calls).casefold()
     assert "private completion" not in encoded
     assert "hard-error-session" not in encoded
+
+
+def test_inferred_node_requires_at_least_one_verbatim_user_quote(tmp_path: Path) -> None:
+    model = UserModel(tmp_path)
+    turns = [
+        {"id": 1, "role": "user", "language": "pt", "text": "Sempre pulo o almoço."},
+        {
+            "id": 2,
+            "role": "assistant",
+            "language": "pt",
+            "text": "Parece que você se sente abandonado no trabalho.",
+        },
+    ]
+
+    async def extractor(
+        _transcript: str, _observations: list[str]
+    ) -> list[distill.RawCandidate]:
+        return [
+            {
+                "kind": "node",
+                "type": "pattern",
+                "statement": "Feels abandoned at work.",
+                "quotes": [],
+            },
+            {
+                "kind": "node",
+                "type": "pattern",
+                "statement": "Assistant speculation laundered as quote.",
+                "quotes": ["se sente abandonado no trabalho"],
+            },
+            {
+                "kind": "node",
+                "type": "pattern",
+                "statement": "Skips lunch.",
+                "quotes": ["pulo o almoço"],
+            },
+        ]
+
+    result = _run(
+        distill.distill_session(
+            model, turns, "s-no-launder", extractor=extractor, extractor_version="quote-v1"
+        )
+    )
+    assert len(result.promoted_nodes) == 1
+    assert [node["statement"] for node in model.nodes()] == ["Skips lunch."]
+
+
+def test_judge_candidate_parses_local_variants_safely_and_passes_quotes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_bodies: list[str] = []
+    responses: list[str] = [
+        "YES",
+        "Yes.",
+        "Yes, recurring across three sessions.",
+        "<think>clearly recurring</think>\nYes.",
+        "NO",
+        "No, one-off.",
+        "Not yes",
+        "Maybe yes",
+        "",
+    ]
+
+    async def fake_complete(
+        _system: str, body: str, **_kwargs: object
+    ) -> str:
+        captured_bodies.append(body)
+        return responses.pop(0)
+
+    monkeypatch.setattr(distill, "complete", fake_complete)
+    claim: dict[str, object] = {
+        "statement": "Skips lunch when busy.",
+        "n_auditable_occurrences": 3,
+        "n_auditable_sessions": 2,
+        "source": "conversation",
+        "quotes": [{"text": "pulo o almoço"}, {"text": "skipped lunch again"}],
+    }
+    verdicts = [_run(distill.judge_candidate("node", claim)) for _ in range(9)]
+    assert verdicts == [True, True, True, True, False, False, False, False, False]
+    first_payload = json.loads(captured_bodies[0])
+    assert first_payload["quotes"] == ["pulo o almoço", "skipped lunch again"]
+
+
+def test_extract_candidates_omits_observations_already_present_in_transcript(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[str] = []
+
+    async def fake_complete(_system: str, body: str, **_kwargs: object) -> str:
+        captured.append(body)
+        return "[]"
+
+    monkeypatch.setattr(distill, "complete", fake_complete)
+    transcript = "user: Sempre pulo o almoço quando o trabalho fica corrido."
+    _run(
+        distill.extract_candidates(
+            transcript,
+            [
+                "Sempre pulo o almoço quando o trabalho fica corrido.",
+                "Extra standalone note not in transcript.",
+            ],
+        )
+    )
+    assert len(captured) == 1
+    assert captured[0].count("Sempre pulo o almoço quando o trabalho fica corrido.") == 1
+    assert "Extra standalone note not in transcript." in captured[0]
+
+
+def test_idempotent_distillation_retry_completes_interrupted_graduation(
+    tmp_path: Path,
+) -> None:
+    model = UserModel(tmp_path)
+    for session_id in ("s1", "s1"):
+        model.upsert_node("pattern", "Skips lunch when busy.", session_id=session_id)
+
+    async def extractor(
+        _transcript: str, _observations: list[str]
+    ) -> list[distill.RawCandidate]:
+        return [
+            {
+                "kind": "node",
+                "type": "pattern",
+                "statement": "Skips lunch when busy.",
+                "quotes": ["pulo o almoço"],
+            }
+        ]
+
+    async def crash_judge(_kind: str, _claim: Mapping[str, object]) -> bool:
+        raise RuntimeError("judge interrupted after apply_distillation")
+
+    with pytest.raises(RuntimeError, match="judge interrupted"):
+        _run(
+            distill.distill_session(
+                model,
+                _turns("s2"),
+                "s2",
+                extractor=extractor,
+                judger=crash_judge,
+                extractor_version="grad-split-v1",
+            )
+        )
+    node_after_crash = model.nodes()[0]
+    assert node_after_crash["status"] == "observation"
+    assert node_after_crash["n_auditable_occurrences"] == 3
+
+    # Retry on the already-succeeded extraction run must NOT double-count evidence,
+    # and MUST still run graduation so the eligible claim becomes proposed.
+    retry_result = _run(
+        distill.distill_session(
+            model,
+            _turns("s2"),
+            "s2",
+            extractor=extractor,
+            judger=_accept,
+            extractor_version="grad-split-v1",
+        )
+    )
+    node_after_retry = model.nodes()[0]
+    assert node_after_retry["n_auditable_occurrences"] == 3
+    assert node_after_retry["status"] == "proposed"
+    assert retry_result.proposed_nodes == [node_after_retry["id"]]
+
+
+def test_catch_up_retries_failed_distillation_and_missing_summary_after_end_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from therapy.knowledge import insight as insight_mod
+    from therapy.memory import MemoryStore, finalizer, summarizer
+
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    session_id = store.create_session()
+    store.add_turn(session_id, "user", "text", "pt", "Sempre pulo o almoço.")
+    store.add_turn(session_id, "assistant", "text", "pt", "Entendi.")
+    model.add_observation("Sempre pulo o almoço.", session_id=session_id, language="pt")
+
+    # Simulate a previous finalization pass where summary and distillation both failed,
+    # leaving the session closed with summary=None and distillation_runs.state='failed'.
+    run_id = model.start_distillation_run(session_id, distill.EXTRACTOR_VERSION)
+    model.fail_distillation_run(run_id, RuntimeError("transient provider outage"))
+    assert store.end_session(session_id, None)
+
+    async def fake_complete(
+        _system: str, _user: str, *, operation: object = None, **_kwargs: object
+    ) -> str:
+        from therapy.observability.model import InteractionOperation
+
+        if operation is InteractionOperation.DISTILL:
+            return json.dumps(
+                [
+                    {
+                        "kind": "node",
+                        "type": "pattern",
+                        "statement": "Skips lunch.",
+                        "quotes": ["pulo o almoço"],
+                    }
+                ]
+            )
+        if operation is InteractionOperation.SUMMARY:
+            return "The user mentioned skipping lunch."
+        if operation is InteractionOperation.RECAP:
+            return "Você comentou sobre pular o almoço."
+        if operation is InteractionOperation.TITLE:
+            return "Almoço corrido"
+        return "YES"
+
+    monkeypatch.setattr(summarizer, "complete", fake_complete)
+    monkeypatch.setattr(distill, "complete", fake_complete)
+    monkeypatch.setattr(insight_mod, "complete", fake_complete)
+
+    caught_up = _run(
+        finalizer.finish_what_the_last_run_left(store, user_model=model, test_mode=False)
+    )
+    assert session_id in caught_up
+    saved = store.session(session_id)
+    assert saved is not None
+    assert saved["summary"] == "The user mentioned skipping lunch."
+    assert [node["statement"] for node in model.nodes()] == ["Skips lunch."]
+    run_after = model.distillation_run(run_id)
+    assert run_after is not None
+    assert run_after["state"] == "succeeded"

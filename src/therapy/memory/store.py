@@ -3746,12 +3746,61 @@ class MemoryStore:
                 cursor = connection.execute(
                     """
                     UPDATE sessions
-                    SET ended_at = ?, summary = ?
+                    SET ended_at = COALESCE(ended_at, ?),
+                        summary = COALESCE(?, summary)
                     WHERE id = ? AND (? IS NULL OR lease_g = ?)
                     """,
                     (_utc_now(), summary, session_id, lease_g, lease_g),
                 )
         return cursor.rowcount > 0
+
+    def sessions_needing_artifact_retry(self, *, max_attempts: int = 3) -> list[str]:
+        """Ended sessions whose distillation failed or summary is missing."""
+        with self._connect() as connection:
+            has_runs = (
+                connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'distillation_runs'"
+                ).fetchone()
+                is not None
+            )
+            if has_runs:
+                rows = connection.execute(
+                    """
+                    SELECT s.id
+                    FROM sessions s
+                    WHERE s.ended_at IS NOT NULL
+                      AND EXISTS (
+                        SELECT 1 FROM turns t
+                        WHERE t.session_id = s.id AND t.role = 'user'
+                      )
+                      AND (
+                        s.summary IS NULL
+                        OR EXISTS (
+                            SELECT 1 FROM distillation_runs dr
+                            WHERE dr.session_id = s.id
+                              AND dr.state = 'failed'
+                              AND dr.attempt_count < ?
+                        )
+                      )
+                    ORDER BY s.started_at ASC, s.id ASC
+                    """,
+                    (max_attempts,),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT s.id
+                    FROM sessions s
+                    WHERE s.ended_at IS NOT NULL
+                      AND s.summary IS NULL
+                      AND EXISTS (
+                        SELECT 1 FROM turns t
+                        WHERE t.session_id = s.id AND t.role = 'user'
+                      )
+                    ORDER BY s.started_at ASC, s.id ASC
+                    """
+                ).fetchall()
+        return [str(row["id"]) for row in rows]
 
     def sessions_awaiting_finalization(self) -> list[str]:
         """Sessions a previous run left unfinished, oldest first.
