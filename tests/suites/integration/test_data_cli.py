@@ -1209,3 +1209,92 @@ def test_restore_re_enforces_active_never_store_boundaries(tmp_path: Path) -> No
     assert saved is not None
     assert saved["summary"] is None
     assert saved["recap"] is None
+
+
+def test_restore_handles_legacy_one_char_rule_staging_race_raw_bytes_tombstones_and_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source_dir = tmp_path / "source"
+    target_dir = tmp_path / "target"
+    source = DataSovereignty(source_dir)
+    source_model = UserModel(source_dir)
+    marker = "UNIQUE_SALARY_CANARY_987654"
+    source_model.add_user_statement("pattern", f"Discussed salary {marker}.")
+    source_model.add_user_statement("person", "Alex is helpful.")
+    research = ResearchKB(source_dir, embedder=ExportEmbedder())
+    research.ingest("Salary guide", "Ref 2025", f"Negotiating salary {marker} safely.")
+    snapshot = source.export_snapshot()
+
+    # Target has an active legacy 1-char rule ("a") AND a post-snapshot deletion tombstone
+    # plus a concurrent rule ("salary") added mid-staging!
+    target = DataSovereignty(target_dir)
+    target_model = UserModel(target_dir)
+    # Match target's tombstone key to snapshot's so tombstone preservation is exercised.
+    target.restore_snapshot(snapshot)
+    target_model = UserModel(target_dir)
+    purged_id = target_model.add_user_statement("pattern", "Later deleted note.")
+    assert purged_id is not None
+    assert target_model.delete_node(purged_id)
+    with sqlite3.connect(target.db_path) as conn, conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO boundaries (kind, value, created_at) "
+            "VALUES ('never_store', 'a', '2026-01-01T00:00:00+00:00')"
+        )
+    target_model.invalidate_connections()
+
+    orig_stage = target._stage_restore_files  # pyright: ignore[reportPrivateUsage]
+
+    def add_rule_during_staging(*args: object, **kwargs: object) -> None:
+        orig_stage(*args, **kwargs)  # type: ignore[arg-type]
+        UserModel(target_dir).add_boundary("never_store", "salary")
+
+    monkeypatch.setattr(target, "_stage_restore_files", add_rule_during_staging)
+    result = target.restore_snapshot(snapshot)
+    assert int(result.get("rows_filtered", 0)) >= 1
+    assert int(result.get("files_filtered", 0)) == 1
+    # Verify legacy rule AND concurrently staged rule both survived.
+    final_model = UserModel(target_dir)
+    assert {"a", "salary"} <= set(final_model.never_store_topics())
+    assert [n["statement"] for n in final_model.nodes()] == ["Alex is helpful."]
+    assert ResearchKB(target_dir, embedder=ExportEmbedder()).documents() == []
+    # Pre-restore tombstone survived under the matching key: re-inserting the deleted claim is refused.
+    assert final_model.upsert_node("pattern", "Later deleted note.", session_id="s-after") is None
+    # Raw bytes in therapy-v2.db must NEVER have received the filtered canary!
+    target.store.checkpoint()
+    raw_db = target.db_path.read_bytes()
+    assert marker.encode("utf-8") not in raw_db
+
+
+def test_chosen_file_recovery_preserves_source_never_store_rules(tmp_path: Path) -> None:
+    from tests.suites.unit.test_data_operation_root_publication import (
+        chosen,
+        database_path,
+        elected,
+        ops,
+        unsuspend,
+    )
+
+    root = tmp_path / "active"
+    archive = tmp_path / "before-rule.json"
+    sovereignty = DataSovereignty(root)
+    sovereignty.model.add_user_statement("person", "Private salary history")
+    sovereignty.model.add_user_statement("person", "Alex is a friend.")
+    archive.write_bytes(sovereignty.export_json())
+
+    # Owner adds never_store: "salary" AFTER exporting the chosen archive.
+    sovereignty.model.add_boundary("never_store", "salary")
+    sovereignty.store.invalidate_connections()
+    sovereignty.model.invalidate_connections()
+
+    state = unsuspend(root)
+    operations = ops.DataOperations(root)
+    with elected(root) as owner:
+        operations.recover_owner(chosen(root, owner, archive, state), owner)
+
+    with sqlite3.connect(database_path(root)) as db:
+        assert db.execute("SELECT value FROM boundaries WHERE kind = 'never_store'").fetchall() == [
+            ("salary",)
+        ]
+        assert db.execute("SELECT statement FROM nodes ORDER BY id").fetchall() == [
+            ("Alex is a friend.",)
+        ]

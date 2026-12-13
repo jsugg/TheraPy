@@ -2399,6 +2399,49 @@ class DataOperations:
             self._verify_owner_integrity(reader)
             return state, generation
 
+    def _read_source_privacy_state(
+        self,
+    ) -> tuple[tuple[str, ...], tuple[dict[str, object], ...], bytes | None]:
+        """Read verified source account `never_store` rules and tombstones before staging."""
+        from therapy.database import owner_key_directory
+        from therapy.knowledge.schema import TOMBSTONE_KEY_FILE
+
+        source_db = self.root / "therapy-v2.db"
+        if not source_db.is_file():
+            return (), (), None
+        key_path = owner_key_directory(self.root) / TOMBSTONE_KEY_FILE
+        source_key = key_path.read_bytes() if key_path.is_file() else None
+        with closing(sqlite3.connect(source_db, timeout=30.0)) as reader:
+            reader.row_factory = sqlite3.Row
+            tables = {
+                str(row[0])
+                for row in reader.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            never_store = (
+                tuple(
+                    str(row["value"])
+                    for row in reader.execute(
+                        "SELECT value FROM boundaries WHERE kind = 'never_store' ORDER BY id"
+                    )
+                )
+                if "boundaries" in tables
+                else ()
+            )
+            tombstones = (
+                tuple(
+                    dict(row)
+                    for row in reader.execute(
+                        "SELECT digest, claim_kind, created_at FROM tombstones "
+                        "ORDER BY created_at, digest"
+                    )
+                )
+                if "tombstones" in tables
+                else ()
+            )
+        return never_store, tombstones, source_key
+
     def _publish_chosen(self, request: RestoreChosenFile, ownership: DataDirOwnership, lease: _RecoveryLease,
                         identity: str) -> publication.RootPair:
         from therapy.data import DataSovereignty
@@ -2420,7 +2463,15 @@ class DataOperations:
                     snapshot = json.loads(data)
                     if not _is_object(snapshot):
                         raise ValueError("The archive must contain an object")
-                    DataSovereignty(stage).restore_snapshot(snapshot)
+                    source_never_store, source_tombstones, source_key = (
+                        self._read_source_privacy_state()
+                    )
+                    DataSovereignty(stage).restore_snapshot(
+                        snapshot,
+                        extra_never_store=source_never_store,
+                        extra_tombstones=source_tombstones,
+                        source_tombstone_key=source_key,
+                    )
                 except (ValueError, RecursionError) as exc:
                     raise StateConflict("The chosen file is not a valid owner archive") from exc
 

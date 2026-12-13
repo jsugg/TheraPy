@@ -10,7 +10,7 @@ import shutil
 import sqlite3
 import time
 import wave
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import partial
@@ -33,8 +33,16 @@ from therapy.dialogue.styles import (
 )
 from therapy.extensions import LifecycleOperation
 from therapy.knowledge.research import ResearchKB
-from therapy.knowledge.schema import SCHEMA_VERSION, migrate_database
-from therapy.knowledge.user_model import UserModel
+from therapy.knowledge.schema import (
+    SCHEMA_VERSION,
+    TOMBSTONE_KEY_FILE,
+    canonical_node_type,
+    edge_base_tombstone_signature,
+    migrate_database,
+    normalize_statement,
+    tombstone_digest,
+)
+from therapy.knowledge.user_model import UserModel, boundary_matches
 from therapy.lifecycle import (
     account_for_root,
     begin_operation,
@@ -802,7 +810,13 @@ class DataSovereignty:
             return tables, files, references, _archived_preferences(snapshot.get("preferences"))
 
     def prepare_restore(
-        self, snapshot: Mapping[str, object], *, target_restore_token: str | None = None
+        self,
+        snapshot: Mapping[str, object],
+        *,
+        target_restore_token: str | None = None,
+        extra_never_store: Sequence[str] = (),
+        extra_tombstones: Sequence[Mapping[str, object]] = (),
+        source_tombstone_key: bytes | None = None,
     ) -> Callable[[], dict[str, int | str]]:
         """Validate an archive and return the operation that applies it."""
         tables, files, references, preferences = self._validate_snapshot(snapshot)
@@ -814,13 +828,315 @@ class DataSovereignty:
             legacy=snapshot["version"] == 1,
             preferences=preferences,
             target_restore_token=target_restore_token,
+            extra_never_store=tuple(extra_never_store),
+            extra_tombstones=tuple(dict(row) for row in extra_tombstones),
+            source_tombstone_key=source_tombstone_key,
         )
 
     def restore_snapshot(
-        self, snapshot: Mapping[str, object], *, target_restore_token: str | None = None
+        self,
+        snapshot: Mapping[str, object],
+        *,
+        target_restore_token: str | None = None,
+        extra_never_store: Sequence[str] = (),
+        extra_tombstones: Sequence[Mapping[str, object]] = (),
+        source_tombstone_key: bytes | None = None,
     ) -> dict[str, int | str]:
         """Validate the snapshot, then stage and activate its data."""
-        return self.prepare_restore(snapshot, target_restore_token=target_restore_token)()
+        return self.prepare_restore(
+            snapshot,
+            target_restore_token=target_restore_token,
+            extra_never_store=extra_never_store,
+            extra_tombstones=extra_tombstones,
+            source_tombstone_key=source_tombstone_key,
+        )()
+
+    @staticmethod
+    def _read_live_privacy_state(
+        connection: sqlite3.Connection,
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        """Read live `never_store` rules and tombstones inside the restore transaction."""
+        never_store_rows: list[dict[str, object]] = []
+        tombstone_rows: list[dict[str, object]] = []
+        if _table_exists(connection, "boundaries"):
+            never_store_rows = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT kind, value, created_at FROM boundaries "
+                    "WHERE kind = 'never_store' ORDER BY id"
+                )
+            ]
+        if _table_exists(connection, "tombstones"):
+            tombstone_rows = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT digest, claim_kind, created_at FROM tombstones "
+                    "ORDER BY created_at, digest"
+                )
+            ]
+        return never_store_rows, tombstone_rows
+
+    def _effective_tombstone_key(
+        self, files: Mapping[str, bytes]
+    ) -> tuple[bytes | None, bytes | None]:
+        """Return (live_key_bytes, restored_key_bytes) for tombstone key compatibility."""
+        key_path = owner_key_directory(self.data_dir) / TOMBSTONE_KEY_FILE
+        live_key = key_path.read_bytes() if key_path.is_file() else None
+        restored_key = files.get(TOMBSTONE_KEY_FILE) or live_key
+        return live_key, restored_key
+
+    @staticmethod
+    def _filter_tables_for_never_store(
+        tables: Mapping[str, list[dict[str, object]]],
+        *,
+        live_never_store_rows: Sequence[Mapping[str, object]],
+        extra_never_store: Sequence[str],
+        preserved_tombstones: Sequence[Mapping[str, object]],
+        effective_key: bytes | None,
+    ) -> tuple[dict[str, list[dict[str, object]]], set[str], int]:
+        """Filter derived snapshot rows matching active `never_store` rules before insert."""
+        filtered: dict[str, list[dict[str, object]]] = {
+            name: [dict(row) for row in rows] for name, rows in tables.items()
+        }
+        now = _utc_now()
+        boundary_rows = filtered["boundaries"]
+        existing_pairs = {
+            (str(row.get("kind", "")), str(row.get("value", "")))
+            for row in boundary_rows
+        }
+        next_boundary_id = max(
+            (int(cast(int, row["id"])) for row in boundary_rows if isinstance(row.get("id"), int)),
+            default=0,
+        ) + 1
+        for src_row in live_never_store_rows:
+            val = str(src_row.get("value", "")).strip()
+            if val and ("never_store", val) not in existing_pairs:
+                boundary_rows.append(
+                    {
+                        "id": next_boundary_id,
+                        "kind": "never_store",
+                        "value": val,
+                        "created_at": str(src_row.get("created_at") or now),
+                    }
+                )
+                existing_pairs.add(("never_store", val))
+                next_boundary_id += 1
+        for raw_val in extra_never_store:
+            val = raw_val.strip()
+            if val and ("never_store", val) not in existing_pairs:
+                boundary_rows.append(
+                    {
+                        "id": next_boundary_id,
+                        "kind": "never_store",
+                        "value": val,
+                        "created_at": now,
+                    }
+                )
+                existing_pairs.add(("never_store", val))
+                next_boundary_id += 1
+
+        # Preserve deletion tombstones keyed by the same tombstone key.
+        tombstone_rows = filtered["tombstones"]
+        existing_tombstones = {
+            (str(row.get("claim_kind", "")), str(row.get("digest", "")))
+            for row in tombstone_rows
+        }
+        for tomb in preserved_tombstones:
+            kind = str(tomb.get("claim_kind", ""))
+            digest = str(tomb.get("digest", ""))
+            if kind and digest and (kind, digest) not in existing_tombstones:
+                tombstone_rows.append(
+                    {
+                        "digest": digest,
+                        "claim_kind": kind,
+                        "created_at": str(tomb.get("created_at") or now),
+                    }
+                )
+                existing_tombstones.add((kind, digest))
+
+        active_patterns = [
+            str(row.get("value", "")).strip()
+            for row in boundary_rows
+            if row.get("kind") == "never_store" and str(row.get("value", "")).strip()
+        ]
+        if not active_patterns:
+            return filtered, set(), 0
+
+        def matches_any(text: object) -> bool:
+            if not isinstance(text, str) or not text:
+                return False
+            return any(boundary_matches(pattern, text) for pattern in active_patterns)
+
+        rows_filtered = 0
+        nodes_by_id: dict[int, dict[str, object]] = {
+            int(cast(int, row["id"])): row
+            for row in filtered["nodes"]
+            if isinstance(row.get("id"), int)
+        }
+        matched_node_ids: set[int] = {
+            nid for nid, row in nodes_by_id.items() if matches_any(row.get("statement"))
+        }
+        for row in filtered["node_aliases"]:
+            if isinstance(row.get("node_id"), int) and matches_any(row.get("alias")):
+                matched_node_ids.add(int(cast(int, row["node_id"])))
+        edges_by_id: dict[int, dict[str, object]] = {
+            int(cast(int, row["id"])): row
+            for row in filtered["edges"]
+            if isinstance(row.get("id"), int)
+        }
+        matched_edge_ids: set[int] = {
+            eid for eid, row in edges_by_id.items() if matches_any(row.get("statement"))
+        }
+        for row in filtered["claim_evidence"]:
+            if not matches_any(row.get("quote_text")):
+                continue
+            cid = row.get("claim_id")
+            if isinstance(cid, int):
+                if row.get("claim_kind") == "node":
+                    matched_node_ids.add(cid)
+                elif row.get("claim_kind") == "edge":
+                    matched_edge_ids.add(cid)
+        for eid, row in edges_by_id.items():
+            if row.get("src") in matched_node_ids or row.get("dst") in matched_node_ids:
+                matched_edge_ids.add(eid)
+
+        if effective_key is not None:
+            for nid in sorted(matched_node_ids):
+                node = nodes_by_id.get(nid)
+                if node is None:
+                    continue
+                sig = f"node:{canonical_node_type(str(node.get('type', '')))}:{normalize_statement(str(node.get('statement', '')))}"
+                digest = tombstone_digest(effective_key, sig)
+                if ("node", digest) not in existing_tombstones:
+                    tombstone_rows.append(
+                        {
+                            "digest": digest,
+                            "claim_kind": "node",
+                            "created_at": now,
+                        }
+                    )
+                    existing_tombstones.add(("node", digest))
+            for eid in sorted(matched_edge_ids):
+                edge = edges_by_id.get(eid)
+                if edge is None:
+                    continue
+                src_node = (
+                    nodes_by_id.get(int(cast(int, edge["src"])))
+                    if isinstance(edge.get("src"), int)
+                    else None
+                )
+                dst_node = (
+                    nodes_by_id.get(int(cast(int, edge["dst"])))
+                    if isinstance(edge.get("dst"), int)
+                    else None
+                )
+                if src_node is None or dst_node is None:
+                    continue
+                base_sig = edge_base_tombstone_signature(
+                    str(edge.get("type", "")),
+                    str(src_node.get("type", "")),
+                    str(src_node.get("statement", "")),
+                    str(dst_node.get("type", "")),
+                    str(dst_node.get("statement", "")),
+                )
+                stmt_sig = f"{base_sig}:{normalize_statement(str(edge.get('statement', '')))}"
+                for sig in (stmt_sig, base_sig):
+                    digest = tombstone_digest(effective_key, sig)
+                    if ("edge", digest) not in existing_tombstones:
+                        tombstone_rows.append(
+                            {
+                                "digest": digest,
+                                "claim_kind": "edge",
+                                "created_at": now,
+                            }
+                        )
+                        existing_tombstones.add(("edge", digest))
+
+        # Filter graph & dependent tables.
+        def drop_where(table_name: str, predicate: Callable[[dict[str, object]], bool]) -> None:
+            nonlocal rows_filtered
+            before = filtered[table_name]
+            kept = [row for row in before if not predicate(row)]
+            rows_filtered += len(before) - len(kept)
+            filtered[table_name] = kept
+
+        if matched_node_ids:
+            drop_where("nodes", lambda r: r.get("id") in matched_node_ids)
+            drop_where("node_aliases", lambda r: r.get("node_id") in matched_node_ids)
+        if matched_edge_ids:
+            drop_where("edges", lambda r: r.get("id") in matched_edge_ids)
+        if matched_node_ids or matched_edge_ids:
+            def matched_claim(r: dict[str, object]) -> bool:
+                return (
+                    (r.get("claim_kind") == "node" and r.get("claim_id") in matched_node_ids)
+                    or (r.get("claim_kind") == "edge" and r.get("claim_id") in matched_edge_ids)
+                )
+
+            drop_where("claim_evidence", matched_claim)
+            drop_where("lifecycle_events", matched_claim)
+            drop_where("pending_insights", matched_claim)
+            dropped_insight_ids = {
+                str(row.get("id"))
+                for row in tables["pending_insights"]
+                if matched_claim(row)
+            }
+            if dropped_insight_ids:
+                drop_where(
+                    "insight_history",
+                    lambda r: str(r.get("insight_id")) in dropped_insight_ids,
+                )
+            matched_node_strs = {str(nid) for nid in matched_node_ids}
+            drop_where(
+                "semantic_embeddings",
+                lambda r: r.get("entity_kind") == "node"
+                and str(r.get("entity_id")) in matched_node_strs,
+            )
+
+        drop_where("observation_inbox", lambda r: matches_any(r.get("text")))
+
+        # Filter sessions fields independently (summary, title, recap).
+        cleared_summary_sids: set[str] = set()
+        for row in filtered["sessions"]:
+            if matches_any(row.get("summary")):
+                row["summary"] = None
+                cleared_summary_sids.add(str(row.get("id")))
+            if matches_any(row.get("title")):
+                row["title"] = None
+            if "recap" in row and matches_any(row.get("recap")):
+                row["recap"] = None
+        if cleared_summary_sids:
+            drop_where(
+                "semantic_embeddings",
+                lambda r: r.get("entity_kind") == "episode"
+                and str(r.get("entity_id")) in cleared_summary_sids,
+            )
+
+        # Filter research documents, blocks, index, and collect their staged artifact paths.
+        matched_doc_ids: set[int] = set()
+        doc_text_cols = (
+            "source_title",
+            "source_ref",
+            "filename",
+            "extracted_markdown",
+        )
+        for row in filtered["research_documents"]:
+            if isinstance(row.get("id"), int) and any(
+                matches_any(row.get(col)) for col in doc_text_cols
+            ):
+                matched_doc_ids.add(int(cast(int, row["id"])))
+        for row in filtered["research_blocks"]:
+            if isinstance(row.get("doc_id"), int) and matches_any(row.get("text")):
+                matched_doc_ids.add(int(cast(int, row["doc_id"])))
+        dropped_artifact_paths: set[str] = set()
+        if matched_doc_ids:
+            for row in filtered["research_documents"]:
+                if row.get("id") in matched_doc_ids and isinstance(row.get("artifact_path"), str):
+                    dropped_artifact_paths.add(str(row["artifact_path"]))
+            drop_where("research_documents", lambda r: r.get("id") in matched_doc_ids)
+            drop_where("research_blocks", lambda r: r.get("doc_id") in matched_doc_ids)
+            drop_where("research_index", lambda r: r.get("doc_id") in matched_doc_ids)
+
+        return filtered, dropped_artifact_paths, rows_filtered
 
     def _apply_restore(
         self,
@@ -831,13 +1147,11 @@ class DataSovereignty:
         legacy: bool,
         preferences: Mapping[str, str | float] | None = None,
         target_restore_token: str | None = None,
+        extra_never_store: tuple[str, ...] = (),
+        extra_tombstones: tuple[dict[str, object], ...] = (),
+        source_tombstone_key: bytes | None = None,
     ) -> dict[str, int | str]:
         self._check_restore_private_paths()
-        preserved_never_store: list[str] = []
-        try:
-            preserved_never_store = list(self.model.never_store_topics())
-        except sqlite3.Error:
-            preserved_never_store = []
         token = uuid4().hex if target_restore_token is None else target_restore_token
         if len(token) != 32 or any(character not in "0123456789abcdef" for character in token):
             raise ValueError("Invalid target restore token")
@@ -857,10 +1171,31 @@ class DataSovereignty:
         try:
             with _sovereignty_stage("restore", "stage_files"):
                 self._stage_restore_files(files, references, staging_root, staged)
+            live_key, effective_key = self._effective_tombstone_key(files)
+            dropped_artifact_paths: set[str] = set()
+            rows_filtered = 0
+            retained_tables: dict[str, list[dict[str, object]]] = tables
             with self._connect() as connection, connection:
                 connection.execute("PRAGMA synchronous=FULL")
                 connection.execute("BEGIN IMMEDIATE")
                 connection.execute("PRAGMA defer_foreign_keys=ON")
+                live_never_store, live_tombstones = self._read_live_privacy_state(
+                    connection
+                )
+                preserved_tombstones: list[Mapping[str, object]] = []
+                if effective_key is not None and live_key == effective_key:
+                    preserved_tombstones.extend(live_tombstones)
+                if effective_key is not None and source_tombstone_key == effective_key:
+                    preserved_tombstones.extend(extra_tombstones)
+                retained_tables, dropped_artifact_paths, rows_filtered = (
+                    self._filter_tables_for_never_store(
+                        tables,
+                        live_never_store_rows=live_never_store,
+                        extra_never_store=extra_never_store,
+                        preserved_tombstones=preserved_tombstones,
+                        effective_key=effective_key,
+                    )
+                )
                 with _sovereignty_stage("restore", "database_clear"):
                     had_reading_table = emotion_readings_exist(connection)
                     if had_reading_table:
@@ -868,7 +1203,7 @@ class DataSovereignty:
                         connection.execute(f"DELETE FROM {EMOTION_READINGS}")
                     for table in reversed(TABLES):
                         connection.execute(f"DELETE FROM {table}")
-                self._insert_snapshot_rows(connection, tables)
+                self._insert_snapshot_rows(connection, retained_tables)
                 connection.execute(
                     "CREATE TABLE IF NOT EXISTS owner_restore_generation "
                     "(id INTEGER PRIMARY KEY CHECK(id = 1), token TEXT NOT NULL)"
@@ -891,7 +1226,7 @@ class DataSovereignty:
                         "INSERT INTO account_preferences (key, value, updated_at) VALUES (?, ?, ?)",
                         [(key, str(value), now) for key, value in preferences.items()],
                     )
-                needs_checkpoint = had_reading_table or EMOTION_READINGS in tables
+                needs_checkpoint = had_reading_table or EMOTION_READINGS in retained_tables
                 if _table_exists(connection, PENDING_SER_DELETES):
                     connection.execute(f"DELETE FROM {PENDING_SER_DELETES}")
                 if _table_exists(connection, _PENDING_RESTORE):
@@ -910,20 +1245,26 @@ class DataSovereignty:
                     activation_started = True
                     connection.commit()
                     committed = True
+            files_filtered = 0
+            if dropped_artifact_paths:
+                research_root = (self.data_dir / "research" / "sources").resolve()
+                for rel_path in dropped_artifact_paths:
+                    target = (self.data_dir / rel_path).resolve()
+                    if target.is_relative_to(research_root) and target.exists():
+                        target.unlink(missing_ok=True)
+                        files_filtered += 1
             with _sovereignty_stage("restore", "refresh_keys"):
                 self._refresh_keys()
-            # Re-enforce active never_store boundaries (including rules already
-            # set on this account prior to restoring an older archive) so restored
-            # derived memories never resurrect blocked topics.
-            UserModel(self.data_dir).enforce_never_store_boundaries(
-                preserved_never_store
-            )
             if operation is not None:
                 complete_operation(operation)
             restored: dict[str, int | str] = {
-                "rows_restored": sum(len(rows) for rows in tables.values()),
-                "files_restored": len(staged),
+                "rows_restored": sum(len(rows) for rows in retained_tables.values()),
+                "files_restored": max(0, len(staged) - files_filtered),
             }
+            if rows_filtered:
+                restored["rows_filtered"] = rows_filtered
+            if files_filtered:
+                restored["files_filtered"] = files_filtered
             if legacy:
                 restored["archive_notice"] = "Version 1 archives omit accepted recordings and their bindings."
             if needs_checkpoint:

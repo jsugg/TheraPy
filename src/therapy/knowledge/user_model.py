@@ -48,11 +48,16 @@ GRADUATION_MIN_SESSIONS = 2
 MIN_BOUNDARY_ALNUM_CHARS = 2
 
 
+_BOUNDARY_APOSTROPHES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u02bc": "'"})
+_BOUNDARY_DASHES = re.compile(r"[\-\u2010-\u2015]")
+
+
 def fold_boundary_text(value: str) -> str:
-    """Fold case, NFKD diacritics, and whitespace for privacy boundary matching."""
+    """Fold case, NFKD diacritics, apostrophes, hyphens, and whitespace for privacy matching."""
     decomposed = unicodedata.normalize("NFKD", value)
     stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
-    return " ".join(stripped.casefold().split())
+    normalized = _BOUNDARY_DASHES.sub(" ", stripped.translate(_BOUNDARY_APOSTROPHES))
+    return " ".join(normalized.casefold().split())
 
 
 def boundary_matches(pattern: str, text: str) -> bool:
