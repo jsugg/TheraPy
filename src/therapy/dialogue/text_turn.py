@@ -730,7 +730,12 @@ class TextTurnService:
             else:
                 try:
                     failure = await asyncio.shield(asyncio.to_thread(_release_attempt))
-                except RuntimeError:
+                except (RuntimeError, OSError, sqlite3.Error):
+                    # Either the default executor is already shut down or a long
+                    # SQLite writer lock outlasted the single release timeout:
+                    # keep retrying on a dedicated non-daemon thread until unlock
+                    # so the reservation is never stranded and the caller's
+                    # original provider/service error is preserved.
                     threading.Thread(
                         target=_release_with_retry_sync,
                         args=(_release_attempt,),

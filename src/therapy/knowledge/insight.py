@@ -453,7 +453,10 @@ _COMMON_OPENERS: frozenset[str] = frozenset(
     }
 )
 
-_RAW_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]+(?:'[A-Za-zÀ-ÖØ-öø-ÿ]+)?")
+_APOSTROPHE_RE = re.compile(r"[\u2018\u2019\u02bc\u2032]")
+_RAW_WORD_RE = re.compile(
+    r"[A-Za-zÀ-ÖØ-öø-ÿ]+(?:['\u2018\u2019\u02bc\u2032][A-Za-zÀ-ÖØ-öø-ÿ]+)?"
+)
 
 
 def _has_unexpected_named_subject(statement: str, raw_clause: str) -> bool:
@@ -648,17 +651,22 @@ _NAME_PARTICLES: frozenset[str] = frozenset(
 )
 
 
-def _is_name_token(raw: str, norm: str) -> bool:
-    is_cap = bool(raw) and (
-        raw[0].isupper()
-        or (
-            len(raw) >= 3
-            and raw[:2].casefold() in {"d'", "l'", "o'"}
-            and raw[2].isupper()
-        )
-    )
+def _is_capitalized_name_form(raw: str) -> bool:
+    if not raw:
+        return False
+    if raw[0].isupper():
+        return True
+    norm_raw = _APOSTROPHE_RE.sub("'", raw)
     return (
-        is_cap
+        len(norm_raw) >= 3
+        and norm_raw[:2].casefold() in {"d'", "l'", "o'"}
+        and norm_raw[2].isupper()
+    )
+
+
+def _is_name_token(raw: str, norm: str) -> bool:
+    return (
+        _is_capitalized_name_form(raw)
         and norm not in _SUBJECT_NP_STOP_WORDS
         and norm not in _POSSESSIVE_OBJECT_PREPS
         and norm not in _STATEMENT_NP_DETS
@@ -787,7 +795,7 @@ def _mid_clause_proper_names(text: str) -> set[str]:
     for clause in re.split(r"[.;!?]+", text):
         raw_tokens = _RAW_WORD_RE.findall(clause)
         for idx, raw in enumerate(raw_tokens):
-            if idx == 0 or not raw[0].isupper():
+            if idx == 0 or not _is_capitalized_name_form(raw):
                 continue
             low = _normalize_reply(raw)
             if (
@@ -815,7 +823,9 @@ def _extract_plain_named_subjects(
             if len(norm_tokens) < 2:
                 continue
             for idx, low in enumerate(norm_tokens):
-                if low not in known_names or not raw_tokens[idx][0].isupper():
+                if low not in known_names or not _is_capitalized_name_form(
+                    raw_tokens[idx]
+                ):
                     continue
                 prefix = norm_tokens[:idx]
                 at_clause_start = all(
@@ -1566,6 +1576,7 @@ def _utc_now() -> str:
 
 
 def _normalize_reply(value: str) -> str:
+    value = _APOSTROPHE_RE.sub("'", value)
     decomposed = unicodedata.normalize("NFKD", value)
     folded = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
     return " ".join(_PUNCTUATION_RE.sub("", folded.casefold()).split())

@@ -1559,20 +1559,43 @@ def _merge_refreshed_html_blocks(
         ]
     ] = []
     used_anchors: set[str] = set()
+    # Reserve every historical anchor from existing_blocks so a brand-new fresh
+    # block (or shifted ordinal) can NEVER reuse an anchor that previously named
+    # a different paragraph (which would let an open correction overwrite it).
+    reserved_old_anchors: set[str] = {
+        str(blk["anchor"]) for blk in existing_blocks if blk["anchor"]
+    }
 
-    def _unique_anchor(candidate: str) -> str:
-        if candidate not in used_anchors:
+    def _keep_old_anchor(old_blk: sqlite3.Row, fb: SourceBlock | None) -> str | None:
+        old_anchor = str(old_blk["anchor"] or "")
+        if not old_anchor or old_anchor in used_anchors:
+            return None
+        old_heading = str(old_blk["heading"] or "")
+        if old_heading:
+            new_heading = fb.heading if fb is not None else None
+            if (
+                old_heading != new_heading
+                and old_heading.casefold() not in visible_text.casefold()
+            ):
+                # Do not carry forward an anchor slug derived from a hidden heading.
+                return None
+        used_anchors.add(old_anchor)
+        return old_anchor
+
+    def _unique_new_anchor(candidate: str) -> str:
+        forbidden = used_anchors | reserved_old_anchors
+        if candidate not in forbidden:
             used_anchors.add(candidate)
             return candidate
         suffix = 2
-        while f"{candidate}-edit-{suffix}" in used_anchors:
+        while f"{candidate}-r{suffix}" in forbidden:
             suffix += 1
-        final = f"{candidate}-edit-{suffix}"
+        final = f"{candidate}-r{suffix}"
         used_anchors.add(final)
         return final
 
     def _fresh_tuple(
-        fb: SourceBlock,
+        fb: SourceBlock, *, existing_row: sqlite3.Row | None = None
     ) -> tuple[
         str,
         int | None,
@@ -1584,8 +1607,11 @@ def _merge_refreshed_html_blocks(
         str | None,
         str | None,
     ]:
+        anchor = (
+            _keep_old_anchor(existing_row, fb) if existing_row is not None else None
+        ) or _unique_new_anchor(fb.anchor)
         return (
-            _unique_anchor(fb.anchor),
+            anchor,
             fb.page,
             fb.heading,
             fb.text,
@@ -1609,8 +1635,9 @@ def _merge_refreshed_html_blocks(
         str | None,
         str | None,
     ]:
+        anchor = _keep_old_anchor(edited, fb) or _unique_new_anchor(fb.anchor)
         return (
-            _unique_anchor(fb.anchor),
+            anchor,
             fb.page,
             fb.heading,
             str(edited["text"]),
@@ -1640,8 +1667,9 @@ def _merge_refreshed_html_blocks(
             and str(edited["heading"]).casefold() in visible_text.casefold()
             else None
         )
+        anchor = _keep_old_anchor(edited, None) or _unique_new_anchor("section-document-block-1")
         return (
-            _unique_anchor(str(edited["anchor"])),
+            anchor,
             int(edited["page"]) if edited["page"] is not None else None,
             clean_heading,
             str(edited["text"]),
@@ -1665,38 +1693,24 @@ def _merge_refreshed_html_blocks(
             for fb in gap_fresh:
                 merged_rows.append(_fresh_tuple(fb))
             return
-        # Prefer exact anchor matches within the gap when available, then pair
-        # remaining owner edits with remaining fresh slots in document order.
-        paired_fresh: dict[int, sqlite3.Row] = {}
-        unpaired_edits: list[sqlite3.Row] = []
-        fresh_by_anchor = {fb.anchor: idx for idx, fb in enumerate(gap_fresh)}
-        for edited in gap_edits:
-            fidx = fresh_by_anchor.get(str(edited["anchor"]))
-            if fidx is not None and fidx not in paired_fresh:
-                paired_fresh[fidx] = edited
-            else:
-                unpaired_edits.append(edited)
-        extra_edits: list[sqlite3.Row] = []
-        free_slots = [idx for idx in range(len(gap_fresh)) if idx not in paired_fresh]
-        for edited in unpaired_edits:
-            if free_slots:
-                paired_fresh[free_slots.pop(0)] = edited
-            else:
-                extra_edits.append(edited)
-        for idx, fb in enumerate(gap_fresh):
-            matched_edit = paired_fresh.get(idx)
-            if matched_edit is not None:
-                merged_rows.append(_edited_on_fresh_tuple(fb, matched_edit))
-            else:
-                merged_rows.append(_fresh_tuple(fb))
-        for edited in extra_edits:
+        # Pair owner edits with fresh slots strictly in document order (never by
+        # shifted ordinal anchor strings, which can reverse adjacent corrections
+        # when an earlier hidden template block disappears).
+        paired_count = min(len(gap_edits), len(gap_fresh))
+        for idx in range(paired_count):
+            merged_rows.append(_edited_on_fresh_tuple(gap_fresh[idx], gap_edits[idx]))
+        for fb in gap_fresh[paired_count:]:
+            merged_rows.append(_fresh_tuple(fb))
+        for edited in gap_edits[paired_count:]:
             merged_rows.append(_standalone_edit_tuple(edited))
 
     prev_old = 0
     prev_fresh = 0
     for old_idx, fresh_idx in anchor_pairs:
         _emit_gap(prev_old, old_idx, prev_fresh, fresh_idx)
-        merged_rows.append(_fresh_tuple(fresh_blocks[fresh_idx]))
+        merged_rows.append(
+            _fresh_tuple(fresh_blocks[fresh_idx], existing_row=existing_blocks[old_idx])
+        )
         prev_old = old_idx + 1
         prev_fresh = fresh_idx + 1
     _emit_gap(prev_old, len(existing_blocks), prev_fresh, len(fresh_blocks))
@@ -1708,12 +1722,13 @@ def refresh_stale_html_documents(
     data_dir: Path,
     *,
     doc_id: int | None = None,
+    force_doc_ids: set[int] | None = None,
 ) -> list[int]:
     """Rebuild stale pre-current HTML generated blocks and clear stale search index rows.
 
-    Preserves owner-edited block text while discarding stale generated blocks and
-    stale inherited hidden headings (such as R17 <template>/<noscript> content).
-    Returns the refreshed document IDs.
+    Preserves owner-edited block text and stable block anchors while discarding
+    stale generated blocks and stale inherited hidden headings (such as R17
+    <template>/<noscript> content). Returns the refreshed document IDs.
     """
     from therapy.knowledge.research_ingest import (
         ORIGINAL_TEXT_EXTRACTOR_VERSION,
@@ -1747,6 +1762,7 @@ def refresh_stale_html_documents(
         params,
     ).fetchall()
     artifact_root = (data_dir / "research" / "sources").resolve()
+    forced = force_doc_ids or set()
     refreshed: list[int] = []
     for drow in doc_rows:
         did = int(drow["id"])
@@ -1771,7 +1787,7 @@ def refresh_stale_html_documents(
             ).fetchone()
             if orow is not None:
                 orig_ver = int(orow["extractor_version"]) if has_orig_ver else 1
-        if orig_ver >= ORIGINAL_TEXT_EXTRACTOR_VERSION:
+        if orig_ver >= ORIGINAL_TEXT_EXTRACTOR_VERSION and did not in forced:
             continue
         rel_art = str(drow["artifact_path"] or "")
         if not rel_art:
@@ -1781,12 +1797,23 @@ def refresh_stale_html_documents(
             continue
         try:
             raw_bytes = art_path.read_bytes()
+        except OSError:
+            continue
+        try:
             extracted = extract_source(raw_bytes, fname or art_path.name, mtype or None)
+            fresh_blocks = list(extracted.blocks)
+        except ValueError:
+            # HTML whose only prior content came from now-hidden/template markup
+            # has zero visible blocks; still clear stale generated blocks & index.
+            fresh_blocks = []
+        except Exception:
+            continue
+        try:
             visible_text = extract_searchable_source_text(
                 raw_bytes, fname or art_path.name, mtype or None, raise_on_error=True
             )
         except Exception:
-            continue
+            visible_text = ""
         with connection:
             connection.execute("BEGIN IMMEDIATE")
             existing_blocks = connection.execute(
@@ -1795,7 +1822,7 @@ def refresh_stale_html_documents(
                 (did,),
             ).fetchall()
             merged_rows = _merge_refreshed_html_blocks(
-                existing_blocks, list(extracted.blocks), visible_text
+                existing_blocks, fresh_blocks, visible_text
             )
             connection.execute("DELETE FROM research_blocks WHERE doc_id = ?", (did,))
             if "research_index" in tables:

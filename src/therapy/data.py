@@ -1749,6 +1749,7 @@ class DataSovereignty:
                 self._insert_snapshot_rows(connection, retained_tables)
                 if _table_exists(connection, "research_original_text"):
                     connection.execute("DELETE FROM research_original_text")
+                stale_html_doc_ids: set[int] = set()
                 if retained_tables.get("research_documents"):
                     from therapy.knowledge.research_ingest import (
                         ORIGINAL_TEXT_EXTRACTOR_VERSION,
@@ -1767,6 +1768,35 @@ class DataSovereignty:
                                     else research_original_texts_version
                                 )
                                 merged_orig[key_id] = (text_val, ver_val)
+                    # Record every restored HTML document whose backup blocks predate
+                    # the current HTML extractor BEFORE updating merged_orig, so we
+                    # never stamp current extractor_version onto research_original_text
+                    # ahead of refreshing its generated research_blocks and search index.
+                    for doc_row in retained_tables["research_documents"]:
+                        raw_doc_id = doc_row.get("id")
+                        if not isinstance(raw_doc_id, int):
+                            continue
+                        dfmt = str(doc_row.get("format") or "").casefold()
+                        dfname = str(doc_row.get("filename") or "").casefold()
+                        dmtype = str(doc_row.get("media_type") or "").casefold()
+                        if (
+                            dfmt == "html"
+                            or dfname.endswith((".html", ".htm"))
+                            or dmtype == "text/html"
+                        ):
+                            in_ver = (
+                                research_original_text_versions.get(
+                                    str(raw_doc_id), research_original_texts_version
+                                )
+                                if research_original_text_versions
+                                else research_original_texts_version
+                            )
+                            if (
+                                not research_original_texts
+                                or str(raw_doc_id) not in research_original_texts
+                                or in_ver < ORIGINAL_TEXT_EXTRACTOR_VERSION
+                            ):
+                                stale_html_doc_ids.add(raw_doc_id)
                     merged_orig.update(extracted_original_texts)
                     # For retained documents from legacy backups restored with
                     # no active never_store rules, also populate current-version
@@ -1833,10 +1863,15 @@ class DataSovereignty:
                                 continue
                             entry = merged_orig.get(str(raw_doc_id))
                             if entry is not None and entry[0]:
+                                stored_ver = (
+                                    min(entry[1], ORIGINAL_TEXT_EXTRACTOR_VERSION - 1)
+                                    if raw_doc_id in stale_html_doc_ids
+                                    else entry[1]
+                                )
                                 connection.execute(
                                     "INSERT OR REPLACE INTO research_original_text "
                                     "(doc_id, text, extractor_version) VALUES (?, ?, ?)",
-                                    (raw_doc_id, entry[0], entry[1]),
+                                    (raw_doc_id, entry[0], stored_ver),
                                 )
                 if artifact_states or suppressed_session_artifacts:
                     from therapy.memory.store import (
@@ -1964,7 +1999,11 @@ class DataSovereignty:
 
             with self._connect() as post_conn:
                 try:
-                    refresh_stale_html_documents(post_conn, self.data_dir)
+                    refresh_stale_html_documents(
+                        post_conn,
+                        self.data_dir,
+                        force_doc_ids=stale_html_doc_ids or None,
+                    )
                 except (OSError, sqlite3.Error):
                     pass
             if operation is not None:

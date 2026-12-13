@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import html
 import io
 import logging
+import math
 import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, cast, runtime_checkable
@@ -79,22 +82,109 @@ _HTML_P_CLOSING_TAGS: frozenset[str] = frozenset(
         "table", "ul",
     }
 )
-_HTML_NUMBER_RE = re.compile(r"^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$")
-_HTML_TEMPORAL_RES: dict[str, re.Pattern[str]] = {
-    "date": re.compile(r"^\d{4,}-\d{2}-\d{2}$"),
-    "month": re.compile(r"^\d{4,}-\d{2}$"),
-    "week": re.compile(r"^\d{4,}-W\d{2}$"),
-    "time": re.compile(r"^\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?$"),
-    "datetime-local": re.compile(
-        r"^\d{4,}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?$"
-    ),
+_IMPLICIT_CLOSE_ON_START: dict[str, frozenset[str]] = {
+    "p": _HTML_P_CLOSING_TAGS,
+    "li": frozenset({"li"}),
+    "dt": frozenset({"dt", "dd"}),
+    "dd": frozenset({"dt", "dd"}),
+    "option": frozenset({"option", "optgroup"}),
+    "optgroup": frozenset({"optgroup"}),
+    "tr": frozenset({"tr"}),
+    "td": frozenset({"td", "th", "tr"}),
+    "th": frozenset({"td", "th", "tr"}),
+    "thead": frozenset({"thead", "tbody", "tfoot"}),
+    "tbody": frozenset({"thead", "tbody", "tfoot"}),
+    "tfoot": frozenset({"thead", "tbody", "tfoot"}),
 }
+_IMPLICIT_CLOSE_ON_END: dict[str, frozenset[str]] = {
+    "p": frozenset(
+        {
+            "address", "article", "aside", "blockquote", "body", "dd", "details",
+            "dialog", "div", "dt", "fieldset", "figcaption", "figure", "footer",
+            "form", "header", "hgroup", "html", "li", "main", "menu", "nav",
+            "search", "section", "td", "th",
+        }
+    ),
+    "li": frozenset({"ul", "ol", "menu"}),
+    "dt": frozenset({"dl"}),
+    "dd": frozenset({"dl"}),
+    "option": frozenset({"select", "datalist", "optgroup"}),
+    "optgroup": frozenset({"select"}),
+    "tr": frozenset({"table", "thead", "tbody", "tfoot"}),
+    "td": frozenset({"tr", "table", "thead", "tbody", "tfoot"}),
+    "th": frozenset({"tr", "table", "thead", "tbody", "tfoot"}),
+    "thead": frozenset({"table"}),
+    "tbody": frozenset({"table"}),
+    "tfoot": frozenset({"table"}),
+}
+_IMPLICIT_SCOPE_TAGS: dict[str, frozenset[str]] = {
+    "li": frozenset({"ul", "ol", "menu"}),
+    "dt": frozenset({"dl"}),
+    "dd": frozenset({"dl"}),
+    "tr": frozenset({"table"}),
+    "td": frozenset({"table"}),
+    "th": frozenset({"table"}),
+    "thead": frozenset({"table"}),
+    "tbody": frozenset({"table"}),
+    "tfoot": frozenset({"table"}),
+}
+_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_CSS_IMPORTANT_RE = re.compile(r"\s*!\s*important\s*$")
+_HTML_NUMBER_RE = re.compile(
+    r"^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$", re.ASCII
+)
+_HTML_DATE_RE = re.compile(r"^(\d{4,})-(\d{2})-(\d{2})$", re.ASCII)
+_HTML_MONTH_RE = re.compile(r"^(\d{4,})-(\d{2})$", re.ASCII)
+_HTML_WEEK_RE = re.compile(r"^(\d{4,})-W(\d{2})$", re.ASCII)
+_HTML_TIME_RE = re.compile(
+    r"^(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?$", re.ASCII
+)
+_HTML_DATETIME_RE = re.compile(
+    r"^(\d{4,})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?$",
+    re.ASCII,
+)
+
+
+def _is_style_display_none(raw_style: str) -> bool:
+    """Return True when an inline style attribute resolves `display` to `none`."""
+    if not raw_style or "display" not in raw_style.casefold():
+        return False
+    cleaned = _CSS_COMMENT_RE.sub("", raw_style)
+    normal_display: str | None = None
+    important_display: str | None = None
+    for decl in cleaned.split(";"):
+        if ":" not in decl:
+            continue
+        prop, val = decl.split(":", 1)
+        if prop.strip().lower() != "display":
+            continue
+        lowered = val.strip().lower()
+        if _CSS_IMPORTANT_RE.search(lowered):
+            important_display = _CSS_IMPORTANT_RE.sub("", lowered).strip()
+        else:
+            normal_display = lowered
+    effective = important_display if important_display is not None else normal_display
+    return effective == "none"
 
 
 def _normalize_input_type(raw_type: str) -> str:
-    """Resolve an HTML `<input type>` attribute, falling back to `text` per HTML5."""
-    cleaned = raw_type.strip().lower()
+    """Resolve an HTML `<input type>` attribute per HTML5 (no whitespace trimming)."""
+    cleaned = raw_type.lower()
     return cleaned if cleaned in _KNOWN_INPUT_TYPES else "text"
+
+
+def _is_valid_calendar_date(year: int, month: int, day: int) -> bool:
+    if year < 1 or not (1 <= month <= 12):
+        return False
+    try:
+        date(year, month, day)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_valid_clock_time(hour: int, minute: int, second: int) -> bool:
+    return 0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59
 
 
 def _sanitize_input_value(
@@ -102,7 +192,12 @@ def _sanitize_input_value(
 ) -> str:
     """Apply HTML5 value sanitization so invalid or whitespace values collapse to empty."""
     if input_type == "number":
-        return raw_value if _HTML_NUMBER_RE.match(raw_value) else ""
+        if not _HTML_NUMBER_RE.match(raw_value):
+            return ""
+        try:
+            return raw_value if math.isfinite(float(raw_value)) else ""
+        except (ValueError, OverflowError):
+            return ""
     if input_type == "email":
         no_breaks = raw_value.replace("\r", "").replace("\n", "")
         if multiple:
@@ -112,9 +207,54 @@ def _sanitize_input_value(
         return raw_value.replace("\r", "").replace("\n", "").strip(" \t\f")
     if input_type in {"text", "search", "tel", "password"}:
         return raw_value.replace("\r", "").replace("\n", "")
-    temporal_re = _HTML_TEMPORAL_RES.get(input_type)
-    if temporal_re is not None:
-        return raw_value if temporal_re.match(raw_value) else ""
+    if input_type == "date":
+        m = _HTML_DATE_RE.match(raw_value)
+        if m is None:
+            return ""
+        return (
+            raw_value
+            if _is_valid_calendar_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            else ""
+        )
+    if input_type == "month":
+        m = _HTML_MONTH_RE.match(raw_value)
+        if m is None:
+            return ""
+        year, month = int(m.group(1)), int(m.group(2))
+        return raw_value if year >= 1 and 1 <= month <= 12 else ""
+    if input_type == "week":
+        m = _HTML_WEEK_RE.match(raw_value)
+        if m is None:
+            return ""
+        year, week = int(m.group(1)), int(m.group(2))
+        if year < 1:
+            return ""
+        try:
+            date.fromisocalendar(year, week, 1)
+        except ValueError:
+            return ""
+        return raw_value
+    if input_type == "time":
+        m = _HTML_TIME_RE.match(raw_value)
+        if m is None:
+            return ""
+        sec = int(m.group(3)) if m.group(3) is not None else 0
+        return (
+            raw_value
+            if _is_valid_clock_time(int(m.group(1)), int(m.group(2)), sec)
+            else ""
+        )
+    if input_type == "datetime-local":
+        m = _HTML_DATETIME_RE.match(raw_value)
+        if m is None:
+            return ""
+        sec = int(m.group(6)) if m.group(6) is not None else 0
+        return (
+            raw_value
+            if _is_valid_calendar_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            and _is_valid_clock_time(int(m.group(4)), int(m.group(5)), sec)
+            else ""
+        )
     return raw_value
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _SPACE_RE = re.compile(r"\s+")
@@ -429,7 +569,7 @@ class TesseractOCR:
         return result
 
 
-ORIGINAL_TEXT_EXTRACTOR_VERSION = 8
+ORIGINAL_TEXT_EXTRACTOR_VERSION = 9
 _NON_HTML_MIN_ORIGINAL_TEXT_VERSION = 5
 
 
@@ -480,7 +620,8 @@ class _SafeHTMLParser(HTMLParser):
     def __init__(self, *, ignored_tags: frozenset[str] = _IGNORED_HTML) -> None:
         super().__init__(convert_charrefs=True)
         self._ignored_tags = ignored_tags
-        self._ignore_stack: list[tuple[str, int]] = []
+        # Each frame is (tag, same_tag_depth, inner_scope_depth).
+        self._ignore_stack: list[tuple[str, int, int]] = []
         self._head_depth = 0
         self._textarea_placeholder = ""
         self.current_tag: str | None = None
@@ -496,34 +637,49 @@ class _SafeHTMLParser(HTMLParser):
             self.has_body_blocks = True
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        # HTML5 implicitly closes an open <p> when a block-level element begins.
-        if (
-            self._ignore_stack
-            and self._ignore_stack[-1] == ("p", 1)
-            and tag in _HTML_P_CLOSING_TAGS
-        ):
-            self._ignore_stack.pop()
+        # HTML5 treats <textarea> and <title> as RCDATA so embedded markup like
+        # `<span hidden>` stays literal text rather than parsed tags.
+        if tag in {"textarea", "title"}:
+            self.set_cdata_mode(tag)
+        # HTML5 implicitly closes open <p>, <li>, <dt>/<dd>, <option>, <tr>/<td>/<th>
+        # when a closing start tag begins at scope depth 0.
+        while self._ignore_stack:
+            top_tag, depth, scope_depth = self._ignore_stack[-1]
+            if (
+                depth == 1
+                and scope_depth == 0
+                and tag in _IMPLICIT_CLOSE_ON_START.get(top_tag, ())
+            ):
+                self._ignore_stack.pop()
+                continue
+            break
         if self._ignore_stack:
-            top_tag, depth = self._ignore_stack[-1]
-            if tag == top_tag and tag not in _HTML_VOID_TAGS:
-                self._ignore_stack[-1] = (top_tag, depth + 1)
+            top_tag, depth, scope_depth = self._ignore_stack[-1]
+            if tag in _IMPLICIT_SCOPE_TAGS.get(top_tag, ()):
+                self._ignore_stack[-1] = (top_tag, depth, scope_depth + 1)
+            elif tag == top_tag and tag not in _HTML_VOID_TAGS:
+                self._ignore_stack[-1] = (top_tag, depth + 1, scope_depth)
             return
         attr_names = {k.lower() for k, _ in attrs if k}
+        attr_map = {k.lower(): (v or "") for k, v in attrs if k}
         is_hidden_elem = (
             tag in self._ignored_tags
             or "hidden" in attr_names
+            or _is_style_display_none(attr_map.get("style", ""))
             or (tag == "dialog" and "open" not in attr_names)
         )
         if is_hidden_elem:
-            self._flush()
+            # Flush only for block/ignored elements so hidden inline spans
+            # (e.g. `Co<span hidden>unused</span>balt`) keep surrounding text joined.
+            if tag in _HTML_BLOCK_TAGS or tag in self._ignored_tags:
+                self._flush()
             if tag not in _HTML_VOID_TAGS:
-                self._ignore_stack.append((tag, 1))
+                self._ignore_stack.append((tag, 1, 0))
             return
         if tag == "head":
             self._head_depth += 1
         if tag == "input":
             self._flush()
-            attr_map = {k.lower(): (v or "") for k, v in attrs if k}
             input_type = _normalize_input_type(attr_map.get("type", "text"))
             if input_type != "hidden":
                 sanitized_value = _sanitize_input_value(
@@ -536,8 +692,8 @@ class _SafeHTMLParser(HTMLParser):
                 if input_type not in _NON_VISIBLE_INPUT_TYPES and has_value:
                     visible_attrs.append(sanitized_value)
                 # Browsers render placeholder text only when the sanitized value
-                # is empty (including empty password, invalid number, newline-only
-                # text, or whitespace-only email/url), and hide it once populated.
+                # is empty (including empty password, invalid/overflow number,
+                # newline-only text, or whitespace-only email/url), and hide it once populated.
                 if input_type in _PLACEHOLDER_INPUT_TYPES and not has_value:
                     visible_attrs.append(attr_map.get("placeholder", ""))
                 if input_type == "image":
@@ -549,7 +705,6 @@ class _SafeHTMLParser(HTMLParser):
                         self._heading_emitted = True
             return
         if tag == "img":
-            attr_map = {k.lower(): (v or "") for k, v in attrs if k}
             alt = _normalize(attr_map.get("alt", ""))
             if alt:
                 self._flush()
@@ -560,22 +715,32 @@ class _SafeHTMLParser(HTMLParser):
             self._flush()
             self.current_tag = tag
             if tag == "textarea":
-                attr_map = {k.lower(): (v or "") for k, v in attrs if k}
                 self._textarea_placeholder = _normalize(attr_map.get("placeholder", ""))
 
     def handle_endtag(self, tag: str) -> None:
-        if self._ignore_stack:
-            top_tag, depth = self._ignore_stack[-1]
+        while self._ignore_stack:
+            top_tag, depth, scope_depth = self._ignore_stack[-1]
             if tag == top_tag:
                 if depth > 1:
-                    self._ignore_stack[-1] = (top_tag, depth - 1)
+                    self._ignore_stack[-1] = (top_tag, depth - 1, scope_depth)
                 else:
                     self._ignore_stack.pop()
+                return
+            if scope_depth > 0 and tag in _IMPLICIT_SCOPE_TAGS.get(top_tag, ()):
+                self._ignore_stack[-1] = (top_tag, depth, scope_depth - 1)
+                return
+            if (
+                depth == 1
+                and scope_depth == 0
+                and tag in _IMPLICIT_CLOSE_ON_END.get(top_tag, ())
+            ):
+                self._ignore_stack.pop()
+                continue
             return
         if tag == "head":
             self._head_depth = max(0, self._head_depth - 1)
         if tag == "textarea":
-            raw_body = "".join(self.buffer)
+            raw_body = html.unescape("".join(self.buffer))
             self.buffer.clear()
             # HTML5 strips at most one single initial newline (\r\n, \n, or \r)
             # inside <textarea>; any remaining character suppresses placeholder.
@@ -603,7 +768,10 @@ class _SafeHTMLParser(HTMLParser):
     def _flush(self) -> None:
         # Concatenate inline text chunks without injecting spaces so inline
         # tags like `co<b>ba</b>lt` stay whole words (`cobalt`).
-        text = _normalize("".join(self.buffer))
+        joined = "".join(self.buffer)
+        if self.current_tag == "title":
+            joined = html.unescape(joined)
+        text = _normalize(joined)
         self.buffer.clear()
         if not text:
             return

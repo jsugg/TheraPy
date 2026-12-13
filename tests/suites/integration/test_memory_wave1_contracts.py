@@ -5626,3 +5626,444 @@ def test_r19_inherited_heading_html_visibility_refresh_multipart_names_shutdown_
             )
             assert res_o.status_code == 200, (rule_term, res_o.text)
             assert _has_bytes(client_o, dst_o, png_raw) == (keep_file, keep_file)
+
+
+def test_r20_html_visibility_stable_anchors_legacy_restore_apostrophes_and_provider_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Permanent regressions for Wave 1 R20 P1 #1-#6, P2 #7, and P2 #9 mutation guards."""
+    import base64
+    import json
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.dialogue.text_turn import (
+        _empty_turn_context,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.server import app as server_app
+
+    def _make_owner(
+        root: Path, mp: pytest.MonkeyPatch
+    ) -> tuple[DataSovereignty, ResearchKB, HttpTestClient]:
+        root.mkdir(parents=True, exist_ok=True)
+        mp.setenv("THERAPY_DATA_DIR", str(root))
+        _reset_app_singletons()
+        data = DataSovereignty(root)
+        kb = ResearchKB(root, embedder=SemanticEmbedder())
+        mp.setattr(server_app, "_model", lambda: data.model)
+        mp.setattr(server_app, "_research", lambda: kb)
+        return data, kb, cast(HttpTestClient, TestClient(server_app.app))
+
+    def _has_bytes(client: HttpTestClient, root: Path, raw: bytes) -> tuple[bool, bool]:
+        exp = cast(dict[str, object], client.get("/api/data/export").json())
+        files = cast(list[dict[str, object]], exp["files"])
+        in_export = any(
+            base64.b64decode(str(f["content_base64"])) == raw for f in files
+        )
+        docs = cast(
+            list[dict[str, object]],
+            ResearchKB(root, embedder=SemanticEmbedder()).export_all()["documents"],
+        )
+        in_lib = any(
+            base64.b64decode(str(d["artifact_base64"])) == raw for d in docs
+        )
+        return in_export, in_lib
+
+    def _apply_with_token(client: HttpTestClient, term: str) -> tuple[int, int]:
+        rule = {"kind": "never_store", "value": term}
+        prev = cast(
+            dict[str, object],
+            client.post("/api/graph/boundaries/preview", json=rule).json()["preview"],
+        )
+        resp = client.post(
+            "/api/graph/boundaries",
+            json={
+                **rule,
+                "expected_total": prev["total"],
+                "expected_research_documents": prev["research_documents"],
+                "expected_approval_token": prev["approval_token"],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        removed = cast(dict[str, int], resp.json()["removed"])
+        return (
+            cast(int, prev["research_documents"]),
+            int(removed["research_documents_removed"]),
+        )
+
+    # 1. P1 #1 + P2 #9 (HTML structural visibility, control sanitization, and mutation guards).
+    vis_cases = (
+        ("inline-hidden", "<p>Co<span hidden>unused</span>balt</p>", "cobalt", True),
+        ("hidden-li", "<ul><li hidden>Garden<li>Cobalt</ul>", "cobalt", True),
+        ("implicit-p", "<p hidden>Garden<p>Cobalt", "cobalt", True),
+        ("textarea-rcdata", "<textarea>With <span hidden>Cobalt</span> tags</textarea>", "cobalt", True),
+        ("space-padded-type", '<input type=" hidden " value="Cobalt">', "cobalt", True),
+        ("unknown-type", '<input type="unknown" value="Cobalt">', "cobalt", True),
+        ("unknown-type-placeholder", '<input type="unknown" placeholder="Cobalt">', "cobalt", True),
+        ("inline-display-none", '<div style="display:none">Cobalt</div>', "cobalt", False),
+        ("overflow-number", '<input type="number" value="1e999" placeholder="Cobalt">', "cobalt", True),
+        ("non-ascii-number", '<input type="number" value="٤٢" placeholder="Cobalt">', "cobalt", True),
+        ("email-multiple", '<input type="email" multiple value="garden@example.org, park@example.org" placeholder="Cobalt">', "cobalt", False),
+        ("bad-date", '<input type="date" value="2025-02-30">', "2025", False),
+        ("bad-leap", '<input type="date" value="2025-02-29">', "2025", False),
+        ("good-leap", '<input type="date" value="2024-02-29">', "2024", True),
+        ("bad-time", '<input type="time" value="25:17">', "25", False),
+        ("bad-week", '<input type="week" value="2025-W78">', "2025", False),
+        ("bad-month", '<input type="month" value="2025-13">', "2025", False),
+        ("bad-dt", '<input type="datetime-local" value="2025-12-07T25:15">', "2025", False),
+    )
+    for cname, el_html, term, want in vis_cases:
+        with monkeypatch.context() as mp:
+            root = tmp_path / f"r20-vis-{cname}"
+            _d, _kb, client = _make_owner(root, mp)
+            raw = f"<main>Garden worksheet.</main>{el_html}".encode()
+            up = client.post(
+                "/api/research/ingest",
+                files={"file": ("notes.html", raw, "text/html")},
+            )
+            assert up.status_code == 200, (cname, up.text)
+            assert _apply_with_token(client, term) == (int(want), int(want)), cname
+            assert _has_bytes(client, root, raw) == (not want, not want), cname
+
+    # 2. P1 #2 + P1 #5: Stable anchors prevent an open correction from overwriting a
+    #    different paragraph, reject edits to dropped template anchors with 404, and
+    #    preserve order across two adjacent owner corrections.
+    raw_shift = (
+        b"<template><p>Old note.</p></template>"
+        b"<p>Morning routine.</p><p>Evening routine.</p><p>Weekly plan.</p>"
+    )
+    with monkeypatch.context() as mp:
+        root_ed = tmp_path / "r20-open-editor"
+        d_ed, kb_ed, c_ed = _make_owner(root_ed, mp)
+        did_ed = int(kb_ed.ingest_bytes(raw_shift, "notes.html", "text/html")["document_id"])
+        with d_ed.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+            with conn:
+                conn.execute("DELETE FROM research_blocks WHERE doc_id = ?", (did_ed,))
+                conn.execute(
+                    """
+                    INSERT INTO research_blocks
+                      (doc_id, anchor, heading, text, extraction_method, confidence, needs_review, edited_at)
+                    VALUES
+                      (?, 'section-document-block-1', NULL, 'Old note.', 'digital', 1.0, 0, NULL),
+                      (?, 'section-document-block-2', NULL, 'Morning routine.', 'digital', 1.0, 0, NULL),
+                      (?, 'section-document-block-3', NULL, 'Call Sam at five.', 'owner_edit', 1.0, 0, '2026-12-13T00:00:00Z'),
+                      (?, 'section-document-block-4', NULL, 'Weekly plan.', 'digital', 1.0, 0, NULL)
+                    """,
+                    (did_ed, did_ed, did_ed, did_ed),
+                )
+                conn.execute(
+                    "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
+                    (did_ed,),
+                )
+        # First library read triggers refresh.
+        assert c_ed.get("/api/research").status_code == 200
+        # Open editor PATCHing Morning's original anchor (-2) updates Morning, NOT Sam (-3).
+        patch_ok = c_ed.patch(
+            f"/api/research/{did_ed}/blocks/section-document-block-2",
+            json={"text": "Breakfast at nine."},
+        )
+        assert patch_ok.status_code == 200, patch_ok.text
+        # Dropped template anchor (-1) is never reused and returns 404.
+        patch_gone = c_ed.patch(
+            f"/api/research/{did_ed}/blocks/section-document-block-1",
+            json={"text": "Should not overwrite anything."},
+        )
+        assert patch_gone.status_code == 404
+        det_ed = cast(
+            dict[str, object], c_ed.get(f"/api/research/{did_ed}").json()["document"]
+        )
+        assert [
+            str(b["text"]) for b in cast(list[dict[str, object]], det_ed["blocks"])
+        ] == ["Breakfast at nine.", "Call Sam at five.", "Weekly plan."]
+
+    with monkeypatch.context() as mp:
+        root_adj = tmp_path / "r20-adjacent-edits"
+        d_adj, kb_adj, c_adj = _make_owner(root_adj, mp)
+        did_adj = int(
+            kb_adj.ingest_bytes(raw_shift, "notes.html", "text/html")["document_id"]
+        )
+        with d_adj.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+            with conn:
+                conn.execute("DELETE FROM research_blocks WHERE doc_id = ?", (did_adj,))
+                conn.execute(
+                    """
+                    INSERT INTO research_blocks
+                      (doc_id, anchor, heading, text, extraction_method, confidence, needs_review, edited_at)
+                    VALUES
+                      (?, 'section-document-block-1', NULL, 'Old note.', 'digital', 1.0, 0, NULL),
+                      (?, 'section-document-block-2', NULL, 'Breakfast at nine.', 'owner_edit', 1.0, 0, '2026-12-13T00:00:00Z'),
+                      (?, 'section-document-block-3', NULL, 'Bedtime at ten.', 'owner_edit', 1.0, 0, '2026-12-13T00:00:01Z'),
+                      (?, 'section-document-block-4', NULL, 'Weekly plan.', 'digital', 1.0, 0, NULL)
+                    """,
+                    (did_adj, did_adj, did_adj, did_adj),
+                )
+                conn.execute(
+                    "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
+                    (did_adj,),
+                )
+        det_adj = cast(
+            dict[str, object], c_adj.get(f"/api/research/{did_adj}").json()["document"]
+        )
+        assert [
+            str(b["text"]) for b in cast(list[dict[str, object]], det_adj["blocks"])
+        ] == ["Breakfast at nine.", "Bedtime at ten.", "Weekly plan."]
+
+    # 3. P1 #3 + P1 #4 + P2 #9 (`no-export-refresh`):
+    #    (a) Direct first GET /api/data/export on a stale v5 HTML DB refreshes blocks;
+    #    (b) Restoring a genuine stale v5 backup under an active rule (and before rule)
+    #        rebuilds blocks and clears stale search citations;
+    #    (c) Template-only historical HTML doc with zero visible text clears stale
+    #        generated blocks and citations on both upgrade and restore while keeping bytes.
+    with monkeypatch.context() as mp:
+        root_exp = tmp_path / "r20-direct-export"
+        d_exp, kb_exp, c_exp = _make_owner(root_exp, mp)
+        raw_exp = b"<main>Garden worksheet.</main><template><p>Cobalt sleep entry.</p></template>"
+        did_exp = int(kb_exp.ingest_bytes(raw_exp, "notes.html", "text/html")["document_id"])
+        with d_exp.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO research_blocks
+                      (doc_id, anchor, heading, text, extraction_method, confidence, needs_review)
+                    VALUES (?, 'section-tpl-2', NULL, 'Cobalt sleep entry.', 'digital', 1.0, 0)
+                    """,
+                    (did_exp,),
+                )
+                conn.execute(
+                    "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
+                    (did_exp,),
+                )
+        kb_exp.reindex(did_exp)
+        first_exp = cast(dict[str, object], c_exp.get("/api/data/export").json())
+        first_blocks = [
+            str(b["text"])
+            for b in cast(
+                list[dict[str, object]],
+                cast(dict[str, object], first_exp["tables"])["research_blocks"],
+            )
+        ]
+        assert first_blocks == ["Garden worksheet."]
+
+        # Build a genuine stale v5 backup payload with stale blocks + index and restore it
+        # into fresh destinations (both with active rule and before rule).
+        stale_snap = json.loads(json.dumps(first_exp))
+        stale_tables = cast(dict[str, list[dict[str, object]]], stale_snap["tables"])
+        stale_tables["research_blocks"].append(
+            {
+                "id": 99,
+                "doc_id": did_exp,
+                "anchor": "section-tpl-2",
+                "page": None,
+                "heading": None,
+                "text": "Cobalt sleep entry.",
+                "extraction_method": "digital",
+                "confidence": 1.0,
+                "needs_review": 0,
+                "bbox_json": None,
+                "edited_at": None,
+            }
+        )
+        stale_snap["research_original_texts"] = {
+            str(did_exp): "Garden worksheet. Cobalt sleep entry."
+        }
+        stale_snap["research_original_texts_version"] = 5
+        stale_snap["research_original_text_versions"] = {str(did_exp): 5}
+        for rule_first in (True, False):
+            dst_r = tmp_path / f"r20-legacy-restore-{rule_first}"
+            _dr, _kbr, cr = _make_owner(dst_r, mp)
+            if rule_first:
+                assert _apply_with_token(cr, "cobalt") == (0, 0)
+            rr = cr.post(
+                "/api/data/restore",
+                files={
+                    "file": (
+                        "r17.json",
+                        json.dumps(stale_snap).encode("utf-8"),
+                        "application/json",
+                    )
+                },
+            )
+            assert rr.status_code == 200, rr.text
+            if not rule_first:
+                assert _apply_with_token(cr, "cobalt") == (0, 0)
+            assert _has_bytes(cr, dst_r, raw_exp) == (True, True)
+            det_r = cast(
+                dict[str, object],
+                cr.get(f"/api/research/{did_exp}").json()["document"],
+            )
+            assert [
+                str(b["text"]) for b in cast(list[dict[str, object]], det_r["blocks"])
+            ] == ["Garden worksheet."]
+            q_r = cast(
+                dict[str, object],
+                cr.get("/api/research/query", params={"q": "Cobalt sleep entry"}).json(),
+            )
+            assert "Cobalt" not in str(q_r["answer"])
+
+    # Template-only HTML document (zero visible text after upgrade/restore).
+    with monkeypatch.context() as mp:
+        root_oh = tmp_path / "r20-only-hidden"
+        d_oh, kb_oh, c_oh = _make_owner(root_oh, mp)
+        raw_oh = b"<template><p>Cobalt sleep entry.</p></template>"
+        did_oh = int(
+            kb_oh.ingest_bytes(b"<p>Placeholder.</p>", "hidden.html", "text/html")[
+                "document_id"
+            ]
+        )
+        art_rel = str(
+            cast(dict[str, object], kb_oh.document(did_oh))["artifact_path"]
+        )
+        (root_oh / art_rel).write_bytes(raw_oh)
+        with d_oh.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+            with conn:
+                conn.execute(
+                    "UPDATE research_blocks SET text = 'Cobalt sleep entry.' WHERE doc_id = ?",
+                    (did_oh,),
+                )
+                conn.execute(
+                    "UPDATE research_original_text SET text = 'Cobalt sleep entry.', extractor_version = 5 WHERE doc_id = ?",
+                    (did_oh,),
+                )
+        assert _apply_with_token(c_oh, "cobalt") == (0, 0)
+        assert _has_bytes(c_oh, root_oh, raw_oh) == (True, True)
+        det_oh = cast(
+            dict[str, object], c_oh.get(f"/api/research/{did_oh}").json()["document"]
+        )
+        assert cast(list[dict[str, object]], det_oh["blocks"]) == []
+        q_oh = cast(
+            dict[str, object],
+            c_oh.get("/api/research/query", params={"q": "Cobalt sleep entry"}).json(),
+        )
+        assert "Cobalt" not in str(q_oh["answer"])
+
+    # 4. P1 #6: Typographic apostrophes (U+2019) in reversed surnames never confirm in EN/ES/PT.
+    typo_checks = (
+        ("en", "It sounds like ", "Alex d\u2019Almeida teaches Alex d\u2019Oliveira French", "Alex d\u2019Oliveira teaches Alex d\u2019Almeida French", "French", ". Is that right?", "Yes"),
+        ("es", "Parece que ", "Alex d\u2019Almeida enseña francés a Alex d\u2019Oliveira", "Alex d\u2019Oliveira enseña francés a Alex d\u2019Almeida", "francés", ". ¿Es correcto?", "Sí"),
+        ("pt", "Parece que ", "Alex d\u2019Almeida ensina francês a Alex d\u2019Oliveira", "Alex d\u2019Oliveira ensina francês a Alex d\u2019Almeida", "francês", ". Entendi direito?", "Sim"),
+    )
+    for idx, (lang, frame, claim, reverse, topic, ending, yes_word) in enumerate(typo_checks):
+        for aligned in (False, True):
+            r_dir = tmp_path / f"r20-typo-{idx}-{aligned}"
+            r_dir.mkdir()
+            data_t = DataSovereignty(r_dir)
+            sid_t = data_t.store.create_session()
+            nid_t: int | None = None
+            for origin in ("one", "one", "two"):
+                nid_t = data_t.model.upsert_node("pattern", claim, session_id=origin)
+            assert nid_t is not None
+            assert data_t.model.propose(nid_t)
+            ins_t = InsightService(data_t.model)
+            ctx_t = ContextAssembler(
+                data_t.model,
+                data_t.store,
+                embedder=SemanticTestEmbedder(),
+                insight_service=ins_t,
+            )
+            refl_t = frame + (claim if aligned else reverse) + ending
+
+            class _TypoResponder:
+                def __init__(self, expected_topic: str, refl: str) -> None:
+                    self._topic = expected_topic
+                    self._refl = refl
+
+                async def respond(
+                    self, text: str, context: TurnContext, **_kw: object
+                ) -> str:
+                    if text == self._topic:
+                        assert context["insight"]
+                        return self._refl
+                    return "OK."
+
+            svc_t = TextTurnService(
+                store=data_t.store,
+                model=data_t.model,
+                context=ctx_t,
+                responder=_TypoResponder(topic, refl_t),
+            )
+
+            async def _run_typo(
+                service: TextTurnService = svc_t,
+                t: str = topic,
+                lg: str = lang,
+                sid: str = sid_t,
+                yw: str = yes_word,
+                node_pk: int = nid_t,
+                expected_refl: str = refl_t,
+                ins: InsightService = ins_t,
+                sov: DataSovereignty = data_t,
+            ) -> tuple[str, str]:
+                first = await service.turn(t, lg, session_id=sid)
+                assert first.reply == expected_refl
+                st = str(ins.list()[0]["state"])
+                await service.turn(yw, lg, session_id=sid)
+                node_after = sov.model.get_node(node_pk)
+                assert node_after is not None
+                return st, str(node_after["status"])
+
+            actual = asyncio.run(_run_typo())
+            expected = ("delivered", "confirmed") if aligned else ("queued", "proposed")
+            assert actual == expected, (lang, aligned, actual)
+
+    # 5. P2 #7: Provider error + SQLite lock exceeding release timeout retries release
+    #    in background, preserves the provider error, and lets the next retry succeed.
+    d_pe = tmp_path / "r20-provider-lock"
+    d_pe.mkdir()
+    data_pe = DataSovereignty(d_pe)
+    sid_pe = data_pe.store.create_session()
+    rel_pe_calls = 0
+    orig_rel_pe = data_pe.store.release_reconnect_answer
+    provider_pe_calls = 0
+
+    def _flaky_rel_pe(*args: object, **kwargs: object) -> tuple[int, str] | None:
+        nonlocal rel_pe_calls
+        rel_pe_calls += 1
+        if rel_pe_calls == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return orig_rel_pe(*args, **kwargs)  # type: ignore[arg-type]
+
+    class _CtxPE:
+        def assemble(self, *_a: object, **_kw: object) -> TurnContext:
+            return _empty_turn_context()
+
+    class _ReplyPE:
+        async def respond(self, *_a: object, **_kw: object) -> str:
+            nonlocal provider_pe_calls
+            provider_pe_calls += 1
+            if provider_pe_calls == 1:
+                raise OSError("temporary provider failure")
+            return "Okay."
+
+    with monkeypatch.context() as mp:
+        mp.setattr(data_pe.store, "release_reconnect_answer", _flaky_rel_pe)
+        svc_pe = TextTurnService(
+            store=data_pe.store,
+            model=data_pe.model,
+            context=_CtxPE(),  # type: ignore[arg-type]
+            responder=_ReplyPE(),
+        )
+        res_pe = asyncio.run(
+            asyncio.wait_for(
+                svc_pe.turn("Hello", "en", session_id=sid_pe, submission_id="pe-1"),
+                3.0,
+            )
+        )
+        assert res_pe.reply == "Okay."
+        assert rel_pe_calls >= 2
+        assert provider_pe_calls == 2
+        row_pe: object = None
+        deadline_pe = time.monotonic() + 3.0
+        while time.monotonic() < deadline_pe:
+            with sqlite3.connect(data_pe.db_path) as db_pe:
+                row_pe = db_pe.execute(
+                    "SELECT reconnect_attempt_token FROM turns WHERE role='user' ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+            if row_pe == (None,):
+                break
+            time.sleep(0.05)
+        assert row_pe == (None,)
