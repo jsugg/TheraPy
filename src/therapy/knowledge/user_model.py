@@ -733,49 +733,88 @@ class UserModel:
         expected_generation: str | None = None,
         adopt_unkeyed: bool = False,
         source_turn_id: int | None = None,
+        require_pending_source_turn: bool = False,
+        busy_timeout_ms: int | None = None,
     ) -> int | None:
         """Append or resolve a session-scoped observation unless blocked."""
         text = text.strip()
         if not text or len(text) > _MAX_QUOTE_CHARS:
             return None
 
-        def _mark_turn_recorded(connection: sqlite3.Connection) -> None:
-            if source_turn_id is None or not self._table_exists(connection, "turns"):
-                return
-            has_obs_state = any(
+        def _has_obs_state_column(connection: sqlite3.Connection) -> bool:
+            return self._table_exists(connection, "turns") and any(
                 str(col["name"]) == "observation_state"
                 for col in connection.execute("PRAGMA table_info(turns)")
             )
-            if has_obs_state:
-                connection.execute(
-                    "UPDATE turns SET observation_state = 'recorded' WHERE id = ?",
-                    (source_turn_id,),
-                )
+
+        def _mark_turn_recorded(
+            connection: sqlite3.Connection, has_obs_state: bool
+        ) -> None:
+            if source_turn_id is None or not has_obs_state:
+                return
+            connection.execute(
+                "UPDATE turns SET observation_state = 'recorded' WHERE id = ?",
+                (source_turn_id,),
+            )
 
         with self._connect() as connection:
+            if busy_timeout_ms is not None:
+                connection.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
+                if expected_generation is not None:
+                    from therapy.database import owner_generation
+
+                    if owner_generation(connection) != expected_generation:
+                        return None
+                if require_stored_session and session_id is not None:
+                    session_row = connection.execute(
+                        "SELECT 1 FROM sessions WHERE id = ?",
+                        (session_id,),
+                    ).fetchone()
+                    if session_row is None:
+                        return None
+                has_obs_state = (
+                    _has_obs_state_column(connection)
+                    if source_turn_id is not None
+                    else False
+                )
+                if source_turn_id is not None and has_obs_state:
+                    turn_row = connection.execute(
+                        "SELECT session_id, observation_state FROM turns WHERE id = ?",
+                        (source_turn_id,),
+                    ).fetchone()
+                    if turn_row is None:
+                        return None
+                    if (
+                        session_id is not None
+                        and str(turn_row["session_id"]) != session_id
+                    ):
+                        return None
+                    obs_state = (
+                        str(turn_row["observation_state"])
+                        if turn_row["observation_state"] is not None
+                        else None
+                    )
+                    if obs_state == "recorded":
+                        if client_turn_id is not None:
+                            done_obs = connection.execute(
+                                "SELECT id FROM observation_inbox WHERE client_turn_id = ?",
+                                (client_turn_id,),
+                            ).fetchone()
+                            if done_obs is not None:
+                                return cast(int, done_obs["id"])
+                        return None
+                    if require_pending_source_turn and obs_state != "pending":
+                        return None
                 boundary_rows = connection.execute(
                     "SELECT value FROM boundaries WHERE kind = 'never_store'"
                 ).fetchall()
                 lowered = text.casefold()
                 if any(str(r["value"]).casefold() in lowered for r in boundary_rows):
                     _record_suppression("turn")
-                    _mark_turn_recorded(connection)
+                    _mark_turn_recorded(connection, has_obs_state)
                     return None
-                if require_stored_session or expected_generation is not None:
-                    if expected_generation is not None:
-                        from therapy.database import owner_generation
-
-                        if owner_generation(connection) != expected_generation:
-                            return None
-                    if require_stored_session and session_id is not None:
-                        session_row = connection.execute(
-                            "SELECT 1 FROM sessions WHERE id = ?",
-                            (session_id,),
-                        ).fetchone()
-                        if session_row is None:
-                            return None
                 if (
                     adopt_unkeyed
                     and client_turn_id is not None
@@ -786,23 +825,41 @@ class UserModel:
                         (client_turn_id,),
                     ).fetchone()
                     if keyed is not None:
-                        _mark_turn_recorded(connection)
+                        _mark_turn_recorded(connection, has_obs_state)
                         return cast(int, keyed["id"])
-                    unkeyed = connection.execute(
+                    unkeyed_rows = connection.execute(
                         """
                         SELECT id FROM observation_inbox
-                        WHERE session_id = ? AND text = ? AND client_turn_id IS NULL
-                        ORDER BY id ASC LIMIT 1
+                        WHERE session_id = ? AND text = ? AND language IS ?
+                          AND client_turn_id IS NULL
+                        ORDER BY id ASC
                         """,
-                        (session_id, text),
-                    ).fetchone()
-                    if unkeyed is not None:
-                        existing_id = cast(int, unkeyed["id"])
+                        (session_id, text, language),
+                    ).fetchall()
+                    earlier_unpaired = 0
+                    if source_turn_id is not None and has_obs_state:
+                        earlier_row = connection.execute(
+                            """
+                            SELECT COUNT(*) AS cnt FROM turns t
+                            WHERE t.role = 'user' AND t.modality = 'text'
+                              AND t.session_id = ? AND t.text = ? AND t.language IS ?
+                              AND t.id < ? AND t.observation_state IS NULL
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM observation_inbox oi
+                                  WHERE oi.client_turn_id = 'http-turn:' || t.session_id || ':' || t.id
+                              )
+                            """,
+                            (session_id, text, language, source_turn_id),
+                        ).fetchone()
+                        if earlier_row is not None:
+                            earlier_unpaired = int(earlier_row["cnt"])
+                    if len(unkeyed_rows) > earlier_unpaired:
+                        existing_id = cast(int, unkeyed_rows[earlier_unpaired]["id"])
                         connection.execute(
                             "UPDATE observation_inbox SET client_turn_id = ? WHERE id = ?",
                             (client_turn_id, existing_id),
                         )
-                        _mark_turn_recorded(connection)
+                        _mark_turn_recorded(connection, has_obs_state)
                         return existing_id
                 cursor = connection.execute(
                     """
@@ -817,7 +874,7 @@ class UserModel:
                 )
                 inserted = cursor.fetchone()
                 if inserted is not None:
-                    _mark_turn_recorded(connection)
+                    _mark_turn_recorded(connection, has_obs_state)
                     return cast(int, inserted["id"])
                 if client_turn_id is None:
                     raise RuntimeError("SQLite did not return an observation id")
@@ -829,7 +886,7 @@ class UserModel:
                     raise RuntimeError(
                         "SQLite did not resolve the existing observation id"
                     )
-                _mark_turn_recorded(connection)
+                _mark_turn_recorded(connection, has_obs_state)
                 return cast(int, existing["id"])
 
     def drain_pending_turn_observations(
@@ -837,45 +894,63 @@ class UserModel:
         *,
         before_turn_id: int | None = None,
         expected_generation: str | None = None,
+        busy_timeout_ms: int | None = None,
     ) -> int:
         """Deliver durable pending HTTP turn observations surviving crashes or retry exhaustion."""
+        from therapy.database import owner_generation
+
         pending_rows: list[tuple[int, str, str, str | None]] = []
+        effective_generation: str | None = expected_generation
         with self._connect() as connection:
-            if not self._table_exists(connection, "turns"):
-                return 0
-            if not any(
-                str(col["name"]) == "observation_state"
-                for col in connection.execute("PRAGMA table_info(turns)")
-            ):
-                return 0
-            if before_turn_id is not None:
-                rows = connection.execute(
-                    """
-                    SELECT id, session_id, text, language FROM turns
-                    WHERE role = 'user' AND modality = 'text'
-                      AND observation_state = 'pending' AND id < ?
-                    ORDER BY id ASC
-                    """,
-                    (before_turn_id,),
-                ).fetchall()
-            else:
-                rows = connection.execute(
-                    """
-                    SELECT id, session_id, text, language FROM turns
-                    WHERE role = 'user' AND modality = 'text'
-                      AND observation_state = 'pending'
-                    ORDER BY id ASC
-                    """
-                ).fetchall()
-            for row in rows:
-                pending_rows.append(
-                    (
-                        int(row["id"]),
-                        str(row["session_id"]),
-                        str(row["text"] or ""),
-                        str(row["language"]) if row["language"] is not None else None,
+            if busy_timeout_ms is not None:
+                connection.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+            connection.execute("BEGIN")
+            try:
+                if not self._table_exists(connection, "turns"):
+                    return 0
+                if not any(
+                    str(col["name"]) == "observation_state"
+                    for col in connection.execute("PRAGMA table_info(turns)")
+                ):
+                    return 0
+                read_generation = owner_generation(connection)
+                if (
+                    expected_generation is not None
+                    and read_generation != expected_generation
+                ):
+                    return 0
+                effective_generation = expected_generation or read_generation
+                if before_turn_id is not None:
+                    rows = connection.execute(
+                        """
+                        SELECT id, session_id, text, language FROM turns
+                        WHERE role = 'user' AND modality = 'text'
+                          AND observation_state = 'pending' AND id < ?
+                        ORDER BY id ASC
+                        """,
+                        (before_turn_id,),
+                    ).fetchall()
+                else:
+                    rows = connection.execute(
+                        """
+                        SELECT id, session_id, text, language FROM turns
+                        WHERE role = 'user' AND modality = 'text'
+                          AND observation_state = 'pending'
+                        ORDER BY id ASC
+                        """
+                    ).fetchall()
+                for row in rows:
+                    pending_rows.append(
+                        (
+                            int(row["id"]),
+                            str(row["session_id"]),
+                            str(row["text"] or ""),
+                            str(row["language"]) if row["language"] is not None else None,
+                        )
                     )
-                )
+            finally:
+                if connection.in_transaction:
+                    connection.rollback()
         drained = 0
         for tid, sid, text, lang in pending_rows:
             self.add_observation(
@@ -884,11 +959,73 @@ class UserModel:
                 language=lang,
                 client_turn_id=f"http-turn:{sid}:{tid}",
                 require_stored_session=True,
-                expected_generation=expected_generation,
+                expected_generation=effective_generation,
                 source_turn_id=tid,
+                require_pending_source_turn=True,
+                busy_timeout_ms=busy_timeout_ms,
             )
             drained += 1
         return drained
+
+    @staticmethod
+    def synthesize_pending_turn_observations(
+        raw_turns: Sequence[Mapping[str, object]],
+        inbox_rows: Sequence[Mapping[str, object]],
+        boundary_rows: Sequence[Mapping[str, object]],
+    ) -> list[dict[str, object]]:
+        """Materialize unresolved pending turn observations from one consistent snapshot."""
+        existing_keys: set[str] = {
+            str(row["client_turn_id"])
+            for row in inbox_rows
+            if row.get("client_turn_id") is not None
+        }
+        existing_ids: list[int] = [
+            raw_id
+            for row in inbox_rows
+            if isinstance((raw_id := row.get("id")), int) and not isinstance(raw_id, bool)
+        ]
+        next_id = max(existing_ids, default=0) + 1
+        suppressed_values = [
+            str(row["value"]).casefold()
+            for row in boundary_rows
+            if row.get("kind") == "never_store" and row.get("value")
+        ]
+        synthesized: list[dict[str, object]] = []
+        for turn in raw_turns:
+            if (
+                turn.get("role") != "user"
+                or turn.get("modality") != "text"
+                or turn.get("observation_state") != "pending"
+            ):
+                continue
+            tid = turn.get("id")
+            sid = turn.get("session_id")
+            if type(tid) is not int or not isinstance(sid, str):
+                continue
+            key = f"http-turn:{sid}:{tid}"
+            if key in existing_keys:
+                continue
+            cleaned = str(turn.get("text") or "").strip()
+            if not cleaned or len(cleaned) > _MAX_QUOTE_CHARS:
+                continue
+            lowered = cleaned.casefold()
+            if any(val in lowered for val in suppressed_values):
+                continue
+            existing_keys.add(key)
+            synthesized.append(
+                {
+                    "id": next_id,
+                    "session_id": sid,
+                    "text": cleaned,
+                    "language": turn.get("language"),
+                    "client_turn_id": key,
+                    "created_at": str(turn.get("ts") or _utc_now()),
+                    "processed_at": None,
+                    "distillation_run_id": None,
+                }
+            )
+            next_id += 1
+        return synthesized
 
     def pending_observations(
         self,

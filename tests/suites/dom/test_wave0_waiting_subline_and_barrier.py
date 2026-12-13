@@ -996,3 +996,132 @@ def test_waiting_subline_skips_voice_placeholder_and_keeps_fifo_across_rapid_sen
     )
     assert reconciled_rows == [["2", peer2_words], ["3", peer2_words]]
     app.page.evaluate("() => { activeTranscriptGeneration = null; authoritativeTranscript = null; }")
+
+    # 21. R13 P2 #3: late keyed RTC echo matching the browser's own outgoing submission ID
+    #     must NOT duplicate a recovered single send ([1] stays [1]) and must NOT remove a
+    #     second identical still-pending send ([1, None] stays [1, None]) across session,
+    #     full status, and cursor delta recovery.
+    for delivery_mode in ("session", "status", "delta"):
+        for pending_copies in (1, 2):
+            keyed_sid = f"keyed-late-{delivery_mode}-{pending_copies}"
+            keyed_words = "Can you repeat that?"
+            app.page.evaluate("() => { resetTranscript(true); historyLoaded = false; }")
+            init_payload = {
+                "session": {"id": keyed_sid},
+                "turns": [],
+                "voice_intakes": [
+                    {
+                        "turn_id": "rec-keyed-r13",
+                        "session_id": keyed_sid,
+                        "ordinal": 1,
+                        "status": "processing",
+                        "revision": 1,
+                    }
+                ],
+                "cursor": 0,
+            }
+            app.receive(
+                {
+                    "type": "session",
+                    "session_id": keyed_sid,
+                    "resumed": True,
+                    "owner_generation": "gen-r13-keyed",
+                    "turns": [],
+                    "voice_intakes": init_payload["voice_intakes"],
+                }
+            )
+            if delivery_mode == "delta":
+                app.page.evaluate(
+                    "([sid, detail]) => noteConversationRead(sid, detail)",
+                    [keyed_sid, init_payload],
+                )
+            sent_before = len(app.sent())
+            for _ in range(pending_copies):
+                app.type_message(keyed_words)
+            new_sends = [
+                m
+                for m in app.sent()[sent_before:]
+                if m.get("type") == "user_text" and m.get("text") == keyed_words
+            ]
+            assert len(new_sends) == pending_copies
+            own_key = new_sends[0]["client_turn_id"]
+            assert isinstance(own_key, str)
+            assert own_key.startswith("webrtc-text:")
+            v_rec = {
+                "id": 2,
+                "session_id": keyed_sid,
+                "role": "user",
+                "text": "My recording.",
+                "modality": "voice",
+                "language": "en",
+                "presentation_seq": 1,
+                "client_turn_id": "rec-keyed-r13",
+                "has_audio": True,
+            }
+            q_rec = {
+                "id": 1,
+                "session_id": keyed_sid,
+                "role": "user",
+                "text": keyed_words,
+                "modality": "text",
+                "language": "en",
+                "presentation_seq": 2,
+                "client_turn_id": own_key,
+            }
+            if delivery_mode == "session":
+                app.receive(
+                    {
+                        "type": "session",
+                        "session_id": keyed_sid,
+                        "resumed": True,
+                        "owner_generation": "gen-r13-keyed",
+                        "turns": [v_rec, q_rec],
+                        "voice_intakes": [],
+                    }
+                )
+            elif delivery_mode == "status":
+                app.api[f"/api/sessions/{keyed_sid}"] = {
+                    "session": {"id": keyed_sid},
+                    "turns": [v_rec, q_rec],
+                    "voice_intakes": [],
+                    "cursor": 2,
+                }
+                app.page.evaluate(
+                    "async () => await refreshDurableVoiceStatus('rec-keyed-r13', { requested: true })"
+                )
+            else:
+                app.api[f"/api/sessions/{keyed_sid}"] = {
+                    "session": {"id": keyed_sid},
+                    "turns": [v_rec, q_rec],
+                    "voice_intakes": [],
+                    "delta": True,
+                    "cursor": 2,
+                }
+                app.page.evaluate(
+                    "async () => await refreshDurableVoiceStatus('rec-keyed-r13', { requested: true })"
+                )
+            expected_typed = [["1", keyed_words]] + [[None, keyed_words]] * (pending_copies - 1)
+            before_typed = app.page.locator("#chat .msg.user[data-typed-turn]").evaluate_all(
+                "(els) => els.map((e) => [e.dataset.turnId || null, e.textContent])"
+            )
+            assert before_typed == expected_typed, (delivery_mode, pending_copies, before_typed)
+            app.receive(
+                {
+                    "type": "transcript",
+                    "role": "user",
+                    "modality": "text",
+                    "language": "en",
+                    "session_id": keyed_sid,
+                    "pc_id": cur_peer,
+                    "row_id": 1,
+                    "text": keyed_words,
+                    "client_turn_id": own_key,
+                    "presentation_seq": 2,
+                    "owner_generation": "gen-r13-keyed",
+                }
+            )
+            after_typed = app.page.locator("#chat .msg.user[data-typed-turn]").evaluate_all(
+                "(els) => els.map((e) => [e.dataset.turnId || null, e.textContent])"
+            )
+            assert after_typed == expected_typed, (delivery_mode, pending_copies, after_typed)
+    app.page.evaluate("() => { activeTranscriptGeneration = null; authoritativeTranscript = null; }")

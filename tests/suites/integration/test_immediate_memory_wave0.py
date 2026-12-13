@@ -2936,3 +2936,437 @@ def test_r12_durable_observation_recovery_single_post_retry_and_distinct_upgrade
                 ("Rio.", "en"),
                 ("Rio.", "pt"),
             ]
+
+
+def test_r13_export_restore_generation_replay_suppression_legacy_pair_and_wire_key(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """Permanent regressions for Wave 0 R13 P1 #1/#2, P2 #4/#5, and P3 #6."""
+    import json
+    import sqlite3
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.suites.integration import test_voice_turn_pipeline as vp
+    from tests.utils.type_contracts import HttpTestClient
+    from tests.utils.voice_pipeline_scenario import finalizing_runner
+    from therapy.integrations.pipecat import pipeline as pipe_mod
+    from therapy.knowledge.user_model import UserModel
+    from therapy.memory.store import MemoryStore
+    from therapy.server import app as server_app
+
+    def _restore_json(client: HttpTestClient, archive: dict[str, object]) -> None:
+        resp = client.post(
+            "/api/data/restore",
+            files={
+                "file": (
+                    "archive.json",
+                    json.dumps(archive).encode("utf-8"),
+                    "application/json",
+                )
+            },
+        )
+        assert resp.status_code == 200, resp.text
+
+    def _post_pending(
+        client: HttpTestClient, sid: str, mp: pytest.MonkeyPatch, text: str
+    ) -> None:
+        orig_add = UserModel.add_observation
+
+        def _fail_request_write(
+            self: UserModel, *args: object, **kwargs: object
+        ) -> int | None:
+            if (
+                args
+                and args[0] == text
+                and kwargs.get("expected_generation") is not None
+                and not kwargs.get("require_pending_source_turn")
+            ):
+                raise sqlite3.OperationalError("writer held")
+            return orig_add(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        mp.setattr(UserModel, "add_observation", _fail_request_write)
+        r = client.post(
+            "/api/turn",
+            json={
+                "text": text,
+                "session_id": sid,
+                "client_turn_id": f"pending-{sid[:6]}",
+                "language": "en",
+            },
+        )
+        assert r.status_code == 200, r.text
+        assert not server_app._text_turn_service().model.pending_observations(sid)  # pyright: ignore[reportPrivateUsage]
+
+    # 1. R13 P1 #1: An in-flight export paused between drain's read and its inbox write
+    #    must never write discarded pre-restore data back into a restored session with the same ID.
+    d1 = data_dir / "r13-export-vs-restore"
+    d1.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d1))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+        with TestClient(server_app.app) as raw_c1:
+            c1 = cast(HttpTestClient, raw_c1)
+            sid1 = server_app._text_turn_service().store.create_session()  # pyright: ignore[reportPrivateUsage]
+            baseline1 = cast(dict[str, object], c1.get("/api/data/export").json())
+            fact1 = "My violin is named Lyra."
+            _post_pending(c1, sid1, mp, fact1)
+            read_ev, resume_ev = threading.Event(), threading.Event()
+            orig_add1 = UserModel.add_observation
+
+            def _pause_drain_write(
+                self: UserModel, *args: object, **kwargs: object
+            ) -> int | None:
+                if kwargs.get("source_turn_id") and kwargs.get(
+                    "require_pending_source_turn"
+                ):
+                    read_ev.set()
+                    assert resume_ev.wait(30.0)
+                return orig_add1(self, *args, **kwargs)  # type: ignore[arg-type]
+
+            mp.setattr(UserModel, "add_observation", _pause_drain_write)
+            with ThreadPoolExecutor(1) as ex:
+                exp_fut = ex.submit(c1.get, "/api/data/export")
+                try:
+                    assert read_ev.wait(8.0)
+                    _restore_json(c1, baseline1)
+                finally:
+                    resume_ev.set()
+                assert exp_fut.result(timeout=15.0).status_code == 200
+            after1 = cast(
+                dict[str, list[dict[str, object]]],
+                c1.get("/api/data/export").json()["tables"],
+            )
+            assert [r["text"] for r in after1["turns"] if r["session_id"] == sid1] == []
+            assert [
+                r["text"]
+                for r in after1["observation_inbox"]
+                if r["session_id"] == sid1
+            ] == []
+
+    # 2a. R13 P1 #2 (locked export): exporting while a SQLite writer holds BEGIN IMMEDIATE
+    #     preserves the accepted turn's observation across restore + subsequent turn.
+    d2a = data_dir / "r13-locked-export"
+    d2a.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d2a))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+        with TestClient(server_app.app) as raw_c2a:
+            c2a = cast(HttpTestClient, raw_c2a)
+            svc2a = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+            sid2a = svc2a.store.create_session()
+            assert c2a.get("/api/data/export").status_code == 200
+            fact2a = "My violin is named Lyra."
+            _post_pending(c2a, sid2a, mp, fact2a)
+            with sqlite3.connect(svc2a.store._db_path) as lock_db:  # pyright: ignore[reportPrivateUsage]
+                lock_db.execute("BEGIN IMMEDIATE")
+                exp2a = c2a.get("/api/data/export")
+                lock_db.rollback()
+            assert exp2a.status_code == 200, exp2a.text
+            arch2a = cast(dict[str, object], exp2a.json())
+            _restore_json(c2a, arch2a)
+            assert (
+                c2a.post("/api/turn", json={"text": "Hi.", "language": "en"}).status_code
+                == 200
+            )
+            cur2a = cast(
+                dict[str, list[dict[str, object]]],
+                c2a.get("/api/data/export").json()["tables"],
+            )
+            assert [
+                r["text"]
+                for r in cur2a["turns"]
+                if r["session_id"] == sid2a and r["role"] == "user"
+            ] == [fact2a]
+            assert [
+                r["text"]
+                for r in cur2a["observation_inbox"]
+                if r["session_id"] == sid2a
+            ] == [fact2a]
+
+    # 2b. R13 P1 #2 (post-drain interleaving): a turn committing after export's drain
+    #     and before export's BEGIN snapshot still round-trips its observation on restore.
+    d2b = data_dir / "r13-post-drain-export"
+    d2b.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d2b))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+        with TestClient(server_app.app) as raw_c2b:
+            c2b = cast(HttpTestClient, raw_c2b)
+            sid2b = server_app._text_turn_service().store.create_session()  # pyright: ignore[reportPrivateUsage]
+            drained_ev, go_ev = threading.Event(), threading.Event()
+            orig_drain = UserModel.drain_pending_turn_observations
+
+            def _pause_after_drain(
+                self: UserModel,
+                *,
+                before_turn_id: int | None = None,
+                expected_generation: str | None = None,
+                busy_timeout_ms: int | None = None,
+            ) -> int:
+                count = orig_drain(
+                    self,
+                    before_turn_id=before_turn_id,
+                    expected_generation=expected_generation,
+                    busy_timeout_ms=busy_timeout_ms,
+                )
+                if before_turn_id is None:
+                    drained_ev.set()
+                    assert go_ev.wait(30.0)
+                return count
+
+            mp.setattr(UserModel, "drain_pending_turn_observations", _pause_after_drain)
+            fact2b = "My violin is named Lyra."
+            with ThreadPoolExecutor(1) as ex:
+                exp_fut2b = ex.submit(c2b.get, "/api/data/export")
+                try:
+                    assert drained_ev.wait(10.0)
+                    _post_pending(c2b, sid2b, mp, fact2b)
+                finally:
+                    go_ev.set()
+                resp2b = exp_fut2b.result(timeout=15.0)
+                assert resp2b.status_code == 200
+            snap2b = cast(dict[str, object], resp2b.json())
+            _restore_json(c2b, snap2b)
+            assert (
+                c2b.post(
+                    "/api/turn", json={"text": "Hello again.", "language": "en"}
+                ).status_code
+                == 200
+            )
+            cur2b = cast(
+                dict[str, list[dict[str, object]]],
+                c2b.get("/api/data/export").json()["tables"],
+            )
+            assert [
+                r["text"]
+                for r in cur2b["observation_inbox"]
+                if r["session_id"] == sid2b
+            ] == [fact2b]
+
+    # 3. R13 P2 #4: Replaying a previously never_store-suppressed submission after removing
+    #    the boundary (both directly and after export/restore) stays suppressed, while a fresh
+    #    distinct submission after removal is recorded normally.
+    d3 = data_dir / "r13-replay-suppressed"
+    d3.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d3))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+        with TestClient(server_app.app) as raw_c3:
+            c3 = cast(HttpTestClient, raw_c3)
+            sid3 = server_app._text_turn_service().store.create_session()  # pyright: ignore[reportPrivateUsage]
+            bnd = {"kind": "never_store", "value": "Lyra"}
+            assert c3.post("/api/graph/boundaries", json=bnd).status_code == 200
+            body3 = {
+                "session_id": sid3,
+                "language": "en",
+                "text": "My violin is named Lyra.",
+                "client_turn_id": "suppressed-1",
+            }
+            first3 = c3.post("/api/turn", json=body3)
+            assert first3.status_code == 200
+            snap3 = cast(dict[str, object], c3.get("/api/data/export").json())
+            assert (
+                c3.request("DELETE", "/api/graph/boundaries", json=bnd).status_code
+                == 200
+            )
+            replay3 = c3.post("/api/turn", json=body3)
+            assert replay3.status_code == 200
+            assert replay3.json()["answer_id"] == first3.json()["answer_id"]
+            notes3 = [
+                r["text"]
+                for r in cast(
+                    list[dict[str, object]],
+                    cast(dict[str, object], c3.get("/api/data/export").json()["tables"])[
+                        "observation_inbox"
+                    ],
+                )
+                if r["session_id"] == sid3
+            ]
+            assert notes3 == []
+            # Restore suppressed backup, remove boundary again, replay same submission: still suppressed.
+            _restore_json(c3, snap3)
+            assert (
+                c3.request("DELETE", "/api/graph/boundaries", json=bnd).status_code
+                == 200
+            )
+            replay3_restored = c3.post("/api/turn", json=body3)
+            assert replay3_restored.status_code == 200
+            notes3_restored = [
+                r["text"]
+                for r in cast(
+                    list[dict[str, object]],
+                    cast(dict[str, object], c3.get("/api/data/export").json()["tables"])[
+                        "observation_inbox"
+                    ],
+                )
+                if r["session_id"] == sid3
+            ]
+            assert notes3_restored == []
+            # A new distinct submission after boundary removal records normally.
+            fresh3 = c3.post("/api/turn", json={**body3, "client_turn_id": "fresh-2"})
+            assert fresh3.status_code == 200
+            notes3_fresh = [
+                r["text"]
+                for r in cast(
+                    list[dict[str, object]],
+                    cast(dict[str, object], c3.get("/api/data/export").json()["tables"])[
+                        "observation_inbox"
+                    ],
+                )
+                if r["session_id"] == sid3
+            ]
+            assert notes3_fresh == ["My violin is named Lyra."]
+
+    # 4. R13 P2 #5: Legacy migration adoption matches stored language AND accounts for
+    #    earlier indistinguishable legacy turns before adopting an unkeyed inbox row.
+    for second_lang in ("pt", "en"):
+        d4 = data_dir / f"r13-legacy-{second_lang}"
+        d4.mkdir()
+        with monkeypatch.context() as mp:
+            mp.setenv("THERAPY_DATA_DIR", str(d4))
+            mp.setenv("THERAPY_TEST_MODE", "1")
+            _reset_app_singletons()
+            with TestClient(server_app.app) as raw_c4:
+                c4 = cast(HttpTestClient, raw_c4)
+                svc4 = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+                sid4 = svc4.store.create_session()
+                # Create both turns through the real HTTP endpoint, then rewrite them into
+                # genuine pre-migration R10 state: turns.observation_state = NULL, only t1's
+                # observation committed unkeyed (client_turn_id = NULL), t2's observation lost.
+                seed1 = c4.post(
+                    "/api/turn",
+                    json={
+                        "session_id": sid4,
+                        "text": "Rio.",
+                        "language": "en",
+                        "client_turn_id": "legacy-one",
+                    },
+                )
+                assert seed1.status_code == 200
+                seed2 = c4.post(
+                    "/api/turn",
+                    json={
+                        "session_id": sid4,
+                        "text": "Rio.",
+                        "language": second_lang,
+                        "client_turn_id": "legacy-two",
+                    },
+                )
+                assert seed2.status_code == 200
+                with svc4.store._connect() as conn4:  # pyright: ignore[reportPrivateUsage]
+                    with conn4:
+                        conn4.execute(
+                            "UPDATE turns SET observation_state = NULL WHERE session_id = ?",
+                            (sid4,),
+                        )
+                        conn4.execute(
+                            "DELETE FROM observation_inbox WHERE session_id = ?",
+                            (sid4,),
+                        )
+                # Only t1's unkeyed observation landed before upgrade; t2's write failed.
+                svc4.model.add_observation(
+                    "Rio.", session_id=sid4, language="en", client_turn_id=None
+                )
+                # Replay t2 first: must NOT steal t1's unkeyed row.
+                r4_two = c4.post(
+                    "/api/turn",
+                    json={
+                        "session_id": sid4,
+                        "text": "Rio.",
+                        "language": second_lang,
+                        "client_turn_id": "legacy-two",
+                    },
+                )
+                assert r4_two.status_code == 200
+                assert r4_two.json()["answer_id"] == seed2.json()["answer_id"]
+                # Replaying t1 afterward adopts t1's own unkeyed row without duplicating.
+                r4_one = c4.post(
+                    "/api/turn",
+                    json={
+                        "session_id": sid4,
+                        "text": "Rio.",
+                        "language": "en",
+                        "client_turn_id": "legacy-one",
+                    },
+                )
+                assert r4_one.status_code == 200
+                assert r4_one.json()["answer_id"] == seed1.json()["answer_id"]
+                obs4 = svc4.model.pending_observations(sid4, include_processed=True)
+                assert [(r["text"], r["language"]) for r in obs4] == [
+                    ("Rio.", "en"),
+                    ("Rio.", second_lang),
+                ]
+
+    # 5. R13 P3 #6: Real Pipecat user_text handler preserves the client-supplied
+    #    webrtc-text:* client_turn_id into BOTH SQLite turns and the emitted RTC echo
+    #    (kills r13-ignore-wire-id mutation).
+    d5 = data_dir / "r13-wire-key"
+    d5.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d5))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        mp.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
+        _reset_app_singletons()
+        st5 = MemoryStore(d5)
+        sid5 = st5.create_session()
+        client_key = "webrtc-text:aabbccddeeff00112233445566778899"
+        mp.setattr(pipe_mod, "SmallWebRTCTransport", vp._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
+        vp._answers_by_name(mp)  # pyright: ignore[reportPrivateUsage]
+        captured_echo: list[dict[str, object]] = []
+
+        async def _deliver_wire(handler: vp._AppMessageHandler, tr: object) -> None:  # pyright: ignore[reportPrivateUsage]
+            await handler(
+                tr,
+                {
+                    "type": "user_text",
+                    "text": "Keep this submission distinct.",
+                    "client_turn_id": client_key,
+                },
+                "local-peer",
+            )
+            out_proc = cast(vp._RecordingTransport, tr).output_processor  # pyright: ignore[reportPrivateUsage]
+
+            def _echoes() -> list[dict[str, object]]:
+                found: list[dict[str, object]] = []
+                for m in out_proc.messages:
+                    if not isinstance(m, dict):
+                        continue
+                    msg = cast(dict[str, object], m)
+                    if (
+                        msg.get("type") == "transcript"
+                        and msg.get("modality") == "text"
+                        and msg.get("role") == "user"
+                    ):
+                        found.append(msg)
+                return found
+
+            await vp._until(lambda: bool(_echoes()), "production user_text echo", 10.0)  # pyright: ignore[reportPrivateUsage]
+            captured_echo.append(_echoes()[0])
+
+        with finalizing_runner(25.0) as runner5:
+            vp._run_bot_with_delivery(  # pyright: ignore[reportPrivateUsage]
+                mp,
+                _deliver_wire,
+                new_session=False,
+                resume_session_id=sid5,
+                runner=runner5,
+            )
+        assert captured_echo
+        assert captured_echo[0].get("client_turn_id") == client_key
+        stored5 = [
+            r
+            for r in st5.session_turns(sid5)
+            if r["role"] == "user" and r["modality"] == "text"
+        ]
+        assert len(stored5) == 1
+        assert stored5[0]["client_turn_id"] == client_key

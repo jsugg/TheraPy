@@ -299,6 +299,8 @@ class TextTurnService:
                     if done.cancelled():
                         return
                     late_active, late_accepted, late_text, late_lang = done.result()
+                    if late_accepted.observation_completed:
+                        return
                     _schedule_background_observation(
                         lambda: self.model.add_observation(
                             late_text,
@@ -352,19 +354,21 @@ class TextTurnService:
         # legacy pre-migration turns (observation_state IS NULL) so retrying a fresh
         # turn can never steal an unrelated earlier unkeyed observation. Also drain
         # any earlier turns left pending by an abrupt restart or exhausted lock.
-        obs_task = _schedule_background_observation(
-            lambda: self.model.add_observation(
-                text,
+        obs_task: asyncio.Task[object] | None = None
+        if not accepted.observation_completed:
+            obs_task = _schedule_background_observation(
+                lambda: self.model.add_observation(
+                    text,
+                    session_id=active,
+                    language=language,
+                    client_turn_id=f"http-turn:{active}:{accepted.turn_id}",
+                    require_stored_session=True,
+                    expected_generation=generation,
+                    adopt_unkeyed=accepted.legacy_observation,
+                    source_turn_id=accepted.turn_id,
+                ),
                 session_id=active,
-                language=language,
-                client_turn_id=f"http-turn:{active}:{accepted.turn_id}",
-                require_stored_session=True,
-                expected_generation=generation,
-                adopt_unkeyed=accepted.legacy_observation,
-                source_turn_id=accepted.turn_id,
-            ),
-            session_id=active,
-        )
+            )
         prior_obs_task = _schedule_background_observation(
             lambda: self.model.drain_pending_turn_observations(
                 before_turn_id=accepted.turn_id,
@@ -520,7 +524,7 @@ class TextTurnService:
         if not prior_obs_task.done():
             with suppress(TimeoutError, Exception):
                 await asyncio.wait_for(asyncio.shield(prior_obs_task), timeout=1.0)
-        if not obs_task.done():
+        if obs_task is not None and not obs_task.done():
             # Give a fast local observation write a brief grace without blocking
             # delivery of a ready reply behind a stalled observation.
             try:

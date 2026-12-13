@@ -1228,24 +1228,39 @@ function reconcileTypedEcho(
       pendingTypedEchoes.splice(i, 1);
     }
   }
+  const hasClientKey = typeof clientTurnId === "string" && clientTurnId.length > 0;
   let index = -1;
-  if (typeof clientTurnId === "string" && clientTurnId) {
+  if (hasClientKey) {
     index = pendingTypedEchoes.findIndex((pending) => pending.clientTurnId === clientTurnId);
-  }
-  if (index < 0) {
+  } else {
     index = pendingTypedEchoes.findIndex((pending) => pending.text === text);
   }
-  if (index < 0) return false;
-  const [{ element, timer }] = pendingTypedEchoes.splice(index, 1);
-  clearTimeout(timer);
   const effectiveSessionId = sessionId || openSessionId || null;
   const alreadyDrawn = turnId != null && effectiveSessionId
     ? messageForTurn(effectiveSessionId, turnId) : null;
+  if (index < 0) {
+    if (!alreadyDrawn) return false;
+    if (hasClientKey && !alreadyDrawn.dataset.clientTurnId) {
+      alreadyDrawn.dataset.clientTurnId = clientTurnId;
+    }
+    if (Number.isSafeInteger(presentationSeq) && alreadyDrawn.dataset.presentationSeq === undefined) {
+      alreadyDrawn.dataset.presentationSeq = String(presentationSeq);
+    }
+    const label = languageLabel(language);
+    if (label && !alreadyDrawn.dataset.language) {
+      alreadyDrawn.dataset.language = label;
+    }
+    rederiveLanguageDividers();
+    if (waitingVoiceTurns.size > 0) syncWaitingVoiceIndicator();
+    return true;
+  }
+  const [{ element, timer }] = pendingTypedEchoes.splice(index, 1);
+  clearTimeout(timer);
   if (alreadyDrawn && alreadyDrawn !== element) {
     // History/status/delta recovery already rendered this canonical turn before
     // the separate RTC echo arrived: retire the superseded optimistic bubble.
     element.remove();
-    if (typeof clientTurnId === "string" && clientTurnId && !alreadyDrawn.dataset.clientTurnId) {
+    if (hasClientKey && !alreadyDrawn.dataset.clientTurnId) {
       alreadyDrawn.dataset.clientTurnId = clientTurnId;
     }
     if (Number.isSafeInteger(presentationSeq) && alreadyDrawn.dataset.presentationSeq === undefined) {

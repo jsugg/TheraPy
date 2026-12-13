@@ -194,6 +194,7 @@ class TurnWriteResult:
     emotion_anchor: EmotionAnchor | None = None
     presentation_seq: int | None = field(default=None, compare=False)
     legacy_observation: bool = field(default=False, compare=False)
+    observation_completed: bool = field(default=False, compare=False)
 
 
 #: A write that answers a user turn either holds the stored answer or lost to it.
@@ -4215,6 +4216,8 @@ class MemoryStore:
                             False,
                             presentation_seq=cast(int | None, row["presentation_seq"]),
                             legacy_observation=row["observation_state"] is None,
+                            observation_completed=str(row["observation_state"] or "")
+                            == "recorded",
                         ),
                         row["text"],
                         row["language"],

@@ -542,21 +542,36 @@ class DataSovereignty:
     def export_snapshot(self) -> dict[str, object]:
         """Return complete inspectable personal rows and owner-owned source/audio files."""
         with suppress(OSError, sqlite3.Error):
-            self.model.drain_pending_turn_observations()
+            self.model.drain_pending_turn_observations(busy_timeout_ms=1500)
         with _sovereignty_stage("export", "tables"):
             with self._connect() as connection:
                 connection.execute("BEGIN")
-                tables = {
-                    table: [
+                raw_turns: list[dict[str, object]] = []
+                tables: dict[str, list[dict[str, object]]] = {}
+                for table in TABLES:
+                    rows = [_sqlite_row(row) for row in connection.execute(f"SELECT * FROM {table}")]
+                    if table == "turns":
+                        raw_turns = rows
+                    internal = _INTERNAL_COLUMNS.get(table, frozenset())
+                    tables[table] = [
                         {
                             key: _encode(value)
-                            for key, value in _sqlite_row(row).items()
-                            if key not in _INTERNAL_COLUMNS.get(table, frozenset())
+                            for key, value in row_dict.items()
+                            if key not in internal
                         }
-                        for row in connection.execute(f"SELECT * FROM {table}")
+                        for row_dict in rows
                     ]
-                    for table in TABLES
-                }
+                # Preserve any accepted user text turns whose observation write
+                # was still pending inside this exact snapshot (e.g. concurrent
+                # writer lock during drain or a turn committed between drain and
+                # BEGIN), without altering archive columns for older builds.
+                synthesized_obs = self.model.synthesize_pending_turn_observations(
+                    raw_turns,
+                    tables.get("observation_inbox", []),
+                    tables.get("boundaries", []),
+                )
+                if synthesized_obs:
+                    tables.setdefault("observation_inbox", []).extend(synthesized_obs)
                 readings = (
                     [
                         _sqlite_row(row)
@@ -868,6 +883,17 @@ class DataSovereignty:
                     for table in reversed(TABLES):
                         connection.execute(f"DELETE FROM {table}")
                 self._insert_snapshot_rows(connection, tables)
+                if any(
+                    str(col["name"]) == "observation_state"
+                    for col in connection.execute("PRAGMA table_info(turns)")
+                ):
+                    connection.execute(
+                        """
+                        UPDATE turns SET observation_state = 'recorded'
+                        WHERE role = 'user' AND modality = 'text'
+                          AND observation_state IS NULL
+                        """
+                    )
                 connection.execute(
                     "CREATE TABLE IF NOT EXISTS owner_restore_generation "
                     "(id INTEGER PRIMARY KEY CHECK(id = 1), token TEXT NOT NULL)"
