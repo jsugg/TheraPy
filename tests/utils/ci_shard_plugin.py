@@ -1,0 +1,198 @@
+"""Pytest plugin for deterministic CI node sharding and shard-verdict reporting.
+
+Inactive unless ``--ci-shard-file`` or ``--ci-shard-report`` is passed.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import cast
+
+import pytest
+
+_OUTCOME_CATEGORIES = ("passed", "failed", "error", "skipped", "xfailed", "xpassed")
+
+
+def _detect_coverage_core() -> dict[str, str | None]:
+    """Inspect the active coverage.py instance, if any, without starting one."""
+    cov_mod = sys.modules.get("coverage")
+    if cov_mod is None:
+        return {"configured": None, "tracer": None}
+    cov_cls = getattr(cov_mod, "Coverage", None)
+    current_fn = getattr(cov_cls, "current", None)
+    active = current_fn() if callable(current_fn) else None
+    if active is None:
+        return {"configured": None, "tracer": None}
+    config = getattr(active, "config", None)
+    configured = getattr(config, "core", None)
+    collector = getattr(active, "_collector", None)
+    tracers = getattr(collector, "tracers", None)
+    tracer_name: str | None = None
+    if isinstance(tracers, list) and tracers:
+        tracer_name = type(cast(list[object], tracers)[0]).__name__
+    return {
+        "configured": str(configured) if configured is not None else None,
+        "tracer": tracer_name,
+    }
+
+
+class _ShardRecorder:
+    def __init__(self, shard_file: Path | None, report_file: Path | None) -> None:
+        self.shard_file = shard_file
+        self.report_file = report_file
+        self.shard_index: int | None = None
+        self.shard_count: int | None = None
+        self.allowed_nodeids: frozenset[str] | None = None
+        self.selected = 0
+        self.coverage_core: dict[str, str | None] = {"configured": None, "tracer": None}
+        self.phases: dict[str, dict[str, float]] = {}
+        self.outcomes: dict[str, str] = {}
+
+    def load_manifest(self) -> None:
+        if self.shard_file is None:
+            return
+        raw = json.loads(self.shard_file.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise pytest.UsageError(f"--ci-shard-file must contain a JSON object: {self.shard_file}")
+        data = cast(dict[str, object], raw)
+        nodeids = data.get("nodeids")
+        if not isinstance(nodeids, list) or not all(isinstance(n, str) for n in cast(list[object], nodeids)):
+            raise pytest.UsageError(f"--ci-shard-file has invalid nodeids: {self.shard_file}")
+        self.shard_index = int(cast(int, data.get("shard_index", 0))) or None
+        self.shard_count = int(cast(int, data.get("shard_count", 0))) or None
+        self.allowed_nodeids = frozenset(cast(list[str], nodeids))
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(
+        self, config: pytest.Config, items: list[pytest.Item],
+    ) -> None:
+        if self.allowed_nodeids is not None:
+            collected_ids = {item.nodeid for item in items}
+            missing = sorted(self.allowed_nodeids - collected_ids)
+            if missing:
+                preview = ", ".join(missing[:5])
+                raise pytest.UsageError(
+                    f"--ci-shard-file names {len(missing)} node(s) not collected "
+                    f"(first: {preview})"
+                )
+            kept = [item for item in items if item.nodeid in self.allowed_nodeids]
+            deselected = [item for item in items if item.nodeid not in self.allowed_nodeids]
+            if deselected:
+                config.hook.pytest_deselected(items=deselected)
+            items[:] = kept
+        self.selected = len(items)
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if self.report_file is not None and self.coverage_core["tracer"] is None:
+            detected = _detect_coverage_core()
+            if detected["tracer"] is not None or detected["configured"] is not None:
+                self.coverage_core = detected
+        nodeid = report.nodeid
+        phases = self.phases.setdefault(nodeid, {"setup_s": 0.0, "call_s": 0.0, "teardown_s": 0.0})
+        phase_key = f"{report.when}_s"
+        if phase_key in phases:
+            phases[phase_key] = float(report.duration)
+        if report.when == "call":
+            if getattr(report, "wasxfail", None) is not None:
+                self.outcomes[nodeid] = "xpassed" if report.passed else "xfailed"
+            else:
+                self.outcomes[nodeid] = str(report.outcome)
+        elif report.when == "setup":
+            if report.failed:
+                self.outcomes[nodeid] = "error"
+            elif report.skipped:
+                self.outcomes[nodeid] = "xfailed" if getattr(report, "wasxfail", None) is not None else "skipped"
+        elif report.when == "teardown" and report.failed:
+            self.outcomes[nodeid] = "error"
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
+        del exitstatus
+        if self.report_file is None or session.config.getoption("collectonly", False):
+            return
+        if self.coverage_core["tracer"] is None:
+            self.coverage_core = _detect_coverage_core()
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--ci-shard-file",
+        action="store",
+        default=None,
+        metavar="PATH",
+        help="JSON shard manifest listing the exact nodeids this CI shard must execute.",
+    )
+    parser.addoption(
+        "--ci-shard-report",
+        action="store",
+        default=None,
+        metavar="PATH",
+        help="Write per-node outcomes, timings, coverage core, and verdict JSON to PATH.",
+    )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    shard_raw = config.getoption("--ci-shard-file")
+    report_raw = config.getoption("--ci-shard-report")
+    if not shard_raw and not report_raw:
+        return
+    recorder = _ShardRecorder(
+        Path(shard_raw) if shard_raw else None,
+        Path(report_raw) if report_raw else None,
+    )
+    recorder.load_manifest()
+    config.pluginmanager.register(recorder, name="ci_shard_recorder")
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    config = session.config
+    if hasattr(config, "workerinput") or config.getoption("collectonly", False):
+        return
+    recorder = config.pluginmanager.get_plugin("ci_shard_recorder")
+    if not isinstance(recorder, _ShardRecorder) or recorder.report_file is None:
+        return
+    reporter = config.pluginmanager.get_plugin("terminalreporter")
+    executed_ids: set[str] = set()
+    if reporter is not None:
+        for category in _OUTCOME_CATEGORIES:
+            for rep in reporter.stats.get(category, ()):
+                if isinstance(rep, pytest.TestReport):
+                    executed_ids.add(rep.nodeid)
+    selected = len(session.items) or recorder.selected
+    executed = len(executed_ids)
+    verdict = "VALID" if selected and executed >= selected else "VOID"
+    from tests.utils.gate_void_plugin import GateVoidPlugin
+
+    voids = GateVoidPlugin.of(config)
+    reds = voids.reds(reporter) if reporter is not None else 0
+    node_outcomes: dict[str, dict[str, object]] = {}
+    for nodeid in sorted(executed_ids | set(recorder.outcomes)):
+        phases = recorder.phases.get(nodeid, {"setup_s": 0.0, "call_s": 0.0, "teardown_s": 0.0})
+        total = phases["setup_s"] + phases["call_s"] + phases["teardown_s"]
+        node_outcomes[nodeid] = {
+            "outcome": recorder.outcomes.get(nodeid, "unknown"),
+            "setup_s": round(phases["setup_s"], 4),
+            "call_s": round(phases["call_s"], 4),
+            "teardown_s": round(phases["teardown_s"], 4),
+            "total_s": round(total, 4),
+        }
+    payload = {
+        "shard_index": recorder.shard_index,
+        "shard_count": recorder.shard_count,
+        "selected": selected,
+        "executed": executed,
+        "verdict": verdict,
+        "void": voids.voids,
+        "red": reds,
+        "exitstatus": int(session.exitstatus),
+        "coverage_core": recorder.coverage_core,
+        "node_outcomes": node_outcomes,
+    }
+    recorder.report_file.parent.mkdir(parents=True, exist_ok=True)
+    recorder.report_file.write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )

@@ -113,6 +113,8 @@ pytest_plugins = (
     "tests.utils.gate_void_plugin",
     # Kills a node that never returns, so a lane fails instead of hanging.
     "tests.utils.hard_timeout_plugin",
+    # Deterministic CI node-sharding filter and shard-verdict JSON writer (opt-in flags).
+    "tests.utils.ci_shard_plugin",
 )
 
 
