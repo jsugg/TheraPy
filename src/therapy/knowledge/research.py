@@ -500,6 +500,10 @@ class ResearchKB:
                                 review_blocks=int(counts["review"]),
                             )
                         elif locked_existing is None:
+                            if not artifact.is_file():
+                                artifact = self._write_artifact(digest, filename, data)
+                                wrote_new_artifact = True
+                                written_artifact = artifact
                             cursor = connection.execute(
                                 """
                                 INSERT INTO research_documents (
@@ -547,6 +551,10 @@ class ResearchKB:
                                 artifact = locked_path
                             elif locked_path is not None and locked_path.resolve() != artifact.resolve():
                                 retired_artifact = locked_path
+                            if not artifact.is_file():
+                                artifact = self._write_artifact(digest, filename, data)
+                                wrote_new_artifact = True
+                                written_artifact = artifact
                             connection.execute(
                                 "DELETE FROM research_blocks WHERE doc_id = ?",
                                 (document_id,),
@@ -583,6 +591,9 @@ class ResearchKB:
                             )
                         if concurrent_duplicate is None:
                             self._insert_blocks(connection, document_id, extracted)
+                            from therapy.database import bump_owner_memory_revision
+
+                            bump_owner_memory_revision(connection)
         except Exception:
             for candidate in (artifact, written_artifact):
                 if candidate is None:
@@ -781,15 +792,29 @@ class ResearchKB:
                                     if text
                                 ):
                                     continue
-                            current_block_ids = {
-                                int(r["id"])
+                            current_snapshot = [
+                                (
+                                    int(r["id"]),
+                                    str(r["anchor"]),
+                                    str(r["text"]),
+                                    int(r["needs_review"]),
+                                )
                                 for r in connection.execute(
-                                    "SELECT id FROM research_blocks WHERE doc_id = ?",
+                                    "SELECT id, anchor, text, needs_review "
+                                    "FROM research_blocks WHERE doc_id = ? ORDER BY id",
                                     (doc_id,),
                                 )
-                            }
-                            expected_block_ids = {int(r["id"]) for r in rows}
-                            if current_block_ids != expected_block_ids:
+                            ]
+                            expected_snapshot = [
+                                (
+                                    int(r["id"]),
+                                    str(r["anchor"]),
+                                    str(r["text"]),
+                                    int(r["needs_review"]),
+                                )
+                                for r in rows
+                            ]
+                            if current_snapshot != expected_snapshot:
                                 continue
                             connection.execute(
                                 "DELETE FROM research_index WHERE doc_id = ?",
@@ -1276,6 +1301,9 @@ class ResearchKB:
                     "updated_at = ? WHERE id = ?",
                     (markdown, status, now, document_id),
                 )
+                from therapy.database import bump_owner_memory_revision
+
+                bump_owner_memory_revision(connection)
         self.reindex(document_id)
         return True
 
@@ -1313,6 +1341,9 @@ class ResearchKB:
                 connection.execute(
                     "DELETE FROM research_documents WHERE id = ?", (document_id,)
                 )
+                from therapy.database import bump_owner_memory_revision
+
+                bump_owner_memory_revision(connection)
         if artifact is not None:
             try:
                 with _research_stage("artifact"):

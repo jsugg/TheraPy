@@ -7562,6 +7562,7 @@ class TurnRelay(FrameProcessor):
         clock: TurnClock | None = None,
         claim_is_current: Callable[[str, str], bool] | None = None,
         defer_voice_reply: bool = False,
+        memory_revision: Callable[[], object] | None = None,
     ) -> None:
         _initialize_frame_processor(self)
         self._language: str | None = None
@@ -7573,6 +7574,7 @@ class TurnRelay(FrameProcessor):
         self._reply_language = reply_language
         self._defer_voice_reply = defer_voice_reply
         self._memory_refresher = memory_refresher
+        self._memory_revision = memory_revision
         self._turn_clock = clock or TurnClock()
         self._persona = persona
         self._turn_buffer = turn_buffer
@@ -8051,11 +8053,31 @@ class TurnRelay(FrameProcessor):
                                 turn_id=getattr(frame, "client_turn_id", None),
                             )
                             raise
+                    voice_note_rev = (
+                        self._memory_revision()
+                        if self._memory_revision is not None
+                        else None
+                    )
+                    rev_reader = self._memory_revision
+
+                    def _apply_voice_memory(
+                        messages: list[LLMContextMessage],
+                        note: str | None = memory_note,
+                        expected_rev: object = voice_note_rev,
+                        reader: Callable[[], object] | None = rev_reader,
+                    ) -> list[LLMContextMessage]:
+                        if (
+                            note
+                            and expected_rev is not None
+                            and reader is not None
+                            and reader() != expected_rev
+                        ):
+                            return _replace_pipecat_context(messages, None)
+                        return _replace_pipecat_context(messages, note)
+
                     await self.push_frame(
                         LLMMessagesTransformFrame(
-                            transform=lambda messages: _replace_pipecat_context(
-                                messages, memory_note
-                            ),
+                            transform=_apply_voice_memory,
                             run_llm=False,
                         )
                     )
@@ -8964,6 +8986,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
         typed_request_arrived: Callable[[], None] = lambda: None,
         barged_in: Callable[[Iterable[object]], tuple[_BargedInReply, ...]] = lambda _turns: (),
         prepare_voice_reply: Callable[[_ReplyRequestFrame], tuple[Frame, ...]] | None = None,
+        validate_memory: Callable[[LLMContextFrame], None] | None = None,
     ) -> None:
         _initialize_frame_processor(self)
         self._typed_request_arrived = typed_request_arrived
@@ -8979,6 +9002,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
         self._admit = admit
         self._prepare_shared = prepare_shared
         self._prepare_voice_reply = prepare_voice_reply
+        self._validate_memory = validate_memory
         self._dispatch_reconnect = dispatch_reconnect
         self._on_dropped = on_dropped
 
@@ -9099,6 +9123,8 @@ class _ForegroundReplyDeadline(FrameProcessor):
                             snapshot.metadata[_POLICY_USER_TURN] = frame.metadata[_POLICY_USER_TURN]
                 for settings in output:
                     await self.push_frame(settings, direction)
+            if self._validate_memory is not None:
+                self._validate_memory(frame)
             frame = _provider_request(frame)
             if self._guarded_provider is not None:
                 guarded = await self._guarded_provider(frame)
@@ -14253,13 +14279,16 @@ async def run_bot(
             return owner_memory_revision(conn)
 
     def _turn_context_has_private(turn_context: TurnContext) -> bool:
-        from therapy.knowledge.user_model import GraphContext, boundary_matches
+        from therapy.knowledge.user_model import boundary_matches
 
-        graph = cast(GraphContext | None, turn_context.get("graph"))
-        if graph is not None:
+        raw_graph = cast(Mapping[str, object] | None, turn_context.get("graph"))
+        if raw_graph is not None:
             for key in ("identity", "preferences", "goals", "threads", "walk_nodes"):
-                if any(node.get("never_initiate") for node in graph[key]):
-                    return True
+                nodes = raw_graph.get(key)
+                if isinstance(nodes, Sequence) and not isinstance(nodes, (str, bytes)):
+                    for node in cast(Sequence[object], nodes):
+                        if isinstance(node, Mapping) and cast(Mapping[str, object], node).get("never_initiate"):
+                            return True
         ins = turn_context.get("insight")
         if ins is not None:
             if ins["claim_kind"] == "node":
@@ -16449,6 +16478,7 @@ async def run_bot(
         clock=turn_clock,
         claim_is_current=_claim_is_current,
         defer_voice_reply=True,
+        memory_revision=_memory_privacy_revision,
     )
     if test_mode:
         tts: FrameProcessor = _DeterministicTestTTS()
@@ -17679,6 +17709,10 @@ async def run_bot(
                 _voice_dispatch_key(current),
             )
 
+        guarded_memory_rev = (
+            latest_memory_revision if memory_refreshed else opening_memory_revision
+        )
+
         async def generate(effective: ReplyDispatch) -> str:
             nonlocal current
             current = effective
@@ -17689,6 +17723,10 @@ async def run_bot(
                     style_user_set=effective.context.style_user_set,
                     crisis_country=effective.context.country, override=effective.override,
                 )
+                memory_stale = (
+                    guarded_memory_rev is not None
+                    and _memory_privacy_revision() != guarded_memory_rev
+                )
                 return [
                     {"role": "system", "content": prompt},
                     *[
@@ -17696,6 +17734,7 @@ async def run_bot(
                         for message in frame.context.get_messages()[1:]
                         if isinstance(message, dict)
                         and isinstance(content := message.get("content"), str)
+                        and not (memory_stale and _is_memory_note(message))
                     ],
                 ]
 
@@ -17709,6 +17748,18 @@ async def run_bot(
             return reply, _voice_dispatch_key(current)
 
         return _GuardedVoiceReply(guarded, policy_fallback)
+
+    def _validate_request_memory(frame: LLMContextFrame) -> None:
+        expected_rev = (
+            latest_memory_revision if memory_refreshed else opening_memory_revision
+        )
+        if expected_rev is not None and _memory_privacy_revision() != expected_rev:
+            frame.context.set_messages(
+                _replace_pipecat_context(frame.context.get_messages(), None)
+            )
+            pending_opening_insight.clear()
+            pending_voice_insight.clear()
+            pending_turn_insights.clear()
 
     pipeline = Pipeline(
         stages
@@ -17733,6 +17784,7 @@ async def run_bot(
                 admit=_admit_reply_off_loop,
                 prepare_shared=_prepare_shared_reply,
                 prepare_voice_reply=turn_relay.prepare_voice_reply,
+                validate_memory=_validate_request_memory,
                 dispatch_reconnect=reply_ledger.dispatch_reconnect,
                 on_dropped=_let_go_of_a_dropped_request,
                 floor=floor_hold,

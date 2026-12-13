@@ -1645,3 +1645,185 @@ def test_r6_legacy_adjacency_handoff_private_location_and_forced_import(
         p for p in kb_f.artifact_dir.rglob("*") if p.is_file() and p.read_bytes() == source_bytes
     ]
     assert kept_copies == []
+
+
+@pytest.mark.parametrize(
+    ("claim", "topic", "lang", "reply", "answer", "heard"),
+    [
+        ("Skips lunch", "lunch", "en", "I notice she skips lunch. Is that right?", "Yes", False),
+        ("Skips lunch", "lunch", "es", "Noto que ella se salta el almuerzo. ¿Es correcto?", "Sí", False),
+        ("Skips lunch", "lunch", "pt", "Notei que ela pula o almoço. Entendi direito?", "Sim", False),
+        ("Skips lunch", "lunch", "es", "Noto que él se salta el almuerzo. ¿Es correcto?", "Sí", False),
+        ("Skips lunch", "lunch", "en", "I notice you skip lunch. Is that right?", "Yes", True),
+        ("Skips lunch", "lunch", "en", "You skip lunch or dinner. Is that right?", "Yes", False),
+        (
+            "Skips lunch",
+            "lunch",
+            "en",
+            "We can talk tomorrow. You skip lunch. Did I get that right about when you want to talk?",
+            "Yes",
+            False,
+        ),
+        (
+            "Enjoys painting and pottery",
+            "pottery",
+            "en",
+            "You enjoy painting and pottery. Is that right?",
+            "Yes",
+            True,
+        ),
+    ],
+)
+def test_r7_consent_pronouns_alternatives_coordination_and_confirmation_tags(
+    tmp_path: Path,
+    claim: str,
+    topic: str,
+    lang: str,
+    reply: str,
+    answer: str,
+    heard: bool,
+) -> None:
+    """R7 #1 & P2 #1: mid-clause 3rd-person pronouns, disjunctions, substantive confirmation questions, and coordinated claims."""
+    test_r3_consent_polarity_paraphrase_and_intervening_turn_contracts(
+        tmp_path, claim, topic, lang, reply, answer, heard
+    )
+
+
+def test_r7_private_person_deleted_episode_index_refresh_ocr_and_forced_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R7 #2, #4, #5, #6, P2 #2, P2 #3, P2 #5: person privacy + interest controls, deleted episode, index maintenance, OCR reindex, forced upload source."""
+    import base64
+
+    from therapy.knowledge import research
+
+    # 1. Shared person name omits private recital in EN/ES/PT; explicit interest/recital raises it.
+    private_cases = [
+        ("en", "My piano recital is with Alex", "What book would Alex enjoy?", False),
+        ("es", "Mi recital de piano es con Alex", "¿Qué libro le gustaría a Alex?", False),
+        ("pt", "Meu recital de piano é com Alex", "Qual livro Alex gostaria de ler?", False),
+        ("en", "My hobby is gardening", "I'm interested in gardening", True),
+        ("es", "Mi afición es la jardinería", "Tengo interés en la jardinería", True),
+        ("pt", "Meu passatempo é a jardinagem", "Tenho interesse em jardinagem", True),
+        ("en", "My piano recital is with Alex", "Can we discuss my piano recital?", True),
+        ("es", "Mi recital de piano es con Alex", "Quiero hablar de mi recital de piano", True),
+        ("pt", "Meu recital de piano é com Alex", "Quero falar do meu recital de piano", True),
+    ]
+    for idx, (lang, claim_stmt, query, expect) in enumerate(private_cases):
+        dp = tmp_path / f"r7_priv_{idx}"
+        dp.mkdir()
+        data_p = DataSovereignty(dp)
+        sid_p = data_p.store.create_session()
+        node_p = data_p.model.add_user_statement("pattern", claim_stmt)
+        assert node_p is not None
+        assert data_p.model.edit_node(node_p, never_initiate=True)
+        ctx_p = ContextAssembler(data_p.model, data_p.store, embedder=SemanticTestEmbedder())
+        note_p = ctx_p.assemble(query, sid_p)["note"] or ""
+        assert (claim_stmt in note_p) == expect, (lang, query, note_p)
+
+    # 2. Deleting an earlier session between recall and HTTP dispatch omits its summary.
+    de = tmp_path / "r7_deleted_episode"
+    de.mkdir()
+    store_e, model_e, sid_e, _claim_e, _svc_e, ctx_e = _make_lunch_fixture(de)
+    prior_e = store_e.create_session()
+    summary_e = "Cobalt lunch in the park."
+    store_e.add_turn(prior_e, "user", "text", "en", summary_e)
+    store_e.end_session(prior_e, summary_e)
+    orig_style_e = store_e.get_conversation_style
+    notes_e: list[str] = []
+
+    def delete_prior_during_style() -> str:
+        style = orig_style_e()
+        model_e.delete_session_evidence(prior_e, remove_derived=True)
+        assert store_e.delete_session(prior_e, mode="remove_derived")
+        return style
+
+    class _EpResponder:
+        async def respond(self, text: str, context: TurnContext, **_kwargs: object) -> str:
+            del text
+            notes_e.append(context["note"] or "")
+            return "Okay."
+
+    monkeypatch.setattr(store_e, "get_conversation_style", delete_prior_during_style)
+    asyncio.run(
+        TextTurnService(store=store_e, model=model_e, context=ctx_e, responder=_EpResponder()).turn(
+            "lunch", "en", session_id=sid_e
+        )
+    )
+    assert store_e.session(prior_e) is None
+    assert len(notes_e) == 1
+    assert summary_e not in notes_e[0]
+
+    # 3. Lazy research index rebuild on embedding revision change keeps unchanged user goals.
+    di = tmp_path / "r7_index_refresh"
+    di.mkdir()
+    data_i = DataSovereignty(di)
+    sid_i = data_i.store.create_session()
+    goal_i = "Prepare a planting checklist"
+    data_i.model.add_user_statement("goal", goal_i)
+    ResearchKB(di, embedder=SemanticEmbedder("v1")).ingest(
+        "Planning guide", "Test publication", "Write a checklist to plan the planting."
+    )
+    ctx_i = ContextAssembler(data_i.model, data_i.store, embedder=SemanticEmbedder("v2"))
+    notes_i: list[str] = []
+
+    class _IdxResponder:
+        async def respond(self, text: str, context: TurnContext, **_kwargs: object) -> str:
+            del text
+            notes_i.append(context["note"] or "")
+            return "Okay."
+
+    svc_i = TextTurnService(store=data_i.store, model=data_i.model, context=ctx_i, responder=_IdxResponder())
+    asyncio.run(svc_i.turn("Planning a checklist", "en", session_id=sid_i))
+    assert len(notes_i) == 1
+    assert goal_i in notes_i[0]
+
+    # 4. Concurrent OCR correction during stale reindex preserves corrected text in search.
+    do = tmp_path / "r7_ocr_race"
+    do.mkdir()
+    kb_o = ResearchKB(do, embedder=SemanticEmbedder())
+    old_txt = "Deep pressure can help with sensory overload."
+    new_txt = "A checklist can help with planning."
+    res_o = kb_o.ingest_bytes(old_txt.encode(), "guide.txt", "text/plain")
+    doc_o = int(res_o["document_id"])
+    doc_detail = kb_o.document(doc_o)
+    assert doc_detail is not None
+    anchor_o = str(cast(list[dict[str, object]], doc_detail["blocks"])[0]["anchor"])
+    orig_embed_o = kb_o.embedder.embed_documents
+
+    def embed_with_correction(texts: list[str]) -> object:
+        vals = orig_embed_o(texts)
+        monkeypatch.setattr(kb_o.embedder, "embed_documents", orig_embed_o)
+        assert kb_o.correct_block(doc_o, anchor_o, new_txt)
+        return vals
+
+    monkeypatch.setattr(kb_o.embedder, "embed_documents", embed_with_correction)
+    kb_o.reindex(doc_o)
+    assert [hit["text"] for hit in kb_o.query("sensory overload")] == []
+    assert [hit["text"] for hit in kb_o.query("planning checklist")] == [new_txt]
+
+    # 5. Forced upload overlapping explicit delete writes fresh source bytes before publishing.
+    df = tmp_path / "r7_force_delete"
+    df.mkdir()
+    kb_f = ResearchKB(df, embedder=SemanticEmbedder())
+    src_f = b"Walking in the park is pleasant."
+    first_f = int(kb_f.ingest_bytes(src_f, "guide.txt", "text/plain")["document_id"])
+    orig_stage_f = research._research_stage  # pyright: ignore[reportPrivateUsage]
+    stage_calls = 0
+
+    @contextmanager
+    def stage_with_delete(name: str) -> Generator[None]:
+        nonlocal stage_calls
+        if name == "db":
+            stage_calls += 1
+            if stage_calls == 2:
+                assert kb_f.delete_document(first_f)
+        with orig_stage_f(name):  # type: ignore[arg-type]
+            yield
+
+    monkeypatch.setattr(research, "_research_stage", stage_with_delete)
+    done_f = kb_f.ingest_bytes(src_f, "guide.txt", "text/plain", force=True)
+    assert done_f["status"] == "indexed"
+    exported_docs = cast(list[dict[str, object]], kb_f.export_all()["documents"])
+    assert len(exported_docs) == 1
+    assert exported_docs[0]["artifact_base64"] == base64.b64encode(src_f).decode()

@@ -349,6 +349,7 @@ class ContextAssembler:
                         max_edges=self.budget.max_edges,
                     )
                 latest_never_store_open = self.model.never_store_topics()
+                latest_never_initiate_open = self.model.never_initiate_topics()
                 with self._connect() as connection:
                     end_gen_open = owner_generation(connection)
                     end_rev_open = owner_memory_revision(connection)
@@ -370,20 +371,19 @@ class ContextAssembler:
                         or latest_never_store_open != never_store_open
                         or end_rev_open != start_rev
                     )
-                    open_surviving_nodes: set[int] = set()
-                    open_surviving_edges: set[int] = set()
+                    open_current_nodes: dict[int, tuple[str, str, bool]] = {}
+                    open_current_edges: dict[int, tuple[str, str]] = {}
                     if not open_gen_changed and open_purged:
-                        open_surviving_nodes = {
-                            int(row[0])
+                        open_current_nodes = {
+                            int(row[0]): (str(row[1]), str(row[2]), bool(row[3]))
                             for row in connection.execute(
-                                "SELECT id FROM nodes WHERE never_initiate = 0 "
-                                "AND status NOT IN ('rejected', 'superseded')"
+                                "SELECT id, statement, status, never_initiate FROM nodes"
                             )
                         }
-                        open_surviving_edges = {
-                            int(row[0])
+                        open_current_edges = {
+                            int(row[0]): (str(row[1]), str(row[2]))
                             for row in connection.execute(
-                                "SELECT id FROM edges WHERE status NOT IN ('rejected', 'superseded')"
+                                "SELECT id, statement, status FROM edges"
                             )
                         }
                 if open_gen_changed:
@@ -402,28 +402,53 @@ class ContextAssembler:
                         return not any(
                             boundary_matches(pattern, text)
                             for pattern in latest_never_store_open
+                        ) and not any(
+                            boundary_matches(pattern, text)
+                            for pattern in latest_never_initiate_open
                         )
 
                     for key in ("identity", "preferences", "goals", "threads", "walk_nodes"):
-                        graph[key] = [
-                            n
-                            for n in graph[key]
-                            if n["id"] in open_surviving_nodes
-                            and _open_not_blocked(n["statement"])
-                        ]
+                        refreshed_nodes: list[GraphNode] = []
+                        for n in graph[key]:
+                            live = open_current_nodes.get(n["id"])
+                            if live is None:
+                                continue
+                            cur_stmt, cur_status, cur_private = live
+                            if cur_private or cur_status in ("rejected", "superseded"):
+                                continue
+                            if not _open_not_blocked(cur_stmt):
+                                continue
+                            refreshed_nodes.append(
+                                {**n, "statement": cur_stmt}
+                                if cur_stmt != n["statement"]
+                                else n
+                            )
+                        graph[key] = refreshed_nodes
                     open_live_ids = {
                         node["id"]
                         for key in ("identity", "preferences", "goals", "threads", "walk_nodes")
                         for node in graph[key]
                     }
-                    graph["walk_edges"] = [
-                        e
-                        for e in graph["walk_edges"]
-                        if e["id"] in open_surviving_edges
-                        and e["src"] in open_live_ids
-                        and e["dst"] in open_live_ids
-                        and _open_not_blocked(e["statement"])
-                    ]
+                    refreshed_edges: list[GraphEdge] = []
+                    for e in graph["walk_edges"]:
+                        live_e = open_current_edges.get(e["id"])
+                        if live_e is None:
+                            continue
+                        cur_e_stmt, cur_e_status = live_e
+                        if (
+                            cur_e_status in ("rejected", "superseded")
+                            or e["src"] not in open_live_ids
+                            or e["dst"] not in open_live_ids
+                            or not _open_not_blocked(cur_e_stmt)
+                        ):
+                            continue
+                        refreshed_edges.append(
+                            {**e, "statement": cur_e_stmt}
+                            if cur_e_stmt != e["statement"]
+                            else e
+                        )
+                    graph["walk_edges"] = refreshed_edges
+                    graph["never_initiate"] = list(latest_never_initiate_open)
                 note = self._render(graph, [], None)
                 graph_count = sum(
                     len(graph[key])
@@ -541,30 +566,35 @@ class ContextAssembler:
                         "resolution": None,
                         "research": "",
                     }
+                current_nodes: dict[int, tuple[str, str, bool]] = {}
+                current_edges: dict[int, tuple[str, str]] = {}
                 surviving_nodes: set[int] = set()
-                private_node_ids: set[int] = set()
                 surviving_edges: set[int] = set()
                 surviving_episodes: set[str] = set()
                 post_research_ids: set[int] = pre_research_ids
                 research_purged_during_recall = False
                 if purge_occurred:
-                    surviving_nodes = {
-                        int(row[0])
+                    current_nodes = {
+                        int(row[0]): (str(row[1]), str(row[2]), bool(row[3]))
                         for row in connection.execute(
-                            "SELECT id FROM nodes WHERE status NOT IN ('rejected', 'superseded')"
+                            "SELECT id, statement, status, never_initiate FROM nodes"
                         )
                     }
-                    private_node_ids = {
-                        int(row[0])
+                    surviving_nodes = {
+                        nid
+                        for nid, (_s, st, _p) in current_nodes.items()
+                        if st not in ("rejected", "superseded")
+                    }
+                    current_edges = {
+                        int(row[0]): (str(row[1]), str(row[2]))
                         for row in connection.execute(
-                            "SELECT id FROM nodes WHERE never_initiate = 1"
+                            "SELECT id, statement, status FROM edges"
                         )
                     }
                     surviving_edges = {
-                        int(row[0])
-                        for row in connection.execute(
-                            "SELECT id FROM edges WHERE status NOT IN ('rejected', 'superseded')"
-                        )
+                        eid
+                        for eid, (_s, st) in current_edges.items()
+                        if st not in ("rejected", "superseded")
                     }
                     surviving_episodes = {
                         str(row[0])
@@ -597,35 +627,60 @@ class ContextAssembler:
                         for pattern in latest_never_store
                     )
 
-                def _allowed_after_change(node: GraphNode) -> bool:
-                    if node["id"] not in surviving_nodes or not _not_blocked(
-                        node["statement"]
-                    ):
-                        return False
-                    if node["id"] in private_node_ids or any(
-                        boundary_matches(pattern, node["statement"])
-                        for pattern in latest_never_initiate
-                    ):
-                        return meaningful_topic_overlap(topic, node["statement"])
+                def _topic_allows_boundaries(text: str) -> bool:
+                    for pattern in latest_never_initiate:
+                        if boundary_matches(pattern, text) and not (
+                            boundary_matches(pattern, topic)
+                            or meaningful_topic_overlap(topic, pattern)
+                        ):
+                            return False
                     return True
 
                 for key in ("identity", "preferences", "goals", "threads", "walk_nodes"):
-                    graph[key] = [
-                        n for n in graph[key] if _allowed_after_change(n)
-                    ]
+                    refreshed: list[GraphNode] = []
+                    for n in graph[key]:
+                        live = current_nodes.get(n["id"])
+                        if live is None:
+                            continue
+                        cur_stmt, cur_status, cur_private = live
+                        if cur_status in ("rejected", "superseded"):
+                            continue
+                        if not _not_blocked(cur_stmt) or not _topic_allows_boundaries(cur_stmt):
+                            continue
+                        if cur_private and not meaningful_topic_overlap(topic, cur_stmt):
+                            continue
+                        refreshed.append(
+                            {**n, "statement": cur_stmt, "never_initiate": cur_private}
+                            if cur_stmt != n["statement"] or cur_private != n.get("never_initiate")
+                            else n
+                        )
+                    graph[key] = refreshed
                 live_ids = {
                     node["id"]
                     for key in ("identity", "preferences", "goals", "threads", "walk_nodes")
                     for node in graph[key]
                 }
-                graph["walk_edges"] = [
-                    e
-                    for e in graph["walk_edges"]
-                    if e["id"] in surviving_edges
-                    and e["src"] in live_ids
-                    and e["dst"] in live_ids
-                    and _not_blocked(e["statement"])
-                ]
+                refreshed_topical_edges: list[GraphEdge] = []
+                for e in graph["walk_edges"]:
+                    live_e = current_edges.get(e["id"])
+                    if live_e is None:
+                        continue
+                    cur_e_stmt, cur_e_status = live_e
+                    if (
+                        cur_e_status in ("rejected", "superseded")
+                        or e["src"] not in live_ids
+                        or e["dst"] not in live_ids
+                        or not _not_blocked(cur_e_stmt)
+                        or not _topic_allows_boundaries(cur_e_stmt)
+                    ):
+                        continue
+                    refreshed_topical_edges.append(
+                        {**e, "statement": cur_e_stmt}
+                        if cur_e_stmt != e["statement"]
+                        else e
+                    )
+                graph["walk_edges"] = refreshed_topical_edges
+                graph["never_initiate"] = list(latest_never_initiate)
                 episodes = [
                     ep
                     for ep in episodes

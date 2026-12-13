@@ -4311,6 +4311,10 @@ class MemoryStore:
                             " VALUES (?, ?, ?)",
                             (session_id, uuid.uuid4().hex, mode),
                         )
+                    if cursor.rowcount > 0:
+                        from therapy.database import bump_owner_memory_revision
+
+                        bump_owner_memory_revision(connection)
         with broad_span(
             "session_delete.audio_delete", component="memory", operation="delete"
         ):

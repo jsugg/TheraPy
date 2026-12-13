@@ -1796,6 +1796,7 @@ class DataSovereignty:
         shutil.rmtree(self.data_dir / ".owner-keys", ignore_errors=True)
         with self._connect() as connection, connection:
             connection.execute("DROP TABLE IF EXISTS owner_restore_generation")
+            connection.execute("DROP TABLE IF EXISTS owner_memory_revision")
             connection.execute(f"DROP TABLE IF EXISTS {_PENDING_RESTORE}")
         # An explicit owner erase includes the database retained for rollback.
         for suffix in ("", "-wal", "-shm", "-journal"):

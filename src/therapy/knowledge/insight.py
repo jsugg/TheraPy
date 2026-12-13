@@ -233,14 +233,58 @@ _THIRD_PERSON_SUBJECTS: tuple[tuple[str, str], ...] = (
     ("sua amiga", "amiga"),
 )
 
-_THIRD_PERSON_LEAD_PRONOUNS: frozenset[str] = frozenset(
-    {"he", "she", "they", "someone", "everyone", "anyone", "nobody", "el", "ella", "ellos", "ellas", "ele", "ela", "eles", "elas"}
+_THIRD_PERSON_SUBJECT_PRONOUNS: frozenset[str] = frozenset(
+    {
+        "he", "she", "they", "someone", "everyone", "anyone", "nobody",
+        "ella", "ellos", "ellas", "ele", "ela", "eles", "elas",
+    }
 )
-
-_CLAUSE_SPLIT_RE = re.compile(
-    r"[.!?;,]+|\b(?:and|but|while|whereas|y|pero|mientras|e|mas|enquanto)\b",
+_ACCENTED_ES_HE_RE = re.compile(r"\bél\b", re.IGNORECASE)
+_PUNCT_CLAUSE_SPLIT_RE = re.compile(r"[.!?;,]+")
+_CONJ_SPLIT_RE = re.compile(
+    r"\b(?:and|but|while|whereas|y|pero|mientras|e|mas|enquanto)\b",
     re.IGNORECASE,
 )
+_CONFIRMATION_TAG_GLUE: frozenset[str] = frozenset(
+    {
+        "to", "for", "you", "me", "it", "that", "this", "right", "true",
+        "accurate", "accurately", "correctly", "fair", "fit", "sound", "feel",
+        "seem", "match", "sense", "is", "are", "was", "am", "do", "does",
+        "did", "would", "a", "an", "the", "or", "not", "so", "well",
+        "bien", "es", "asi", "eso", "cierto", "correcto", "preciso", "verdad",
+        "te", "lo", "tu", "usted", "parece", "sentido", "o", "no",
+        "direito", "certo", "correto", "mesmo", "isso", "verdade", "voce",
+        "acha", "ne", "nao", "sim", "e", "esta",
+    }
+)
+_PT_ARTICLE_PRECEDERS: frozenset[str] = frozenset(
+    {
+        "pular", "pula", "pulas", "pulo", "come", "comes", "comer", "evita",
+        "evitas", "evitar", "deixa", "deixar", "de", "para", "com", "sobre",
+        "sem", "em", "que", "todo", "todos", "mais", "menos",
+    }
+)
+
+
+def _has_disjunctive_alternative(
+    statement: str, clause_words: list[str], clause_set: set[str]
+) -> bool:
+    stmt_words = set(_normalize_reply(statement).split())
+    if ("or" in clause_set or "ou" in clause_set) and not ({"or", "ou"} & stmt_words):
+        return True
+    if "o" in clause_set and "o" not in stmt_words:
+        # Ignore Portuguese masculine article "o" (e.g. "pular o almoco").
+        pt_markers = {"voce", "almoco", "nao", "entendi", "costuma", "pular", "pula"}
+        if not (clause_set & pt_markers):
+            for idx, word in enumerate(clause_words):
+                if (
+                    word == "o"
+                    and 0 < idx < len(clause_words) - 1
+                    and clause_words[idx - 1] not in _PT_ARTICLE_PRECEDERS
+                ):
+                    return True
+    return False
+
 _SENTENCE_SPLIT_RE = re.compile(r"[.!?;]+")
 
 # Canonical multilingual concept families (EN / ES / PT) for paraphrase & cross-lingual grounding.
@@ -459,9 +503,22 @@ def _clause_contradicts_claim(
             return True
     if (
         clause_words
-        and clause_words[0] in _THIRD_PERSON_LEAD_PRONOUNS
-        and clause_words[0] not in stmt_words
+        and clause_words[0] == "el"
+        and "el" not in stmt_words
     ):
+        return True
+    if any(
+        pron in clause_set and pron not in stmt_words
+        for pron in _THIRD_PERSON_SUBJECT_PRONOUNS
+    ):
+        return True
+    if (
+        raw_clause
+        and _ACCENTED_ES_HE_RE.search(raw_clause)
+        and "el" not in stmt_words
+    ):
+        return True
+    if _has_disjunctive_alternative(statement, clause_words, clause_set):
         return True
     if raw_clause and _has_unexpected_named_subject(statement, raw_clause):
         return True
@@ -553,13 +610,7 @@ def _is_standalone_confirmation_sentence(normalized_sentence: str) -> bool:
             matched = True
     if not matched:
         return False
-    leftover = meaningful_tokens(remainder) - {
-        "you", "correctly", "accurately", "accurate", "bien", "direito", "certo",
-        "correto", "correcto", "preciso", "mesmo", "eso", "isso", "asi", "cierto",
-        "verdad", "verdade", "sound", "feel", "seem", "fit", "true", "right",
-        "fair", "match", "sense", "sentido", "acha", "parece", "voce", "usted",
-        "tu",
-    }
+    leftover = [tok for tok in remainder.split() if tok not in _CONFIRMATION_TAG_GLUE]
     return len(leftover) == 0
 
 
@@ -610,15 +661,17 @@ def reflection_surfaced_in_reply(
     has_reflective_framing = any(
         _contains_phrase(target_norm, cue) for cue in _REFLECTIVE_FRAMING_CUES
     )
-    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(target_text) if c.strip()]
-    substantive = list(clauses)
+    punct_clauses = [
+        c.strip() for c in _PUNCT_CLAUSE_SPLIT_RE.split(target_text) if c.strip()
+    ]
+    substantive = list(punct_clauses)
     while len(substantive) > 1 and _is_standalone_confirmation_sentence(
         _normalize_reply(substantive[-1])
     ):
         substantive.pop()
     if not substantive:
         return False
-    candidate_clauses = [substantive[-1]]
+    selected_punct = [substantive[-1]]
     last_words = _normalize_reply(substantive[-1]).split()
     if (
         len(substantive) >= 2
@@ -635,7 +688,20 @@ def reflection_surfaced_in_reply(
             "quando",
         }
     ):
-        candidate_clauses.append(substantive[-2])
+        selected_punct.append(substantive[-2])
+    stmt_words = set(_normalize_reply(statement).split())
+    claim_has_coord = bool({"and", "y", "e"} & stmt_words)
+    candidate_clauses: list[str] = []
+    for clause in selected_punct:
+        parts = [p.strip() for p in _CONJ_SPLIT_RE.split(clause) if p.strip()]
+        if len(parts) <= 1:
+            candidate_clauses.append(clause)
+        elif claim_has_coord or len(_normalize_reply(parts[-1]).split()) <= 2:
+            # Preserve coordinated object phrases (e.g. "painting and pottery")
+            # while still checking the full clause for contradictions.
+            candidate_clauses.append(clause)
+        else:
+            candidate_clauses.append(parts[-1])
     return any(
         _clause_grounds_claim(
             clause,

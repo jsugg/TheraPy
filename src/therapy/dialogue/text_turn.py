@@ -203,13 +203,15 @@ class TextTurnService:
                     _TEXT_RECALL_DEADLINE_S,
                     max(0.05, deadline - asyncio.get_running_loop().time()),
                 )
-                def _memory_revision() -> tuple[object, ...]:
-                    from therapy.knowledge.user_model import owner_memory_revision
+                def _read_memory_revision() -> tuple[object, ...]:
+                    from therapy.knowledge import user_model as user_model_mod
 
                     with self.model._connect() as conn:  # pyright: ignore[reportPrivateUsage]
-                        return owner_memory_revision(conn)
+                        return user_model_mod.owner_memory_revision(conn)
 
-                rev_before_recall = _memory_revision()
+                rev_before_recall = await run_in_thread(
+                    WorkloadClass.REALTIME, _read_memory_revision
+                )
                 try:
                     async with asyncio.timeout(recall_budget):
                         with (
@@ -251,13 +253,16 @@ class TextTurnService:
 
                 used_context: TurnContext = context
 
-                def _current_context() -> TurnContext:
+                async def _current_context() -> TurnContext:
                     nonlocal used_context
                     if self.store.transcript_generation() != generation:
                         raise StaleTranscriptGenerationError(
                             "Transcript changed before provider dispatch"
                         )
-                    if _memory_revision() != rev_before_recall:
+                    current_rev = await run_in_thread(
+                        WorkloadClass.REALTIME, _read_memory_revision
+                    )
+                    if current_rev != rev_before_recall:
                         used_context = _empty_turn_context()
                     else:
                         used_context = context
@@ -266,7 +271,7 @@ class TextTurnService:
                 dispatch = resolve()
                 if dispatch is None:
                     style = self.store.get_conversation_style()
-                    active_context = _current_context()
+                    active_context = await _current_context()
                     dispatched = True
                     async with asyncio.timeout_at(deadline):
                         reply = await self.responder.respond(
@@ -281,7 +286,7 @@ class TextTurnService:
                             check()
                         else:
                             admit_provider(effective, None, metadata_only_supported=False)
-                        active_context = _current_context()
+                        active_context = await _current_context()
                         dispatched = True
                         return await self.responder.respond(
                             text, active_context, history=history, language=language,

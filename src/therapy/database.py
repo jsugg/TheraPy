@@ -115,3 +115,49 @@ def owner_generation(connection: sqlite3.Connection) -> str:
     if len(token) != 32 or any(character not in "0123456789abcdef" for character in token):
         raise RuntimeError("Invalid owner-data generation")
     return token
+
+
+def owner_memory_revision(connection: sqlite3.Connection) -> tuple[str, int, int]:
+    """O(1) snapshot of owner-controlled memory, episode, research, and privacy state.
+
+    Advances monotonically on restores, privacy purges, boundary changes, claim
+    edits/deletes/resolutions, session deletions, and owner research edits,
+    without scanning graph tables or reacting to index maintenance rebuilds.
+    """
+    gen = owner_generation(connection)
+    purge_id = 0
+    if (
+        connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'privacy_purge_events'"
+        ).fetchone()
+        is not None
+    ):
+        row = connection.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM privacy_purge_events"
+        ).fetchone()
+        purge_id = int(row[0]) if row is not None else 0
+    rev = 0
+    if (
+        connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'owner_memory_revision'"
+        ).fetchone()
+        is not None
+    ):
+        rrow = connection.execute(
+            "SELECT rev FROM owner_memory_revision WHERE id = 1"
+        ).fetchone()
+        rev = int(rrow[0]) if rrow is not None else 0
+    return gen, purge_id, rev
+
+
+def bump_owner_memory_revision(connection: sqlite3.Connection) -> None:
+    """Advance the O(1) owner memory revision counter inside the active transaction."""
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS owner_memory_revision ("
+        "id INTEGER PRIMARY KEY CHECK (id = 1), "
+        "rev INTEGER NOT NULL DEFAULT 0)"
+    )
+    connection.execute(
+        "INSERT INTO owner_memory_revision (id, rev) VALUES (1, 1) "
+        "ON CONFLICT(id) DO UPDATE SET rev = rev + 1"
+    )

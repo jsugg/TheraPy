@@ -385,14 +385,19 @@ def meaningful_tokens(text: str) -> set[str]:
     }
 
 
-_LOCATIVE_PREPS: frozenset[str] = frozenset(
-    {"in", "at", "on", "near", "en", "em", "no", "na", "nos", "nas"}
+_ADJUNCT_PREPS: frozenset[str] = frozenset(
+    {
+        "in", "at", "on", "near", "with",
+        "en", "em", "no", "na", "nos", "nas", "con", "com",
+    }
 )
-_TOPIC_INTRO_VERBS: frozenset[str] = frozenset(
+_TOPIC_INTRO_WORDS: frozenset[str] = frozenset(
     {
         "think", "thinking", "thought", "focus", "focused", "focusing",
+        "interested", "interest", "interests",
         "pensar", "pensando", "penso", "pienso", "concentrar", "enfocar",
         "focar", "focando", "hablar", "hablando", "falar", "falando",
+        "interes", "interesado", "interesada", "interesse", "interessado", "interessada",
     }
 )
 _POSSESSIVE_WORDS: frozenset[str] = frozenset(
@@ -409,8 +414,22 @@ _ARTICLE_WORDS: frozenset[str] = frozenset(
 _RAW_TOPIC_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9]+")
 
 
-def _core_meaningful_tokens(text: str) -> set[str]:
-    """Substantive tokens excluding bare locative/temporal adjuncts (e.g. 'in Boston', 'en Madrid')."""
+def _mid_sentence_proper_tokens(text: str) -> set[str]:
+    """Folded tokens that appear capitalized mid-sentence (names, cities, orgs)."""
+    raw_words = _RAW_TOPIC_WORD_RE.findall(text)
+    proper: set[str] = set()
+    for idx, word in enumerate(raw_words):
+        if idx > 0 and word[0].isupper() and not word.isupper():
+            low = fold_boundary_text(word)
+            if len(low) >= 3 and low not in _TOPIC_STOPWORDS:
+                proper.add(low)
+    return proper
+
+
+def _core_meaningful_tokens(
+    text: str, *, exclude_proper: frozenset[str] | set[str] = frozenset()
+) -> set[str]:
+    """Substantive tokens excluding bare locative/comitative adjuncts and incidental proper nouns."""
     raw_words = _RAW_TOPIC_WORD_RE.findall(text)
     if not raw_words:
         return set()
@@ -420,7 +439,7 @@ def _core_meaningful_tokens(text: str) -> set[str]:
     while i < n:
         low = fold_boundary_text(raw_words[i])
         prev_low = fold_boundary_text(raw_words[i - 1]) if i > 0 else ""
-        if low in _LOCATIVE_PREPS and prev_low not in _TOPIC_INTRO_VERBS:
+        if low in _ADJUNCT_PREPS and prev_low not in _TOPIC_INTRO_WORDS:
             j = i + 1
             if j < n and fold_boundary_text(raw_words[j]) not in _POSSESSIVE_WORDS:
                 if fold_boundary_text(raw_words[j]) in _ARTICLE_WORDS:
@@ -434,6 +453,9 @@ def _core_meaningful_tokens(text: str) -> set[str]:
         if len(low) >= 3 and low not in _TOPIC_STOPWORDS:
             core.add(low)
         i += 1
+    non_proper = core - set(exclude_proper)
+    if non_proper:
+        return non_proper
     return core if core else meaningful_tokens(text)
 
 
@@ -443,76 +465,19 @@ def meaningful_topic_overlap(topic: str, statement: str) -> bool:
         return False
     if boundary_matches(statement, topic):
         return True
-    topic_core = _core_meaningful_tokens(topic)
-    stmt_core = _core_meaningful_tokens(statement)
+    proper = _mid_sentence_proper_tokens(topic) | _mid_sentence_proper_tokens(statement)
+    topic_core = _core_meaningful_tokens(topic, exclude_proper=proper)
+    stmt_core = _core_meaningful_tokens(statement, exclude_proper=proper)
     if not topic_core or not stmt_core:
         return False
     return bool(topic_core & stmt_core)
 
 
-def owner_memory_revision(connection: sqlite3.Connection) -> tuple[object, ...]:
-    """Snapshot of owner-controlled memory and privacy state.
+def owner_memory_revision(connection: sqlite3.Connection) -> tuple[str, int, int]:
+    """O(1) snapshot of owner-controlled memory and privacy state."""
+    from therapy.database import owner_memory_revision as db_owner_memory_revision
 
-    Changes on any restore, privacy purge, boundary add/remove, claim delete,
-    claim edit/privacy toggle/resolution, or research corpus mutation.
-    Read-only recall does not alter any of these values.
-    """
-    from therapy.database import owner_generation
-
-    gen = owner_generation(connection)
-    purge_row = connection.execute(
-        "SELECT COALESCE(MAX(id), 0) FROM privacy_purge_events"
-    ).fetchone()
-    b_row = connection.execute(
-        "SELECT count(*), COALESCE(MAX(id), 0) FROM boundaries"
-    ).fetchone()
-    t_row = connection.execute("SELECT count(*) FROM tombstones").fetchone()
-    l_row = connection.execute(
-        "SELECT count(*), COALESCE(MAX(id), 0) FROM lifecycle_events"
-    ).fetchone()
-    n_row = connection.execute(
-        "SELECT count(*), COALESCE(SUM(never_initiate), 0), "
-        "COALESCE(SUM(CASE WHEN status IN ('rejected', 'superseded') THEN 1 ELSE 0 END), 0), "
-        "COALESCE(SUM(user_edited), 0), COALESCE(SUM(length(statement)), 0) FROM nodes"
-    ).fetchone()
-    e_row = connection.execute(
-        "SELECT count(*), "
-        "COALESCE(SUM(CASE WHEN status IN ('rejected', 'superseded') THEN 1 ELSE 0 END), 0), "
-        "COALESCE(SUM(user_edited), 0), COALESCE(SUM(length(statement)), 0) FROM edges"
-    ).fetchone()
-    has_research = (
-        connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'research_documents'"
-        ).fetchone()
-        is not None
-    )
-    if has_research:
-        r_row = connection.execute(
-            "SELECT count(*), COALESCE(MAX(id), 0), COALESCE(MAX(updated_at), '') "
-            "FROM research_documents WHERE corpus_state = 'active'"
-        ).fetchone()
-        r_sig: tuple[object, ...] = (int(r_row[0]), int(r_row[1]), str(r_row[2]))
-    else:
-        r_sig = (0, 0, "")
-    return (
-        gen,
-        int(purge_row[0]) if purge_row is not None else 0,
-        int(b_row[0]),
-        int(b_row[1]),
-        int(t_row[0]),
-        int(l_row[0]),
-        int(l_row[1]),
-        int(n_row[0]),
-        int(n_row[1]),
-        int(n_row[2]),
-        int(n_row[3]),
-        int(n_row[4]),
-        int(e_row[0]),
-        int(e_row[1]),
-        int(e_row[2]),
-        int(e_row[3]),
-        r_sig,
-    )
+    return db_owner_memory_revision(connection)
 
 
 def _parse_timestamp(value: str) -> datetime:
@@ -1006,6 +971,9 @@ class UserModel:
                                 _utc_now(),
                             ),
                         )
+                    from therapy.database import bump_owner_memory_revision
+
+                    bump_owner_memory_revision(connection)
         except Exception as error:
             if valid_kind == "never_store":
                 _record_graph_mutation(
@@ -1368,6 +1336,10 @@ class UserModel:
                 cursor = connection.execute(
                     "DELETE FROM boundaries WHERE kind = ? AND value = ?", (kind, value)
                 )
+                if cursor.rowcount > 0:
+                    from therapy.database import bump_owner_memory_revision
+
+                    bump_owner_memory_revision(connection)
         return cursor.rowcount > 0
 
     # ------------------------------------------------------------------
@@ -2740,6 +2712,9 @@ class UserModel:
                         "owner_edit",
                         details={"never_initiate": bool(next_never_initiate)},
                     )
+                    from therapy.database import bump_owner_memory_revision
+
+                    bump_owner_memory_revision(connection)
                     return True
                 connection.execute(
                     """
@@ -2777,6 +2752,9 @@ class UserModel:
                     "confirmed",
                     "owner_edit",
                 )
+                from therapy.database import bump_owner_memory_revision
+
+                bump_owner_memory_revision(connection)
         return True
 
     def edit_edge(self, edge_id: int, *, statement: str) -> bool:
@@ -2849,6 +2827,9 @@ class UserModel:
                     "confirmed",
                     "owner_edit",
                 )
+                from therapy.database import bump_owner_memory_revision
+
+                bump_owner_memory_revision(connection)
         return True
 
     def delete_edge(self, edge_id: int) -> bool:
@@ -2911,6 +2892,9 @@ class UserModel:
                     (edge_id,),
                 )
                 connection.execute("DELETE FROM edges WHERE id = ?", (edge_id,))
+                from therapy.database import bump_owner_memory_revision
+
+                bump_owner_memory_revision(connection)
         return True
 
     def delete_node(self, node_id: int) -> bool:
@@ -2997,6 +2981,9 @@ class UserModel:
                     (str(node_id),),
                 )
                 connection.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
+                from therapy.database import bump_owner_memory_revision
+
+                bump_owner_memory_revision(connection)
         return True
 
     # ------------------------------------------------------------------
@@ -3442,6 +3429,9 @@ class UserModel:
                 ),
             )
             self._refresh_counts(connection, claim_kind, claim_id)
+        from therapy.database import bump_owner_memory_revision
+
+        bump_owner_memory_revision(connection)
         return True
 
     def _resolve(
@@ -3721,6 +3711,9 @@ class UserModel:
                     "DELETE FROM lifecycle_events WHERE claim_kind = 'edge' "
                     "AND NOT EXISTS (SELECT 1 FROM edges WHERE edges.id = claim_id)"
                 )
+                from therapy.database import bump_owner_memory_revision
+
+                bump_owner_memory_revision(connection)
         return {
             "evidence_affected": len(rows),
             "claims_removed": removed_claims,
