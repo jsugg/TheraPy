@@ -2370,6 +2370,9 @@ html.sheet-open { overflow: hidden; }
 .sheet h3 {
   margin: 0 0 0.1875rem;
   font: 500 var(--t-title)/1.2 var(--font-display);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 100%;
 }
 .sheet h3:has(+ .sub[hidden]) { margin-bottom: 0.875rem; }
 .sheet .sub {
@@ -2377,6 +2380,8 @@ html.sheet-open { overflow: hidden; }
   color: var(--text-mid);
   font-size: var(--t-meta);
   overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 100%;
 }
 .sheet .opt {
   display: grid;

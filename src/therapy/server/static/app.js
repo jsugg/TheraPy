@@ -7945,13 +7945,17 @@ function renderClaim(claim, kind, nodeNames) {
   // Confirm is filled in --positive rather than --accent: this page's one
   // accent-filled element is the active memory tab, and the queue's --warn
   // border already says "act here" without spending the budget again.
-  if (claim.status === "proposed") {
+  if (claim.status === "proposed" || claim.status === "needs_revalidation") {
     const actions = document.createElement("div");
     actions.className = "item-actions claim-decide";
     actions.append(
       actionButton(I18n.t("confirm"), () => deferClaimMutation(kind, claim.id, "confirm"), "confirm"),
-      actionButton(I18n.t("reject"), () => deferClaimMutation(kind, claim.id, "reject")),
     );
+    if (claim.status === "proposed") {
+      actions.append(
+        actionButton(I18n.t("reject"), () => deferClaimMutation(kind, claim.id, "reject")),
+      );
+    }
     item.append(actions);
   }
   item.append(detail);
@@ -8796,60 +8800,75 @@ $("boundary-form").addEventListener("submit", async (event) => {
   if (!boundary.value) return;
   let destructiveTotal = 0;
   let requestBody = { ...boundary };
-  if (boundary.kind === "never_store") {
-    let preview = (await api("/api/graph/boundaries/preview", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(boundary),
-    })).preview || { total: 0, sample_statements: [] };
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      destructiveTotal = Number(preview.total || 0);
-      requestBody = { ...boundary, expected_total: destructiveTotal };
-      if (destructiveTotal > 0) {
-        const sampleItems = (preview.sample_statements || []).slice(0, 3);
-        const samplesText = sampleItems.length ? `\n\n${sampleItems.map((s) => `• ${s}`).join("\n")}` : "";
-        const confirmed = await confirmSheet(
-          I18n.t("neverStorePreviewTitle", { count: destructiveTotal, value: boundary.value }),
-          I18n.t("neverStorePreviewDesc", { count: destructiveTotal, value: boundary.value, samples: samplesText }),
-          I18n.t("neverStoreConfirmButton"),
-        );
-        if (!confirmed) return;
-      }
-      try {
-        await api("/api/graph/boundaries", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(requestBody),
-        });
-        break;
-      } catch (err) {
-        if (err?.status === 409 && err?.detail?.preview && attempt === 0) {
-          preview = err.detail.preview;
-          continue;
+  let savedResponse = null;
+  try {
+    if (boundary.kind === "never_store") {
+      let preview = (await api("/api/graph/boundaries/preview", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(boundary),
+      })).preview || { total: 0, sample_statements: [] };
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        destructiveTotal = Number(preview.total || 0);
+        requestBody = { ...boundary, expected_total: destructiveTotal };
+        if (destructiveTotal > 0) {
+          const sampleItems = (preview.sample_statements || []).slice(0, 3);
+          const samplesText = sampleItems.length ? `\n\n${sampleItems.map((s) => `• ${s}`).join("\n")}` : "";
+          const confirmed = await confirmSheet(
+            I18n.t("neverStorePreviewTitle", { count: destructiveTotal, value: boundary.value }),
+            I18n.t("neverStorePreviewDesc", { count: destructiveTotal, value: boundary.value, samples: samplesText }),
+            I18n.t("neverStoreConfirmButton"),
+          );
+          if (!confirmed) return;
         }
-        throw err;
+        try {
+          savedResponse = await api("/api/graph/boundaries", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(requestBody),
+          });
+          break;
+        } catch (err) {
+          if (err?.status === 409 && err?.detail?.preview && attempt === 0) {
+            preview = err.detail.preview;
+            continue;
+          }
+          throw err;
+        }
       }
+    } else {
+      savedResponse = await api("/api/graph/boundaries", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(requestBody),
+      });
     }
-  } else {
-    await api("/api/graph/boundaries", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(requestBody),
+    $("boundary-value").value = ""; await loadWorkspace();
+    const created = savedResponse?.created !== false;
+    if (!created || (boundary.kind === "never_store" && destructiveTotal > 0)) {
+      Toast.show({
+        message: boundary.kind === "never_store" && destructiveTotal > 0
+          ? I18n.t("neverStoreAdded")
+          : I18n.t("boundaryAdded"),
+        duration: 4000,
+      });
+      return;
+    }
+    Toast.show({
+      message: I18n.t("boundaryAdded"), undoLabel: I18n.t("undo"), duration: 5000,
+      onUndo: async () => {
+        await api("/api/graph/boundaries", {
+          method: "DELETE", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(boundary),
+        });
+        await loadWorkspace();
+      },
+      onError: Toast.reportFailure,
+    });
+  } catch (err) {
+    Toast.show({
+      message: (typeof err?.message === "string" && err.message) ? err.message : I18n.t("requestFailed"),
+      duration: 6000,
+      noticeKey: "boundary-error",
     });
   }
-  $("boundary-value").value = ""; await loadWorkspace();
-  if (boundary.kind === "never_store" && destructiveTotal > 0) {
-    Toast.show({ message: I18n.t("neverStoreAdded"), duration: 4000 });
-    return;
-  }
-  Toast.show({
-    message: I18n.t("boundaryAdded"), undoLabel: I18n.t("undo"), duration: 5000,
-    onUndo: async () => {
-      await api("/api/graph/boundaries", {
-        method: "DELETE", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(boundary),
-      });
-      await loadWorkspace();
-    },
-    onError: Toast.reportFailure,
-  });
 });
 $("research-upload").addEventListener("submit", async (event) => {
   event.preventDefault();

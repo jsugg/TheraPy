@@ -3998,7 +3998,7 @@ def add_boundary(body: BoundaryRequest) -> dict[str, object]:
     from therapy.knowledge.user_model import BoundaryPreviewMismatch
 
     try:
-        counts = _model().add_boundary(
+        counts, created = _model().add_boundary_with_status(
             body.kind, body.value, expected_total=body.expected_total
         )
     except BoundaryPreviewMismatch as exc:
@@ -4008,7 +4008,11 @@ def add_boundary(body: BoundaryRequest) -> dict[str, object]:
         ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return {"boundaries": _model().boundaries(), "removed": counts}
+    return {
+        "boundaries": _model().boundaries(),
+        "removed": counts,
+        "created": created,
+    }
 
 
 @app.delete("/api/graph/boundaries")

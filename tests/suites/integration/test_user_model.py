@@ -1357,6 +1357,19 @@ def test_periodic_maintenance_checkpoints_owner_and_member_account_wals(
     assert tmp_path.resolve() in checkpointed
     assert member_root.resolve() in checkpointed
 
+    # Finding #19: an owner checkpoint failure must NOT starve member checkpoints.
+    checkpointed.clear()
+
+    def failing_owner_checkpoint(self: MemoryStore) -> object:
+        if self.data_dir.resolve() == tmp_path.resolve():
+            raise RuntimeError("owner sqlite locked")
+        checkpointed.append(self.data_dir.resolve())
+        return orig_checkpoint(self)
+
+    monkeypatch.setattr(MemoryStore, "checkpoint", failing_owner_checkpoint)
+    capture_mod._checkpoint_account_stores()  # pyright: ignore[reportPrivateUsage]
+    assert member_root.resolve() in checkpointed
+
 
 def test_boundary_purge_matches_session_fields_independently_and_unlinks_post_commit(
     tmp_path: Path,

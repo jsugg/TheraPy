@@ -404,7 +404,7 @@ def test_never_store_boundary_previews_and_confirms_without_fake_undo_at_mobile_
     visible_undo = app.page.locator(".toast button:visible").count()
     assert visible_undo == 0, "destructive never_store purge offered a misleading Undo button"
 
-    # 2. Preventative never_store (total == 0) skips modal and offers an honest Undo button.
+    # 2. Preventative never_store (total == 0, created == true) skips modal and offers Undo.
     app.page.evaluate("() => Toast.dismiss()")
     app.api["/api/graph/boundaries/preview"] = {
         "preview": {
@@ -419,9 +419,161 @@ def test_never_store_boundary_previews_and_confirms_without_fake_undo_at_mobile_
             "sample_statements": [],
         }
     }
+    app.api["/api/graph/boundaries"] = {
+        "boundaries": [
+            {"kind": "never_store", "value": "ex"},
+            {"kind": "never_store", "value": "salary"},
+        ],
+        "removed": {
+            "graph_claims_removed": 0,
+            "inbox_rows_removed": 0,
+            "summaries_removed": 0,
+            "research_documents_removed": 0,
+        },
+        "created": True,
+    }
     app.page.fill("#boundary-value", "salary")
     app.page.click("#boundary-form button[type='submit']")
     app.page.wait_for_function(
         "() => { const b = document.querySelector('.toast button'); return Boolean(b && !b.hidden); }",
         timeout=3_000,
     )
+
+    # 3. Duplicate boundary add (created == false) must NOT offer Undo (Finding #18).
+    app.page.evaluate("() => Toast.dismiss()")
+    app.api["/api/graph/boundaries"] = {
+        "boundaries": [
+            {"kind": "never_store", "value": "ex"},
+            {"kind": "never_store", "value": "salary"},
+        ],
+        "removed": {
+            "graph_claims_removed": 0,
+            "inbox_rows_removed": 0,
+            "summaries_removed": 0,
+            "research_documents_removed": 0,
+        },
+        "created": False,
+    }
+    app.page.fill("#boundary-value", "salary")
+    app.page.click("#boundary-form button[type='submit']")
+    app.page.wait_for_function(
+        "() => document.querySelector('.toast.show') !== null", timeout=3_000
+    )
+    assert app.page.locator(".toast button:visible").count() == 0
+
+    # 4. Long 240-char unbroken rule wraps inside the confirmation sheet without scroll overflow (Finding #17).
+    app.page.evaluate("() => Toast.dismiss()")
+    long_rule = "x" * 240
+    app.api["/api/graph/boundaries/preview"] = {
+        "preview": {
+            "kind": "never_store",
+            "value": long_rule,
+            "graph_claims": 1,
+            "inbox_rows": 0,
+            "summaries": 0,
+            "research_documents": 0,
+            "matching_sessions_kept": 0,
+            "total": 1,
+            "sample_statements": [long_rule],
+        }
+    }
+    app.page.fill("#boundary-value", long_rule)
+    app.page.click("#boundary-form button[type='submit']")
+    sheet.wait_for(state="visible", timeout=3_000)
+    long_overflow = app.page.evaluate(
+        """() => {
+            const dialog = document.querySelector(".sheet[role='dialog']");
+            if (!dialog) return { missing: true };
+            const rect = dialog.getBoundingClientRect();
+            const heading = dialog.querySelector("h3");
+            const sub = dialog.querySelector(".sub");
+            return {
+                missing: false,
+                dialogScrollOverflow: dialog.scrollWidth > dialog.clientWidth + 1,
+                headingScrollOverflow: Boolean(heading && heading.scrollWidth > heading.clientWidth + 1),
+                subScrollOverflow: Boolean(sub && sub.scrollWidth > sub.clientWidth + 1),
+                dialogBoxOverflow: rect.right > window.innerWidth + 1 || rect.left < -1,
+            };
+        }"""
+    )
+    assert long_overflow == {
+        "missing": False,
+        "dialogScrollOverflow": False,
+        "headingScrollOverflow": False,
+        "subScrollOverflow": False,
+        "dialogBoxOverflow": False,
+    }
+    sheet.locator("button.sheet-cancel, button").last.click()
+    sheet.wait_for(state="hidden", timeout=3_000)
+
+    # 5. Rejected 1-char rule (422) renders a visible error toast with zero unhandled pageerrors (Finding #16).
+    page_errors: list[object] = []
+
+    def record_page_error(err: object) -> None:
+        page_errors.append(err)
+
+    app.page.on("pageerror", record_page_error)
+    app.page.evaluate("() => Toast.dismiss()")
+
+    from playwright.sync_api import Route
+
+    def reject_short(route: Route) -> None:
+        route.fulfill(
+            status=422,
+            content_type="application/json",
+            body=json.dumps(
+                {"detail": "boundary value must contain at least 2 alphanumeric characters"}
+            ),
+        )
+
+    app.page.route("**/api/graph/boundaries/preview", reject_short)
+    app.page.fill("#boundary-value", "a")
+    app.page.click("#boundary-form button[type='submit']")
+    app.page.wait_for_function(
+        "() => document.querySelector('.toast.show') !== null", timeout=3_000
+    )
+    toast_text = app.page.locator(".toast.show").text_content() or ""
+    assert "2 alphanumeric" in toast_text
+    assert page_errors == []
+
+
+def test_needs_revalidation_claim_card_exposes_confirm_action(
+    app: AppHarness,
+) -> None:
+    """Finding #16: due memories expose Confirm (and not Reject) on their card."""
+    app.api["/api/graph"] = {
+        "nodes": [
+            {
+                "id": 7,
+                "type": "thread",
+                "statement": "Moving apartments soon.",
+                "status": "needs_revalidation",
+                "source": "user-stated",
+                "never_initiate": False,
+                "user_edited": False,
+                "first_seen": "2026-07-20T10:00",
+                "last_seen": "2026-07-20T10:00",
+            }
+        ],
+        "edges": [],
+        "boundaries": [],
+        "pending_insights": [],
+    }
+    app.api["/api/research"] = {"documents": []}
+    app.api["/api/proactivity"] = {"channels": []}
+    app.api["/api/proactivity/in-app"] = {"messages": []}
+    app.api["/api/proactivity/digests"] = {"digests": []}
+    app.api["/api/proactivity/jobs"] = {"jobs": []}
+    app.api["/api/sessions"] = {"sessions": []}
+    app.api["/api/graph/nodes/7/confirm"] = {
+        "node": {"id": 7, "status": "confirmed"}
+    }
+
+    app.page.evaluate("() => setWorkspaceVisible(true)")
+    app.page.evaluate("() => window.MemorySurface.select('memories')")
+    card = app.page.locator("#model-nodes article").first
+    card.wait_for(state="visible", timeout=3_000)
+    confirm_btns = card.locator("button.confirm")
+    assert confirm_btns.count() == 1
+    assert confirm_btns.first.is_visible()
+    assert card.locator(".claim-decide button").count() == 1

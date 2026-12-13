@@ -647,6 +647,19 @@ class UserModel:
         expected_total: int | None = None,
     ) -> dict[str, int]:
         """Add boundary and synchronously purge matching data for `never_store`."""
+        counts, _created = self.add_boundary_with_status(
+            kind, value, expected_total=expected_total
+        )
+        return counts
+
+    def add_boundary_with_status(
+        self,
+        kind: str,
+        value: str,
+        *,
+        expected_total: int | None = None,
+    ) -> tuple[dict[str, int], bool]:
+        """Add boundary, returning `(purge_counts, created)` where `created` is False on duplicates."""
         try:
             valid_kind, cleaned = self._validate_boundary_inputs(kind, value)
         except ValueError:
@@ -661,6 +674,7 @@ class UserModel:
             "turn": 0,
         }
         paths_to_unlink: list[Path] = []
+        created = False
         try:
             with self._connect() as connection:
                 with connection:
@@ -672,7 +686,7 @@ class UserModel:
                             )
                             if live_preview["total"] > expected_total:
                                 raise BoundaryPreviewMismatch(live_preview)
-                    connection.execute(
+                    cursor = connection.execute(
                         """
                         INSERT INTO boundaries (kind, value, created_at)
                         VALUES (?, ?, ?)
@@ -680,6 +694,7 @@ class UserModel:
                         """,
                         (valid_kind, value, _utc_now()),
                     )
+                    created = cursor.rowcount > 0
                     counts = {
                         "graph_claims_removed": 0,
                         "inbox_rows_removed": 0,
@@ -722,7 +737,7 @@ class UserModel:
             for table_class, count in suppression_counts.items():
                 _record_suppression(table_class, count)
             _record_graph_mutation("purge", "success")
-        return counts
+        return counts, created
 
     def enforce_never_store_boundaries(
         self, extra_values: Sequence[str] = ()

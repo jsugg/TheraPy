@@ -270,9 +270,26 @@ def test_node_state_guards_reject_non_proposals_and_stale_resolutions(
     confirm = client.post(f"/api/graph/nodes/{observation}/confirm")
     reject = client.post(f"/api/graph/nodes/{observation}/reject")
     assert confirm.status_code == 409
-    assert confirm.json() == {"detail": "Only proposed nodes can be confirmed"}
+    assert confirm.json() == {
+        "detail": "Only proposed or revalidation-due nodes can be confirmed"
+    }
     assert reject.status_code == 409
     assert reject.json() == {"detail": "Only proposed nodes can be rejected"}
+
+    # Revalidation-due nodes can be reconfirmed while observations/rejected remain blocked.
+    from datetime import UTC, datetime, timedelta
+
+    due_node = model.add_user_statement("thread", "Due node thread.")
+    assert due_node is not None
+    assert model.revalidate_stale(datetime.now(UTC) + timedelta(days=30)) >= 1
+    reconfirmed = client.post(f"/api/graph/nodes/{due_node}/confirm")
+    assert reconfirmed.status_code == 200
+    assert reconfirmed.json()["node"]["status"] == "confirmed"
+    already_confirmed = client.post(f"/api/graph/nodes/{due_node}/confirm")
+    assert already_confirmed.status_code == 409
+    assert already_confirmed.json() == {
+        "detail": "Only proposed or revalidation-due nodes can be confirmed"
+    }
 
     rejected_id = _proposed_node(model, "Reject this node.")
     rejected = client.post(f"/api/graph/nodes/{rejected_id}/reject")
@@ -307,9 +324,28 @@ def test_edge_state_guards_reject_non_proposals_and_stale_resolutions(
     confirm = client.post(f"/api/graph/edges/{observation}/confirm")
     reject = client.post(f"/api/graph/edges/{observation}/reject")
     assert confirm.status_code == 409
-    assert confirm.json() == {"detail": "Only proposed edges can be confirmed"}
+    assert confirm.json() == {
+        "detail": "Only proposed or revalidation-due edges can be confirmed"
+    }
     assert reject.status_code == 409
     assert reject.json() == {"detail": "Only proposed edges can be rejected"}
+
+    # Revalidation-due edges can be reconfirmed while observations/confirmed remain blocked.
+    from datetime import UTC, datetime, timedelta
+
+    due_edge = model.add_user_edge(
+        source, target, "supports", statement="Due relationship."
+    )
+    assert due_edge is not None
+    assert model.revalidate_stale(datetime.now(UTC) + timedelta(days=100)) >= 1
+    reconfirmed_edge = client.post(f"/api/graph/edges/{due_edge}/confirm")
+    assert reconfirmed_edge.status_code == 200
+    assert reconfirmed_edge.json()["edge"]["status"] == "confirmed"
+    already_confirmed_edge = client.post(f"/api/graph/edges/{due_edge}/confirm")
+    assert already_confirmed_edge.status_code == 409
+    assert already_confirmed_edge.json() == {
+        "detail": "Only proposed or revalidation-due edges can be confirmed"
+    }
 
     rejected_id = _proposed_edge(model, "rejected")
     rejected = client.post(f"/api/graph/edges/{rejected_id}/reject")

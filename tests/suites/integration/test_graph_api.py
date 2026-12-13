@@ -454,14 +454,23 @@ def test_boundary_preview_api_stale_count_409_and_needs_revalidation_confirm_api
     assert stale.json()["detail"]["preview"]["total"] == 1
     assert model.get_node(node_id) is not None
 
-    # Exact expected_total succeeds and spares "Alex".
+    # Exact expected_total succeeds and spares "Alex"; first add sets created=True.
     ok = client.post(
         "/api/graph/boundaries",
         json={"kind": "never_store", "value": "ex", "expected_total": 1},
     )
     assert ok.status_code == 200, ok.text
+    assert ok.json()["created"] is True
     assert model.get_node(node_id) is None
     assert model.get_node(safe_id) is not None
+
+    # Duplicate add reports created=False so the UI never offers Undo to delete an existing rule.
+    dup = client.post(
+        "/api/graph/boundaries",
+        json={"kind": "never_store", "value": "ex", "expected_total": 0},
+    )
+    assert dup.status_code == 200, dup.text
+    assert dup.json()["created"] is False
 
     # Expire thread_id -> needs_revalidation -> confirm via API restores confirmed!
     assert model.revalidate_stale(datetime.now(UTC) + timedelta(days=30)) >= 1
