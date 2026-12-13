@@ -5369,24 +5369,49 @@ class MemoryStore:
                 (before_turn_id, session_id, session_id, before_turn_id),
             ).fetchall()
             raw = [dict(row) for row in rows]
-        # Order co-covered user turns within the same reply group by presentation_seq
-        # while keeping distinct reply epochs in causal insertion order.
+        # Order turns preserving causal reply order, co-covered pseq groups, and
+        # late-arriving voice turns answered after an earlier reply.
         reply_for_user: dict[int, int] = {}
         users_by_reply: dict[int, list[int]] = {}
+        user_pseq: dict[int, int] = {}
+        user_ids: list[int] = []
+        legacy_assistants: list[int] = []
         for item in raw:
             tid = item.get("id")
             if not isinstance(tid, int):
                 continue
+            raw_pseq = item.get("presentation_seq")
+            pseq = raw_pseq if isinstance(raw_pseq, int) else tid
             if item.get("role") == "assistant":
                 answered = item.get("answers_turn_id")
                 if isinstance(answered, int):
                     reply_for_user[answered] = tid
+                else:
+                    legacy_assistants.append(tid)
             elif item.get("role") == "user":
+                user_ids.append(tid)
+                user_pseq[tid] = pseq
                 covered = item.get("covered_by_reply")
                 if isinstance(covered, int):
                     reply_for_user[tid] = covered
+        legacy_assistants.sort()
+        user_ids.sort()
         for uid, rid in reply_for_user.items():
-            users_by_reply.setdefault(rid, []).append(uid)
+            if uid < rid:
+                users_by_reply.setdefault(rid, []).append(uid)
+        late_users: set[int] = set()
+        for uid in user_ids:
+            my_pseq = user_pseq[uid]
+            my_reply = reply_for_user.get(uid)
+            for earlier_id in user_ids:
+                if earlier_id >= uid:
+                    break
+                if user_pseq[earlier_id] > my_pseq:
+                    earlier_reply = reply_for_user.get(earlier_id)
+                    if earlier_reply is not None and earlier_reply != my_reply:
+                        late_users.add(uid)
+                        break
+        unanswered_epoch = (1 << 62)
 
         def _order_key(item: dict[str, object]) -> tuple[int, int, int, int]:
             tid = cast(int, item["id"])
@@ -5396,13 +5421,51 @@ class MemoryStore:
                 return (tid, 1, pseq, tid)
             rid = reply_for_user.get(tid)
             if rid is not None:
+                if tid > rid:
+                    return (tid, 0, pseq, tid)
+                if tid in late_users:
+                    return (rid, 0, pseq, tid)
                 group = users_by_reply.get(rid, [tid])
                 anchor = min(group) if len(group) > 1 else tid
                 return (anchor, 0, pseq, tid)
-            return (tid, 0, pseq, tid)
+            next_legacy = next((aid for aid in legacy_assistants if aid > tid), None)
+            if next_legacy is not None:
+                return (next_legacy, 0, pseq, tid)
+            return (unanswered_epoch, 0, pseq, tid)
 
         raw.sort(key=_order_key)
         return [{"role": item["role"], "text": item["text"]} for item in raw]
+
+    def unanswered_later_text_turns(
+        self, session_id: str, after_pseq: int
+    ) -> list[RowDict]:
+        """Return unanswered, unreserved typed user turns accepted after `after_pseq`."""
+        now = time.time()
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, session_id, ts, role, modality, language, text,
+                       presentation_seq
+                FROM turns AS question
+                WHERE question.session_id = ?
+                  AND question.role = 'user'
+                  AND question.modality = 'text'
+                  AND question.presentation_seq > ?
+                  AND question.reconnect_history_settled = 0
+                  AND question.covered_by_reply IS NULL
+                  AND question.reconnect_failure_turn IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM turns AS ans WHERE ans.answers_turn_id = question.id
+                  )
+                  AND (
+                      question.reconnect_attempt_token IS NULL
+                      OR question.reconnect_attempt_expires <= ?
+                  )
+                ORDER BY question.presentation_seq ASC, question.id ASC
+                """,
+                (session_id, after_pseq, now),
+            ).fetchall()
+        return [_row_dict(row) for row in rows]
 
     def session_turns(self, session_id: str) -> list[RowDict]:
         """Return a session's turns in durable insertion order.

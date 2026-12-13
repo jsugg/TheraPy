@@ -158,3 +158,87 @@ def test_v62_upload_barrier_preserves_draft_fifo_session_naming_and_rejections(
         "First typed",
         "Second typed",
     ]
+
+
+def test_waiting_subline_binds_per_turn_and_clears_on_session_switch(
+    app: AppHarness,
+) -> None:
+    """R2 P1 UI: waiting subline attaches to the addressed turn bubble and clears on conversation switch."""
+    _connect_live(app)
+    prev_session = app.page.evaluate("() => openSessionId")
+    app.type_message("Q2 earlier")
+    app.type_message("Q3 later")
+    app.receive(
+        {"type": "turn_waiting", "session_id": prev_session, "turn_id": 2, "reason": "voice_transcribing"}
+    )
+    first_anchor = app.page.locator(".msg-waiting-subline").evaluate(
+        "(e) => e.previousElementSibling.textContent"
+    )
+    assert "Q2 earlier" in str(first_anchor)
+    app.receive(
+        {"type": "turn_waiting", "session_id": prev_session, "turn_id": 3, "reason": "voice_transcribing"}
+    )
+    app.receive(
+        {"type": "turn_waiting", "session_id": prev_session, "turn_id": 3, "reason": None}
+    )
+    after_clear = app.page.locator(".msg-waiting-subline").evaluate(
+        "(e) => e.previousElementSibling.textContent"
+    )
+    assert "Q2 earlier" in str(after_clear)
+
+    # Switching to a new conversation must drop prior session's waiting turn state.
+    prior_peers = app.page.evaluate("() => window.__rtc.peers.length")
+    app.api["/api/voice/disconnect"] = {"ok": True}
+    app.api["/api/offer"] = {**app.api["/api/offer"], "session_id": None}
+    app.page.evaluate("async () => { await switchConversation({ newSession: true }); }")
+    app.page.wait_for_function(
+        "(count) => window.__rtc.peers.length > count && connectionAttempt === null",
+        arg=prior_peers,
+    )
+    app.drive("connected")
+    app.open_channel()
+    app.page.wait_for_function("() => isActiveChannel()")
+    app.receive(
+        {"type": "session", "session_id": "next-session", "pc_id": app.peer_id(), "resumed": False, "turns": []}
+    )
+    app.type_message("fresh-Q")
+    app.receive(
+        {"type": "turn_waiting", "session_id": "next-session", "turn_id": 82, "reason": "voice_transcribing"}
+    )
+    app.receive(
+        {"type": "turn_waiting", "session_id": "next-session", "turn_id": 82, "reason": None}
+    )
+    assert app.page.locator(".msg-waiting-subline").count() == 0
+
+
+def test_v62_foreign_upload_does_not_block_unnamed_conversation(
+    app: AppHarness,
+) -> None:
+    """R2 P2 UI: an upload for a prior named session never blocks text on a fresh unnamed v62 channel."""
+    if os.environ.get("THERAPY_DOM_CAPTURE_V61") == "1":
+        pytest.skip("v62 HTTP voice upload barrier does not exist in legacy v61 bundle")
+    from tests.suites.dom.test_a_message_finished_as_its_channel_opens_stays_in_its_conversation import (
+        _a_fresh_conversation,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    _a_fresh_conversation(app)
+    app.drive("connected")
+    app.open_channel()
+    app.page.wait_for_function("() => isActiveChannel()")
+    app.page.evaluate(
+        """() => {
+            const orig = window.fetch;
+            window.fetch = (url, opts) => String(url).includes('/voice-turns/')
+                ? new Promise((ok) => { window.finishForeign = () => ok(new Response(null, { status: 202 })); })
+                : orig(url, opts);
+            void postKeptRecording({
+                id: 'older-foreign',
+                session: 'previous-session',
+                pcm: new Uint8Array(100),
+                accountId: voiceAccountId(),
+            });
+            sendText('sent on fresh unnamed channel');
+        }"""
+    )
+    assert any(m.get("type") == "user_text" and m.get("text") == "sent on fresh unnamed channel" for m in app.sent())
+    app.page.evaluate("() => finishForeign()")

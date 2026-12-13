@@ -772,3 +772,173 @@ def test_e2e_typed_q2_timeout_keeps_v1_unsettled_then_answers_late_v1_cleanly(
     assert v1_dispatches
     v1_sys = v1_dispatches[-1].said("system")
     assert any(pipeline._LATE_VOICE_TRANSCRIBED_NOTE in s for s in v1_sys)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_r2_excluded_typed_primary_never_settles_and_tone_anchors_use_identity(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """R2 P0 + P2: excluded primary typed row never settles; repeated-word and leading-note anchors stay bound."""
+    from pipecat.processors.aggregators.llm_context import LLMContext
+
+    from tests.suites.integration.test_voice_turn_pipeline import (
+        _AppMessageHandler,  # pyright: ignore[reportPrivateUsage]
+        _record_dispatches,  # pyright: ignore[reportPrivateUsage]
+        _RecordingTransport,  # pyright: ignore[reportPrivateUsage]
+        _run_bot_with_delivery,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.voice_pipeline_scenario import finalizing_runner
+    from therapy.dialogue.modality import ReplyModality
+    from therapy.integrations.pipecat import pipeline as p
+    from therapy.integrations.pipecat.dialogue_context import (
+        DialogueContext,
+        DialogueRow,
+    )
+
+    # 1. P0: excluded primary typed row produces zero provider calls and zero stored replies.
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
+    monkeypatch.setattr(p, "SmallWebRTCTransport", _RecordingTransport)
+    store = MemoryStore(data_dir)
+    sid = store.create_session()
+    observed = _record_dispatches(monkeypatch)
+    orig_process = p._ForegroundReplyDeadline.process_frame  # pyright: ignore[reportPrivateUsage]
+
+    async def filter_primary(
+        self: p._ForegroundReplyDeadline, frame: object, direction: object  # pyright: ignore[reportPrivateUsage]
+    ) -> None:
+        if isinstance(frame, p._ReplyRequestFrame) and frame.metadata.get(p._TYPED_REQUEST):  # pyright: ignore[reportPrivateUsage]
+            answered = frame.metadata.get(p._ANSWERED_TURN)  # pyright: ignore[reportPrivateUsage]
+            if isinstance(answered, int):
+                frame.history_excluding_rows = frame.history_excluding_rows | {answered}
+        await orig_process(self, frame, direction)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(p._ForegroundReplyDeadline, "process_frame", filter_primary)  # pyright: ignore[reportPrivateUsage]
+
+    async def send_q(handler: _AppMessageHandler, transport: object) -> None:
+        await handler(transport, {"type": "user_text", "text": "What was my dog's name?"}, "client")
+        await asyncio.sleep(0.5)
+
+    with finalizing_runner(10.0) as runner:
+        _run_bot_with_delivery(
+            monkeypatch, send_q, new_session=False, resume_session_id=sid, runner=runner
+        )
+    rows = store.session_turns_with_causal_fields(sid)
+    assert observed == []
+    assert not any(r["answers_turn_id"] == rows[0]["id"] for r in rows)
+
+    # 2. P2: relocate_notes uses object identity (repeated words) and reorder_by_orders moves leading anchored notes.
+    ctx = DialogueContext(LLMContext(messages=[{"role": "system", "content": "Persona."}]))
+    for rid, role, words in [
+        (1, "user", "I know"),
+        (2, "assistant", "What happened?"),
+        (3, "user", "I know"),
+        (4, "user", "It's tomorrow."),
+    ]:
+        ctx.install_words(rid, role, words)
+    tone_line = "Voice-tone estimate for the user's next message: distressed."
+    ctx.note_before(4, {"role": "system", "content": tone_line})
+    voice_turns = tuple(
+        p._VoiceReplyTurn(row, str(row), ctx.words_for(row, "user") or "", "en")  # pyright: ignore[reportPrivateUsage]
+        for row in (3, 4)
+    )
+    req = p._ReplyRequestFrame(context=ctx, history_through_row=4, voice_turns=voice_turns)  # pyright: ignore[reportPrivateUsage]
+    relay = p.TurnRelay(
+        reply_language=p.ReplyLanguage("en"),
+        modality=ReplyModality(),
+        persona="luna",
+        defer_voice_reply=True,
+    )
+    relay.prepare_voice_reply(req)
+    handoff = p._provider_request(req).context  # pyright: ignore[reportPrivateUsage]
+    contents = [str(m.get("content")) for m in handoff.get_messages() if isinstance(m, dict)]
+    assert contents.index("What happened?") < contents.index(tone_line)
+
+    ctx2 = DialogueContext(LLMContext(messages=[{"role": "system", "content": "Persona."}]))
+    ctx2.install_words(1, "user", "later", order_key=(1,))
+    ctx2.note_before(1, {"role": "system", "content": "Tone of later."})
+    ctx2.install_words(2, "user", "earlier", order_key=(2,))
+    ctx2.merge([DialogueRow(1, "user", "later", (3,)), DialogueRow(2, "user", "earlier", (1,))])
+    assert [str(m.get("content")) for m in ctx2.get_messages() if isinstance(m, dict)] == [
+        "Persona.",
+        "earlier",
+        "Tone of later.",
+        "later",
+    ]
+
+
+def test_r2_batch_reentrancy_takeover_overlap_and_http_live_coordination(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """R2 P1: reentrant Q3 during Q2 recall, takeover keeps Q2 covered, late V1 sees A_Q2 live/reconnect/HTTP, and HTTP+voice share one reply."""
+    import threading
+
+    from tests.suites.integration.test_voice_turn_pipeline import (
+        _answers_by_name,  # pyright: ignore[reportPrivateUsage]
+        _AppMessageHandler,  # pyright: ignore[reportPrivateUsage]
+        _deliver_audio_turn,  # pyright: ignore[reportPrivateUsage]
+        _RecordingTransport,  # pyright: ignore[reportPrivateUsage]
+        _run_bot_with_delivery,  # pyright: ignore[reportPrivateUsage]
+        _simulate_stt_on_release,  # pyright: ignore[reportPrivateUsage]
+        _until,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.voice_pipeline_scenario import finalizing_runner
+    from therapy.integrations.pipecat import pipeline as p
+    from therapy.knowledge.context import ContextAssembler
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
+    monkeypatch.setattr(p, "SmallWebRTCTransport", _RecordingTransport)
+
+    # 1. Reentrant Q3 arriving during Q2's slow memory recall gets its own answer without misbinding Q2.
+    store = MemoryStore(data_dir)
+    stt = asyncio.Event()
+    began = threading.Event()
+    allow = threading.Event()
+    sid: str | None = None
+    monkeypatch.setattr(p, "_TYPED_VOICE_HOLD_DEADLINE_S", 0.25)
+    _simulate_stt_on_release(monkeypatch, ["I named the dog Thor."], blocked_until=stt)
+    orig_assemble = ContextAssembler.assemble
+
+    def delayed_q2_recall(
+        self: ContextAssembler, topic: str, *args: object, **kwargs: object
+    ) -> object:
+        if topic == "What was my dog's name?":
+            began.set()
+            assert allow.wait(4.0)
+        return orig_assemble(self, topic, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ContextAssembler, "assemble", delayed_q2_recall)
+    _answers_by_name(monkeypatch)
+
+    async def deliver_reentrant(handler: _AppMessageHandler, transport: object) -> None:
+        nonlocal sid
+        await _deliver_audio_turn(handler, transport, "w0-r2-reentrant")
+        await _until(lambda: store.voice_intake("w0-r2-reentrant") is not None, "V1", 3.0)
+        intake = store.voice_intake("w0-r2-reentrant")
+        assert intake is not None
+        session_id = intake.session_id
+        sid = session_id
+        try:
+            await handler(transport, {"type": "user_text", "text": "What was my dog's name?"}, "c")
+            await _until(began.is_set, "Q2 entered recall", 3.0)
+            await handler(transport, {"type": "user_text", "text": "How old is he?"}, "c")
+            allow.set()
+            await _until(
+                lambda: len([r for r in store.session_turns(session_id) if r["role"] == "assistant"]) >= 2,
+                "both Q2 and Q3 answered",
+                5.0,
+            )
+        finally:
+            allow.set()
+            stt.set()
+
+    with finalizing_runner(15.0) as runner:
+        _run_bot_with_delivery(monkeypatch, deliver_reentrant, runner=runner)
+
+    assert sid is not None
+    rows = store.session_turns_with_causal_fields(sid)
+    q2_row = next(r for r in rows if r["text"] == "What was my dog's name?")
+    q3_row = next(r for r in rows if r["text"] == "How old is he?")
+    a_q2 = next(r for r in rows if r["answers_turn_id"] == q2_row["id"])
+    assert "What was my dog's name?" in str(a_q2["text"])
+    assert any(r["answers_turn_id"] == q3_row["id"] for r in rows) or q3_row["covered_by_reply"] is not None

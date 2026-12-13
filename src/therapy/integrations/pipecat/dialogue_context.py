@@ -104,9 +104,8 @@ class DialogueContext(LLMContext):
         moving_ids = {id(note) for _, note in moving}
         messages = [m for m in self.get_messages() if id(m) not in moving_ids]
         anchor = self._rows[to_row]
-        try:
-            at = messages.index(anchor)
-        except ValueError:
+        at = next((idx for idx, msg in enumerate(messages) if msg is anchor), -1)
+        if at < 0:
             return
         for offset, (_, note) in enumerate(moving):
             messages.insert(at + offset, note)
@@ -118,16 +117,21 @@ class DialogueContext(LLMContext):
         ] + moving
 
     def reorder_by_orders(self) -> None:
-        """Physically order tracked dialogue rows (with their preceding notes) by OrderKey."""
+        """Physically order tracked dialogue rows (with their anchored and preceding notes) by OrderKey."""
         if len(self._rows) < 2 or not self._orders:
             return
         messages = self.get_messages()
         owned = {id(msg): row for row, msg in self._rows.items()}
+        note_owner = {id(note): row for row, note in self._notes}
         leading_prefix: list[LLMContextMessage] = []
+        notes_for_row: dict[int, list[LLMContextMessage]] = {}
         blocks: list[tuple[int, list[LLMContextMessage]]] = []
         pending_notes: list[LLMContextMessage] = []
         seen_dialogue = False
         for item in messages:
+            if (anchored_row := note_owner.get(id(item))) is not None and anchored_row in self._rows:
+                notes_for_row.setdefault(anchored_row, []).append(item)
+                continue
             row_id = owned.get(id(item))
             if row_id is not None:
                 seen_dialogue = True
@@ -147,7 +151,8 @@ class DialogueContext(LLMContext):
             return
         blocks.sort(key=lambda pair: self._order_for(pair[0]))
         rebuilt: list[LLMContextMessage] = list(leading_prefix)
-        for _, chunk in blocks:
+        for row_id, chunk in blocks:
+            rebuilt.extend(notes_for_row.get(row_id, ()))
             rebuilt.extend(chunk)
         rebuilt.extend(pending_notes)
         self.set_messages(rebuilt)
@@ -375,8 +380,22 @@ class DialogueContext(LLMContext):
                 )
                 if is_later:
                     # The notes between these two speakers stay with the following
-                    # speaker. A leading system prompt remains at the front.
-                    at = index if previous_dialogue is None else previous_dialogue + 1
+                    # speaker. A leading system prompt remains at the front, while
+                    # notes anchored to `stored` stay directly ahead of `stored`.
+                    if previous_dialogue is None:
+                        anchored_ids = {
+                            id(note) for r, note in self._notes if r == stored
+                        }
+                        at = next(
+                            (
+                                i
+                                for i, cand in enumerate(messages[:index])
+                                if id(cand) in anchored_ids
+                            ),
+                            index,
+                        )
+                    else:
+                        at = previous_dialogue + 1
                     messages.insert(at, message)
                     break
             if _is_dialogue(item):

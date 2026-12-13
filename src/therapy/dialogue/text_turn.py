@@ -121,54 +121,72 @@ class TextTurnService:
         active, accepted, text, language = self.store.accept_http_turn(
             session_id, text, language, submission_id=submission_id, expected_generation=generation,
         )
-        if accepted.inserted:
-            self.model.add_observation(text, session_id=active, language=language)
         loop = asyncio.get_running_loop()
         accepted_at = loop.time()
         voice_hold_deadline = accepted_at + _HTTP_VOICE_HOLD_DEADLINE_S
         typed_pseq = self.store.turn_presentation_seq(active, accepted.turn_id)
         deadline = accepted_at + recognized_reply_observation_s()
+        obs_task: asyncio.Task[object] | None = None
+        if accepted.inserted:
+            # Start observation off the voice-hold admission clock so a slow
+            # observation write never extends the 8-second text-first cap.
+            obs_task = asyncio.create_task(
+                run_in_thread(
+                    WorkloadClass.REALTIME,
+                    self.model.add_observation,
+                    text,
+                    session_id=active,
+                    language=language,
+                )
+            )
         processing_failed = False
         safety_action = False
-        while True:
-            if self.store.transcript_generation() != generation:
-                raise StaleTranscriptGenerationError("Transcript changed during admission")
-            answer, processing_failed = self.store.resolved_http_reply(active, accepted.turn_id, generation)
-            if answer is not None:
-                break
-            if self.store.owed_reconnect_reply(active, turn_id=accepted.turn_id) is None:
-                raise AnswerMembershipConflict("The HTTP question is no longer eligible")
-            now_mono = loop.time()
-            remaining = deadline - now_mono
-            if remaining <= 0:
-                raise AnswerMembershipConflict("The HTTP question already has an active attempt")
-            allow_pending_voice = now_mono >= voice_hold_deadline
-            voice_still_transcribing = bool(
-                allow_pending_voice
-                and typed_pseq is not None
-                and self.store.has_earlier_pending_voice_intakes(active, typed_pseq)
-            )
-            attempt = uuid.uuid4().hex
-            provider_budget = min(remaining, FOREGROUND_REPLY_DEADLINE_S)
-            if self.store.admit_reconnect_answer(
-                active, accepted.turn_id, attempt,
-                hold_seconds=min(remaining, provider_budget + voice_commit_wait_s(CONNECT_TIMEOUT_S)),
-                refund_window_seconds=warm_timeout_s(), expected_generation=generation,
-                oldest_first=True, allow_earlier_pending_voice=allow_pending_voice,
-            ):
+        try:
+            while True:
+                if self.store.transcript_generation() != generation:
+                    raise StaleTranscriptGenerationError("Transcript changed during admission")
+                answer, processing_failed = self.store.resolved_http_reply(active, accepted.turn_id, generation)
+                if answer is not None:
+                    break
+                if self.store.owed_reconnect_reply(active, turn_id=accepted.turn_id) is None:
+                    raise AnswerMembershipConflict("The HTTP question is no longer eligible")
+                now_mono = loop.time()
+                remaining = deadline - now_mono
+                if remaining <= 0:
+                    raise AnswerMembershipConflict("The HTTP question already has an active attempt")
+                allow_pending_voice = now_mono >= voice_hold_deadline
+                voice_still_transcribing = bool(
+                    allow_pending_voice
+                    and typed_pseq is not None
+                    and self.store.has_earlier_pending_voice_intakes(active, typed_pseq)
+                )
+                attempt = uuid.uuid4().hex
+                provider_budget = min(remaining, FOREGROUND_REPLY_DEADLINE_S)
+                if self.store.admit_reconnect_answer(
+                    active, accepted.turn_id, attempt,
+                    hold_seconds=min(remaining, provider_budget + voice_commit_wait_s(CONNECT_TIMEOUT_S)),
+                    refund_window_seconds=warm_timeout_s(), expected_generation=generation,
+                    oldest_first=True, allow_earlier_pending_voice=allow_pending_voice,
+                ):
+                    try:
+                        answer, safety_action = await self._answer(
+                            active, accepted.turn_id, text, language, generation, attempt,
+                            loop.time() + provider_budget,
+                            voice_still_transcribing=voice_still_transcribing,
+                        )
+                    except _ProviderAttemptFailed:
+                        continue
+                    break
+                sleep_for = min(0.05, remaining)
+                if not allow_pending_voice:
+                    sleep_for = min(sleep_for, max(0.0, voice_hold_deadline - now_mono))
+                await asyncio.sleep(sleep_for)
+        finally:
+            if obs_task is not None:
                 try:
-                    answer, safety_action = await self._answer(
-                        active, accepted.turn_id, text, language, generation, attempt,
-                        loop.time() + provider_budget,
-                        voice_still_transcribing=voice_still_transcribing,
-                    )
-                except _ProviderAttemptFailed:
-                    continue
-                break
-            sleep_for = min(0.05, remaining)
-            if not allow_pending_voice:
-                sleep_for = min(sleep_for, max(0.0, voice_hold_deadline - now_mono))
-            await asyncio.sleep(sleep_for)
+                    await obs_task
+                except Exception:
+                    pass
         if not safety_action:
             account = current_account.get()
             owner = account.account_id if account else DEFAULT_ACCOUNT_ID

@@ -615,10 +615,23 @@ function rehomeQueuedMessages(fromSessionId, toSessionId, replacementPeerId = nu
 }
 
 function setOpenSession(sessionId) {
-  if (openSessionId !== (sessionId || null)) {
+  const nextSessionId = sessionId || null;
+  if (openSessionId !== nextSessionId) {
     for (const turnId of durableVoiceNotices.keys()) clearDurableVoiceNotice(turnId);
+    if (openSessionId !== null) {
+      waitingVoiceTurns.clear();
+    } else if (nextSessionId !== null) {
+      for (const [key, entry] of waitingVoiceTurns.entries()) {
+        if (entry.sessionId && entry.sessionId !== nextSessionId) {
+          waitingVoiceTurns.delete(key);
+        } else {
+          entry.sessionId = nextSessionId;
+        }
+      }
+    }
+    syncWaitingVoiceIndicator();
   }
-  openSessionId = sessionId || null;
+  openSessionId = nextSessionId;
   // A conversation with a name is one a reconnect can ask for by name, so the
   // wish for a blank one has been granted and stops standing in for it.
   if (openSessionId) {
@@ -858,16 +871,20 @@ function scrollTranscriptToLatest() {
   requestAnimationFrame(scrollChatToEnd);
 }
 
-function reconcileTypedEcho(text, language) {
+function reconcileTypedEcho(text, language, turnId = null) {
   const index = pendingTypedEchoes.findIndex((pending) => pending.text === text);
   if (index < 0) return false;
   const [{ element, timer }] = pendingTypedEchoes.splice(index, 1);
   clearTimeout(timer);
   element.removeAttribute("data-awaiting-echo");
+  if (turnId != null && !element.dataset.turnId) {
+    element.dataset.turnId = String(turnId);
+  }
   // The optimistic bubble was placed before the server named its language, so
   // a change belongs *above* it rather than as a tag inside it.
   const divider = languageDivider(language);
   if (divider) element.before(divider);
+  if (waitingVoiceTurns.size > 0) syncWaitingVoiceIndicator();
   return true;
 }
 
@@ -6688,7 +6705,7 @@ async function connect(
           }
         }
         if (!transcriptEventInSnapshot(msg) && !upgradePersistedMessage(msg.role, msg.text, msg)
-            && (msg.role !== "user" || !reconcileTypedEcho(msg.text, msg.language))) {
+            && (msg.role !== "user" || !reconcileTypedEcho(msg.text, msg.language, msg.id ?? null))) {
           const before = chat.lastChild;
           addMessage(msg.role, msg.text, msg.language, msg);
           if (sentAt?.isConnected) {
@@ -7022,10 +7039,54 @@ async function connect(
 
 const waitingVoiceTurns = new Map();
 
+function findWaitingAnchor(chat, turnKey, entry) {
+  if (entry.turnId != null) {
+    const byId = [...chat.querySelectorAll(".msg.user")].find(
+      (el) => el.dataset.turnId === String(entry.turnId),
+    );
+    if (byId) return byId;
+  }
+  if (entry.anchor?.isConnected && entry.anchor.parentNode === chat) {
+    return entry.anchor;
+  }
+  const claimed = new Set();
+  for (const [otherKey, other] of waitingVoiceTurns.entries()) {
+    if (otherKey !== turnKey && other.anchor) claimed.add(other.anchor);
+  }
+  for (const pending of pendingTypedEchoes) {
+    const el = pending.element;
+    if (
+      el?.isConnected &&
+      el.parentNode === chat &&
+      !claimed.has(el) &&
+      (!el.dataset.turnId || el.dataset.turnId === String(entry.turnId))
+    ) {
+      return el;
+    }
+  }
+  const userBubbles = [...chat.querySelectorAll(".msg.user")];
+  const unclaimed = userBubbles.find(
+    (el) =>
+      !claimed.has(el) &&
+      (!el.dataset.turnId || el.dataset.turnId === String(entry.turnId)),
+  );
+  if (unclaimed) return unclaimed;
+  return userBubbles.length > 0 ? userBubbles[userBubbles.length - 1] : null;
+}
+
 function syncWaitingVoiceIndicator() {
-  const existing = document.querySelector(".msg-waiting-subline[data-turn-waiting='true']");
+  if (openSessionId !== null) {
+    for (const [key, entry] of waitingVoiceTurns.entries()) {
+      if (entry.sessionId && entry.sessionId !== openSessionId) {
+        waitingVoiceTurns.delete(key);
+      }
+    }
+  }
+  const existingNodes = [
+    ...document.querySelectorAll(".msg-waiting-subline[data-turn-waiting='true']"),
+  ];
   if (waitingVoiceTurns.size === 0) {
-    existing?.remove();
+    for (const node of existingNodes) node.remove();
     setStatus("");
     return;
   }
@@ -7033,17 +7094,31 @@ function syncWaitingVoiceIndicator() {
   setStatus(label);
   const chat = $("chat");
   if (!chat) return;
-  const subline = existing || document.createElement("div");
-  subline.className = "msg-waiting-subline";
-  subline.dataset.turnWaiting = "true";
-  subline.setAttribute("role", "status");
-  subline.textContent = label;
-  const userBubbles = chat.querySelectorAll(".msg.user");
-  const anchor = userBubbles.length > 0 ? userBubbles[userBubbles.length - 1] : null;
-  if (anchor && anchor.parentNode === chat) {
-    anchor.insertAdjacentElement("afterend", subline);
-  } else if (!subline.isConnected) {
-    chat.appendChild(subline);
+  const byKey = new Map();
+  for (const node of existingNodes) {
+    const key = node.dataset.waitingTurnKey;
+    if (key && waitingVoiceTurns.has(key) && !byKey.has(key)) {
+      byKey.set(key, node);
+    } else {
+      node.remove();
+    }
+  }
+  for (const [turnKey, entry] of waitingVoiceTurns.entries()) {
+    const subline = byKey.get(turnKey) || document.createElement("div");
+    subline.className = "msg-waiting-subline";
+    subline.dataset.turnWaiting = "true";
+    subline.dataset.waitingTurnKey = turnKey;
+    subline.setAttribute("role", "status");
+    subline.textContent = label;
+    const anchor = findWaitingAnchor(chat, turnKey, entry);
+    entry.anchor = anchor;
+    if (anchor && anchor.parentNode === chat) {
+      if (anchor.nextElementSibling !== subline) {
+        anchor.insertAdjacentElement("afterend", subline);
+      }
+    } else if (!subline.isConnected) {
+      chat.appendChild(subline);
+    }
   }
 }
 
@@ -7053,9 +7128,11 @@ function handleTurnWaiting(msg) {
   }
   const turnKey = msg.turn_id != null ? String(msg.turn_id) : "current";
   if (msg.reason === "voice_transcribing") {
+    const prev = waitingVoiceTurns.get(turnKey);
     waitingVoiceTurns.set(turnKey, {
       sessionId: msg.session_id || openSessionId || null,
       turnId: msg.turn_id ?? null,
+      anchor: prev?.anchor || null,
     });
     Turn.report("transcribing", "voice_transcribing");
     syncWaitingVoiceIndicator();
