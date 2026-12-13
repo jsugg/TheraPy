@@ -7039,6 +7039,18 @@ async function connect(
 
 const waitingVoiceTurns = new Map();
 
+function unansweredUserBubbles(chat) {
+  const messages = [...chat.querySelectorAll(".msg.user, .msg.assistant")];
+  let lastAssistant = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i].classList.contains("assistant")) {
+      lastAssistant = i;
+      break;
+    }
+  }
+  return messages.slice(lastAssistant + 1).filter((el) => el.classList.contains("user"));
+}
+
 function findWaitingAnchor(chat, turnKey, entry) {
   if (entry.turnId != null) {
     const byId = [...chat.querySelectorAll(".msg.user")].find(
@@ -7053,24 +7065,27 @@ function findWaitingAnchor(chat, turnKey, entry) {
   for (const [otherKey, other] of waitingVoiceTurns.entries()) {
     if (otherKey !== turnKey && other.anchor) claimed.add(other.anchor);
   }
+  const unanswered = unansweredUserBubbles(chat);
+  const unansweredSet = new Set(unanswered);
   for (const pending of pendingTypedEchoes) {
     const el = pending.element;
     if (
       el?.isConnected &&
       el.parentNode === chat &&
+      (unansweredSet.size === 0 || unansweredSet.has(el)) &&
       !claimed.has(el) &&
       (!el.dataset.turnId || el.dataset.turnId === String(entry.turnId))
     ) {
       return el;
     }
   }
-  const userBubbles = [...chat.querySelectorAll(".msg.user")];
-  const unclaimed = userBubbles.find(
+  const unclaimed = unanswered.find(
     (el) =>
       !claimed.has(el) &&
       (!el.dataset.turnId || el.dataset.turnId === String(entry.turnId)),
   );
   if (unclaimed) return unclaimed;
+  const userBubbles = [...chat.querySelectorAll(".msg.user")];
   return userBubbles.length > 0 ? userBubbles[userBubbles.length - 1] : null;
 }
 

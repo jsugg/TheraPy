@@ -242,3 +242,35 @@ def test_v62_foreign_upload_does_not_block_unnamed_conversation(
     )
     assert any(m.get("type") == "user_text" and m.get("text") == "sent on fresh unnamed channel" for m in app.sent())
     app.page.evaluate("() => finishForeign()")
+
+
+def test_waiting_subline_anchors_to_unanswered_bubble_after_production_typed_echo(
+    app: AppHarness,
+) -> None:
+    """R3 P1 UI: production-shaped typed echoes (without row id) still anchor waiting subline to the unanswered question."""
+    _connect_live(app)
+    sid = app.page.evaluate("() => openSessionId")
+    for text in ("Can we talk about yesterday?", "What should I do next?"):
+        app.type_message(text)
+        app.receive(
+            {"type": "transcript", "role": "user", "text": text, "language": "en", "modality": "text"}
+        )
+        if text.startswith("Can"):
+            app.receive(
+                {
+                    "type": "transcript",
+                    "role": "assistant",
+                    "text": "What part would you like to start with?",
+                    "language": "en",
+                    "modality": "text",
+                }
+            )
+    app.receive(
+        {"type": "turn_waiting", "session_id": sid, "turn_id": 3, "reason": "voice_transcribing"}
+    )
+    anchor_text = app.page.locator(".msg-waiting-subline").evaluate(
+        "(e) => e.previousElementSibling.textContent"
+    )
+    assert anchor_text == "What should I do next?"
+    app.receive({"type": "turn_waiting", "session_id": sid, "turn_id": 3, "reason": None})
+    assert app.page.locator(".msg-waiting-subline").count() == 0

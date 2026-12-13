@@ -942,3 +942,64 @@ def test_r2_batch_reentrancy_takeover_overlap_and_http_live_coordination(
     a_q2 = next(r for r in rows if r["answers_turn_id"] == q2_row["id"])
     assert "What was my dog's name?" in str(a_q2["text"])
     assert any(r["answers_turn_id"] == q3_row["id"] for r in rows) or q3_row["covered_by_reply"] is not None
+
+
+def test_r3_causal_order_scaling_co_covered_late_group_and_http_409_race(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """R3 P1/P2: O(N) causal ordering, co-covered late V1+Q3 group, HTTP 409 handoff race, and delivery gap."""
+    import time
+
+    from therapy.dialogue.text_turn import TextTurnService
+    from therapy.integrations.pipecat import pipeline as p
+    from therapy.knowledge.context import ContextAssembler
+    from therapy.knowledge.user_model import UserModel
+    from therapy.memory.store import RowDict
+
+    # 1. P2 #10: O(N log N) ordering stays bounded on 5,000 user/assistant pairs.
+    big_turns: list[RowDict] = []
+    for i in range(5000):
+        u = i * 2 + 1
+        big_turns.append({"role": "user", "id": u, "presentation_seq": u})
+        big_turns.append(
+            {"role": "assistant", "id": u + 1, "answers_turn_id": u, "presentation_seq": u + 1}
+        )
+    started = time.perf_counter()
+    orders = p._causal_turn_orders(big_turns)  # pyright: ignore[reportPrivateUsage]
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    assert len(orders) == 10000
+    assert elapsed_ms < 250.0, f"_causal_turn_orders regressed to O(N^2): {elapsed_ms:.1f} ms"
+
+    # 2. P1 #5: Co-covered late V1 + Q3 group after separate Q2/A_Q2 stays ordered [Q2, A_Q2, V1, Q3, A_combined].
+    group_turns: list[RowDict] = [
+        {"id": 1, "role": "user", "presentation_seq": 2, "text": "Q2"},
+        {"id": 2, "role": "assistant", "answers_turn_id": 1, "presentation_seq": 2, "text": "A_Q2"},
+        {"id": 3, "role": "user", "presentation_seq": 3, "text": "Q3"},
+        {"id": 4, "role": "user", "presentation_seq": 1, "covered_by_reply": 5, "text": "V1"},
+        {"id": 5, "role": "assistant", "answers_turn_id": 3, "presentation_seq": 4, "text": "A_combined"},
+    ]
+    g_orders = p._causal_turn_orders(group_turns)  # pyright: ignore[reportPrivateUsage]
+    ordered_texts = [t["text"] for t in sorted(group_turns, key=lambda r: g_orders[int(r["id"])])]  # type: ignore[arg-type]
+    assert ordered_texts == ["Q2", "A_Q2", "V1", "Q3", "A_combined"]
+
+    # 3. P1 #3: HTTP re-checks resolved_http_reply instead of raising 409 if worker committed between reads.
+    store = MemoryStore(data_dir)
+    model = UserModel(data_dir)
+    sid = store.create_session()
+    orig_resolved = MemoryStore.resolved_http_reply
+    committed_between: list[bool] = []
+
+    def commit_between_reads(
+        self: MemoryStore, session_id: str, turn_id: int, generation: str
+    ) -> object:
+        res = orig_resolved(self, session_id, turn_id, generation)
+        if session_id == sid and res[0] is None and not committed_between:
+            committed_between.append(True)
+            self.commit_answer(sid, turn_id, "text", "en", "Combined live answer.")
+        return res
+
+    monkeypatch.setattr(MemoryStore, "resolved_http_reply", commit_between_reads)
+    svc = TextTurnService(store=store, model=model, context=ContextAssembler(model, store))
+    outcome = asyncio.run(svc.turn("What was my dog's name?", "en", session_id=sid))
+    assert committed_between == [True]
+    assert outcome.reply == "Combined live answer."

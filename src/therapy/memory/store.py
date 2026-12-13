@@ -5369,13 +5369,16 @@ class MemoryStore:
                 (before_turn_id, session_id, session_id, before_turn_id),
             ).fetchall()
             raw = [dict(row) for row in rows]
-        # Order turns preserving causal reply order, co-covered pseq groups, and
-        # late-arriving voice turns answered after an earlier reply.
+        # Order turns in O(N log N) preserving causal reply order, co-covered
+        # presentation_seq groups, and late-arriving voice turns answered separately.
+        from bisect import bisect_right
+
         reply_for_user: dict[int, int] = {}
         users_by_reply: dict[int, list[int]] = {}
         user_pseq: dict[int, int] = {}
         user_ids: list[int] = []
         legacy_assistants: list[int] = []
+        max_asst_id = 0
         for item in raw:
             tid = item.get("id")
             if not isinstance(tid, int):
@@ -5383,6 +5386,8 @@ class MemoryStore:
             raw_pseq = item.get("presentation_seq")
             pseq = raw_pseq if isinstance(raw_pseq, int) else tid
             if item.get("role") == "assistant":
+                if tid > max_asst_id:
+                    max_asst_id = tid
                 answered = item.get("answers_turn_id")
                 if isinstance(answered, int):
                     reply_for_user[answered] = tid
@@ -5399,19 +5404,43 @@ class MemoryStore:
         for uid, rid in reply_for_user.items():
             if uid < rid:
                 users_by_reply.setdefault(rid, []).append(uid)
-        late_users: set[int] = set()
+        # O(N) inversion detection: track the two highest presentation_seq values
+        # seen so far from distinct reply groups.
+        late_replies: set[int] = set()
+        max1_pseq, max1_reply = -1, None
+        max2_pseq, max2_reply = -1, None
         for uid in user_ids:
             my_pseq = user_pseq[uid]
             my_reply = reply_for_user.get(uid)
-            for earlier_id in user_ids:
-                if earlier_id >= uid:
-                    break
-                if user_pseq[earlier_id] > my_pseq:
-                    earlier_reply = reply_for_user.get(earlier_id)
-                    if earlier_reply is not None and earlier_reply != my_reply:
-                        late_users.add(uid)
-                        break
-        unanswered_epoch = (1 << 62)
+            if my_reply is not None and uid < my_reply:
+                earlier_max = (
+                    max1_pseq
+                    if max1_reply is not None and max1_reply != my_reply
+                    else (
+                        max2_pseq
+                        if max2_reply is not None and max2_reply != my_reply
+                        else -1
+                    )
+                )
+                if earlier_max > my_pseq:
+                    late_replies.add(my_reply)
+                if my_pseq > max1_pseq:
+                    if my_reply != max1_reply:
+                        max2_pseq, max2_reply = max1_pseq, max1_reply
+                    max1_pseq, max1_reply = my_pseq, my_reply
+                elif my_reply != max1_reply and my_pseq > max2_pseq:
+                    max2_pseq, max2_reply = my_pseq, my_reply
+        unanswered_ids = [
+            uid
+            for uid in user_ids
+            if uid not in reply_for_user
+            and bisect_right(legacy_assistants, uid) == len(legacy_assistants)
+        ]
+        unanswered_anchor = (
+            max(max_asst_id + 1, min(unanswered_ids))
+            if unanswered_ids
+            else max_asst_id + 1
+        )
 
         def _order_key(item: dict[str, object]) -> tuple[int, int, int, int]:
             tid = cast(int, item["id"])
@@ -5422,19 +5451,45 @@ class MemoryStore:
             rid = reply_for_user.get(tid)
             if rid is not None:
                 if tid > rid:
-                    return (tid, 0, pseq, tid)
-                if tid in late_users:
+                    return (rid, 2, pseq, tid)
+                if rid in late_replies:
                     return (rid, 0, pseq, tid)
                 group = users_by_reply.get(rid, [tid])
                 anchor = min(group) if len(group) > 1 else tid
                 return (anchor, 0, pseq, tid)
-            next_legacy = next((aid for aid in legacy_assistants if aid > tid), None)
-            if next_legacy is not None:
-                return (next_legacy, 0, pseq, tid)
-            return (unanswered_epoch, 0, pseq, tid)
+            leg_idx = bisect_right(legacy_assistants, tid)
+            if leg_idx < len(legacy_assistants):
+                return (legacy_assistants[leg_idx], 0, pseq, tid)
+            return (unanswered_anchor, 0, pseq, tid)
 
         raw.sort(key=_order_key)
         return [{"role": item["role"], "text": item["text"]} for item in raw]
+
+    def active_later_reconnect_turn_ids(
+        self, session_id: str, after_pseq: int
+    ) -> tuple[int, ...]:
+        """Return unanswered user turns accepted after `after_pseq` with an active HTTP/reconnect reservation."""
+        now = time.time()
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id FROM turns AS question
+                WHERE question.session_id = ?
+                  AND question.role = 'user'
+                  AND question.presentation_seq > ?
+                  AND question.reconnect_history_settled = 0
+                  AND question.covered_by_reply IS NULL
+                  AND question.reconnect_failure_turn IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM turns AS ans WHERE ans.answers_turn_id = question.id
+                  )
+                  AND question.reconnect_attempt_token IS NOT NULL
+                  AND question.reconnect_attempt_expires > ?
+                ORDER BY question.presentation_seq ASC, question.id ASC
+                """,
+                (session_id, after_pseq, now),
+            ).fetchall()
+        return tuple(int(row["id"]) for row in rows)
 
     def unanswered_later_text_turns(
         self, session_id: str, after_pseq: int

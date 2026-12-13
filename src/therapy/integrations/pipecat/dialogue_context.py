@@ -17,8 +17,8 @@ def _is_dialogue(message: LLMContextMessage) -> bool:
 type OrderKey = tuple[int, ...]
 
 
-def _default_order(row: int) -> OrderKey:
-    return (10**18, 0, row, row)
+def _default_order(row: int, role: object = None) -> OrderKey:
+    return (row, 1 if role == "assistant" else 0, row, row)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +60,33 @@ class DialogueContext(LLMContext):
         self._next_row: ContextVar[int | None] = ContextVar("assistant_context_row", default=None)
 
     def _order_for(self, row: int) -> OrderKey:
-        return self._orders.get(row, _default_order(row))
+        stored = self._orders.get(row)
+        if stored is not None:
+            return stored
+        msg = self._rows.get(row)
+        role = msg.get("role") if isinstance(msg, dict) else None
+        return _default_order(row, role)
+
+    def max_assistant_row(self) -> int:
+        return max(
+            (
+                row
+                for row, msg in self._rows.items()
+                if isinstance(msg, dict) and msg.get("role") == "assistant"
+            ),
+            default=0,
+        )
+
+    def refresh_orders(self, orders: Mapping[int, OrderKey]) -> None:
+        """Update order keys on all currently held rows (including startup rows) and reorder if changed."""
+        changed = False
+        for row in self._rows:
+            new_order = orders.get(row)
+            if new_order is not None and self._orders.get(row) != new_order:
+                self._orders[row] = new_order
+                changed = True
+        if changed:
+            self.reorder_by_orders()
 
     def set_messages(self, messages: list[LLMContextMessage]) -> None:
         """Keep identity through transforms that preserve a dialogue message.
@@ -367,7 +393,8 @@ class DialogueContext(LLMContext):
         """Insert a durable message in session/epoch order, leaving existing notes in place."""
         if row in self._rows:
             return False
-        my_order = order_key if order_key is not None else _default_order(row)
+        role = message.get("role") if isinstance(message, dict) else None
+        my_order = order_key if order_key is not None else _default_order(row, role)
         owned = {id(item): stored for stored, item in self._rows.items()}
         messages = self.get_messages()
         previous_dialogue: int | None = None
