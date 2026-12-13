@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import cast
 
@@ -58,6 +59,50 @@ def test_explorer_nodes_distribute_across_all_four_shards() -> None:
         assert len(field_damage) == 2
 
 
+def test_collector_ignores_warnings_containing_double_colon_and_records_teardown_skip(
+    tmp_path: Path,
+) -> None:
+    sample = tmp_path / "test_collection_and_teardown.py"
+    sample.write_text(
+        "import warnings\n"
+        "import pytest\n"
+        "warnings.warn('API::legacy deprecation notice', UserWarning, stacklevel=1)\n"
+        "@pytest.fixture\n"
+        "def skip_in_teardown():\n"
+        "    yield\n"
+        "    pytest.skip('skipped during teardown')\n"
+        "def test_only_real_node(skip_in_teardown):\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    collected = ci_shard_tests.collect_nodeids([str(sample)], cwd=REPO_ROOT)
+    assert len(collected) == 1
+    assert collected[0].endswith("test_collection_and_teardown.py::test_only_real_node")
+
+    report_path = tmp_path / "report.json"
+    junit_path = tmp_path / "junit.xml"
+    res = subprocess.run(
+        [
+            sys.executable, "-m", "pytest", str(sample),
+            "-p", "tests.utils.ci_shard_plugin",
+            f"--ci-shard-report={report_path}",
+            f"--junitxml={junit_path}",
+            "-p", "no:cacheprovider", "-q",
+        ],
+        cwd=REPO_ROOT,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    report = cast(dict[str, object], json.loads(report_path.read_text(encoding="utf-8")))
+    outcomes = cast(dict[str, dict[str, object]], report["node_outcomes"])
+    assert outcomes[collected[0]]["outcome"] == "skipped"
+    junit_root = ET.fromstring(junit_path.read_text(encoding="utf-8"))
+    assert junit_root.find(".//testcase/skipped") is not None
+
+
 def test_sharded_sysmon_run_matches_serial_outcomes_and_covered_lines_and_rejects_mutations(
     tmp_path: Path,
 ) -> None:
@@ -97,6 +142,10 @@ def test_sharded_sysmon_run_matches_serial_outcomes_and_covered_lines_and_reject
     serial_core = cast(dict[str, object], serial_meta["coverage_core"])
     assert serial_core["configured"] == "sysmon"
     assert serial_core["tracer"] == "SysMonitor"
+    serial_outcomes = {
+        nodeid: str(info["outcome"])
+        for nodeid, info in cast(dict[str, dict[str, object]], serial_meta["node_outcomes"]).items()
+    }
     serial_lines = _covered_lines(serial_cov)
     assert serial_lines
 
@@ -128,7 +177,7 @@ def test_sharded_sysmon_run_matches_serial_outcomes_and_covered_lines_and_reject
         )
         assert res.returncode == 0, res.stdout + res.stderr
 
-    # 3. Aggregate and prove exact parity with serial baseline.
+    # 3. Aggregate and prove exact outcome and covered-line parity with serial baseline.
     cov_xml = tmp_path / "coverage.xml"
     summary = ci_shard_tests.verify_and_aggregate(
         expected_nodeids=nodeids,
@@ -139,13 +188,14 @@ def test_sharded_sysmon_run_matches_serial_outcomes_and_covered_lines_and_reject
         cwd=REPO_ROOT,
     )
     assert summary["executed"] == len(nodeids)
+    assert summary["node_outcomes"] == serial_outcomes
     assert cov_xml.is_file()
     cores = cast(dict[int, dict[str, object]], summary["coverage_cores"])
     assert all(info["tracer"] == "SysMonitor" for info in cores.values())
     combined_lines = _covered_lines(artifacts / ".coverage.combined")
     assert combined_lines == serial_lines
 
-    # 4. Mutation proofs: every completeness, verdict, and floor violation must fail loudly.
+    # 4. Mutation proofs: every completeness, integrity, verdict, and floor violation must fail loudly.
     def copy_artifacts(name: str) -> Path:
         dest = tmp_path / name
         shutil.copytree(artifacts, dest)
@@ -170,7 +220,16 @@ def test_sharded_sysmon_run_matches_serial_outcomes_and_covered_lines_and_reject
             cov_min=0.0, cov_xml=tmp_path / "m2.xml", cwd=REPO_ROOT,
         )
 
-    # 4c. Duplicate node across shards.
+    # 4c. Corrupt raw coverage database (plain text replacing SQLite DB).
+    corrupt_cov = copy_artifacts("mut-corrupt-cov")
+    (corrupt_cov / "ci-shard-2" / "coverage.shard-2").write_text("not a sqlite coverage db", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="corrupt raw coverage"):
+        ci_shard_tests.verify_and_aggregate(
+            expected_nodeids=nodeids, shard_count=2, artifacts_dir=corrupt_cov,
+            cov_min=0.0, cov_xml=tmp_path / "m2b.xml", cwd=REPO_ROOT,
+        )
+
+    # 4d. Duplicate node across shards.
     dup_dir = copy_artifacts("mut-duplicate")
     r1 = dup_dir / "ci-shard-1" / "shard-report-1.json"
     r2 = dup_dir / "ci-shard-2" / "shard-report-2.json"
@@ -187,7 +246,7 @@ def test_sharded_sysmon_run_matches_serial_outcomes_and_covered_lines_and_reject
             cov_min=0.0, cov_xml=tmp_path / "m3.xml", cwd=REPO_ROOT,
         )
 
-    # 4d. Dropped node (union smaller than freshly collected set).
+    # 4e. Dropped node (union smaller than freshly collected set).
     drop_dir = copy_artifacts("mut-dropped")
     r1 = drop_dir / "ci-shard-1" / "shard-report-1.json"
     d1 = cast(dict[str, object], json.loads(r1.read_text(encoding="utf-8")))
@@ -202,7 +261,33 @@ def test_sharded_sysmon_run_matches_serial_outcomes_and_covered_lines_and_reject
             cov_min=0.0, cov_xml=tmp_path / "m4.xml", cwd=REPO_ROOT,
         )
 
-    # 4e. VOID verdict on a shard.
+    # 4f. Inflated selected/executed count mismatching node_outcomes length.
+    inflated_dir = copy_artifacts("mut-inflated-count")
+    r1 = inflated_dir / "ci-shard-1" / "shard-report-1.json"
+    d1 = cast(dict[str, object], json.loads(r1.read_text(encoding="utf-8")))
+    d1["selected"] = 200
+    d1["executed"] = 200
+    r1.write_text(json.dumps(d1), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="node_outcomes count"):
+        ci_shard_tests.verify_and_aggregate(
+            expected_nodeids=nodeids, shard_count=2, artifacts_dir=inflated_dir,
+            cov_min=0.0, cov_xml=tmp_path / "m4b.xml", cwd=REPO_ROOT,
+        )
+
+    # 4g. Disallowed outcome string (e.g. "unexecuted").
+    bad_outcome_dir = copy_artifacts("mut-bad-outcome")
+    r1 = bad_outcome_dir / "ci-shard-1" / "shard-report-1.json"
+    d1 = cast(dict[str, object], json.loads(r1.read_text(encoding="utf-8")))
+    first_key = next(iter(cast(dict[str, dict[str, object]], d1["node_outcomes"])))
+    cast(dict[str, dict[str, object]], d1["node_outcomes"])[first_key]["outcome"] = "unexecuted"
+    r1.write_text(json.dumps(d1), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="disallowed node outcome"):
+        ci_shard_tests.verify_and_aggregate(
+            expected_nodeids=nodeids, shard_count=2, artifacts_dir=bad_outcome_dir,
+            cov_min=0.0, cov_xml=tmp_path / "m4c.xml", cwd=REPO_ROOT,
+        )
+
+    # 4h. VOID verdict on a shard.
     void_dir = copy_artifacts("mut-void")
     r1 = void_dir / "ci-shard-1" / "shard-report-1.json"
     d1 = cast(dict[str, object], json.loads(r1.read_text(encoding="utf-8")))
@@ -215,7 +300,7 @@ def test_sharded_sysmon_run_matches_serial_outcomes_and_covered_lines_and_reject
             cov_min=0.0, cov_xml=tmp_path / "m5.xml", cwd=REPO_ROOT,
         )
 
-    # 4f. Combined coverage below floor fails hard.
+    # 4i. Combined coverage below floor fails hard.
     floor_dir = copy_artifacts("mut-floor")
     with pytest.raises(RuntimeError, match="coverage report failed"):
         ci_shard_tests.verify_and_aggregate(
@@ -224,7 +309,26 @@ def test_sharded_sysmon_run_matches_serial_outcomes_and_covered_lines_and_reject
         )
 
 
-def test_ci_workflow_pins_actions_enables_sysmon_and_keeps_fail_fast_false() -> None:
+def test_disk_monitor_samples_periodically_and_tracks_pytest_basetemp(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    basetemp = tmp_path / "pytest-basetemp"
+    basetemp.mkdir()
+    (basetemp / "blob").write_bytes(b"x" * 4096)
+    rc = ci_shard_tests.run_with_disk_monitor(
+        [sys.executable, "-c", "import time; time.sleep(0.25)"],
+        interval_s=0.08,
+        basetemp=basetemp,
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "=== disk telemetry: before-tests ===" in out
+    assert "=== disk telemetry: during-tests-1 ===" in out
+    assert "=== disk telemetry: after-tests ===" in out
+    assert str(basetemp) in out
+
+
+def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() -> None:
     workflow_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     workflow = cast(dict[str, object], yaml.safe_load(workflow_text))
     jobs = cast(dict[str, dict[str, object]], workflow["jobs"])
@@ -250,6 +354,8 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_keeps_fail_fast_false() -> 
     )
     env = cast(dict[str, object], run_step["env"])
     assert env["COVERAGE_CORE"] == "sysmon"
+    assert "ci_shard_tests.py run" in str(run_step["run"])
+    assert "--basetemp" in str(run_step["run"])
 
     upload_step = next(
         step for step in cast(list[dict[str, object]], test_job["steps"])
@@ -261,3 +367,10 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_keeps_fail_fast_false() -> 
     quality_job = jobs["quality"]
     assert quality_job["name"] == "Lint, types, and tests"
     assert set(cast(list[str], quality_job["needs"])) == {"static", "test"}
+    # Never let a failed upstream job skip the required combined check.
+    assert quality_job.get("if") == "always()"
+    first_step = cast(list[dict[str, object]], quality_job["steps"])[0]
+    first_env = cast(dict[str, object], first_step["env"])
+    assert first_env["STATIC_RESULT"] == "${{ needs.static.result }}"
+    assert first_env["TEST_RESULT"] == "${{ needs.test.result }}"
+    assert '!= "success"' in str(first_step["run"])

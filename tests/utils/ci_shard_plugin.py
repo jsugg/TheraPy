@@ -1,6 +1,6 @@
 """Pytest plugin for deterministic CI node sharding and shard-verdict reporting.
 
-Inactive unless ``--ci-shard-file`` or ``--ci-shard-report`` is passed.
+Inactive unless ``--ci-shard-file``, ``--ci-shard-report``, or ``--ci-collect-out`` is passed.
 """
 
 from __future__ import annotations
@@ -39,9 +39,15 @@ def _detect_coverage_core() -> dict[str, str | None]:
 
 
 class _ShardRecorder:
-    def __init__(self, shard_file: Path | None, report_file: Path | None) -> None:
+    def __init__(
+        self,
+        shard_file: Path | None,
+        report_file: Path | None,
+        collect_out: Path | None,
+    ) -> None:
         self.shard_file = shard_file
         self.report_file = report_file
+        self.collect_out = collect_out
         self.shard_index: int | None = None
         self.shard_count: int | None = None
         self.allowed_nodeids: frozenset[str] | None = None
@@ -83,6 +89,12 @@ class _ShardRecorder:
                 config.hook.pytest_deselected(items=deselected)
             items[:] = kept
         self.selected = len(items)
+        if self.collect_out is not None:
+            self.collect_out.parent.mkdir(parents=True, exist_ok=True)
+            self.collect_out.write_text(
+                json.dumps([item.nodeid for item in items], indent=2) + "\n",
+                encoding="utf-8",
+            )
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         if self.report_file is not None and self.coverage_core["tracer"] is None:
@@ -104,8 +116,14 @@ class _ShardRecorder:
                 self.outcomes[nodeid] = "error"
             elif report.skipped:
                 self.outcomes[nodeid] = "xfailed" if getattr(report, "wasxfail", None) is not None else "skipped"
-        elif report.when == "teardown" and report.failed:
-            self.outcomes[nodeid] = "error"
+        elif report.when == "teardown":
+            if report.failed:
+                self.outcomes[nodeid] = "error"
+            elif report.skipped:
+                if self.outcomes.get(nodeid) not in ("failed", "error"):
+                    self.outcomes[nodeid] = (
+                        "xfailed" if getattr(report, "wasxfail", None) is not None else "skipped"
+                    )
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
@@ -131,16 +149,25 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         metavar="PATH",
         help="Write per-node outcomes, timings, coverage core, and verdict JSON to PATH.",
     )
+    parser.addoption(
+        "--ci-collect-out",
+        action="store",
+        default=None,
+        metavar="PATH",
+        help="Write exact collected nodeids (post-deselection) as a JSON list to PATH.",
+    )
 
 
 def pytest_configure(config: pytest.Config) -> None:
     shard_raw = config.getoption("--ci-shard-file")
     report_raw = config.getoption("--ci-shard-report")
-    if not shard_raw and not report_raw:
+    collect_raw = config.getoption("--ci-collect-out")
+    if not shard_raw and not report_raw and not collect_raw:
         return
     recorder = _ShardRecorder(
         Path(shard_raw) if shard_raw else None,
         Path(report_raw) if report_raw else None,
+        Path(collect_raw) if collect_raw else None,
     )
     recorder.load_manifest()
     config.pluginmanager.register(recorder, name="ci_shard_recorder")
@@ -148,6 +175,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    del exitstatus
     config = session.config
     if hasattr(config, "workerinput") or config.getoption("collectonly", False):
         return

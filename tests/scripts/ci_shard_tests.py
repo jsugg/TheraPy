@@ -8,14 +8,22 @@ import heapq
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
+import threading
 from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 
+import coverage
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+#: Allowed passing node outcomes in a valid CI shard report.
+_ALLOWED_PASSING_OUTCOMES: frozenset[str] = frozenset({"passed", "xfailed", "skipped"})
 
 #: Heavy files whose parameterized nodes are scheduled individually across shards.
 #: Verified free of module/session-scoped fixtures.
@@ -66,21 +74,30 @@ NODE_PREFIX_WEIGHTS_S: tuple[tuple[str, float], ...] = (
 
 
 def collect_nodeids(paths: Sequence[str], *, python: str = sys.executable, cwd: Path = REPO_ROOT) -> list[str]:
-    """Collect the exact pytest nodeids selected under pyproject.toml's default addopts."""
-    cmd = [python, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *paths]
-    result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=False)
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"pytest --collect-only failed (exit {result.returncode}):\n{result.stdout}\n{result.stderr}"
-        )
-    nodeids: list[str] = []
-    for line in result.stdout.splitlines():
-        stripped = line.strip()
-        if "::" in stripped and not stripped.startswith(("=", "-", "WARNING", "ERROR")):
-            nodeids.append(stripped)
-    if not nodeids:
-        raise RuntimeError(f"pytest --collect-only yielded zero nodeids for {paths!r}")
-    return nodeids
+    """Collect the exact pytest nodeids (post-deselection) via ci_shard_plugin."""
+    with tempfile.TemporaryDirectory(prefix="ci-collect-") as tmp_dir:
+        out_file = Path(tmp_dir) / "collected.json"
+        cmd = [
+            python, "-m", "pytest", "--collect-only", "-q",
+            "-p", "no:cacheprovider",
+            "-p", "tests.utils.ci_shard_plugin",
+            f"--ci-collect-out={out_file}",
+            *paths,
+        ]
+        result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"pytest --collect-only failed (exit {result.returncode}):\n{result.stdout}\n{result.stderr}"
+            )
+        if not out_file.is_file():
+            raise RuntimeError(f"pytest --collect-only did not write {out_file}")
+        raw = json.loads(out_file.read_text(encoding="utf-8"))
+        if not isinstance(raw, list) or not all(isinstance(item, str) for item in cast(list[object], raw)):
+            raise RuntimeError("collected nodeids file is malformed")
+        nodeids = cast(list[str], raw)
+        if not nodeids:
+            raise RuntimeError(f"pytest --collect-only yielded zero nodeids for {paths!r}")
+        return nodeids
 
 
 def _node_weight(nodeid: str, file_count: int) -> float:
@@ -147,6 +164,21 @@ def build_shards(nodeids: Sequence[str], shard_count: int) -> list[list[str]]:
     return shards
 
 
+def _validate_coverage_database(cov_path: Path) -> str | None:
+    """Verify a raw coverage database is readable SQLite coverage data with measured files."""
+    if cov_path.stat().st_size == 0:
+        return f"empty raw coverage file: {cov_path.name}"
+    try:
+        data = coverage.CoverageData(basename=str(cov_path))
+        data.read()
+        measured = data.measured_files()
+    except (coverage.CoverageException, sqlite3.Error, OSError) as exc:
+        return f"corrupt raw coverage file {cov_path.name}: {type(exc).__name__}: {exc}"
+    if not measured:
+        return f"raw coverage file {cov_path.name} recorded zero measured files"
+    return None
+
+
 def verify_and_aggregate(
     *,
     expected_nodeids: Sequence[str],
@@ -178,10 +210,12 @@ def verify_and_aggregate(
     extra_cov = sorted(set(coverage_by_shard) - set(range(1, shard_count + 1)))
     if extra_cov:
         errors.append(f"unexpected raw coverage shard indices: {extra_cov}")
+
     seen_shards: set[int] = set()
     executed_union: set[str] = set()
     all_timings: list[tuple[float, str, str]] = []
     outcome_counts: dict[str, int] = defaultdict(int)
+    node_outcomes_merged: dict[str, str] = {}
     cores: dict[int, dict[str, object]] = {}
 
     for report_path in report_paths:
@@ -224,15 +258,23 @@ def verify_and_aggregate(
             errors.append(f"shard {idx}: missing node_outcomes map")
             continue
         shard_nodes = set(cast(dict[str, object], node_outcomes).keys())
+        if isinstance(executed, int) and len(shard_nodes) != executed:
+            errors.append(
+                f"shard {idx}: node_outcomes count ({len(shard_nodes)}) != executed ({executed})"
+            )
         duplicates = executed_union.intersection(shard_nodes)
         if duplicates:
-            errors.append(f"shard {idx}: {len(duplicates)} duplicate node(s) across shards (first: {sorted(duplicates)[0]})")
+            errors.append(
+                f"shard {idx}: {len(duplicates)} duplicate node(s) across shards "
+                f"(first: {sorted(duplicates)[0]})"
+            )
         executed_union.update(shard_nodes)
         for nodeid, info in cast(dict[str, dict[str, object]], node_outcomes).items():
             outcome = str(info.get("outcome", "unknown"))
             outcome_counts[outcome] += 1
-            if outcome in ("failed", "error", "unknown"):
-                errors.append(f"shard {idx}: failing node {nodeid} outcome={outcome}")
+            node_outcomes_merged[nodeid] = outcome
+            if outcome not in _ALLOWED_PASSING_OUTCOMES:
+                errors.append(f"shard {idx}: disallowed node outcome {nodeid} outcome={outcome!r}")
             total_s = float(cast(float | int, info.get("total_s", 0.0)))
             all_timings.append((total_s, nodeid, outcome))
 
@@ -241,8 +283,8 @@ def verify_and_aggregate(
         errors.append(f"missing shard report(s): {missing_shards}")
 
     for cov_path in coverage_paths:
-        if cov_path.stat().st_size == 0:
-            errors.append(f"empty raw coverage file: {cov_path.name}")
+        if cov_error := _validate_coverage_database(cov_path):
+            errors.append(cov_error)
 
     missing_nodes = sorted(expected - executed_union)
     extra_nodes = sorted(executed_union - expected)
@@ -281,6 +323,7 @@ def verify_and_aggregate(
         "expected": len(expected),
         "executed": len(executed_union),
         "outcomes": dict(sorted(outcome_counts.items())),
+        "node_outcomes": node_outcomes_merged,
         "coverage_cores": cores,
         "slowest": [
             {"nodeid": nodeid, "total_s": round(total, 2), "outcome": outcome}
@@ -289,26 +332,71 @@ def verify_and_aggregate(
     }
 
 
-def print_disk_report(label: str) -> None:
+def _disk_targets(basetemp: Path | None = None) -> list[str]:
+    candidates: list[Path | None] = [
+        REPO_ROOT / ".venv",
+        REPO_ROOT / ".local",
+        Path.home() / ".cache",
+        Path(os.environ["THERAPY_DATA_DIR"]) if os.environ.get("THERAPY_DATA_DIR") else None,
+        Path(os.environ["RUNNER_TEMP"]) if os.environ.get("RUNNER_TEMP") else None,
+        basetemp,
+    ]
+    tmp_root = Path(tempfile.gettempdir())
+    for pytest_dir in sorted(tmp_root.glob("pytest-of-*")):
+        candidates.append(pytest_dir)
+    seen: set[str] = set()
+    existing: list[str] = []
+    for candidate in candidates:
+        if candidate is None or not candidate.exists():
+            continue
+        resolved = str(candidate)
+        if resolved not in seen:
+            seen.add(resolved)
+            existing.append(resolved)
+    return existing
+
+
+def print_disk_report(label: str, *, basetemp: Path | None = None) -> None:
     """Emit free bytes, free inodes, and bounded directory sizes to live CI stdout."""
     print(f"=== disk telemetry: {label} ===", flush=True)
     for cmd in (["df", "-h", "/"], ["df", "-i", "/"]):
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.stdout:
             sys.stdout.write(res.stdout)
-    candidates = [
-        REPO_ROOT / ".venv",
-        REPO_ROOT / ".local",
-        Path.home() / ".cache",
-        Path(os.environ["THERAPY_DATA_DIR"]) if os.environ.get("THERAPY_DATA_DIR") else None,
-        Path(os.environ["RUNNER_TEMP"]) if os.environ.get("RUNNER_TEMP") else None,
-    ]
-    existing = [str(p) for p in candidates if p is not None and p.exists()]
-    if existing:
-        du = subprocess.run(["du", "-sh", *existing], capture_output=True, text=True, check=False)
+    existing = _disk_targets(basetemp=basetemp)
+    for target in existing:
+        du = subprocess.run(["du", "-sh", "--", target], capture_output=True, text=True, check=False)
         if du.stdout:
             sys.stdout.write(du.stdout)
     sys.stdout.flush()
+
+
+def run_with_disk_monitor(
+    command: Sequence[str],
+    *,
+    interval_s: float = 120.0,
+    basetemp: Path | None = None,
+) -> int:
+    """Run a child command while periodically emitting live disk/inode samples."""
+    stop = threading.Event()
+    sample_index = 0
+
+    def monitor() -> None:
+        nonlocal sample_index
+        while not stop.wait(interval_s):
+            sample_index += 1
+            print_disk_report(f"during-tests-{sample_index}", basetemp=basetemp)
+
+    print_disk_report("before-tests", basetemp=basetemp)
+    watcher = threading.Thread(target=monitor, daemon=True)
+    watcher.start()
+    try:
+        completed = subprocess.run(list(command), check=False)
+        return int(completed.returncode)
+    finally:
+        stop.set()
+        watcher.join(timeout=2.0)
+        print_disk_report("after-tests", basetemp=basetemp)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -330,11 +418,24 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     p_disk = sub.add_parser("disk-report", help="Print runner disk and inode headroom.")
     p_disk.add_argument("--label", default="snapshot")
+    p_disk.add_argument("--basetemp", type=Path, default=None)
+
+    p_run = sub.add_parser("run", help="Run a test command with periodic disk/inode telemetry.")
+    p_run.add_argument("--interval-s", type=float, default=120.0)
+    p_run.add_argument("--basetemp", type=Path, default=None)
+    p_run.add_argument("cmd", nargs=argparse.REMAINDER)
 
     args = parser.parse_args(argv)
     if args.command == "disk-report":
-        print_disk_report(args.label)
+        print_disk_report(args.label, basetemp=args.basetemp)
         return 0
+    if args.command == "run":
+        cmd = list(args.cmd)
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            parser.error("run requires a command after --")
+        return run_with_disk_monitor(cmd, interval_s=float(args.interval_s), basetemp=args.basetemp)
     if args.command == "plan":
         shard_num = int(args.shard)
         shard_total = int(args.shards)
@@ -371,8 +472,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             cov_min=args.cov_min,
             cov_xml=args.cov_xml,
         )
+        printable = {key: value for key, value in summary.items() if key != "node_outcomes"}
         print("=== CI shard verification summary ===", flush=True)
-        print(json.dumps(summary, indent=2), flush=True)
+        print(json.dumps(printable, indent=2), flush=True)
         return 0
     return 2
 
