@@ -725,12 +725,15 @@ class ResearchKB:
         k: int = 3,
         *,
         threshold: float = DEFAULT_RELEVANCE_THRESHOLD,
+        query_vector: np.ndarray | None = None,
     ) -> list[SearchResult]:
         """Return bounded multilingual semantic results above relevance floor."""
         started = clock.now()
         outcome = "error"
         try:
-            results = self._query(text, k, threshold=threshold)
+            results = self._query(
+                text, k, threshold=threshold, query_vector=query_vector
+            )
             outcome = "hit" if results else "no_hit"
             return results
         finally:
@@ -753,6 +756,7 @@ class ResearchKB:
         threshold: float,
         all_results: bool = False,
         pattern: tuple[int, str] | None = None,
+        query_vector: np.ndarray | None = None,
     ) -> list[SearchResult]:
         if not text.strip() or len(text) > 2_000:
             raise ValueError("query must be 1-2000 characters")
@@ -774,13 +778,18 @@ class ResearchKB:
                             connection, pattern[0], pattern[1], boundaries
                         ):
                             return []
-                    query_vector = np.asarray(
-                        self.embedder.embed_query(text), dtype=np.float32
+                    resolved_vector = (
+                        np.asarray(query_vector, dtype=np.float32)
+                        if query_vector is not None
+                        else np.asarray(
+                            self.embedder.embed_query(text), dtype=np.float32
+                        )
                     )
-                    if query_vector.shape != (metadata.dimension,):
+                    if resolved_vector.shape != (metadata.dimension,):
                         raise RuntimeError(
                             "embedding backend returned invalid query dimension"
                         )
+        query_vector = resolved_vector
         with _research_stage("index"):
             with self._connect() as connection:
                 rows = connection.execute(
@@ -982,9 +991,14 @@ class ResearchKB:
             f"{result['text']}\nInternal citation: {result['citation']}"
         )
 
-    def grounding_context(self, topic: str, *, k: int = 2) -> str:
+    def grounding_context(
+        self, topic: str, *, k: int = 2, query_vector: np.ndarray | None = None
+    ) -> str:
         """Render bounded technique context with prompt-injection isolation."""
-        results = self.query(topic, k)
+        bounded = topic[:2_000].strip()
+        if not bounded:
+            return ""
+        results = self.query(bounded, k, query_vector=query_vector)
         if not results:
             return ""
         passages = "\n\n".join(

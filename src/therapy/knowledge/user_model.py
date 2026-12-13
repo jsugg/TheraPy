@@ -1703,9 +1703,18 @@ class UserModel:
             ).fetchall()
         return [cast(ClaimEvidence, dict(row)) for row in rows]
 
-    def _shape_node(self, row: sqlite3.Row) -> GraphNode:
+    def _shape_node(
+        self,
+        row: sqlite3.Row,
+        *,
+        evidence_items: list[ClaimEvidence] | None = None,
+    ) -> GraphNode:
         node = dict(row)
-        evidence = self.evidence("node", int(row["id"]))
+        evidence = (
+            self.evidence("node", int(row["id"]))
+            if evidence_items is None
+            else evidence_items
+        )
         node["quotes"] = [
             cast(
                 GraphQuote,
@@ -1739,9 +1748,18 @@ class UserModel:
         node["user_edited"] = bool(node["user_edited"])
         return cast(GraphNode, node)
 
-    def _shape_edge(self, row: sqlite3.Row) -> GraphEdge:
+    def _shape_edge(
+        self,
+        row: sqlite3.Row,
+        *,
+        evidence_items: list[ClaimEvidence] | None = None,
+    ) -> GraphEdge:
         edge = dict(row)
-        evidence = self.evidence("edge", int(row["id"]))
+        evidence = (
+            self.evidence("edge", int(row["id"]))
+            if evidence_items is None
+            else evidence_items
+        )
         edge["quotes"] = [
             cast(
                 GraphQuote,
@@ -1774,6 +1792,31 @@ class UserModel:
         edge["user_edited"] = bool(edge["user_edited"])
         return cast(GraphEdge, edge)
 
+    def _bulk_evidence(
+        self,
+        connection: sqlite3.Connection,
+        claim_kind: ClaimKind,
+        claim_ids: Sequence[int],
+    ) -> dict[int, list[ClaimEvidence]]:
+        grouped: dict[int, list[ClaimEvidence]] = {cid: [] for cid in claim_ids}
+        if not claim_ids:
+            return grouped
+        chunk_size = 500
+        for start in range(0, len(claim_ids), chunk_size):
+            chunk = claim_ids[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = connection.execute(
+                f"""
+                SELECT * FROM claim_evidence
+                WHERE claim_kind = ? AND claim_id IN ({placeholders})
+                ORDER BY observed_at, id
+                """,
+                (claim_kind, *chunk),
+            ).fetchall()
+            for row in rows:
+                grouped[int(row["claim_id"])].append(cast(ClaimEvidence, dict(row)))
+        return grouped
+
     def get_node(self, node_id: int) -> GraphNode | None:
         with self._connect() as connection:
             row = connection.execute(
@@ -1789,7 +1832,11 @@ class UserModel:
         return self._shape_edge(row) if row is not None else None
 
     def nodes(
-        self, *, type_: str | None = None, status: str | None = None
+        self,
+        *,
+        type_: str | None = None,
+        status: str | None = None,
+        include_evidence: bool = True,
     ) -> list[GraphNode]:
         """Return graph nodes with canonical registry/status filters."""
         self.revalidate_stale()
@@ -1810,10 +1857,28 @@ class UserModel:
         query += " ORDER BY id"
         with self._connect() as connection:
             rows = connection.execute(query, tuple(params)).fetchall()
-        return [self._shape_node(row) for row in rows]
+            if include_evidence:
+                evidence_by_id = self._bulk_evidence(
+                    connection, "node", [int(row["id"]) for row in rows]
+                )
+            else:
+                evidence_by_id = {}
+        return [
+            self._shape_node(
+                row,
+                evidence_items=(
+                    evidence_by_id.get(int(row["id"]), []) if include_evidence else []
+                ),
+            )
+            for row in rows
+        ]
 
     def edges(
-        self, *, type_: str | None = None, status: str | None = None
+        self,
+        *,
+        type_: str | None = None,
+        status: str | None = None,
+        include_evidence: bool = True,
     ) -> list[GraphEdge]:
         """Return graph edges with canonical registry/status filters."""
         self.revalidate_stale()
@@ -1834,7 +1899,21 @@ class UserModel:
         query += " ORDER BY id"
         with self._connect() as connection:
             rows = connection.execute(query, tuple(params)).fetchall()
-        return [self._shape_edge(row) for row in rows]
+            if include_evidence:
+                evidence_by_id = self._bulk_evidence(
+                    connection, "edge", [int(row["id"]) for row in rows]
+                )
+            else:
+                evidence_by_id = {}
+        return [
+            self._shape_edge(
+                row,
+                evidence_items=(
+                    evidence_by_id.get(int(row["id"]), []) if include_evidence else []
+                ),
+            )
+            for row in rows
+        ]
 
     def edit_node(
         self,
@@ -2461,7 +2540,12 @@ class UserModel:
         return self.edges(status="proposed")
 
     def lifecycle_events(
-        self, claim_kind: ClaimKind | None = None, claim_id: int | None = None
+        self,
+        claim_kind: ClaimKind | None = None,
+        claim_id: int | None = None,
+        *,
+        event_type: str | None = None,
+        unsynced_proposals: bool = False,
     ) -> list[dict[str, object]]:
         """Return auditable claim transition history."""
         query = "SELECT * FROM lifecycle_events"
@@ -2473,6 +2557,14 @@ class UserModel:
         if claim_id is not None:
             clauses.append("claim_id = ?")
             params.append(claim_id)
+        if event_type is not None:
+            clauses.append("event_type = ?")
+            params.append(event_type)
+        if unsynced_proposals:
+            clauses.append(
+                "NOT EXISTS (SELECT 1 FROM pending_insights AS pi "
+                "WHERE pi.proposal_event_id = lifecycle_events.id)"
+            )
         if clauses:
             query += " WHERE " + " AND ".join(clauses)
         query += " ORDER BY id"
@@ -2904,17 +2996,24 @@ def render_context(assembled: GraphContext) -> str | None:
             + "\n".join(f"- ({node['status']}) {node['statement']}" for node in nodes)
         )
         seen.update(node["id"] for node in nodes)
+    by_id: dict[int, GraphNode] = {}
+    for _, nodes in sections:
+        for node in nodes:
+            by_id[node["id"]] = node
+    for node in assembled["walk_nodes"]:
+        by_id[node["id"]] = node
     walk_nodes = [node for node in assembled["walk_nodes"] if node["id"] not in seen]
-    if walk_nodes:
-        by_id = {node["id"]: node for node in assembled["walk_nodes"]}
+    edge_lines: list[str] = []
+    for edge in assembled["walk_edges"]:
+        src = by_id.get(edge["src"])
+        dst = by_id.get(edge["dst"])
+        if src is not None and dst is not None:
+            edge_lines.append(
+                f"- {src['statement']} - {edge['statement']} -> {dst['statement']}"
+            )
+    if walk_nodes or edge_lines:
         lines = [f"- ({node['status']}) {node['statement']}" for node in walk_nodes]
-        for edge in assembled["walk_edges"]:
-            src = by_id.get(edge["src"])
-            dst = by_id.get(edge["dst"])
-            if src is not None and dst is not None:
-                lines.append(
-                    f"- {src['statement']} — {edge['statement']} → {dst['statement']}"
-                )
+        lines.extend(edge_lines)
         parts.append("Relevant now:\n" + "\n".join(lines))
     if assembled["never_initiate"]:
         parts.append(

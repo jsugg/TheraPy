@@ -186,9 +186,11 @@ class InsightService:
         telemetry.record_metric("therapy_insight_queue_depth", int(row["count"]), {})
 
     def sync_proposals(self) -> int:
-        """Materialize graph proposal events into durable queue records."""
+        """Materialize unsynced graph proposal events into durable queue records."""
         created = 0
-        for event in self.model.lifecycle_events():
+        for event in self.model.lifecycle_events(
+            event_type="longitudinal_judgment", unsynced_proposals=True
+        ):
             if event["event_type"] != "longitudinal_judgment":
                 continue
             kind = cast(ClaimKind, event["claim_kind"])

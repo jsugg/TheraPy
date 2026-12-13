@@ -551,3 +551,48 @@ def test_http_negotiated_receipt_waits_for_explicit_display_and_resends_same_tok
     assert turn_client.post("/api/turn/displayed", json=receipt).status_code == 204
     assert turn_client.post("/api/turn/displayed", json=receipt).status_code == 204
     assert state() == ("delivered",)
+
+
+def test_http_text_turn_degrades_softly_when_recall_fails_or_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import time
+
+    from therapy.dialogue import text_turn as text_turn_mod
+    from therapy.dialogue.text_turn import TextTurnService
+    from therapy.knowledge.context import ContextAssembler
+    from therapy.knowledge.user_model import UserModel
+    from therapy.memory import MemoryStore
+
+    class _EchoResponder:
+        async def respond(
+            self, text: str, context: object, **_kwargs: object
+        ) -> str:
+            del context
+            return f"Answered without memory: {text}"
+
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    assembler = ContextAssembler(model, store)
+
+    def fail_assemble(*_args: object, **_kwargs: object) -> dict[str, object]:
+        raise RuntimeError("recall backend unavailable")
+
+    monkeypatch.setattr(assembler, "assemble", fail_assemble)
+    service = TextTurnService(
+        store=store, model=model, context=assembler, responder=_EchoResponder()
+    )
+    first = asyncio.run(service.turn("Hello after recall error.", "en"))
+    assert first.reply == "Answered without memory: Hello after recall error."
+
+    def slow_assemble(*_args: object, **_kwargs: object) -> dict[str, object]:
+        time.sleep(0.5)
+        return {"note": "too late"}
+
+    monkeypatch.setattr(text_turn_mod, "_TEXT_RECALL_DEADLINE_S", 0.05)
+    monkeypatch.setattr(assembler, "assemble", slow_assemble)
+    second = asyncio.run(
+        service.turn("Hello after recall timeout.", "en", session_id=first.session_id)
+    )
+    assert second.reply == "Answered without memory: Hello after recall timeout."

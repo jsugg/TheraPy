@@ -29,8 +29,8 @@ from therapy.extensions import (
     safety_action_turns,
 )
 from therapy.inference.client import warm_timeout_s
-from therapy.knowledge.context import ContextAssembler
-from therapy.knowledge.embeddings import recall_priority
+from therapy.knowledge.context import ContextAssembler, TurnContext
+from therapy.knowledge.embeddings import recall_deadline, recall_priority
 from therapy.knowledge.user_model import UserModel
 from therapy.lifecycle import wake_assistant_commit
 from therapy.memory import MemoryStore
@@ -51,6 +51,29 @@ from therapy.voice.recovery_policy import (
     recognized_reply_observation_s,
     voice_commit_wait_s,
 )
+
+#: Fail-soft recall bound matching the live voice path so slow or unavailable
+#: recall degrades to an empty memory note instead of failing the HTTP turn.
+_TEXT_RECALL_DEADLINE_S = 1.5
+
+
+def _empty_turn_context() -> TurnContext:
+    return {
+        "note": None,
+        "graph": {
+            "identity": [],
+            "preferences": [],
+            "goals": [],
+            "threads": [],
+            "never_initiate": [],
+            "walk_nodes": [],
+            "walk_edges": [],
+        },
+        "episodes": [],
+        "insight": None,
+        "resolution": None,
+        "research": "",
+    }
 
 
 @dataclass(frozen=True)
@@ -171,11 +194,33 @@ class TextTurnService:
             try:
                 async with asyncio.timeout_at(deadline):
                     history = self._history(session_id, before_turn_id=turn_id)
-                    with recall_priority("live_recall"):
-                        context = await run_in_thread(
-                            WorkloadClass.REALTIME, self.context.assemble, text, session_id,
-                            require_stored_session=True,
-                        )
+                recall_budget = min(
+                    _TEXT_RECALL_DEADLINE_S,
+                    max(0.05, deadline - asyncio.get_running_loop().time()),
+                )
+                try:
+                    async with asyncio.timeout(recall_budget):
+                        with (
+                            recall_priority("live_recall"),
+                            recall_deadline(recall_budget),
+                        ):
+                            context = await run_in_thread(
+                                WorkloadClass.REALTIME,
+                                self.context.assemble,
+                                text,
+                                session_id,
+                                require_stored_session=True,
+                            )
+                except Exception as recall_error:
+                    emit_event(
+                        "text_turn.recall_degraded",
+                        component="dialogue",
+                        operation="recall",
+                        outcome="degraded",
+                        session_id=session_id,
+                        error_type=type(recall_error).__name__,
+                    )
+                    context = _empty_turn_context()
                 persona = self.store.session_persona(session_id)
 
                 def resolve() -> ReplyDispatch | None:
