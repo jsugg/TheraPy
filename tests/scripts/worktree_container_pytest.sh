@@ -17,7 +17,7 @@ docker inspect "$service" --format '{{range .Config.Env}}{{println .}}{{end}}' \
   | grep -vE '^(PATH|HOSTNAME)=' | grep . > "$env_file"
 mkdir -p "$worktree/.e2e-tmp"
 mounts=()
-for path in src tests scripts typings deploy pyproject.toml uv.lock; do
+for path in src tests scripts typings deploy pyproject.toml uv.lock compose.yaml Makefile .github/workflows/ci.yml; do
   mounts+=(-v "$worktree/$path:/app/$path:ro")
 done
 main_data=$(git -C "$worktree" worktree list --porcelain | sed -n '1s/^worktree //p')/tests/data

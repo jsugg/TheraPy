@@ -13,10 +13,129 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  static:
+    name: Docs, lint, and types
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          version: "0.13.9"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Sync locked dependencies
+        run: uv sync --locked
+
+      - name: Check documentation links and citations
+        run: uv run --locked python tests/scripts/check_docs.py
+
+      - name: Ruff
+        run: uv run --locked ruff check .
+
+      - name: Strict Pyright
+        run: uv run --locked pyright --warnings
+
+      - name: Verify CI sharding and coverage gates
+        run: uv run --locked python -m pytest tests/suites/meta/test_ci_sharding.py -p no:cacheprovider -q
+
+  test:
+    name: Tests (shard ${{ matrix.shard }}/4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Reclaim unused runner SDK disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          df -h /
+
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          version: "0.13.9"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libatomic1 libgl1 libglib2.0-0t64 libxcb1 \
+            tesseract-ocr tesseract-ocr-eng tesseract-ocr-spa tesseract-ocr-por age ffmpeg
+
+      - name: Sync locked dependencies
+        run: uv sync --locked
+
+      - name: Plan shard ${{ matrix.shard }}/4
+        run: |
+          uv run --locked python tests/scripts/ci_shard_tests.py plan \
+            --shards 4 \
+            --shard ${{ matrix.shard }} \
+            --out .local/ci-shards/manifest-${{ matrix.shard }}.json \
+            tests/suites/unit tests/suites/integration
+
+      - name: Run shard ${{ matrix.shard }}/4 with sysmon coverage and disk telemetry
+        env:
+          THERAPY_DATA_DIR: ${{ runner.temp }}/therapy-data
+          # A fresh runner downloads the pinned model weights during the run.
+          THERAPY_TESTS_ALLOW_NETWORK: "1"
+          COVERAGE_CORE: sysmon
+          COVERAGE_FILE: .local/ci-shards/coverage.shard-${{ matrix.shard }}
+        run: |
+          uv run --locked python tests/scripts/ci_shard_tests.py run \
+            --interval-s 120 \
+            --basetemp "${{ runner.temp }}/pytest-shard-${{ matrix.shard }}" \
+            -- uv run --locked python -m pytest \
+              tests/suites/unit tests/suites/integration \
+              --basetemp="${{ runner.temp }}/pytest-shard-${{ matrix.shard }}" \
+              --cov=therapy \
+              --cov-report= \
+              --ci-shard-file=.local/ci-shards/manifest-${{ matrix.shard }}.json \
+              --ci-shard-report=.local/ci-shards/shard-report-${{ matrix.shard }}.json \
+              --junitxml=.local/ci-shards/junit-${{ matrix.shard }}.xml \
+              --durations=25 \
+              -p no:cacheprovider \
+              -rs
+
+      - name: Upload shard ${{ matrix.shard }} evidence and raw coverage
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-shard-${{ matrix.shard }}
+          path: .local/ci-shards/
+          include-hidden-files: true
+          retention-days: 7
+
   quality:
     name: Lint, types, and tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [static, test]
+    if: always()
     steps:
+      - name: Require static and all test shards to succeed
+        env:
+          STATIC_RESULT: ${{ needs.static.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          echo "static=${STATIC_RESULT} test=${TEST_RESULT}"
+          if [ "${STATIC_RESULT}" != "success" ] || [ "${TEST_RESULT}" != "success" ]; then
+            echo "Failing combined gate because an upstream job did not succeed." >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
@@ -37,18 +156,24 @@ jobs:
       - name: Sync locked dependencies
         run: uv sync --locked
 
-      - name: Check documentation links and citations
-        run: uv run --locked python tests/scripts/check_docs.py
+      - name: Download shard artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ci-shard-*
+          path: .local/ci-artifacts
 
-      - name: Ruff
-        run: uv run --locked ruff check .
+      - name: Verify shard completeness and enforce coverage floor
+        run: |
+          uv run --locked python tests/scripts/ci_shard_tests.py aggregate \
+            --shards 4 \
+            --artifacts-dir .local/ci-artifacts \
+            --require-coverage-core sysmon \
+            --cov-xml coverage.xml \
+            tests/suites/unit tests/suites/integration
 
-      - name: Strict Pyright
-        run: uv run --locked pyright --warnings
-
-      - name: Unit and integration coverage
-        env:
-          THERAPY_DATA_DIR: ${{ runner.temp }}/therapy-data
-          # A fresh runner downloads the pinned model weights during the run.
-          THERAPY_TESTS_ALLOW_NETWORK: "1"
-        run: make coverage RUN='uv run --locked' ARGS='tests/suites/unit tests/suites/integration -rs'
+      - name: Upload merged coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-xml
+          path: coverage.xml
+          retention-days: 7
