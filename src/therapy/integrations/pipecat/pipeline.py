@@ -9123,9 +9123,9 @@ class _ForegroundReplyDeadline(FrameProcessor):
                             snapshot.metadata[_POLICY_USER_TURN] = frame.metadata[_POLICY_USER_TURN]
                 for settings in output:
                     await self.push_frame(settings, direction)
+            frame = _provider_request(frame)
             if self._validate_memory is not None:
                 self._validate_memory(frame)
-            frame = _provider_request(frame)
             if self._guarded_provider is not None:
                 guarded = await self._guarded_provider(frame)
                 if guarded is not None:

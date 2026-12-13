@@ -340,6 +340,20 @@ class ContextAssembler:
                     if has_research_table
                     else set()
                 )
+                pre_research_block_sig: tuple[int, str] = (
+                    (
+                        int(r[0]),
+                        str(r[1]),
+                    )
+                    if has_research_table
+                    and (
+                        r := connection.execute(
+                            "SELECT count(*), COALESCE(MAX(edited_at), '') FROM research_blocks"
+                        ).fetchone()
+                    )
+                    is not None
+                    else (0, "")
+                )
             if not topic.strip():
                 never_store_open = self.model.never_store_topics()
                 with _context_stage("graph"):
@@ -414,7 +428,11 @@ class ContextAssembler:
                             if live is None:
                                 continue
                             cur_stmt, cur_status, cur_private = live
-                            if cur_private or cur_status in ("rejected", "superseded"):
+                            if cur_private or cur_status in (
+                                "rejected",
+                                "superseded",
+                                "needs_revalidation",
+                            ):
                                 continue
                             if not _open_not_blocked(cur_stmt):
                                 continue
@@ -572,6 +590,7 @@ class ContextAssembler:
                 surviving_edges: set[int] = set()
                 surviving_episodes: set[str] = set()
                 post_research_ids: set[int] = pre_research_ids
+                post_research_block_sig: tuple[int, str] = pre_research_block_sig
                 research_purged_during_recall = False
                 if purge_occurred:
                     current_nodes = {
@@ -583,7 +602,7 @@ class ContextAssembler:
                     surviving_nodes = {
                         nid
                         for nid, (_s, st, _p) in current_nodes.items()
-                        if st not in ("rejected", "superseded")
+                        if st not in ("rejected", "superseded", "needs_revalidation")
                     }
                     current_edges = {
                         int(row[0]): (str(row[1]), str(row[2]))
@@ -594,7 +613,7 @@ class ContextAssembler:
                     surviving_edges = {
                         eid
                         for eid, (_s, st) in current_edges.items()
-                        if st not in ("rejected", "superseded")
+                        if st not in ("rejected", "superseded", "needs_revalidation")
                     }
                     surviving_episodes = {
                         str(row[0])
@@ -611,6 +630,17 @@ class ContextAssembler:
                         }
                         if has_research_table
                         else set()
+                    )
+                    post_research_block_sig = (
+                        (int(r2[0]), str(r2[1]))
+                        if has_research_table
+                        and (
+                            r2 := connection.execute(
+                                "SELECT count(*), COALESCE(MAX(edited_at), '') FROM research_blocks"
+                            ).fetchone()
+                        )
+                        is not None
+                        else (0, "")
                     )
                     research_purged_during_recall = (
                         connection.execute(
@@ -643,7 +673,7 @@ class ContextAssembler:
                         if live is None:
                             continue
                         cur_stmt, cur_status, cur_private = live
-                        if cur_status in ("rejected", "superseded"):
+                        if cur_status in ("rejected", "superseded", "needs_revalidation"):
                             continue
                         if not _not_blocked(cur_stmt) or not _topic_allows_boundaries(cur_stmt):
                             continue
@@ -688,12 +718,30 @@ class ContextAssembler:
                     and _not_blocked(ep["summary"])
                 ]
                 if insight is not None:
-                    still_live = (
-                        insight["claim_id"] in surviving_nodes
-                        if insight["claim_kind"] == "node"
-                        else insight["claim_id"] in surviving_edges
-                    )
-                    if not still_live or not _not_blocked(insight["reflection"]):
+                    from therapy.knowledge.user_model import fold_boundary_text
+
+                    if insight["claim_kind"] == "node":
+                        ins_live = current_nodes.get(insight["claim_id"])
+                        insight_valid = (
+                            ins_live is not None
+                            and ins_live[1] == "proposed"
+                            and _not_blocked(ins_live[0])
+                            and _topic_allows_boundaries(ins_live[0])
+                            and (not ins_live[2] or meaningful_topic_overlap(topic, ins_live[0]))
+                            and fold_boundary_text(ins_live[0])
+                            in fold_boundary_text(insight["reflection"])
+                        )
+                    else:
+                        ins_e_live = current_edges.get(insight["claim_id"])
+                        insight_valid = (
+                            ins_e_live is not None
+                            and ins_e_live[1] == "proposed"
+                            and _not_blocked(ins_e_live[0])
+                            and _topic_allows_boundaries(ins_e_live[0])
+                            and fold_boundary_text(ins_e_live[0])
+                            in fold_boundary_text(insight["reflection"])
+                        )
+                    if not insight_valid or not _not_blocked(insight["reflection"]):
                         insight = None
                 if resolution is not None:
                     res_live = (
@@ -710,6 +758,7 @@ class ContextAssembler:
                     or not post_research_ids
                     or research_purged_during_recall
                     or bool(pre_research_ids - post_research_ids)
+                    or post_research_block_sig != pre_research_block_sig
                 ):
                     research = ""
             graph_item_ids = {

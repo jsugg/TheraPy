@@ -304,7 +304,9 @@ _TOPIC_STOPWORDS: frozenset[str] = frozenset(
         "tomorrow", "time", "day", "days", "week", "weeks", "well", "still", "even",
         "much", "many", "lot", "way", "back", "new", "good", "bad", "right",
         "always", "never", "often", "sometimes", "usually", "try", "trying", "tried",
-        "start", "started", "help", "helping", "helped", "use", "using", "used",
+        "start", "started", "starting", "help", "helping", "helped", "use", "using", "used",
+        "learn", "learning", "learned", "learnt", "manage", "managing", "managed",
+        "handle", "handling", "deal", "dealing", "cope", "coping", "working", "practice", "practicing",
         "remind", "reminds", "reminded", "reminding", "remember", "remembers",
         "remembered", "remembering", "forget", "forgets", "forgot", "schedule",
         "check", "checking", "bring", "bringing", "hear", "heard", "listen",
@@ -339,6 +341,7 @@ _TOPIC_STOPWORDS: frozenset[str] = frozenset(
         "ellas", "usted", "recordar", "recuerdo", "recuerda", "recuerdas",
         "recordarme", "recordarte", "acordar", "acordarme", "olvidar", "olvidarme",
         "revisar", "escuchar", "compartir", "tema", "asunto", "pregunta", "preguntas",
+        "aprender", "aprendiendo", "aprendo", "manejar", "manejando", "intentar", "intentando",
         "lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo",
         "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
         "septiembre", "octubre", "noviembre", "diciembre",
@@ -363,6 +366,7 @@ _TOPIC_STOPWORDS: frozenset[str] = frozenset(
         "pouco", "menos", "ainda", "entao", "lembrar", "lembro", "lembra",
         "lembras", "lembrarme", "esquecer", "esqueci", "ouvir", "escutar",
         "compartilhar", "pergunta", "perguntas",
+        "aprendendo", "lidar", "lidando", "tentar", "tentando",
         "segunda", "terca", "quarta", "quinta", "sexta", "feira",
         "janeiro", "fevereiro", "marco", "maio", "junho", "julho", "setembro",
         "outubro", "novembro", "dezembro", "manha", "noite",
@@ -414,22 +418,8 @@ _ARTICLE_WORDS: frozenset[str] = frozenset(
 _RAW_TOPIC_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9]+")
 
 
-def _mid_sentence_proper_tokens(text: str) -> set[str]:
-    """Folded tokens that appear capitalized mid-sentence (names, cities, orgs)."""
-    raw_words = _RAW_TOPIC_WORD_RE.findall(text)
-    proper: set[str] = set()
-    for idx, word in enumerate(raw_words):
-        if idx > 0 and word[0].isupper() and not word.isupper():
-            low = fold_boundary_text(word)
-            if len(low) >= 3 and low not in _TOPIC_STOPWORDS:
-                proper.add(low)
-    return proper
-
-
-def _core_meaningful_tokens(
-    text: str, *, exclude_proper: frozenset[str] | set[str] = frozenset()
-) -> set[str]:
-    """Substantive tokens excluding bare locative/comitative adjuncts and incidental proper nouns."""
+def _core_meaningful_tokens(text: str) -> set[str]:
+    """Substantive tokens excluding bare locative/comitative adjuncts (e.g. 'in Boston', 'with Alex')."""
     raw_words = _RAW_TOPIC_WORD_RE.findall(text)
     if not raw_words:
         return set()
@@ -453,9 +443,6 @@ def _core_meaningful_tokens(
         if len(low) >= 3 and low not in _TOPIC_STOPWORDS:
             core.add(low)
         i += 1
-    non_proper = core - set(exclude_proper)
-    if non_proper:
-        return non_proper
     return core if core else meaningful_tokens(text)
 
 
@@ -465,9 +452,8 @@ def meaningful_topic_overlap(topic: str, statement: str) -> bool:
         return False
     if boundary_matches(statement, topic):
         return True
-    proper = _mid_sentence_proper_tokens(topic) | _mid_sentence_proper_tokens(statement)
-    topic_core = _core_meaningful_tokens(topic, exclude_proper=proper)
-    stmt_core = _core_meaningful_tokens(statement, exclude_proper=proper)
+    topic_core = _core_meaningful_tokens(topic)
+    stmt_core = _core_meaningful_tokens(statement)
     if not topic_core or not stmt_core:
         return False
     return bool(topic_core & stmt_core)
@@ -1751,6 +1737,8 @@ class UserModel:
             node_id = int(row["id"])
             status = "confirmed" if direct else str(row["status"])
             source_value = "user-stated" if direct else str(row["source"])
+            prev_never_initiate = int(bool(row["never_initiate"]))
+            next_never_initiate = int(never_initiate or bool(row["never_initiate"]))
             connection.execute(
                 """
                 UPDATE nodes SET last_seen = ?, never_initiate = ?,
@@ -1759,13 +1747,19 @@ class UserModel:
                 """,
                 (
                     now,
-                    int(never_initiate or bool(row["never_initiate"])),
+                    next_never_initiate,
                     status,
                     source_value,
                     self._revalidation_due(node_type, now),
                     node_id,
                 ),
             )
+            if next_never_initiate != prev_never_initiate or (
+                direct and str(row["status"]) != "confirmed"
+            ):
+                from therapy.database import bump_owner_memory_revision
+
+                bump_owner_memory_revision(connection)
             if direct and row["status"] != "confirmed":
                 self._record_event(
                     connection,
@@ -3590,6 +3584,10 @@ class UserModel:
                             "decay",
                         )
                         changed += 1
+                if changed > 0:
+                    from therapy.database import bump_owner_memory_revision
+
+                    bump_owner_memory_revision(connection)
         return changed
 
     # ------------------------------------------------------------------

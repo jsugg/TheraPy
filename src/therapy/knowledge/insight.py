@@ -235,16 +235,23 @@ _THIRD_PERSON_SUBJECTS: tuple[tuple[str, str], ...] = (
 
 _THIRD_PERSON_SUBJECT_PRONOUNS: frozenset[str] = frozenset(
     {
-        "he", "she", "they", "someone", "everyone", "anyone", "nobody",
+        "she", "they", "someone", "everyone", "anyone", "nobody",
         "ella", "ellos", "ellas", "ele", "ela", "eles", "elas",
+    }
+)
+_ES_IRREGULAR_PARTICIPLES: frozenset[str] = frozenset(
+    {
+        "visto", "hecho", "dicho", "puesto", "escrito", "abierto", "roto",
+        "vuelto", "cubierto", "muerto", "resuelto", "descubierto",
     }
 )
 _ACCENTED_ES_HE_RE = re.compile(r"\bél\b", re.IGNORECASE)
 _PUNCT_CLAUSE_SPLIT_RE = re.compile(r"[.!?;,]+")
-_CONJ_SPLIT_RE = re.compile(
-    r"\b(?:and|but|while|whereas|y|pero|mientras|e|mas|enquanto)\b",
+_CONTRAST_CONJ_RE = re.compile(
+    r"\b(?:but|while|whereas|pero|mientras|mas|enquanto)\b",
     re.IGNORECASE,
 )
+_COORD_CONJ_RE = re.compile(r"\b(?:and|y|e)\b", re.IGNORECASE)
 _CONFIRMATION_TAG_GLUE: frozenset[str] = frozenset(
     {
         "to", "for", "you", "me", "it", "that", "this", "right", "true",
@@ -512,10 +519,26 @@ def _clause_contradicts_claim(
         for pron in _THIRD_PERSON_SUBJECT_PRONOUNS
     ):
         return True
+    if "he" in clause_set and "he" not in stmt_words:
+        # Distinguish English 3rd-person "he" from Spanish 1st-person auxiliary "he"
+        # (e.g. "Hoy he notado que te saltas el almuerzo").
+        for idx, tok in enumerate(clause_words):
+            if tok != "he":
+                continue
+            next_tok = clause_words[idx + 1] if idx + 1 < len(clause_words) else ""
+            is_spanish_aux = bool(
+                next_tok
+                and (
+                    next_tok.endswith(("ado", "ido"))
+                    or next_tok in _ES_IRREGULAR_PARTICIPLES
+                )
+            )
+            if not is_spanish_aux:
+                return True
     if (
         raw_clause
         and _ACCENTED_ES_HE_RE.search(raw_clause)
-        and "el" not in stmt_words
+        and not _ACCENTED_ES_HE_RE.search(statement)
     ):
         return True
     if _has_disjunctive_alternative(statement, clause_words, clause_set):
@@ -693,15 +716,21 @@ def reflection_surfaced_in_reply(
     claim_has_coord = bool({"and", "y", "e"} & stmt_words)
     candidate_clauses: list[str] = []
     for clause in selected_punct:
-        parts = [p.strip() for p in _CONJ_SPLIT_RE.split(clause) if p.strip()]
-        if len(parts) <= 1:
-            candidate_clauses.append(clause)
-        elif claim_has_coord or len(_normalize_reply(parts[-1]).split()) <= 2:
+        contrast_parts = [
+            p.strip() for p in _CONTRAST_CONJ_RE.split(clause) if p.strip()
+        ]
+        active_clause = contrast_parts[-1] if contrast_parts else clause
+        coord_parts = [
+            p.strip() for p in _COORD_CONJ_RE.split(active_clause) if p.strip()
+        ]
+        if len(coord_parts) <= 1:
+            candidate_clauses.append(active_clause)
+        elif claim_has_coord or len(_normalize_reply(coord_parts[-1]).split()) <= 2:
             # Preserve coordinated object phrases (e.g. "painting and pottery")
-            # while still checking the full clause for contradictions.
-            candidate_clauses.append(clause)
+            # when no contrastive clause switch occurred.
+            candidate_clauses.append(active_clause)
         else:
-            candidate_clauses.append(parts[-1])
+            candidate_clauses.append(coord_parts[-1])
     return any(
         _clause_grounds_claim(
             clause,

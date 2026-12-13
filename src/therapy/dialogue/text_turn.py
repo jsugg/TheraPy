@@ -262,6 +262,10 @@ class TextTurnService:
                     current_rev = await run_in_thread(
                         WorkloadClass.REALTIME, _read_memory_revision
                     )
+                    if str(current_rev[0]) != generation:
+                        raise StaleTranscriptGenerationError(
+                            "Transcript changed before provider dispatch"
+                        )
                     if current_rev != rev_before_recall:
                         used_context = _empty_turn_context()
                     else:
@@ -271,9 +275,11 @@ class TextTurnService:
                 dispatch = resolve()
                 if dispatch is None:
                     style = self.store.get_conversation_style()
-                    active_context = await _current_context()
-                    dispatched = True
                     async with asyncio.timeout_at(deadline):
+                        active_context = await _current_context()
+                        if asyncio.get_running_loop().time() >= deadline:
+                            raise TimeoutError("Admitted reply deadline elapsed before dispatch")
+                        dispatched = True
                         reply = await self.responder.respond(
                             text, active_context, history=history, language=language,
                             persona=persona, style=style,
@@ -287,6 +293,8 @@ class TextTurnService:
                         else:
                             admit_provider(effective, None, metadata_only_supported=False)
                         active_context = await _current_context()
+                        if asyncio.get_running_loop().time() >= deadline:
+                            raise TimeoutError("Admitted reply deadline elapsed before dispatch")
                         dispatched = True
                         return await self.responder.respond(
                             text, active_context, history=history, language=language,

@@ -500,10 +500,13 @@ class ResearchKB:
                                 review_blocks=int(counts["review"]),
                             )
                         elif locked_existing is None:
-                            if not artifact.is_file():
+                            if reusing_existing_artifact or not artifact.is_file():
+                                # Original row disappeared (deleted/purged); never attach a
+                                # new row to a path whose prior deleter may still unlink it.
                                 artifact = self._write_artifact(digest, filename, data)
                                 wrote_new_artifact = True
                                 written_artifact = artifact
+                                reusing_existing_artifact = False
                             cursor = connection.execute(
                                 """
                                 INSERT INTO research_documents (
@@ -1297,7 +1300,13 @@ class ResearchKB:
                     else "indexed"
                 )
                 connection.execute(
+                    "DELETE FROM research_index WHERE doc_id = ?",
+                    (document_id,),
+                )
+                connection.execute(
                     "UPDATE research_documents SET extracted_markdown = ?, status = ?, "
+                    "index_model_name = NULL, index_model_revision = NULL, "
+                    "index_dimension = NULL, chunk_policy_version = NULL, "
                     "updated_at = ? WHERE id = ?",
                     (markdown, status, now, document_id),
                 )

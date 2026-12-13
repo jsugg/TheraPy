@@ -1827,3 +1827,233 @@ def test_r7_private_person_deleted_episode_index_refresh_ocr_and_forced_source(
     exported_docs = cast(list[dict[str, object]], kb_f.export_all()["documents"])
     assert len(exported_docs) == 1
     assert exported_docs[0]["artifact_base64"] == base64.b64encode(src_f).decode()
+
+
+@pytest.mark.parametrize(
+    ("claim", "topic", "lang", "reply", "answer", "heard"),
+    [
+        ("Se salta el almuerzo", "almuerzo", "es", "Noto que él se salta el almuerzo. ¿Es correcto?", "Sí", False),
+        ("Se salta el almuerzo", "almuerzo", "es", "Noto que te saltas el almuerzo. ¿Es correcto?", "Sí", True),
+        ("Skips lunch", "lunch", "es", "Hoy he notado que te saltas el almuerzo. ¿Es correcto?", "Sí", True),
+        (
+            "Enjoys painting and pottery",
+            "pottery",
+            "en",
+            "You enjoy painting and pottery but your appointment is tomorrow. Is that right?",
+            "Yes",
+            False,
+        ),
+        (
+            "Enjoys painting and pottery",
+            "pottery",
+            "en",
+            "You enjoy painting and pottery. Is that right?",
+            "Yes",
+            True,
+        ),
+    ],
+)
+def test_r8_consent_spanish_accents_auxiliary_and_contrastive_clauses(
+    tmp_path: Path,
+    claim: str,
+    topic: str,
+    lang: str,
+    reply: str,
+    answer: str,
+    heard: bool,
+) -> None:
+    """R8 P1 #2 & P2 #1: accented Spanish él, first-person auxiliary he, and contrastive clause switch."""
+    test_r3_consent_polarity_paraphrase_and_intervening_turn_contracts(
+        tmp_path, claim, topic, lang, reply, answer, heard
+    )
+
+
+def test_r8_research_delete_window_ocr_restart_distillation_revalidation_and_topics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R8 P1 #1, #5, #6, #7 & P2 #2, #3, #4: forced upload delete window, interrupted OCR restart, distillation/revalidation revisions, assembler stale reflection/research, and topic precision."""
+    import base64
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import UTC, datetime, timedelta
+
+    from therapy.knowledge import research
+
+    # 1. Shared aspectual verbs never raise unrelated private topics; direct-object proper nouns do in EN/ES/PT.
+    topic_cases = [
+        ("en", "I am learning to manage panic attacks", "I am learning to cook", False),
+        ("en", "I am learning to manage panic attacks", "Can we discuss my panic attacks?", True),
+        ("en", "I play Minecraft", "Can we talk about Minecraft?", True),
+        ("es", "Me encanta Minecraft", "Quiero hablar de Minecraft", True),
+        ("pt", "Eu adoro Minecraft", "Quero falar de Minecraft", True),
+    ]
+    for idx, (lang, claim_stmt, query, expect) in enumerate(topic_cases):
+        dt = tmp_path / f"r8_topic_{idx}"
+        dt.mkdir()
+        data_t = DataSovereignty(dt)
+        sid_t = data_t.store.create_session()
+        node_t = data_t.model.add_user_statement("pattern", claim_stmt)
+        assert node_t is not None
+        assert data_t.model.edit_node(node_t, never_initiate=True)
+        ctx_t = ContextAssembler(data_t.model, data_t.store, embedder=SemanticTestEmbedder())
+        note_t = ctx_t.assemble(query, sid_t)["note"] or ""
+        assert (claim_stmt in note_t) == expect, (lang, query, note_t)
+
+    # 2. Forced upload overlapping delete commit before unlink writes fresh uniquely owned source bytes.
+    dr = tmp_path / "r8_force_delete_window"
+    dr.mkdir()
+    kb_r = ResearchKB(dr, embedder=SemanticEmbedder())
+    src_r = b"Walking in the park is pleasant."
+    first_r = kb_r.ingest_bytes(src_r, "guide.txt", "text/plain")
+    first_doc = kb_r.document(int(first_r["document_id"]))
+    assert first_doc is not None
+    orig_path_r = dr / str(first_doc["artifact_path"])
+    before_ins, after_del_commit, upload_done = threading.Event(), threading.Event(), threading.Event()
+    orig_stage_r = research._research_stage  # pyright: ignore[reportPrivateUsage]
+    db_stages = 0
+
+    @contextmanager
+    def stage_r(name: str) -> Generator[None]:
+        nonlocal db_stages
+        if threading.current_thread().name.startswith("r8-uploader") and name == "db":
+            db_stages += 1
+            if db_stages == 2:
+                before_ins.set()
+                assert after_del_commit.wait(10)
+        if threading.current_thread().name.startswith("r8-deleter") and name == "artifact":
+            assert orig_path_r.exists()
+            after_del_commit.set()
+            assert upload_done.wait(10)
+        with orig_stage_r(name):  # type: ignore[arg-type]
+            yield
+
+    monkeypatch.setattr(research, "_research_stage", stage_r)
+    with (
+        ThreadPoolExecutor(1, thread_name_prefix="r8-uploader") as up_pool,
+        ThreadPoolExecutor(1, thread_name_prefix="r8-deleter") as del_pool,
+    ):
+        up_fut = up_pool.submit(kb_r.ingest_bytes, src_r, "guide.txt", "text/plain", force=True)
+        assert before_ins.wait(10)
+        del_fut = del_pool.submit(kb_r.delete_document, int(first_r["document_id"]))
+        try:
+            res_r = up_fut.result(10)
+            assert res_r["status"] == "indexed"
+        finally:
+            upload_done.set()
+        assert del_fut.result(10)
+    monkeypatch.setattr(research, "_research_stage", orig_stage_r)
+    exported_r = cast(list[dict[str, object]], kb_r.export_all()["documents"])
+    assert len(exported_r) == 1
+    assert exported_r[0]["artifact_base64"] == base64.b64encode(src_r).decode()
+
+    # 3. Interrupted OCR rebuild invalidates stale index and rebuilds cleanly on restart.
+    do = tmp_path / "r8_ocr_restart"
+    do.mkdir()
+    kb_o = ResearchKB(do, embedder=SemanticEmbedder())
+    old_o = "Deep pressure can help with sensory overload."
+    new_o = "A checklist can help with planning."
+    doc_o = int(kb_o.ingest_bytes(old_o.encode(), "guide.txt", "text/plain")["document_id"])
+    doc_o_detail = kb_o.document(doc_o)
+    assert doc_o_detail is not None
+    anchor_o = str(cast(list[dict[str, object]], doc_o_detail["blocks"])[0]["anchor"])
+
+    def fail_embed(_texts: list[str]) -> object:
+        raise RuntimeError("embedding backend temporarily unavailable")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(kb_o.embedder, "embed_documents", fail_embed)
+        with pytest.raises(RuntimeError, match="temporarily unavailable"):
+            kb_o.correct_block(doc_o, anchor_o, new_o)
+    restarted_o = ResearchKB(do, embedder=SemanticEmbedder())
+    assert [hit["text"] for hit in restarted_o.query("sensory overload")] == []
+    assert [hit["text"] for hit in restarted_o.query("planning checklist")] == [new_o]
+
+    # 4. Distillation making a claim private and revalidation sweep both invalidate in-flight HTTP notes.
+    def _verify_inflight_invalidation(change_kind: str) -> None:
+        ds = tmp_path / f"r8_snap_{change_kind}"
+        ds.mkdir()
+        store_s, model_s, sid_s, _c_s, _ins_s, ctx_s = _make_lunch_fixture(ds)
+        stmt_s = "Plant the orange tulips"
+        node_s = model_s.add_user_statement("thread", stmt_s)
+        assert node_s is not None
+        earlier_s = store_s.create_session()
+        orig_style_s = store_s.get_conversation_style
+        seen_s: list[str] = []
+
+        def mutate_in_style() -> str:
+            st = orig_style_s()
+            if change_kind == "make-private":
+                model_s.apply_distillation(
+                    session_id=earlier_s,
+                    extractor_version="r8-test-v1",
+                    inbox_ids=[],
+                    candidates=[
+                        {
+                            "kind": "node",
+                            "type": "thread",
+                            "statement": stmt_s,
+                            "never_initiate": True,
+                            "quotes": [{"text": stmt_s, "language": "en"}],
+                        }
+                    ],
+                )
+            else:
+                assert model_s.revalidate_stale(datetime.now(UTC) + timedelta(days=60)) > 0
+            return st
+
+        class _SnapReply:
+            async def respond(self, text: str, context: TurnContext, **_kwargs: object) -> str:
+                del text
+                seen_s.append(context["note"] or "")
+                return "Okay."
+
+        with monkeypatch.context() as mp:
+            mp.setattr(store_s, "get_conversation_style", mutate_in_style)
+            asyncio.run(
+                TextTurnService(store=store_s, model=model_s, context=ctx_s, responder=_SnapReply()).turn(
+                    "How are things today?", "en", session_id=sid_s
+                )
+            )
+        assert len(seen_s) == 1
+        assert stmt_s not in seen_s[0]
+
+    for kind_name in ("make-private", "due-for-revalidation"):
+        _verify_inflight_invalidation(kind_name)
+
+    # 5. Mid-assembly claim edit drops stale reflection wording; mid-assembly OCR edit drops stale passage.
+    da = tmp_path / "r8_asm_edit"
+    da.mkdir()
+    store_a, model_a, sid_a, claim_a, _ins_a, ctx_a = _make_lunch_fixture(da)
+    with monkeypatch.context() as mp:
+        def edit_claim(*_args: object, **_kwargs: object) -> str:
+            assert model_a.edit_node(claim_a, statement="Prefers breakfast")
+            return ""
+
+        mp.setattr(ctx_a.research, "grounding_context", edit_claim)
+        with deferred_insight_delivery(store_a.transcript_generation()):
+            out_a = ctx_a.assemble("lunch", sid_a)
+    assert "Skips lunch" not in (out_a["note"] or "")
+
+    db = tmp_path / "r8_asm_research"
+    db.mkdir()
+    data_b = DataSovereignty(db)
+    sid_b = data_b.store.create_session()
+    emb_b = SemanticEmbedder()
+    kb_b = ResearchKB(db, embedder=emb_b)
+    doc_b = int(kb_b.ingest_bytes(old_o.encode(), "guide.txt", "text/plain")["document_id"])
+    doc_b_detail = kb_b.document(doc_b)
+    assert doc_b_detail is not None
+    anchor_b = str(cast(list[dict[str, object]], doc_b_detail["blocks"])[0]["anchor"])
+    ctx_b = ContextAssembler(data_b.model, data_b.store, embedder=emb_b)
+    ctx_b.research = kb_b
+    orig_ground_b = kb_b.grounding_context
+    with monkeypatch.context() as mp:
+        def correct_mid_ground(*args: object, **kwargs: object) -> str:
+            before = orig_ground_b(*args, **kwargs)  # type: ignore[arg-type]
+            assert kb_b.correct_block(doc_b, anchor_b, new_o)
+            return before
+
+        mp.setattr(kb_b, "grounding_context", correct_mid_ground)
+        with deferred_insight_delivery(data_b.store.transcript_generation()):
+            out_b = ctx_b.assemble("sensory overload", sid_b)
+    assert old_o not in (out_b["note"] or "")
