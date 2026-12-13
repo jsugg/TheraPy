@@ -780,6 +780,7 @@ def test_waiting_subline_skips_voice_placeholder_and_keeps_fifo_across_rapid_sen
         q_turn = {
             "id": 22, "session_id": rec_sid, "role": "user", "text": rec_txt,
             "modality": "text", "language": "en", "presentation_seq": 2,
+            "client_turn_id": "webrtc-text:12345678123456781234567812345678",
         }
         if channel_kind == "session":
             app.receive({"type": "session", "session_id": rec_sid, "resumed": True, "turns": [v_turn, q_turn], "voice_intakes": []})
@@ -869,3 +870,35 @@ def test_waiting_subline_skips_voice_placeholder_and_keeps_fifo_across_rapid_sen
         "(els) => els.map((e) => [e.dataset.turnId || null, Boolean(e.dataset.voicePending)])"
     )
     assert cap_rows == [["13", False], ["12", False]]
+
+    # 18. R11 P2 #3: an independent HTTP submission (client_turn_id='http/...') with
+    #     identical text must NOT discard an unacknowledged RTC send on reconnect.
+    http_sid = "http-vs-rtc-r11"
+    shared_words = "Can you repeat that?"
+    app.page.evaluate("() => { resetTranscript(true); historyLoaded = false; }")
+    app.receive({
+        "type": "session", "session_id": http_sid, "resumed": True,
+        "turns": [{"id": 1, "session_id": http_sid, "role": "assistant", "modality": "text", "text": "Welcome.", "language": "en", "presentation_seq": 1}],
+    })
+    app.type_message(shared_words)
+    app.page.evaluate(
+        """([sid, words]) => {
+            replaceAuthoritativeTranscript(
+                sid,
+                [
+                    { id: 1, session_id: sid, role: "assistant", modality: "text", text: "Welcome.", language: "en", presentation_seq: 1 },
+                    { id: 2, session_id: sid, role: "user", modality: "text", text: words, language: "en", presentation_seq: 2, client_turn_id: "http/http-only" },
+                ],
+                "gen-r11-http",
+                null,
+                [],
+                2,
+            );
+        }""",
+        [http_sid, shared_words],
+    )
+    indep_rows = app.page.locator("#chat .msg.user[data-typed-turn]").evaluate_all(
+        "(els) => els.map((e) => [e.dataset.turnId || null, e.textContent])"
+    )
+    assert indep_rows == [["2", shared_words], [None, shared_words]]
+    app.page.evaluate("() => { activeTranscriptGeneration = null; authoritativeTranscript = null; }")

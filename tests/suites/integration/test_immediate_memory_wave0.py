@@ -2244,8 +2244,13 @@ def test_r10_cancellation_retry_observation_snapshot_and_absorb_contracts(
     from therapy.memory.store import MemoryStore
     from therapy.server import app as server_app
 
-    # 1. R10 P1 #2: Cancelling right after durable HTTP acceptance (before
-    #    turn_presentation_seq completes) does not lose the observation on retry.
+    # 1. R10/R11 P1 #1/#2 & P2 #6 & P3 #7:
+    #    (a) Cancelling after durable HTTP acceptance with a failed first observation
+    #        write repairs the observation on retry (fails if retry repair is disabled);
+    #    (b) A single POST whose observation hits transient SQLite contention still
+    #        persists the observation via background retry;
+    #    (c) Retrying a pre-upgrade submission that already stored a null-client_turn_id
+    #        observation adopts the existing row without duplicating it.
     d_obs = data_dir / "r10-obs-cancel"
     d_obs.mkdir()
     with monkeypatch.context() as mp:
@@ -2258,15 +2263,27 @@ def test_r10_cancellation_retry_observation_snapshot_and_absorb_contracts(
         words = "My dog is named Lyra."
         obs_ent, obs_rel = threading.Event(), threading.Event()
         orig_seq = st_obs.turn_presentation_seq
+        orig_add_obs = svc_obs.model.add_observation
+        obs_attempt = 0
 
         def _hold_seq(session_id: str, turn_id: int) -> int | None:
             obs_ent.set()
             obs_rel.wait(5.0)
             return orig_seq(session_id, turn_id)
 
+        def _fail_first_obs(*args: object, **kwargs: object) -> int | None:
+            nonlocal obs_attempt
+            obs_attempt += 1
+            if obs_attempt == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return orig_add_obs(*args, **kwargs)  # type: ignore[arg-type]
+
         mp.setattr(st_obs, "turn_presentation_seq", _hold_seq)
+        mp.setattr(svc_obs.model, "add_observation", _fail_first_obs)
 
         async def _exercise_obs() -> None:
+            # First request cancelled with its observation task failing; verify
+            # both background retry and same-ID retry leave exactly one row.
             first = asyncio.create_task(
                 svc_obs.turn(words, "en", session_id=sid_obs, submission_id="same-obs")
             )
@@ -2289,10 +2306,129 @@ def test_r10_cancellation_retry_observation_snapshot_and_absorb_contracts(
             rows = st_obs.session_turns(sid_obs)
             assert [r["role"] for r in rows] == ["user", "assistant"]
             assert [r["text"] for r in obs] == [words]
+            assert obs_attempt >= 2
 
         asyncio.run(_exercise_obs())
 
-    # 2. R10 P2 #7: Contended SQLite admission runs off-loop so /health stays responsive.
+    # Sub-check 1b: Force the initial request's observation to fail silently
+    # (simulating an abandoned pre-retry write) so ONLY the same-ID retry can
+    # repair it, killing any mutation that disables retry-side observation enqueue.
+    d_rep = data_dir / "r11-obs-repair"
+    d_rep.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d_rep))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+        svc_rep = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+        sid_rep = svc_rep.store.create_session()
+        orig_rep_obs = svc_rep.model.add_observation
+        allow_write = False
+
+        def _gated_obs(*args: object, **kwargs: object) -> int | None:
+            if not allow_write:
+                return None
+            return orig_rep_obs(*args, **kwargs)  # type: ignore[arg-type]
+
+        mp.setattr(svc_rep.model, "add_observation", _gated_obs)
+
+        async def _exercise_repair() -> None:
+            nonlocal allow_write
+            r1 = await svc_rep.turn(
+                "My cat is named Mochi.", "en", session_id=sid_rep, submission_id="rep-1"
+            )
+            assert r1.answer_id > 0
+            assert svc_rep.model.pending_observations(sid_rep, include_processed=True) == []
+            allow_write = True
+            r2 = await svc_rep.turn(
+                "My cat is named Mochi.", "en", session_id=sid_rep, submission_id="rep-1"
+            )
+            assert r2.answer_id == r1.answer_id
+            for _ in range(50):
+                if svc_rep.model.pending_observations(sid_rep, include_processed=True):
+                    break
+                await asyncio.sleep(0.02)
+            assert [
+                r["text"]
+                for r in svc_rep.model.pending_observations(sid_rep, include_processed=True)
+            ] == ["My cat is named Mochi."]
+
+        asyncio.run(_exercise_repair())
+
+    # Sub-check 1c: Pre-upgrade unkeyed observation row (client_turn_id IS NULL) is
+    # adopted on retry rather than duplicated.
+    d_upg = data_dir / "r11-obs-upgrade"
+    d_upg.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d_upg))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+        svc_upg = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+        sid_upg = svc_upg.store.create_session()
+        gen_upg = svc_upg.store.transcript_generation()
+        svc_upg.store.accept_http_turn(
+            sid_upg, "My dog is named Lyra.", "en", submission_id="upg-1", expected_generation=gen_upg
+        )
+        svc_upg.model.add_observation(
+            "My dog is named Lyra.", session_id=sid_upg, language="en", client_turn_id=None
+        )
+        reply_upg = asyncio.run(
+            svc_upg.turn("My dog is named Lyra.", "en", session_id=sid_upg, submission_id="upg-1")
+        )
+        assert reply_upg.answer_id > 0
+        obs_upg = svc_upg.model.pending_observations(sid_upg, include_processed=True)
+        assert [r["text"] for r in obs_upg] == ["My dog is named Lyra."]
+
+    # 2. R10 P2 #7 & R11 P2 #5: Contended SQLite acceptance AND admission run off-loop
+    #    so /health stays responsive during both transactions.
+    d_acc = data_dir / "r11-accept-health"
+    d_acc.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d_acc))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+        st_acc = MemoryStore(d_acc)
+        sid_acc = st_acc.create_session()
+        acc_ent, acc_go, acc_try = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        orig_acc = MemoryStore.accept_http_turn
+
+        def _obs_acc(self: MemoryStore, *args: object, **kwargs: object) -> object:
+            if args and args[0] == sid_acc:
+                acc_ent.set()
+                assert acc_go.wait(4.0)
+                acc_try.set()
+            return orig_acc(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        mp.setattr(MemoryStore, "accept_http_turn", _obs_acc)
+        lock_acc = sqlite3.connect(st_acc._db_path)  # pyright: ignore[reportPrivateUsage]
+        try:
+            with TestClient(server_app.app) as raw_acc, ThreadPoolExecutor(2) as pool:
+                client_acc = cast(HttpTestClient, raw_acc)
+                assert client_acc.get("/health").status_code == 200
+                post_acc = pool.submit(
+                    client_acc.post,
+                    "/api/turn",
+                    json={"session_id": sid_acc, "text": "Is anyone there?", "language": "en"},
+                )
+                assert acc_ent.wait(5.0)
+                lock_acc.execute("BEGIN IMMEDIATE")
+                acc_go.set()
+                assert acc_try.wait(3.0)
+                t_acc = time.monotonic()
+                health_acc = pool.submit(client_acc.get, "/health").result(timeout=0.8)
+                assert health_acc.status_code == 200
+                assert time.monotonic() - t_acc < 0.8
+                lock_acc.rollback()
+                assert post_acc.result(timeout=12.0).status_code == 200
+        finally:
+            acc_go.set()
+            if lock_acc.in_transaction:
+                lock_acc.rollback()
+            lock_acc.close()
+
     d_adm = data_dir / "r10-admit-health"
     d_adm.mkdir()
     with monkeypatch.context() as mp:
@@ -2464,6 +2600,16 @@ def test_r10_cancellation_retry_observation_snapshot_and_absorb_contracts(
             "respond",
             _rec_resp,
         )
+        post_cap_ev = threading.Event()
+        orig_admit_ret = MemoryStore.admit_reconnect_answer
+
+        def _track_cap_admit(self: MemoryStore, *args: object, **kwargs: object) -> bool:
+            ok = orig_admit_ret(self, *args, **kwargs)  # type: ignore[arg-type]
+            if args and args[0] == sid_ret and kwargs.get("allow_earlier_pending_voice"):
+                post_cap_ev.set()
+            return ok
+
+        mp.setattr(MemoryStore, "admit_reconnect_answer", _track_cap_admit)
         with TestClient(server_app.app) as raw_client_ret, ThreadPoolExecutor(1) as pool:
             client_ret = cast(HttpTestClient, raw_client_ret)
             st_ret.accept_voice_intake(sid_ret, "short", b"\x01\x02" * 1600, 16000)
@@ -2475,7 +2621,8 @@ def test_r10_cancellation_retry_observation_snapshot_and_absorb_contracts(
                 "/api/turn",
                 json={"session_id": sid_ret, "text": "Did you hear it?", "language": "en"},
             )
-            time.sleep(0.35)
+            # Synchronize on actual post-cap admission rather than a wall-clock sleep.
+            assert post_cap_ev.wait(5.0)
             assert st_ret.finish_voice_intake("short", "failed", claim_token=c2.claim_token)
             assert adv_ev.wait(5.0)
             assert st_ret.retry_failed_voice_intake(sid_ret, "earlier", revision=revision) == "queued"
@@ -2486,6 +2633,72 @@ def test_r10_cancellation_retry_observation_snapshot_and_absorb_contracts(
             m.get("content") == text_turn._HTTP_VOICE_STILL_TRANSCRIBING_NOTE  # pyright: ignore[reportPrivateUsage]
             for m in prompts["Did you hear it?"]
         )
+
+    # 4b. R11 P2 #4: Requeueing a failed recording AFTER early admission (before the
+    #     8s cap) and BEFORE the provider-history snapshot still supplies the note.
+    d_early = data_dir / "r11-early-requeue"
+    d_early.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d_early))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+        st_e = MemoryStore(d_early)
+        sid_e = st_e.create_session()
+        st_e.accept_voice_intake(sid_e, "old-rec", b"\x01\x02" * 1600, 16000)
+        cl_e = st_e.claim_voice_intake("old-rec", claimant="c1", lease_seconds=30.0)
+        assert cl_e is not None
+        assert cl_e.claim_token is not None
+        assert st_e.finish_voice_intake("old-rec", "failed", claim_token=cl_e.claim_token)
+        rec_e = st_e.voice_intake("old-rec")
+        assert rec_e is not None
+        rev_e = rec_e.revision
+        arr_e, go_e = threading.Event(), threading.Event()
+        notes_e: list[bool] = []
+        orig_snap_e = MemoryStore.resolved_http_history_with_pending_voice
+        orig_resp_e = responder._DeterministicResponder.respond  # pyright: ignore[reportPrivateUsage]
+
+        def _hold_snap_e(
+            self: MemoryStore, *args: object, **kwargs: object
+        ) -> tuple[list[dict[str, object]], bool]:
+            if args and args[0] == sid_e:
+                arr_e.set()
+                assert go_e.wait(5.0)
+            return orig_snap_e(self, *args, **kwargs)  # type: ignore[arg-type,return-value]
+
+        async def _rec_resp_e(
+            self: responder._DeterministicResponder,  # pyright: ignore[reportPrivateUsage]
+            words_arg: str,
+            ctx: object,
+            **kw: object,
+        ) -> str:
+            hist = kw.get("history")
+            if isinstance(hist, list):
+                entries = cast(list[dict[str, object]], hist)
+                notes_e.append(
+                    any(
+                        m.get("content")
+                        == text_turn._HTTP_VOICE_STILL_TRANSCRIBING_NOTE  # pyright: ignore[reportPrivateUsage]
+                        for m in entries
+                    )
+                )
+            return await orig_resp_e(self, words_arg, ctx, **kw)  # type: ignore[arg-type]
+
+        mp.setattr(MemoryStore, "resolved_http_history_with_pending_voice", _hold_snap_e)
+        mp.setattr(responder._DeterministicResponder, "respond", _rec_resp_e)  # pyright: ignore[reportPrivateUsage]
+        with TestClient(server_app.app) as raw_e, ThreadPoolExecutor(1) as pool:
+            client_e = cast(HttpTestClient, raw_e)
+            fut_e = pool.submit(
+                client_e.post,
+                "/api/turn",
+                json={"session_id": sid_e, "text": "Did you hear my recording?", "language": "en"},
+            )
+            try:
+                assert arr_e.wait(5.0)
+                assert st_e.retry_failed_voice_intake(sid_e, "old-rec", revision=rev_e) == "queued"
+            finally:
+                go_e.set()
+            assert fut_e.result(timeout=10.0).status_code == 200
+        assert notes_e == [True]
 
     # 5. R10 P2 #10: Held typed question + blocked absorb_pending_check still lets
     #    the voice turn reach the provider BEFORE the blocked absorb worker releases.

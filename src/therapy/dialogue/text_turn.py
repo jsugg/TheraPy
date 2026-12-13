@@ -49,6 +49,7 @@ from therapy.memory.store import (
     CONNECT_TIMEOUT_S,
     AnswerMembershipConflict,
     StaleTranscriptGenerationError,
+    TurnWriteResult,
     VoiceReplyWriteResult,
     track_display_delivery,
 )
@@ -154,6 +155,78 @@ def _schedule_background_release(
     return task
 
 
+def _schedule_background_observation(
+    obs_fn: Callable[[], int | None],
+    *,
+    session_id: str,
+) -> asyncio.Task[object]:
+    """Enqueue a durable turn observation off-loop, retrying past transient SQLite locks."""
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        retry_deadline = (
+            loop.time()
+            + FOREGROUND_REPLY_DEADLINE_S
+            + voice_commit_wait_s(CONNECT_TIMEOUT_S)
+            + 15.0
+        )
+        delay_s = 0.05
+        attempt_num = 0
+        while True:
+            attempt_num += 1
+            try:
+                await run_in_thread(WorkloadClass.REALTIME, obs_fn)
+                return
+            except (OSError, sqlite3.Error) as err:
+                remaining = retry_deadline - loop.time()
+                if remaining <= 0:
+                    emit_event(
+                        "text_turn.observation_failed",
+                        severity=logging.ERROR,
+                        component="dialogue",
+                        operation="add_observation",
+                        outcome="exhausted",
+                        session_id=session_id,
+                        error_type=type(err).__name__,
+                        retry_count=attempt_num,
+                    )
+                    return
+                emit_event(
+                    "text_turn.observation_retry",
+                    severity=logging.WARNING,
+                    component="dialogue",
+                    operation="add_observation",
+                    outcome="retry",
+                    session_id=session_id,
+                    error_type=type(err).__name__,
+                    retry_count=attempt_num,
+                )
+                await asyncio.sleep(min(delay_s, remaining))
+                delay_s = min(delay_s * 2, 0.5)
+
+    task: asyncio.Task[object] = asyncio.create_task(_run())
+    _BACKGROUND_OBSERVATION_TASKS.add(task)
+
+    def _done(finished: asyncio.Task[object]) -> None:
+        _BACKGROUND_OBSERVATION_TASKS.discard(finished)
+        if not finished.cancelled():
+            with suppress(BaseException):
+                exc = finished.exception()
+                if exc is not None:
+                    emit_event(
+                        "text_turn.observation_failed",
+                        severity=logging.ERROR,
+                        component="dialogue",
+                        operation="add_observation",
+                        outcome="error",
+                        session_id=session_id,
+                        error_type=type(exc).__name__,
+                    )
+
+    task.add_done_callback(_done)
+    return task
+
+
 @dataclass(frozen=True)
 class TextTurnResult:
     """One completed text turn: the session it belongs to and the whole reply."""
@@ -199,13 +272,48 @@ class TextTurnService:
         http_receipts: bool = False,
     ) -> TextTurnResult:
         """Persist the message, assemble memory, answer, and persist the reply."""
-        generation = self.store.transcript_generation()
+        generation = await run_in_thread(
+            WorkloadClass.REALTIME, self.store.transcript_generation
+        )
         if language is None:
             fallback = clamp_language(label_language(text, DEFAULT_LANGUAGE), DEFAULT_LANGUAGE)
             language = dominant_language(text, fallback)
-        active, accepted, text, language = self.store.accept_http_turn(
-            session_id, text, language, submission_id=submission_id, expected_generation=generation,
+        accept_future = asyncio.ensure_future(
+            run_in_thread(
+                WorkloadClass.REALTIME,
+                self.store.accept_http_turn,
+                session_id,
+                text,
+                language,
+                submission_id=submission_id,
+                expected_generation=generation,
+            )
         )
+        try:
+            active, accepted, text, language = await asyncio.shield(accept_future)
+        except asyncio.CancelledError:
+            def _schedule_late_obs(
+                done: asyncio.Future[tuple[str, TurnWriteResult, str, str]],
+            ) -> None:
+                with suppress(BaseException):
+                    if done.cancelled():
+                        return
+                    late_active, late_accepted, late_text, late_lang = done.result()
+                    _schedule_background_observation(
+                        lambda: self.model.add_observation(
+                            late_text,
+                            session_id=late_active,
+                            language=late_lang,
+                            client_turn_id=f"http-turn:{late_active}:{late_accepted.turn_id}",
+                            require_stored_session=True,
+                            expected_generation=generation,
+                            adopt_unkeyed=not late_accepted.inserted,
+                        ),
+                        session_id=late_active,
+                    )
+
+            accept_future.add_done_callback(_schedule_late_obs)
+            raise
         loop = asyncio.get_running_loop()
         accepted_at = loop.time()
         voice_hold_deadline = accepted_at + _HTTP_VOICE_HOLD_DEADLINE_S
@@ -238,29 +346,21 @@ class TextTurnService:
                     delay_s = min(delay_s * 2, 0.1)
 
         # Enqueue the observation with a durable per-turn identity immediately after
-        # durable acceptance (before any await that can be cancelled) and on same-ID
-        # retries so a cancelled first attempt never permanently drops a stored fact
-        # while ON CONFLICT(client_turn_id) guarantees at-most-once storage.
-        def _finish_obs(task: asyncio.Task[object]) -> None:
-            _BACKGROUND_OBSERVATION_TASKS.discard(task)
-            if not task.cancelled():
-                with suppress(BaseException):
-                    task.exception()
-
-        obs_task: asyncio.Task[object] | None = asyncio.create_task(
-            run_in_thread(
-                WorkloadClass.REALTIME,
-                self.model.add_observation,
+        # durable acceptance (before any await that can be cancelled), retrying past
+        # transient SQLite write contention and adopting any pre-upgrade unkeyed row
+        # on retry so facts are neither dropped nor duplicated across upgrades.
+        obs_task = _schedule_background_observation(
+            lambda: self.model.add_observation(
                 text,
                 session_id=active,
                 language=language,
                 client_turn_id=f"http-turn:{active}:{accepted.turn_id}",
                 require_stored_session=True,
                 expected_generation=generation,
-            )
+                adopt_unkeyed=not accepted.inserted,
+            ),
+            session_id=active,
         )
-        _BACKGROUND_OBSERVATION_TASKS.add(obs_task)
-        obs_task.add_done_callback(_finish_obs)
 
         # Bound optional presentation-sequence lookup off the event loop so a slow
         # or persistently busy read never stalls peer routes (/health), never
@@ -501,12 +601,10 @@ class TextTurnService:
                         before_turn_id=turn_id,
                     )
                     # Derive the pending-recording instruction from the exact same
-                    # canonical snapshot as the provider history, so a recording
-                    # retried before dispatch is always reflected while completed
+                    # canonical snapshot as the provider history, whether a recording
+                    # was retried before or after the 8-second cap, while completed
                     # recordings or text-only sessions never invent one.
-                    voice_still_transcribing = bool(
-                        allow_pending_voice and history_has_pending_voice
-                    )
+                    voice_still_transcribing = bool(history_has_pending_voice)
                     if voice_still_transcribing:
                         history.append(
                             {

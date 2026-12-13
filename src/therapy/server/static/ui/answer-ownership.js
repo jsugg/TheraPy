@@ -274,6 +274,12 @@ function acceptsTranscriptEvent(message) {
     && (!message.session_id || !openSessionId || message.session_id === openSessionId);
 }
 
+function isRtcTypedRow(row) {
+  if (!row || row.role !== "user" || row.modality !== "text") return false;
+  const cid = typeof row.client_turn_id === "string" ? row.client_turn_id : "";
+  return !cid || cid.startsWith("webrtc-text:");
+}
+
 function replaceAuthoritativeTranscript(sessionId, rows, generation, persona, intakes, watermark = 0) {
   const sameSession = sessionId === openSessionId;
   const unacknowledgedEchoes = sameSession
@@ -284,6 +290,8 @@ function replaceAuthoritativeTranscript(sessionId, rows, generation, persona, in
     for (const el of chat.querySelectorAll(
       ".msg.user[data-typed-turn]:not([data-awaiting-echo]):not([data-echo-timed-out]):not([data-queued])",
     )) {
+      const cid = el.dataset.clientTurnId || "";
+      if (cid && !cid.startsWith("webrtc-text:")) continue;
       const t = el.textContent || "";
       priorUserTextCounts.set(t, (priorUserTextCounts.get(t) || 0) + 1);
     }
@@ -302,7 +310,7 @@ function replaceAuthoritativeTranscript(sessionId, rows, generation, persona, in
   if (unacknowledgedEchoes.length) {
     const newUserTextCounts = new Map();
     for (const row of rows) {
-      if (row.role === "user" && row.modality === "text") {
+      if (isRtcTypedRow(row)) {
         const t = row.text || "";
         newUserTextCounts.set(t, (newUserTextCounts.get(t) || 0) + 1);
       }
@@ -487,7 +495,29 @@ function showVoiceRecovery(intake) {
 
 function reconcileCanonicalVoiceTurns(turns) {
   for (const turn of turns || []) {
-    const clientTurnId = typeof turn?.client_turn_id === "string"
+    // Match already-rendered durable turns by (session_id, id) FIRST across both
+    // voice and text turns so an echoed typed turn carrying a webrtc-text:*
+    // client_turn_id is settled in place rather than treated as a new recording.
+    if (turn?.id != null && turn.session_id) {
+      const drawn = messageForTurn(turn.session_id, turn.id);
+      if (drawn) {
+        settleDrawnRow(drawn, turn);
+        if (typeof turn.client_turn_id === "string" && turn.client_turn_id) {
+          if (!durableVoiceNotices.has(turn.client_turn_id)) {
+            forgetAudioTurnFirstRender(turn.client_turn_id);
+          }
+          const pending = pendingDurableAudioTurns.get(turn.client_turn_id);
+          if (pending && !pending.manualRetry) {
+            clearTimeout(pending.statusTimer);
+            clearTimeout(pending.deadlineTimer);
+            pendingDurableAudioTurns.delete(turn.client_turn_id);
+          }
+        }
+        continue;
+      }
+    }
+    const isVoiceTurn = turn?.modality === "voice" || Boolean(turn?.has_audio);
+    const clientTurnId = isVoiceTurn && typeof turn?.client_turn_id === "string"
       ? turn.client_turn_id : null;
     if (clientTurnId) {
       if (!durableVoiceNotices.has(clientTurnId)) forgetAudioTurnFirstRender(clientTurnId);
@@ -536,11 +566,6 @@ function reconcileCanonicalVoiceTurns(turns) {
     // An identity-free replay cannot prove it is new; the live/history merge
     // already rendered it, so appending would duplicate every legacy payload.
     if (turn?.id == null || !turn.session_id) continue;
-    const drawn = messageForTurn(turn.session_id, turn.id);
-    if (drawn) {
-      settleDrawnRow(drawn, turn);
-      continue;
-    }
     addMessage(turn.role, turn.text, turn.language, turn);
   }
 }

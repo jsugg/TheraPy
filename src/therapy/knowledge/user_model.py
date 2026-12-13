@@ -731,6 +731,7 @@ class UserModel:
         client_turn_id: str | None = None,
         require_stored_session: bool = False,
         expected_generation: str | None = None,
+        adopt_unkeyed: bool = False,
     ) -> int | None:
         """Append or resolve a session-scoped observation unless blocked."""
         text = text.strip()
@@ -759,6 +760,32 @@ class UserModel:
                         ).fetchone()
                         if session_row is None:
                             return None
+                if (
+                    adopt_unkeyed
+                    and client_turn_id is not None
+                    and session_id is not None
+                ):
+                    keyed = connection.execute(
+                        "SELECT id FROM observation_inbox WHERE client_turn_id = ?",
+                        (client_turn_id,),
+                    ).fetchone()
+                    if keyed is not None:
+                        return cast(int, keyed["id"])
+                    unkeyed = connection.execute(
+                        """
+                        SELECT id FROM observation_inbox
+                        WHERE session_id = ? AND text = ? AND client_turn_id IS NULL
+                        ORDER BY id ASC LIMIT 1
+                        """,
+                        (session_id, text),
+                    ).fetchone()
+                    if unkeyed is not None:
+                        existing_id = cast(int, unkeyed["id"])
+                        connection.execute(
+                            "UPDATE observation_inbox SET client_turn_id = ? WHERE id = ?",
+                            (client_turn_id, existing_id),
+                        )
+                        return existing_id
                 cursor = connection.execute(
                     """
                     INSERT INTO observation_inbox

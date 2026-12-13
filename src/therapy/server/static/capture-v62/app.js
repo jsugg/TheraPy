@@ -1316,6 +1316,8 @@ function renderHistoryOnce(
       for (const el of chat.querySelectorAll(
         ".msg.user[data-typed-turn]:not([data-awaiting-echo]):not([data-echo-timed-out]):not([data-queued])",
       )) {
+        const cid = el.dataset.clientTurnId || "";
+        if (cid && !cid.startsWith("webrtc-text:")) continue;
         const t = el.textContent || "";
         priorUserTextCounts.set(t, (priorUserTextCounts.get(t) || 0) + 1);
       }
@@ -1327,7 +1329,7 @@ function renderHistoryOnce(
       }
       const newUserTextCounts = new Map();
       for (const turn of turns) {
-        if (turn.role === "user" && turn.modality === "text") {
+        if (isRtcTypedRow(turn)) {
           const t = turn.text || "";
           newUserTextCounts.set(t, (newUserTextCounts.get(t) || 0) + 1);
         }
@@ -1366,7 +1368,7 @@ function renderHistoryOnce(
           [...chat.querySelectorAll(".msg[data-turn-id]")].map((el) => el.dataset.turnId),
         );
         const candidates = turns.filter(
-          (turn) => turn.role === "user" && turn.modality === "text"
+          (turn) => isRtcTypedRow(turn)
             && turn.id != null && !knownIds.has(String(turn.id)),
         );
         for (const el of unresolved) {
