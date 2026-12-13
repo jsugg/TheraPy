@@ -6710,6 +6710,13 @@ async function connect(
       if (msg.type === "turn" && msg.pc_id === peerConnectionId) {
         Turn.report(msg.state, msg.reason);
       }
+      if (msg.type === "turn_waiting") {
+        if (msg.reason === "voice_transcribing") {
+          setStatus(I18n.t("waitingForVoice"));
+        } else {
+          setStatus("");
+        }
+      }
       if (msg.type === "session" && !renderSessionFrame(msg)) return;
       if (msg.type === "presence" && window.Companion) {
         Companion.setServerPresence(msg.state);

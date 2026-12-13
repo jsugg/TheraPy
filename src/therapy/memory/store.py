@@ -500,6 +500,14 @@ _SESSION_TURNS_PROJECTION = """
     FROM turns
     WHERE session_id = ?
 """
+_SESSION_TURNS_CAUSAL_PROJECTION = """
+    SELECT id, session_id, ts, role, modality, language, text,
+           audio_path, peaks, client_turn_id,
+           presentation_seq, answers_turn_id, covered_by_reply
+    FROM turns
+    WHERE session_id = ?
+    ORDER BY id ASC
+"""
 _SESSION_TURNS_BY_INSERTION = _SESSION_TURNS_PROJECTION + "ORDER BY id ASC"
 _SESSION_PRESENTATION_WITH_RETRY = """
     SELECT turns.id, turns.session_id, turns.ts, turns.role, turns.modality,
@@ -4595,6 +4603,38 @@ class MemoryStore:
             ).fetchone()
         return cast(int | None, row["presentation_seq"]) if row is not None else None
 
+    def turn_id_for_client_turn(
+        self, session_id: str, client_turn_id: str
+    ) -> int | None:
+        """Return the durable user turn id for `(session_id, client_turn_id)`, if stored."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT id FROM turns
+                WHERE session_id = ? AND client_turn_id = ? AND role = 'user'
+                LIMIT 1
+                """,
+                (session_id, client_turn_id),
+            ).fetchone()
+        return int(row["id"]) if row is not None else None
+
+    def has_earlier_pending_voice_intakes(
+        self, session_id: str, before_presentation_seq: int
+    ) -> bool:
+        """Whether an earlier voice intake is still queued or transcribing."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM voice_intake
+                WHERE session_id = ?
+                  AND presentation_seq < ?
+                  AND state IN ('pending_transcription', 'transcribing')
+                LIMIT 1
+                """,
+                (session_id, before_presentation_seq),
+            ).fetchone()
+        return row is not None
+
     def turn_audio_duration_ms(self, session_id: str, turn_id: int) -> int | None:
         """Duration of the committed archive for a live or late publication."""
         had_connection = getattr(self._thread_local, "conn", None) is not None
@@ -5335,13 +5375,17 @@ class MemoryStore:
         """
         return self._session_turn_rows(_SESSION_TURNS_BY_INSERTION, session_id)
 
+    def session_turns_with_causal_fields(self, session_id: str) -> list[RowDict]:
+        """Return durable turns with presentation_seq and reply linkage for context assembly."""
+        return self._session_turn_rows(_SESSION_TURNS_CAUSAL_PROJECTION, session_id)
+
     def session_turns_with_emotion_anchors(
         self, session_id: str, anchors: tuple[EmotionAnchor, ...],
     ) -> tuple[list[RowDict], frozenset[int]]:
         """Read the normal context and confirm its note anchors in one snapshot."""
         with self._connect() as connection, connection:
             connection.execute("BEGIN")
-            rows = connection.execute(_SESSION_TURNS_BY_INSERTION, (session_id,)).fetchall()
+            rows = connection.execute(_SESSION_TURNS_CAUSAL_PROJECTION, (session_id,)).fetchall()
             generation = owner_generation(connection)
         by_id = {row["id"]: row for row in rows}
         confirmed: set[int] = set()

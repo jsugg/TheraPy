@@ -7566,6 +7566,13 @@ async function connect(
       if (msg.type === "turn" && msg.pc_id === peerConnectionId) {
         Turn.report(msg.state, msg.reason);
       }
+      if (msg.type === "turn_waiting") {
+        if (msg.reason === "voice_transcribing") {
+          setStatus(I18n.t("waitingForVoice"));
+        } else {
+          setStatus("");
+        }
+      }
       if (msg.type === "session" && !renderSessionFrame(msg)) return;
       if (msg.type === "session" && Reconnect.recovering && !channelAwaitsItsName(dataChannel)) Reconnect.stop();
       if (msg.type === "presence") noteLivePresence(msg.state);
@@ -7891,9 +7898,39 @@ async function connect(
   }
 }
 
+const VOICE_UPLOAD_BARRIER_MS = 2000;
+const inFlightVoiceUploads = new Set();
+
 function sendText(value = $("text").value, waiting = null) {
   const text = typeof value === "string" ? value.trim() : "";
   if (!text || !isActiveChannel()) return;
+  if (!waiting && inFlightVoiceUploads.size > 0) {
+    const queued = drawQueuedMessage(text);
+    const targetSessionId = openSessionId;
+    const targetToken = conversationOwnershipToken;
+    $("text").value = "";
+    const pendingUploads = [...inFlightVoiceUploads];
+    Promise.race([
+      Promise.allSettled(pendingUploads),
+      new Promise((resolve) => setTimeout(resolve, VOICE_UPLOAD_BARRIER_MS)),
+    ]).then(() => {
+      const sameConversation =
+        openSessionId === targetSessionId &&
+        conversationOwnershipToken === targetToken;
+      if (sameConversation && isActiveChannel()) {
+        sendText(text, queued);
+        return;
+      }
+      queuedMessages.push({
+        text,
+        sessionId: targetSessionId,
+        ownershipToken: targetToken,
+        rehomedFrom: targetSessionId === null ? pendingReplacementSessionId : null,
+        bubble: queued,
+      });
+    });
+    return true;
+  }
   // Typed input must not silently mute the reply. Pin the server to the
   // speaker control's current state before the ordered user_text message.
   sendSpeakerOverride();
@@ -11068,10 +11105,13 @@ function uploadVoiceTurn({id, session, pcm, persona, accountId = null, signal, o
   if (persona) query.set("persona", persona);
   const search = query.toString();
   const suffix = search ? `?${search}` : "";
-  return fetch(`/api/sessions/${encodeURIComponent(session)}/voice-turns/${encodeURIComponent(id)}${suffix}`, {
+  const request = fetch(`/api/sessions/${encodeURIComponent(session)}/voice-turns/${encodeURIComponent(id)}${suffix}`, {
     method: "POST", body: pcm, signal,
     headers: {"Content-Type": "application/octet-stream", "X-Therapy-Account": accountId ?? "local"},
   });
+  const tracked = request.finally(() => inFlightVoiceUploads.delete(tracked));
+  inFlightVoiceUploads.add(tracked);
+  return request;
 }
 
 // Whether a hands-free pause ends the thought, from the server's Smart Turn. The runtime bounds

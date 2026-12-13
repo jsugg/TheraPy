@@ -114,6 +114,7 @@
         "Still finishing your last recording. Press again in a moment.",
       voiceMessageHeard: "Voice message — I have it, thinking about it.",
       voiceMessageTranscribing: "Voice message — received, transcribing.",
+      waitingForVoice: "Waiting for your voice message...",
       voiceMessageStillProcessing:
         "Voice message — safely received and still processing.",
       voiceMessageUnheard: "Voice message — I could not make out any words.",
@@ -478,6 +479,7 @@
         "Aún se está terminando tu última grabación. Pulsa de nuevo en un momento.",
       voiceMessageHeard: "Mensaje de voz — ya lo tengo, lo estoy pensando.",
       voiceMessageTranscribing: "Mensaje de voz — recibido, transcribiendo.",
+      waitingForVoice: "Esperando tu mensaje de voz...",
       voiceMessageStillProcessing:
         "Mensaje de voz — recibido de forma segura y aún procesándose.",
       voiceMessageUnheard: "Mensaje de voz — no pude distinguir ninguna palabra.",
@@ -810,6 +812,7 @@
         "Ainda estamos finalizando sua última gravação. Pressione novamente em instantes.",
       voiceMessageHeard: "Mensagem de voz — já tenho, estou pensando.",
       voiceMessageTranscribing: "Mensagem de voz — recebida, transcrevendo.",
+      waitingForVoice: "Aguardando sua mensagem de voz...",
       voiceMessageStillProcessing:
         "Mensagem de voz — recebida com segurança e ainda processando.",
       voiceMessageUnheard: "Mensagem de voz — não consegui distinguir nenhuma palavra.",

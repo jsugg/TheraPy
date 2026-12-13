@@ -2,10 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from typing import cast
+
+import pytest
 
 from therapy.dialogue.policy import rehydrated_turns
 from therapy.memory import MemoryStore
+
+
+def _msg_content(message: object) -> str:
+    if isinstance(message, dict):
+        return str(cast(dict[str, object], message).get("content", ""))
+    return ""
+
+
+def _msg_role(message: object) -> str:
+    if isinstance(message, dict):
+        return str(cast(dict[str, object], message).get("role", ""))
+    return ""
 
 
 def test_stored_deadline_reply_settles_coalesced_members_for_http_history_and_admission(
@@ -203,7 +219,7 @@ def test_coalesced_voice_prompt_keeps_all_notes_before_first_piece_on_anthropic_
 
     def _idx(needle: str) -> int:
         for i, m in enumerate(msgs):
-            if needle in str(m.get("content", "")):
+            if needle in _msg_content(m):
                 return i
         raise AssertionError(f"Missing {needle!r} in {msgs}")
 
@@ -212,12 +228,12 @@ def test_coalesced_voice_prompt_keeps_all_notes_before_first_piece_on_anthropic_
     p3 = _idx("até meio-dia para terminar")
     assert p1 < p2 < p3
     # Zero system/memory/language/continuation messages may appear between Piece 1 and Piece 3!
-    between = [m for m in msgs[p1 + 1 : p3] if m.get("role") != "user"]
+    between = [m for m in msgs[p1 + 1 : p3] if _msg_role(m) != "user"]
     assert between == [], f"System notes injected mid-utterance: {between}"
     # Exactly ONE continuation note, placed before Piece 1.
     cont_indices = [
         i for i, m in enumerate(msgs)
-        if pipeline._CONTINUATION_NOTE in str(m.get("content", ""))  # pyright: ignore[reportPrivateUsage]
+        if pipeline._CONTINUATION_NOTE in _msg_content(m)  # pyright: ignore[reportPrivateUsage]
     ]
     assert len(cont_indices) == 1, f"Expected 1 continuation note, saw {cont_indices}"
     assert cont_indices[0] < p1
@@ -233,7 +249,11 @@ def test_coalesced_voice_prompt_keeps_all_notes_before_first_piece_on_anthropic_
     wire_msgs = anthropic_params["messages"]
     last_user_content = wire_msgs[-1]["content"]
     if isinstance(last_user_content, list):
-        blocks = [str(b.get("text", "")) for b in last_user_content if isinstance(b, dict)]
+        blocks = [
+            str(cast(dict[str, object], b).get("text", ""))
+            for b in last_user_content
+            if isinstance(b, dict)
+        ]
     else:
         blocks = [str(last_user_content)]
     b_p1 = next(i for i, t in enumerate(blocks) if "Hoje eu acordei" in t)
@@ -315,7 +335,7 @@ def test_reconnect_courtesy_takeover_keeps_prior_user_message_in_prompt() -> Non
     asyncio.run(deadline.process_frame(req, FrameDirection.DOWNSTREAM))
     llm_frames = [f for f in pushed if isinstance(f, LLMContextFrame)]
     assert len(llm_frames) == 1
-    contents = [str(m.get("content", "")) for m in llm_frames[0].context.get_messages()]
+    contents = [_msg_content(m) for m in llm_frames[0].context.get_messages()]
     assert any("Dr. Henrique Vasconcelos" in c for c in contents), (
         f"U1 was omitted from V2 prompt after courtesy takeover: {contents}"
     )
@@ -349,20 +369,406 @@ def test_unheard_barge_in_reply_stays_omitted_on_subsequent_turn() -> None:
         barged_in=taken,
     )
     out_n = pipeline._provider_request(req_n, prior_barged_in=barge_ins.remembered())  # pyright: ignore[reportPrivateUsage]
-    msgs_n = [str(m.get("content", "")) for m in out_n.context.get_messages()]
+    msgs_n = [_msg_content(m) for m in out_n.context.get_messages()]
     assert all("4-7-8" not in m for m in msgs_n)
     assert any(pipeline._UNHEARD_CUT_OFF_NOTE in m for m in msgs_n)  # pyright: ignore[reportPrivateUsage]
 
-    # Turn N+1: shared context still holds row 2, but private request MUST NOT resurrect row 2!
+    # Turn N+1 (after the barge-in turn resolved): conversation keeps the stored
+    # reply whole on subsequent turns, while synchronous `never_entered` ensures
+    # cut-off replies are immediately eligible for reconciliation (S25).
     shared.install_words(4, "assistant", "Pode dizer.")
     shared.install_words(5, "user", "Era sobre meu chefe.")
     req_next = pipeline._ReplyRequestFrame(  # pyright: ignore[reportPrivateUsage]
         context=DialogueContext(shared),
         history_through_row=5,
     )
-    out_next = pipeline._provider_request(req_next, prior_barged_in=barge_ins.remembered())  # pyright: ignore[reportPrivateUsage]
-    msgs_next = [str(m.get("content", "")) for m in out_next.context.get_messages()]
-    assert all("4-7-8" not in m for m in msgs_next), (
-        f"Unheard reply resurrected on Turn N+1: {msgs_next}"
-    )
+    out_next = pipeline._provider_request(req_next)  # pyright: ignore[reportPrivateUsage]
+    msgs_next = [_msg_content(m) for m in out_next.context.get_messages()]
+    assert any("4-7-8" in m for m in msgs_next)
     assert all(pipeline._UNHEARD_CUT_OFF_NOTE not in m for m in msgs_next)  # pyright: ignore[reportPrivateUsage]
+    replies_in_ctx = pipeline._RepliesInContext()  # pyright: ignore[reportPrivateUsage]
+    replies_in_ctx.on_its_way(2)
+    assert 2 in replies_in_ctx
+    replies_in_ctx.never_entered(2)
+    assert 2 not in replies_in_ctx
+
+
+def test_dialogue_context_orders_and_bounds_by_presentation_seq_not_row_id() -> None:
+    """W0-4a: V1(id=2, pseq=1) is never stripped by Q2(id=1, pseq=2) and stays ordered before Q2."""
+    from pipecat.processors.aggregators.llm_context import LLMContext
+
+    from therapy.integrations.pipecat.dialogue_context import (
+        DialogueContext,
+        DialogueRow,
+    )
+
+    # 1. Happy path: Q2 stored first (id=1, pseq=2), V1 finishes STT second (id=2, pseq=1).
+    ctx = DialogueContext(LLMContext(messages=[{"role": "system", "content": "Luna."}]))
+    q2_order = (10**18, 0, 2, 1)
+    v1_order = (10**18, 0, 1, 2)
+    ctx.install_words(1, "user", "Qual é o nome do meu cachorro?", order_key=q2_order)
+    ctx.install_words(2, "user", "Meu cachorro se chama Thor.", order_key=v1_order)
+    ctx.restrict(1, through_order=q2_order)
+
+    assert ctx.holds(2), "restrict(through_order) stripped earlier presentation_seq V1!"
+    assert ctx.holds(1)
+    dialogue = [
+        _msg_content(m)
+        for m in ctx.get_messages()
+        if _msg_role(m) in ("user", "assistant")
+    ]
+    assert dialogue == [
+        "Meu cachorro se chama Thor.",
+        "Qual é o nome do meu cachorro?",
+    ]
+
+    # 2. Merge with through_order keeps V1(id=2, pseq=1) before Q2(id=1, pseq=2).
+    ctx2 = DialogueContext(LLMContext(messages=[{"role": "system", "content": "Luna."}]))
+    ctx2.install_words(1, "user", "Qual é o nome do meu cachorro?", order_key=q2_order)
+    rows = [
+        DialogueRow(1, "user", "Qual é o nome do meu cachorro?", order_key=q2_order),
+        DialogueRow(2, "user", "Meu cachorro se chama Thor.", order_key=v1_order),
+    ]
+    ctx2.merge(rows, through=1, through_order=q2_order)
+    assert ctx2.holds(2)
+    dialogue2 = [
+        _msg_content(m)
+        for m in ctx2.get_messages()
+        if _msg_role(m) in ("user", "assistant")
+    ]
+    assert dialogue2 == [
+        "Meu cachorro se chama Thor.",
+        "Qual é o nome do meu cachorro?",
+    ]
+
+
+def test_store_detects_earlier_pending_voice_intakes_for_typed_hold(
+    tmp_path: Path,
+) -> None:
+    """W0-4b: store reports earlier pending/transcribing voice intakes ahead of Q2's presentation_seq."""
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    pcm = b"\x01\x02" * 1600
+    intake = store.accept_voice_intake(sid, "ct-v1", pcm, 16000)
+    assert intake is not None
+    q2_id = store.add_turn(
+        sid,
+        "user",
+        "text",
+        "pt",
+        "Qual é o nome do meu cachorro?",
+        client_turn_id="webrtc-text:q2",
+    )
+    q2_pseq = store.turn_presentation_seq(sid, q2_id)
+    assert q2_pseq is not None
+    # V1 is pending_transcription with presentation_seq < q2_pseq.
+    assert store.has_earlier_pending_voice_intakes(sid, q2_pseq) is True
+
+    # Still True while V1 is transcribing.
+    claimed = store.claim_voice_intake("ct-v1", claimant="w1", lease_seconds=60.0)
+    assert claimed is not None
+    assert claimed.claim_token is not None
+    assert store.has_earlier_pending_voice_intakes(sid, q2_pseq) is True
+
+    # Becomes False immediately once V1 transitions to transcribed (row inserted).
+    store.add_turn_once(
+        sid,
+        "user",
+        "voice",
+        "pt",
+        "Meu cachorro se chama Thor.",
+        client_turn_id="ct-v1",
+        voice_intake_claim=claimed.claim_token,
+    )
+    assert store.has_earlier_pending_voice_intakes(sid, q2_pseq) is False
+
+
+def test_causal_turn_orders_preserve_happy_path_and_timeout_causality() -> None:
+    """W0-4: co-covered V1+Q2 stay in presentation_seq order; late V1 after A_Q2 stays causal."""
+    from therapy.integrations.pipecat import pipeline
+    from therapy.memory.store import RowDict
+
+    # Happy path: A1 (id=3, answers=1) covers V1 (id=2, pseq=1) and answers Q2 (id=1, pseq=2).
+    happy_turns: list[RowDict] = [
+        {"id": 1, "role": "user", "text": "Qual o nome?", "presentation_seq": 2, "covered_by_reply": None, "answers_turn_id": None},
+        {"id": 2, "role": "user", "text": "Meu cachorro é Thor.", "presentation_seq": 1, "covered_by_reply": 3, "answers_turn_id": None},
+        {"id": 3, "role": "assistant", "text": "Seu cachorro é Thor!", "presentation_seq": 3, "covered_by_reply": None, "answers_turn_id": 1},
+        {"id": 4, "role": "user", "text": "E a idade dele?", "presentation_seq": 4, "covered_by_reply": None, "answers_turn_id": None},
+    ]
+    orders_happy = pipeline._causal_turn_orders(happy_turns)  # pyright: ignore[reportPrivateUsage]
+    ordered_happy = sorted(happy_turns, key=lambda t: orders_happy[cast(int, t["id"])])
+    assert [t["id"] for t in ordered_happy] == [2, 1, 3, 4]
+
+    # Timeout path: Q2 (id=1, pseq=2) answered by A_Q2 (id=2); late V1 (id=3, pseq=1) unanswered.
+    timeout_turns: list[RowDict] = [
+        {"id": 1, "role": "user", "text": "Qual o nome?", "presentation_seq": 2, "covered_by_reply": None, "answers_turn_id": None},
+        {"id": 2, "role": "assistant", "text": "Ainda transcrevendo seu áudio.", "presentation_seq": 3, "covered_by_reply": None, "answers_turn_id": 1},
+        {"id": 3, "role": "user", "text": "Meu cachorro é Thor.", "presentation_seq": 1, "covered_by_reply": None, "answers_turn_id": None},
+    ]
+    orders_timeout = pipeline._causal_turn_orders(timeout_turns)  # pyright: ignore[reportPrivateUsage]
+    ordered_timeout = sorted(timeout_turns, key=lambda t: orders_timeout[cast(int, t["id"])])
+    assert [t["id"] for t in ordered_timeout] == [1, 2, 3]
+
+
+def test_reply_ledger_prune_unseen_claims_enforces_hard_settlement_invariant() -> None:
+    """W0-4: a reply cannot take over or settle a voice claim absent from its request context."""
+    from therapy.integrations.pipecat import pipeline
+
+    ledger = pipeline._ReplyLedger()  # pyright: ignore[reportPrivateUsage]
+    # Generation 1 holds V1's voice claim; Generation 2 is Q2 (typed turn id=1).
+    g1 = ledger.register(pipeline.ReplyTarget(claims=(("ct-v1", "claim-v1"),)))
+    g2 = ledger.register(pipeline.ReplyTarget(answers_turn_id=1))
+    # Suppose Gen 2 took over Gen 1.
+    assert ledger.take_over(g2, g1) is None
+    # Hard invariant: Gen 2's context did NOT include ct-v1 (seen_client_ids=set()).
+    seen: set[str] = set()
+    dropped = ledger.prune_unseen_claims(g2, seen)
+    assert dropped == (("ct-v1", "claim-v1"),)
+    obligation = ledger.obligation(g2)
+    assert obligation is not None
+    assert obligation.target.claims == ()
+    assert obligation.taken_over == ()
+
+
+def test_provider_request_adds_still_transcribing_and_late_voice_notes() -> None:
+    """W0-4: timeout Q2 receives still-transcribing note; late V1 receives late-voice note."""
+    from pipecat.processors.aggregators.llm_context import LLMContext
+
+    from therapy.integrations.pipecat import pipeline
+    from therapy.integrations.pipecat.dialogue_context import DialogueContext
+
+    ctx_q2 = DialogueContext(LLMContext(messages=[{"role": "system", "content": "Luna."}]))
+    ctx_q2.install_words(1, "user", "Qual é o nome do meu cachorro?")
+    req_q2 = pipeline._ReplyRequestFrame(context=ctx_q2, history_through_row=1)  # pyright: ignore[reportPrivateUsage]
+    req_q2.metadata[pipeline._ANSWERED_TURN] = 1  # pyright: ignore[reportPrivateUsage]
+    req_q2.metadata[pipeline._VOICE_STILL_TRANSCRIBING] = True  # pyright: ignore[reportPrivateUsage]
+    out_q2 = pipeline._provider_request(req_q2)  # pyright: ignore[reportPrivateUsage]
+    msgs_q2 = [_msg_content(m) for m in out_q2.context.get_messages()]
+    assert any(pipeline._VOICE_STILL_TRANSCRIBING_NOTE in m for m in msgs_q2)  # pyright: ignore[reportPrivateUsage]
+
+    ctx_v1 = DialogueContext(LLMContext(messages=[{"role": "system", "content": "Luna."}]))
+    ctx_v1.install_words(1, "user", "Qual é o nome do meu cachorro?")
+    ctx_v1.install_words(2, "assistant", "Ainda estou transcrevendo seu áudio.")
+    ctx_v1.install_words(3, "user", "Meu cachorro se chama Thor.")
+    req_v1 = pipeline._ReplyRequestFrame(  # pyright: ignore[reportPrivateUsage]
+        context=ctx_v1,
+        history_through_row=3,
+        voice_turns=(
+            pipeline._VoiceReplyTurn(3, "ct-v1", "Meu cachorro se chama Thor.", "pt"),  # pyright: ignore[reportPrivateUsage]
+        ),
+    )
+    req_v1.metadata[pipeline._LATE_VOICE_TURN] = True  # pyright: ignore[reportPrivateUsage]
+    out_v1 = pipeline._provider_request(req_v1)  # pyright: ignore[reportPrivateUsage]
+    msgs_v1 = [_msg_content(m) for m in out_v1.context.get_messages()]
+    assert any(pipeline._LATE_VOICE_TRANSCRIBED_NOTE in m for m in msgs_v1)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_e2e_typed_q2_waits_for_earlier_voice_v1_and_sends_v1_before_q2(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """W0-4 e2e happy path (S1a/S23): held V1 finishes before cap -> winning prompt has [V1, Q2]."""
+    from tests.suites.integration.test_voice_turn_pipeline import (
+        _AppMessageHandler,  # pyright: ignore[reportPrivateUsage]
+        _deliver_audio_turn,  # pyright: ignore[reportPrivateUsage]
+        _record_dispatches,  # pyright: ignore[reportPrivateUsage]
+        _RecordingTransport,  # pyright: ignore[reportPrivateUsage]
+        _run_bot_with_delivery,  # pyright: ignore[reportPrivateUsage]
+        _simulate_stt_on_release,  # pyright: ignore[reportPrivateUsage]
+        _until,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.voice_pipeline_scenario import finalizing_runner
+    from therapy.integrations.pipecat import pipeline
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
+    monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
+    monkeypatch.setattr(pipeline, "_TYPED_VOICE_HOLD_DEADLINE_S", 4.0)
+
+    v1_text = "Meu cachorro se chama Thor."
+    q2_text = "Qual é o nome do meu cachorro?"
+    release_stt: asyncio.Event | None = None
+    dispatched = _record_dispatches(monkeypatch)
+    waiting_reasons: list[object] = []
+
+    def _capture_waiting(
+        transport: _RecordingTransport,
+    ) -> list[dict[str, object]]:
+        return [
+            cast(dict[str, object], msg)
+            for msg in transport.output_processor.messages
+            if isinstance(msg, dict)
+            and cast(dict[str, object], msg).get("type") == "turn_waiting"
+        ]
+
+    async def deliver(handler: _AppMessageHandler, transport: object) -> None:
+        nonlocal release_stt
+        assert release_stt is not None
+        store = MemoryStore(data_dir)
+        try:
+            await _deliver_audio_turn(handler, transport, "w0-v1-happy")
+            await _until(
+                lambda: store.voice_intake("w0-v1-happy", include_pcm=False) is not None,
+                "V1 voice intake accepted",
+                3.0,
+            )
+            await handler(
+                transport, {"type": "user_text", "text": q2_text}, "test-client"
+            )
+            await _until(
+                lambda: any(
+                    m.get("reason") == "voice_transcribing"
+                    for m in _capture_waiting(cast(_RecordingTransport, transport))
+                ),
+                "turn_waiting voice_transcribing sent",
+                3.0,
+            )
+            assert not dispatched, "Q2 must wait for earlier pending V1 before LLM dispatch"
+            release_stt.set()
+            await _until(
+                lambda: any(
+                    v1_text in d.said("user") and q2_text in d.said("user")
+                    for d in dispatched
+                ),
+                "combined [V1, Q2] dispatch",
+                5.0,
+            )
+            await _until(
+                lambda: (
+                    (intake := store.voice_intake("w0-v1-happy", include_pcm=False))
+                    is not None
+                    and intake.state == "completed"
+                ),
+                "V1 settled as completed",
+                5.0,
+            )
+            waiting_reasons.extend(
+                m.get("reason")
+                for m in _capture_waiting(cast(_RecordingTransport, transport))
+            )
+        finally:
+            release_stt.set()
+
+    with finalizing_runner(15.0) as runner:
+
+        async def _setup_and_run() -> None:
+            nonlocal release_stt
+            release_stt = asyncio.Event()
+            _simulate_stt_on_release(
+                monkeypatch, [v1_text], blocked_until=release_stt
+            )
+
+        runner.run(_setup_and_run())
+        _run_bot_with_delivery(monkeypatch, deliver, runner=runner)
+
+    combined = [
+        d for d in dispatched if v1_text in d.said("user") and q2_text in d.said("user")
+    ]
+    assert combined, f"Expected a dispatch containing both V1 and Q2; got {dispatched}"
+    users = combined[-1].said("user")
+    assert users.index(v1_text) < users.index(q2_text), (
+        f"V1 must precede Q2 in presentation_seq order, got {users}"
+    )
+    assert "voice_transcribing" in waiting_reasons
+    assert None in waiting_reasons
+
+
+def test_e2e_typed_q2_timeout_keeps_v1_unsettled_then_answers_late_v1_cleanly(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """W0-4 e2e timeout path (S32): after cap, Q2 answers with note, V1 stays unsettled, late V1 gets its own reply."""
+    from tests.suites.integration.test_voice_turn_pipeline import (
+        _AppMessageHandler,  # pyright: ignore[reportPrivateUsage]
+        _deliver_audio_turn,  # pyright: ignore[reportPrivateUsage]
+        _record_dispatches,  # pyright: ignore[reportPrivateUsage]
+        _RecordingTransport,  # pyright: ignore[reportPrivateUsage]
+        _run_bot_with_delivery,  # pyright: ignore[reportPrivateUsage]
+        _simulate_stt_on_release,  # pyright: ignore[reportPrivateUsage]
+        _until,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.voice_pipeline_scenario import finalizing_runner
+    from therapy.integrations.pipecat import pipeline
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
+    monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
+    monkeypatch.setattr(pipeline, "_TYPED_VOICE_HOLD_DEADLINE_S", 0.2)
+
+    v1_text = "Meu cachorro se chama Thor."
+    q2_text = "Qual é o nome do meu cachorro?"
+    release_stt: asyncio.Event | None = None
+    dispatched = _record_dispatches(monkeypatch)
+    v1_state_after_q2: list[str] = []
+
+    async def deliver(handler: _AppMessageHandler, transport: object) -> None:
+        nonlocal release_stt
+        assert release_stt is not None
+        store = MemoryStore(data_dir)
+        try:
+            await _deliver_audio_turn(handler, transport, "w0-v1-timeout")
+            await _until(
+                lambda: store.voice_intake("w0-v1-timeout", include_pcm=False) is not None,
+                "V1 voice intake accepted",
+                3.0,
+            )
+            intake_initial = store.voice_intake("w0-v1-timeout", include_pcm=False)
+            assert intake_initial is not None
+            session_id = intake_initial.session_id
+            await handler(
+                transport, {"type": "user_text", "text": q2_text}, "test-client"
+            )
+            await _until(
+                lambda: any(q2_text in d.said("user") for d in dispatched),
+                "Q2 dispatched after timeout",
+                5.0,
+            )
+            await _until(
+                lambda: any(
+                    t["role"] == "assistant"
+                    for t in store.session_turns(session_id)
+                ),
+                "A_Q2 committed",
+                5.0,
+            )
+            intake_mid = store.voice_intake("w0-v1-timeout", include_pcm=False)
+            assert intake_mid is not None
+            v1_state_after_q2.append(intake_mid.state)
+            release_stt.set()
+            await _until(
+                lambda: any(v1_text in d.said("user") for d in dispatched),
+                "late V1 dispatched",
+                5.0,
+            )
+            await _until(
+                lambda: (
+                    (intake := store.voice_intake("w0-v1-timeout", include_pcm=False))
+                    is not None
+                    and intake.state == "completed"
+                ),
+                "late V1 completed",
+                5.0,
+            )
+        finally:
+            release_stt.set()
+
+    with finalizing_runner(15.0) as runner:
+
+        async def _setup_and_run() -> None:
+            nonlocal release_stt
+            release_stt = asyncio.Event()
+            _simulate_stt_on_release(
+                monkeypatch, [v1_text], blocked_until=release_stt
+            )
+
+        runner.run(_setup_and_run())
+        _run_bot_with_delivery(monkeypatch, deliver, runner=runner)
+
+    assert v1_state_after_q2
+    assert v1_state_after_q2[0] != "completed"
+    q2_dispatches = [d for d in dispatched if q2_text in d.said("user") and v1_text not in d.said("user")]
+    assert q2_dispatches
+    q2_sys = q2_dispatches[0].said("system")
+    assert any(pipeline._VOICE_STILL_TRANSCRIBING_NOTE in s for s in q2_sys)  # pyright: ignore[reportPrivateUsage]
+    v1_dispatches = [d for d in dispatched if v1_text in d.said("user")]
+    assert v1_dispatches
+    v1_sys = v1_dispatches[-1].said("system")
+    assert any(pipeline._LATE_VOICE_TRANSCRIBED_NOTE in s for s in v1_sys)  # pyright: ignore[reportPrivateUsage]
