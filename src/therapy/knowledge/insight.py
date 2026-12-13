@@ -241,7 +241,7 @@ _CLAUSE_SPLIT_RE = re.compile(
     r"[.!?;,]+|\b(?:and|but|while|whereas|y|pero|mientras|e|mas|enquanto)\b",
     re.IGNORECASE,
 )
-_SENTENCE_SPLIT_RE = re.compile(r"[.!?]+")
+_SENTENCE_SPLIT_RE = re.compile(r"[.!?;]+")
 
 # Canonical multilingual concept families (EN / ES / PT) for paraphrase & cross-lingual grounding.
 _CONCEPT_FAMILIES: tuple[tuple[str, frozenset[str]], ...] = (
@@ -331,24 +331,109 @@ def _stemmed_terms(text: str) -> set[str]:
     return result
 
 
-_ALLOWED_LEAD_WORDS: frozenset[str] = frozenset(
+_TEMPORAL_PROPER_NOUNS: frozenset[str] = frozenset(
     {
-        "you", "your", "youre", "youve", "i", "ive", "it", "its", "sounds",
-        "seems", "feels", "often", "usually", "sometimes", "always", "never",
-        "rarely", "frequently", "lately", "recently", "when", "if", "that",
-        "this", "there", "here", "do", "does", "did", "are", "have", "has",
-        "would", "could", "might", "may", "can", "will", "so", "also", "still",
-        # Spanish
-        "tu", "te", "ti", "usted", "parece", "he", "noto", "a", "menudo",
-        "sueles", "siempre", "nunca", "frecuentemente", "ultimamente", "cuando",
-        "que", "es", "estabas", "estas", "en", "con", "por", "para",
-        # Portuguese
-        "voce", "tenho", "notei", "costuma", "sempre", "frequentemente", "muitas", "vezes", "quando", "em", "com", "o", "os", "as", "um", "uma",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "mondays", "tuesdays", "wednesdays", "thursdays", "fridays", "saturdays", "sundays",
+        "january", "february", "march", "april", "may", "june",
+        "july", "august", "september", "october", "november", "december",
+        "lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo",
+        "enero", "febrero", "marzo", "abril", "mayo", "junio",
+        "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
+        "segunda", "terca", "quarta", "quinta", "sexta",
+        "janeiro", "fevereiro", "marco", "maio", "junho",
+        "julho", "setembro", "outubro", "novembro", "dezembro",
     }
 )
 
+_SECOND_PERSON_MARKERS: frozenset[str] = frozenset(
+    {
+        "you", "your", "youre", "youve", "yourself",
+        "tu", "te", "ti", "tus", "usted", "ustedes", "sueles", "tiendes",
+        "voce", "voces", "seu", "sua", "seus", "suas", "costuma", "costumas",
+    }
+)
 
-def _clause_contradicts_claim(statement: str, normalized_clause: str) -> bool:
+_COMMON_OPENERS: frozenset[str] = frozenset(
+    {
+        "you", "your", "youre", "youve", "i", "ive", "im", "id", "it", "its",
+        "sounds", "seems", "feels", "looks", "often", "usually", "sometimes",
+        "always", "never", "rarely", "frequently", "lately", "recently", "when",
+        "whenever", "if", "that", "this", "there", "here", "do", "does", "did",
+        "are", "have", "has", "would", "could", "might", "may", "can", "will",
+        "so", "also", "still", "almost", "every", "most", "many", "some", "each",
+        "all", "on", "at", "in", "by", "for", "during", "after", "before",
+        "since", "until", "while", "although", "though", "even", "overall",
+        "somehow", "perhaps", "maybe", "generally", "typically",
+        # Spanish
+        "tu", "te", "ti", "usted", "parece", "he", "noto", "a", "menudo",
+        "sueles", "siempre", "nunca", "frecuentemente", "ultimamente", "cuando",
+        "que", "es", "estabas", "estas", "en", "con", "por", "para", "casi",
+        "cada", "muchos", "muchas", "algunos", "algunas", "durante", "despues",
+        "antes", "desde", "mientras", "aunque", "incluso", "quizas", "tal",
+        "si", "de", "tiendes", "sientes",
+        # Portuguese
+        "voce", "voces", "tenho", "notei", "costuma", "costumas", "sempre",
+        "frequentemente", "muitas", "vezes", "quando", "em", "com", "o", "os",
+        "as", "um", "uma", "quase", "muitos", "alguns", "algumas", "depois",
+        "embora", "talvez", "na", "no", "nos", "nas", "ao",
+        "aos", "pelo", "pela", "tende", "tendes", "sente", "tem",
+    }
+)
+
+_RAW_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]+(?:'[A-Za-zÀ-ÖØ-öø-ÿ]+)?")
+
+
+def _has_unexpected_named_subject(statement: str, raw_clause: str) -> bool:
+    """Return True when `raw_clause` attributes the claim to an unnamed/unexpected proper noun."""
+    raw_words = _RAW_WORD_RE.findall(raw_clause)
+    if not raw_words:
+        return False
+    stmt_words = set(_normalize_reply(statement).split())
+    stmt_stems = _stemmed_terms(statement)
+    stmt_concepts = _concept_tokens(statement)
+    clause_norm_words = [_normalize_reply(w) for w in raw_words]
+    has_second_person = any(w in _SECOND_PERSON_MARKERS for w in clause_norm_words)
+
+    def _matches_claim(low: str) -> bool:
+        return (
+            low in stmt_words
+            or low in stmt_stems
+            or (
+                _TOKEN_TO_CONCEPT.get(low) is not None
+                and _TOKEN_TO_CONCEPT.get(low) in stmt_concepts
+            )
+        )
+
+    for idx, word in enumerate(raw_words):
+        if not word[0].isupper():
+            continue
+        low = clause_norm_words[idx]
+        if not low or low in {"i", "ive", "im", "id"}:
+            continue
+        if low in _TEMPORAL_PROPER_NOUNS or _matches_claim(low):
+            continue
+        if idx > 0:
+            # Mid-clause capitalized word not in the claim or temporal nouns
+            # (e.g. "I notice Sam skips lunch") names a third-party entity.
+            return True
+        # Clause-initial capitalization is ordinary sentence case: allow standard
+        # openers, adverbs (-ly / -mente), and clauses with a clear 2nd-person
+        # owner subject where the lead word is not acting as a 3rd-person subject.
+        if low in _COMMON_OPENERS or low.endswith(("ly", "mente")):
+            continue
+        if not has_second_person:
+            return True
+        # Even if "you" appears later ("Sam skips lunch for you"), a capitalized
+        # lead word directly followed by a claim verb is a named subject.
+        if len(clause_norm_words) > 1 and _matches_claim(clause_norm_words[1]):
+            return True
+    return False
+
+
+def _clause_contradicts_claim(
+    statement: str, normalized_clause: str, *, raw_clause: str = ""
+) -> bool:
     stmt_words = set(_normalize_reply(statement).split())
     cleaned = normalized_clause
     for idiom in ("sounds like", "feels like", "seems like", "looks like"):
@@ -378,20 +463,8 @@ def _clause_contradicts_claim(statement: str, normalized_clause: str) -> bool:
         and clause_words[0] not in stmt_words
     ):
         return True
-    # Reject an unexpected named/third-person lead subject (e.g. "Sam avoids crowded trains").
-    if clause_words:
-        lead = clause_words[0]
-        stmt_stems = _stemmed_terms(statement)
-        lead_matches_claim = (
-            lead in stmt_words
-            or lead in stmt_stems
-            or (
-                _TOKEN_TO_CONCEPT.get(lead) is not None
-                and _TOKEN_TO_CONCEPT.get(lead) in _concept_tokens(statement)
-            )
-        )
-        if lead not in _ALLOWED_LEAD_WORDS and not lead_matches_claim:
-            return True
+    if raw_clause and _has_unexpected_named_subject(statement, raw_clause):
+        return True
     return False
 
 
@@ -432,7 +505,7 @@ def _clause_grounds_claim(
     normalized_clause = _normalize_reply(clause)
     if not normalized_clause:
         return False
-    if _clause_contradicts_claim(statement, normalized_clause):
+    if _clause_contradicts_claim(statement, normalized_clause, raw_clause=clause):
         return False
     claim_terms = meaningful_tokens(statement)
     clause_terms = meaningful_tokens(clause)
@@ -469,6 +542,27 @@ def _clause_grounds_claim(
     return False
 
 
+def _is_standalone_confirmation_sentence(normalized_sentence: str) -> bool:
+    """Whether `normalized_sentence` is purely a confirmation check without a new substantive subject."""
+    remainder = f" {normalized_sentence} "
+    matched = False
+    for cue in sorted(_CONFIRMATION_CUES, key=len, reverse=True):
+        needle = f" {cue} "
+        if needle in remainder:
+            remainder = remainder.replace(needle, " ")
+            matched = True
+    if not matched:
+        return False
+    leftover = meaningful_tokens(remainder) - {
+        "you", "correctly", "accurately", "accurate", "bien", "direito", "certo",
+        "correto", "correcto", "preciso", "mesmo", "eso", "isso", "asi", "cierto",
+        "verdad", "verdade", "sound", "feel", "seem", "fit", "true", "right",
+        "fair", "match", "sense", "sentido", "acha", "parece", "voce", "usted",
+        "tu",
+    }
+    return len(leftover) == 0
+
+
 def reflection_surfaced_in_reply(
     reply: str,
     insight: DeliveredInsight,
@@ -482,18 +576,17 @@ def reflection_surfaced_in_reply(
     normalized_reply = _normalize_reply(reply)
     if any(_contains_phrase(normalized_reply, cue) for cue in _DISCLAIMER_CUES):
         return False
+    if not reply.rstrip().endswith("?"):
+        return False
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(reply) if s.strip()]
+    if not sentences:
+        return False
+    last_sentence_norm = _normalize_reply(sentences[-1])
+    if not any(_contains_phrase(last_sentence_norm, cue) for cue in _CONFIRMATION_CUES):
+        return False
     reflection = str(insight.get("reflection") or "")
     cleaned_reflection = fold_boundary_text(reflection)
-    if cleaned_reflection and cleaned_reflection in cleaned_reply:
-        # Even if the canonical reflection appeared, a trailing non-confirmation
-        # question hijacks the user's subsequent "Yes".
-        if not reply.rstrip().endswith("?"):
-            return False
-        sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(reply) if s.strip()]
-        if sentences:
-            last_norm = _normalize_reply(sentences[-1])
-            if not any(_contains_phrase(last_norm, cue) for cue in _CONFIRMATION_CUES):
-                return False
+    if cleaned_reflection and cleaned_reply.rstrip().endswith(cleaned_reflection):
         return True
     statement = reflection
     if ":" in statement:
@@ -504,24 +597,45 @@ def reflection_surfaced_in_reply(
     statement = statement.strip()
     if not statement:
         return False
-    if not reply.rstrip().endswith("?"):
-        return False
-    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(reply) if s.strip()]
-    if not sentences:
-        return False
-    # The final question the user's "Yes" directly answers must be the confirmation check,
-    # and the claim must be grounded in that final question or its immediately preceding
-    # sentence (not an earlier sentence before an unrelated question like "Your appointment is on Friday.").
-    last_sentence_norm = _normalize_reply(sentences[-1])
-    if not any(_contains_phrase(last_sentence_norm, cue) for cue in _CONFIRMATION_CUES):
-        return False
-    target_sentences = sentences[-2:] if len(sentences) >= 2 else sentences
+    # If the final sentence is purely a confirmation tag ("Is that right?"), the owner's
+    # "Yes" answers the immediately preceding sentence (`sentences[-2]`). If the final
+    # sentence carries its own substantive question ("Is your appointment on Friday, is that right?"),
+    # the owner's "Yes" answers ONLY `sentences[-1]`.
+    if len(sentences) >= 2 and _is_standalone_confirmation_sentence(last_sentence_norm):
+        target_sentences = [sentences[-2], sentences[-1]]
+    else:
+        target_sentences = [sentences[-1]]
     target_text = ". ".join(target_sentences)
     target_norm = _normalize_reply(target_text)
     has_reflective_framing = any(
         _contains_phrase(target_norm, cue) for cue in _REFLECTIVE_FRAMING_CUES
     )
     clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(target_text) if c.strip()]
+    substantive = list(clauses)
+    while len(substantive) > 1 and _is_standalone_confirmation_sentence(
+        _normalize_reply(substantive[-1])
+    ):
+        substantive.pop()
+    if not substantive:
+        return False
+    candidate_clauses = [substantive[-1]]
+    last_words = _normalize_reply(substantive[-1]).split()
+    if (
+        len(substantive) >= 2
+        and last_words
+        and last_words[0]
+        in {
+            "when",
+            "whenever",
+            "because",
+            "since",
+            "especially",
+            "cuando",
+            "porque",
+            "quando",
+        }
+    ):
+        candidate_clauses.append(substantive[-2])
     return any(
         _clause_grounds_claim(
             clause,
@@ -529,7 +643,7 @@ def reflection_surfaced_in_reply(
             has_reflective_framing=has_reflective_framing,
             embedder=embedder,
         )
-        for clause in clauses
+        for clause in candidate_clauses
     )
 
 
@@ -1127,6 +1241,8 @@ class InsightService:
         insight: InsightRecord,
         *,
         exclude_reply_turn_id: int | None = None,
+        user_text: str | None = None,
+        require_stored_assistant: bool = False,
     ) -> bool:
         """Return False if another assistant or user turn intervened after the reflection."""
         has_turns = (
@@ -1156,14 +1272,48 @@ class InsightService:
                 (session_id,),
             ).fetchone()
         if latest_assistant is None:
-            has_user_turn = (
-                connection.execute(
-                    "SELECT 1 FROM turns WHERE session_id = ? AND role = 'user' LIMIT 1",
-                    (session_id,),
-                ).fetchone()
-                is not None
-            )
-            return not has_user_turn
+            if require_stored_assistant:
+                return False
+            delivered_at = insight.get("delivered_at")
+            if delivered_at:
+                user_turn_after_delivery = (
+                    connection.execute(
+                        "SELECT 1 FROM turns WHERE session_id = ? AND role = 'user' "
+                        "AND ts >= ? LIMIT 1",
+                        (session_id, str(delivered_at)),
+                    ).fetchone()
+                    is not None
+                )
+                return not user_turn_after_delivery
+            return False
+
+        def _no_intervening_user_turns(after_assistant_id: int) -> bool:
+            if exclude_reply_turn_id is not None:
+                users_after = connection.execute(
+                    """
+                    SELECT id, text FROM turns
+                    WHERE session_id = ? AND role = 'user' AND id > ? AND id < ?
+                    ORDER BY id ASC
+                    """,
+                    (session_id, after_assistant_id, exclude_reply_turn_id),
+                ).fetchall()
+            else:
+                users_after = connection.execute(
+                    """
+                    SELECT id, text FROM turns
+                    WHERE session_id = ? AND role = 'user' AND id > ?
+                    ORDER BY id ASC
+                    """,
+                    (session_id, after_assistant_id),
+                ).fetchall()
+            if len(users_after) > 1:
+                return False
+            if len(users_after) == 1 and user_text is not None:
+                stored_text = str(users_after[0]["text"] or "")
+                if fold_boundary_text(stored_text) != fold_boundary_text(user_text):
+                    return False
+            return True
+
         hist = connection.execute(
             """
             SELECT details_json FROM insight_history
@@ -1184,25 +1334,11 @@ class InsightService:
         if delivered_turn_id is not None:
             if int(latest_assistant["id"]) != delivered_turn_id:
                 return False
-            if exclude_reply_turn_id is not None:
-                user_turns_after = connection.execute(
-                    """
-                    SELECT count(*) AS count FROM turns
-                    WHERE session_id = ? AND role = 'user' AND id > ? AND id < ?
-                    """,
-                    (session_id, delivered_turn_id, exclude_reply_turn_id),
-                ).fetchone()
-            else:
-                user_turns_after = connection.execute(
-                    """
-                    SELECT count(*) AS count FROM turns
-                    WHERE session_id = ? AND role = 'user' AND id > ?
-                    """,
-                    (session_id, delivered_turn_id),
-                ).fetchone()
-            return int(user_turns_after["count"]) <= 1
+            return _no_intervening_user_turns(delivered_turn_id)
         delivered_at = insight.get("delivered_at")
         if delivered_at and str(latest_assistant["ts"]) > str(delivered_at):
+            return False
+        if not _no_intervening_user_turns(int(latest_assistant["id"])):
             return False
         # Legacy delivery receipt without turn_id: require the stored prior
         # assistant reply to actually surface this reflection before confirming.
@@ -1337,6 +1473,7 @@ class InsightService:
         *,
         commit: bool | None = None,
         expected_generation: str | None = None,
+        require_stored_assistant: bool = False,
     ) -> InsightRecord | None:
         """Resolve only latest unresolved insight just raised in this session."""
         normalized = _normalize_reply(user_text)
@@ -1374,7 +1511,11 @@ class InsightService:
                 return None
             insight = self._shape(row)
             if not self._delivery_is_immediately_preceding_tx(
-                connection, session_id, insight
+                connection,
+                session_id,
+                insight,
+                user_text=user_text,
+                require_stored_assistant=require_stored_assistant,
             ):
                 return None
             if target in {"confirmed", "rejected"} and not self._claim_valid_for_insight_tx(
@@ -1390,6 +1531,8 @@ class InsightService:
             target,
             session_id,
             expected_generation=effective_gen,
+            user_text=user_text,
+            require_stored_assistant=require_stored_assistant,
         )
 
     def commit_resolution(
@@ -1400,6 +1543,8 @@ class InsightService:
         *,
         expected_generation: str | None = None,
         reply_turn_id: int | None = None,
+        user_text: str | None = None,
+        require_stored_assistant: bool = False,
     ) -> InsightRecord | None:
         """Commit claim resolution and queue receipt in one generation-fenced transaction."""
         now = _utc_now()
@@ -1432,6 +1577,8 @@ class InsightService:
                         session_id,
                         insight,
                         exclude_reply_turn_id=reply_turn_id,
+                        user_text=user_text,
+                        require_stored_assistant=require_stored_assistant,
                     ):
                         return None
                     if target in {"confirmed", "rejected"}:

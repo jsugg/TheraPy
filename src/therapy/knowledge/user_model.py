@@ -385,17 +385,134 @@ def meaningful_tokens(text: str) -> set[str]:
     }
 
 
+_LOCATIVE_PREPS: frozenset[str] = frozenset(
+    {"in", "at", "on", "near", "en", "em", "no", "na", "nos", "nas"}
+)
+_TOPIC_INTRO_VERBS: frozenset[str] = frozenset(
+    {
+        "think", "thinking", "thought", "focus", "focused", "focusing",
+        "pensar", "pensando", "penso", "pienso", "concentrar", "enfocar",
+        "focar", "focando", "hablar", "hablando", "falar", "falando",
+    }
+)
+_POSSESSIVE_WORDS: frozenset[str] = frozenset(
+    {
+        "my", "your", "our", "his", "her", "their",
+        "mi", "mis", "tu", "tus", "su", "sus", "nuestro", "nuestra",
+        "meu", "meus", "minha", "minhas", "seu", "seus", "sua", "suas",
+        "nosso", "nossa",
+    }
+)
+_ARTICLE_WORDS: frozenset[str] = frozenset(
+    {"the", "a", "an", "el", "la", "los", "las", "o", "os", "as"}
+)
+_RAW_TOPIC_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9]+")
+
+
+def _core_meaningful_tokens(text: str) -> set[str]:
+    """Substantive tokens excluding bare locative/temporal adjuncts (e.g. 'in Boston', 'en Madrid')."""
+    raw_words = _RAW_TOPIC_WORD_RE.findall(text)
+    if not raw_words:
+        return set()
+    core: set[str] = set()
+    i = 0
+    n = len(raw_words)
+    while i < n:
+        low = fold_boundary_text(raw_words[i])
+        prev_low = fold_boundary_text(raw_words[i - 1]) if i > 0 else ""
+        if low in _LOCATIVE_PREPS and prev_low not in _TOPIC_INTRO_VERBS:
+            j = i + 1
+            if j < n and fold_boundary_text(raw_words[j]) not in _POSSESSIVE_WORDS:
+                if fold_boundary_text(raw_words[j]) in _ARTICLE_WORDS:
+                    j += 1
+                if j < n:
+                    j += 1
+                    while j < n and raw_words[j][0].isupper():
+                        j += 1
+                    i = j
+                    continue
+        if len(low) >= 3 and low not in _TOPIC_STOPWORDS:
+            core.add(low)
+        i += 1
+    return core if core else meaningful_tokens(text)
+
+
 def meaningful_topic_overlap(topic: str, statement: str) -> bool:
     """Whether `topic` explicitly raises substantive content of `statement`."""
     if not topic.strip() or not statement.strip():
         return False
     if boundary_matches(statement, topic):
         return True
-    topic_terms = meaningful_tokens(topic)
-    stmt_terms = meaningful_tokens(statement)
-    if not topic_terms or not stmt_terms:
+    topic_core = _core_meaningful_tokens(topic)
+    stmt_core = _core_meaningful_tokens(statement)
+    if not topic_core or not stmt_core:
         return False
-    return bool(topic_terms & stmt_terms)
+    return bool(topic_core & stmt_core)
+
+
+def owner_memory_revision(connection: sqlite3.Connection) -> tuple[object, ...]:
+    """Snapshot of owner-controlled memory and privacy state.
+
+    Changes on any restore, privacy purge, boundary add/remove, claim delete,
+    claim edit/privacy toggle/resolution, or research corpus mutation.
+    Read-only recall does not alter any of these values.
+    """
+    from therapy.database import owner_generation
+
+    gen = owner_generation(connection)
+    purge_row = connection.execute(
+        "SELECT COALESCE(MAX(id), 0) FROM privacy_purge_events"
+    ).fetchone()
+    b_row = connection.execute(
+        "SELECT count(*), COALESCE(MAX(id), 0) FROM boundaries"
+    ).fetchone()
+    t_row = connection.execute("SELECT count(*) FROM tombstones").fetchone()
+    l_row = connection.execute(
+        "SELECT count(*), COALESCE(MAX(id), 0) FROM lifecycle_events"
+    ).fetchone()
+    n_row = connection.execute(
+        "SELECT count(*), COALESCE(SUM(never_initiate), 0), "
+        "COALESCE(SUM(CASE WHEN status IN ('rejected', 'superseded') THEN 1 ELSE 0 END), 0), "
+        "COALESCE(SUM(user_edited), 0), COALESCE(SUM(length(statement)), 0) FROM nodes"
+    ).fetchone()
+    e_row = connection.execute(
+        "SELECT count(*), "
+        "COALESCE(SUM(CASE WHEN status IN ('rejected', 'superseded') THEN 1 ELSE 0 END), 0), "
+        "COALESCE(SUM(user_edited), 0), COALESCE(SUM(length(statement)), 0) FROM edges"
+    ).fetchone()
+    has_research = (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'research_documents'"
+        ).fetchone()
+        is not None
+    )
+    if has_research:
+        r_row = connection.execute(
+            "SELECT count(*), COALESCE(MAX(id), 0), COALESCE(MAX(updated_at), '') "
+            "FROM research_documents WHERE corpus_state = 'active'"
+        ).fetchone()
+        r_sig: tuple[object, ...] = (int(r_row[0]), int(r_row[1]), str(r_row[2]))
+    else:
+        r_sig = (0, 0, "")
+    return (
+        gen,
+        int(purge_row[0]) if purge_row is not None else 0,
+        int(b_row[0]),
+        int(b_row[1]),
+        int(t_row[0]),
+        int(l_row[0]),
+        int(l_row[1]),
+        int(n_row[0]),
+        int(n_row[1]),
+        int(n_row[2]),
+        int(n_row[3]),
+        int(n_row[4]),
+        int(e_row[0]),
+        int(e_row[1]),
+        int(e_row[2]),
+        int(e_row[3]),
+        r_sig,
+    )
 
 
 def _parse_timestamp(value: str) -> datetime:

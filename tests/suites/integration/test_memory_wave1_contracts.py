@@ -1427,3 +1427,221 @@ def test_r5_legacy_opening_dispatch_parallel_upload_ctor_and_wal(
     ev6 = roots.evidence_directory(res6.preserved_root)
     entry6 = json.loads((ev6 / "manifest.json").read_text())["before_settlement"]["directory"]
     assert (ev6 / entry6 / wal6.name).read_bytes() == before6
+
+
+@pytest.mark.parametrize(
+    ("claim", "topic", "lang", "reply", "answer", "heard"),
+    [
+        (
+            "Skips lunch",
+            "lunch",
+            "en",
+            "I have noticed this across 2 conversations: Skips lunch Does that feel accurate to you? Your appointment is on Friday. Is that right?",
+            "Yes",
+            False,
+        ),
+        ("Skips lunch", "lunch", "en", "You skip lunch. Is your appointment on Friday, is that right?", "Yes", False),
+        ("Skips lunch", "lunch", "en", "You skip lunch, and your appointment is on Friday, is that right?", "Yes", False),
+        ("Skips lunch", "lunch", "en", "You skip lunch; your appointment is on Friday, is that right?", "Yes", False),
+        ("Skips lunch", "lunch", "en", "I notice Sam skips lunch. Is that right?", "Yes", False),
+        ("Skips lunch", "lunch", "es", "Noto que Carlos se salta el almuerzo. ¿Es correcto?", "Sí", False),
+        ("Skips lunch", "lunch", "pt", "Notei que Ana pula o almoço. Entendi direito?", "Sim", False),
+        ("Skips lunch", "lunch", "en", "Normally you skip lunch. Is that right?", "Yes", True),
+        ("Skips lunch", "lunch", "es", "Normalmente te saltas el almuerzo. ¿Es correcto?", "Sí", True),
+        ("Skips lunch", "lunch", "pt", "Normalmente você pula o almoço. Entendi direito?", "Sim", True),
+        (
+            "Skips lunch",
+            "lunch",
+            "en",
+            "I have noticed this across 2 conversations: Skips lunch Does that feel accurate to you?",
+            "Yes",
+            True,
+        ),
+    ],
+)
+def test_r6_consent_canonical_compound_named_and_adverbial_controls(
+    tmp_path: Path,
+    claim: str,
+    topic: str,
+    lang: str,
+    reply: str,
+    answer: str,
+    heard: bool,
+) -> None:
+    """R6 #1: canonical trailing-question, compound final question, mid-clause proper names, and adverbial controls."""
+    test_r3_consent_polarity_paraphrase_and_intervening_turn_contracts(
+        tmp_path, claim, topic, lang, reply, answer, heard
+    )
+
+
+def test_r6_legacy_adjacency_handoff_private_location_and_forced_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R6 #1B, #5, #6, #7: legacy adjacency, HTTP dispatch/retry purge, city-only privacy + controls, concurrent forced import."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from therapy import extensions
+    from therapy.extensions import WorkerPolicy
+
+    # 1. Legacy receipt respects user-turn adjacency (both intervening and directly preceding).
+    for intervening in (False, True):
+        dl = tmp_path / f"legacy_{intervening}"
+        dl.mkdir()
+        store_l, model_l, sid_l, claim_l, svc_l, _ctx_l = _make_lunch_fixture(dl)
+        assert svc_l.sync_proposals() == 1
+        uid_l = store_l.add_turn(sid_l, "user", "text", "en", "lunch")
+        rec_l = svc_l.list()[0]
+        ans_l = store_l.commit_answer(
+            sid_l,
+            uid_l,
+            "text",
+            "en",
+            "I have noticed this across 2 conversations: Skips lunch Does that feel accurate to you?",
+        )
+        assert ans_l.inserted
+        assert svc_l.commit_delivery(rec_l["id"], "legacy", sid_l, require_stored_session=True)
+        if intervening:
+            store_l.add_turn(sid_l, "user", "text", "en", "Can we change the subject?")
+            # Pre-persistence check must also reject intervening user turn.
+            assert svc_l.resolve_conversational(sid_l, "Yes") is None
+        store_l.add_turn(sid_l, "user", "text", "en", "Yes")
+        svc_l.resolve_conversational(sid_l, "Yes")
+        node_l = model_l.get_node(claim_l)
+        assert node_l is not None
+        assert node_l["status"] == ("proposed" if intervening else "confirmed")
+
+    # 2. Direct HTTP dispatch drops recalled memory when owner purges during get_conversation_style().
+    dd = tmp_path / "direct_style_purge"
+    dd.mkdir()
+    data_d = DataSovereignty(dd)
+    sid_d = data_d.store.create_session()
+    claim_d: int | None = None
+    for idx, origin in enumerate(("one", "one", "two")):
+        claim_d = data_d.model.upsert_node(
+            "pattern",
+            "Skips lunch",
+            session_id=origin,
+            quotes=[{"text": f"Cobalt team {idx}", "language": "en"}],
+        )
+    assert claim_d is not None
+    assert data_d.model.propose(claim_d)
+    ctx_d = ContextAssembler(
+        data_d.model, data_d.store, embedder=SemanticTestEmbedder(), insight_service=InsightService(data_d.model)
+    )
+    orig_style = data_d.store.get_conversation_style
+    seen_direct: list[str | None] = []
+
+    def purge_during_style() -> str:
+        res = orig_style()
+        data_d.model.add_boundary("never_store", "cobalt")
+        return res
+
+    class _CaptureReply:
+        async def respond(self, text: str, context: TurnContext, **_kwargs: object) -> str:
+            del text
+            seen_direct.append(context["note"])
+            return "Okay."
+
+    monkeypatch.setattr(data_d.store, "get_conversation_style", purge_during_style)
+    asyncio.run(
+        TextTurnService(store=data_d.store, model=data_d.model, context=ctx_d, responder=_CaptureReply()).turn(
+            "lunch", "en", session_id=sid_d
+        )
+    )
+    assert len(seen_direct) == 1
+    assert "Skips lunch" not in (seen_direct[0] or "")
+
+    # 3. Qualified HTTP retry re-checks owner revision before attempt 2.
+    dq = tmp_path / "qualified_retry_purge"
+    dq.mkdir()
+    data_q = DataSovereignty(dq)
+    sid_q = data_q.store.create_session()
+    claim_q: int | None = None
+    for idx, origin in enumerate(("one", "one", "two")):
+        claim_q = data_q.model.upsert_node(
+            "pattern",
+            "Skips lunch",
+            session_id=origin,
+            quotes=[{"text": f"Cobalt team {idx}", "language": "en"}],
+        )
+    assert claim_q is not None
+    assert data_q.model.propose(claim_q)
+    ctx_q = ContextAssembler(
+        data_q.model, data_q.store, embedder=SemanticTestEmbedder(), insight_service=InsightService(data_q.model)
+    )
+    seen_retry: list[str | None] = []
+
+    async def qualify(draft: object) -> bool:
+        if getattr(draft, "attempt", 0) == 1:
+            data_q.model.add_boundary("never_store", "cobalt")
+            return False
+        return True
+
+    class _RetryCapture:
+        async def respond(self, text: str, context: TurnContext, **_kwargs: object) -> str:
+            del text
+            seen_retry.append(context["note"])
+            return "Okay."
+
+    monkeypatch.setattr(extensions, "worker_policies", lambda: (WorkerPolicy(qualify_reply=qualify),))
+    asyncio.run(
+        TextTurnService(store=data_q.store, model=data_q.model, context=ctx_q, responder=_RetryCapture()).turn(
+            "lunch", "en", session_id=sid_q
+        )
+    )
+    assert len(seen_retry) == 2
+    assert "Skips lunch" in (seen_retry[0] or "")
+    assert "Skips lunch" not in (seen_retry[1] or "")
+
+    # 4. City-only weather queries omit private claims in EN/ES/PT, while explicit subject turns include them.
+    location_cases = [
+        ("What's the weather in Boston?", "I want to talk about my divorce", "My divorce hearing is in Boston"),
+        ("¿Qué tiempo hace en Madrid?", "Quiero hablar de mi divorcio", "Mi divorcio se decide en Madrid"),
+        ("Vai chover em Lisboa?", "Estou pensando no meu divórcio", "Meu divórcio será em Lisboa"),
+    ]
+    for idx, (weather_q, explicit_q, stmt) in enumerate(location_cases):
+        dp = tmp_path / f"private_loc_{idx}"
+        dp.mkdir()
+        data_p = DataSovereignty(dp)
+        sid_p = data_p.store.create_session()
+        cid_p = data_p.model.add_user_statement("pattern", stmt)
+        assert cid_p is not None
+        data_p.model.edit_node(cid_p, never_initiate=True)
+        ctx_p = ContextAssembler(data_p.model, data_p.store, embedder=SemanticTestEmbedder())
+        weather_out = ctx_p.assemble(weather_q, sid_p)
+        assert stmt not in (weather_out["note"] or "")
+        explicit_out = ctx_p.assemble(explicit_q, sid_p)
+        assert stmt in (explicit_out["note"] or "")
+
+    # 5. Concurrent forced research imports of identical bytes keep one artifact and purge cleanly.
+    df = tmp_path / "forced_import"
+    df.mkdir()
+    data_f = DataSovereignty(df)
+    kb_f = ResearchKB(df, embedder=SemanticEmbedder())
+    barrier_f = threading.Barrier(2)
+    orig_write_f = kb_f._write_artifact  # pyright: ignore[reportPrivateUsage]
+
+    def sync_write_f(digest: str, filename: str, payload: bytes) -> Path:
+        p = orig_write_f(digest, filename, payload)
+        barrier_f.wait(timeout=15)
+        return p
+
+    monkeypatch.setattr(kb_f, "_write_artifact", sync_write_f)
+    source_bytes = b"Walking in the park was pleasant."
+
+    def do_force_upload(_: int) -> int:
+        res = kb_f.ingest_bytes(
+            source_bytes, "garden.txt", "text/plain", source_title="Cobalt journal", force=True
+        )
+        return int(res["document_id"])
+
+    with ThreadPoolExecutor(2) as pool:
+        doc_ids = list(pool.map(do_force_upload, range(2)))
+    assert doc_ids[0] == doc_ids[1]
+    data_f.model.add_boundary("never_store", "cobalt")
+    assert kb_f.documents() == []
+    kept_copies = [
+        p for p in kb_f.artifact_dir.rglob("*") if p.is_file() and p.read_bytes() == source_bytes
+    ]
+    assert kept_copies == []

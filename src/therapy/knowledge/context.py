@@ -315,9 +315,11 @@ class ContextAssembler:
             from therapy.knowledge.insight import (
                 _DEFER_INSIGHT_GENERATION,  # pyright: ignore[reportPrivateUsage]
             )
+            from therapy.knowledge.user_model import owner_memory_revision
 
             with self._connect() as connection:
                 start_gen = owner_generation(connection)
+                start_rev = owner_memory_revision(connection)
                 purge_row = connection.execute(
                     "SELECT COALESCE(MAX(id), 0) FROM privacy_purge_events"
                 ).fetchone()
@@ -349,6 +351,7 @@ class ContextAssembler:
                 latest_never_store_open = self.model.never_store_topics()
                 with self._connect() as connection:
                     end_gen_open = owner_generation(connection)
+                    end_rev_open = owner_memory_revision(connection)
                     end_purge_open_row = connection.execute(
                         "SELECT COALESCE(MAX(id), 0) FROM privacy_purge_events"
                     ).fetchone()
@@ -365,17 +368,23 @@ class ContextAssembler:
                     open_purged = (
                         end_purge_open != start_purge_id
                         or latest_never_store_open != never_store_open
+                        or end_rev_open != start_rev
                     )
                     open_surviving_nodes: set[int] = set()
                     open_surviving_edges: set[int] = set()
                     if not open_gen_changed and open_purged:
                         open_surviving_nodes = {
                             int(row[0])
-                            for row in connection.execute("SELECT id FROM nodes")
+                            for row in connection.execute(
+                                "SELECT id FROM nodes WHERE never_initiate = 0 "
+                                "AND status NOT IN ('rejected', 'superseded')"
+                            )
                         }
                         open_surviving_edges = {
                             int(row[0])
-                            for row in connection.execute("SELECT id FROM edges")
+                            for row in connection.execute(
+                                "SELECT id FROM edges WHERE status NOT IN ('rejected', 'superseded')"
+                            )
                         }
                 if open_gen_changed:
                     empty_open_graph: GraphContext = {
@@ -444,7 +453,11 @@ class ContextAssembler:
             never_initiate = self.model.never_initiate_topics()
             never_store = self.model.never_store_topics()
             with _context_stage("insight"):
-                resolution = self.insights.resolve_conversational(session_id, topic)
+                resolution = self.insights.resolve_conversational(
+                    session_id,
+                    topic,
+                    require_stored_assistant=require_stored_session,
+                )
             with _context_stage("embed"):
                 query = self.embedder.embed_query(topic)
             with _context_stage("graph"):
@@ -488,8 +501,10 @@ class ContextAssembler:
             # Final privacy and generation fence against any restore or purge
             # (including a purge whose boundary was subsequently removed) mid-recall.
             latest_never_store = self.model.never_store_topics()
+            latest_never_initiate = self.model.never_initiate_topics()
             with self._connect() as connection:
                 end_gen = owner_generation(connection)
+                end_rev = owner_memory_revision(connection)
                 end_purge_row = connection.execute(
                     "SELECT COALESCE(MAX(id), 0) FROM privacy_purge_events"
                 ).fetchone()
@@ -499,7 +514,9 @@ class ContextAssembler:
                     expected_gen is not None and end_gen != expected_gen
                 )
                 purge_occurred = (
-                    end_purge_id != start_purge_id or latest_never_store != never_store
+                    end_purge_id != start_purge_id
+                    or latest_never_store != never_store
+                    or end_rev != start_rev
                 )
                 if generation_changed:
                     empty_graph: GraphContext = {
@@ -525,6 +542,7 @@ class ContextAssembler:
                         "research": "",
                     }
                 surviving_nodes: set[int] = set()
+                private_node_ids: set[int] = set()
                 surviving_edges: set[int] = set()
                 surviving_episodes: set[str] = set()
                 post_research_ids: set[int] = pre_research_ids
@@ -532,11 +550,21 @@ class ContextAssembler:
                 if purge_occurred:
                     surviving_nodes = {
                         int(row[0])
-                        for row in connection.execute("SELECT id FROM nodes")
+                        for row in connection.execute(
+                            "SELECT id FROM nodes WHERE status NOT IN ('rejected', 'superseded')"
+                        )
+                    }
+                    private_node_ids = {
+                        int(row[0])
+                        for row in connection.execute(
+                            "SELECT id FROM nodes WHERE never_initiate = 1"
+                        )
                     }
                     surviving_edges = {
                         int(row[0])
-                        for row in connection.execute("SELECT id FROM edges")
+                        for row in connection.execute(
+                            "SELECT id FROM edges WHERE status NOT IN ('rejected', 'superseded')"
+                        )
                     }
                     surviving_episodes = {
                         str(row[0])
@@ -548,7 +576,7 @@ class ContextAssembler:
                         {
                             int(row[0])
                             for row in connection.execute(
-                                "SELECT id FROM research_documents"
+                                "SELECT id FROM research_documents WHERE corpus_state = 'active'"
                             )
                         }
                         if has_research_table
@@ -569,11 +597,21 @@ class ContextAssembler:
                         for pattern in latest_never_store
                     )
 
+                def _allowed_after_change(node: GraphNode) -> bool:
+                    if node["id"] not in surviving_nodes or not _not_blocked(
+                        node["statement"]
+                    ):
+                        return False
+                    if node["id"] in private_node_ids or any(
+                        boundary_matches(pattern, node["statement"])
+                        for pattern in latest_never_initiate
+                    ):
+                        return meaningful_topic_overlap(topic, node["statement"])
+                    return True
+
                 for key in ("identity", "preferences", "goals", "threads", "walk_nodes"):
                     graph[key] = [
-                        n
-                        for n in graph[key]
-                        if n["id"] in surviving_nodes and _not_blocked(n["statement"])
+                        n for n in graph[key] if _allowed_after_change(n)
                     ]
                 live_ids = {
                     node["id"]

@@ -462,10 +462,12 @@ class ResearchKB:
             else self._write_artifact(digest, filename, data)
         )
         wrote_new_artifact = not reusing_existing_artifact
+        written_artifact = artifact if wrote_new_artifact else None
         now = _utc_now()
         blocked_by_boundary = False
         concurrent_duplicate: IngestResult | None = None
         document_id = 0
+        retired_artifact: Path | None = None
         try:
             with _research_stage("db"):
                 with self._connect() as connection:
@@ -530,6 +532,21 @@ class ResearchKB:
                             document_id = int(cursor.lastrowid)
                         else:
                             document_id = int(locked_existing["id"])
+                            locked_rel = str(locked_existing["artifact_path"] or "")
+                            locked_path = (
+                                self.data_dir / locked_rel if locked_rel else None
+                            )
+                            if (
+                                locked_path is not None
+                                and locked_path.is_file()
+                                and locked_path.resolve() != artifact.resolve()
+                            ):
+                                # Same content_hash already has a durable file on disk:
+                                # keep the winning path and retire our newly written duplicate.
+                                retired_artifact = artifact
+                                artifact = locked_path
+                            elif locked_path is not None and locked_path.resolve() != artifact.resolve():
+                                retired_artifact = locked_path
                             connection.execute(
                                 "DELETE FROM research_blocks WHERE doc_id = ?",
                                 (document_id,),
@@ -567,19 +584,28 @@ class ResearchKB:
                         if concurrent_duplicate is None:
                             self._insert_blocks(connection, document_id, extracted)
         except Exception:
-            try:
-                referenced = self._artifact_has_db_record(artifact)
-            except (sqlite3.Error, ValueError):
-                referenced = True
-            if not referenced and artifact.exists():
-                if blocked_by_boundary:
-                    artifact.unlink(missing_ok=True)
-                elif wrote_new_artifact:
-                    _record_divergence("file_without_db", "write")
-                    artifact.unlink(missing_ok=True)
-                else:
-                    _record_divergence("file_without_db", "write")
+            for candidate in (artifact, written_artifact):
+                if candidate is None:
+                    continue
+                try:
+                    referenced = self._artifact_has_db_record(candidate)
+                except (sqlite3.Error, ValueError):
+                    referenced = True
+                if not referenced and candidate.exists():
+                    if blocked_by_boundary:
+                        candidate.unlink(missing_ok=True)
+                    elif candidate == written_artifact:
+                        _record_divergence("file_without_db", "write")
+                        candidate.unlink(missing_ok=True)
+                    else:
+                        _record_divergence("file_without_db", "write")
             raise
+        if (
+            retired_artifact is not None
+            and retired_artifact.exists()
+            and not self._artifact_has_db_record(retired_artifact)
+        ):
+            retired_artifact.unlink(missing_ok=True)
         if concurrent_duplicate is not None:
             if wrote_new_artifact and artifact.exists() and not self._artifact_has_db_record(artifact):
                 artifact.unlink(missing_ok=True)
@@ -755,6 +781,16 @@ class ResearchKB:
                                     if text
                                 ):
                                     continue
+                            current_block_ids = {
+                                int(r["id"])
+                                for r in connection.execute(
+                                    "SELECT id FROM research_blocks WHERE doc_id = ?",
+                                    (doc_id,),
+                                )
+                            }
+                            expected_block_ids = {int(r["id"]) for r in rows}
+                            if current_block_ids != expected_block_ids:
+                                continue
                             connection.execute(
                                 "DELETE FROM research_index WHERE doc_id = ?",
                                 (doc_id,),

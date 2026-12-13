@@ -14231,8 +14231,10 @@ async def run_bot(
     assembler_ref = ref(context_assembler)
 
     latest_memory_note: str | None = None
-    latest_memory_revision: tuple[str, int] | None = None
-    opening_memory_revision: tuple[str, int] | None = None
+    latest_memory_revision: tuple[object, ...] | None = None
+    latest_memory_has_private = False
+    opening_memory_revision: tuple[object, ...] | None = None
+    opening_memory_has_private = False
     memory_refreshed = False
     pending_turn_insights: dict[
         int, tuple[str, DeliveredInsight | None, InsightRecord | None]
@@ -14244,24 +14246,50 @@ async def run_bot(
         tuple[str, DeliveredInsight | None, InsightRecord | None]
     ] = []
 
-    def _memory_privacy_revision() -> tuple[str, int]:
-        from therapy.database import owner_generation
+    def _memory_privacy_revision() -> tuple[object, ...]:
+        from therapy.knowledge.user_model import owner_memory_revision
 
         with user_model._connect() as conn:  # pyright: ignore[reportPrivateUsage]
-            gen = owner_generation(conn)
-            row = conn.execute(
-                "SELECT COALESCE(MAX(id), 0) FROM privacy_purge_events"
-            ).fetchone()
-        return gen, (int(row[0]) if row is not None else 0)
+            return owner_memory_revision(conn)
+
+    def _turn_context_has_private(turn_context: TurnContext) -> bool:
+        from therapy.knowledge.user_model import GraphContext, boundary_matches
+
+        graph = cast(GraphContext | None, turn_context.get("graph"))
+        if graph is not None:
+            for key in ("identity", "preferences", "goals", "threads", "walk_nodes"):
+                if any(node.get("never_initiate") for node in graph[key]):
+                    return True
+        ins = turn_context.get("insight")
+        if ins is not None:
+            if ins["claim_kind"] == "node":
+                node = user_model.get_node(ins["claim_id"])
+                if node is not None and node.get("never_initiate"):
+                    return True
+            else:
+                edge = user_model.get_edge(ins["claim_id"])
+                if edge is not None:
+                    src = user_model.get_node(edge["src"])
+                    dst = user_model.get_node(edge["dst"])
+                    if (src is not None and src.get("never_initiate")) or (
+                        dst is not None and dst.get("never_initiate")
+                    ):
+                        return True
+        private_topics = user_model.never_initiate_topics()
+        note_text = turn_context.get("note") or ""
+        if private_topics and note_text:
+            return any(boundary_matches(p, note_text) for p in private_topics)
+        return False
 
     def _assemble_opening_memory(topic: str, sid: str) -> TurnContext:
-        nonlocal opening_memory_revision
+        nonlocal opening_memory_revision, opening_memory_has_private
         rev_before = _memory_privacy_revision()
-        recall_generation = rev_before[0]
+        recall_generation = str(rev_before[0])
         with deferred_insight_delivery(expected_generation=recall_generation):
             turn_context = context_assembler.assemble(topic, sid)
         rev_after = _memory_privacy_revision()
         opening_memory_revision = rev_after if rev_after == rev_before else None
+        opening_memory_has_private = _turn_context_has_private(turn_context)
         pending_opening_insight[:] = [
             (
                 recall_generation,
@@ -14277,16 +14305,18 @@ async def run_bot(
         require_stored_session: bool = False,
         answered_turn_id: int | None = None,
     ) -> str | None:
-        nonlocal latest_memory_note, latest_memory_revision, memory_refreshed
+        nonlocal latest_memory_note, latest_memory_revision, latest_memory_has_private, memory_refreshed
         assembler = assembler_ref()
         if assembler is None:
             return None
         opening_memory.supersede()
         pending_opening_insight.clear()
         rev_before = _memory_privacy_revision()
-        recall_generation = rev_before[0]
+        recall_generation = str(rev_before[0])
+        recalled_has_private = False
 
         async def recall() -> str | None:
+            nonlocal recalled_has_private
             with deferred_insight_delivery(expected_generation=recall_generation):
                 if require_stored_session:
                     turn_context = await run_in_thread(
@@ -14300,6 +14330,7 @@ async def run_bot(
                     turn_context = await run_in_thread(
                         WorkloadClass.REALTIME, assembler.assemble, text, session_id
                     )
+            recalled_has_private = _turn_context_has_private(turn_context)
             entry = (
                 recall_generation,
                 turn_context.get("insight"),
@@ -14322,26 +14353,25 @@ async def run_bot(
         current_rev = _memory_privacy_revision()
         if answered:
             if current_rev == rev_before:
-                latest_memory_note, latest_memory_revision, memory_refreshed = (
-                    note,
-                    current_rev,
-                    True,
-                )
+                latest_memory_note = note
+                latest_memory_revision = current_rev
+                latest_memory_has_private = recalled_has_private
+                memory_refreshed = True
                 return note
-            latest_memory_note, latest_memory_revision, memory_refreshed = (
-                None,
-                None,
-                True,
-            )
+            latest_memory_note = None
+            latest_memory_revision = None
+            latest_memory_has_private = False
+            memory_refreshed = True
             return None
-        # Late or unavailable: reuse cached note ONLY if neither restore nor purge occurred since it was built.
+        # Late or unavailable: reuse cached note ONLY if neither restore nor purge
+        # occurred AND the cached note did not contain a private never_initiate topic.
         if memory_refreshed:
-            return latest_memory_note if latest_memory_revision == current_rev else None
-        return (
-            opening_memory.recalled()
-            if opening_memory_revision == current_rev
-            else None
-        )
+            if latest_memory_has_private or latest_memory_revision != current_rev:
+                return None
+            return latest_memory_note
+        if opening_memory_has_private or opening_memory_revision != current_rev:
+            return None
+        return opening_memory.recalled()
 
     def _persisted(artifact: str, outcome: str, size: int | None = None) -> None:
         """Bounded persistence-boundary evidence: artifact class,
@@ -17924,6 +17954,11 @@ async def run_bot(
         """Before a reply no turn refreshed memory for: the opening note, if any."""
         note = await opening_memory.settle()
         if note:
+            current_rev = _memory_privacy_revision()
+            if opening_memory_revision != current_rev:
+                pending_opening_insight.clear()
+                context.set_messages(_replace_pipecat_context(context.get_messages(), None))
+                return
             context.set_messages(_with_opening_note(context.get_messages(), note))
 
     async def _recognized_recovery_request(intake: VoiceIntakeRecord) -> _ReplyRequestFrame | None:
@@ -17947,6 +17982,10 @@ async def run_bot(
             return None
 
         await _settle_opening_memory()
+        expected_rev = latest_memory_revision if memory_refreshed else opening_memory_revision
+        if expected_rev is not None and expected_rev != _memory_privacy_revision():
+            context.set_messages(_replace_pipecat_context(context.get_messages(), None))
+            pending_opening_insight.clear()
         messages = context.get_messages()
         first_dialogue = next(
             (index for index, message in enumerate(messages)
@@ -18025,6 +18064,10 @@ async def run_bot(
     async def _queue_reconnect_courtesy(
         turn_id: int, words: object, *, continuation: bool = False,
     ) -> None:
+        expected_rev = latest_memory_revision if memory_refreshed else opening_memory_revision
+        if expected_rev is not None and expected_rev != _memory_privacy_revision():
+            context.set_messages(_replace_pipecat_context(context.get_messages(), None))
+            pending_opening_insight.clear()
         projected = DialogueContext(context)
         projected.restrict(turn_id)
         if isinstance(words, str):
@@ -20065,11 +20108,20 @@ async def run_bot(
             turn_memory = await refresh_memory(
                 text, require_stored_session=True, answered_turn_id=typed_turn_id
             )
+            turn_memory_rev = latest_memory_revision if memory_refreshed else opening_memory_revision
+
+            def _apply_typed_memory(
+                messages: list[LLMContextMessage],
+                note: str | None = turn_memory,
+                expected_rev: tuple[object, ...] | None = turn_memory_rev,
+            ) -> list[LLMContextMessage]:
+                if note and expected_rev is not None and _memory_privacy_revision() != expected_rev:
+                    return _replace_pipecat_context(messages, None)
+                return _replace_pipecat_context(messages, note)
+
             frames.append(
                 LLMMessagesTransformFrame(
-                    transform=lambda messages: _replace_pipecat_context(
-                        messages, turn_memory
-                    ),
+                    transform=_apply_typed_memory,
                     run_llm=False,
                 )
             )

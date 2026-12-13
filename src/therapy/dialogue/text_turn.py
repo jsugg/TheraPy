@@ -203,14 +203,13 @@ class TextTurnService:
                     _TEXT_RECALL_DEADLINE_S,
                     max(0.05, deadline - asyncio.get_running_loop().time()),
                 )
-                def _latest_purge_id() -> int:
-                    with self.model._connect() as conn:  # pyright: ignore[reportPrivateUsage]
-                        row = conn.execute(
-                            "SELECT COALESCE(MAX(id), 0) FROM privacy_purge_events"
-                        ).fetchone()
-                    return int(row[0]) if row is not None else 0
+                def _memory_revision() -> tuple[object, ...]:
+                    from therapy.knowledge.user_model import owner_memory_revision
 
-                purge_id_before_recall = _latest_purge_id()
+                    with self.model._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+                        return owner_memory_revision(conn)
+
+                rev_before_recall = _memory_revision()
                 try:
                     async with asyncio.timeout(recall_budget):
                         with (
@@ -250,19 +249,29 @@ class TextTurnService:
                         user_turn_id=turn_id, generation=generation,
                     ))
 
+                used_context: TurnContext = context
+
+                def _current_context() -> TurnContext:
+                    nonlocal used_context
+                    if self.store.transcript_generation() != generation:
+                        raise StaleTranscriptGenerationError(
+                            "Transcript changed before provider dispatch"
+                        )
+                    if _memory_revision() != rev_before_recall:
+                        used_context = _empty_turn_context()
+                    else:
+                        used_context = context
+                    return used_context
+
                 dispatch = resolve()
-                if self.store.transcript_generation() != generation:
-                    raise StaleTranscriptGenerationError(
-                        "Transcript changed before provider dispatch"
-                    )
-                if _latest_purge_id() != purge_id_before_recall:
-                    context = _empty_turn_context()
                 if dispatch is None:
+                    style = self.store.get_conversation_style()
+                    active_context = _current_context()
                     dispatched = True
                     async with asyncio.timeout_at(deadline):
                         reply = await self.responder.respond(
-                            text, context, history=history, language=language, persona=persona,
-                            style=self.store.get_conversation_style(),
+                            text, active_context, history=history, language=language,
+                            persona=persona, style=style,
                         )
                 else:
                     async def generate(effective: ReplyDispatch) -> str:
@@ -272,10 +281,11 @@ class TextTurnService:
                             check()
                         else:
                             admit_provider(effective, None, metadata_only_supported=False)
+                        active_context = _current_context()
                         dispatched = True
                         return await self.responder.respond(
-                            text, context, history=history, language=language, persona=persona,
-                            style=effective.context.style,
+                            text, active_context, history=history, language=language,
+                            persona=persona, style=effective.context.style,
                         )
 
                     outcome = await qualified_reply_outcome(dispatch, generate, resolve, deadline=deadline)
@@ -296,7 +306,7 @@ class TextTurnService:
                     reconnect_token=attempt, expected_generation=generation,
                 )
             if answer.inserted and answer.verdict == "won":
-                pending_resolution = context.get("resolution")
+                pending_resolution = used_context.get("resolution")
                 if pending_resolution is not None:
                     res_state = pending_resolution["state"]
                     if res_state in ("confirmed", "rejected", "snoozed"):
@@ -306,8 +316,9 @@ class TextTurnService:
                             session_id,
                             expected_generation=generation,
                             reply_turn_id=answer.turn_id,
+                            user_text=text,
                         )
-                pending_insight = context.get("insight")
+                pending_insight = used_context.get("insight")
                 if pending_insight is not None:
                     if reflection_surfaced_in_reply(
                         answer.text or reply,
