@@ -1176,8 +1176,30 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 await asyncio.to_thread(extension.recover_lifecycle)
         if auth_required() and get_extensions():
             await asyncio.to_thread(_mark_extension_erases)
-        provider_from_environment()
-        scribe.configured()
+        try:
+            provider_from_environment()
+        except ValueError:
+            if not any(ext.resolve_tts is not None for ext in get_extensions()):
+                raise
+            emit_event(
+                "speech.default_tts_unavailable",
+                severity=logging.WARNING,
+                component="server",
+                operation="lifecycle",
+                outcome="degraded",
+            )
+        try:
+            scribe.configured()
+        except ValueError:
+            if not any(ext.resolve_stt is not None for ext in get_extensions()):
+                raise
+            emit_event(
+                "speech.default_stt_unavailable",
+                severity=logging.WARNING,
+                component="server",
+                operation="lifecycle",
+                outcome="degraded",
+            )
         await reader.start()
         app.state.offer_snapshot_reader = reader
         async with run_extensions(app), _serving(app):
@@ -1188,7 +1210,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         _expensive_limits = None
         app.state.offer_snapshot_reader = None
         try:
-            await reader.close()
+            from therapy.dialogue.llm_transport import close_llm_clients
+
+            try:
+                await close_llm_clients()
+            finally:
+                await reader.close()
         finally:
             _let_go_of_the_data_dir()
 
@@ -2145,7 +2172,6 @@ def _text_turn_service(data_dir: Path | None) -> "TextTurnService":
     memory — the deterministic doubles — so a turn runs without loading a real
     embedder or reaching a provider, the same swap ``_research`` makes.
     """
-    from therapy.dialogue.responder import make_text_responder
     from therapy.dialogue.text_turn import TextTurnService
 
     if os.getenv("THERAPY_TEST_MODE") == "1":
@@ -2154,7 +2180,7 @@ def _text_turn_service(data_dir: Path | None) -> "TextTurnService":
             store=agent.store,
             model=agent.model,
             context=agent.context,
-            responder=make_text_responder(),
+            responder=None,
         )
     return TextTurnService(store=_store(), model=_model())
 

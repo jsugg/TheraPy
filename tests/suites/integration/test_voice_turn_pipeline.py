@@ -205,6 +205,7 @@ class _DecodedTranscriptionFrameFactory(Protocol):
         provenance: Literal["live", "scheduler"],
         claim_token: str | None = None,
         quality: Literal["high", "low", "empty", "unknown"] = "unknown",
+        recognizer: str | None = None,
     ) -> TranscriptionFrame: ...
 
 
@@ -1754,6 +1755,7 @@ def _simulate_stt_on_release(
     delay_s: float = 0.0,
     blocked_until: asyncio.Event | None = None,
     quality: Literal["high", "low", "empty", "unknown"] = "unknown",
+    recognizer: str | None = None,
 ) -> None:
     """Make the test-mode speech boundary transcribe each replayed held turn.
 
@@ -1792,11 +1794,12 @@ def _simulate_stt_on_release(
         client_turn_id: str | None = None,
         *,
         quality: Literal["high", "low", "empty", "unknown"] = "unknown",
+        recognizer: str | None = None,
     ) -> None:
         if text == unheard_boundary_text:
             buffer.note_rejection(client_turn_id)
             return
-        real_add_text(buffer, text, language, client_turn_id, quality=quality)
+        real_add_text(buffer, text, language, client_turn_id, quality=quality, recognizer=recognizer)
 
     monkeypatch.setattr(pipeline.UserTurnBuffer, "add_text", add_text_with_unheard)
 
@@ -1841,6 +1844,7 @@ def _simulate_stt_on_release(
                 provenance=typed_provenance,
                 claim_token=claim if isinstance(claim, str) else None,
                 quality=quality,
+                recognizer=recognizer,
             )
             await processor.push_frame(decoded, FrameDirection.DOWNSTREAM)
             if typed_provenance == "live":

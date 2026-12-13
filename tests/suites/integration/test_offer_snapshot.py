@@ -61,6 +61,9 @@ async def _serving(
     async def freeze() -> None:
         asyncio.get_running_loop().call_soon(warmed.set)
 
+    async def no_catch_up() -> list[str]:
+        return []
+
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setenv("THERAPY_GC_FREEZE", "0")
     monkeypatch.setattr(server, "_prewarm_done", False)
@@ -68,6 +71,7 @@ async def _serving(
     monkeypatch.setattr(server, "_bring_the_voice_gateway_up", gateway_ready)
     monkeypatch.setattr(server, "_warm_the_sentence_splitter", lambda: None)
     monkeypatch.setattr(server, "_freeze_the_startup_heap", freeze)
+    monkeypatch.setattr(server, "_catch_up_on_finalization", no_catch_up)
     store_factory = server._store  # pyright: ignore[reportPrivateUsage]
     store_factory.cache_clear()
     try:

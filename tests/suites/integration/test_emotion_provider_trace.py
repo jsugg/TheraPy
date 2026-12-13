@@ -105,10 +105,10 @@ def test_real_provider_keeps_notes_out_of_logs_errors_and_spans(
         private_error, ordinary_error = [frame for frame in frames if isinstance(frame, ErrorFrame)]
         assert private_error.error == "LLM provider returned HTTP 400"
         assert private_error.exception is None
-        assert "ordinary rejection" in ordinary_error.error
-        assert ordinary_error.exception is not None
+        assert ordinary_error.error == "LLM provider returned HTTP 400"
+        assert ordinary_error.exception is None
         assert marker not in "".join(logs) + caplog.text
-        assert "ordinary rejection" in "".join(logs)
+        assert "ordinary rejection" not in "".join(logs)
         finished = spans.get_finished_spans()
         assert finished
         assert all(marker not in span.to_json() for span in finished)

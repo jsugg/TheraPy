@@ -17,7 +17,9 @@ if TYPE_CHECKING:
     from therapy.perception.stt import TranscriptQuality
 
 _LOG = logging.getLogger(__name__)
-_user_turn_quality: ContextVar[TranscriptQuality] = ContextVar("user_turn_quality", default="unknown")
+_user_turn_decode: ContextVar[tuple[TranscriptQuality, str | None]] = ContextVar(
+    "user_turn_decode", default=("unknown", None),
+)
 
 
 def account_for_root(data_dir: Path) -> str:
@@ -85,12 +87,12 @@ def account_erase_operation(account_id: str) -> LifecycleOperation:
 
 
 @contextmanager
-def user_turn_quality(quality: TranscriptQuality) -> Generator[None, None, None]:
-    token = _user_turn_quality.set(quality)
+def user_turn_quality(quality: TranscriptQuality, recognizer: str | None = None) -> Generator[None, None, None]:
+    token = _user_turn_decode.set((quality, recognizer))
     try:
         yield
     finally:
-        _user_turn_quality.reset(token)
+        _user_turn_decode.reset(token)
 
 
 def wake_user_commit(data_dir: Path, session_id: str, turn_id: int, generation: str) -> None:
@@ -99,7 +101,7 @@ def wake_user_commit(data_dir: Path, session_id: str, turn_id: int, generation: 
         if policy.on_user_turn_committed is not None:
             try:
                 policy.on_user_turn_committed(
-                    UserTurnCommit(account_for_root(data_dir), generation, session_id, turn_id, _user_turn_quality.get())
+                    UserTurnCommit(account_for_root(data_dir), generation, session_id, turn_id, *_user_turn_decode.get())
                 )
             except Exception as exc:
                 _LOG.warning("Extension user-turn wake failed (%s)", type(exc).__name__)

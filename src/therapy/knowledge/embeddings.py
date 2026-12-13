@@ -470,6 +470,9 @@ class _EmbeddingWorker:
             pass
         self._process.terminate()
         self._process.join(timeout=5)
+        if self._process.is_alive():
+            self._process.kill()
+            self._process.join(timeout=2)
 
 
 def _worker_for(data_dir: Path | None, cache_dir: Path) -> _EmbeddingWorker:

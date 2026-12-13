@@ -14,7 +14,20 @@ from typing import Protocol
 
 import httpx
 
-from therapy import llm_defaults
+from therapy import extensions, llm_defaults
+from therapy.extensions import (
+    InferenceRouteUnavailable,
+    LLMRoute,
+    ProviderQuotaOrAuthError,
+)
+from therapy.inference_routing import (
+    default_credential_ref,
+    llm_key,
+    report_provider_status,
+    require_credential,
+    require_route_current,
+    resolve_llm,
+)
 from therapy.llm_compat import post_ollama_completion
 from therapy.observability import clock
 from therapy.observability.capture import AttemptHandle, capture_service
@@ -221,6 +234,25 @@ async def _dispatch(
     account_id: str | None = None,
 ) -> str:
     """Resolve the provider, open the journal attempt, and make the call."""
+    from therapy.dialogue.dispatch import (
+        resolve_background_account_id,
+        resolve_background_dispatch,
+    )
+
+    policies = extensions.worker_policies()
+    if any(
+        hook.resolve_llm is not None or hook.background_capture_policy is not None or hook.is_route_current is not None
+        for hook in policies
+    ):
+        account_id = await asyncio.to_thread(resolve_background_account_id, account_id)
+    route = (
+        await asyncio.to_thread(resolve_llm, account_id, "background")
+        if account_id is not None and any(hook.resolve_llm is not None for hook in policies)
+        else None
+    )
+    if route is not None:
+        provider, model, base_url = route.provider, route.model, route.base_url
+        max_tokens = route.max_tokens or max_tokens
     provider = (provider or os.environ.get("THERAPY_LLM", "anthropic")).lower()
     if provider == "anthropic":
         resolved_model = model or llm_defaults.ANTHROPIC_MODEL
@@ -236,6 +268,11 @@ async def _dispatch(
         resolved_model = (
             model or os.environ.get("THERAPY_LLM_MODEL") or llm_defaults.OPENROUTER_MODEL
         )
+    elif provider == "openai_compatible":
+        base_url = base_url or ("https://api.openai.com/v1" if route else os.getenv(
+            "OPENAI_BASE_URL", "https://api.openai.com/v1",
+        ))
+        resolved_model = model or os.getenv("THERAPY_LLM_MODEL", "gpt-4o-mini")
     else:
         raise ValueError(f"Unknown THERAPY_LLM provider: {provider!r}")
 
@@ -244,7 +281,8 @@ async def _dispatch(
 
     ollama_options: dict[str, JsonValue] = {}
     if provider == "ollama":
-        ollama_options["reasoning_effort"] = "none"
+        if route is None or route.thinking_mode in {"off", "default"}:
+            ollama_options["reasoning_effort"] = "none"
         if operation is InteractionOperation.SUMMARY:
             ollama_options["max_tokens"] = max_tokens
 
@@ -252,46 +290,27 @@ async def _dispatch(
         ProviderNotAdmitted,
         active_reply_dispatch,
         reply_dispatch_scope,
-        resolve_background_dispatch,
     )
-    from therapy.dialogue.policy_completion import (
-        anthropic_messages_endpoint,
-        check_completion_policy,
-        complete_with_metadata,
-        messages_with_metadata,
-    )
+    from therapy.dialogue.llm_transport import llm_request_scope
     from therapy.observability.capture_policy import active_metadata_capture
 
     if active_metadata_capture.get() is not None:
         protected = active_reply_dispatch.get()
-        if protected is None:
+        if protected is None or (account_id is not None and account_id != protected.context.account_id):
             raise ProviderNotAdmitted("Provider admission denied")
     else:
-        protected = resolve_background_dispatch(account_id, session_id)
+        protected = await asyncio.to_thread(resolve_background_dispatch, account_id, session_id, canonical=True)
     if protected is not None:
-        with reply_dispatch_scope(protected):
-            if provider == "anthropic":
-                endpoint = anthropic_messages_endpoint(base_url)
-                check_completion_policy(endpoint)
-                return await messages_with_metadata(
-                    endpoint, system, [{"role": "user", "content": user}], max_tokens=max_tokens,
-                )
-            if provider not in ("ollama", "openrouter") or not base_url:
-                raise ProviderNotAdmitted("Provider capture policy is unsupported")
-            endpoint = base_url.rstrip("/") + "/chat/completions"
-            check_completion_policy(endpoint)
-            headers = (
-                {"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"}
-                if provider == "openrouter" else None
+        if os.environ.get("THERAPY_TEST_MODE") == "1":
+            raise InferenceRouteUnavailable("not_admitted")
+        with reply_dispatch_scope(protected), llm_request_scope(protected.context.account_id, "background"):
+            return await _complete_routed(
+                system, user, provider=provider, base_url=base_url, max_tokens=max_tokens,
+                route=route, options=ollama_options,
             )
-            return await complete_with_metadata(endpoint, {
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                "stream": False,
-                **ollama_options,
-            }, headers=headers)
+
+    if os.environ.get("THERAPY_TEST_MODE") == "1":
+        raise InferenceRouteUnavailable("not_admitted")
 
     handle: AttemptHandle | None = None
     service = capture_service()
@@ -309,6 +328,8 @@ async def _dispatch(
             "stream": False,
             **ollama_options,
         }
+        if route is not None and route.route_id:
+            provider_request["route_id"] = route.route_id
         handle = await service.start_attempt(
             operation=operation,
             provider=normalize_enum(provider, Provider, Provider.UNKNOWN),
@@ -320,13 +341,20 @@ async def _dispatch(
         )
 
     try:
+        if route is not None:
+            assert account_id is not None
+            with llm_request_scope(account_id, "background"):
+                return await _complete_routed(
+                    system, user, provider=provider, base_url=base_url, max_tokens=max_tokens,
+                    route=route, options=ollama_options, handle=handle,
+                )
         if provider == "anthropic":
             return await _complete_anthropic(
-                system, user, resolved_model, max_tokens, handle
+                system, user, resolved_model, max_tokens, handle, base_url=base_url, account_id=account_id,
             )
         assert base_url is not None  # both non-anthropic branches set it above
         return await _complete_openai_style(
-            system, user, resolved_model, base_url, provider, handle, ollama_options
+            system, user, resolved_model, base_url, provider, handle, ollama_options, account_id=account_id,
         )
     except asyncio.CancelledError:
         # The finalizer gives housekeeping up part-way when the owner starts
@@ -337,121 +365,161 @@ async def _dispatch(
         raise
 
 
+async def _complete_routed(
+    system: str, user: str, *, provider: str, base_url: str | None, max_tokens: int,
+    route: LLMRoute | None, options: dict[str, JsonValue], handle: AttemptHandle | None = None,
+) -> str:
+    from therapy.dialogue.policy_completion import (
+        ProviderRequestFailed,
+        anthropic_messages_endpoint,
+        check_completion_policy,
+        complete_with_metadata,
+        messages_with_metadata,
+    )
+
+    try:
+        if route is not None and os.environ.get("THERAPY_TEST_MODE") == "1":
+            raise InferenceRouteUnavailable("not_admitted")
+        if provider == "anthropic":
+            endpoint = anthropic_messages_endpoint(base_url)
+            key = route.api_key if route is not None else llm_key("anthropic")
+            if route is not None and route.credential_ref is not None and not key:
+                raise InferenceRouteUnavailable("credential_unavailable")
+            check_completion_policy(endpoint, route, api_key=key)
+            completion = await messages_with_metadata(
+                endpoint, system, [{"role": "user", "content": user}], max_tokens=max_tokens,
+                route=route, api_key=key,
+            )
+        else:
+            assert base_url is not None
+            endpoint = base_url.rstrip("/") + "/chat/completions"
+            key = route.api_key if route is not None else llm_key(provider)
+            if (route is not None and route.credential_ref is not None and not key) or (
+                provider == "openrouter" and not key
+            ):
+                raise InferenceRouteUnavailable("credential_unavailable")
+            check_completion_policy(endpoint, route, api_key=key)
+            headers = {"Authorization": f"Bearer {key}"} if key else None
+            completion = await complete_with_metadata(endpoint, {
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                "stream": False,
+                **({"max_tokens": max_tokens} if route is not None else {}),
+                **options,
+            }, headers=headers, route=route)
+    except Exception as exc:
+        if handle is not None:
+            status = exc.status if isinstance(exc, (ProviderQuotaOrAuthError, ProviderRequestFailed)) else None
+            await handle.fail(InteractionError(status, "provider_error", None, None, 0, None))
+        raise
+    if handle is not None:
+        await handle.succeed(InteractionResponse(
+            messages=(Message(role="assistant", content=completion),), completion=completion,
+        ), native_terminal={})
+    return completion
+
+
 async def _complete_anthropic(
     system: str,
     user: str,
     model: str,
     max_tokens: int,
     handle: AttemptHandle | None,
+    *,
+    base_url: str | None,
+    account_id: str | None = None,
 ) -> str:
-    from anthropic import (
-        DEFAULT_MAX_RETRIES,
-        DEFAULT_TIMEOUT,
-        APIError,
-        APITimeoutError,
-        AsyncAnthropic,
-    )
+    from anthropic import DEFAULT_TIMEOUT, APIError, APITimeoutError, AsyncAnthropic
 
+    from therapy.dialogue.llm_transport import denial_from_response
+    from therapy.dialogue.policy_completion import (
+        ProviderRequestFailed,
+        anthropic_messages_endpoint,
+    )
     from therapy.observability.telemetry import (
         instrumented_async_client,
         record_outbound_failure,
         record_outbound_retry_count,
     )
 
+    message = None
     request_id: str | None = None
     retries_taken = 0
-    request_attempts = 0
     request_started = clock.now()
-
-    async def _count_request(_request: httpx.Request) -> None:
-        nonlocal request_attempts
-        request_attempts += 1
-
-    async def _capture_retry(response: httpx.Response) -> None:
-        if (
-            handle is None
-            or not (
-                response.status_code in {408, 409, 429} or response.status_code >= 500
-            )
-            or request_attempts > DEFAULT_MAX_RETRIES
-        ):
-            return
-        await response.aread()
-        await handle.record_event(
-            InteractionEventKind.RETRY,
-            {
-                "retry_attempt": max(0, request_attempts - 1),
-                "http_status": response.status_code,
-                "provider_error_body": response.text,
-            },
-        )
+    failure: Exception | None = None
+    status: int | None = None
+    timed_out = False
+    ref = default_credential_ref("llm")
 
     try:
-        async with instrumented_async_client(
-            "anthropic", timeout=DEFAULT_TIMEOUT
-        ) as client:
-            client.event_hooks["request"].append(_count_request)
-            client.event_hooks["response"].append(_capture_retry)
-            # Only the allowlisted request ID and retry count leave the raw
-            # response wrapper; provider headers never reach either plane.
-            raw = await AsyncAnthropic(
-                http_client=client,
-                max_retries=DEFAULT_MAX_RETRIES,
-            ).messages.with_raw_response.create(
-                model=model,
-                max_tokens=max_tokens,
-                system=system,
-                messages=[{"role": "user", "content": user}],
+        async with instrumented_async_client("anthropic", timeout=DEFAULT_TIMEOUT) as client:
+            key = await asyncio.to_thread(llm_key, "anthropic")
+            if not key:
+                raise InferenceRouteUnavailable("credential_unavailable")
+            sdk = AsyncAnthropic(
+                api_key=key,
+                base_url=anthropic_messages_endpoint(base_url).removesuffix("/v1/messages"),
+                http_client=client, max_retries=0,
             )
+            for attempt in range(2):
+                await asyncio.to_thread(require_credential, "llm", ref, "")
+                if account_id is not None:
+                    await asyncio.to_thread(require_route_current, account_id, "background", "")
+                try:
+                    raw = await sdk.messages.with_raw_response.create(
+                        model=model, max_tokens=max_tokens, system=system,
+                        messages=[{"role": "user", "content": user}],
+                    )
+                    break
+                except APIError as exc:
+                    response = getattr(exc, "response", None)
+                    denial = denial_from_response(response) if isinstance(response, httpx.Response) else None
+                    if denial is None:
+                        raise
+                delay = denial.retry_after_s
+                if attempt == 0 and denial.status == 429 and delay is not None and delay <= 5:
+                    if handle is not None:
+                        await handle.record_event(InteractionEventKind.RETRY, {
+                            "retry_attempt": attempt, "http_status": denial.status,
+                        })
+                    retries_taken += 1
+                    await asyncio.sleep(delay)
+                    continue
+                await asyncio.to_thread(report_provider_status, "llm", ref, "", denial)
+                raise denial
+            else:
+                raise AssertionError("Completion attempt did not settle")
         request_id = raw.headers.get("request-id")
-        retries_taken = int(getattr(raw, "retries_taken", 0) or 0)
         message = raw.parse()
-    except APIError as exc:
-        if getattr(exc, "status_code", None) is None:
-            record_outbound_failure(
-                "anthropic",
-                "post",
-                tls=True,
-                started_at=request_started,
-                timed_out=isinstance(exc, APITimeoutError),
-            )
-        if handle is not None:
-            await handle.fail(
-                InteractionError(
-                    http_status=getattr(exc, "status_code", None),
-                    provider_type=getattr(exc, "type", None) or type(exc).__name__,
-                    provider_code=None,
-                    provider_error_body=getattr(exc, "body", None) and str(exc.body),
-                    retry_attempt=0,
-                    provider_request_id=getattr(exc, "request_id", None),
-                )
-            )
-        raise
+    except (APIError, httpx.HTTPError, ProviderQuotaOrAuthError, InferenceRouteUnavailable) as exc:
+        raw_status = getattr(exc, "status_code", None)
+        status = exc.status if isinstance(exc, ProviderQuotaOrAuthError) else raw_status
+        timed_out = isinstance(exc, (APITimeoutError, httpx.TimeoutException))
+        failure = (
+            ProviderQuotaOrAuthError(exc.status, retry_after_s=exc.retry_after_s)
+            if isinstance(exc, ProviderQuotaOrAuthError) else
+            InferenceRouteUnavailable(exc.reason) if isinstance(exc, InferenceRouteUnavailable)
+            else ProviderRequestFailed(status)
+        )
     except Exception as exc:
-        record_outbound_failure(
-            "anthropic",
-            "post",
-            tls=True,
-            started_at=request_started,
-            timed_out=isinstance(exc, httpx.TimeoutException),
-        )
+        timed_out = isinstance(exc, (APITimeoutError, httpx.TimeoutException))
+        failure = exc
+    finally:
+        record_outbound_retry_count("anthropic", retries_taken)
+    if failure is not None:
+        if status is None:
+            record_outbound_failure(
+                "anthropic", "post", tls=True, started_at=request_started, timed_out=timed_out,
+            )
         if handle is not None:
             await handle.fail(
-                InteractionError(
-                    http_status=None,
-                    provider_type=type(exc).__name__,
-                    provider_code=None,
-                    provider_error_body=None,
-                    retry_attempt=0,
-                    provider_request_id=None,
-                ),
-                finish_class="transport_error",
+                InteractionError(status, "http_error" if status is not None else "transport_error", None, None, 0, None),
+                finish_class="provider_error" if status is not None else "transport_error",
             )
-        raise
-    finally:
-        record_outbound_retry_count(
-            "anthropic", max(retries_taken, request_attempts - 1)
-        )
+        raise failure
+    assert message is not None
     parts = [getattr(block, "text", "") or "" for block in message.content]
     completion = "".join(parts).strip()
     if handle is not None:
@@ -486,10 +554,12 @@ async def _complete_openai_style(
     provider: str,
     handle: AttemptHandle | None,
     ollama_options: dict[str, JsonValue],
+    *,
+    account_id: str | None = None,
 ) -> str:
     headers = None
-    if provider == "openrouter":
-        headers = {"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"}
+    from therapy.dialogue.llm_transport import denial_from_response
+    from therapy.dialogue.policy_completion import ProviderRequestFailed
     from therapy.observability.telemetry import (
         instrumented_async_client,
         record_outbound_failure,
@@ -498,7 +568,18 @@ async def _complete_openai_style(
 
     request_started = clock.now()
     retried_without_reasoning_effort = False
+    response: httpx.Response | None = None
+    failure: RuntimeError | None = None
+    status: int | None = None
+    provider_type = "transport_error"
+    timed_out = False
+    ref = default_credential_ref("llm") if provider != "ollama" else None
     try:
+        key = await asyncio.to_thread(llm_key, provider)
+        if provider == "openrouter" and not key:
+            raise InferenceRouteUnavailable("credential_unavailable")
+        if key:
+            headers = {"Authorization": f"Bearer {key}"}
         async with instrumented_async_client(provider, timeout=120.0) as client:
             url = f"{base_url.rstrip('/')}/chat/completions"
             payload = {
@@ -510,55 +591,46 @@ async def _complete_openai_style(
                 "stream": False,
                 **ollama_options,
             }
+            async def before_send() -> None:
+                await asyncio.to_thread(require_credential, "llm", ref, "")
+                if account_id is not None:
+                    await asyncio.to_thread(require_route_current, account_id, "background", "")
+
+            await before_send()
             if provider == "ollama":
                 response, retried_without_reasoning_effort = (
-                    await post_ollama_completion(client, url, payload)
+                    await post_ollama_completion(client, url, payload, before_retry=before_send)
                 )
             else:
                 response = await client.post(url, json=payload, headers=headers)
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
-        record_outbound_retry_count(provider, int(retried_without_reasoning_effort))
-        if handle is not None:
-            await handle.fail(
-                InteractionError(
-                    http_status=exc.response.status_code,
-                    provider_type="http_error",
-                    provider_code=str(exc.response.status_code),
-                    provider_error_body=exc.response.text[:100_000],
-                    retry_attempt=0,
-                    provider_request_id=None,
-                ),
-                finish_class=(
-                    "rate_limit"
-                    if exc.response.status_code == 429
-                    else "provider_error"
-                ),
-            )
-        raise
-    except httpx.HTTPError as exc:
-        record_outbound_retry_count(provider, int(retried_without_reasoning_effort))
-        record_outbound_failure(
-            provider,
-            "post",
-            tls=base_url.casefold().startswith("https://"),
-            started_at=request_started,
-            timed_out=isinstance(exc, httpx.TimeoutException),
+        status = exc.response.status_code
+        provider_type = "http_error"
+        failure = denial_from_response(exc.response) or ProviderRequestFailed(status)
+    except (InferenceRouteUnavailable, httpx.HTTPError) as exc:
+        timed_out = isinstance(exc, httpx.TimeoutException)
+        provider_type = type(exc).__name__
+        failure = (
+            InferenceRouteUnavailable(exc.reason) if isinstance(exc, InferenceRouteUnavailable)
+            else ProviderRequestFailed()
         )
+    record_outbound_retry_count(provider, int(retried_without_reasoning_effort))
+    if failure is not None:
+        if isinstance(failure, ProviderQuotaOrAuthError):
+            await asyncio.to_thread(report_provider_status, "llm", ref, "", failure)
+        if status is None:
+            record_outbound_failure(
+                provider, "post", tls=base_url.casefold().startswith("https://"),
+                started_at=request_started, timed_out=timed_out,
+            )
         if handle is not None:
             await handle.fail(
-                InteractionError(
-                    http_status=None,
-                    provider_type=type(exc).__name__,
-                    provider_code=None,
-                    provider_error_body=None,
-                    retry_attempt=0,
-                    provider_request_id=None,
-                ),
-                finish_class="transport_error",
+                InteractionError(status, provider_type, str(status) if status is not None else None, None, 0, None),
+                finish_class="rate_limit" if status == 429 else "provider_error" if status else "transport_error",
             )
-        raise
-    record_outbound_retry_count(provider, int(retried_without_reasoning_effort))
+        raise failure
+    assert response is not None
     body = response.json()
     content = str(body["choices"][0]["message"]["content"]).strip()
     if handle is not None:
@@ -591,9 +663,7 @@ class LLMSummarizer:
         model: str | None = None,
         base_url: str | None = None,
     ) -> None:
-        self._provider = (
-            provider or os.environ.get("THERAPY_LLM", "anthropic")
-        ).lower()
+        self._provider = provider.lower() if provider is not None else None
         self._model = model
         self._base_url = base_url
 

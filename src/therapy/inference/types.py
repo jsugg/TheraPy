@@ -25,3 +25,4 @@ class DecodedUtterance:
     peak_compression_ratio: float = 0.0
     no_speech_threshold: float = 0.0
     quality: TranscriptQuality = "unknown"
+    recognizer: str | None = None
