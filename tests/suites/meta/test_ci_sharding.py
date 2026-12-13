@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import cast
@@ -103,6 +104,142 @@ def test_collector_ignores_warnings_containing_double_colon_and_records_teardown
     assert junit_root.find(".//testcase/skipped") is not None
 
 
+def test_two_shard_reproducer_fails_independently_for_zero_lines_and_xpass_teardown_skip(
+    tmp_path: Path,
+) -> None:
+    pkg_dir = tmp_path / "sample_pkg"
+    pkg_dir.mkdir()
+    (pkg_dir / "mod.py").write_text(
+        "def covered_fn() -> int:\n"
+        "    return 42\n",
+        encoding="utf-8",
+    )
+
+    test_s1 = tmp_path / "test_s1.py"
+    test_s1.write_text(
+        "def test_covers_module() -> None:\n"
+        "    from sample_pkg.mod import covered_fn\n"
+        "    assert covered_fn() == 42\n",
+        encoding="utf-8",
+    )
+    test_s2_zero = tmp_path / "test_s2_zero.py"
+    test_s2_zero.write_text(
+        "def test_executes_zero_measured_lines() -> None:\n"
+        "    assert 1 + 1 == 2\n",
+        encoding="utf-8",
+    )
+    test_s2_xpass = tmp_path / "test_s2_xpass.py"
+    test_s2_xpass.write_text(
+        "import pytest\n"
+        "@pytest.fixture\n"
+        "def skip_in_teardown():\n"
+        "    yield\n"
+        "    pytest.skip('teardown skip after xpass')\n"
+        "@pytest.mark.xfail(reason='non-strict unexpected pass')\n"
+        "def test_xpass_with_teardown_skip(skip_in_teardown) -> None:\n"
+        "    from sample_pkg.mod import covered_fn\n"
+        "    assert covered_fn() == 42\n",
+        encoding="utf-8",
+    )
+    test_s2_clean = tmp_path / "test_s2_clean.py"
+    test_s2_clean.write_text(
+        "def test_clean_second_shard() -> None:\n"
+        "    from sample_pkg.mod import covered_fn\n"
+        "    assert covered_fn() == 42\n",
+        encoding="utf-8",
+    )
+
+    py_env = {
+        **os.environ,
+        "PYTHONPATH": f"{tmp_path}{os.pathsep}{REPO_ROOT / 'src'}",
+        "COVERAGE_CORE": "sysmon",
+    }
+
+    def run_pair(name: str, second_file: Path) -> tuple[Path, list[str], dict[str, object]]:
+        pair_targets = [str(test_s1), str(second_file)]
+        collected = ci_shard_tests.collect_nodeids(pair_targets, cwd=REPO_ROOT)
+        assert len(collected) == 2
+        artifacts = tmp_path / f"artifacts-{name}"
+        second_report_data: dict[str, object] = {}
+        for idx, nodeid in enumerate(collected, start=1):
+            shard_dir = artifacts / f"ci-shard-{idx}"
+            shard_dir.mkdir(parents=True, exist_ok=True)
+            manifest = shard_dir / f"manifest-{idx}.json"
+            manifest.write_text(
+                json.dumps({"shard_index": idx, "shard_count": 2, "nodeids": [nodeid]}),
+                encoding="utf-8",
+            )
+            cov_file = shard_dir / f"coverage.shard-{idx}"
+            report_file = shard_dir / f"shard-report-{idx}.json"
+            res = subprocess.run(
+                [
+                    sys.executable, "-m", "pytest", *pair_targets,
+                    "-p", "tests.utils.ci_shard_plugin",
+                    f"--cov={pkg_dir}", "--cov-report=",
+                    f"--ci-shard-file={manifest}",
+                    f"--ci-shard-report={report_file}",
+                    "-p", "no:cacheprovider", "-q",
+                ],
+                cwd=REPO_ROOT,
+                env={**py_env, "COVERAGE_FILE": str(cov_file)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, res.stdout + res.stderr
+            if idx == 2:
+                second_report_data = cast(
+                    dict[str, object], json.loads(report_file.read_text(encoding="utf-8"))
+                )
+        return artifacts, collected, second_report_data
+
+    # 1. Healthy two-shard control passes the 85% floor with SysMonitor required.
+    clean_artifacts, clean_nodes, _ = run_pair("clean", test_s2_clean)
+    clean_summary = ci_shard_tests.verify_and_aggregate(
+        expected_nodeids=clean_nodes,
+        shard_count=2,
+        artifacts_dir=clean_artifacts,
+        cov_min=85.0,
+        cov_xml=tmp_path / "clean.xml",
+        expected_coverage_core="sysmon",
+        cwd=REPO_ROOT,
+    )
+    assert clean_summary["executed"] == 2
+
+    # 2. Genuine pytest-cov SQLite DB with a measured filename and zero executed lines fails.
+    zero_artifacts, zero_nodes, _ = run_pair("zero-lines", test_s2_zero)
+    zero_db = coverage.CoverageData(basename=str(zero_artifacts / "ci-shard-2" / "coverage.shard-2"))
+    zero_db.read()
+    zero_files = zero_db.measured_files()
+    assert zero_files, "expected pytest-cov to record at least one measured filename"
+    assert sum(len(zero_db.lines(f) or ()) for f in zero_files) == 0
+    with pytest.raises(RuntimeError, match="zero measured lines"):
+        ci_shard_tests.verify_and_aggregate(
+            expected_nodeids=zero_nodes,
+            shard_count=2,
+            artifacts_dir=zero_artifacts,
+            cov_min=85.0,
+            cov_xml=tmp_path / "zero.xml",
+            expected_coverage_core="sysmon",
+            cwd=REPO_ROOT,
+        )
+
+    # 3. Non-strict XPASS followed by teardown skip stays 'xpassed' and fails aggregation.
+    xpass_artifacts, xpass_nodes, xpass_report = run_pair("xpass-teardown", test_s2_xpass)
+    xpass_outcomes = cast(dict[str, dict[str, object]], xpass_report["node_outcomes"])
+    assert xpass_outcomes[xpass_nodes[1]]["outcome"] == "xpassed"
+    with pytest.raises(RuntimeError, match="disallowed node outcome"):
+        ci_shard_tests.verify_and_aggregate(
+            expected_nodeids=xpass_nodes,
+            shard_count=2,
+            artifacts_dir=xpass_artifacts,
+            cov_min=85.0,
+            cov_xml=tmp_path / "xpass.xml",
+            expected_coverage_core="sysmon",
+            cwd=REPO_ROOT,
+        )
+
+
 def test_sharded_sysmon_run_matches_serial_outcomes_and_covered_lines_and_rejects_mutations(
     tmp_path: Path,
 ) -> None:
@@ -185,6 +322,7 @@ def test_sharded_sysmon_run_matches_serial_outcomes_and_covered_lines_and_reject
         artifacts_dir=artifacts,
         cov_min=0.0,
         cov_xml=cov_xml,
+        expected_coverage_core="sysmon",
         cwd=REPO_ROOT,
     )
     assert summary["executed"] == len(nodeids)
@@ -227,6 +365,19 @@ def test_sharded_sysmon_run_matches_serial_outcomes_and_covered_lines_and_reject
         ci_shard_tests.verify_and_aggregate(
             expected_nodeids=nodeids, shard_count=2, artifacts_dir=corrupt_cov,
             cov_min=0.0, cov_xml=tmp_path / "m2b.xml", cwd=REPO_ROOT,
+        )
+
+    # 4c2. Valid SQLite coverage database with a measured filename but zero executed lines.
+    zero_lines_cov = copy_artifacts("mut-zero-lines-cov")
+    zero_cov_path = zero_lines_cov / "ci-shard-2" / "coverage.shard-2"
+    zero_cov_path.unlink()
+    empty_lines_db = coverage.CoverageData(basename=str(zero_cov_path))
+    empty_lines_db.add_lines({str(REPO_ROOT / "src" / "therapy" / "__init__.py"): []})
+    empty_lines_db.write()
+    with pytest.raises(RuntimeError, match="zero measured lines"):
+        ci_shard_tests.verify_and_aggregate(
+            expected_nodeids=nodeids, shard_count=2, artifacts_dir=zero_lines_cov,
+            cov_min=0.0, cov_xml=tmp_path / "m2c.xml", cwd=REPO_ROOT,
         )
 
     # 4d. Duplicate node across shards.
@@ -308,13 +459,64 @@ def test_sharded_sysmon_run_matches_serial_outcomes_and_covered_lines_and_reject
             cov_min=100.0, cov_xml=tmp_path / "m6.xml", cwd=REPO_ROOT,
         )
 
+    # 4j. Missing coverage_core fails when sysmon is required.
+    missing_core_dir = copy_artifacts("mut-missing-core")
+    r1 = missing_core_dir / "ci-shard-1" / "shard-report-1.json"
+    d1 = cast(dict[str, object], json.loads(r1.read_text(encoding="utf-8")))
+    d1.pop("coverage_core", None)
+    r1.write_text(json.dumps(d1), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="coverage_core"):
+        ci_shard_tests.verify_and_aggregate(
+            expected_nodeids=nodeids, shard_count=2, artifacts_dir=missing_core_dir,
+            cov_min=0.0, cov_xml=tmp_path / "m7.xml", expected_coverage_core="sysmon", cwd=REPO_ROOT,
+        )
+
+    # 4k. Wrong tracer (CTracer instead of SysMonitor) fails when sysmon is required.
+    wrong_core_dir = copy_artifacts("mut-wrong-core")
+    r1 = wrong_core_dir / "ci-shard-1" / "shard-report-1.json"
+    d1 = cast(dict[str, object], json.loads(r1.read_text(encoding="utf-8")))
+    d1["coverage_core"] = {"configured": "ctrace", "tracer": "CTracer"}
+    r1.write_text(json.dumps(d1), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="coverage_core"):
+        ci_shard_tests.verify_and_aggregate(
+            expected_nodeids=nodeids, shard_count=2, artifacts_dir=wrong_core_dir,
+            cov_min=0.0, cov_xml=tmp_path / "m8.xml", expected_coverage_core="sysmon", cwd=REPO_ROOT,
+        )
+
+
+def test_canonical_cov_min_tracks_makefile_floor(tmp_path: Path) -> None:
+    canonical = ci_shard_tests.read_canonical_cov_min()
+    make_res = subprocess.run(
+        ["make", "-n", "coverage"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    match = re.search(r"--cov-fail-under=([0-9]+(?:\.[0-9]+)?)", make_res.stdout)
+    assert match is not None, make_res.stdout
+    assert canonical == float(match.group(1))
+
+    ratcheted = tmp_path / "Makefile"
+    ratcheted.write_text("COV_MIN ?= 90\n", encoding="utf-8")
+    assert ci_shard_tests.read_canonical_cov_min(ratcheted) == 90.0
+
 
 def test_disk_monitor_samples_periodically_and_tracks_pytest_basetemp(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     basetemp = tmp_path / "pytest-basetemp"
     basetemp.mkdir()
     (basetemp / "blob").write_bytes(b"x" * 4096)
+
+    fake_tmp = tmp_path / "fake-tmp"
+    pytest_of = fake_tmp / "pytest-of-ci-runner"
+    pytest_of.mkdir(parents=True)
+    (pytest_of / "blob").write_bytes(b"y" * 4096)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(fake_tmp))
+
     rc = ci_shard_tests.run_with_disk_monitor(
         [sys.executable, "-c", "import time; time.sleep(0.25)"],
         interval_s=0.08,
@@ -325,7 +527,12 @@ def test_disk_monitor_samples_periodically_and_tracks_pytest_basetemp(
     assert "=== disk telemetry: before-tests ===" in out
     assert "=== disk telemetry: during-tests-1 ===" in out
     assert "=== disk telemetry: after-tests ===" in out
+    # Prove both byte-capacity (df -h) and inode-capacity (df -i) telemetry are emitted.
+    assert "Use%" in out
+    assert "Inodes" in out
+    assert "IUse%" in out
     assert str(basetemp) in out
+    assert str(pytest_of) in out
 
 
 def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() -> None:
@@ -342,6 +549,13 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
                 uses = str(step["uses"])
                 assert sha_pin.fullmatch(uses), f"unpinned action in {job_name}: {uses}"
 
+    # Static job must run this regression suite so CI guards its own sharding invariants.
+    static_steps = cast(list[dict[str, object]], jobs["static"]["steps"])
+    assert any(
+        "tests/suites/meta/test_ci_sharding.py" in str(step.get("run", ""))
+        for step in static_steps
+    )
+
     test_job = jobs["test"]
     strategy = cast(dict[str, object], test_job["strategy"])
     assert strategy["fail-fast"] is False
@@ -354,8 +568,11 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
     )
     env = cast(dict[str, object], run_step["env"])
     assert env["COVERAGE_CORE"] == "sysmon"
-    assert "ci_shard_tests.py run" in str(run_step["run"])
-    assert "--basetemp" in str(run_step["run"])
+    run_script = str(run_step["run"])
+    expected_basetemp = "${{ runner.temp }}/pytest-shard-${{ matrix.shard }}"
+    assert "ci_shard_tests.py run" in run_script
+    assert f'--basetemp "{expected_basetemp}"' in run_script
+    assert f'--basetemp="{expected_basetemp}"' in run_script
 
     upload_step = next(
         step for step in cast(list[dict[str, object]], test_job["steps"])
@@ -369,8 +586,33 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
     assert set(cast(list[str], quality_job["needs"])) == {"static", "test"}
     # Never let a failed upstream job skip the required combined check.
     assert quality_job.get("if") == "always()"
-    first_step = cast(list[dict[str, object]], quality_job["steps"])[0]
+    quality_steps = cast(list[dict[str, object]], quality_job["steps"])
+    first_step = quality_steps[0]
     first_env = cast(dict[str, object], first_step["env"])
     assert first_env["STATIC_RESULT"] == "${{ needs.static.result }}"
     assert first_env["TEST_RESULT"] == "${{ needs.test.result }}"
-    assert '!= "success"' in str(first_step["run"])
+
+    # Execute the actual gate shell script across all 16 upstream result pairs.
+    gate_script = str(first_step["run"])
+    statuses = ("success", "failure", "cancelled", "skipped")
+    for static_res in statuses:
+        for test_res in statuses:
+            proc = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", gate_script],
+                env={**os.environ, "STATIC_RESULT": static_res, "TEST_RESULT": test_res},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if static_res == "success" and test_res == "success":
+                assert proc.returncode == 0, (static_res, test_res, proc.stdout, proc.stderr)
+            else:
+                assert proc.returncode != 0, (static_res, test_res, proc.stdout, proc.stderr)
+
+    aggregate_step = next(
+        step for step in quality_steps
+        if "ci_shard_tests.py aggregate" in str(step.get("run", ""))
+    )
+    agg_script = str(aggregate_step["run"])
+    assert "--require-coverage-core sysmon" in agg_script
+    assert "--cov-min" not in agg_script

@@ -7,6 +7,7 @@ import argparse
 import heapq
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -24,6 +25,24 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 #: Allowed passing node outcomes in a valid CI shard report.
 _ALLOWED_PASSING_OUTCOMES: frozenset[str] = frozenset({"passed", "xfailed", "skipped"})
+
+#: Expected coverage.py tracer class name for each configured core.
+_EXPECTED_TRACER_BY_CORE: dict[str, str] = {
+    "sysmon": "SysMonitor",
+    "ctrace": "CTracer",
+    "pytrace": "PyTracer",
+}
+
+_COV_MIN_PATTERN = re.compile(r"^\s*COV_MIN\s*(?:\?=|:=|=)\s*([0-9]+(?:\.[0-9]+)?)\s*(?:#.*)?$")
+
+
+def read_canonical_cov_min(makefile: Path = REPO_ROOT / "Makefile") -> float:
+    """Read the canonical COV_MIN coverage floor from Makefile."""
+    for line in makefile.read_text(encoding="utf-8").splitlines():
+        match = _COV_MIN_PATTERN.match(line)
+        if match:
+            return float(match.group(1))
+    raise RuntimeError(f"COV_MIN not found in {makefile}")
 
 #: Heavy files whose parameterized nodes are scheduled individually across shards.
 #: Verified free of module/session-scoped fixtures.
@@ -165,17 +184,24 @@ def build_shards(nodeids: Sequence[str], shard_count: int) -> list[list[str]]:
 
 
 def _validate_coverage_database(cov_path: Path) -> str | None:
-    """Verify a raw coverage database is readable SQLite coverage data with measured files."""
+    """Verify a raw coverage database is readable SQLite coverage data with measured lines."""
     if cov_path.stat().st_size == 0:
         return f"empty raw coverage file: {cov_path.name}"
     try:
         data = coverage.CoverageData(basename=str(cov_path))
         data.read()
         measured = data.measured_files()
+        line_count = sum(
+            sum(1 for line in (data.lines(path) or ()) if line > 0)
+            + sum(1 for start, end in (data.arcs(path) or ()) if start > 0 or end > 0)
+            for path in measured
+        )
     except (coverage.CoverageException, sqlite3.Error, OSError) as exc:
         return f"corrupt raw coverage file {cov_path.name}: {type(exc).__name__}: {exc}"
     if not measured:
         return f"raw coverage file {cov_path.name} recorded zero measured files"
+    if line_count == 0:
+        return f"raw coverage file {cov_path.name} recorded zero measured lines"
     return None
 
 
@@ -186,10 +212,16 @@ def verify_and_aggregate(
     artifacts_dir: Path,
     cov_min: float,
     cov_xml: Path,
+    expected_coverage_core: str | None = None,
     coverage_bin: str | None = None,
     cwd: Path = REPO_ROOT,
 ) -> dict[str, object]:
     """Verify shard completeness/disjointness/verdicts and combine raw coverage data."""
+    expected_tracer: str | None = None
+    if expected_coverage_core is not None:
+        expected_tracer = _EXPECTED_TRACER_BY_CORE.get(expected_coverage_core)
+        if expected_tracer is None:
+            raise ValueError(f"unsupported expected_coverage_core: {expected_coverage_core!r}")
     expected = set(expected_nodeids)
     report_paths = sorted(artifacts_dir.rglob("shard-report-*.json"))
     coverage_by_shard: dict[int, list[Path]] = defaultdict(list)
@@ -250,8 +282,19 @@ def verify_and_aggregate(
             errors.append(f"shard {idx}: selected={selected!r}, executed={executed!r}")
 
         core = raw.get("coverage_core")
+        core_dict: dict[str, object] | None = None
         if isinstance(core, dict):
-            cores[idx] = cast(dict[str, object], core)
+            core_dict = cast(dict[str, object], core)
+            cores[idx] = core_dict
+        if expected_coverage_core is not None and (
+            core_dict is None
+            or core_dict.get("configured") != expected_coverage_core
+            or core_dict.get("tracer") != expected_tracer
+        ):
+            errors.append(
+                f"shard {idx}: coverage_core={core!r} "
+                f"(expected configured={expected_coverage_core!r}, tracer={expected_tracer!r})"
+            )
 
         node_outcomes = raw.get("node_outcomes")
         if not isinstance(node_outcomes, dict):
@@ -322,6 +365,7 @@ def verify_and_aggregate(
         "shards": shard_count,
         "expected": len(expected),
         "executed": len(executed_union),
+        "cov_min": cov_min,
         "outcomes": dict(sorted(outcome_counts.items())),
         "node_outcomes": node_outcomes_merged,
         "coverage_cores": cores,
@@ -412,7 +456,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_agg = sub.add_parser("aggregate", help="Verify all shard reports and combine coverage.")
     p_agg.add_argument("--shards", type=int, required=True)
     p_agg.add_argument("--artifacts-dir", type=Path, required=True)
-    p_agg.add_argument("--cov-min", type=float, default=85.0)
+    p_agg.add_argument(
+        "--cov-min",
+        type=float,
+        default=None,
+        help="Minimum combined coverage percentage (defaults to COV_MIN in Makefile).",
+    )
+    p_agg.add_argument("--makefile", type=Path, default=REPO_ROOT / "Makefile")
+    p_agg.add_argument(
+        "--require-coverage-core",
+        choices=tuple(sorted(_EXPECTED_TRACER_BY_CORE)),
+        default=None,
+    )
     p_agg.add_argument("--cov-xml", type=Path, default=Path("coverage.xml"))
     p_agg.add_argument("paths", nargs="+")
 
@@ -464,13 +519,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
     if args.command == "aggregate":
+        cov_min = (
+            float(args.cov_min)
+            if args.cov_min is not None
+            else read_canonical_cov_min(args.makefile)
+        )
         expected = collect_nodeids(args.paths)
         summary = verify_and_aggregate(
             expected_nodeids=expected,
             shard_count=args.shards,
             artifacts_dir=args.artifacts_dir,
-            cov_min=args.cov_min,
+            cov_min=cov_min,
             cov_xml=args.cov_xml,
+            expected_coverage_core=args.require_coverage_core,
         )
         printable = {key: value for key, value in summary.items() if key != "node_outcomes"}
         print("=== CI shard verification summary ===", flush=True)

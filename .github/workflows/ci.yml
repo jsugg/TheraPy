@@ -40,6 +40,9 @@ jobs:
       - name: Strict Pyright
         run: uv run --locked pyright --warnings
 
+      - name: Verify CI sharding and coverage gates
+        run: uv run --locked python -m pytest tests/suites/meta/test_ci_sharding.py -p no:cacheprovider -q
+
   test:
     name: Tests (shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-24.04
@@ -157,7 +160,7 @@ jobs:
           uv run --locked python tests/scripts/ci_shard_tests.py aggregate \
             --shards 4 \
             --artifacts-dir .local/ci-artifacts \
-            --cov-min 85 \
+            --require-coverage-core sysmon \
             --cov-xml coverage.xml \
             tests/suites/unit tests/suites/integration
 

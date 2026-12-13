@@ -120,7 +120,7 @@ class _ShardRecorder:
             if report.failed:
                 self.outcomes[nodeid] = "error"
             elif report.skipped:
-                if self.outcomes.get(nodeid) not in ("failed", "error"):
+                if self.outcomes.get(nodeid) in (None, "passed"):
                     self.outcomes[nodeid] = (
                         "xfailed" if getattr(report, "wasxfail", None) is not None else "skipped"
                     )
