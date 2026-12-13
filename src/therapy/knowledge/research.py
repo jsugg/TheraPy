@@ -262,7 +262,9 @@ class ResearchKB:
     def _artifact_path(self, digest: str, filename: str) -> Path:
         suffix = Path(filename).suffix.casefold()[:12]
         safe_suffix = suffix if re.fullmatch(r"\.[a-z0-9]+", suffix) else ".bin"
-        return confined_data_path(self.artifact_dir / f"{digest}{safe_suffix}")
+        return confined_data_path(
+            self.artifact_dir / f"{digest}-{uuid4().hex[:12]}{safe_suffix}"
+        )
 
     def _write_artifact(self, digest: str, filename: str, data: bytes) -> Path:
         with _research_stage("artifact"):
@@ -383,7 +385,7 @@ class ResearchKB:
         with _research_stage("db"):
             with self._connect() as connection:
                 existing = connection.execute(
-                    "SELECT id, status FROM research_documents "
+                    "SELECT id, status, artifact_path FROM research_documents "
                     "WHERE content_hash = ? AND corpus_state = 'active'",
                     (digest,),
                 ).fetchone()
@@ -446,7 +448,16 @@ class ResearchKB:
         with self._connect() as connection:
             if _matches_never_store(connection, haystacks):
                 raise ValueError("Source matches an active never_store boundary")
-        artifact = self._write_artifact(digest, filename, data)
+        existing_artifact = (
+            self.data_dir / str(existing["artifact_path"])
+            if existing is not None and existing["artifact_path"]
+            else None
+        )
+        artifact = (
+            existing_artifact
+            if existing_artifact is not None and existing_artifact.is_file()
+            else self._write_artifact(digest, filename, data)
+        )
         now = _utc_now()
         blocked_by_boundary = False
         try:

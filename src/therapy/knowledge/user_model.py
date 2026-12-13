@@ -305,6 +305,11 @@ _TOPIC_STOPWORDS: frozenset[str] = frozenset(
         "much", "many", "lot", "way", "back", "new", "good", "bad", "right",
         "always", "never", "often", "sometimes", "usually", "try", "trying", "tried",
         "start", "started", "help", "helping", "helped", "use", "using", "used",
+        "remind", "reminds", "reminded", "reminding", "remember", "remembers",
+        "remembered", "remembering", "forget", "forgets", "forgot", "schedule",
+        "check", "checking", "bring", "bringing", "hear", "heard", "listen",
+        "listening", "share", "sharing", "update", "plan", "planning",
+        "question", "questions", "matter", "topic", "subject",
         # Spanish function words and generic conversational verbs/nouns
         "los", "las", "una", "uno", "unos", "unas", "del", "con", "por", "para",
         "que", "como", "cuando", "donde", "quien", "cual", "pero", "mas", "muy",
@@ -325,7 +330,9 @@ _TOPIC_STOPWORDS: frozenset[str] = frozenset(
         "veces", "dia", "dias", "semana", "tiempo", "solo", "ahora", "despues",
         "antes", "tambien", "tampoco", "porque", "mio", "mia", "tuyo", "tuya",
         "suyo", "suya", "nuestro", "nuestra", "nosotros", "ustedes", "ellos",
-        "ellas", "usted",
+        "ellas", "usted", "recordar", "recuerdo", "recuerda", "recuerdas",
+        "recordarme", "recordarte", "acordar", "acordarme", "olvidar", "olvidarme",
+        "revisar", "escuchar", "compartir", "tema", "asunto", "pregunta", "preguntas",
         # Portuguese function words and generic conversational verbs/nouns
         "uma", "uns", "umas", "dos", "das", "nas", "pelo", "pela", "pelos",
         "pelas", "com", "sem", "sob", "quando", "onde",
@@ -341,7 +348,9 @@ _TOPIC_STOPWORDS: frozenset[str] = frozenset(
         "ninguem", "hoje", "ontem", "amanha", "sempre", "ali", "bem", "melhor",
         "pior", "tempo", "agora", "depois", "tambem", "dele", "dela", "deles",
         "delas", "estes", "estas", "esses", "essas", "aquele", "aquela", "aquilo",
-        "pouco", "menos", "ainda", "entao",
+        "pouco", "menos", "ainda", "entao", "lembrar", "lembro", "lembra",
+        "lembras", "lembrarme", "esquecer", "esqueci", "ouvir", "escutar",
+        "compartilhar", "pergunta", "perguntas",
     }
 )
 
@@ -403,8 +412,13 @@ class UserModel:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._db_path = open_database_path(self.data_dir)
         self.schema_backup_path = migrate_database(self._db_path)
-        self._tombstone_key = self._load_tombstone_key()
         self._thread_local = threading.local()
+        self._tombstone_generation: str | None = None
+        self._tombstone_key = self._load_tombstone_key()
+        with self._connect() as connection:
+            from therapy.database import owner_generation
+
+            self._tombstone_generation = owner_generation(connection)
         self.migrate_v1_facts()
 
     @contextmanager
@@ -458,13 +472,45 @@ class UserModel:
     def _load_tombstone_key(self) -> bytes:
         return load_or_create_tombstone_key(self.data_dir)
 
+    def _active_tombstone_key_tx(self, connection: sqlite3.Connection) -> bytes:
+        """Resolve the tombstone key for the active DB generation inside an open connection."""
+        from therapy.database import owner_generation
+
+        gen = owner_generation(connection)
+        if self._tombstone_generation == gen:
+            return self._tombstone_key
+        key_dir = owner_key_directory(self.data_dir, connection)
+        key_path = key_dir / TOMBSTONE_KEY_FILE
+        key = (
+            key_path.read_bytes()
+            if key_path.is_file()
+            else load_or_create_tombstone_key(self.data_dir)
+        )
+        self._tombstone_key = key
+        self._tombstone_generation = gen
+        return key
+
     def reload_tombstone_key(self) -> None:
         """Reload keyed deletion identity after a validated owner-data restore."""
-        self._tombstone_key = self._load_tombstone_key()
+        from therapy.database import owner_generation
+
+        with self._connect() as connection:
+            gen_before = owner_generation(connection)
+        key = self._load_tombstone_key()
+        with self._connect() as connection:
+            gen_after = owner_generation(connection)
+        if gen_before == gen_after:
+            self._tombstone_key = key
+            self._tombstone_generation = gen_after
+        else:
+            # Another restore rotated the generation during refresh; re-resolve on next read/write.
+            self._tombstone_generation = None
 
     def digest(self, value: str) -> str:
-        """`value` under this model's tombstone key, as a tombstone records it."""
-        return tombstone_digest(self._tombstone_key, value)
+        """`value` under the active generation's tombstone key, as a tombstone records it."""
+        with self._connect() as connection:
+            key = self._active_tombstone_key_tx(connection)
+        return tombstone_digest(key, value)
 
     def _node_signature(self, type_: str, statement: str) -> str:
         return f"node:{canonical_node_type(type_)}:{normalize_statement(statement)}"
@@ -510,21 +556,27 @@ class UserModel:
     def _is_tombstoned(
         self, connection: sqlite3.Connection, claim_kind: ClaimKind, signature: str
     ) -> bool:
+        digest = tombstone_digest(
+            self._active_tombstone_key_tx(connection), signature
+        )
         row = connection.execute(
             "SELECT 1 FROM tombstones WHERE digest = ? AND claim_kind = ?",
-            (self.digest(signature), claim_kind),
+            (digest, claim_kind),
         ).fetchone()
         return row is not None
 
     def _tombstone(
         self, connection: sqlite3.Connection, claim_kind: ClaimKind, signature: str
     ) -> None:
+        digest = tombstone_digest(
+            self._active_tombstone_key_tx(connection), signature
+        )
         connection.execute(
             """
             INSERT OR IGNORE INTO tombstones (digest, claim_kind, created_at)
             VALUES (?, ?, ?)
             """,
-            (self.digest(signature), claim_kind, _utc_now()),
+            (digest, claim_kind, _utc_now()),
         )
 
     # ------------------------------------------------------------------
@@ -807,7 +859,10 @@ class UserModel:
                             ) VALUES (?, ?, ?, ?, ?, ?)
                             """,
                             (
-                                self.digest(f"boundary:{value}"),
+                                tombstone_digest(
+                                    self._active_tombstone_key_tx(connection),
+                                    f"boundary:{value}",
+                                ),
                                 counts["graph_claims_removed"],
                                 counts["inbox_rows_removed"],
                                 counts["summaries_removed"],
@@ -3180,6 +3235,21 @@ class UserModel:
         )
         if row is None or str(row["status"]) not in allowed_from:
             return False
+        if claim_kind == "edge" and target == "confirmed":
+            src = connection.execute(
+                "SELECT status FROM nodes WHERE id = ?", (int(row["src"]),)
+            ).fetchone()
+            dst = connection.execute(
+                "SELECT status FROM nodes WHERE id = ?", (int(row["dst"]),)
+            ).fetchone()
+            disallowed = {"rejected", "superseded", "needs_revalidation"}
+            if (
+                src is None
+                or dst is None
+                or str(src["status"]) in disallowed
+                or str(dst["status"]) in disallowed
+            ):
+                return False
         previous_status = str(row["status"])
         now = _utc_now()
         if target == "confirmed":
@@ -3245,6 +3315,7 @@ class UserModel:
     ) -> bool:
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 return self.resolve_claim_tx(
                     connection,
                     claim_kind,
@@ -3793,6 +3864,7 @@ class UserModel:
                     connection.execute(f"DELETE FROM {table}")
         key_path = owner_key_directory(self.data_dir) / TOMBSTONE_KEY_FILE
         key_path.unlink(missing_ok=True)
+        self._tombstone_generation = None
         self._tombstone_key = self._load_tombstone_key()
 
 

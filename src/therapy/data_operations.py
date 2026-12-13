@@ -2472,7 +2472,7 @@ class DataOperations:
                 # never checkpoints or replaces the original before_settlement WAL.
                 sovereignty = DataSovereignty(stage)
                 try:
-                    sovereignty.validate_snapshot(snapshot)
+                    sovereignty.validate_snapshot(snapshot, verify_constraints=True)
                 except (ValueError, RecursionError) as exc:
                     raise StateConflict("The chosen file is not a valid owner archive") from exc
 

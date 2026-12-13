@@ -14238,6 +14238,22 @@ async def run_bot(
     pending_voice_insight: list[
         tuple[str, DeliveredInsight | None, InsightRecord | None]
     ] = []
+    pending_opening_insight: list[
+        tuple[str, DeliveredInsight | None, InsightRecord | None]
+    ] = []
+
+    def _assemble_opening_memory(topic: str, sid: str) -> TurnContext:
+        recall_generation = store.transcript_generation()
+        with deferred_insight_delivery(expected_generation=recall_generation):
+            turn_context = context_assembler.assemble(topic, sid)
+        pending_opening_insight[:] = [
+            (
+                recall_generation,
+                turn_context.get("insight"),
+                turn_context.get("resolution"),
+            )
+        ]
+        return turn_context
 
     async def refresh_memory(
         text: str,
@@ -14250,6 +14266,7 @@ async def run_bot(
         if assembler is None:
             return latest_memory_note
         opening_memory.supersede()
+        pending_opening_insight.clear()
         recall_generation = store.transcript_generation()
 
         async def recall() -> str | None:
@@ -15627,6 +15644,8 @@ async def run_bot(
                 )
                 if pending_insight_entry is None and boundary_ids and pending_voice_insight:
                     pending_insight_entry = pending_voice_insight.pop()
+                if pending_insight_entry is None and pending_opening_insight:
+                    pending_insight_entry = pending_opening_insight.pop()
                 active_assembler = assembler_ref()
                 if pending_insight_entry is not None and active_assembler is not None:
                     recall_gen, pending_insight, pending_resolution = (
@@ -16469,7 +16488,7 @@ async def run_bot(
     # Recalled in the background: the connect path never waits on memory, and
     # the reply that needs this note waits for it at most its deadline.
     opening_memory = _OpeningMemoryNote(
-        context_assembler.assemble, opening_topic, session_id
+        _assemble_opening_memory, opening_topic, session_id
     )
     start.resources.push_async_callback(opening_memory.close)
     if resumed_turns:

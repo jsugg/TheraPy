@@ -982,3 +982,262 @@ def test_r3_data_channel_deferred_delivery_and_chosen_recovery_wal(
     latest_wal = evidence_dir / manifest["before_settlement"]["directory"] / wal_path.name
     assert latest_wal.is_file()
     assert latest_wal.read_bytes() == wal_before
+
+
+@pytest.mark.parametrize(
+    ("statement", "topic", "lang", "reply", "yes", "heard"),
+    [
+        ("Skips lunch", "lunch", "en", "You skip breakfast and eat lunch every day. Is that right?", "Yes", False),
+        ("Skips lunch", "lunch", "es", "Te saltas el desayuno y siempre comes el almuerzo. ¿Es correcto?", "Sí", False),
+        ("Skips lunch", "lunch", "pt", "Você pula o café da manhã e sempre come o almoço. É isso mesmo?", "Sim", False),
+        ("Likes morning walks", "walks", "en", "You don't like morning walks. Is that right?", "Yes", False),
+        ("Never drinks coffee", "coffee", "en", "You always drink coffee. Is that right?", "Yes", False),
+        ("Avoids crowded trains", "trains", "en", "Your brother avoids crowded trains. Is that right?", "Yes", False),
+        ("Lunch", "lunch", "en", "Your lunch costs eight dollars. Is that right?", "Yes", False),
+        ("Skips lunch", "lunch", "en", "You skip lunch. Did I understand you correctly?", "Yes", True),
+        ("Skips lunch", "lunch", "es", "Sueles saltarte el almuerzo. ¿Lo entendí bien?", "Sí", True),
+        ("Skips lunch", "lunch", "pt", "Você costuma pular o almoço. Entendi direito?", "Sim", True),
+        ("Skips lunch", "lunch", "en", "You often skip lunch. Is that right? Would you like me to suggest a recipe?", "Yes", False),
+    ],
+)
+def test_r4_clause_bound_consent_and_final_question(
+    tmp_path: Path,
+    statement: str,
+    topic: str,
+    lang: str,
+    reply: str,
+    yes: str,
+    heard: bool,
+) -> None:
+    """R4 #1: clause-level grounding, third-person guard, negation symmetry, and final-question check."""
+    test_r3_consent_polarity_paraphrase_and_intervening_turn_contracts(
+        tmp_path, statement, topic, lang, reply, yes, heard
+    )
+
+
+def test_r4_legacy_receipt_research_purge_reingest_keys_ledger_and_wal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4 #1B, #5, #6, #7, #8, #9, #12, #13: full regression coverage for R4 release findings."""
+    import json
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.suites.unit import test_data_operation_root_publication as roots
+
+    # 1. Legacy receipt without turn_id refuses Yes after unrelated stored assistant text.
+    d1 = tmp_path / "legacy_receipt"
+    d1.mkdir()
+    store1, model1, sid1, claim1, svc1, ctx1 = _make_lunch_fixture(d1)
+    uid1 = store1.add_turn(sid1, "user", "text", "en", "lunch")
+    assert store1.commit_answer(sid1, uid1, "text", "en", "Would you like a menu?").inserted
+    assert svc1.sync_proposals() == 1
+    assert svc1.commit_delivery(svc1.list()[0]["id"], "pre-r4-receipt", sid1, require_stored_session=True)
+
+    class _MenuReply:
+        async def respond(self, text: str, context: TurnContext, **_kwargs: object) -> str:
+            del text, context
+            return "Here is the menu."
+
+    turn_svc1 = TextTurnService(store=store1, model=model1, context=ctx1, responder=_MenuReply())
+    asyncio.run(turn_svc1.turn("Yes", "en", session_id=sid1))
+    n1 = model1.get_node(claim1)
+    assert n1 is not None
+    assert n1["status"] == "proposed"
+
+    # 2. Mid-recall purge + rule removal still drops deleted node/reflection; research ref purge clears passage.
+    d2 = tmp_path / "purge_remove"
+    d2.mkdir()
+    data2 = DataSovereignty(d2)
+    sid2 = data2.store.create_session()
+    claim2: int | None = None
+    for idx, origin in enumerate(("one", "one", "two")):
+        claim2 = data2.model.upsert_node(
+            "pattern",
+            "Skips lunch",
+            session_id=origin,
+            quotes=[{"text": f"The cobalt team {idx}", "language": "en"}],
+        )
+    assert claim2 is not None
+    assert data2.model.propose(claim2)
+    ctx2 = ContextAssembler(
+        data2.model, data2.store, embedder=SemanticTestEmbedder(), insight_service=InsightService(data2.model)
+    )
+
+    def purge_and_remove(*_a: object, **_kw: object) -> str:
+        data2.model.add_boundary("never_store", "cobalt")
+        data2.model.remove_boundary("never_store", "cobalt")
+        return ""
+
+    monkeypatch.setattr(ctx2.research, "grounding_context", purge_and_remove)
+    with deferred_insight_delivery(data2.store.transcript_generation()):
+        out2 = ctx2.assemble("lunch", sid2, require_stored_session=True)
+    assert data2.model.get_node(claim2) is None
+    assert "Skips lunch" not in (out2["note"] or "")
+
+    d2r = tmp_path / "purge_research"
+    d2r.mkdir()
+    data2r = DataSovereignty(d2r)
+    sid2r = data2r.store.create_session()
+    kb2r = ResearchKB(d2r, embedder=SemanticEmbedder())
+    kb2r.ingest("Cobalt club", "Library", "Walking after work can help with sleep.")
+    ctx2r = ContextAssembler(data2r.model, data2r.store, embedder=SemanticEmbedder())
+    ctx2r.research = kb2r
+    orig_ground = kb2r.grounding_context
+
+    def purge_research(*a: object, **kw: object) -> str:
+        selected = orig_ground(*a, **kw)  # type: ignore[arg-type]
+        assert "Walking" in selected
+        data2r.model.add_boundary("never_store", "Library")
+        return selected
+
+    monkeypatch.setattr(kb2r, "grounding_context", purge_research)
+    with deferred_insight_delivery(data2r.store.transcript_generation()):
+        out2r = ctx2r.assemble("Walking and sleep", sid2r, require_stored_session=True)
+    assert not out2r["research"]
+
+    # 3. Re-ingested research document with identical bytes gets its own path and survives retired unlink.
+    d3 = tmp_path / "reingest_safe"
+    d3.mkdir()
+    data3 = DataSovereignty(d3)
+    kb3 = ResearchKB(d3, embedder=SemanticEmbedder())
+    body = "Walk in the park."
+    kb3.ingest("Cobalt club", "old reference", body)
+    with sqlite3.connect(data3.db_path) as db:
+        (old_rel,) = db.execute("SELECT artifact_path FROM research_documents").fetchone()
+    old_path = d3 / old_rel
+    orig_unlink = Path.unlink
+    before_ev = threading.Event()
+    go_ev = threading.Event()
+
+    def pause_unlink(path: Path, missing_ok: bool = False) -> None:
+        if path == old_path:
+            before_ev.set()
+            assert go_ev.wait(10)
+        orig_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", pause_unlink)
+    with ThreadPoolExecutor(1) as pool:
+        fut = pool.submit(data3.model.add_boundary, "never_store", "cobalt")
+        try:
+            assert before_ev.wait(10)
+            res3 = kb3.ingest("Walking club", "new reference", body)
+            assert res3 > 0
+        finally:
+            go_ev.set()
+        fut.result(timeout=10)
+    monkeypatch.setattr(Path, "unlink", orig_unlink)
+    with sqlite3.connect(data3.db_path) as db:
+        [(title3, new_rel)] = db.execute(
+            "SELECT source_title, artifact_path FROM research_documents"
+        ).fetchall()
+    assert title3 == "Walking club"
+    assert (d3 / new_rel).is_file()
+    assert data3.export_snapshot()["files"]
+
+    # 4. Pre-opened UserModel resolves tombstone key against the active generation after restore.
+    d4_tgt = tmp_path / "rot_tgt"
+    d4_src = tmp_path / "rot_src"
+    d4_tgt.mkdir()
+    d4_src.mkdir()
+    data4 = DataSovereignty(d4_tgt)
+    long_lived = UserModel(d4_tgt)
+    src4 = DataSovereignty(d4_src)
+    n4 = src4.model.add_user_statement("goal", "Grow flowers")
+    assert n4 is not None
+    assert src4.model.delete_node(n4)
+    data4.restore_snapshot(src4.export_snapshot())
+    assert long_lived.upsert_node("goal", "Grow flowers", session_id="new") is None
+
+    # 5. Duplicate (session_id, artifact) in archive artifact_states is rejected before activation.
+    d5 = tmp_path / "dup_ledger"
+    d5.mkdir()
+    data5 = DataSovereignty(d5)
+    sid5 = data5.store.create_session()
+    data5.store.add_turn(sid5, "user", "text", "en", "I took a walk.")
+    data5.store.end_session(sid5, "A summary.")
+    data5.store.record_artifact_state(sid5, "distill", "suppressed")
+    snap5 = data5.export_snapshot()
+    raw5 = cast(list[dict[str, object]], snap5["artifact_states"])
+    distill_row = next(x for x in raw5 if x["artifact"] == "distill")
+    raw5.append(dict(distill_row, status="failed", attempts=0))
+    gen5 = data5.store.transcript_generation()
+    with pytest.raises(ValueError, match="duplicate"):
+        data5.restore_snapshot(snap5)
+    assert data5.store.transcript_generation() == gen5
+    assert sid5 not in data5.store.sessions_needing_artifact_retry()
+
+    # 6. Duplicate session PK in chosen file fails constraint validation before WAL backup.
+    root6 = roots.enroll_source(tmp_path / "dup_wal", "populated")
+    roots.unsuspend(root6)
+    ops6 = roots.ops.DataOperations(root6)
+    good_file6 = roots.saved_file(tmp_path)
+    bad_snap6 = json.loads(good_file6.read_bytes())
+    bad_snap6["tables"]["sessions"].append(dict(bad_snap6["tables"]["sessions"][0]))
+    bad_file6 = tmp_path / "dup_session.json"
+    bad_file6.write_text(json.dumps(bad_snap6))
+    bad_req6 = roots.pending_choice(root6, bad_file6)
+    good_req6 = roots.pending_choice(root6, good_file6)
+    with roots.child_process(roots.write_uncheckpointed_wal, root6) as (worker6, pipe6):
+        assert roots.receive(pipe6) > 32
+        roots.kill(worker6)
+    wal6 = Path(str(ops6.db_path) + "-wal")
+    before6 = wal6.read_bytes()
+    with roots.elected(root6) as owner6:
+        with pytest.raises(roots.ops.StateConflict):
+            ops6.recover_owner(bad_req6, owner6)
+        res6 = ops6.recover_owner(good_req6, owner6)
+    assert isinstance(res6, roots.ops.RootPublication)
+    ev6 = roots.evidence_directory(res6.preserved_root)
+    entry6 = json.loads((ev6 / "manifest.json").read_text())["before_settlement"]["directory"]
+    assert (ev6 / entry6 / wal6.name).read_bytes() == before6
+
+    # 7. Owner edge confirmation inside transaction rejects stale rejected endpoint.
+    d7 = tmp_path / "owner_edge"
+    d7.mkdir()
+    data7 = DataSovereignty(d7)
+    a7: int | None = None
+    for origin in ("one", "one", "two"):
+        a7 = data7.model.upsert_node("person", "Alice", session_id=origin)
+    assert a7 is not None
+    assert data7.model.propose(a7)
+    b7 = data7.model.add_user_statement("person", "Ben")
+    assert b7 is not None
+    e7: int | None = None
+    for origin in ("one", "one", "two"):
+        e7 = data7.model.upsert_edge(a7, b7, "supports", statement="Musical teamwork", session_id=origin)
+    assert e7 is not None
+    assert data7.model.propose_edge(e7)
+    svc7 = InsightService(data7.model)
+    svc7.sync_proposals()
+    orig_confirm = data7.model.confirm_edge
+
+    def reject_then_confirm(edge_id: int, *, session_id: str | None = None, delivery_id: str | None = None) -> bool:
+        assert data7.model.reject_node(a7)
+        return orig_confirm(edge_id, session_id=session_id, delivery_id=delivery_id)
+
+    monkeypatch.setattr(data7.model, "confirm_edge", reject_then_confirm)
+    assert svc7.resolve_claim("edge", e7, "confirmed") is False
+    edge7_row = data7.model.get_edge(e7)
+    assert edge7_row is not None
+    assert edge7_row["status"] == "proposed"
+
+    # 8. Generated suppression ledger rows are counted in rows_generated and excluded from rows_restored.
+    d8_src = tmp_path / "gen_src"
+    d8_dst = tmp_path / "gen_dst"
+    d8_src.mkdir()
+    d8_dst.mkdir()
+    src8 = DataSovereignty(d8_src)
+    s8 = src8.store.create_session()
+    src8.store.add_turn(s8, "user", "text", "en", "Walking in the park.")
+    src8.store.end_session(s8, "Chess club.")
+    src8.store.record_artifact_state(s8, "summary", "succeeded")
+    snap8 = src8.export_snapshot()
+    dst8 = DataSovereignty(d8_dst)
+    dst8.model.add_boundary("never_store", "chess")
+    res8 = dst8.restore_snapshot(snap8)
+    assert dst8.store.artifact_states(s8)["summary"]["status"] == "suppressed"
+    tables8 = cast(dict[str, list[object]], snap8["tables"])
+    retained8 = sum(len(rows) for rows in tables8.values()) - int(res8.get("rows_filtered", 0))
+    assert res8.get("rows_generated") == 1
+    assert res8["rows_restored"] == retained8

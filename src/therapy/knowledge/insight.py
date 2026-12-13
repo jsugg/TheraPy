@@ -69,6 +69,7 @@ _CONFIRMATION_CUES: tuple[str, ...] = (
     "does that sound accurate",
     "does that fit",
     "does that sound right",
+    "does that feel right",
     "does that ring true",
     "does that resonate",
     "does that match",
@@ -82,6 +83,10 @@ _CONFIRMATION_CUES: tuple[str, ...] = (
     "is that what happens",
     "am i getting that right",
     "did i get that right",
+    "did i understand",
+    "am i understanding",
+    "do i have that right",
+    "have i got that right",
     "would you say that",
     "does that happen",
     "is that familiar",
@@ -99,6 +104,10 @@ _CONFIRMATION_CUES: tuple[str, ...] = (
     "te resuena",
     "tiene sentido",
     "estoy en lo cierto",
+    "lo entendi bien",
+    "entendi bien",
+    "te entendi bien",
+    "lo comprendi bien",
     "te ocurre eso",
     "te sucede eso",
     # Portuguese
@@ -115,6 +124,11 @@ _CONFIRMATION_CUES: tuple[str, ...] = (
     "voce diria",
     "isso bate",
     "estou certo",
+    "entendi direito",
+    "entendi bem",
+    "entendi certo",
+    "eu entendi",
+    "compreendi bem",
     "acontece com voce",
 )
 
@@ -161,9 +175,10 @@ _REFLECTIVE_FRAMING_CUES: tuple[str, ...] = (
 _AVOIDANCE_STANCE_WORDS: frozenset[str] = frozenset(
     {
         "avoid", "avoids", "avoiding", "avoided",
-        "evita", "evitar", "evito", "evitas",
+        "evita", "evitar", "evito", "evitas", "evitando",
         "skip", "skips", "skipping", "skipped",
-        "saltas", "salta", "saltar", "salto", "pular", "pula", "pulas", "pulo",
+        "saltas", "salta", "saltar", "saltarte", "salto", "omite", "omites", "omitir",
+        "pular", "pula", "pulas", "pulo",
         "hate", "hates", "odia", "odeia",
         "dislike", "dislikes", "fear", "fears", "teme", "dread", "dreads",
         "miss", "misses", "missing", "missed",
@@ -174,18 +189,61 @@ _POSITIVE_PREFERENCE_WORDS: frozenset[str] = frozenset(
     {
         "enjoy", "enjoys", "enjoying", "like", "likes", "love", "loves",
         "gusta", "gustan", "encanta", "gosta", "gostam", "ama", "adora",
+        "eat", "eats", "eating", "come", "comes", "comer",
     }
 )
 
 _NEGATION_WORDS: frozenset[str] = frozenset(
-    {"never", "not", "dont", "doesnt", "didnt", "wont", "no", "nunca", "nao", "jamais", "jamas"}
+    {
+        "never", "not", "dont", "doesnt", "didnt", "wont", "cannot", "cant",
+        "no", "nunca", "nao", "nem", "jamais", "jamas",
+    }
 )
+
+_THIRD_PERSON_SUBJECTS: tuple[tuple[str, str], ...] = (
+    ("your brother", "brother"),
+    ("your sister", "sister"),
+    ("your mother", "mother"),
+    ("your father", "father"),
+    ("your mom", "mom"),
+    ("your dad", "dad"),
+    ("your friend", "friend"),
+    ("your partner", "partner"),
+    ("your boss", "boss"),
+    ("your coworker", "coworker"),
+    ("your wife", "wife"),
+    ("your husband", "husband"),
+    ("your son", "son"),
+    ("your daughter", "daughter"),
+    ("tu hermano", "hermano"),
+    ("tu hermana", "hermana"),
+    ("tu madre", "madre"),
+    ("tu padre", "padre"),
+    ("tu amigo", "amigo"),
+    ("tu pareja", "pareja"),
+    ("seu irmao", "irmao"),
+    ("sua irma", "irma"),
+    ("sua mae", "mae"),
+    ("seu pai", "pai"),
+    ("seu amigo", "amigo"),
+    ("sua amiga", "amiga"),
+)
+
+_THIRD_PERSON_LEAD_PRONOUNS: frozenset[str] = frozenset(
+    {"he", "she", "they", "someone", "everyone", "anyone", "nobody", "el", "ella", "ellos", "ellas", "ele", "ela", "eles", "elas"}
+)
+
+_CLAUSE_SPLIT_RE = re.compile(
+    r"[.!?;,]+|\b(?:and|but|while|whereas|y|pero|mientras|e|mas|enquanto)\b",
+    re.IGNORECASE,
+)
+_SENTENCE_SPLIT_RE = re.compile(r"[.!?]+")
 
 # Canonical multilingual concept families (EN / ES / PT) for paraphrase & cross-lingual grounding.
 _CONCEPT_FAMILIES: tuple[tuple[str, frozenset[str]], ...] = (
     ("skip_miss", frozenset({
         "skip", "skips", "skipping", "skipped", "miss", "misses", "missing", "missed",
-        "salta", "saltas", "saltar", "salto", "omite", "omites", "omitir",
+        "salta", "saltas", "saltar", "saltarte", "salto", "omite", "omites", "omitir",
         "pula", "pulas", "pular", "pulo", "deixa", "deixar",
     })),
     ("avoid", frozenset({
@@ -258,45 +316,52 @@ def _concept_tokens(text: str) -> set[str]:
     return result
 
 
-def _polarity_contradicted(statement: str, normalized_reply: str) -> bool:
-    stmt_words = _normalize_reply(statement).split()
-    stmt_set = set(stmt_words)
-    cleaned_for_polarity = normalized_reply
+def _stemmed_terms(text: str) -> set[str]:
+    result: set[str] = set()
+    for tok in meaningful_tokens(text):
+        result.add(tok)
+        if len(tok) >= 5 and tok.endswith("s"):
+            result.add(tok[:-1])
+        if len(tok) >= 6 and tok.endswith("es"):
+            result.add(tok[:-2])
+    return result
+
+
+def _clause_contradicts_claim(statement: str, normalized_clause: str) -> bool:
+    stmt_words = set(_normalize_reply(statement).split())
+    cleaned = normalized_clause
     for idiom in ("sounds like", "feels like", "seems like", "looks like"):
-        cleaned_for_polarity = cleaned_for_polarity.replace(idiom, " ")
-    reply_words = cleaned_for_polarity.split()
-    reply_set = set(reply_words)
-    stmt_avoids = bool(stmt_set & _AVOIDANCE_STANCE_WORDS)
-    stmt_likes = bool(stmt_set & _POSITIVE_PREFERENCE_WORDS)
-    reply_avoids = bool(reply_set & _AVOIDANCE_STANCE_WORDS)
-    reply_likes = bool(reply_set & _POSITIVE_PREFERENCE_WORDS)
-    if stmt_avoids and reply_likes and not reply_avoids:
+        cleaned = cleaned.replace(idiom, " ")
+    clause_words = cleaned.split()
+    clause_set = set(clause_words)
+    stmt_avoids = bool(stmt_words & _AVOIDANCE_STANCE_WORDS)
+    stmt_likes = bool(stmt_words & _POSITIVE_PREFERENCE_WORDS)
+    clause_avoids = bool(clause_set & _AVOIDANCE_STANCE_WORDS)
+    clause_likes = bool(clause_set & _POSITIVE_PREFERENCE_WORDS)
+    if stmt_avoids and (clause_likes or not clause_avoids):
         return True
-    if stmt_likes and reply_avoids and not reply_likes:
+    if stmt_likes and clause_avoids and not clause_likes:
         return True
-    # Reject explicit negation directly preceding a claim predicate (e.g. "never skip", "don't avoid").
-    claim_predicates = (stmt_set & _AVOIDANCE_STANCE_WORDS) | (
-        stmt_set & _POSITIVE_PREFERENCE_WORDS
-    )
-    if claim_predicates and not (stmt_set & _NEGATION_WORDS):
-        for idx, word in enumerate(reply_words):
-            if word in _NEGATION_WORDS:
-                window = reply_words[idx + 1 : idx + 4]
-                if any(
-                    w in claim_predicates
-                    or (
-                        _TOKEN_TO_CONCEPT.get(w) is not None
-                        and _TOKEN_TO_CONCEPT.get(w)
-                        in {_TOKEN_TO_CONCEPT.get(p) for p in claim_predicates}
-                    )
-                    for w in window
-                ):
-                    return True
+    # Reject polarity inversion across negation in either direction.
+    stmt_negated = bool(stmt_words & _NEGATION_WORDS)
+    clause_negated = bool(clause_set & _NEGATION_WORDS)
+    if stmt_negated != clause_negated:
+        return True
+    # Reject third-person subject attribution when the claim is about the owner.
+    for phrase, noun in _THIRD_PERSON_SUBJECTS:
+        if _contains_phrase(normalized_clause, phrase) and noun not in stmt_words:
+            return True
+    if (
+        clause_words
+        and clause_words[0] in _THIRD_PERSON_LEAD_PRONOUNS
+        and clause_words[0] not in stmt_words
+    ):
+        return True
     return False
 
 
 def _semantic_reflection_match(
-    statement: str, reply: str, embedder: object | None
+    statement: str, text: str, embedder: object | None
 ) -> bool:
     if embedder is None:
         return False
@@ -309,7 +374,7 @@ def _semantic_reflection_match(
         from therapy.knowledge.embeddings import cosine_similarity
 
         v_stmt = np.asarray(embed_query(statement), dtype=np.float32)
-        v_reply = np.asarray(embed_query(reply), dtype=np.float32)
+        v_reply = np.asarray(embed_query(text), dtype=np.float32)
         if v_stmt.size < 2 or v_reply.size != v_stmt.size:
             return False
         # Ignore constant fallback vectors (e.g., uniform placeholder embeddings).
@@ -320,6 +385,53 @@ def _semantic_reflection_match(
         return float(cosine_similarity(v_stmt, v_reply)) >= 0.65
     except Exception:
         return False
+
+
+def _clause_grounds_claim(
+    clause: str,
+    statement: str,
+    *,
+    has_reflective_framing: bool,
+    embedder: object | None,
+) -> bool:
+    normalized_clause = _normalize_reply(clause)
+    if not normalized_clause:
+        return False
+    if _clause_contradicts_claim(statement, normalized_clause):
+        return False
+    claim_terms = meaningful_tokens(statement)
+    clause_terms = meaningful_tokens(clause)
+    if len(claim_terms) >= 2:
+        if boundary_matches(statement, clause):
+            return True
+        claim_stems = _stemmed_terms(statement)
+        clause_stems = _stemmed_terms(clause)
+        overlap = sum(
+            1
+            for term in claim_terms
+            if term in clause_terms
+            or (len(term) >= 5 and term.endswith("s") and term[:-1] in clause_stems)
+            or (len(term) >= 6 and term.endswith("es") and term[:-2] in clause_stems)
+            or term in clause_stems
+        )
+        if overlap >= max(2, (len(claim_terms) * 2 + 2) // 3):
+            return True
+        _ = claim_stems
+    elif len(claim_terms) == 1:
+        return bool(claim_terms <= clause_terms and has_reflective_framing)
+    stmt_concepts = _concept_tokens(statement)
+    clause_concepts = _concept_tokens(clause)
+    if stmt_concepts:
+        concept_overlap = len(stmt_concepts & clause_concepts)
+        if len(stmt_concepts) >= 2 and concept_overlap >= max(
+            2, (len(stmt_concepts) * 2 + 2) // 3
+        ):
+            return True
+        if len(stmt_concepts) == 1 and concept_overlap == 1 and has_reflective_framing:
+            return True
+    if len(claim_terms) >= 2:
+        return _semantic_reflection_match(statement, clause, embedder)
+    return False
 
 
 def reflection_surfaced_in_reply(
@@ -338,6 +450,15 @@ def reflection_surfaced_in_reply(
     reflection = str(insight.get("reflection") or "")
     cleaned_reflection = fold_boundary_text(reflection)
     if cleaned_reflection and cleaned_reflection in cleaned_reply:
+        # Even if the canonical reflection appeared, a trailing non-confirmation
+        # question hijacks the user's subsequent "Yes".
+        if not reply.rstrip().endswith("?"):
+            return False
+        sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(reply) if s.strip()]
+        if sentences:
+            last_norm = _normalize_reply(sentences[-1])
+            if not any(_contains_phrase(last_norm, cue) for cue in _CONFIRMATION_CUES):
+                return False
         return True
     statement = reflection
     if ":" in statement:
@@ -348,43 +469,28 @@ def reflection_surfaced_in_reply(
     statement = statement.strip()
     if not statement:
         return False
-    if "?" not in reply:
+    if not reply.rstrip().endswith("?"):
         return False
-    if not any(_contains_phrase(normalized_reply, cue) for cue in _CONFIRMATION_CUES):
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(reply) if s.strip()]
+    if not sentences:
         return False
-    if _polarity_contradicted(statement, normalized_reply):
-        return False
-    stmt_words = set(_normalize_reply(statement).split())
-    reply_words = set(normalized_reply.split())
-    # If the claim asserts avoidance or skipping, the reply must preserve that stance.
-    if (stmt_words & _AVOIDANCE_STANCE_WORDS) and not (
-        reply_words & _AVOIDANCE_STANCE_WORDS
-    ):
+    # The final question the user's "Yes" directly answers must be the confirmation check.
+    last_sentence_norm = _normalize_reply(sentences[-1])
+    if not any(_contains_phrase(last_sentence_norm, cue) for cue in _CONFIRMATION_CUES):
         return False
     has_reflective_framing = any(
         _contains_phrase(normalized_reply, cue) for cue in _REFLECTIVE_FRAMING_CUES
     )
-    claim_terms = meaningful_tokens(statement)
-    reply_terms = meaningful_tokens(reply)
-    if len(claim_terms) >= 2:
-        if boundary_matches(statement, reply):
-            return True
-        overlap = len(claim_terms & reply_terms)
-        if overlap >= max(2, (len(claim_terms) * 2 + 2) // 3):
-            return True
-    elif len(claim_terms) == 1 and claim_terms <= reply_terms and has_reflective_framing:
-        return True
-    stmt_concepts = _concept_tokens(statement)
-    reply_concepts = _concept_tokens(reply)
-    if stmt_concepts:
-        concept_overlap = len(stmt_concepts & reply_concepts)
-        if len(stmt_concepts) >= 2 and concept_overlap >= max(
-            2, (len(stmt_concepts) * 2 + 2) // 3
-        ):
-            return True
-        if len(stmt_concepts) == 1 and concept_overlap == 1 and has_reflective_framing:
-            return True
-    return _semantic_reflection_match(statement, reply, embedder)
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(reply) if c.strip()]
+    return any(
+        _clause_grounds_claim(
+            clause,
+            statement,
+            has_reflective_framing=has_reflective_framing,
+            embedder=embedder,
+        )
+        for clause in clauses
+    )
 
 
 class _GenerationMismatch(Exception):
@@ -994,7 +1100,7 @@ class InsightService:
         if exclude_reply_turn_id is not None:
             latest_assistant = connection.execute(
                 """
-                SELECT id, ts FROM turns
+                SELECT id, ts, text FROM turns
                 WHERE session_id = ? AND role = 'assistant' AND id != ?
                 ORDER BY id DESC LIMIT 1
                 """,
@@ -1003,7 +1109,7 @@ class InsightService:
         else:
             latest_assistant = connection.execute(
                 """
-                SELECT id, ts FROM turns
+                SELECT id, ts, text FROM turns
                 WHERE session_id = ? AND role = 'assistant'
                 ORDER BY id DESC LIMIT 1
                 """,
@@ -1051,7 +1157,22 @@ class InsightService:
         delivered_at = insight.get("delivered_at")
         if delivered_at and str(latest_assistant["ts"]) > str(delivered_at):
             return False
-        return True
+        # Legacy delivery receipt without turn_id: require the stored prior
+        # assistant reply to actually surface this reflection before confirming.
+        count = insight["evidence_snapshot"].get("auditable_sessions", 2)
+        legacy_payload: DeliveredInsight = {
+            "insight_id": insight["id"],
+            "delivery_token": str(insight.get("delivery_token") or ""),
+            "claim_kind": insight["claim_kind"],
+            "claim_id": insight["claim_id"],
+            "reflection": (
+                f"I have noticed this across {count} conversations: "
+                f"{insight['statement_snapshot']} Does that feel accurate to you?"
+            ),
+        }
+        return reflection_surfaced_in_reply(
+            str(latest_assistant["text"] or ""), legacy_payload
+        )
 
     def commit_delivery(
         self,

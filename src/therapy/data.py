@@ -550,6 +550,7 @@ def _archived_artifact_states(
     if not isinstance(value, list):
         raise _SnapshotRejection("table", "snapshot artifact_states must be a list")
     items: list[dict[str, object]] = []
+    seen_keys: set[tuple[str, str]] = set()
     for raw in cast(list[object], value):
         if not isinstance(raw, dict):
             raise _SnapshotRejection(
@@ -585,6 +586,13 @@ def _archived_artifact_states(
             raise _SnapshotRejection(
                 "table", "snapshot artifact_states contains an invalid entry"
             )
+        logical_key = (sid, artifact)
+        if logical_key in seen_keys:
+            raise _SnapshotRejection(
+                "table",
+                "snapshot artifact_states contains duplicate session/artifact entries",
+            )
+        seen_keys.add(logical_key)
         items.append(
             {
                 "session_id": sid,
@@ -920,9 +928,38 @@ class DataSovereignty:
                 artifact_states,
             )
 
-    def validate_snapshot(self, snapshot: Mapping[str, object]) -> None:
-        """Validate archive structure and payloads without mutating live state."""
-        self._validate_snapshot(snapshot)
+    def validate_snapshot(
+        self, snapshot: Mapping[str, object], *, verify_constraints: bool = False
+    ) -> None:
+        """Validate archive structure, payloads, and optionally SQLite constraints."""
+        tables, _files, _refs, _prefs, _artifact_states = self._validate_snapshot(
+            snapshot
+        )
+        if not verify_constraints:
+            return
+        try:
+            with self._connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    connection.execute("PRAGMA defer_foreign_keys=ON")
+                    if emotion_readings_exist(connection):
+                        connection.execute(f"DELETE FROM {EMOTION_READINGS}")
+                    for table in reversed(TABLES):
+                        connection.execute(f"DELETE FROM {table}")
+                    self._insert_snapshot_rows(connection, tables)
+                    fk_violations = connection.execute(
+                        "PRAGMA foreign_key_check"
+                    ).fetchall()
+                    if fk_violations:
+                        raise _SnapshotRejection(
+                            "table", "snapshot violates foreign key constraints"
+                        )
+                finally:
+                    connection.rollback()
+        except sqlite3.Error as exc:
+            raise _SnapshotRejection(
+                "table", "snapshot violates database constraints"
+            ) from exc
 
     def prepare_restore(
         self,
@@ -1333,6 +1370,7 @@ class DataSovereignty:
             rows_filtered = 0
             preserved_live_rows = 0
             generated_rows = 0
+            generated_artifact_state_rows = 0
             artifact_states_restored = 0
             retained_tables: dict[str, list[dict[str, object]]] = tables
             with self._connect() as connection, connection:
@@ -1406,11 +1444,16 @@ class DataSovereignty:
                     retained_session_ids = {
                         str(row["id"]) for row in retained_tables["sessions"]
                     }
+                    suppressed_keys = set(suppressed_session_artifacts)
                     if artifact_states:
                         ensure_session_artifact_state_table(connection)
                         for item in artifact_states:
                             sid = str(item["session_id"])
+                            art_name = str(item["artifact"])
                             if sid not in retained_session_ids:
+                                continue
+                            if (sid, art_name) in suppressed_keys:
+                                # Superseded by a generated suppression row below.
                                 continue
                             connection.execute(
                                 """
@@ -1426,7 +1469,7 @@ class DataSovereignty:
                                 """,
                                 (
                                     sid,
-                                    str(item["artifact"]),
+                                    art_name,
                                     str(item["status"]),
                                     int(cast(int, item["attempts"])),
                                     str(item["extractor_version"]),
@@ -1434,10 +1477,11 @@ class DataSovereignty:
                                 ),
                             )
                             artifact_states_restored += 1
-                    for sid, artifact_col in suppressed_session_artifacts:
+                    for sid, artifact_col in sorted(suppressed_keys):
                         record_session_artifact_state_tx(
                             connection, sid, artifact_col, "suppressed"
                         )
+                        generated_artifact_state_rows += 1
                 if dropped_artifact_paths:
                     connection.execute(
                         "CREATE TABLE IF NOT EXISTS pending_research_unlinks ("
@@ -1521,14 +1565,15 @@ class DataSovereignty:
                 - preserved_live_rows
                 - generated_rows,
             )
+            total_generated = generated_rows + generated_artifact_state_rows
             restored: dict[str, int | str] = {
                 "rows_restored": retained_table_rows + artifact_states_restored,
                 "files_restored": max(0, len(staged) - files_filtered),
             }
             if preserved_live_rows:
                 restored["rows_preserved"] = preserved_live_rows
-            if generated_rows:
-                restored["rows_generated"] = generated_rows
+            if total_generated:
+                restored["rows_generated"] = total_generated
             if rows_filtered:
                 restored["rows_filtered"] = rows_filtered
             if files_filtered:

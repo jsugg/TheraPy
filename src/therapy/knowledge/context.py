@@ -344,6 +344,33 @@ class ContextAssembler:
                     "resolution": None,
                     "research": "",
                 }
+            from therapy.database import owner_generation
+            from therapy.knowledge.insight import (
+                _DEFER_INSIGHT_GENERATION,  # pyright: ignore[reportPrivateUsage]
+            )
+
+            with self._connect() as connection:
+                start_gen = owner_generation(connection)
+                purge_row = connection.execute(
+                    "SELECT COALESCE(MAX(id), 0) FROM privacy_purge_events"
+                ).fetchone()
+                start_purge_id = int(purge_row[0]) if purge_row is not None else 0
+                has_research_table = (
+                    connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'research_documents'"
+                    ).fetchone()
+                    is not None
+                )
+                pre_research_ids: set[int] = (
+                    {
+                        int(row[0])
+                        for row in connection.execute(
+                            "SELECT id FROM research_documents"
+                        )
+                    }
+                    if has_research_table
+                    else set()
+                )
             never_initiate = self.model.never_initiate_topics()
             never_store = self.model.never_store_topics()
             with _context_stage("insight"):
@@ -388,17 +415,50 @@ class ContextAssembler:
                     )
             except Exception:
                 research = ""
-            # Final privacy fence against any never_store boundary added mid-recall
-            # (also verify surviving claim IDs in case a purge matched an alias or quote).
+            # Final privacy and generation fence against any restore or purge
+            # (including a purge whose boundary was subsequently removed) mid-recall.
             latest_never_store = self.model.never_store_topics()
-            if latest_never_store != never_store:
-                def _not_blocked(text: str) -> bool:
-                    return not any(
-                        boundary_matches(pattern, text)
-                        for pattern in latest_never_store
-                    )
-
-                with self._connect() as connection:
+            with self._connect() as connection:
+                end_gen = owner_generation(connection)
+                end_purge_row = connection.execute(
+                    "SELECT COALESCE(MAX(id), 0) FROM privacy_purge_events"
+                ).fetchone()
+                end_purge_id = int(end_purge_row[0]) if end_purge_row is not None else 0
+                expected_gen = _DEFER_INSIGHT_GENERATION.get()
+                generation_changed = end_gen != start_gen or (
+                    expected_gen is not None and end_gen != expected_gen
+                )
+                purge_occurred = (
+                    end_purge_id != start_purge_id or latest_never_store != never_store
+                )
+                if generation_changed:
+                    empty_graph: GraphContext = {
+                        "identity": [],
+                        "preferences": [],
+                        "goals": [],
+                        "threads": [],
+                        "never_initiate": [],
+                        "walk_nodes": [],
+                        "walk_edges": [],
+                    }
+                    self._record_items("graph", 0)
+                    self._record_items("edge", 0)
+                    self._record_items("episode", 0)
+                    self._record_items("insight", 0)
+                    self._record_items("research", 0)
+                    return {
+                        "note": None,
+                        "graph": empty_graph,
+                        "episodes": [],
+                        "insight": None,
+                        "resolution": None,
+                        "research": "",
+                    }
+                surviving_nodes: set[int] = set()
+                surviving_edges: set[int] = set()
+                surviving_episodes: set[str] = set()
+                post_research_ids: set[int] = pre_research_ids
+                if purge_occurred:
                     surviving_nodes = {
                         int(row[0])
                         for row in connection.execute("SELECT id FROM nodes")
@@ -413,6 +473,23 @@ class ContextAssembler:
                             "SELECT id FROM sessions WHERE summary IS NOT NULL"
                         )
                     }
+                    post_research_ids = (
+                        {
+                            int(row[0])
+                            for row in connection.execute(
+                                "SELECT id FROM research_documents"
+                            )
+                        }
+                        if has_research_table
+                        else set()
+                    )
+            if purge_occurred:
+                def _not_blocked(text: str) -> bool:
+                    return not any(
+                        boundary_matches(pattern, text)
+                        for pattern in latest_never_store
+                    )
+
                 for key in ("identity", "preferences", "goals", "threads", "walk_nodes"):
                     graph[key] = [
                         n
@@ -456,7 +533,11 @@ class ContextAssembler:
                         resolution["statement_snapshot"]
                     ):
                         resolution = None
-                if research and not _not_blocked(research):
+                if research and (
+                    not _not_blocked(research)
+                    or not post_research_ids
+                    or bool(pre_research_ids - post_research_ids)
+                ):
                     research = ""
             graph_item_ids = {
                 node["id"]

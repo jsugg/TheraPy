@@ -227,6 +227,10 @@ class TextTurnService:
                         error_type=type(recall_error).__name__,
                     )
                     context = _empty_turn_context()
+                if self.store.transcript_generation() != generation:
+                    raise StaleTranscriptGenerationError(
+                        "Transcript changed during recall"
+                    )
                 persona = self.store.session_persona(session_id)
 
                 def resolve() -> ReplyDispatch | None:
