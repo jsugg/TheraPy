@@ -27,7 +27,7 @@ from array import array
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import lru_cache
 from io import BufferedReader, BytesIO
@@ -192,6 +192,7 @@ class TurnWriteResult:
     turn_id: int
     inserted: bool
     emotion_anchor: EmotionAnchor | None = None
+    presentation_seq: int | None = field(default=None, compare=False)
 
 
 #: A write that answers a user turn either holds the stored answer or lost to it.
@@ -4189,12 +4190,21 @@ class MemoryStore:
                 raise StaleTranscriptGenerationError("Transcript changed before acceptance")
             if submission_id is not None:
                 row = connection.execute(
-                    "SELECT id, session_id, text, language FROM turns "
+                    "SELECT id, session_id, text, language, presentation_seq FROM turns "
                     "WHERE client_turn_id = ? AND role = 'user' AND modality = 'text'",
                     (submission_id,),
                 ).fetchone()
                 if row is not None:
-                    return row["session_id"], TurnWriteResult(row["id"], False), row["text"], row["language"]
+                    return (
+                        row["session_id"],
+                        TurnWriteResult(
+                            row["id"],
+                            False,
+                            presentation_seq=cast(int | None, row["presentation_seq"]),
+                        ),
+                        row["text"],
+                        row["language"],
+                    )
             now = _utc_now()
             if session_id is None:
                 session_id = uuid.uuid4().hex
@@ -4211,12 +4221,13 @@ class MemoryStore:
                 if submission_id is not None
                 else f"http-text:{uuid.uuid4().hex}"
             )
+            presentation_seq = _next_presentation_seq(connection, session_id)
             row = connection.execute(
                 """
                 INSERT INTO turns (session_id, ts, role, modality, language, text, client_turn_id, presentation_seq)
                 VALUES (?, ?, 'user', 'text', ?, ?, ?, ?) RETURNING id
                 """,
-                (session_id, now, language, text, stored_client_turn_id, _next_presentation_seq(connection, session_id)),
+                (session_id, now, language, text, stored_client_turn_id, presentation_seq),
             ).fetchone()
             assert row is not None
             title = provisional_title(text)
@@ -4224,7 +4235,12 @@ class MemoryStore:
                 connection.execute("UPDATE sessions SET title = ? WHERE id = ? AND title IS NULL", (title, session_id))
             turn_id = cast(int, row["id"])
         wake_user_commit(self.data_dir, session_id, turn_id, expected_generation)
-        return session_id, TurnWriteResult(turn_id, True), text, language
+        return (
+            session_id,
+            TurnWriteResult(turn_id, True, presentation_seq=presentation_seq),
+            text,
+            language,
+        )
 
     @_traced_storage("memory", "add_turn")
     def add_turn_once(
@@ -4320,6 +4336,9 @@ class MemoryStore:
                             "voice intake claim is no longer current"
                         )
                 ts = _utc_now()
+                presentation_seq = _turn_presentation_seq(
+                    connection, session_id, client_turn_id
+                )
                 cursor = connection.execute(
                     """
                     INSERT INTO turns (
@@ -4339,7 +4358,7 @@ class MemoryStore:
                         language,
                         text,
                         client_turn_id,
-                        _turn_presentation_seq(connection, session_id, client_turn_id),
+                        presentation_seq,
                     ),
                 )
                 inserted_row = cursor.fetchone()
@@ -4347,7 +4366,7 @@ class MemoryStore:
                     if client_turn_id is None:
                         raise RuntimeError("SQLite did not return a turn id")
                     existing_row = connection.execute(
-                        "SELECT id FROM turns WHERE client_turn_id = ?",
+                        "SELECT id, presentation_seq FROM turns WHERE client_turn_id = ?",
                         (client_turn_id,),
                     ).fetchone()
                     if existing_row is None:
@@ -4355,7 +4374,9 @@ class MemoryStore:
                             "SQLite did not resolve the existing turn id"
                         )
                     return TurnWriteResult(
-                        turn_id=cast(int, existing_row["id"]), inserted=False
+                        turn_id=cast(int, existing_row["id"]),
+                        inserted=False,
+                        presentation_seq=cast(int | None, existing_row["presentation_seq"]),
                     )
                 turn_id = cast(int, inserted_row["id"])
                 if notify:
@@ -4409,7 +4430,12 @@ class MemoryStore:
             wake_user_commit(self.data_dir, session_id, turn_id, generation)
         if role == "user" and archive_path is not None:
             observe_archived_audio(self._quality_archive, wake_root=self._quality_wake_root)
-        return TurnWriteResult(turn_id=turn_id, inserted=True, emotion_anchor=anchor)
+        return TurnWriteResult(
+            turn_id=turn_id,
+            inserted=True,
+            emotion_anchor=anchor,
+            presentation_seq=presentation_seq,
+        )
 
     def client_turn_delivered(self, client_turn_id: str | None) -> bool:
         """Whether a non-null client turn id was durably stored."""

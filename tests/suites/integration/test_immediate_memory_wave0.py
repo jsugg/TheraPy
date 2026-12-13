@@ -1387,3 +1387,411 @@ def test_r6_exhausted_absorb_preserves_answer_ownership(
     own_text = next(r["text"] for r in rows if r["id"] == own_id)
     assert requests[-1].said("user")[-1] == own_text
     assert requests[-1].said("user") == [v1_text]
+
+
+def test_r8_takeover_commit_position_and_voice_publish_without_postcommit_read(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """R8 P1 #1, #2, #4: reply takeover retains inherited questions and voice commits return session position without post-commit reads."""
+    import asyncio
+    import sqlite3
+
+    from tests.suites.integration import test_voice_turn_pipeline as vp
+    from tests.utils.voice_pipeline_scenario import finalizing_runner
+    from therapy.integrations.pipecat import pipeline as p
+    from therapy.memory.store import MemoryStore
+
+    # 1. R8 P1 #1: Taking over an unfinished typed-batch reply retains Q2 and Q3 in the replacement request and SQLite.
+    d1 = data_dir / "takeover"
+    d1.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d1))
+        mp.setattr(p, "SmallWebRTCTransport", vp._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
+        mp.setattr(p, "_TYPED_VOICE_HOLD_DEADLINE_S", 0.35)
+        mp.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
+        store1 = MemoryStore(d1)
+        sid1: str | None = None
+        stt1 = asyncio.Event()
+        gate1 = asyncio.Event()
+        first1 = asyncio.Event()
+        calls1: list[list[str]] = []
+        v_text = "I named the dog Thor."
+        q2, q3, q4 = "What was my dog's name?", "How old is he?", "One more thought."
+        vp._simulate_stt_on_release(mp, [v_text], blocked_until=stt1)  # pyright: ignore[reportPrivateUsage]
+        orig_llm = p.DeterministicTestLLM.process_frame
+
+        async def _delay_first(
+            self: p.DeterministicTestLLM, frame: object, direction: object
+        ) -> None:
+            if isinstance(frame, p.LLMContextFrame):
+                calls1.append(
+                    [
+                        str(cast(dict[str, object], m).get("content", ""))
+                        for m in frame.context.get_messages()
+                        if isinstance(m, dict) and cast(dict[str, object], m).get("role") == "user"
+                    ]
+                )
+                if len(calls1) == 1:
+                    first1.set()
+                    await gate1.wait()
+            await orig_llm(self, frame, direction)  # type: ignore[arg-type]
+
+        mp.setattr(p.DeterministicTestLLM, "process_frame", _delay_first)
+
+        async def _deliver_takeover(
+            handler: vp._AppMessageHandler, tr: object  # pyright: ignore[reportPrivateUsage]
+        ) -> None:
+            nonlocal sid1
+            await vp._deliver_audio_turn(handler, tr, "takeover-v1")  # pyright: ignore[reportPrivateUsage]
+            await vp._until(lambda: store1.voice_intake("takeover-v1") is not None, "V1", 4)  # pyright: ignore[reportPrivateUsage]
+            intake1 = store1.voice_intake("takeover-v1")
+            assert intake1 is not None
+            sid1 = intake1.session_id
+            try:
+                for q in (q2, q3):
+                    await handler(tr, {"type": "user_text", "text": q}, "client")
+                await asyncio.wait_for(first1.wait(), 5)
+                await handler(tr, {"type": "user_text", "text": q4}, "client")
+                stt1.set()
+                await vp._until(lambda: len(calls1) >= 2, "replacement request", 4)  # pyright: ignore[reportPrivateUsage]
+                await vp._until(  # pyright: ignore[reportPrivateUsage]
+                    lambda: (i := store1.voice_intake("takeover-v1")) is not None
+                    and i.state == "completed",
+                    "takeover completed",
+                    5,
+                )
+            finally:
+                gate1.set()
+                stt1.set()
+
+        with finalizing_runner(15) as runner1:
+            vp._run_bot_with_delivery(mp, _deliver_takeover, runner=runner1)  # pyright: ignore[reportPrivateUsage]
+
+        assert sid1 is not None
+        assert calls1[0] == [q2, q3]
+        assert calls1[1] == [v_text, q2, q3, q4]
+        rows1 = store1.session_turns_with_causal_fields(sid1)
+        for text_item in (q2, q3, q4, v_text):
+            row = next(r for r in rows1 if r["text"] == text_item)
+            assert row["covered_by_reply"] is not None or any(
+                a["answers_turn_id"] == row["id"] for a in rows1
+            )
+
+    # 2. R8 P1 #2 & #4: With prior conversation rows (global ID != session position) AND
+    #    turn_presentation_seq failing unconditionally, voice commits carry exact presentation_seq
+    #    from add_turn_once, publish immediately, and preserve two-recording answer ownership.
+    d2 = data_dir / "commit-pseq"
+    d2.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d2))
+        mp.setattr(p, "SmallWebRTCTransport", vp._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
+        mp.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
+        store2 = MemoryStore(d2)
+        prior = store2.create_session()
+        store2.add_turn(prior, "user", "text", "en", "prior one")
+        store2.add_turn(prior, "user", "text", "en", "prior two")
+        sid2 = store2.create_session()
+        pseq_calls: list[int] = []
+
+        def _fail_pseq(self: MemoryStore, session_id: str, turn_id: int) -> int | None:
+            del self, session_id
+            pseq_calls.append(turn_id)
+            raise sqlite3.OperationalError("database is locked")
+
+        mp.setattr(MemoryStore, "turn_presentation_seq", _fail_pseq)
+        g1, g2 = asyncio.Event(), asyncio.Event()
+
+        class _Gates:
+            n = 0
+
+            async def wait(self) -> None:
+                self.n += 1
+                await (g1 if self.n == 1 else g2).wait()
+
+        v1_t, v2_t, q_t = "My dog is called Thor.", "Second recording.", "What is my dog's name?"
+        vp._simulate_stt_on_release(  # pyright: ignore[reportPrivateUsage]
+            mp, [v1_t, v2_t], blocked_until=cast(asyncio.Event, _Gates())
+        )
+        reqs2 = vp._answers_by_name(mp)  # pyright: ignore[reportPrivateUsage]
+
+        async def _deliver_two_fault(
+            handler: vp._AppMessageHandler, tr: object  # pyright: ignore[reportPrivateUsage]
+        ) -> None:
+            await vp._deliver_audio_turn(handler, tr, "v1-pseq")  # pyright: ignore[reportPrivateUsage]
+            await vp._until(lambda: store2.voice_intake("v1-pseq") is not None, "v1", 4)  # pyright: ignore[reportPrivateUsage]
+            await vp._deliver_audio_turn(handler, tr, "v2-pseq")  # pyright: ignore[reportPrivateUsage]
+            await vp._until(lambda: store2.voice_intake("v2-pseq") is not None, "v2", 4)  # pyright: ignore[reportPrivateUsage]
+            await handler(tr, {"type": "user_text", "text": q_t}, "client")
+            try:
+                g1.set()
+                await vp._until(  # pyright: ignore[reportPrivateUsage]
+                    lambda: (i := store2.voice_intake("v1-pseq")) is not None
+                    and i.state == "completed",
+                    "v1 answered",
+                    6,
+                )
+                assert reqs2[0].said("user") == [v1_t]
+                raw_wire = cast(
+                    list[object], tr.output_processor.messages  # type: ignore[attr-defined]
+                )
+                wire_texts: list[object] = [
+                    cast(dict[str, object], m).get("text")
+                    for m in raw_wire
+                    if isinstance(m, dict)
+                    and cast(dict[str, object], m).get("type") == "transcript"
+                ]
+                assert v1_t in wire_texts
+            finally:
+                g1.set()
+                g2.set()
+            await vp._until(  # pyright: ignore[reportPrivateUsage]
+                lambda: (i := store2.voice_intake("v2-pseq")) is not None
+                and i.state == "completed",
+                "v2 answered",
+                8,
+            )
+
+        with finalizing_runner(20) as runner2:
+            vp._run_bot_with_delivery(  # pyright: ignore[reportPrivateUsage]
+                mp, _deliver_two_fault, new_session=False, resume_session_id=sid2, runner=runner2
+            )
+        final2 = store2.session_turns_with_causal_fields(sid2)
+        q_row2 = next(r for r in final2 if r["text"] == q_t)
+        assert (
+            sum(1 for r in final2 if r["role"] == "assistant" and r["answers_turn_id"] == q_row2["id"])
+            == 1
+        )
+
+
+def test_r8_http_pending_note_conflict_offloop_and_bounded_reads(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """R8 P1 #3, P2 #7, #8 & R7 mutation coverage: HTTP pending-note/conflict/off-loop and bounded live batch/absorb reads."""
+    import asyncio
+    import sqlite3
+    import threading
+    import time
+    from collections.abc import Awaitable, Callable
+    from concurrent.futures import ThreadPoolExecutor
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.suites.integration import test_voice_turn_pipeline as vp
+    from tests.utils.voice_pipeline_scenario import finalizing_runner
+    from therapy.dialogue import responder, text_turn
+    from therapy.integrations.pipecat import pipeline as p
+    from therapy.memory.store import MemoryStore
+    from therapy.server import app as server_app
+
+    # 1. R8 P1 #3 & R7 HTTP conflict: persistent pseq/pending busy errors return HTTP 200
+    #    at hold cap WITH pending-recording note (when pending) and quickly without 409 (when idle).
+    for mode in ("idle-pseq", "pending-pseq", "pending-busy"):
+        sub = data_dir / f"http-{mode}"
+        sub.mkdir()
+        with monkeypatch.context() as mp:
+            mp.setenv("THERAPY_DATA_DIR", str(sub))
+            mp.setenv("THERAPY_TEST_MODE", "1")
+            mp.setattr(text_turn, "_HTTP_VOICE_HOLD_DEADLINE_S", 0.35)
+            mp.setattr(text_turn, "recognized_reply_observation_s", lambda: 2.0)
+            _reset_app_singletons()
+            store = MemoryStore(sub)
+            sid = store.create_session()
+            if mode.startswith("pending"):
+                store.accept_voice_intake(sid, f"rec-{mode}", b"\x01\x02" * 1600, 16000)
+            seen_history: list[dict[str, str]] = []
+            orig_respond = responder._DeterministicResponder.respond  # pyright: ignore[reportPrivateUsage]
+
+            async def _rec(
+                self: responder._DeterministicResponder,  # pyright: ignore[reportPrivateUsage]
+                text: str,
+                context: object,
+                *,
+                _hist: list[dict[str, str]] = seen_history,
+                _orig: Callable[..., Awaitable[str]] = orig_respond,
+                **kwargs: object,
+            ) -> str:
+                raw_hist = kwargs.get("history")
+                if isinstance(raw_hist, list):
+                    _hist.extend(cast(list[dict[str, str]], raw_hist))
+                return await _orig(self, text, context, **kwargs)
+
+            def _busy(*_args: object, **_kwargs: object) -> object:
+                raise sqlite3.OperationalError("database is locked")
+
+            mp.setattr(responder._DeterministicResponder, "respond", _rec)  # pyright: ignore[reportPrivateUsage]
+            if mode in ("idle-pseq", "pending-pseq"):
+                mp.setattr(MemoryStore, "turn_presentation_seq", _busy)
+            if mode == "pending-busy":
+                mp.setattr(MemoryStore, "has_earlier_pending_voice_intakes", _busy)
+            with TestClient(server_app.app, raise_server_exceptions=False) as client:
+                t0 = time.monotonic()
+                resp = cast(
+                    httpx.Response,
+                    client.post(  # pyright: ignore[reportUnknownMemberType]
+                        "/api/turn",
+                        json={
+                            "text": "Did you get my recording?",
+                            "session_id": sid,
+                            "language": "en",
+                        },
+                    ),
+                )
+                dt = time.monotonic() - t0
+            assert resp.status_code == 200, (mode, resp.status_code, resp.text)
+            assert dt < 1.8, (mode, dt)
+            has_note = any(
+                m.get("content") == text_turn._HTTP_VOICE_STILL_TRANSCRIBING_NOTE  # pyright: ignore[reportPrivateUsage]
+                for m in seen_history
+            )
+            assert has_note is mode.startswith("pending"), (mode, seen_history)
+
+    # 2. R8 P2 #8: slow optional turn_presentation_seq runs off the event loop so /health responds < 0.5s.
+    sub_loop = data_dir / "http-loop"
+    sub_loop.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(sub_loop))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+        store_l = MemoryStore(sub_loop)
+        sid_l = store_l.create_session()
+        entered_l, release_l = threading.Event(), threading.Event()
+        orig_pseq_l = MemoryStore.turn_presentation_seq
+
+        def _slow_pseq(self: MemoryStore, session_id: str, turn_id: int) -> int | None:
+            if session_id == sid_l:
+                entered_l.set()
+                release_l.wait(1.5)
+            return orig_pseq_l(self, session_id, turn_id)
+
+        mp.setattr(MemoryStore, "turn_presentation_seq", _slow_pseq)
+        with TestClient(server_app.app) as client_l:
+            def _post_turn() -> httpx.Response:
+                return cast(
+                    httpx.Response,
+                    client_l.post(  # pyright: ignore[reportUnknownMemberType]
+                        "/api/turn",
+                        json={
+                            "text": "Good morning",
+                            "session_id": sid_l,
+                            "language": "en",
+                        },
+                    ),
+                )
+
+            with ThreadPoolExecutor(1) as pool:
+                post_fut = pool.submit(_post_turn)
+                try:
+                    assert entered_l.wait(4.0)
+                    t_h = time.monotonic()
+                    health = cast(
+                        httpx.Response,
+                        client_l.get("/health"),  # pyright: ignore[reportUnknownMemberType]
+                    )
+                    health_dt = time.monotonic() - t_h
+                finally:
+                    release_l.set()
+                assert health.status_code == 200
+                assert post_fut.result(timeout=5.0).status_code == 200
+                assert health_dt < 0.5, health_dt
+
+    # 3. R8 P2 #7 + R7 typed/absorb in-flight read bounds:
+    #    (a) 6-question typed batch with 650 ms owed_reconnect_reply reads shares one 0.5s deadline.
+    sub_batch = data_dir / "batch-deadline"
+    sub_batch.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(sub_batch))
+        mp.setattr(p, "SmallWebRTCTransport", vp._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
+        mp.setattr(p, "_TYPED_VOICE_HOLD_DEADLINE_S", 0.35)
+        mp.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
+        store_b = MemoryStore(sub_batch)
+        sid_b = store_b.create_session()
+        stt_b = asyncio.Event()
+        vp._simulate_stt_on_release(mp, ["Background recording."], blocked_until=stt_b)  # pyright: ignore[reportPrivateUsage]
+        calls_b = vp._answers_by_name(mp)  # pyright: ignore[reportPrivateUsage]
+        orig_run = p.run_in_thread
+        slow_release = threading.Event()
+
+        async def _slow_owed(
+            kind: object, fn: Callable[..., object], *args: object, **kwargs: object
+        ) -> object:
+            if getattr(fn, "__name__", "") == "owed_reconnect_reply":
+                def _blocked() -> object:
+                    slow_release.wait(1.0)
+                    return fn(*args, **kwargs)
+
+                return await orig_run(kind, _blocked)  # type: ignore[arg-type]
+            return await orig_run(kind, fn, *args, **kwargs)  # type: ignore[arg-type]
+
+        mp.setattr(p, "run_in_thread", _slow_owed)
+
+        async def _deliver_batch(
+            handler: vp._AppMessageHandler, tr: object  # pyright: ignore[reportPrivateUsage]
+        ) -> None:
+            await vp._deliver_audio_turn(handler, tr, "batch-v1")  # pyright: ignore[reportPrivateUsage]
+            await vp._until(lambda: store_b.voice_intake("batch-v1") is not None, "v1", 4)  # pyright: ignore[reportPrivateUsage]
+            t_start = time.monotonic()
+            for q in ("Q1", "Q2", "Q3", "Q4", "Q5", "Q6"):
+                await handler(tr, {"type": "user_text", "text": q}, "client")
+            try:
+                await vp._until(lambda: bool(calls_b), "batch provider", 4)  # pyright: ignore[reportPrivateUsage]
+                batch_dt = time.monotonic() - t_start
+                assert batch_dt < 1.5, batch_dt
+                assert calls_b[0].said("user") == ["Q1", "Q2", "Q3", "Q4", "Q5", "Q6"]
+            finally:
+                slow_release.set()
+                stt_b.set()
+
+        with finalizing_runner(15) as runner_b:
+            vp._run_bot_with_delivery(  # pyright: ignore[reportPrivateUsage]
+                mp, _deliver_batch, new_session=False, resume_session_id=sid_b, runner=runner_b
+            )
+
+    #    (b) Blocked voice-absorb has_earlier_pending_voice_intakes read is bounded so voice answers promptly.
+    sub_abs = data_dir / "absorb-deadline"
+    sub_abs.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(sub_abs))
+        mp.setattr(p, "SmallWebRTCTransport", vp._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
+        mp.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
+        store_a = MemoryStore(sub_abs)
+        sid_a = store_a.create_session()
+        abs_release = threading.Event()
+        orig_pending_a = MemoryStore.has_earlier_pending_voice_intakes
+
+        def _block_absorb(
+            self: MemoryStore, session_id: str, before_pseq: int
+        ) -> bool:
+            if session_id == sid_a:
+                abs_release.wait(10.0)
+            return orig_pending_a(self, session_id, before_pseq)
+
+        mp.setattr(MemoryStore, "has_earlier_pending_voice_intakes", _block_absorb)
+        vp._simulate_stt_on_release(mp, ["I named the dog Thor."])  # pyright: ignore[reportPrivateUsage]
+        calls_a = vp._answers_by_name(mp)  # pyright: ignore[reportPrivateUsage]
+
+        async def _deliver_abs(
+            handler: vp._AppMessageHandler, tr: object  # pyright: ignore[reportPrivateUsage]
+        ) -> None:
+            t_start = time.monotonic()
+            await vp._deliver_audio_turn(handler, tr, "abs-v1")  # pyright: ignore[reportPrivateUsage]
+            try:
+                await vp._until(  # pyright: ignore[reportPrivateUsage]
+                    lambda: (i := store_a.voice_intake("abs-v1")) is not None
+                    and i.state == "completed",
+                    "voice answered despite blocked absorb read",
+                    8,
+                )
+                assert time.monotonic() - t_start < 7.5
+                assert calls_a
+                assert calls_a[0].said("user") == ["I named the dog Thor."]
+            finally:
+                abs_release.set()
+
+        with finalizing_runner(15) as runner_a:
+            vp._run_bot_with_delivery(  # pyright: ignore[reportPrivateUsage]
+                mp, _deliver_abs, new_session=False, resume_session_id=sid_a, runner=runner_a
+            )

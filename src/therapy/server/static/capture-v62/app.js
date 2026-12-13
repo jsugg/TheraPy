@@ -806,12 +806,19 @@ new MutationObserver(() => {
 // A refused hold not yet told; a switch, a new press or a newer failure takes it back.
 let pendingCaptureFailure = null;
 
+function clearPendingTypedEchoes() {
+  while (pendingTypedEchoes.length > 0) {
+    clearTimeout(pendingTypedEchoes.shift().timer);
+  }
+}
+
 function resetTranscript(preserveConversationOwnership = false) {
   conversationViewGeneration += 1;
   conversationInterruptedByHide = false;
   chatFollowsEnd = true;
   chatScrollTop = 0;
   pendingCaptureFailure?.abort();
+  clearPendingTypedEchoes();
   if (!preserveConversationOwnership) setConversationOwnershipToken(crypto.randomUUID());
   renderedLanguage = "";
   setOpenSession(null);
@@ -1151,7 +1158,18 @@ function scrollTranscriptToLatest() {
   requestAnimationFrame(scrollChatToEnd);
 }
 
-function reconcileTypedEcho(text, language, turnId = null) {
+function reconcileTypedEcho(text, language, turnId = null, sessionId = null, sourceChannel = null) {
+  for (let i = pendingTypedEchoes.length - 1; i >= 0; i -= 1) {
+    const p = pendingTypedEchoes[i];
+    const staleElement = !p.element?.isConnected;
+    const wrongOwner = p.ownershipToken && p.ownershipToken !== conversationOwnershipToken;
+    const wrongChannel = sourceChannel && p.channel && p.channel !== sourceChannel;
+    const wrongSession = sessionId && p.sessionId && p.sessionId !== sessionId;
+    if (staleElement || wrongOwner || wrongChannel || wrongSession) {
+      clearTimeout(p.timer);
+      pendingTypedEchoes.splice(i, 1);
+    }
+  }
   const index = pendingTypedEchoes.findIndex((pending) => pending.text === text);
   if (index < 0) return false;
   const [{ element, timer }] = pendingTypedEchoes.splice(index, 1);
@@ -7588,15 +7606,31 @@ async function connect(
           !msg.has_audio &&
           !msg.turn_id;
         if (!transcriptEventInSnapshot(msg) && !upgradePersistedMessage(msg.role, msg.text, msg)
-            && (!isTypedTranscript || !reconcileTypedEcho(msg.text, msg.language, msg.id ?? msg.row_id ?? null))) {
-          const before = chat.lastChild;
-          addMessage(msg.role, msg.text, msg.language, msg);
-          if (sentAt?.isConnected) {
-            // A language divider travels with the message it introduces.
-            const appended = [];
-            for (let node = before ? before.nextSibling : chat.firstChild;
-              node; node = node.nextSibling) appended.push(node);
-            sentAt.replaceWith(...appended);
+            && (!isTypedTranscript || !reconcileTypedEcho(
+              msg.text,
+              msg.language,
+              msg.id ?? msg.row_id ?? null,
+              msg.session_id ?? null,
+              dataChannel,
+            ))) {
+          const added = addMessage(msg.role, msg.text, msg.language, msg);
+          if (sentAt?.isConnected && added?.isConnected) {
+            const msgPseq = Number.isSafeInteger(msg.presentation_seq) ? msg.presentation_seq : null;
+            let blockedByDurable = false;
+            if (msgPseq !== null) {
+              for (let node = sentAt.nextElementSibling; node; node = node.nextElementSibling) {
+                if (node === added) continue;
+                if (node.dataset?.presentationSeq !== undefined
+                    && Number(node.dataset.presentationSeq) <= msgPseq) {
+                  blockedByDurable = true;
+                  break;
+                }
+              }
+            }
+            if (!blockedByDurable) {
+              sentAt.replaceWith(added);
+              rederiveLanguageDividers();
+            }
           }
         }
         persistTranscriptEvent(msg);

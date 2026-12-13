@@ -7670,22 +7670,21 @@ class UserTurnAssembler(FrameProcessor):
                 and isinstance(generation, int)
                 and self._absorb_held_typed is not None
             ):
-                min_voice_pseq = min(
-                    (
-                        turn.presentation_seq
-                        if turn.presentation_seq is not None
-                        else turn.id
-                    )
+                known_pseqs = [
+                    turn.presentation_seq
                     for _, _, turn in committed
-                )
+                    if turn.presentation_seq is not None
+                ]
+                min_voice_pseq = min(known_pseqs) if known_pseqs else -1
                 absorbed_typed, _absorb_uncertain = await self._absorb_held_typed(
                     generation, min_voice_pseq
                 )
                 # Always isolate voice requests from later unanswered turns that
                 # were NOT absorbed into this request's ownership (whether due to
                 # a second still-pending recording, a transient read error, or an
-                # HTTP arrival after absorption). Covered/absorbed rows and
-                # already-answered rows remain eligible in `_reconcile_context`.
+                # HTTP arrival after absorption). Covered/absorbed rows,
+                # inherited replaced-reply rows, and already-answered rows remain
+                # eligible in `_reconcile_context`.
                 frame.metadata[_EXCLUDE_LATER_UNANSWERED_PSEQ] = min_voice_pseq
                 if absorbed_typed:
                     abs_epoch = max(
@@ -15683,9 +15682,10 @@ async def run_bot(
                 claim_holds.recording_has_words(client_turn_id, voice_claim)
             _ensure_session_for_user_turn()
             inserted = True
+            stored_pseq: int | None = None
             try:
                 if client_turn_id is None:
-                    stored_turn_id = store.add_turn(
+                    write = store.add_turn_once(
                         session_id,
                         "user",
                         VOICE,
@@ -15694,6 +15694,9 @@ async def run_bot(
                         audio=audio,
                         sample_rate=16_000,
                     )
+                    inserted = write.inserted
+                    stored_turn_id = write.turn_id
+                    stored_pseq = write.presentation_seq
                 else:
                     if voice_claim is not None:
                         recording = emotion_recordings.pop(voice_claim, None)
@@ -15716,6 +15719,7 @@ async def run_bot(
                         anchor = write.emotion_anchor
                     inserted = write.inserted
                     stored_turn_id = write.turn_id
+                    stored_pseq = write.presentation_seq
             except Exception:
                 _persisted("audio", "error")
                 raise
@@ -15754,27 +15758,6 @@ async def run_bot(
                 raise
         else:
             _persisted("observation", "success")
-        stored_pseq: int | None = None
-        pseq_delay = 0.01
-        for attempt in range(1, _CONTEXT_RECONCILE_ATTEMPTS + 1):
-            try:
-                stored_pseq = store.turn_presentation_seq(session_id, stored_turn_id)
-                break
-            except (OSError, sqlite3.Error) as pseq_error:
-                emit_event(
-                    "voice.store_read_failed",
-                    severity=logging.WARNING,
-                    component="voice",
-                    operation="voice_commit_presentation_seq",
-                    outcome="retry" if attempt < _CONTEXT_RECONCILE_ATTEMPTS else "degraded",
-                    error_type=type(pseq_error).__name__,
-                    retry_count=attempt,
-                    pc_id=webrtc_connection.pc_id,
-                    session_id=session_id,
-                )
-                if attempt < _CONTEXT_RECONCILE_ATTEMPTS:
-                    time.sleep(pseq_delay)
-                    pseq_delay = min(pseq_delay * 2, 0.05)
         return PersistedVoiceTurn(
             id=stored_turn_id, session_id=session_id, text=text, language=language,
             emotion_recording=recording, emotion_anchor=anchor,
@@ -17872,18 +17855,37 @@ async def run_bot(
                 primary_row = _answered_turn(request)
                 if primary_row is not None:
                     covered_set.add(primary_row)
+                generation = request.metadata.get(_REPLY_GENERATION)
+                obligation = (
+                    reply_ledger.obligation(generation)
+                    if isinstance(generation, int)
+                    else None
+                )
+                if obligation is not None:
+                    covered_set.update(obligation.replaced_user_rows)
+                voice_pseqs = [
+                    pseq_by_id[vt.row]
+                    for vt in request.voice_turns
+                    if vt.row in pseq_by_id
+                ]
+                cutoff: int | None = (
+                    min(voice_pseqs)
+                    if voice_pseqs
+                    else (exclude_after if exclude_after >= 0 else None)
+                )
                 isolated_ids: set[int] = set()
-                for turn_row in turns:
-                    if turn_row.get("role") != "user":
-                        continue
-                    raw_tid = turn_row.get("id")
-                    if (
-                        isinstance(raw_tid, int)
-                        and raw_tid not in covered_set
-                        and raw_tid not in answered_user_ids
-                        and pseq_by_id.get(raw_tid, raw_tid) > exclude_after
-                    ):
-                        isolated_ids.add(raw_tid)
+                if cutoff is not None:
+                    for turn_row in turns:
+                        if turn_row.get("role") != "user":
+                            continue
+                        raw_tid = turn_row.get("id")
+                        if (
+                            isinstance(raw_tid, int)
+                            and raw_tid not in covered_set
+                            and raw_tid not in answered_user_ids
+                            and pseq_by_id.get(raw_tid, raw_tid) > cutoff
+                        ):
+                            isolated_ids.add(raw_tid)
                 if isolated_ids:
                     request.history_excluding_rows = (
                         request.history_excluding_rows | frozenset(isolated_ids)
@@ -21568,13 +21570,15 @@ async def run_bot(
             async with user_turn_assembler._boundaries:  # pyright: ignore[reportPrivateUsage]
                 owned_rows = reply_ledger.owned_user_rows()
                 remaining_batch: list[_HeldTypedEntry] = []
+                # Share one release deadline across the entire batch so N slow
+                # ownership checks never add N * 0.5s after the 8-second hold cap.
+                owed_deadline = time.monotonic() + 0.5
                 for item in batch:
                     if item.turn_id in owned_rows:
                         continue
                     owed_ok = False
                     owed: object = None
                     owed_delay = _CONTEXT_RECONCILE_RETRY_BASE_S
-                    owed_deadline = time.monotonic() + 0.5
                     for attempt in range(1, _CONTEXT_RECONCILE_ATTEMPTS + 1):
                         rem_owed = owed_deadline - time.monotonic()
                         if rem_owed <= 0:

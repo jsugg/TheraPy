@@ -504,3 +504,119 @@ def test_waiting_subline_skips_voice_placeholder_and_keeps_fifo_across_rapid_sen
         "(els) => els.slice(-2).map((e) => e.dataset.turnId || null)"
     )
     assert order_ids == ["73", "72"]
+
+    # 8. R8 P2 #5: recording placeholder + typed question + intervening assistant reply (pseq=3)
+    #    followed by voice transcript (pseq=1) renders [voice, typed, assistant].
+    app.page.evaluate(
+        """() => {
+            const entry = {
+                turnId: "voice-order-2",
+                sessionId: openSessionId,
+                pendingSince: performance.now(),
+                ackTimer: null,
+                resolutionTimer: null,
+            };
+            audioTurnOutbox.set(entry.turnId, entry);
+            ensurePendingAudioTurnBubble(entry);
+        }"""
+    )
+    app.receive({"type": "audio_turn_received", "turn_id": "voice-order-2"})
+    app.type_message("Did you hear that one?")
+    app.receive(
+        {
+            "type": "transcript",
+            "role": "user",
+            "modality": "text",
+            "row_id": 82,
+            "language": "en",
+            "text": "Did you hear that one?",
+        }
+    )
+    app.receive(
+        {
+            "type": "transcript",
+            "role": "assistant",
+            "modality": "text",
+            "id": 83,
+            "presentation_seq": 3,
+            "language": "en",
+            "text": "Your recording is still being transcribed.",
+            "session_id": sid,
+            "pc_id": peer_id,
+        }
+    )
+    app.receive(
+        {
+            "type": "transcript",
+            "role": "user",
+            "modality": "voice",
+            "turn_id": "voice-order-2",
+            "has_audio": True,
+            "id": 84,
+            "presentation_seq": 1,
+            "language": "en",
+            "text": "Here is the second recording.",
+            "session_id": sid,
+            "pc_id": peer_id,
+        }
+    )
+    tail_ids = app.page.locator("#chat .msg[data-turn-id]").evaluate_all(
+        "(els) => els.slice(-3).map((e) => e.dataset.turnId)"
+    )
+    assert tail_ids == ["84", "82", "83"]
+
+    # 9. R8 P2 #6: switching conversations before an old typed echo arrives never lets that
+    #    obsolete pending echo steal a row ID in the new conversation.
+    dup_words = "Could we talk?"
+    app.type_message(dup_words)
+    prev_peers = app.page.evaluate("() => window.__rtc.peers.length")
+    app.api["/api/voice/disconnect"] = {"ok": True}
+    app.api["/api/offer"] = {**app.api["/api/offer"], "session_id": None}
+    app.page.evaluate("async () => { await switchConversation({newSession: true}); }")
+    app.page.wait_for_function(
+        "(n) => window.__rtc.peers.length > n && connectionAttempt === null",
+        arg=prev_peers,
+    )
+    app.drive("connected")
+    app.open_channel()
+    app.page.wait_for_function("() => isActiveChannel()")
+    app.receive(
+        {
+            "type": "session",
+            "session_id": "next-session-r8",
+            "pc_id": app.peer_id(),
+            "resumed": False,
+            "turns": [],
+        }
+    )
+    for row_num in (91, 92):
+        app.type_message(dup_words)
+        app.receive(
+            {
+                "type": "transcript",
+                "role": "user",
+                "modality": "text",
+                "row_id": row_num,
+                "language": "en",
+                "text": dup_words,
+                "session_id": "next-session-r8",
+                "pc_id": app.peer_id(),
+            }
+        )
+    app.receive(
+        {
+            "type": "turn_waiting",
+            "session_id": "next-session-r8",
+            "turn_id": 92,
+            "reason": "voice_transcribing",
+            "text": dup_words,
+        }
+    )
+    switched_ids = app.page.locator(".msg.user[data-typed-turn]").evaluate_all(
+        "(els) => els.map((e) => e.dataset.turnId || null)"
+    )
+    switched_anchor = app.page.locator(".msg-waiting-subline").evaluate_all(
+        "(els) => els.map((e) => Array.from(document.querySelectorAll('.msg.user[data-typed-turn]')).indexOf(e.previousElementSibling) + 1)"
+    )
+    assert switched_ids == ["91", "92"]
+    assert switched_anchor == [2]

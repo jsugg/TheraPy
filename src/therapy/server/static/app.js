@@ -689,8 +689,15 @@ new MutationObserver(() => {
   );
 }).observe(chat, { childList: true });
 
+function clearPendingTypedEchoes() {
+  while (pendingTypedEchoes.length > 0) {
+    clearTimeout(pendingTypedEchoes.shift().timer);
+  }
+}
+
 function resetTranscript(preserveConversationOwnership = false) {
   conversationViewGeneration += 1;
+  clearPendingTypedEchoes();
   if (!preserveConversationOwnership) setConversationOwnershipToken(crypto.randomUUID());
   renderedLanguage = "";
   setOpenSession(null);
@@ -878,7 +885,18 @@ function scrollTranscriptToLatest() {
   requestAnimationFrame(scrollChatToEnd);
 }
 
-function reconcileTypedEcho(text, language, turnId = null) {
+function reconcileTypedEcho(text, language, turnId = null, sessionId = null, sourceChannel = null) {
+  for (let i = pendingTypedEchoes.length - 1; i >= 0; i -= 1) {
+    const p = pendingTypedEchoes[i];
+    const staleElement = !p.element?.isConnected;
+    const wrongOwner = p.ownershipToken && p.ownershipToken !== conversationOwnershipToken;
+    const wrongChannel = sourceChannel && p.channel && p.channel !== sourceChannel;
+    const wrongSession = sessionId && p.sessionId && p.sessionId !== sessionId;
+    if (staleElement || wrongOwner || wrongChannel || wrongSession) {
+      clearTimeout(p.timer);
+      pendingTypedEchoes.splice(i, 1);
+    }
+  }
   const index = pendingTypedEchoes.findIndex((pending) => pending.text === text);
   if (index < 0) return false;
   const [{ element, timer }] = pendingTypedEchoes.splice(index, 1);
@@ -6718,7 +6736,13 @@ async function connect(
           !msg.has_audio &&
           !msg.turn_id;
         if (!transcriptEventInSnapshot(msg) && !upgradePersistedMessage(msg.role, msg.text, msg)
-            && (!isTypedTranscript || !reconcileTypedEcho(msg.text, msg.language, msg.id ?? msg.row_id ?? null))) {
+            && (!isTypedTranscript || !reconcileTypedEcho(
+              msg.text,
+              msg.language,
+              msg.id ?? msg.row_id ?? null,
+              msg.session_id ?? null,
+              dataChannel,
+            ))) {
           const before = chat.lastChild;
           addMessage(msg.role, msg.text, msg.language, msg);
           if (sentAt?.isConnected) {

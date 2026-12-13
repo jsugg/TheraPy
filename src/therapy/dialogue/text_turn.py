@@ -138,8 +138,16 @@ class TextTurnService:
             bound = deadline if read_deadline is None else min(deadline, read_deadline)
             delay_s = 0.02
             while True:
+                rem = bound - loop.time()
+                if rem <= 0:
+                    return False, None
                 try:
-                    return True, fn(*args, **kwargs)
+                    async with asyncio.timeout(rem):
+                        return True, await run_in_thread(
+                            WorkloadClass.REALTIME, fn, *args, **kwargs
+                        )
+                except TimeoutError:
+                    return False, None
                 except (OSError, sqlite3.Error):
                     rem = bound - loop.time()
                     if rem <= 0:
@@ -147,9 +155,9 @@ class TextTurnService:
                     await asyncio.sleep(min(delay_s, rem))
                     delay_s = min(delay_s * 2, 0.1)
 
-        # Bound optional presentation-sequence lookup so a persistently busy
-        # sequence read never consumes the entire observation budget or turns
-        # into a false "already has an active attempt" conflict.
+        # Bound optional presentation-sequence lookup off the event loop so a slow
+        # or persistently busy read never stalls peer routes (/health), never
+        # consumes the observation budget, and falls back to the committed position.
         pseq_deadline = min(deadline, accepted_at + min(0.25, _HTTP_VOICE_HOLD_DEADLINE_S * 0.25))
         pseq_ok, typed_pseq = await _retry_store_read(
             self.store.turn_presentation_seq,
@@ -157,8 +165,8 @@ class TextTurnService:
             accepted.turn_id,
             read_deadline=pseq_deadline,
         )
-        if not pseq_ok:
-            typed_pseq = None
+        if not pseq_ok or typed_pseq is None:
+            typed_pseq = accepted.presentation_seq
         obs_task: asyncio.Task[object] | None = None
         if accepted.inserted:
             # Run observation on an independent background lifecycle so a slow
@@ -187,6 +195,7 @@ class TextTurnService:
         processing_failed = False
         safety_action = False
         last_store_error: Exception | None = None
+        blocked_before_voice_deadline = False
         while True:
             try:
                 if self.store.transcript_generation() != generation:
@@ -215,17 +224,6 @@ class TextTurnService:
                         raise last_store_error
                     raise AnswerMembershipConflict("The HTTP question already has an active attempt")
                 allow_pending_voice = now_mono >= voice_hold_deadline
-                voice_still_transcribing = False
-                if allow_pending_voice:
-                    if typed_pseq is None:
-                        try:
-                            typed_pseq = self.store.turn_presentation_seq(active, accepted.turn_id)
-                        except (OSError, sqlite3.Error):
-                            typed_pseq = None
-                    if typed_pseq is not None:
-                        voice_still_transcribing = bool(
-                            self.store.has_earlier_pending_voice_intakes(active, typed_pseq)
-                        )
                 attempt = uuid.uuid4().hex
                 provider_budget = min(remaining, FOREGROUND_REPLY_DEADLINE_S)
                 admitted = self.store.admit_reconnect_answer(
@@ -234,6 +232,9 @@ class TextTurnService:
                     refund_window_seconds=warm_timeout_s(), expected_generation=generation,
                     oldest_first=True, allow_earlier_pending_voice=allow_pending_voice,
                 )
+                if not admitted and not allow_pending_voice:
+                    if self.store.reconnect_lease_expiry(active, accepted.turn_id) is None:
+                        blocked_before_voice_deadline = True
                 last_store_error = None
             except (OSError, sqlite3.Error) as store_error:
                 last_store_error = store_error
@@ -243,6 +244,33 @@ class TextTurnService:
                 await asyncio.sleep(min(0.05, rem))
                 continue
             if admitted:
+                voice_still_transcribing = False
+                if allow_pending_voice:
+                    if typed_pseq is None:
+                        pseq_retry_ok, retry_pseq = await _retry_store_read(
+                            self.store.turn_presentation_seq,
+                            active,
+                            accepted.turn_id,
+                            read_deadline=min(deadline, loop.time() + 0.25),
+                        )
+                        if pseq_retry_ok and retry_pseq is not None:
+                            typed_pseq = retry_pseq
+                    if typed_pseq is not None:
+                        pending_ok, has_pending = await _retry_store_read(
+                            self.store.has_earlier_pending_voice_intakes,
+                            active,
+                            typed_pseq,
+                            read_deadline=min(deadline, loop.time() + 0.25),
+                        )
+                        if pending_ok:
+                            voice_still_transcribing = bool(has_pending)
+                        elif blocked_before_voice_deadline:
+                            # Admission was blocked until allow_earlier_pending_voice
+                            # unlocked at the 8-second hold cap; preserve the
+                            # pending-recording note when the advisory read is busy.
+                            voice_still_transcribing = True
+                    elif blocked_before_voice_deadline:
+                        voice_still_transcribing = True
                 try:
                     answer, safety_action = await self._answer(
                         active, accepted.turn_id, text, language, generation, attempt,
