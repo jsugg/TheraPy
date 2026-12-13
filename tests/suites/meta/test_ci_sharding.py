@@ -847,13 +847,22 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
     assert "--require-coverage-core sysmon" in agg_script
     assert "--cov-min" not in agg_script
 
-    # Container meta lane (`make test-meta`) must see the live workflow, Makefile, and compose.yaml.
+    # Container meta lane (`make test-meta` and worktree helper) must see live files.
     compose_data = cast(
         dict[str, object],
         yaml.safe_load((REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")),
     )
     services = cast(dict[str, dict[str, object]], compose_data["services"])
     volumes = [str(v) for v in cast(list[object], services["therapy"]["volumes"])]
-    assert "./compose.yaml:/app/compose.yaml:ro" in volumes
-    assert "./.github/workflows/ci.yml:/app/.github/workflows/ci.yml:ro" in volumes
-    assert "./Makefile:/app/Makefile:ro" in volumes
+    required_mounts = ("compose.yaml", "Makefile", ".github/workflows/ci.yml")
+    for rel_path in required_mounts:
+        assert f"./{rel_path}:/app/{rel_path}:ro" in volumes
+
+    helper_text = (REPO_ROOT / "tests" / "scripts" / "worktree_container_pytest.sh").read_text(
+        encoding="utf-8",
+    )
+    mount_match = re.search(r"^for path in ([^;]+); do$", helper_text, re.M)
+    assert mount_match is not None
+    helper_paths = set(mount_match.group(1).split())
+    assert set(required_mounts) <= helper_paths
+    assert 'mounts+=(-v "$worktree/$path:/app/$path:ro")' in helper_text
