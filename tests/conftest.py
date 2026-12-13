@@ -673,6 +673,21 @@ def scribe_isolation() -> Iterator[None]:
         )
 
 
+@pytest.fixture(autouse=True)
+def embedding_worker_isolation() -> Iterator[None]:
+    """Ensure no spawned `therapy-embeddings` child survives into a later test."""
+    yield
+    if "therapy.knowledge.embeddings" not in sys.modules:
+        return
+    from therapy.knowledge import embeddings
+
+    with embeddings._worker_lock:  # pyright: ignore[reportPrivateUsage]
+        workers = list(embeddings._workers.values())  # pyright: ignore[reportPrivateUsage]
+        embeddings._workers.clear()  # pyright: ignore[reportPrivateUsage]
+    for worker in workers:
+        worker.close()
+
+
 # --- Common building blocks -------------------------------------------------
 
 

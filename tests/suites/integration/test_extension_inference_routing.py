@@ -674,6 +674,8 @@ def test_missing_default_speech_key_allows_lifespan_startup_with_speech_extensio
     from therapy.speech import scribe
 
     monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setenv("THERAPY_ENVIRONMENT", "test")
     monkeypatch.setenv("THERAPY_TTS", "elevenlabs")
     monkeypatch.setenv("THERAPY_STT", "elevenlabs")
     monkeypatch.setenv("THERAPY_ELEVENLABS_API_KEY_FILE", str(tmp_path / "missing-key"))
