@@ -244,7 +244,7 @@ def test_sharded_sysmon_run_matches_serial_outcomes_and_covered_lines_and_reject
     tmp_path: Path,
 ) -> None:
     targets = [
-        "tests/suites/unit/test_local_stt_backend.py",
+        "tests/suites/unit/test_language_choice.py",
         "tests/suites/unit/test_backup_commit_marker.py",
     ]
     nodeids = ci_shard_tests.collect_nodeids(targets)
@@ -380,6 +380,19 @@ def test_sharded_sysmon_run_matches_serial_outcomes_and_covered_lines_and_reject
             cov_min=0.0, cov_xml=tmp_path / "m2c.xml", cwd=REPO_ROOT,
         )
 
+    # 4c3. Valid SQLite coverage database containing only synthetic line 0 (empty __init__.py).
+    line_zero_cov = copy_artifacts("mut-line-zero-cov")
+    line_zero_path = line_zero_cov / "ci-shard-2" / "coverage.shard-2"
+    line_zero_path.unlink()
+    line_zero_db = coverage.CoverageData(basename=str(line_zero_path))
+    line_zero_db.add_lines({str(REPO_ROOT / "src" / "therapy" / "__init__.py"): [0]})
+    line_zero_db.write()
+    with pytest.raises(RuntimeError, match="zero measured lines"):
+        ci_shard_tests.verify_and_aggregate(
+            expected_nodeids=nodeids, shard_count=2, artifacts_dir=line_zero_cov,
+            cov_min=0.0, cov_xml=tmp_path / "m2d.xml", cwd=REPO_ROOT,
+        )
+
     # 4d. Duplicate node across shards.
     dup_dir = copy_artifacts("mut-duplicate")
     r1 = dup_dir / "ci-shard-1" / "shard-report-1.json"
@@ -471,35 +484,153 @@ def test_sharded_sysmon_run_matches_serial_outcomes_and_covered_lines_and_reject
             cov_min=0.0, cov_xml=tmp_path / "m7.xml", expected_coverage_core="sysmon", cwd=REPO_ROOT,
         )
 
-    # 4k. Wrong tracer (CTracer instead of SysMonitor) fails when sysmon is required.
-    wrong_core_dir = copy_artifacts("mut-wrong-core")
-    r1 = wrong_core_dir / "ci-shard-1" / "shard-report-1.json"
+    # 4k. Configured sysmon but wrong observed tracer (CTracer instead of SysMonitor) fails.
+    wrong_tracer_dir = copy_artifacts("mut-wrong-tracer")
+    r1 = wrong_tracer_dir / "ci-shard-1" / "shard-report-1.json"
     d1 = cast(dict[str, object], json.loads(r1.read_text(encoding="utf-8")))
-    d1["coverage_core"] = {"configured": "ctrace", "tracer": "CTracer"}
+    d1["coverage_core"] = {"configured": "sysmon", "tracer": "CTracer"}
     r1.write_text(json.dumps(d1), encoding="utf-8")
     with pytest.raises(RuntimeError, match="coverage_core"):
         ci_shard_tests.verify_and_aggregate(
-            expected_nodeids=nodeids, shard_count=2, artifacts_dir=wrong_core_dir,
+            expected_nodeids=nodeids, shard_count=2, artifacts_dir=wrong_tracer_dir,
             cov_min=0.0, cov_xml=tmp_path / "m8.xml", expected_coverage_core="sysmon", cwd=REPO_ROOT,
+        )
+
+    # 4l. Right observed tracer but wrong configured core fails.
+    wrong_cfg_dir = copy_artifacts("mut-wrong-config")
+    r1 = wrong_cfg_dir / "ci-shard-1" / "shard-report-1.json"
+    d1 = cast(dict[str, object], json.loads(r1.read_text(encoding="utf-8")))
+    d1["coverage_core"] = {"configured": "ctrace", "tracer": "SysMonitor"}
+    r1.write_text(json.dumps(d1), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="coverage_core"):
+        ci_shard_tests.verify_and_aggregate(
+            expected_nodeids=nodeids, shard_count=2, artifacts_dir=wrong_cfg_dir,
+            cov_min=0.0, cov_xml=tmp_path / "m9.xml", expected_coverage_core="sysmon", cwd=REPO_ROOT,
         )
 
 
 def test_canonical_cov_min_tracks_makefile_floor(tmp_path: Path) -> None:
     canonical = ci_shard_tests.read_canonical_cov_min()
-    make_res = subprocess.run(
-        ["make", "-n", "coverage"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    match = re.search(r"--cov-fail-under=([0-9]+(?:\.[0-9]+)?)", make_res.stdout)
-    assert match is not None, make_res.stdout
-    assert canonical == float(match.group(1))
+    makefile_text = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+    assert "--cov-fail-under=$(COV_MIN)" in makefile_text
 
+    if shutil.which("make") is not None:
+        clean_env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in {"COV_MIN", "MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES"}
+        }
+        make_default = subprocess.run(
+            ["make", "-n", "coverage"],
+            cwd=REPO_ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        default_match = re.search(r"--cov-fail-under=([0-9]+(?:\.[0-9]+)?)", make_default.stdout)
+        assert default_match is not None, make_default.stdout
+        assert canonical == float(default_match.group(1))
+
+        make_override = subprocess.run(
+            ["make", "-n", "coverage", "COV_MIN=90"],
+            cwd=REPO_ROOT,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        override_match = re.search(r"--cov-fail-under=([0-9]+(?:\.[0-9]+)?)", make_override.stdout)
+        assert override_match is not None, make_override.stdout
+        assert float(override_match.group(1)) == 90.0
+
+    # Exercise the aggregate CLI default (no --cov-min) against a 7/8 (87.5%) sample package:
+    # passes at the repo Makefile floor (85%) and fails when the Makefile ratchets to 90%.
+    floor_pkg = tmp_path / "floor_pkg"
+    floor_pkg.mkdir()
+    (floor_pkg / "mod.py").write_text(
+        "def run_part_one() -> int:\n"
+        "    a = 1\n"
+        "    b = 2\n"
+        "    return a + b\n"
+        "def run_part_two(branch: bool) -> int:\n"
+        "    if branch:\n"
+        "        return 10\n"
+        "    return 20\n",
+        encoding="utf-8",
+    )
+    t1 = tmp_path / "test_floor_1.py"
+    t1.write_text(
+        "def test_one() -> None:\n"
+        "    from floor_pkg.mod import run_part_one\n"
+        "    assert run_part_one() == 3\n",
+        encoding="utf-8",
+    )
+    t2 = tmp_path / "test_floor_2.py"
+    t2.write_text(
+        "def test_two() -> None:\n"
+        "    from floor_pkg.mod import run_part_two\n"
+        "    assert run_part_two(False) == 20\n",
+        encoding="utf-8",
+    )
+    targets = [str(t1), str(t2)]
+    collected = ci_shard_tests.collect_nodeids(targets, cwd=REPO_ROOT)
+    assert len(collected) == 2
+    artifacts = tmp_path / "floor-artifacts"
+    py_env = {
+        **os.environ,
+        "PYTHONPATH": f"{tmp_path}{os.pathsep}{REPO_ROOT / 'src'}",
+        "COVERAGE_CORE": "sysmon",
+    }
+    for idx, nodeid in enumerate(collected, start=1):
+        shard_dir = artifacts / f"ci-shard-{idx}"
+        shard_dir.mkdir(parents=True, exist_ok=True)
+        manifest = shard_dir / f"manifest-{idx}.json"
+        manifest.write_text(
+            json.dumps({"shard_index": idx, "shard_count": 2, "nodeids": [nodeid]}),
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [
+                sys.executable, "-m", "pytest", *targets,
+                "-p", "tests.utils.ci_shard_plugin",
+                f"--cov={floor_pkg}", "--cov-report=",
+                f"--ci-shard-file={manifest}",
+                f"--ci-shard-report={shard_dir / f'shard-report-{idx}.json'}",
+                "-p", "no:cacheprovider", "-q",
+            ],
+            cwd=REPO_ROOT,
+            env={**py_env, "COVERAGE_FILE": str(shard_dir / f"coverage.shard-{idx}")},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+
+    # Default Makefile (85%) passes through the real CLI without --cov-min.
+    assert ci_shard_tests.main([
+        "aggregate",
+        "--shards", "2",
+        "--artifacts-dir", str(artifacts),
+        "--require-coverage-core", "sysmon",
+        "--cov-xml", str(tmp_path / "floor-default.xml"),
+        *targets,
+    ]) == 0
+
+    # Ratcheted Makefile (90%) fails through the real CLI without --cov-min.
     ratcheted = tmp_path / "Makefile"
     ratcheted.write_text("COV_MIN ?= 90\n", encoding="utf-8")
     assert ci_shard_tests.read_canonical_cov_min(ratcheted) == 90.0
+    with pytest.raises(RuntimeError, match=r"coverage report failed \(floor 90\.0%"):
+        ci_shard_tests.main([
+            "aggregate",
+            "--shards", "2",
+            "--artifacts-dir", str(artifacts),
+            "--makefile", str(ratcheted),
+            "--require-coverage-core", "sysmon",
+            "--cov-xml", str(tmp_path / "floor-ratchet.xml"),
+            *targets,
+        ])
 
 
 def test_disk_monitor_samples_periodically_and_tracks_pytest_basetemp(
@@ -517,6 +648,22 @@ def test_disk_monitor_samples_periodically_and_tracks_pytest_basetemp(
     (pytest_of / "blob").write_bytes(b"y" * 4096)
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(fake_tmp))
 
+    real_run = subprocess.run
+    observed_df: list[tuple[list[str], str]] = []
+
+    def spy_run(cmd: object, *args: object, **kwargs: object) -> subprocess.CompletedProcess[object]:
+        completed = cast(
+            subprocess.CompletedProcess[object],
+            real_run(cmd, *args, **kwargs),  # type: ignore[call-overload]
+        )
+        if isinstance(cmd, list):
+            cmd_list = [str(part) for part in cast(list[object], cmd)]
+            if cmd_list and cmd_list[0] == "df":
+                observed_df.append((cmd_list, str(completed.stdout or "")))
+        return completed
+
+    monkeypatch.setattr(ci_shard_tests.subprocess, "run", spy_run)
+
     rc = ci_shard_tests.run_with_disk_monitor(
         [sys.executable, "-c", "import time; time.sleep(0.25)"],
         interval_s=0.08,
@@ -527,10 +674,16 @@ def test_disk_monitor_samples_periodically_and_tracks_pytest_basetemp(
     assert "=== disk telemetry: before-tests ===" in out
     assert "=== disk telemetry: during-tests-1 ===" in out
     assert "=== disk telemetry: after-tests ===" in out
-    # Prove both byte-capacity (df -h) and inode-capacity (df -i) telemetry are emitted.
-    assert "Use%" in out
-    assert "Inodes" in out
-    assert "IUse%" in out
+    # Platform-independent proof that both byte (df -h /) and inode (df -i /) sampling ran
+    # and emitted real tables (GNU Linux: Use%/IUse%, macOS BSD: Capacity/%iused).
+    df_h_outputs = [stdout for cmd, stdout in observed_df if cmd == ["df", "-h", "/"]]
+    df_i_outputs = [stdout for cmd, stdout in observed_df if cmd == ["df", "-i", "/"]]
+    assert df_h_outputs
+    assert all(len(s.splitlines()) >= 2 for s in df_h_outputs)
+    assert df_i_outputs
+    assert all(len(s.splitlines()) >= 2 for s in df_i_outputs)
+    assert re.search(r"(?:Use%|Capacity)", out) is not None
+    assert re.search(r"(?:IUse%|%iused|Inodes|iused)", out) is not None
     assert str(basetemp) in out
     assert str(pytest_of) in out
 
@@ -616,3 +769,13 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
     agg_script = str(aggregate_step["run"])
     assert "--require-coverage-core sysmon" in agg_script
     assert "--cov-min" not in agg_script
+
+    # Container meta lane (`make test-meta`) must see the live workflow and Makefile.
+    compose_data = cast(
+        dict[str, object],
+        yaml.safe_load((REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")),
+    )
+    services = cast(dict[str, dict[str, object]], compose_data["services"])
+    volumes = [str(v) for v in cast(list[object], services["therapy"]["volumes"])]
+    assert "./.github/workflows/ci.yml:/app/.github/workflows/ci.yml:ro" in volumes
+    assert "./Makefile:/app/Makefile:ro" in volumes
