@@ -421,3 +421,564 @@ def test_edit_tx_fence_postcommit_unlink_retry_privacy_and_judge_identity(
 
     asyncio.run(distill.graduate(model5, judger=replace_during_judge))
     assert model5.judgment_needed("node", node5) is True
+
+
+@pytest.mark.parametrize(
+    ("statement", "topic", "lang", "reply", "yes", "surfaced"),
+    [
+        ("Skips lunch", "lunch", "en", "What would you like for lunch?", "Yes", False),
+        (
+            "Skips lunch",
+            "lunch",
+            "en",
+            "I would never say that anyone skips lunch. Do you want a menu?",
+            "Yes",
+            False,
+        ),
+        (
+            "Skips lunch",
+            "lunch",
+            "en",
+            "It sounds like you often miss your bus. Is that right?",
+            "Yes",
+            False,
+        ),
+        (
+            "Skips lunch",
+            "lunch",
+            "en",
+            "It sounds like you never skip lunch. Is that right?",
+            "Yes",
+            False,
+        ),
+        ("Avoids crowded trains", "trains", "en", "Do you enjoy crowded trains?", "Yes", False),
+        (
+            "Avoids crowded trains",
+            "trains",
+            "en",
+            "You often take crowded trains. Is that right?",
+            "Yes",
+            False,
+        ),
+        (
+            "Piano",
+            "Piano",
+            "en",
+            "The piano recital starts at six. Shall I check tickets?",
+            "Yes",
+            False,
+        ),
+        (
+            "Skips lunch",
+            "lunch",
+            "en",
+            "It sounds like you often miss your midday meal. Is that right?",
+            "Yes",
+            True,
+        ),
+        ("Evita trenes llenos", "trenes", "es", "¿Te gustan los trenes llenos?", "Sí", False),
+        ("Evita trens lotados", "trens", "pt", "Você gosta de trens lotados?", "Sim", False),
+        (
+            "Skips lunch",
+            "lunch",
+            "es",
+            "A menudo te saltas el almuerzo. ¿Te pasa eso?",
+            "Sí",
+            True,
+        ),
+        (
+            "Skips lunch",
+            "lunch",
+            "pt",
+            "Você costuma pular o almoço. É isso mesmo?",
+            "Sim",
+            True,
+        ),
+        ("Evita trenes llenos", "trenes", "es", "Evita trenes llenos. ¿Es correcto?", "Sí", True),
+        ("Evita trens lotados", "trens", "pt", "Evita trens lotados. Isso está certo?", "Sim", True),
+    ],
+)
+def test_r3_consent_polarity_paraphrase_and_intervening_turn_contracts(
+    tmp_path: Path,
+    statement: str,
+    topic: str,
+    lang: str,
+    reply: str,
+    yes: str,
+    surfaced: bool,
+) -> None:
+    """R3 #1: polarity/denial/off-topic replies never confirm; genuine EN/ES/PT reflections do."""
+    data = DataSovereignty(tmp_path)
+    sid = data.store.create_session()
+    claim: int | None = None
+    for origin in ("one", "one", "two"):
+        claim = data.model.upsert_node("pattern", statement, session_id=origin)
+    assert claim is not None
+    assert data.model.propose(claim)
+    svc = InsightService(data.model)
+    ctx = ContextAssembler(
+        data.model, data.store, embedder=SemanticTestEmbedder(), insight_service=svc
+    )
+
+    class _Responder:
+        async def respond(self, text: str, context: TurnContext, **_kwargs: object) -> str:
+            if text == topic:
+                assert context["insight"] is not None
+                return reply
+            return "OK."
+
+    service = TextTurnService(
+        store=data.store, model=data.model, context=ctx, responder=_Responder()
+    )
+
+    async def run() -> tuple[str, str]:
+        first = await service.turn(topic, lang, session_id=sid)
+        assert first.reply == reply
+        rows = svc.list()
+        state = rows[0]["state"] if rows else "unsynced"
+        await service.turn(yes, lang, session_id=sid)
+        node = data.model.get_node(claim)
+        assert node is not None
+        return state, node["status"]
+
+    actual = asyncio.run(run())
+    assert actual == (("delivered", "confirmed") if surfaced else ("queued", "proposed"))
+
+
+def test_r3_stale_consent_dismissal_sync_purge_and_private_topics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3 #1B, #3, #4, #5, #6: intervening turn, cross-gen sync, dismissed edit, recall purge, private topics."""
+    # 1. Intervening turn prevents a later Yes from confirming an earlier reflection.
+    d1 = tmp_path / "intervening"
+    d1.mkdir()
+    store1, model1, sid1, claim1, _svc1, ctx1 = _make_lunch_fixture(d1)
+
+    class _TopicSwitchResponder:
+        async def respond(self, text: str, context: TurnContext, **_kwargs: object) -> str:
+            if text == "lunch":
+                ins = context["insight"]
+                assert ins is not None
+                return ins["reflection"]
+            if text == "Let's change the topic.":
+                return "Would you like a weather forecast?"
+            return "OK."
+
+    turn_svc1 = TextTurnService(
+        store=store1, model=model1, context=ctx1, responder=_TopicSwitchResponder()
+    )
+
+    async def talk_switch() -> None:
+        for msg in ("lunch", "Let's change the topic.", "Yes"):
+            assert (await turn_svc1.turn(msg, "en", session_id=sid1)).reply
+
+    asyncio.run(talk_switch())
+    node1 = model1.get_node(claim1)
+    assert node1 is not None
+    assert node1["status"] == "proposed"
+
+    # 2. Dismissed proposal stays dismissed after toggling never_initiate on and off.
+    d2 = tmp_path / "dismissed"
+    d2.mkdir()
+    store2, model2, sid2, claim2, svc2, ctx2 = _make_lunch_fixture(d2)
+    assert svc2.sync_proposals() == 1
+    assert svc2.dismiss(svc2.list()[0]["id"])
+    model2.edit_node(claim2, never_initiate=True)
+    model2.edit_node(claim2, never_initiate=False)
+    seen_ids: list[str | None] = []
+
+    class _RecordResponder:
+        async def respond(self, text: str, context: TurnContext, **_kwargs: object) -> str:
+            del text
+            ins = context.get("insight")
+            seen_ids.append(ins["insight_id"] if ins else None)
+            return ins["reflection"] if ins else "Okay."
+
+    turn_svc2 = TextTurnService(
+        store=store2, model=model2, context=ctx2, responder=_RecordResponder()
+    )
+
+    async def run_dismissed() -> None:
+        for _ in range(2):
+            await turn_svc2.turn("lunch", "en", session_id=sid2)
+
+    asyncio.run(run_dismissed())
+    assert seen_ids == [None, None]
+    assert [row["state"] for row in svc2.list()] == ["dismissed"]
+
+    # 3. Mid-recall alias purge removes reflection from returned prompt note.
+    d3 = tmp_path / "alias_purge"
+    d3.mkdir()
+    data3 = DataSovereignty(d3)
+    sid3 = data3.store.create_session()
+    claim3: int | None = None
+    for origin in ("one", "one", "two"):
+        claim3 = data3.model.upsert_node("pattern", "Skips lunch", session_id=origin)
+    assert claim3 is not None
+    assert data3.model.propose(claim3)
+    with sqlite3.connect(data3.db_path) as db:
+        db.execute(
+            "INSERT INTO node_aliases (node_id, alias, alias_key, created_at) "
+            "VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+            (claim3, "cobalt", "cobalt"),
+        )
+    ctx3 = ContextAssembler(
+        data3.model,
+        data3.store,
+        embedder=SemanticTestEmbedder(),
+        insight_service=InsightService(data3.model),
+    )
+
+    def purge_during_research(*_args: object, **_kwargs: object) -> str:
+        data3.model.add_boundary("never_store", "cobalt")
+        return ""
+
+    monkeypatch.setattr(ctx3.research, "grounding_context", purge_during_research)
+    with deferred_insight_delivery(data3.store.transcript_generation()):
+        shaped = ctx3.assemble("lunch", sid3, require_stored_session=True)
+    assert data3.model.get_node(claim3) is None
+    assert "Skips lunch" not in (shaped["note"] or "")
+
+    # 4. Generic EN/ES/PT verbs do not initiate node-only private topics.
+    for idx, (topic, stmt) in enumerate(
+        [
+            ("Should we talk about the weather?", "I want to talk about my piano lessons"),
+            ("¿Podemos hablar del clima?", "Podemos hablar de mi familia"),
+            ("Quero falar do tempo", "Quero falar do meu divórcio"),
+        ]
+    ):
+        dp = tmp_path / f"private_{idx}"
+        dp.mkdir()
+        data_p = DataSovereignty(dp)
+        sid_p = data_p.store.create_session()
+        cid_p: int | None = None
+        for origin in ("one", "one", "two"):
+            cid_p = data_p.model.upsert_node("pattern", stmt, session_id=origin)
+        assert cid_p is not None
+        assert data_p.model.propose(cid_p)
+        data_p.model.edit_node(cid_p, never_initiate=True)
+        assert InsightService(data_p.model).next_for_topic(topic, sid_p) is None
+
+    # 5. In-flight endpoint rejection blocks edge delivery and confirmation.
+    d5 = tmp_path / "inflight_edge"
+    d5.mkdir()
+    data5 = DataSovereignty(d5)
+    sid5 = data5.store.create_session()
+    a5: int | None = None
+    for origin in ("1", "1", "2"):
+        a5 = data5.model.upsert_node("person", "Alice", session_id=origin)
+    assert a5 is not None
+    assert data5.model.propose(a5)
+    b5 = data5.model.add_user_statement("person", "Ben")
+    assert b5 is not None
+    edge5: int | None = None
+    for origin in ("1", "1", "2"):
+        edge5 = data5.model.upsert_edge(
+            a5, b5, "supports", statement="Musical teamwork", session_id=origin
+        )
+    assert edge5 is not None
+    assert data5.model.propose_edge(edge5)
+    svc5 = InsightService(data5.model)
+    assert svc5.sync_proposals() == 2
+    assert svc5.dismiss(next(r["id"] for r in svc5.list() if r["claim_kind"] == "node"))
+    ctx5 = ContextAssembler(
+        data5.model, data5.store, insight_service=svc5, embedder=SemanticTestEmbedder()
+    )
+
+    class _RejectEndpointResponder:
+        async def respond(self, text: str, context: TurnContext, **_kwargs: object) -> str:
+            if text == "Musical teamwork":
+                selected = context["insight"]
+                assert selected is not None
+                assert selected["claim_kind"] == "edge"
+                assert data5.model.reject_node(a5)
+                return selected["reflection"]
+            return "OK."
+
+    turn_svc5 = TextTurnService(
+        store=data5.store,
+        model=data5.model,
+        context=ctx5,
+        responder=_RejectEndpointResponder(),
+    )
+
+    async def run_edge() -> tuple[str, str]:
+        await turn_svc5.turn("Musical teamwork", "en", session_id=sid5)
+        state = next(r["state"] for r in svc5.list() if r["claim_kind"] == "edge")
+        await turn_svc5.turn("Yes", "en", session_id=sid5)
+        edge_row = data5.model.get_edge(edge5)
+        assert edge_row is not None
+        return state, edge_row["status"]
+
+    assert asyncio.run(run_edge()) == ("queued", "proposed")
+
+
+def test_r3_research_pending_unlink_restore_accounting_and_upgrade_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3 #7, #9, #10, #11, #13: active ingest safety, retired unlink retry, strict ledger, upgrade retry, counts."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    # 1. Unrelated purge never deletes an in-flight research ingest artifact.
+    d1 = tmp_path / "active_ingest"
+    d1.mkdir()
+    data1 = DataSovereignty(d1)
+    kb1 = ResearchKB(d1, embedder=SemanticEmbedder())
+    written = threading.Event()
+    proceed = threading.Event()
+    orig_write = kb1._write_artifact  # pyright: ignore[reportPrivateUsage]
+
+    def pause_write(digest: str, filename: str, payload: bytes) -> Path:
+        path = orig_write(digest, filename, payload)
+        written.set()
+        assert proceed.wait(10)
+        return path
+
+    monkeypatch.setattr(kb1, "_write_artifact", pause_write)
+    with ThreadPoolExecutor(1) as pool:
+        fut = pool.submit(kb1.ingest, "Walking", "Parks", "Going walking in the park.")
+        try:
+            assert written.wait(10)
+            data1.model.add_boundary("never_store", "chess")
+        finally:
+            proceed.set()
+        fut.result(timeout=10)
+    with sqlite3.connect(data1.db_path) as db:
+        (rel_path,) = db.execute("SELECT artifact_path FROM research_documents").fetchone()
+    assert (d1 / rel_path).is_file()
+    assert data1.export_snapshot()["files"]
+
+    # 2. Malformed artifact_states is rejected without reviving suppressed session.
+    d2 = tmp_path / "strict_ledger"
+    d2.mkdir()
+    data2 = DataSovereignty(d2)
+    sid2 = data2.store.create_session()
+    data2.store.add_turn(sid2, "user", "text", "en", "I sometimes play chess.")
+    data2.store.end_session(sid2, "Chess.")
+    data2.model.add_boundary("never_store", "chess")
+    data2.model.remove_boundary("never_store", "chess")
+    snap2 = data2.export_snapshot()
+    raw_states = cast(list[dict[str, object]], snap2["artifact_states"])
+    raw_states[0]["attempts"] = "0"
+    with pytest.raises(ValueError, match="artifact_states"):
+        data2.restore_snapshot(snap2)
+    assert sid2 not in data2.store.sessions_needing_artifact_retry()
+
+    # 3. Exhausted old extractor version is eligible for retry on startup under current version.
+    d3 = tmp_path / "upgrade_retry"
+    d3.mkdir()
+    data3 = DataSovereignty(d3)
+    sid3 = data3.store.create_session()
+    data3.store.add_turn(sid3, "user", "text", "en", "I enjoy walking.")
+    data3.store.end_session(sid3, "A walk.")
+    for _ in range(3):
+        data3.store.record_artifact_state(
+            sid3, "distill", "failed", increment_attempts=True, extractor_version="earlier"
+        )
+    assert sid3 in data3.store.sessions_needing_artifact_retry()
+
+    # 4. Positive judge decision refuses promotion if active evidence changed mid-judgment.
+    d4 = tmp_path / "judge_pos"
+    d4.mkdir()
+    m4 = UserModel(d4)
+    n4: int | None = None
+    for origin in ("a", "b", "c", "d"):
+        n4 = m4.upsert_node(
+            "pattern",
+            "Plans walks",
+            session_id=origin,
+            quotes=[{"text": f"old quote {origin}", "language": "en"}],
+        )
+    assert n4 is not None
+
+    async def swap_positive(_kind: object, claim: Mapping[str, object]) -> bool:
+        raw_quotes = cast(list[dict[str, object]], claim["quotes"])
+        assert "replacement quote" not in [str(q["text"]) for q in raw_quotes]
+        m4.delete_session_evidence("a")
+        m4.upsert_node(
+            "pattern",
+            "Plans walks",
+            session_id="e",
+            quotes=[{"text": "replacement quote", "language": "en"}],
+        )
+        return True
+
+    asyncio.run(distill.graduate(m4, judger=swap_positive))
+    node4 = m4.get_node(n4)
+    assert node4 is not None
+    assert node4["status"] == "observation"
+    assert m4.judgment_needed("node", n4) is True
+
+    # 5. Restore accounting separates archive rows, filtered rows, preserved rows, and copied key.
+    d5_src = tmp_path / "count_src"
+    d5_dst = tmp_path / "count_dst"
+    d5_src.mkdir()
+    d5_dst.mkdir()
+    src5 = DataSovereignty(d5_src)
+    src5.model.add_user_statement("goal", "Play chess")
+    src5.model.add_user_statement("goal", "Grow flowers")
+    snap5 = src5.export_snapshot()
+    snap5["files"] = [
+        f
+        for f in cast(list[dict[str, object]], snap5["files"])
+        if f.get("path") != "tombstone.key"
+    ]
+    tables5 = cast(dict[str, list[object]], snap5["tables"])
+    archived_rows = sum(len(rows) for rows in tables5.values())
+    dst5 = DataSovereignty(d5_dst)
+    dst5.model.add_boundary("never_store", "chess")
+    out5 = dst5.restore_snapshot(snap5)
+    assert out5["files_restored"] == 0
+    assert out5["rows_preserved"] == 1
+    assert int(out5["rows_restored"]) + int(out5["rows_filtered"]) == archived_rows
+
+
+def test_r3_data_channel_deferred_delivery_and_chosen_recovery_wal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3 #2, #7B, #8, #12: data-channel recall stays read-only, retired unlink retries, chosen recovery WAL."""
+    import json
+
+    from tests.suites.integration.test_voice_turn_pipeline import (
+        _AppMessageHandler,  # pyright: ignore[reportPrivateUsage]
+        _RecordingTransport,  # pyright: ignore[reportPrivateUsage]
+        _run_bot_with_delivery,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.suites.unit import test_data_operation_root_publication as roots
+    from tests.utils.voice_pipeline_scenario import finalizing_runner
+    from therapy.database import owner_key_directory
+    from therapy.integrations.pipecat import pipeline
+    from therapy.knowledge.schema import tombstone_digest
+
+    # 1. Data-channel recall never marks an insight delivered before any reply exists.
+    d1 = tmp_path / "dc_recall"
+    d1.mkdir()
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(d1))
+    data1 = DataSovereignty(d1)
+    claim1: int | None = None
+    for origin in ("one", "one", "two"):
+        claim1 = data1.model.upsert_node("pattern", "Skips lunch", session_id=origin)
+    assert claim1 is not None
+    assert data1.model.propose(claim1)
+    svc1 = InsightService(data1.model)
+    assert svc1.sync_proposals() == 1
+    monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
+
+    class _StopAtRecall(BaseException):
+        pass
+
+    observed_states: list[str] = []
+    orig_assemble = ContextAssembler.assemble
+
+    def stop_at_recall(
+        self: ContextAssembler,
+        topic: str,
+        session_id: str,
+        *,
+        require_stored_session: bool = False,
+    ) -> TurnContext:
+        result = orig_assemble(
+            self, topic, session_id, require_stored_session=require_stored_session
+        )
+        if topic == "lunch":
+            assert result["insight"] is not None
+            observed_states.append(svc1.list()[0]["state"])
+            raise _StopAtRecall
+        return result
+
+    monkeypatch.setattr(ContextAssembler, "assemble", stop_at_recall)
+
+    async def deliver(handler: _AppMessageHandler, transport: object) -> None:
+        await handler(transport, {"type": "user_text", "text": "lunch"}, "test-client")
+
+    with finalizing_runner(5.0) as runner, pytest.raises(_StopAtRecall):
+        _run_bot_with_delivery(monkeypatch, deliver, runner=runner)
+    assert observed_states == ["queued"]
+    monkeypatch.setattr(ContextAssembler, "assemble", orig_assemble)
+
+    # 2. Failed unlink on a restored research artifact still retries after an intervening empty restore.
+    src_r = DataSovereignty(tmp_path / "r_src")
+    kb_r = ResearchKB(src_r.data_dir, embedder=SemanticEmbedder())
+    kb_r.ingest("Chess guide", "Chess club", "Chess books.")
+    dst_r = DataSovereignty(tmp_path / "r_dst")
+    empty_r = dst_r.export_snapshot()
+    dst_r.restore_snapshot(src_r.export_snapshot())
+    with sqlite3.connect(dst_r.db_path) as db:
+        (rel_art,) = db.execute(
+            "SELECT artifact_path FROM research_documents"
+        ).fetchone()
+    artifact = dst_r.data_dir / rel_art
+    assert artifact.exists()
+    orig_unlink = Path.unlink
+    failed_once: list[bool] = []
+
+    def flaky_unlink(path: Path, missing_ok: bool = False) -> None:
+        if path == artifact and not failed_once:
+            failed_once.append(True)
+            raise OSError("transient")
+        orig_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+    with pytest.raises(OSError, match="transient"):
+        dst_r.model.add_boundary("never_store", "chess")
+    dst_r.restore_snapshot(empty_r)
+    dst_r.model.add_boundary("never_store", "chess")
+    assert not artifact.exists()
+    monkeypatch.setattr(Path, "unlink", orig_unlink)
+
+    # 3. Chosen-file recovery preserves source tombstone key and deletions when archive omits tombstone.key.
+    root_k = tmp_path / "chosen_key"
+    data_k = DataSovereignty(root_k)
+    archive_k = tmp_path / "chosen_key.json"
+    snap_k = data_k.export_snapshot()
+    snap_k["files"] = [
+        f
+        for f in cast(list[dict[str, object]], snap_k["files"])
+        if f.get("path") != "tombstone.key"
+    ]
+    archive_k.write_text(json.dumps(snap_k))
+    nk = data_k.model.add_user_statement("goal", "Grow flowers")
+    assert nk is not None
+    assert data_k.model.delete_node(nk)
+    with sqlite3.connect(data_k.db_path) as db:
+        before_tombs = set(db.execute("SELECT digest FROM tombstones"))
+    assert before_tombs
+    orig_digest = data_k.model.digest("key check")
+    data_k.store.invalidate_connections()
+    data_k.model.invalidate_connections()
+    state_k = roots.unsuspend(root_k)
+    ops_k = roots.ops.DataOperations(root_k)
+    with roots.elected(root_k) as owner:
+        ops_k.recover_owner(roots.chosen(root_k, owner, archive_k, state_k), owner)
+    with sqlite3.connect(roots.database_path(root_k)) as db:
+        after_tombs = set(db.execute("SELECT digest FROM tombstones"))
+        key_bytes = (owner_key_directory(root_k, db) / "tombstone.key").read_bytes()
+    assert before_tombs <= after_tombs
+    assert tombstone_digest(key_bytes, "key check") == orig_digest
+
+    # 4. Invalid chosen file never checkpoints or overwrites original before_settlement WAL.
+    root_w = roots.enroll_source(tmp_path / "chosen_wal", "populated")
+    roots.unsuspend(root_w)
+    ops_w = roots.ops.DataOperations(root_w)
+    bad_file = tmp_path / "bad_choice.json"
+    bad_file.write_text("{}")
+    bad_req = roots.pending_choice(root_w, bad_file)
+    good_req = roots.pending_choice(root_w, roots.saved_file(tmp_path))
+    with roots.child_process(roots.write_uncheckpointed_wal, root_w) as (worker, pipe):
+        assert roots.receive(pipe) > 32
+        roots.kill(worker)
+    wal_path = Path(str(ops_w.db_path) + "-wal")
+    wal_before = wal_path.read_bytes()
+    with roots.elected(root_w) as owner:
+        with pytest.raises(roots.ops.StateConflict):
+            ops_w.recover_owner(bad_req, owner)
+        result_w = ops_w.recover_owner(good_req, owner)
+    assert isinstance(result_w, roots.ops.RootPublication)
+    evidence_dir = roots.evidence_directory(result_w.preserved_root)
+    manifest = json.loads((evidence_dir / "manifest.json").read_text())
+    latest_wal = evidence_dir / manifest["before_settlement"]["directory"] / wal_path.name
+    assert latest_wal.is_file()
+    assert latest_wal.read_bytes() == wal_before

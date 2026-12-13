@@ -407,6 +407,12 @@ class ContextAssembler:
                         int(row[0])
                         for row in connection.execute("SELECT id FROM edges")
                     }
+                    surviving_episodes = {
+                        str(row[0])
+                        for row in connection.execute(
+                            "SELECT id FROM sessions WHERE summary IS NOT NULL"
+                        )
+                    }
                 for key in ("identity", "preferences", "goals", "threads", "walk_nodes"):
                     graph[key] = [
                         n
@@ -426,9 +432,30 @@ class ContextAssembler:
                     and e["dst"] in live_ids
                     and _not_blocked(e["statement"])
                 ]
-                episodes = [ep for ep in episodes if _not_blocked(ep["summary"])]
-                if insight is not None and not _not_blocked(insight["reflection"]):
-                    insight = None
+                episodes = [
+                    ep
+                    for ep in episodes
+                    if ep["session_id"] in surviving_episodes
+                    and _not_blocked(ep["summary"])
+                ]
+                if insight is not None:
+                    still_live = (
+                        insight["claim_id"] in surviving_nodes
+                        if insight["claim_kind"] == "node"
+                        else insight["claim_id"] in surviving_edges
+                    )
+                    if not still_live or not _not_blocked(insight["reflection"]):
+                        insight = None
+                if resolution is not None:
+                    res_live = (
+                        resolution["claim_id"] in surviving_nodes
+                        if resolution["claim_kind"] == "node"
+                        else resolution["claim_id"] in surviving_edges
+                    )
+                    if not res_live or not _not_blocked(
+                        resolution["statement_snapshot"]
+                    ):
+                        resolution = None
                 if research and not _not_blocked(research):
                     research = ""
             graph_item_ids = {

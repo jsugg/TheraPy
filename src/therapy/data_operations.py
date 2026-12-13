@@ -2467,6 +2467,15 @@ class DataOperations:
                 except (ValueError, RecursionError) as exc:
                     raise StateConflict("The chosen file is not a valid owner archive") from exc
 
+                # Validate the candidate archive in the disposable stage BEFORE
+                # backing up or touching the source database so an invalid choice
+                # never checkpoints or replaces the original before_settlement WAL.
+                sovereignty = DataSovereignty(stage)
+                try:
+                    sovereignty.validate_snapshot(snapshot)
+                except (ValueError, RecursionError) as exc:
+                    raise StateConflict("The chosen file is not a valid owner archive") from exc
+
                 # Capture the original auxiliary/WAL files and consistent backup image
                 # BEFORE opening any SQLite reader on the source data so therapy-v2.db-wal
                 # is preserved untouched in the recovery evidence.
@@ -2483,7 +2492,7 @@ class DataOperations:
                     backup.unlink()
 
                 try:
-                    DataSovereignty(stage).restore_snapshot(
+                    sovereignty.restore_snapshot(
                         snapshot,
                         extra_never_store=source_never_store,
                         extra_tombstones=source_tombstones,

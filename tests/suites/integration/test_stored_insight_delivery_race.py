@@ -17,7 +17,7 @@ from tests.utils.voice_pipeline_scenario import finalizing_runner
 from therapy.acceptance import AcceptanceEmbedding
 from therapy.dialogue.text_turn import TextTurnService
 from therapy.knowledge.context import ContextAssembler, TurnContext
-from therapy.knowledge.insight import DeliveredInsight, InsightRecord
+from therapy.knowledge.insight import DeliveredInsight
 
 
 class _RecallFinished(BaseException):
@@ -35,10 +35,9 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
     binding = threading.Event()
     deleted = threading.Event()
     target: list[str] = []
-    reflections: list[object] = []
+    reflections: list[DeliveredInsight | None] = []
     contracts: list[bool] = []
     original_connect = service._connect  # pyright: ignore[reportPrivateUsage]
-    original_queue = service._eligible_queue  # pyright: ignore[reportPrivateUsage]
     original_deliver = service.next_for_topic
     original_assemble = ContextAssembler.assemble
 
@@ -52,13 +51,6 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
 
             db.set_trace_callback(traced)
             yield db
-
-    def queue() -> list[InsightRecord]:
-        rows = original_queue()
-        if first_commit == "delete":
-            selected.set()
-            assert deleting.wait(3.0)
-        return rows
 
     def deliver(
         topic: str,
@@ -81,20 +73,18 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
                 topic, session_id, adjacent_claim_ids=adjacent_claim_ids  # type: ignore[arg-type]
             )
         reflections.append(result)
-        if caller != "http" and first_commit == "bind":
-            selected.set()
-            assert deleted.wait(3.0)
         return result
 
     original_commit_delivery = service.commit_delivery
 
-    def commit_http_delivery(
+    def commit_deferred_delivery(
         insight_id: str,
         delivery_token: str,
         session_id: str,
         *,
         require_stored_session: bool = False,
         expected_generation: str | None = None,
+        delivery_turn_id: int | None = None,
     ) -> bool:
         if first_commit == "delete":
             selected.set()
@@ -105,6 +95,7 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
             session_id,
             require_stored_session=require_stored_session,
             expected_generation=expected_generation,
+            delivery_turn_id=delivery_turn_id,
         )
         if not committed:
             reflections[-1] = None
@@ -130,15 +121,10 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
         else:
             result = original_assemble(self, topic, session_id)
         assert result["insight"] == reflections[-1]
-        if caller != "http":
-            raise _RecallFinished()
         return result
 
     monkeypatch.setattr(service, "_connect", connection)
-    if caller == "http":
-        monkeypatch.setattr(service, "commit_delivery", commit_http_delivery)
-    else:
-        monkeypatch.setattr(service, "_eligible_queue", queue)
+    monkeypatch.setattr(service, "commit_delivery", commit_deferred_delivery)
     monkeypatch.setattr(service, "next_for_topic", deliver)
     monkeypatch.setattr(ContextAssembler, "assemble", assemble)
 
@@ -160,6 +146,15 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
         deleted.set()
 
     if caller != "http":
+        from pipecat.frames.frames import (
+            Frame,
+            LLMContextFrame,
+            LLMFullResponseEndFrame,
+            LLMFullResponseStartFrame,
+            LLMTextFrame,
+        )
+        from pipecat.processors.frame_processor import FrameDirection
+
         from tests.suites.integration.test_voice_turn_pipeline import (
             _AppMessageHandler,  # pyright: ignore[reportPrivateUsage]
             _RecordingTransport,  # pyright: ignore[reportPrivateUsage]
@@ -167,10 +162,24 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
         )
         from therapy.integrations.pipecat import pipeline
 
+        class _ReflectingTestLLM(pipeline.DeterministicTestLLM):
+            async def process_frame(
+                self, frame: Frame, direction: FrameDirection
+            ) -> None:
+                if isinstance(frame, LLMContextFrame):
+                    ins = reflections[-1] if reflections else None
+                    spoken = ins["reflection"] if ins is not None else "Acknowledged."
+                    await self.push_frame(LLMFullResponseStartFrame())
+                    await self.push_frame(LLMTextFrame(text=spoken))
+                    await self.push_frame(LLMFullResponseEndFrame())
+                    return
+                await super().process_frame(frame, direction)
+
         with ThreadPoolExecutor(max_workers=1) as other:
             erasing = other.submit(erase)
             monkeypatch.setenv("THERAPY_TEST_MODE", "1")
             monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
+            monkeypatch.setattr(pipeline, "make_llm_service", _ReflectingTestLLM)
 
             async def send(handler: _AppMessageHandler, transport: object) -> None:
                 await handler(

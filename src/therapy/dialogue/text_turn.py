@@ -33,6 +33,7 @@ from therapy.knowledge.context import ContextAssembler, TurnContext
 from therapy.knowledge.embeddings import recall_deadline, recall_priority
 from therapy.knowledge.insight import (
     deferred_insight_delivery,
+    expected_insight_generation,
     reflection_surfaced_in_reply,
 )
 from therapy.knowledge.user_model import UserModel
@@ -286,11 +287,14 @@ class TextTurnService:
                             res_state,
                             session_id,
                             expected_generation=generation,
+                            reply_turn_id=answer.turn_id,
                         )
                 pending_insight = context.get("insight")
                 if pending_insight is not None:
                     if reflection_surfaced_in_reply(
-                        answer.text or reply, pending_insight
+                        answer.text or reply,
+                        pending_insight,
+                        embedder=self.context.embedder,
                     ):
                         self.context.insights.commit_delivery(
                             pending_insight["insight_id"],
@@ -298,10 +302,12 @@ class TextTurnService:
                             session_id,
                             require_stored_session=True,
                             expected_generation=generation,
+                            delivery_turn_id=answer.turn_id,
                         )
                     elif pending_insight["insight_id"].startswith("__unsynced__:"):
                         # Keep unsurfaced proposals queued (never delivered) on the decided write path.
-                        self.context.insights.sync_proposals()
+                        with expected_insight_generation(generation):
+                            self.context.insights.sync_proposals()
                 wake_assistant_commit(AssistantTurnCommit(owner, generation, session_id, answer.turn_id, safety_action))
             return answer, safety_action and answer.verdict == "won"
         finally:

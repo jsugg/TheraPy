@@ -258,7 +258,14 @@ from therapy.knowledge.embeddings import (
     recall_deadline,
     recall_priority,
 )
-from therapy.knowledge.insight import session_recap
+from therapy.knowledge.insight import (
+    DeliveredInsight,
+    InsightRecord,
+    deferred_insight_delivery,
+    expected_insight_generation,
+    reflection_surfaced_in_reply,
+    session_recap,
+)
 from therapy.knowledge.user_model import UserModel
 from therapy.lifecycle import user_turn_quality, wake_assistant_commit
 from therapy.memory import MemoryStore, make_summarizer
@@ -1583,7 +1590,8 @@ def _opening_note_of(
     assemble: Callable[[str, str], TurnContext], topic: str, session_id: str
 ) -> str | None:
     """The opening recall's own thread entry, apart from a turn's refresh."""
-    return assemble(topic, session_id)["note"]
+    with deferred_insight_delivery():
+        return assemble(topic, session_id)["note"]
 
 
 class _OpeningMemoryNote:
@@ -14224,29 +14232,49 @@ async def run_bot(
 
     latest_memory_note: str | None = None
     memory_refreshed = False
+    pending_turn_insights: dict[
+        int, tuple[str, DeliveredInsight | None, InsightRecord | None]
+    ] = {}
+    pending_voice_insight: list[
+        tuple[str, DeliveredInsight | None, InsightRecord | None]
+    ] = []
 
     async def refresh_memory(
-        text: str, *, require_stored_session: bool = False
+        text: str,
+        *,
+        require_stored_session: bool = False,
+        answered_turn_id: int | None = None,
     ) -> str | None:
         nonlocal latest_memory_note, memory_refreshed
         assembler = assembler_ref()
         if assembler is None:
             return latest_memory_note
         opening_memory.supersede()
+        recall_generation = store.transcript_generation()
 
         async def recall() -> str | None:
-            if require_stored_session:
-                turn_context = await run_in_thread(
-                    WorkloadClass.REALTIME,
-                    assembler.assemble,
-                    text,
-                    session_id,
-                    require_stored_session=True,
-                )
+            with deferred_insight_delivery(expected_generation=recall_generation):
+                if require_stored_session:
+                    turn_context = await run_in_thread(
+                        WorkloadClass.REALTIME,
+                        assembler.assemble,
+                        text,
+                        session_id,
+                        require_stored_session=True,
+                    )
+                else:
+                    turn_context = await run_in_thread(
+                        WorkloadClass.REALTIME, assembler.assemble, text, session_id
+                    )
+            entry = (
+                recall_generation,
+                turn_context.get("insight"),
+                turn_context.get("resolution"),
+            )
+            if answered_turn_id is not None:
+                pending_turn_insights[answered_turn_id] = entry
             else:
-                turn_context = await run_in_thread(
-                    WorkloadClass.REALTIME, assembler.assemble, text, session_id
-                )
+                pending_voice_insight[:] = [entry]
             return turn_context["note"]
 
         answered, note = await _recall_note_within(
@@ -15554,6 +15582,8 @@ async def run_bot(
                     text=failure_text, language=language, retry_user_turn_id=failed_user,
                 )
             if write is not None and write.verdict == "lost":
+                if explicit is not None:
+                    pending_turn_insights.pop(explicit, None)
                 # Another answer to the turn is the stored one: the store bound what
                 # this reply held to it, so it is let go of here, its words unsaid.
                 if generation is not None:
@@ -15589,6 +15619,46 @@ async def run_bot(
                 canonical_text = write.text
                 canonical_language = write.language
                 resolved_modality = write.modality
+            if write is None or (write.inserted and write.verdict == "won"):
+                pending_insight_entry = (
+                    pending_turn_insights.pop(explicit, None)
+                    if explicit is not None
+                    else None
+                )
+                if pending_insight_entry is None and boundary_ids and pending_voice_insight:
+                    pending_insight_entry = pending_voice_insight.pop()
+                active_assembler = assembler_ref()
+                if pending_insight_entry is not None and active_assembler is not None:
+                    recall_gen, pending_insight, pending_resolution = (
+                        pending_insight_entry
+                    )
+                    if pending_resolution is not None:
+                        res_state = pending_resolution["state"]
+                        if res_state in ("confirmed", "rejected", "snoozed"):
+                            active_assembler.insights.commit_resolution(
+                                pending_resolution["id"],
+                                res_state,
+                                session_id,
+                                expected_generation=recall_gen,
+                                reply_turn_id=turn_id,
+                            )
+                    if pending_insight is not None:
+                        if reflection_surfaced_in_reply(
+                            canonical_text,
+                            pending_insight,
+                            embedder=active_assembler.embedder,
+                        ):
+                            active_assembler.insights.commit_delivery(
+                                pending_insight["insight_id"],
+                                pending_insight["delivery_token"],
+                                session_id,
+                                require_stored_session=True,
+                                expected_generation=recall_gen,
+                                delivery_turn_id=turn_id,
+                            )
+                        elif pending_insight["insight_id"].startswith("__unsynced__:"):
+                            with expected_insight_generation(recall_gen):
+                                active_assembler.insights.sync_proposals()
             if revoicing and replies_in_context.holds(turn_id):
                 # Its words are already in the context: voiced again, they add none.
                 canonical_replies_in_context.add(turn_id)
@@ -19920,6 +19990,7 @@ async def run_bot(
         typed_dispatch_done = threading.Event()
         typed_row_stored = threading.Event()
         typed_request_queued = False
+        typed_turn_id: int | None = None
         typed_turns_coming.append(time.monotonic() + _RECOGNITION_HOLD_S)
         try:
             typed_turn_id = await run_in_thread(
@@ -19937,7 +20008,9 @@ async def run_bot(
                 session_id=session_id,
                 language=label,
             )
-            turn_memory = await refresh_memory(text, require_stored_session=True)
+            turn_memory = await refresh_memory(
+                text, require_stored_session=True, answered_turn_id=typed_turn_id
+            )
             frames.append(
                 LLMMessagesTransformFrame(
                     transform=lambda messages: _replace_pipecat_context(
@@ -19975,6 +20048,8 @@ async def run_bot(
             await worker.queue_frames(frames)
             typed_request_queued = True
         finally:
+            if not typed_request_queued and typed_turn_id is not None:
+                pending_turn_insights.pop(typed_turn_id, None)
             if not typed_request_queued and typed_turns_coming:
                 typed_turns_coming.pop()
                 _watch_the_floor()

@@ -538,45 +538,63 @@ def _export_artifact_states(connection: sqlite3.Connection) -> list[dict[str, ob
     ]
 
 
-def _archived_artifact_states(value: object) -> list[dict[str, object]]:
-    """Validate optional archive artifact_states entries, defaulting to empty for older exports."""
+_ARTIFACT_STATE_KEYS: Final[frozenset[str]] = frozenset(
+    {"session_id", "artifact", "status", "attempts", "extractor_version", "updated_at"}
+)
+
+
+def _archived_artifact_states(
+    value: object, *, valid_session_ids: set[str] | None = None
+) -> list[dict[str, object]]:
+    """Strictly validate a present `artifact_states` ledger before replacing live state."""
     if not isinstance(value, list):
-        return []
+        raise _SnapshotRejection("table", "snapshot artifact_states must be a list")
     items: list[dict[str, object]] = []
     for raw in cast(list[object], value):
         if not isinstance(raw, dict):
-            continue
+            raise _SnapshotRejection(
+                "table", "snapshot artifact_states entry must be an object"
+            )
         entry = cast(dict[object, object], raw)
+        if not all(
+            isinstance(key, str) and key in _ARTIFACT_STATE_KEYS for key in entry
+        ):
+            raise _SnapshotRejection(
+                "table", "snapshot artifact_states entry has invalid fields"
+            )
         sid = entry.get("session_id")
         artifact = entry.get("artifact")
         status = entry.get("status")
         attempts = entry.get("attempts", 0)
         extractor_version = entry.get("extractor_version", "")
         updated_at = entry.get("updated_at")
-        if (
+        if not (
             isinstance(sid, str)
             and sid
+            and (valid_session_ids is None or sid in valid_session_ids)
             and isinstance(artifact, str)
             and artifact in _VALID_ARTIFACT_NAMES
             and isinstance(status, str)
             and status in _VALID_ARTIFACT_STATUSES
-            and isinstance(attempts, int)
-            and not isinstance(attempts, bool)
+            and type(attempts) is int
             and attempts >= 0
             and isinstance(extractor_version, str)
             and isinstance(updated_at, str)
             and updated_at
         ):
-            items.append(
-                {
-                    "session_id": sid,
-                    "artifact": artifact,
-                    "status": status,
-                    "attempts": attempts,
-                    "extractor_version": extractor_version,
-                    "updated_at": updated_at,
-                }
+            raise _SnapshotRejection(
+                "table", "snapshot artifact_states contains an invalid entry"
             )
+        items.append(
+            {
+                "session_id": sid,
+                "artifact": artifact,
+                "status": status,
+                "attempts": attempts,
+                "extractor_version": extractor_version,
+                "updated_at": updated_at,
+            }
+        )
     return items
 
 
@@ -883,13 +901,28 @@ class DataSovereignty:
                 path for path, _ in references if path.startswith("audio/")
             }:
                 _validate_wav(files[relative])
+            artifact_states: list[dict[str, object]] = []
+            if "artifact_states" in snapshot:
+                valid_session_ids = {
+                    str(row["id"])
+                    for row in tables["sessions"]
+                    if isinstance(row.get("id"), str) and row.get("id")
+                }
+                artifact_states = _archived_artifact_states(
+                    snapshot["artifact_states"],
+                    valid_session_ids=valid_session_ids,
+                )
             return (
                 tables,
                 files,
                 references,
                 _archived_preferences(snapshot.get("preferences")),
-                _archived_artifact_states(snapshot.get("artifact_states")),
+                artifact_states,
             )
+
+    def validate_snapshot(self, snapshot: Mapping[str, object]) -> None:
+        """Validate archive structure and payloads without mutating live state."""
+        self._validate_snapshot(snapshot)
 
     def prepare_restore(
         self,
@@ -970,6 +1003,13 @@ class DataSovereignty:
         restored_key = files.get(TOMBSTONE_KEY_FILE) or live_key
         return live_key, restored_key
 
+    def _read_live_tombstone_key(
+        self, connection: sqlite3.Connection
+    ) -> bytes | None:
+        """Read the active generation's tombstone key inside the restore writer transaction."""
+        key_path = owner_key_directory(self.data_dir, connection) / TOMBSTONE_KEY_FILE
+        return key_path.read_bytes() if key_path.is_file() else None
+
     @staticmethod
     def _filter_tables_for_never_store(
         tables: Mapping[str, list[dict[str, object]]],
@@ -984,6 +1024,7 @@ class DataSovereignty:
         int,
         list[tuple[str, Literal["summary", "title", "recap"]]],
         int,
+        int,
     ]:
         """Filter derived snapshot rows matching active `never_store` rules before insert."""
         filtered: dict[str, list[dict[str, object]]] = {
@@ -991,6 +1032,7 @@ class DataSovereignty:
         }
         now = _utc_now()
         preserved_live_rows = 0
+        generated_rows = 0
         boundary_rows = filtered["boundaries"]
         existing_pairs = {
             (str(row.get("kind", "")), str(row.get("value", "")))
@@ -1055,7 +1097,7 @@ class DataSovereignty:
             if row.get("kind") == "never_store" and str(row.get("value", "")).strip()
         ]
         if not active_patterns:
-            return filtered, set(), 0, [], preserved_live_rows
+            return filtered, set(), 0, [], preserved_live_rows, generated_rows
 
         def matches_any(text: object) -> bool:
             if not isinstance(text, str) or not text:
@@ -1111,6 +1153,7 @@ class DataSovereignty:
                         }
                     )
                     existing_tombstones.add(("node", digest))
+                    generated_rows += 1
             for eid in sorted(matched_edge_ids):
                 edge = edges_by_id.get(eid)
                 if edge is None:
@@ -1146,6 +1189,7 @@ class DataSovereignty:
                             }
                         )
                         existing_tombstones.add(("edge", digest))
+                        generated_rows += 1
 
         # Filter graph & dependent tables.
         def drop_where(table_name: str, predicate: Callable[[dict[str, object]], bool]) -> None:
@@ -1244,6 +1288,7 @@ class DataSovereignty:
             rows_filtered,
             suppressed_session_artifacts,
             preserved_live_rows,
+            generated_rows,
         )
 
     def _apply_restore(
@@ -1273,6 +1318,7 @@ class DataSovereignty:
                 operation = self._restore_intent(tables, source, token)
                 begin_operation(operation)
         staged: list[Path] = []
+        copied_key_files: list[Path] = []
         staging_root = self.data_dir / ".owner-keys" / token
         activation_started = False
         committed = False
@@ -1280,9 +1326,14 @@ class DataSovereignty:
         try:
             with _sovereignty_stage("restore", "stage_files"):
                 self._stage_restore_files(files, references, staging_root, staged)
-            live_key, effective_key = self._effective_tombstone_key(files)
+            # Sample pre-lock key (also keeps interleaving hooks observable), then
+            # re-read the authoritative active generation's key inside BEGIN IMMEDIATE.
+            self._effective_tombstone_key(files)
             dropped_artifact_paths: set[str] = set()
             rows_filtered = 0
+            preserved_live_rows = 0
+            generated_rows = 0
+            artifact_states_restored = 0
             retained_tables: dict[str, list[dict[str, object]]] = tables
             with self._connect() as connection, connection:
                 connection.execute("PRAGMA synchronous=FULL")
@@ -1291,6 +1342,13 @@ class DataSovereignty:
                 live_never_store, live_tombstones = self._read_live_privacy_state(
                     connection
                 )
+                live_key = self._read_live_tombstone_key(connection)
+                if TOMBSTONE_KEY_FILE in files:
+                    effective_key: bytes | None = files[TOMBSTONE_KEY_FILE]
+                elif source_tombstone_key is not None:
+                    effective_key = source_tombstone_key
+                else:
+                    effective_key = live_key
                 preserved_tombstones: list[Mapping[str, object]] = []
                 if effective_key is not None and live_key == effective_key:
                     preserved_tombstones.extend(live_tombstones)
@@ -1302,6 +1360,7 @@ class DataSovereignty:
                     rows_filtered,
                     suppressed_session_artifacts,
                     preserved_live_rows,
+                    generated_rows,
                 ) = self._filter_tables_for_never_store(
                     tables,
                     live_never_store_rows=live_never_store,
@@ -1309,16 +1368,19 @@ class DataSovereignty:
                     preserved_tombstones=preserved_tombstones,
                     effective_key=effective_key,
                 )
-                # R2 #9: if the archive omitted tombstone.key and we preserved tombstones
-                # under the live/effective key, stage that exact key into key_root BEFORE
-                # activating owner_restore_generation so the activated generation matches.
+                # R2 #9 / R3 #8: if the archive omitted tombstone.key and we have an
+                # effective key (source key for chosen-file recovery or live key for
+                # ordinary restore), stage that exact key into staging_root BEFORE
+                # activating owner_restore_generation, without counting it as an archive file.
                 if (
                     TOMBSTONE_KEY_FILE not in files
                     and effective_key is not None
                     and not (staging_root / TOMBSTONE_KEY_FILE).exists()
                 ):
                     _write_restore_file(
-                        staging_root / TOMBSTONE_KEY_FILE, effective_key, staged
+                        staging_root / TOMBSTONE_KEY_FILE,
+                        effective_key,
+                        copied_key_files,
                     )
                     key_dir_fd = os.open(staging_root, os.O_RDONLY)
                     try:
@@ -1371,9 +1433,22 @@ class DataSovereignty:
                                     str(item["updated_at"]),
                                 ),
                             )
+                            artifact_states_restored += 1
                     for sid, artifact_col in suppressed_session_artifacts:
                         record_session_artifact_state_tx(
                             connection, sid, artifact_col, "suppressed"
+                        )
+                if dropped_artifact_paths:
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS pending_research_unlinks ("
+                        "path TEXT PRIMARY KEY, created_at TEXT NOT NULL)"
+                    )
+                    now_unlink = _utc_now()
+                    for rel_path in sorted(dropped_artifact_paths):
+                        connection.execute(
+                            "INSERT OR IGNORE INTO pending_research_unlinks (path, created_at) "
+                            "VALUES (?, ?)",
+                            (rel_path, now_unlink),
                         )
                 connection.execute(
                     "CREATE TABLE IF NOT EXISTS owner_restore_generation "
@@ -1419,25 +1494,41 @@ class DataSovereignty:
             files_filtered = 0
             if dropped_artifact_paths:
                 research_root = (self.data_dir / "research" / "sources").resolve()
-                for rel_path in dropped_artifact_paths:
-                    target = (self.data_dir / rel_path).resolve()
-                    if target.is_relative_to(research_root) and target.exists():
-                        target.unlink(missing_ok=True)
-                        files_filtered += 1
+                completed_unlinks: list[str] = []
+                try:
+                    for rel_path in sorted(dropped_artifact_paths):
+                        target = (self.data_dir / rel_path).resolve()
+                        if target.is_relative_to(research_root) and target.exists():
+                            target.unlink(missing_ok=True)
+                            files_filtered += 1
+                        completed_unlinks.append(rel_path)
+                finally:
+                    if completed_unlinks:
+                        with self._connect() as connection:
+                            if _table_exists(connection, "pending_research_unlinks"):
+                                with connection:
+                                    connection.executemany(
+                                        "DELETE FROM pending_research_unlinks WHERE path = ?",
+                                        [(rel,) for rel in completed_unlinks],
+                                    )
             with _sovereignty_stage("restore", "refresh_keys"):
                 self._refresh_keys()
             if operation is not None:
                 complete_operation(operation)
+            retained_table_rows = max(
+                0,
+                sum(len(rows) for rows in retained_tables.values())
+                - preserved_live_rows
+                - generated_rows,
+            )
             restored: dict[str, int | str] = {
-                "rows_restored": max(
-                    0,
-                    sum(len(rows) for rows in retained_tables.values())
-                    - preserved_live_rows,
-                ),
+                "rows_restored": retained_table_rows + artifact_states_restored,
                 "files_restored": max(0, len(staged) - files_filtered),
             }
             if preserved_live_rows:
                 restored["rows_preserved"] = preserved_live_rows
+            if generated_rows:
+                restored["rows_generated"] = generated_rows
             if rows_filtered:
                 restored["rows_filtered"] = rows_filtered
             if files_filtered:
@@ -1467,7 +1558,7 @@ class DataSovereignty:
             if not activation_started:
                 try:
                     with _sovereignty_stage("restore", "cleanup_staged_files"):
-                        for path in staged:
+                        for path in (*staged, *copied_key_files):
                             path.unlink(missing_ok=True)
                         if staging_root.exists():
                             confined_data_path(staging_root)

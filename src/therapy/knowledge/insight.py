@@ -47,10 +47,293 @@ type InsightMetricState = Literal[
     "proposed", "delivered", "snoozed", "dismissed", "confirmed", "rejected"
 ]
 
-def reflection_surfaced_in_reply(reply: str, insight: DeliveredInsight) -> bool:
-    """Return True only when the committed user-facing reply actually surfaced `insight`."""
+_DISCLAIMER_CUES: tuple[str, ...] = (
+    "never say",
+    "wouldnt say",
+    "would not say",
+    "not saying",
+    "didnt say",
+    "did not say",
+    "never meant to say",
+    "nunca diria",
+    "no diria",
+    "no digo que",
+    "nao diria",
+    "nao estou dizendo",
+    "nunca disse",
+)
+
+_CONFIRMATION_CUES: tuple[str, ...] = (
+    # English
+    "does that feel accurate",
+    "does that sound accurate",
+    "does that fit",
+    "does that sound right",
+    "does that ring true",
+    "does that resonate",
+    "does that match",
+    "does that seem right",
+    "does that seem accurate",
+    "is that right",
+    "is that accurate",
+    "is that true",
+    "is that fair",
+    "is that how it",
+    "is that what happens",
+    "am i getting that right",
+    "did i get that right",
+    "would you say that",
+    "does that happen",
+    "is that familiar",
+    # Spanish
+    "es correcto",
+    "es asi",
+    "es cierto",
+    "te pasa eso",
+    "te suena",
+    "encaja",
+    "te parece preciso",
+    "te parece correcto",
+    "dirias que",
+    "te sientes identificado",
+    "te resuena",
+    "tiene sentido",
+    "estoy en lo cierto",
+    "te ocurre eso",
+    "te sucede eso",
+    # Portuguese
+    "e isso mesmo",
+    "isso esta certo",
+    "esta certo",
+    "isso faz sentido",
+    "faz sentido",
+    "isso soa",
+    "isso encaixa",
+    "e verdade",
+    "e assim mesmo",
+    "acontece isso",
+    "voce diria",
+    "isso bate",
+    "estou certo",
+    "acontece com voce",
+)
+
+_REFLECTIVE_FRAMING_CUES: tuple[str, ...] = (
+    # English
+    "it sounds like you",
+    "sounds like you",
+    "seems like you",
+    "feels like you",
+    "i notice",
+    "i have noticed",
+    "ive noticed",
+    "you often",
+    "you tend to",
+    "you usually",
+    "you sometimes",
+    "you frequently",
+    "you always",
+    "you rarely",
+    "you keep",
+    # Spanish
+    "parece que",
+    "he notado",
+    "noto que",
+    "a menudo te",
+    "sueles",
+    "frecuentemente",
+    "siempre te",
+    "tiendes a",
+    "te pasa que",
+    "has mencionado",
+    # Portuguese
+    "parece que voce",
+    "tenho notado",
+    "notei que",
+    "voce costuma",
+    "voce frequentemente",
+    "voce sempre",
+    "voce tende",
+    "muitas vezes voce",
+    "voce mencionou",
+)
+
+_AVOIDANCE_STANCE_WORDS: frozenset[str] = frozenset(
+    {
+        "avoid", "avoids", "avoiding", "avoided",
+        "evita", "evitar", "evito", "evitas",
+        "skip", "skips", "skipping", "skipped",
+        "saltas", "salta", "saltar", "salto", "pular", "pula", "pulas", "pulo",
+        "hate", "hates", "odia", "odeia",
+        "dislike", "dislikes", "fear", "fears", "teme", "dread", "dreads",
+        "miss", "misses", "missing", "missed",
+    }
+)
+
+_POSITIVE_PREFERENCE_WORDS: frozenset[str] = frozenset(
+    {
+        "enjoy", "enjoys", "enjoying", "like", "likes", "love", "loves",
+        "gusta", "gustan", "encanta", "gosta", "gostam", "ama", "adora",
+    }
+)
+
+_NEGATION_WORDS: frozenset[str] = frozenset(
+    {"never", "not", "dont", "doesnt", "didnt", "wont", "no", "nunca", "nao", "jamais", "jamas"}
+)
+
+# Canonical multilingual concept families (EN / ES / PT) for paraphrase & cross-lingual grounding.
+_CONCEPT_FAMILIES: tuple[tuple[str, frozenset[str]], ...] = (
+    ("skip_miss", frozenset({
+        "skip", "skips", "skipping", "skipped", "miss", "misses", "missing", "missed",
+        "salta", "saltas", "saltar", "salto", "omite", "omites", "omitir",
+        "pula", "pulas", "pular", "pulo", "deixa", "deixar",
+    })),
+    ("avoid", frozenset({
+        "avoid", "avoids", "avoiding", "avoided",
+        "evita", "evitas", "evitar", "evito", "evitando",
+    })),
+    ("lunch_meal", frozenset({
+        "lunch", "midday", "meal", "meals", "noon",
+        "almuerzo", "comida", "mediodia",
+        "almoco", "refeicao", "meiodia",
+    })),
+    ("breakfast", frozenset({"breakfast", "desayuno", "cafe", "manha"})),
+    ("dinner", frozenset({"dinner", "supper", "cena", "jantar"})),
+    ("train", frozenset({"train", "trains", "subway", "metro", "tren", "trenes", "trem", "trens"})),
+    ("crowded", frozenset({
+        "crowded", "packed", "busy", "full",
+        "lleno", "llenos", "llena", "llenas", "abarrotado", "abarrotados",
+        "lotado", "lotados", "lotada", "lotadas", "cheio", "cheios",
+    })),
+    ("sleep", frozenset({
+        "sleep", "sleeping", "slept", "insomnia", "rest", "bedtime", "awake",
+        "dormir", "duermo", "duermes", "sueno", "insomnio", "descanso",
+        "sono", "acordado", "insonia",
+    })),
+    ("work", frozenset({
+        "work", "working", "job", "office", "boss", "meeting", "meetings",
+        "trabajo", "trabajar", "oficina", "jefe", "reunion", "reuniones",
+        "trabalho", "trabalhar", "escritorio", "chefe", "reuniao", "reunioes",
+    })),
+    ("family", frozenset({
+        "family", "mother", "father", "mom", "dad", "parents", "brother", "sister",
+        "familia", "madre", "padre", "mama", "papa", "padres", "hermano", "hermana",
+        "mae", "pai", "pais", "irmao", "irma",
+    })),
+    ("stress_anxiety", frozenset({
+        "stress", "stressed", "anxiety", "anxious", "worried", "worry", "overwhelmed", "tense",
+        "estres", "estresado", "ansiedad", "ansioso", "preocupado", "abrumado",
+        "estresse", "estressado", "ansiedade", "sobrecarregado",
+    })),
+    ("walk_exercise", frozenset({
+        "walk", "walks", "walking", "exercise", "run", "running", "gym",
+        "caminar", "camina", "caminata", "ejercicio", "correr",
+        "caminhar", "caminhada", "exercicio", "academia",
+    })),
+    ("music", frozenset({
+        "music", "musical", "piano", "violin", "guitar", "recital", "concert",
+        "musica", "concierto", "concerto", "violao",
+    })),
+)
+
+_TOKEN_TO_CONCEPT: dict[str, str] = {
+    word: family
+    for family, words in _CONCEPT_FAMILIES
+    for word in words
+}
+
+
+def _contains_phrase(normalized_text: str, phrase: str) -> bool:
+    return f" {phrase} " in f" {normalized_text} "
+
+
+def _concept_tokens(text: str) -> set[str]:
+    terms = meaningful_tokens(text)
+    normalized = set(_normalize_reply(text).split())
+    result: set[str] = set()
+    for word in terms | normalized:
+        concept = _TOKEN_TO_CONCEPT.get(word)
+        if concept is not None:
+            result.add(concept)
+    return result
+
+
+def _polarity_contradicted(statement: str, normalized_reply: str) -> bool:
+    stmt_words = _normalize_reply(statement).split()
+    stmt_set = set(stmt_words)
+    cleaned_for_polarity = normalized_reply
+    for idiom in ("sounds like", "feels like", "seems like", "looks like"):
+        cleaned_for_polarity = cleaned_for_polarity.replace(idiom, " ")
+    reply_words = cleaned_for_polarity.split()
+    reply_set = set(reply_words)
+    stmt_avoids = bool(stmt_set & _AVOIDANCE_STANCE_WORDS)
+    stmt_likes = bool(stmt_set & _POSITIVE_PREFERENCE_WORDS)
+    reply_avoids = bool(reply_set & _AVOIDANCE_STANCE_WORDS)
+    reply_likes = bool(reply_set & _POSITIVE_PREFERENCE_WORDS)
+    if stmt_avoids and reply_likes and not reply_avoids:
+        return True
+    if stmt_likes and reply_avoids and not reply_likes:
+        return True
+    # Reject explicit negation directly preceding a claim predicate (e.g. "never skip", "don't avoid").
+    claim_predicates = (stmt_set & _AVOIDANCE_STANCE_WORDS) | (
+        stmt_set & _POSITIVE_PREFERENCE_WORDS
+    )
+    if claim_predicates and not (stmt_set & _NEGATION_WORDS):
+        for idx, word in enumerate(reply_words):
+            if word in _NEGATION_WORDS:
+                window = reply_words[idx + 1 : idx + 4]
+                if any(
+                    w in claim_predicates
+                    or (
+                        _TOKEN_TO_CONCEPT.get(w) is not None
+                        and _TOKEN_TO_CONCEPT.get(w)
+                        in {_TOKEN_TO_CONCEPT.get(p) for p in claim_predicates}
+                    )
+                    for w in window
+                ):
+                    return True
+    return False
+
+
+def _semantic_reflection_match(
+    statement: str, reply: str, embedder: object | None
+) -> bool:
+    if embedder is None:
+        return False
+    embed_query = getattr(embedder, "embed_query", None)
+    if not callable(embed_query):
+        return False
+    try:
+        import numpy as np
+
+        from therapy.knowledge.embeddings import cosine_similarity
+
+        v_stmt = np.asarray(embed_query(statement), dtype=np.float32)
+        v_reply = np.asarray(embed_query(reply), dtype=np.float32)
+        if v_stmt.size < 2 or v_reply.size != v_stmt.size:
+            return False
+        # Ignore constant fallback vectors (e.g., uniform placeholder embeddings).
+        if bool(np.allclose(v_stmt, v_stmt[0])) or bool(
+            np.allclose(v_reply, v_reply[0])
+        ):
+            return False
+        return float(cosine_similarity(v_stmt, v_reply)) >= 0.65
+    except Exception:
+        return False
+
+
+def reflection_surfaced_in_reply(
+    reply: str,
+    insight: DeliveredInsight,
+    *,
+    embedder: object | None = None,
+) -> bool:
+    """Return True only when the committed reply actually raised `insight` for confirmation."""
     cleaned_reply = fold_boundary_text(reply)
     if not cleaned_reply:
+        return False
+    normalized_reply = _normalize_reply(reply)
+    if any(_contains_phrase(normalized_reply, cue) for cue in _DISCLAIMER_CUES):
         return False
     reflection = str(insight.get("reflection") or "")
     cleaned_reflection = fold_boundary_text(reflection)
@@ -65,29 +348,63 @@ def reflection_surfaced_in_reply(reply: str, insight: DeliveredInsight) -> bool:
     statement = statement.strip()
     if not statement:
         return False
-    if boundary_matches(statement, reply):
-        return True
+    if "?" not in reply:
+        return False
+    if not any(_contains_phrase(normalized_reply, cue) for cue in _CONFIRMATION_CUES):
+        return False
+    if _polarity_contradicted(statement, normalized_reply):
+        return False
+    stmt_words = set(_normalize_reply(statement).split())
+    reply_words = set(normalized_reply.split())
+    # If the claim asserts avoidance or skipping, the reply must preserve that stance.
+    if (stmt_words & _AVOIDANCE_STANCE_WORDS) and not (
+        reply_words & _AVOIDANCE_STANCE_WORDS
+    ):
+        return False
+    has_reflective_framing = any(
+        _contains_phrase(normalized_reply, cue) for cue in _REFLECTIVE_FRAMING_CUES
+    )
     claim_terms = meaningful_tokens(statement)
     reply_terms = meaningful_tokens(reply)
-    if not claim_terms:
-        return False
-    if len(claim_terms) <= 2:
-        return claim_terms <= reply_terms
-    overlap = len(claim_terms & reply_terms)
-    return overlap >= max(2, (len(claim_terms) * 2 + 2) // 3) and "?" in reply
+    if len(claim_terms) >= 2:
+        if boundary_matches(statement, reply):
+            return True
+        overlap = len(claim_terms & reply_terms)
+        if overlap >= max(2, (len(claim_terms) * 2 + 2) // 3):
+            return True
+    elif len(claim_terms) == 1 and claim_terms <= reply_terms and has_reflective_framing:
+        return True
+    stmt_concepts = _concept_tokens(statement)
+    reply_concepts = _concept_tokens(reply)
+    if stmt_concepts:
+        concept_overlap = len(stmt_concepts & reply_concepts)
+        if len(stmt_concepts) >= 2 and concept_overlap >= max(
+            2, (len(stmt_concepts) * 2 + 2) // 3
+        ):
+            return True
+        if len(stmt_concepts) == 1 and concept_overlap == 1 and has_reflective_framing:
+            return True
+    return _semantic_reflection_match(statement, reply, embedder)
 
 
 class _GenerationMismatch(Exception):
     """Internal rollback signal when an archive restore replaced the DB generation."""
 
 
-#: When True (set by HTTP turn recall), `next_for_topic` and `resolve_conversational`
+class _DeliveryRejected(Exception):
+    """Internal rollback signal when an insight claim or endpoint became ineligible."""
+
+
+#: When True (set by HTTP/data-channel recall), `next_for_topic` and `resolve_conversational`
 #: stay read-only; the caller commits delivery/resolution only after the reply wins.
 _DEFER_INSIGHT_DELIVERY: ContextVar[bool] = ContextVar(
     "_DEFER_INSIGHT_DELIVERY", default=False
 )
 _DEFER_INSIGHT_GENERATION: ContextVar[str | None] = ContextVar(
     "_DEFER_INSIGHT_GENERATION", default=None
+)
+_EXPECTED_INSIGHT_GENERATION: ContextVar[str | None] = ContextVar(
+    "_EXPECTED_INSIGHT_GENERATION", default=None
 )
 
 
@@ -103,6 +420,18 @@ def deferred_insight_delivery(
     finally:
         _DEFER_INSIGHT_DELIVERY.reset(token)
         _DEFER_INSIGHT_GENERATION.reset(gen_token)
+
+
+@contextmanager
+def expected_insight_generation(
+    expected_generation: str | None,
+) -> Generator[None, None, None]:
+    """Bind proposal materialization calls to a specific database generation."""
+    token = _EXPECTED_INSIGHT_GENERATION.set(expected_generation)
+    try:
+        yield
+    finally:
+        _EXPECTED_INSIGHT_GENERATION.reset(token)
 
 
 def _required_int(value: object, field: str) -> int:
@@ -252,8 +581,16 @@ class InsightService:
 
         telemetry.record_metric("therapy_insight_queue_depth", int(row["count"]), {})
 
-    def sync_proposals(self) -> int:
+    def sync_proposals(self, *, expected_generation: str | None = None) -> int:
         """Materialize unsynced graph proposal events into durable queue records."""
+        effective_gen = (
+            expected_generation
+            if expected_generation is not None
+            else _EXPECTED_INSIGHT_GENERATION.get()
+        )
+        if effective_gen is None:
+            with self._connect() as connection:
+                effective_gen = owner_generation(connection)
         created = 0
         for event in self.model.lifecycle_events(
             event_type="longitudinal_judgment", unsynced_proposals=True
@@ -262,6 +599,7 @@ class InsightService:
                 continue
             kind = cast(ClaimKind, event["claim_kind"])
             claim_id = _required_int(event["claim_id"], "claim_id")
+            event_id = _required_int(event["id"], "event_id")
             claim = (
                 self.model.get_node(claim_id)
                 if kind == "node"
@@ -269,16 +607,53 @@ class InsightService:
             )
             if claim is None or claim["status"] != "proposed":
                 continue
-            evidence = self.model.evidence(kind, claim_id)
-            snapshot = {
-                "evidence_ids": [item["id"] for item in evidence],
-                "auditable_occurrences": claim["n_auditable_occurrences"],
-                "auditable_sessions": claim["n_auditable_sessions"],
-                "source_states": [item["source_state"] for item in evidence],
-            }
+            # Keep pre-transaction evidence observation visible for readers/hooks,
+            # then re-read generation, event, claim, and evidence inside BEGIN IMMEDIATE.
+            self.model.evidence(kind, claim_id)
             now = _utc_now()
+            inserted = False
             with self._connect() as connection:
                 with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    if owner_generation(connection) != effective_gen:
+                        return created
+                    locked_event = connection.execute(
+                        """
+                        SELECT id, created_at FROM lifecycle_events
+                        WHERE id = ? AND claim_kind = ? AND claim_id = ?
+                          AND event_type = 'longitudinal_judgment'
+                          AND to_status = 'proposed'
+                        """,
+                        (event_id, kind, claim_id),
+                    ).fetchone()
+                    if locked_event is None:
+                        continue
+                    table = "nodes" if kind == "node" else "edges"
+                    locked_claim = connection.execute(
+                        f"SELECT statement, status, n_auditable_occurrences, n_auditable_sessions "
+                        f"FROM {table} WHERE id = ?",
+                        (claim_id,),
+                    ).fetchone()
+                    if locked_claim is None or locked_claim["status"] != "proposed":
+                        continue
+                    locked_evidence = connection.execute(
+                        """
+                        SELECT id, source_state FROM claim_evidence
+                        WHERE claim_kind = ? AND claim_id = ?
+                        ORDER BY observed_at, id
+                        """,
+                        (kind, claim_id),
+                    ).fetchall()
+                    snapshot = {
+                        "evidence_ids": [str(item["id"]) for item in locked_evidence],
+                        "auditable_occurrences": int(
+                            locked_claim["n_auditable_occurrences"]
+                        ),
+                        "auditable_sessions": int(locked_claim["n_auditable_sessions"]),
+                        "source_states": [
+                            str(item["source_state"]) for item in locked_evidence
+                        ],
+                    }
                     cursor = connection.execute(
                         """
                         INSERT OR IGNORE INTO pending_insights (
@@ -291,10 +666,10 @@ class InsightService:
                             uuid4().hex,
                             kind,
                             claim_id,
-                            _required_int(event["id"], "event_id"),
-                            claim["statement"],
+                            event_id,
+                            str(locked_claim["statement"]),
                             json.dumps(snapshot, separators=(",", ":")),
-                            event["created_at"],
+                            str(locked_event["created_at"]),
                             now,
                             now,
                         ),
@@ -355,6 +730,7 @@ class InsightService:
                         """
                         SELECT id, created_at FROM lifecycle_events
                         WHERE claim_kind = ? AND claim_id = ?
+                          AND event_type = 'longitudinal_judgment'
                           AND to_status = 'proposed'
                         ORDER BY id DESC LIMIT 1
                         """,
@@ -547,6 +923,136 @@ class InsightService:
             "reflection": reflection,
         }
 
+    @staticmethod
+    def _claim_valid_for_insight_tx(
+        connection: sqlite3.Connection,
+        claim_kind: ClaimKind,
+        claim_id: int,
+    ) -> bool:
+        """Verify inside an active transaction that a claim and its edge endpoints stay eligible."""
+        never_store = [
+            str(row["value"])
+            for row in connection.execute(
+                "SELECT value FROM boundaries WHERE kind = 'never_store'"
+            )
+            if str(row["value"]).strip()
+        ]
+
+        def _blocked(text: str) -> bool:
+            return any(boundary_matches(pattern, text) for pattern in never_store)
+
+        if claim_kind == "node":
+            node = connection.execute(
+                "SELECT status, statement FROM nodes WHERE id = ?", (claim_id,)
+            ).fetchone()
+            return (
+                node is not None
+                and str(node["status"]) == "proposed"
+                and not _blocked(str(node["statement"]))
+            )
+        edge = connection.execute(
+            "SELECT src, dst, status, statement FROM edges WHERE id = ?", (claim_id,)
+        ).fetchone()
+        if (
+            edge is None
+            or str(edge["status"]) != "proposed"
+            or _blocked(str(edge["statement"]))
+        ):
+            return False
+        src = connection.execute(
+            "SELECT status, statement FROM nodes WHERE id = ?", (int(edge["src"]),)
+        ).fetchone()
+        dst = connection.execute(
+            "SELECT status, statement FROM nodes WHERE id = ?", (int(edge["dst"]),)
+        ).fetchone()
+        if src is None or dst is None:
+            return False
+        disallowed = {"rejected", "superseded", "needs_revalidation"}
+        if str(src["status"]) in disallowed or str(dst["status"]) in disallowed:
+            return False
+        return not _blocked(str(src["statement"])) and not _blocked(
+            str(dst["statement"])
+        )
+
+    @staticmethod
+    def _delivery_is_immediately_preceding_tx(
+        connection: sqlite3.Connection,
+        session_id: str,
+        insight: InsightRecord,
+        *,
+        exclude_reply_turn_id: int | None = None,
+    ) -> bool:
+        """Return False if another assistant or user turn intervened after the reflection."""
+        has_turns = (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns'"
+            ).fetchone()
+            is not None
+        )
+        if not has_turns:
+            return True
+        if exclude_reply_turn_id is not None:
+            latest_assistant = connection.execute(
+                """
+                SELECT id, ts FROM turns
+                WHERE session_id = ? AND role = 'assistant' AND id != ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (session_id, exclude_reply_turn_id),
+            ).fetchone()
+        else:
+            latest_assistant = connection.execute(
+                """
+                SELECT id, ts FROM turns
+                WHERE session_id = ? AND role = 'assistant'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (session_id,),
+            ).fetchone()
+        if latest_assistant is None:
+            return True
+        hist = connection.execute(
+            """
+            SELECT details_json FROM insight_history
+            WHERE insight_id = ? AND event_type = 'delivered'
+            ORDER BY id DESC LIMIT 1
+            """,
+            (insight["id"],),
+        ).fetchone()
+        delivered_turn_id: int | None = None
+        if hist is not None:
+            try:
+                details = json.loads(str(hist["details_json"] or "{}"))
+                raw_tid = details.get("turn_id")
+                if isinstance(raw_tid, int) and not isinstance(raw_tid, bool):
+                    delivered_turn_id = raw_tid
+            except Exception:
+                delivered_turn_id = None
+        if delivered_turn_id is not None:
+            if int(latest_assistant["id"]) != delivered_turn_id:
+                return False
+            if exclude_reply_turn_id is not None:
+                user_turns_after = connection.execute(
+                    """
+                    SELECT count(*) AS count FROM turns
+                    WHERE session_id = ? AND role = 'user' AND id > ? AND id < ?
+                    """,
+                    (session_id, delivered_turn_id, exclude_reply_turn_id),
+                ).fetchone()
+            else:
+                user_turns_after = connection.execute(
+                    """
+                    SELECT count(*) AS count FROM turns
+                    WHERE session_id = ? AND role = 'user' AND id > ?
+                    """,
+                    (session_id, delivered_turn_id),
+                ).fetchone()
+            return int(user_turns_after["count"]) <= 1
+        delivered_at = insight.get("delivered_at")
+        if delivered_at and str(latest_assistant["ts"]) > str(delivered_at):
+            return False
+        return True
+
     def commit_delivery(
         self,
         insight_id: str,
@@ -555,6 +1061,7 @@ class InsightService:
         *,
         require_stored_session: bool = False,
         expected_generation: str | None = None,
+        delivery_turn_id: int | None = None,
     ) -> bool:
         """Atomically transition one queued insight to `delivered` once actually surfaced."""
         if not insight_id or not delivery_token or not session_id:
@@ -570,7 +1077,8 @@ class InsightService:
                 with self._connect() as connection:
                     if owner_generation(connection) != expected_generation:
                         return False
-            self.sync_proposals()
+            with expected_insight_generation(expected_generation):
+                self.sync_proposals()
             with self._connect() as connection:
                 if (
                     expected_generation is not None
@@ -630,8 +1138,25 @@ class InsightService:
                         and owner_generation(connection) != expected_generation
                     ):
                         raise _GenerationMismatch
-                    self._history(connection, insight_id, "delivered", session_id)
-        except _GenerationMismatch:
+                    claim_row = connection.execute(
+                        "SELECT claim_kind, claim_id FROM pending_insights WHERE id = ?",
+                        (insight_id,),
+                    ).fetchone()
+                    if claim_row is None or not self._claim_valid_for_insight_tx(
+                        connection,
+                        cast(ClaimKind, claim_row["claim_kind"]),
+                        int(claim_row["claim_id"]),
+                    ):
+                        raise _DeliveryRejected
+                    details = (
+                        {"turn_id": delivery_turn_id}
+                        if delivery_turn_id is not None
+                        else None
+                    )
+                    self._history(
+                        connection, insight_id, "delivered", session_id, details=details
+                    )
+        except (_GenerationMismatch, _DeliveryRejected):
             return False
         _record_transition("delivered")
         self._record_queue_depth()
@@ -677,16 +1202,16 @@ class InsightService:
                 """,
                 (session_id,),
             ).fetchone()
-        if row is None:
-            return None
-        insight = self._shape(row)
-        if target in {"confirmed", "rejected"}:
-            claim = (
-                self.model.get_node(insight["claim_id"])
-                if insight["claim_kind"] == "node"
-                else self.model.get_edge(insight["claim_id"])
-            )
-            if claim is None or claim["status"] != "proposed":
+            if row is None:
+                return None
+            insight = self._shape(row)
+            if not self._delivery_is_immediately_preceding_tx(
+                connection, session_id, insight
+            ):
+                return None
+            if target in {"confirmed", "rejected"} and not self._claim_valid_for_insight_tx(
+                connection, insight["claim_kind"], insight["claim_id"]
+            ):
                 return None
         if not should_commit:
             preview = dict(insight)
@@ -706,6 +1231,7 @@ class InsightService:
         session_id: str,
         *,
         expected_generation: str | None = None,
+        reply_turn_id: int | None = None,
     ) -> InsightRecord | None:
         """Commit claim resolution and queue receipt in one generation-fenced transaction."""
         now = _utc_now()
@@ -733,7 +1259,18 @@ class InsightService:
                     if row is None:
                         return None
                     insight = self._shape(row)
+                    if not self._delivery_is_immediately_preceding_tx(
+                        connection,
+                        session_id,
+                        insight,
+                        exclude_reply_turn_id=reply_turn_id,
+                    ):
+                        return None
                     if target in {"confirmed", "rejected"}:
+                        if not self._claim_valid_for_insight_tx(
+                            connection, insight["claim_kind"], insight["claim_id"]
+                        ):
+                            return None
                         resolved = self.model.resolve_claim_tx(
                             connection,
                             insight["claim_kind"],
@@ -807,16 +1344,13 @@ class InsightService:
             row = connection.execute(
                 "SELECT * FROM pending_insights WHERE id = ?", (insight_id,)
             ).fetchone()
-        if row is None or row["state"] not in {"queued", "delivered", "snoozed"}:
-            return None
-        insight = self._shape(row)
-        claim = (
-            self.model.get_node(insight["claim_id"])
-            if insight["claim_kind"] == "node"
-            else self.model.get_edge(insight["claim_id"])
-        )
-        if claim is None or claim["status"] != "proposed":
-            return None
+            if row is None or row["state"] not in {"queued", "delivered", "snoozed"}:
+                return None
+            insight = self._shape(row)
+            if not self._claim_valid_for_insight_tx(
+                connection, insight["claim_kind"], insight["claim_id"]
+            ):
+                return None
         delivery_id = insight["delivery_token"]
         if insight["claim_kind"] == "node":
             changed = (
@@ -963,14 +1497,21 @@ class InsightService:
         insight_id: str,
         event_type: str,
         session_id: str | None,
+        *,
+        details: Mapping[str, object] | None = None,
     ) -> None:
+        encoded = (
+            json.dumps(dict(details), separators=(",", ":"))
+            if details is not None
+            else "{}"
+        )
         connection.execute(
             """
             INSERT INTO insight_history (
                 insight_id, event_type, session_id, details_json, created_at
-            ) VALUES (?, ?, ?, '{}', ?)
+            ) VALUES (?, ?, ?, ?, ?)
             """,
-            (insight_id, event_type, session_id, _utc_now()),
+            (insight_id, event_type, session_id, encoded, _utc_now()),
         )
 
 
@@ -1020,8 +1561,10 @@ __all__ = [
     "InsightService",
     "cross_session_patterns",
     "deferred_insight_delivery",
+    "expected_insight_generation",
     "next_insight_for_topic",
     "pending_insights",
+    "reflection_surfaced_in_reply",
     "session_recap",
     "should_raise_now",
 ]

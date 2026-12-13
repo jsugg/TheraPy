@@ -4088,23 +4088,55 @@ class MemoryStore:
 
                 # 3. Distillation & interrupted graduation
                 if not needs_retry:
+                    runs = runs_by_session.get(sid, [])
+                    current_succeeded = any(
+                        ver == current_version and st == "succeeded"
+                        for ver, st, _ in runs
+                    )
+                    current_exhausted = any(
+                        ver == current_version
+                        and st == "failed"
+                        and attempts >= max_attempts
+                        for ver, st, attempts in runs
+                    )
                     distill_state = s_states.get("distill")
                     if distill_state is not None:
-                        d_status, d_attempts, _ = distill_state
-                        if d_status in {"failed", "pending_graduation"} and d_attempts < max_attempts:
-                            needs_retry = True
+                        d_status, d_attempts, d_version = distill_state
+                        if d_status == "pending_graduation":
+                            effective_attempts = (
+                                0
+                                if (d_version and d_version != current_version)
+                                else d_attempts
+                            )
+                            if effective_attempts < max_attempts:
+                                needs_retry = True
+                        elif d_status == "failed":
+                            effective_attempts = (
+                                0
+                                if (d_version and d_version != current_version)
+                                else d_attempts
+                            )
+                            if (
+                                not current_succeeded
+                                and not current_exhausted
+                                and effective_attempts < max_attempts
+                            ):
+                                needs_retry = True
                     if not needs_retry and (
                         distill_state is None
                         or distill_state[0] not in {"suppressed", "succeeded"}
                     ):
-                        runs = runs_by_session.get(sid, [])
-                        current_succeeded = any(
-                            ver == current_version and st == "succeeded"
-                            for ver, st, _ in runs
-                        )
-                        if not current_succeeded and any(
-                            st == "failed" and attempts < max_attempts
-                            for _, st, attempts in runs
+                        if (
+                            not current_succeeded
+                            and not current_exhausted
+                            and any(
+                                st == "failed"
+                                and (
+                                    (ver and ver != current_version)
+                                    or attempts < max_attempts
+                                )
+                                for ver, st, attempts in runs
+                            )
                         ):
                             needs_retry = True
 

@@ -282,7 +282,7 @@ def _utc_now() -> str:
 
 _TOPIC_STOPWORDS: frozenset[str] = frozenset(
     {
-        # English function words
+        # English function words and generic conversational verbs/nouns
         "the", "and", "for", "that", "this", "with", "from", "have", "has", "had",
         "are", "was", "were", "been", "being", "will", "would", "could", "should",
         "can", "may", "might", "must", "not", "but", "what", "when", "where", "which",
@@ -292,19 +292,56 @@ _TOPIC_STOPWORDS: frozenset[str] = frozenset(
         "own", "same", "than", "too", "very", "just", "now", "your", "yours", "our",
         "ours", "their", "theirs", "his", "her", "hers", "its", "they", "them",
         "you", "she", "him", "did", "does", "doing", "done", "get", "got", "also",
-        # Spanish function words
+        "talk", "talking", "talked", "speak", "speaking", "spoke", "say", "saying",
+        "said", "tell", "telling", "told", "ask", "asking", "asked", "discuss",
+        "discussing", "mention", "mentioned", "chat", "want", "wants", "wanted",
+        "need", "needs", "needed", "like", "likes", "liked", "think", "thinking",
+        "thought", "feel", "feeling", "felt", "know", "knowing", "knew", "make",
+        "making", "made", "take", "taking", "took", "come", "coming", "came",
+        "going", "goes", "went", "let", "lets", "give", "gave", "keep", "kept",
+        "thing", "things", "something", "anything", "nothing", "everything",
+        "someone", "anyone", "really", "maybe", "please", "today", "yesterday",
+        "tomorrow", "time", "day", "days", "week", "weeks", "well", "still", "even",
+        "much", "many", "lot", "way", "back", "new", "good", "bad", "right",
+        "always", "never", "often", "sometimes", "usually", "try", "trying", "tried",
+        "start", "started", "help", "helping", "helped", "use", "using", "used",
+        # Spanish function words and generic conversational verbs/nouns
         "los", "las", "una", "uno", "unos", "unas", "del", "con", "por", "para",
         "que", "como", "cuando", "donde", "quien", "cual", "pero", "mas", "muy",
         "sin", "sobre", "entre", "hasta", "desde", "todo", "toda", "todos", "todas",
         "esto", "esta", "este", "esos", "esas", "ese", "esa", "son", "fue", "era",
         "ser", "estar", "hay", "tiene", "tengo", "mis", "tus", "sus", "nos",
-        # Portuguese function words
+        "hablar", "hablo", "hablas", "habla", "hablamos", "hablan", "hablando",
+        "decir", "digo", "dices", "dice", "decimos", "dicen", "contar", "cuento",
+        "cuentas", "cuenta", "preguntar", "comentar", "conversar", "platicar",
+        "charlar", "poder", "puedo", "puedes", "puede", "podemos", "pueden",
+        "podria", "podrias", "querer", "quiero", "quieres", "quiere", "queremos",
+        "quieren", "quisiera", "necesitar", "necesito", "necesitas", "necesita",
+        "pensar", "pienso", "saber", "sentir", "siento", "hacer", "hago", "haces",
+        "hace", "hacemos", "tener", "tienes", "tenemos", "tienen", "deber", "debo",
+        "debes", "debe", "debemos", "voy", "vas", "vamos", "van", "cosa", "cosas",
+        "algo", "nada", "alguien", "nadie", "hoy", "ayer", "manana", "siempre",
+        "nunca", "aqui", "ahi", "alli", "bien", "mal", "mejor", "peor", "vez",
+        "veces", "dia", "dias", "semana", "tiempo", "solo", "ahora", "despues",
+        "antes", "tambien", "tampoco", "porque", "mio", "mia", "tuyo", "tuya",
+        "suyo", "suya", "nuestro", "nuestra", "nosotros", "ustedes", "ellos",
+        "ellas", "usted",
+        # Portuguese function words and generic conversational verbs/nouns
         "uma", "uns", "umas", "dos", "das", "nas", "pelo", "pela", "pelos",
         "pelas", "com", "sem", "sob", "quando", "onde",
         "quem", "qual", "quais", "mais", "muito", "muita", "muitos", "muitas",
         "isso", "isto", "esse", "essa", "eles", "elas", "voce",
         "voces", "meu", "minha", "meus", "minhas", "seu", "sua", "seus", "suas",
         "nosso", "nossa", "sao", "foi", "tem", "tenho", "ter", "estou",
+        "falar", "falo", "falas", "fala", "falamos", "falam", "falando", "dizer",
+        "diz", "dizemos", "dizem", "conta", "posso", "poderia", "quero", "quer",
+        "querem", "queria", "precisar", "preciso", "precisa", "sei",
+        "fazer", "faco", "faz", "fazemos", "fazem", "temos", "devo", "deve",
+        "devemos", "vou", "vai", "vao", "coisa", "coisas", "tudo", "alguem",
+        "ninguem", "hoje", "ontem", "amanha", "sempre", "ali", "bem", "melhor",
+        "pior", "tempo", "agora", "depois", "tambem", "dele", "dela", "deles",
+        "delas", "estes", "estas", "esses", "essas", "aquele", "aquela", "aquilo",
+        "pouco", "menos", "ainda", "entao",
     }
 )
 
@@ -757,6 +794,10 @@ class UserModel:
                         counts, paths_to_unlink = self._purge_boundary(
                             connection, value, suppression_counts
                         )
+                        if paths_to_unlink:
+                            self._queue_pending_research_unlinks_tx(
+                                connection, paths_to_unlink
+                            )
                         connection.execute(
                             """
                             INSERT INTO privacy_purge_events (
@@ -783,57 +824,97 @@ class UserModel:
                     else _graph_error_outcome(error),
                 )
             raise
-        for artifact in paths_to_unlink:
-            artifact.unlink(missing_ok=True)
         if valid_kind == "never_store":
-            self._sweep_unreferenced_research_artifacts()
+            self._drain_pending_research_unlinks(paths_to_unlink)
             for table_class, count in suppression_counts.items():
                 _record_suppression(table_class, count)
             _record_graph_mutation("purge", "success")
         return counts, created
 
-    def _sweep_unreferenced_research_artifacts(self) -> None:
-        """Remove any orphaned files under research/sources whose DB rows were purged."""
-        from therapy.database import owner_generation
+    def _queue_pending_research_unlinks_tx(
+        self, connection: sqlite3.Connection, paths: Sequence[Path]
+    ) -> None:
+        """Persist purged research artifact paths inside the purge writer transaction."""
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_research_unlinks (
+                path TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        now = _utc_now()
+        data_root = self.data_dir.resolve()
+        for artifact in paths:
+            try:
+                rel = str(artifact.resolve().relative_to(data_root))
+            except ValueError:
+                continue
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO pending_research_unlinks (path, created_at)
+                VALUES (?, ?)
+                """,
+                (rel, now),
+            )
 
-        sources_root = self.data_dir / "research" / "sources"
-        if not sources_root.is_dir():
-            return
+    def _drain_pending_research_unlinks(
+        self, immediate_paths: Sequence[Path] = ()
+    ) -> None:
+        """Unlink durably recorded purged research artifacts that are no longer referenced."""
+        sources_root = (self.data_dir / "research" / "sources").resolve()
+        data_root = self.data_dir.resolve()
+        pending_rels: list[str] = []
         with self._connect() as connection:
-            active_generation = owner_generation(connection)
-            if not self._table_exists(connection, "research_documents"):
-                referenced: set[Path] = set()
-            else:
+            has_pending = self._table_exists(connection, "pending_research_unlinks")
+            if has_pending:
+                pending_rels = [
+                    str(row["path"])
+                    for row in connection.execute(
+                        "SELECT path FROM pending_research_unlinks ORDER BY created_at, path"
+                    )
+                ]
+            referenced: set[Path] = set()
+            if self._table_exists(connection, "research_documents"):
                 columns = {
                     str(row["name"])
                     for row in connection.execute("PRAGMA table_info(research_documents)")
                 }
-                if "artifact_path" not in columns:
-                    return
-                referenced = {
-                    (self.data_dir / str(row["artifact_path"])).resolve()
-                    for row in connection.execute(
-                        "SELECT artifact_path FROM research_documents "
-                        "WHERE artifact_path IS NOT NULL"
-                    )
-                }
-        resolved_root = sources_root.resolve()
-        for candidate in sources_root.rglob("*"):
-            if not candidate.is_file():
+                if "artifact_path" in columns:
+                    referenced = {
+                        (self.data_dir / str(row["artifact_path"])).resolve()
+                        for row in connection.execute(
+                            "SELECT artifact_path FROM research_documents "
+                            "WHERE artifact_path IS NOT NULL"
+                        )
+                    }
+        for artifact in immediate_paths:
+            try:
+                rel = str(artifact.resolve().relative_to(data_root))
+            except ValueError:
                 continue
-            resolved = candidate.resolve()
-            if not resolved.is_relative_to(resolved_root) or resolved in referenced:
-                continue
-            rel_parts = resolved.relative_to(resolved_root).parts
-            # Never touch staged files belonging to an in-flight (not yet active) restore.
-            restore_tokens = [
-                part.removeprefix(".restore-")
-                for part in rel_parts
-                if part.startswith(".restore-")
-            ]
-            if restore_tokens and any(tok != active_generation for tok in restore_tokens):
-                continue
-            candidate.unlink(missing_ok=True)
+            if rel not in pending_rels:
+                pending_rels.append(rel)
+        if not pending_rels:
+            return
+        completed: list[str] = []
+        try:
+            for rel in pending_rels:
+                target = (self.data_dir / rel).resolve()
+                if not target.is_relative_to(sources_root) or target in referenced:
+                    completed.append(rel)
+                    continue
+                target.unlink(missing_ok=True)
+                completed.append(rel)
+        finally:
+            if completed:
+                with self._connect() as connection:
+                    if self._table_exists(connection, "pending_research_unlinks"):
+                        with connection:
+                            connection.executemany(
+                                "DELETE FROM pending_research_unlinks WHERE path = ?",
+                                [(rel,) for rel in completed],
+                            )
 
     def enforce_never_store_boundaries(
         self, extra_values: Sequence[str] = ()
@@ -2803,8 +2884,60 @@ class UserModel:
         ):
             raise SessionLeaseRevokedError("lease revoked")
 
+    def observation_claims_with_evidence(
+        self,
+    ) -> list[tuple[ClaimKind, GraphNode | GraphEdge, list[str]]]:
+        """Read observation claims and their active evidence IDs from one snapshot."""
+        self.revalidate_stale()
+        results: list[tuple[ClaimKind, GraphNode | GraphEdge, list[str]]] = []
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            try:
+                node_rows = connection.execute(
+                    "SELECT * FROM nodes WHERE status = 'observation' ORDER BY id"
+                ).fetchall()
+                node_evidence = self._bulk_evidence(
+                    connection, "node", [int(row["id"]) for row in node_rows]
+                )
+                for row in node_rows:
+                    nid = int(row["id"])
+                    items = node_evidence.get(nid, [])
+                    active_ids = sorted(
+                        str(item["id"])
+                        for item in items
+                        if item.get("source_state") == "active"
+                    )
+                    results.append(
+                        ("node", self._shape_node(row, evidence_items=items), active_ids)
+                    )
+                edge_rows = connection.execute(
+                    "SELECT * FROM edges WHERE status = 'observation' ORDER BY id"
+                ).fetchall()
+                edge_evidence = self._bulk_evidence(
+                    connection, "edge", [int(row["id"]) for row in edge_rows]
+                )
+                for row in edge_rows:
+                    eid = int(row["id"])
+                    items = edge_evidence.get(eid, [])
+                    active_ids = sorted(
+                        str(item["id"])
+                        for item in items
+                        if item.get("source_state") == "active"
+                    )
+                    results.append(
+                        ("edge", self._shape_edge(row, evidence_items=items), active_ids)
+                    )
+            finally:
+                connection.rollback()
+        return results
+
     def _propose(
-        self, claim_kind: ClaimKind, claim_id: int, lease: SessionLease | None
+        self,
+        claim_kind: ClaimKind,
+        claim_id: int,
+        lease: SessionLease | None,
+        *,
+        expected_evidence_ids: Sequence[str] | None = None,
     ) -> bool:
         table = "nodes" if claim_kind == "node" else "edges"
         with self._connect() as connection:
@@ -2820,6 +2953,12 @@ class UserModel:
                     "needs_revalidation",
                 }:
                     return False
+                if expected_evidence_ids is not None:
+                    current_ids = self._active_evidence_ids_tx(
+                        connection, claim_kind, claim_id
+                    )
+                    if current_ids != sorted(str(item) for item in expected_evidence_ids):
+                        return False
                 claim = dict(row)
                 if not self.is_eligible(claim):
                     return False
@@ -2940,6 +3079,7 @@ class UserModel:
         evidence_count: int | None = None,
         session_count: int | None = None,
         evidence_ids: Sequence[str] | None = None,
+        expected_evidence_ids: Sequence[str] | None = None,
     ) -> bool:
         """Durably record negative longitudinal judgment for the observed evidence snapshot."""
         table = "nodes" if claim_kind == "node" else "edges"
@@ -2952,6 +3092,13 @@ class UserModel:
                 ).fetchone()
                 if row is None or row["status"] != "observation":
                     return False
+                current_ids = self._active_evidence_ids_tx(
+                    connection, claim_kind, claim_id
+                )
+                if expected_evidence_ids is not None and current_ids != sorted(
+                    str(item) for item in expected_evidence_ids
+                ):
+                    return False
                 recorded_evidence = (
                     int(row["n_auditable_occurrences"])
                     if evidence_count is None
@@ -2963,7 +3110,7 @@ class UserModel:
                     else int(session_count)
                 )
                 recorded_ids = (
-                    self._active_evidence_ids_tx(connection, claim_kind, claim_id)
+                    current_ids
                     if evidence_ids is None
                     else sorted(str(item) for item in evidence_ids)
                 )
@@ -2982,13 +3129,29 @@ class UserModel:
                 )
         return True
 
-    def propose(self, node_id: int, *, lease: SessionLease | None = None) -> bool:
+    def propose(
+        self,
+        node_id: int,
+        *,
+        lease: SessionLease | None = None,
+        expected_evidence_ids: Sequence[str] | None = None,
+    ) -> bool:
         """Compatibility alias for evidence-gated node proposal."""
-        return self._propose("node", node_id, lease)
+        return self._propose(
+            "node", node_id, lease, expected_evidence_ids=expected_evidence_ids
+        )
 
-    def propose_edge(self, edge_id: int, *, lease: SessionLease | None = None) -> bool:
+    def propose_edge(
+        self,
+        edge_id: int,
+        *,
+        lease: SessionLease | None = None,
+        expected_evidence_ids: Sequence[str] | None = None,
+    ) -> bool:
         """Propose eligible edge after explicit longitudinal judgment."""
-        return self._propose("edge", edge_id, lease)
+        return self._propose(
+            "edge", edge_id, lease, expected_evidence_ids=expected_evidence_ids
+        )
 
     def resolve_claim_tx(
         self,

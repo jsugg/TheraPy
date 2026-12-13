@@ -756,37 +756,46 @@ async def graduate(
     judge = judger or judge_candidate
     proposed_nodes: list[int] = []
     proposed_edges: list[int] = []
-    for kind, claims in (("node", model.nodes()), ("edge", model.edges())):
-        for claim in claims:
-            claim_id = int(claim["id"])
-            if claim["status"] != "observation" or not model.is_eligible(claim):
-                continue
-            claim_kind = cast(Literal["node", "edge"], kind)
-            if not model.judgment_needed(claim_kind, claim_id):
-                continue
-            observed_occurrences = int(claim["n_auditable_occurrences"])
-            observed_sessions = int(claim["n_auditable_sessions"])
-            observed_evidence_ids = model.active_evidence_ids(claim_kind, claim_id)
-            if await judge(claim_kind, claim):
-                proposed = (
-                    model.propose(claim_id, lease=lease)
-                    if claim_kind == "node"
-                    else model.propose_edge(claim_id, lease=lease)
-                )
-                if proposed:
-                    (proposed_nodes if claim_kind == "node" else proposed_edges).append(
-                        claim_id
-                    )
-                    _record_candidates("proposed", 1)
-            else:
-                model.defer_proposal(
-                    claim_kind,
+    for claim_kind, claim, observed_evidence_ids in (
+        model.observation_claims_with_evidence()
+    ):
+        claim_id = int(claim["id"])
+        if claim["status"] != "observation" or not model.is_eligible(claim):
+            continue
+        if not model.judgment_needed(claim_kind, claim_id):
+            continue
+        observed_occurrences = int(claim["n_auditable_occurrences"])
+        observed_sessions = int(claim["n_auditable_sessions"])
+        if await judge(claim_kind, claim):
+            proposed = (
+                model.propose(
                     claim_id,
                     lease=lease,
-                    evidence_count=observed_occurrences,
-                    session_count=observed_sessions,
-                    evidence_ids=observed_evidence_ids,
+                    expected_evidence_ids=observed_evidence_ids,
                 )
+                if claim_kind == "node"
+                else model.propose_edge(
+                    claim_id,
+                    lease=lease,
+                    expected_evidence_ids=observed_evidence_ids,
+                )
+            )
+            if proposed:
+                (proposed_nodes if claim_kind == "node" else proposed_edges).append(
+                    claim_id
+                )
+                _record_candidates("proposed", 1)
+        else:
+            deferred = model.defer_proposal(
+                claim_kind,
+                claim_id,
+                lease=lease,
+                evidence_count=observed_occurrences,
+                session_count=observed_sessions,
+                evidence_ids=observed_evidence_ids,
+                expected_evidence_ids=observed_evidence_ids,
+            )
+            if deferred:
                 _record_candidates("deferred", 1)
     return proposed_nodes, proposed_edges
 
