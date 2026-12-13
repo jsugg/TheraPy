@@ -621,28 +621,18 @@ def select_candidates(
 
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
-_LEADING_YES_RE = re.compile(
-    r"""^\s*["'`(\[]*(yes)(?=$|[\s.,!?:;)\]"'\-])""",
-    re.IGNORECASE,
-)
-_CONFLICTING_VERDICT_RE = re.compile(
-    r"\b(?:no|not|never|nope|false|incorrect|reject|wait|don't|dont|cannot|can't)\b",
+_STANDALONE_YES_RE = re.compile(
+    r"""^\s*["'`(\[]*yes[.!?"'`)\]]*\s*$""",
     re.IGNORECASE,
 )
 
 
 def _parse_judge_verdict(raw: str) -> bool:
-    """Fail-closed verdict parser accepting complete YES without conflicting negation."""
+    """Fail-closed verdict parser accepting only a complete affirmative YES answer."""
     cleaned = _THINK_BLOCK_RE.sub("", raw).strip()
     if not cleaned:
         return False
-    match = _LEADING_YES_RE.match(cleaned)
-    if match is None:
-        return False
-    remainder = cleaned[match.end() :]
-    if remainder and _CONFLICTING_VERDICT_RE.search(remainder) is not None:
-        return False
-    return True
+    return _STANDALONE_YES_RE.match(cleaned) is not None
 
 
 async def extract_candidates(
@@ -776,6 +766,7 @@ async def graduate(
                 continue
             observed_occurrences = int(claim["n_auditable_occurrences"])
             observed_sessions = int(claim["n_auditable_sessions"])
+            observed_evidence_ids = model.active_evidence_ids(claim_kind, claim_id)
             if await judge(claim_kind, claim):
                 proposed = (
                     model.propose(claim_id, lease=lease)
@@ -794,6 +785,7 @@ async def graduate(
                     lease=lease,
                     evidence_count=observed_occurrences,
                     session_count=observed_sessions,
+                    evidence_ids=observed_evidence_ids,
                 )
                 _record_candidates("deferred", 1)
     return proposed_nodes, proposed_edges

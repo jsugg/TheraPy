@@ -886,12 +886,16 @@ def test_judge_candidate_parses_local_variants_safely_and_passes_quotes(
     responses: list[str] = [
         "YES",
         "Yes.",
-        "Yes, recurring across three sessions.",
+        "Yes!",
         "<think>clearly recurring</think>\nYes.",
         "NO",
         "No, one-off.",
         "Not yes",
         "Maybe yes",
+        "Yes, unsupported",
+        "Yes, I disagree",
+        "Yes, insufficient evidence",
+        "YES or NO",
         "",
     ]
 
@@ -909,8 +913,11 @@ def test_judge_candidate_parses_local_variants_safely_and_passes_quotes(
         "source": "conversation",
         "quotes": [{"text": "pulo o almoço"}, {"text": "skipped lunch again"}],
     }
-    verdicts = [_run(distill.judge_candidate("node", claim)) for _ in range(9)]
-    assert verdicts == [True, True, True, True, False, False, False, False, False]
+    verdicts = [_run(distill.judge_candidate("node", claim)) for _ in range(13)]
+    assert verdicts == [
+        True, True, True, True,
+        False, False, False, False, False, False, False, False, False,
+    ]
     first_payload = json.loads(captured_bodies[0])
     assert first_payload["quotes"] == ["pulo o almoço", "skipped lunch again"]
 

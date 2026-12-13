@@ -188,8 +188,9 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
                 async def respond(
                     self, text: str, context: TurnContext, **_kwargs: object
                 ) -> str:
-                    del text, context
-                    return "Acknowledged."
+                    del text
+                    ins = context.get("insight")
+                    return ins["reflection"] if ins is not None else "Acknowledged."
 
             context = ContextAssembler(model, store, embedder=AcceptanceEmbedding())
             text = TextTurnService(

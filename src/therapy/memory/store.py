@@ -990,17 +990,20 @@ def record_session_artifact_state_tx(
         (session_id, artifact),
     ).fetchone()
     prev_attempts = int(existing["attempts"]) if existing is not None else 0
+    prev_version = (
+        str(existing["extractor_version"] or "") if existing is not None else ""
+    )
+    if (
+        extractor_version
+        and prev_version
+        and extractor_version != prev_version
+    ):
+        prev_attempts = 0
     if increment_attempts:
         attempts = prev_attempts + 1
-    elif status in {"succeeded", "suppressed"}:
-        attempts = prev_attempts
     else:
         attempts = prev_attempts
-    version = (
-        extractor_version
-        if extractor_version
-        else (str(existing["extractor_version"] or "") if existing is not None else "")
-    )
+    version = extractor_version if extractor_version else prev_version
     connection.execute(
         """
         INSERT INTO session_artifact_state (

@@ -280,8 +280,60 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
+_TOPIC_STOPWORDS: frozenset[str] = frozenset(
+    {
+        # English function words
+        "the", "and", "for", "that", "this", "with", "from", "have", "has", "had",
+        "are", "was", "were", "been", "being", "will", "would", "could", "should",
+        "can", "may", "might", "must", "not", "but", "what", "when", "where", "which",
+        "who", "whom", "whose", "why", "how", "about", "into", "over", "after",
+        "before", "under", "again", "then", "once", "here", "there", "all", "any",
+        "both", "each", "few", "more", "most", "other", "some", "such", "only",
+        "own", "same", "than", "too", "very", "just", "now", "your", "yours", "our",
+        "ours", "their", "theirs", "his", "her", "hers", "its", "they", "them",
+        "you", "she", "him", "did", "does", "doing", "done", "get", "got", "also",
+        # Spanish function words
+        "los", "las", "una", "uno", "unos", "unas", "del", "con", "por", "para",
+        "que", "como", "cuando", "donde", "quien", "cual", "pero", "mas", "muy",
+        "sin", "sobre", "entre", "hasta", "desde", "todo", "toda", "todos", "todas",
+        "esto", "esta", "este", "esos", "esas", "ese", "esa", "son", "fue", "era",
+        "ser", "estar", "hay", "tiene", "tengo", "mis", "tus", "sus", "nos",
+        # Portuguese function words
+        "uma", "uns", "umas", "dos", "das", "nas", "pelo", "pela", "pelos",
+        "pelas", "com", "sem", "sob", "quando", "onde",
+        "quem", "qual", "quais", "mais", "muito", "muita", "muitos", "muitas",
+        "isso", "isto", "esse", "essa", "eles", "elas", "voce",
+        "voces", "meu", "minha", "meus", "minhas", "seu", "sua", "seus", "suas",
+        "nosso", "nossa", "sao", "foi", "tem", "tenho", "ter", "estou",
+    }
+)
+
+
 def tokens(text: str) -> set[str]:
     return {token.casefold() for token in _TOKEN_RE.findall(text)}
+
+
+def meaningful_tokens(text: str) -> set[str]:
+    """Folded content tokens excluding short words and EN/ES/PT stopwords."""
+    folded = fold_boundary_text(text)
+    return {
+        tok
+        for tok in _TOKEN_RE.findall(folded)
+        if len(tok) >= 3 and tok not in _TOPIC_STOPWORDS
+    }
+
+
+def meaningful_topic_overlap(topic: str, statement: str) -> bool:
+    """Whether `topic` explicitly raises substantive content of `statement`."""
+    if not topic.strip() or not statement.strip():
+        return False
+    if boundary_matches(statement, topic):
+        return True
+    topic_terms = meaningful_tokens(topic)
+    stmt_terms = meaningful_tokens(statement)
+    if not topic_terms or not stmt_terms:
+        return False
+    return bool(topic_terms & stmt_terms)
 
 
 def _parse_timestamp(value: str) -> datetime:
@@ -734,10 +786,54 @@ class UserModel:
         for artifact in paths_to_unlink:
             artifact.unlink(missing_ok=True)
         if valid_kind == "never_store":
+            self._sweep_unreferenced_research_artifacts()
             for table_class, count in suppression_counts.items():
                 _record_suppression(table_class, count)
             _record_graph_mutation("purge", "success")
         return counts, created
+
+    def _sweep_unreferenced_research_artifacts(self) -> None:
+        """Remove any orphaned files under research/sources whose DB rows were purged."""
+        from therapy.database import owner_generation
+
+        sources_root = self.data_dir / "research" / "sources"
+        if not sources_root.is_dir():
+            return
+        with self._connect() as connection:
+            active_generation = owner_generation(connection)
+            if not self._table_exists(connection, "research_documents"):
+                referenced: set[Path] = set()
+            else:
+                columns = {
+                    str(row["name"])
+                    for row in connection.execute("PRAGMA table_info(research_documents)")
+                }
+                if "artifact_path" not in columns:
+                    return
+                referenced = {
+                    (self.data_dir / str(row["artifact_path"])).resolve()
+                    for row in connection.execute(
+                        "SELECT artifact_path FROM research_documents "
+                        "WHERE artifact_path IS NOT NULL"
+                    )
+                }
+        resolved_root = sources_root.resolve()
+        for candidate in sources_root.rglob("*"):
+            if not candidate.is_file():
+                continue
+            resolved = candidate.resolve()
+            if not resolved.is_relative_to(resolved_root) or resolved in referenced:
+                continue
+            rel_parts = resolved.relative_to(resolved_root).parts
+            # Never touch staged files belonging to an in-flight (not yet active) restore.
+            restore_tokens = [
+                part.removeprefix(".restore-")
+                for part in rel_parts
+                if part.startswith(".restore-")
+            ]
+            if restore_tokens and any(tok != active_generation for tok in restore_tokens):
+                continue
+            candidate.unlink(missing_ok=True)
 
     def enforce_never_store_boundaries(
         self, extra_values: Sequence[str] = ()
@@ -2320,6 +2416,7 @@ class UserModel:
         """Apply authoritative owner edit, tombstoning prior identity."""
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 row = connection.execute(
                     "SELECT * FROM nodes WHERE id = ?", (node_id,)
                 ).fetchone()
@@ -2330,6 +2427,9 @@ class UserModel:
                     try:
                         new_statement = self._validate_content(statement, [])
                     except PermissionError:
+                        _record_suppression("node")
+                        return False
+                    if self._is_never_store_tx(connection, new_statement):
                         _record_suppression("node")
                         return False
                     new_key = normalize_statement(new_statement)
@@ -2422,13 +2522,17 @@ class UserModel:
 
     def _edit_edge(self, edge_id: int, *, statement: str) -> bool:
         """Apply authoritative owner edit to an edge claim."""
-        try:
-            new_statement = self._validate_content(statement, [])
-        except PermissionError:
-            _record_suppression("edge")
-            return False
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    new_statement = self._validate_content(statement, [])
+                except PermissionError:
+                    _record_suppression("edge")
+                    return False
+                if self._is_never_store_tx(connection, new_statement):
+                    _record_suppression("edge")
+                    return False
                 row = connection.execute(
                     "SELECT * FROM edges WHERE id = ?", (edge_id,)
                 ).fetchone()
@@ -2752,6 +2856,27 @@ class UserModel:
                 )
         return True
 
+    def active_evidence_ids(
+        self, claim_kind: ClaimKind, claim_id: int
+    ) -> list[str]:
+        """Return sorted active auditable evidence IDs for one claim."""
+        with self._connect() as connection:
+            return self._active_evidence_ids_tx(connection, claim_kind, claim_id)
+
+    @staticmethod
+    def _active_evidence_ids_tx(
+        connection: sqlite3.Connection, claim_kind: ClaimKind, claim_id: int
+    ) -> list[str]:
+        rows = connection.execute(
+            """
+            SELECT id FROM claim_evidence
+            WHERE claim_kind = ? AND claim_id = ? AND source_state = 'active'
+            ORDER BY id
+            """,
+            (claim_kind, claim_id),
+        ).fetchall()
+        return [str(row["id"]) for row in rows]
+
     def judgment_needed(self, claim_kind: ClaimKind, claim_id: int) -> bool:
         """Return false when unchanged evidence already failed proposal judgment."""
         table = "nodes" if claim_kind == "node" else "edges"
@@ -2762,6 +2887,7 @@ class UserModel:
             ).fetchone()
             if claim is None:
                 return False
+            current_ids = self._active_evidence_ids_tx(connection, claim_kind, claim_id)
             event = connection.execute(
                 """
                 SELECT details_json FROM lifecycle_events
@@ -2774,9 +2900,14 @@ class UserModel:
         if event is None:
             return True
         details = json.loads(str(event["details_json"]))
-        return int(details.get("evidence_count", -1)) != int(
+        if int(details.get("evidence_count", -1)) != int(
             claim["n_auditable_occurrences"]
-        )
+        ):
+            return True
+        if "evidence_ids" in details:
+            recorded_ids = [str(item) for item in details["evidence_ids"]]
+            return recorded_ids != current_ids
+        return False
 
     def mark_distillation_graduated(
         self,
@@ -2808,6 +2939,7 @@ class UserModel:
         lease: SessionLease | None = None,
         evidence_count: int | None = None,
         session_count: int | None = None,
+        evidence_ids: Sequence[str] | None = None,
     ) -> bool:
         """Durably record negative longitudinal judgment for the observed evidence snapshot."""
         table = "nodes" if claim_kind == "node" else "edges"
@@ -2830,6 +2962,11 @@ class UserModel:
                     if session_count is None
                     else int(session_count)
                 )
+                recorded_ids = (
+                    self._active_evidence_ids_tx(connection, claim_kind, claim_id)
+                    if evidence_ids is None
+                    else sorted(str(item) for item in evidence_ids)
+                )
                 self._record_event(
                     connection,
                     claim_kind,
@@ -2840,6 +2977,7 @@ class UserModel:
                     details={
                         "evidence_count": recorded_evidence,
                         "session_count": recorded_sessions,
+                        "evidence_ids": recorded_ids,
                     },
                 )
         return True
@@ -2852,6 +2990,87 @@ class UserModel:
         """Propose eligible edge after explicit longitudinal judgment."""
         return self._propose("edge", edge_id, lease)
 
+    def resolve_claim_tx(
+        self,
+        connection: sqlite3.Connection,
+        claim_kind: ClaimKind,
+        claim_id: int,
+        target: Literal["confirmed", "rejected"],
+        *,
+        session_id: str | None,
+        delivery_id: str | None,
+        require_proposed: bool = False,
+    ) -> bool:
+        """Resolve one claim + validation evidence inside a caller-owned transaction."""
+        table = "nodes" if claim_kind == "node" else "edges"
+        row = connection.execute(
+            f"SELECT * FROM {table} WHERE id = ?", (claim_id,)
+        ).fetchone()
+        allowed_from = (
+            {"proposed"}
+            if require_proposed
+            else (
+                {"proposed", "needs_revalidation"}
+                if target == "confirmed"
+                else {"proposed"}
+            )
+        )
+        if row is None or str(row["status"]) not in allowed_from:
+            return False
+        previous_status = str(row["status"])
+        now = _utc_now()
+        if target == "confirmed":
+            due = (
+                self._revalidation_due(str(row["type"]), now)
+                if claim_kind == "node"
+                else (_parse_timestamp(now) + timedelta(days=56)).isoformat()
+            )
+            connection.execute(
+                f"UPDATE {table} SET status = ?, last_seen = ?, revalidation_due_at = ? WHERE id = ?",
+                (target, now, due, claim_id),
+            )
+        else:
+            connection.execute(
+                f"UPDATE {table} SET status = ?, last_seen = ? WHERE id = ?",
+                (target, now, claim_id),
+            )
+        event_id = self._record_event(
+            connection,
+            claim_kind,
+            claim_id,
+            previous_status,
+            target,
+            "user_confirmed" if target == "confirmed" else "user_rejected",
+            session_id=session_id,
+            delivery_id=delivery_id,
+            details={
+                "evidence_count": int(row["n_auditable_occurrences"]),
+                "session_count": int(row["n_auditable_sessions"]),
+            },
+        )
+        if target == "confirmed":
+            connection.execute(
+                """
+                INSERT INTO claim_evidence (
+                    id, claim_kind, claim_id, source_type,
+                    source_session_id, observed_at, source_state,
+                    extractor_version, validation_event_id, evidence_key
+                ) VALUES (?, ?, ?, 'user-stated', ?, ?, 'active',
+                          'conversational-validation-v1', ?, ?)
+                """,
+                (
+                    uuid4().hex,
+                    claim_kind,
+                    claim_id,
+                    session_id,
+                    _utc_now(),
+                    event_id,
+                    f"validation:{event_id}",
+                ),
+            )
+            self._refresh_counts(connection, claim_kind, claim_id)
+        return True
+
     def _resolve(
         self,
         claim_kind: ClaimKind,
@@ -2861,72 +3080,16 @@ class UserModel:
         session_id: str | None,
         delivery_id: str | None,
     ) -> bool:
-        table = "nodes" if claim_kind == "node" else "edges"
         with self._connect() as connection:
             with connection:
-                row = connection.execute(
-                    f"SELECT * FROM {table} WHERE id = ?", (claim_id,)
-                ).fetchone()
-                allowed_from = (
-                    {"proposed", "needs_revalidation"}
-                    if target == "confirmed"
-                    else {"proposed"}
-                )
-                if row is None or str(row["status"]) not in allowed_from:
-                    return False
-                previous_status = str(row["status"])
-                now = _utc_now()
-                if target == "confirmed":
-                    due = (
-                        self._revalidation_due(str(row["type"]), now)
-                        if claim_kind == "node"
-                        else (_parse_timestamp(now) + timedelta(days=56)).isoformat()
-                    )
-                    connection.execute(
-                        f"UPDATE {table} SET status = ?, last_seen = ?, revalidation_due_at = ? WHERE id = ?",
-                        (target, now, due, claim_id),
-                    )
-                else:
-                    connection.execute(
-                        f"UPDATE {table} SET status = ?, last_seen = ? WHERE id = ?",
-                        (target, now, claim_id),
-                    )
-                event_id = self._record_event(
+                return self.resolve_claim_tx(
                     connection,
                     claim_kind,
                     claim_id,
-                    previous_status,
                     target,
-                    "user_confirmed" if target == "confirmed" else "user_rejected",
                     session_id=session_id,
                     delivery_id=delivery_id,
-                    details={
-                        "evidence_count": int(row["n_auditable_occurrences"]),
-                        "session_count": int(row["n_auditable_sessions"]),
-                    },
                 )
-                if target == "confirmed":
-                    connection.execute(
-                        """
-                        INSERT INTO claim_evidence (
-                            id, claim_kind, claim_id, source_type,
-                            source_session_id, observed_at, source_state,
-                            extractor_version, validation_event_id, evidence_key
-                        ) VALUES (?, ?, ?, 'user-stated', ?, ?, 'active',
-                                  'conversational-validation-v1', ?, ?)
-                        """,
-                        (
-                            uuid4().hex,
-                            claim_kind,
-                            claim_id,
-                            session_id,
-                            _utc_now(),
-                            event_id,
-                            f"validation:{event_id}",
-                        ),
-                    )
-                    self._refresh_counts(connection, claim_kind, claim_id)
-        return True
 
     def confirm_node(
         self,
@@ -3287,7 +3450,13 @@ class UserModel:
         }
 
     def assemble_context(
-        self, topic: str = "", *, k: int = 8, now: datetime | None = None
+        self,
+        topic: str = "",
+        *,
+        k: int = 8,
+        now: datetime | None = None,
+        max_nodes: int | None = None,
+        max_edges: int | None = None,
     ) -> GraphContext:
         """Build bounded per-turn graph context with standing goals/threads."""
         allowed = {"confirmed", "proposed"}
@@ -3309,9 +3478,9 @@ class UserModel:
             if any(boundary_matches(pattern, stmt) for pattern in unraised):
                 return False
             if node["never_initiate"]:
-                return any(boundary_matches(pattern, stmt) for pattern in raised) or bool(
-                    tokens(topic) & tokens(stmt)
-                )
+                return any(
+                    boundary_matches(pattern, stmt) for pattern in raised
+                ) or meaningful_topic_overlap(topic, stmt)
             return True
 
         all_standing = [
@@ -3319,13 +3488,33 @@ class UserModel:
             for node in self.nodes(include_evidence=False)
             if node["status"] in allowed and visible(node)
         ]
-        identity = [n for n in all_standing if n["type"] == "identity_fact"][:4]
-        preferences = [n for n in all_standing if n["type"] == "preference"][:4]
-        goals = [n for n in all_standing if n["type"] == "goal"][:4]
-        threads = [n for n in all_standing if n["type"] == "thread"][:4]
+        buckets: dict[str, list[GraphNode]] = {
+            "identity_fact": [n for n in all_standing if n["type"] == "identity_fact"][:4],
+            "preference": [n for n in all_standing if n["type"] == "preference"][:4],
+            "goal": [n for n in all_standing if n["type"] == "goal"][:4],
+            "thread": [n for n in all_standing if n["type"] == "thread"][:4],
+        }
+        if max_nodes is not None:
+            kept: dict[str, list[GraphNode]] = {key: [] for key in buckets}
+            used = 0
+            for idx in range(4):
+                for key in ("identity_fact", "preference", "goal", "thread"):
+                    if used >= max_nodes:
+                        break
+                    items = buckets[key]
+                    if idx < len(items):
+                        kept[key].append(items[idx])
+                        used += 1
+            buckets = kept
+        identity = buckets["identity_fact"]
+        preferences = buckets["preference"]
+        goals = buckets["goal"]
+        threads = buckets["thread"]
+        standing_count = len(identity) + len(preferences) + len(goals) + len(threads)
+        walk_k = k if max_nodes is None else max(0, max_nodes - standing_count)
         walk = (
-            self.graph_walk(topic, k=k, now=now)
-            if topic.strip()
+            self.graph_walk(topic, k=walk_k, now=now)
+            if topic.strip() and walk_k > 0
             else cast(
                 GraphWalk,
                 {
@@ -3335,6 +3524,7 @@ class UserModel:
                 },
             )
         )
+        walk_edges = walk["edges"][:max_edges] if max_edges is not None else walk["edges"]
         return {
             "identity": identity,
             "preferences": preferences,
@@ -3342,7 +3532,7 @@ class UserModel:
             "threads": threads,
             "never_initiate": walk["never_initiate"],
             "walk_nodes": walk["nodes"],
-            "walk_edges": walk["edges"],
+            "walk_edges": walk_edges,
         }
 
     # ------------------------------------------------------------------

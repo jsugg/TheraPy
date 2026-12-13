@@ -25,6 +25,9 @@ from therapy.knowledge.user_model import (
     ClaimKind,
     UserModel,
     boundary_matches,
+    fold_boundary_text,
+    meaningful_tokens,
+    meaningful_topic_overlap,
     tokens,
 )
 from therapy.memory.summarizer import (
@@ -43,6 +46,36 @@ type InsightState = Literal[
 type InsightMetricState = Literal[
     "proposed", "delivered", "snoozed", "dismissed", "confirmed", "rejected"
 ]
+
+def reflection_surfaced_in_reply(reply: str, insight: DeliveredInsight) -> bool:
+    """Return True only when the committed user-facing reply actually surfaced `insight`."""
+    cleaned_reply = fold_boundary_text(reply)
+    if not cleaned_reply:
+        return False
+    reflection = str(insight.get("reflection") or "")
+    cleaned_reflection = fold_boundary_text(reflection)
+    if cleaned_reflection and cleaned_reflection in cleaned_reply:
+        return True
+    statement = reflection
+    if ":" in statement:
+        statement = statement.split(":", 1)[1]
+    suffix = "Does that feel accurate to you?"
+    if statement.rstrip().endswith(suffix):
+        statement = statement.rstrip()[: -len(suffix)]
+    statement = statement.strip()
+    if not statement:
+        return False
+    if boundary_matches(statement, reply):
+        return True
+    claim_terms = meaningful_tokens(statement)
+    reply_terms = meaningful_tokens(reply)
+    if not claim_terms:
+        return False
+    if len(claim_terms) <= 2:
+        return claim_terms <= reply_terms
+    overlap = len(claim_terms & reply_terms)
+    return overlap >= max(2, (len(claim_terms) * 2 + 2) // 3) and "?" in reply
+
 
 class _GenerationMismatch(Exception):
     """Internal rollback signal when an archive restore replaced the DB generation."""
@@ -303,7 +336,66 @@ class InsightService:
                 """,
                 (now,),
             ).fetchall()
-        return [self._shape(row) for row in rows]
+            existing_events = {
+                (str(r["claim_kind"]), int(r["claim_id"]), int(r["proposal_event_id"]))
+                for r in connection.execute(
+                    "SELECT claim_kind, claim_id, proposal_event_id FROM pending_insights"
+                ).fetchall()
+            }
+            records = [self._shape(row) for row in rows]
+            for kind, claims in (
+                ("node", self.model.nodes(status="proposed")),
+                ("edge", self.model.edges(status="proposed")),
+            ):
+                for claim in claims:
+                    claim_id = int(claim["id"])
+                    if int(claim["n_auditable_sessions"]) < GRADUATION_MIN_SESSIONS:
+                        continue
+                    event = connection.execute(
+                        """
+                        SELECT id, created_at FROM lifecycle_events
+                        WHERE claim_kind = ? AND claim_id = ?
+                          AND to_status = 'proposed'
+                        ORDER BY id DESC LIMIT 1
+                        """,
+                        (kind, claim_id),
+                    ).fetchone()
+                    if event is None:
+                        continue
+                    event_id = int(event["id"])
+                    if (kind, claim_id, event_id) in existing_events:
+                        continue
+                    evidence = self.model.evidence(cast(ClaimKind, kind), claim_id)
+                    snapshot = {
+                        "evidence_ids": [item["id"] for item in evidence],
+                        "auditable_occurrences": claim["n_auditable_occurrences"],
+                        "auditable_sessions": claim["n_auditable_sessions"],
+                        "source_states": [item["source_state"] for item in evidence],
+                    }
+                    records.append(
+                        cast(
+                            InsightRecord,
+                            {
+                                "id": f"__unsynced__:{kind}:{claim_id}:{event_id}",
+                                "claim_kind": kind,
+                                "claim_id": claim_id,
+                                "proposal_event_id": event_id,
+                                "statement_snapshot": str(claim["statement"]),
+                                "evidence_snapshot": snapshot,
+                                "proposed_at": str(event["created_at"]),
+                                "state": "queued",
+                                "delivery_token": None,
+                                "delivery_session_id": None,
+                                "delivered_at": None,
+                                "snoozed_until": None,
+                                "resolved_at": None,
+                                "created_at": str(event["created_at"]),
+                                "updated_at": str(event["created_at"]),
+                            },
+                        )
+                    )
+        records.sort(key=lambda item: (item["proposed_at"], item["id"]))
+        return records
 
     def _eligible_queue(self) -> list[InsightRecord]:
         now = _utc_now()
@@ -344,17 +436,6 @@ class InsightService:
                     return None
         if should_commit:
             self.sync_proposals()
-        else:
-            # Keep deferred HTTP retrieval read-only if the generation already moved,
-            # while still syncing any newly proposed claims for the active generation.
-            if expected_gen is None:
-                self.sync_proposals()
-            else:
-                with self._connect() as connection:
-                    same_gen = owner_generation(connection) == expected_gen
-                if not same_gen:
-                    return None
-                self.sync_proposals()
         with self._connect() as connection:
             if expected_gen is not None and owner_generation(connection) != expected_gen:
                 return None
@@ -385,7 +466,7 @@ class InsightService:
             if node_private:
                 if any(boundary_matches(pattern, stmt) for pattern in raised_private):
                     return True
-                return bool(topic_tokens & tokens(stmt))
+                return meaningful_topic_overlap(topic, stmt)
             return True
 
         def _insight_permitted(item: InsightRecord) -> bool:
@@ -407,6 +488,10 @@ class InsightService:
             src = self.model.get_node(edge["src"])
             dst = self.model.get_node(edge["dst"])
             if src is None or dst is None:
+                return False
+            if src["status"] in {"rejected", "superseded", "needs_revalidation"}:
+                return False
+            if dst["status"] in {"rejected", "superseded", "needs_revalidation"}:
                 return False
             return _text_allowed(
                 src["statement"], node_private=bool(src["never_initiate"])
@@ -474,6 +559,34 @@ class InsightService:
         """Atomically transition one queued insight to `delivered` once actually surfaced."""
         if not insight_id or not delivery_token or not session_id:
             return False
+        if insight_id.startswith("__unsynced__:"):
+            parts = insight_id.split(":")
+            if len(parts) != 4:
+                return False
+            _, raw_kind, raw_cid, raw_eid = parts
+            if raw_kind not in ("node", "edge"):
+                return False
+            if expected_generation is not None:
+                with self._connect() as connection:
+                    if owner_generation(connection) != expected_generation:
+                        return False
+            self.sync_proposals()
+            with self._connect() as connection:
+                if (
+                    expected_generation is not None
+                    and owner_generation(connection) != expected_generation
+                ):
+                    return False
+                synced = connection.execute(
+                    """
+                    SELECT id FROM pending_insights
+                    WHERE claim_kind = ? AND claim_id = ? AND proposal_event_id = ?
+                    """,
+                    (raw_kind, int(raw_cid), int(raw_eid)),
+                ).fetchone()
+            if synced is None:
+                return False
+            insight_id = str(synced["id"])
         now = _utc_now()
         session_check = (
             " AND EXISTS (SELECT 1 FROM sessions WHERE id = ?)"
@@ -594,63 +707,7 @@ class InsightService:
         *,
         expected_generation: str | None = None,
     ) -> InsightRecord | None:
-        """Commit a conversational insight resolution bound to session and generation."""
-        with self._connect() as connection:
-            if (
-                expected_generation is not None
-                and owner_generation(connection) != expected_generation
-            ):
-                return None
-            row = connection.execute(
-                """
-                SELECT * FROM pending_insights
-                WHERE id = ? AND state = 'delivered' AND delivery_session_id = ?
-                """,
-                (insight_id, session_id),
-            ).fetchone()
-        if row is None:
-            return None
-        insight = self._shape(row)
-        if target in {"confirmed", "rejected"}:
-            claim = (
-                self.model.get_node(insight["claim_id"])
-                if insight["claim_kind"] == "node"
-                else self.model.get_edge(insight["claim_id"])
-            )
-            if claim is None or claim["status"] != "proposed":
-                return None
-        if target == "confirmed":
-            resolved = (
-                self.model.confirm_node(
-                    insight["claim_id"],
-                    session_id=session_id,
-                    delivery_id=insight["delivery_token"],
-                )
-                if insight["claim_kind"] == "node"
-                else self.model.confirm_edge(
-                    insight["claim_id"],
-                    session_id=session_id,
-                    delivery_id=insight["delivery_token"],
-                )
-            )
-        elif target == "rejected":
-            resolved = (
-                self.model.reject_node(
-                    insight["claim_id"],
-                    session_id=session_id,
-                    delivery_id=insight["delivery_token"],
-                )
-                if insight["claim_kind"] == "node"
-                else self.model.reject_edge(
-                    insight["claim_id"],
-                    session_id=session_id,
-                    delivery_id=insight["delivery_token"],
-                )
-            )
-        else:
-            resolved = True
-        if not resolved:
-            return None
+        """Commit claim resolution and queue receipt in one generation-fenced transaction."""
         now = _utc_now()
         snoozed_until = (
             (datetime.now(UTC) + timedelta(days=7)).isoformat()
@@ -660,6 +717,34 @@ class InsightService:
         try:
             with self._connect() as connection:
                 with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    if (
+                        expected_generation is not None
+                        and owner_generation(connection) != expected_generation
+                    ):
+                        raise _GenerationMismatch
+                    row = connection.execute(
+                        """
+                        SELECT * FROM pending_insights
+                        WHERE id = ? AND state = 'delivered' AND delivery_session_id = ?
+                        """,
+                        (insight_id, session_id),
+                    ).fetchone()
+                    if row is None:
+                        return None
+                    insight = self._shape(row)
+                    if target in {"confirmed", "rejected"}:
+                        resolved = self.model.resolve_claim_tx(
+                            connection,
+                            insight["claim_kind"],
+                            insight["claim_id"],
+                            cast(Literal["confirmed", "rejected"], target),
+                            session_id=session_id,
+                            delivery_id=insight["delivery_token"],
+                            require_proposed=True,
+                        )
+                        if not resolved:
+                            return None
                     cursor = connection.execute(
                         """
                         UPDATE pending_insights SET state = ?, snoozed_until = ?,
@@ -676,11 +761,6 @@ class InsightService:
                         ),
                     )
                     if cursor.rowcount != 1:
-                        return None
-                    if (
-                        expected_generation is not None
-                        and owner_generation(connection) != expected_generation
-                    ):
                         raise _GenerationMismatch
                     self._history(connection, insight["id"], target, session_id)
                     updated = connection.execute(

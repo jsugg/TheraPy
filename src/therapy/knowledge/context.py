@@ -32,8 +32,8 @@ from therapy.knowledge.user_model import (
     GraphNode,
     UserModel,
     boundary_matches,
+    meaningful_topic_overlap,
     render_context,
-    tokens,
 )
 from therapy.memory.store import MemoryStore, RowDict
 from therapy.server.data_marker import confined_sqlite_path
@@ -313,7 +313,11 @@ class ContextAssembler:
         try:
             if not topic.strip():
                 with _context_stage("graph"):
-                    graph = self.model.assemble_context("")
+                    graph = self.model.assemble_context(
+                        "",
+                        max_nodes=self.budget.max_nodes,
+                        max_edges=self.budget.max_edges,
+                    )
                 note = self._render(graph, [], None)
                 graph_count = sum(
                     len(graph[key])
@@ -384,7 +388,8 @@ class ContextAssembler:
                     )
             except Exception:
                 research = ""
-            # Final privacy fence against any never_store boundary added mid-recall.
+            # Final privacy fence against any never_store boundary added mid-recall
+            # (also verify surviving claim IDs in case a purge matched an alias or quote).
             latest_never_store = self.model.never_store_topics()
             if latest_never_store != never_store:
                 def _not_blocked(text: str) -> bool:
@@ -393,8 +398,21 @@ class ContextAssembler:
                         for pattern in latest_never_store
                     )
 
+                with self._connect() as connection:
+                    surviving_nodes = {
+                        int(row[0])
+                        for row in connection.execute("SELECT id FROM nodes")
+                    }
+                    surviving_edges = {
+                        int(row[0])
+                        for row in connection.execute("SELECT id FROM edges")
+                    }
                 for key in ("identity", "preferences", "goals", "threads", "walk_nodes"):
-                    graph[key] = [n for n in graph[key] if _not_blocked(n["statement"])]
+                    graph[key] = [
+                        n
+                        for n in graph[key]
+                        if n["id"] in surviving_nodes and _not_blocked(n["statement"])
+                    ]
                 live_ids = {
                     node["id"]
                     for key in ("identity", "preferences", "goals", "threads", "walk_nodes")
@@ -403,7 +421,8 @@ class ContextAssembler:
                 graph["walk_edges"] = [
                     e
                     for e in graph["walk_edges"]
-                    if e["src"] in live_ids
+                    if e["id"] in surviving_edges
+                    and e["src"] in live_ids
                     and e["dst"] in live_ids
                     and _not_blocked(e["statement"])
                 ]
@@ -478,7 +497,7 @@ class ContextAssembler:
             return True
         if raised:
             return semantic_similarity >= max(0.85, self.budget.node_threshold)
-        return bool(tokens(topic) & tokens(node["statement"]))
+        return meaningful_topic_overlap(topic, node["statement"])
 
     @staticmethod
     def _status_rank(status: str) -> int:

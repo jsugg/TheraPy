@@ -31,7 +31,10 @@ from therapy.extensions import (
 from therapy.inference.client import warm_timeout_s
 from therapy.knowledge.context import ContextAssembler, TurnContext
 from therapy.knowledge.embeddings import recall_deadline, recall_priority
-from therapy.knowledge.insight import deferred_insight_delivery
+from therapy.knowledge.insight import (
+    deferred_insight_delivery,
+    reflection_surfaced_in_reply,
+)
 from therapy.knowledge.user_model import UserModel
 from therapy.lifecycle import wake_assistant_commit
 from therapy.memory import MemoryStore
@@ -286,13 +289,19 @@ class TextTurnService:
                         )
                 pending_insight = context.get("insight")
                 if pending_insight is not None:
-                    self.context.insights.commit_delivery(
-                        pending_insight["insight_id"],
-                        pending_insight["delivery_token"],
-                        session_id,
-                        require_stored_session=True,
-                        expected_generation=generation,
-                    )
+                    if reflection_surfaced_in_reply(
+                        answer.text or reply, pending_insight
+                    ):
+                        self.context.insights.commit_delivery(
+                            pending_insight["insight_id"],
+                            pending_insight["delivery_token"],
+                            session_id,
+                            require_stored_session=True,
+                            expected_generation=generation,
+                        )
+                    elif pending_insight["insight_id"].startswith("__unsynced__:"):
+                        # Keep unsurfaced proposals queued (never delivered) on the decided write path.
+                        self.context.insights.sync_proposals()
                 wake_assistant_commit(AssistantTurnCommit(owner, generation, session_id, answer.turn_id, safety_action))
             return answer, safety_action and answer.verdict == "won"
         finally:

@@ -508,6 +508,78 @@ def _export_preferences(connection: sqlite3.Connection) -> dict[str, str | float
     return choices
 
 
+_VALID_ARTIFACT_NAMES: Final[frozenset[str]] = frozenset(
+    {"summary", "recap", "title", "distill"}
+)
+_VALID_ARTIFACT_STATUSES: Final[frozenset[str]] = frozenset(
+    {"succeeded", "failed", "suppressed", "pending_graduation"}
+)
+
+
+def _export_artifact_states(connection: sqlite3.Connection) -> list[dict[str, object]]:
+    if not _table_exists(connection, "session_artifact_state"):
+        return []
+    return [
+        {
+            "session_id": str(row["session_id"]),
+            "artifact": str(row["artifact"]),
+            "status": str(row["status"]),
+            "attempts": int(row["attempts"]),
+            "extractor_version": str(row["extractor_version"] or ""),
+            "updated_at": str(row["updated_at"]),
+        }
+        for row in connection.execute(
+            """
+            SELECT session_id, artifact, status, attempts, extractor_version, updated_at
+            FROM session_artifact_state
+            ORDER BY session_id, artifact
+            """
+        )
+    ]
+
+
+def _archived_artifact_states(value: object) -> list[dict[str, object]]:
+    """Validate optional archive artifact_states entries, defaulting to empty for older exports."""
+    if not isinstance(value, list):
+        return []
+    items: list[dict[str, object]] = []
+    for raw in cast(list[object], value):
+        if not isinstance(raw, dict):
+            continue
+        entry = cast(dict[object, object], raw)
+        sid = entry.get("session_id")
+        artifact = entry.get("artifact")
+        status = entry.get("status")
+        attempts = entry.get("attempts", 0)
+        extractor_version = entry.get("extractor_version", "")
+        updated_at = entry.get("updated_at")
+        if (
+            isinstance(sid, str)
+            and sid
+            and isinstance(artifact, str)
+            and artifact in _VALID_ARTIFACT_NAMES
+            and isinstance(status, str)
+            and status in _VALID_ARTIFACT_STATUSES
+            and isinstance(attempts, int)
+            and not isinstance(attempts, bool)
+            and attempts >= 0
+            and isinstance(extractor_version, str)
+            and isinstance(updated_at, str)
+            and updated_at
+        ):
+            items.append(
+                {
+                    "session_id": sid,
+                    "artifact": artifact,
+                    "status": status,
+                    "attempts": attempts,
+                    "extractor_version": extractor_version,
+                    "updated_at": updated_at,
+                }
+            )
+    return items
+
+
 class DataSovereignty:
     """Coordinate every personal store without leaking framework concerns inward."""
 
@@ -576,6 +648,7 @@ class DataSovereignty:
                 if readings:
                     tables[EMOTION_READINGS] = readings
                 preferences = _export_preferences(connection)
+                artifact_states = _export_artifact_states(connection)
                 key_root = owner_key_directory(self.data_dir, connection)
                 files = self._export_files(tables, key_root)
         snapshot: dict[str, object] = {
@@ -588,6 +661,8 @@ class DataSovereignty:
         }
         if preferences:
             snapshot["preferences"] = preferences
+        if artifact_states:
+            snapshot["artifact_states"] = artifact_states
         from therapy.accounts.scope import auth_required
 
         if auth_required():
@@ -641,6 +716,7 @@ class DataSovereignty:
         dict[str, bytes],
         list[tuple[str, dict[str, object]]],
         dict[str, str | float],
+        list[dict[str, object]],
     ]:
         from therapy.accounts.scope import auth_required
 
@@ -807,7 +883,13 @@ class DataSovereignty:
                 path for path, _ in references if path.startswith("audio/")
             }:
                 _validate_wav(files[relative])
-            return tables, files, references, _archived_preferences(snapshot.get("preferences"))
+            return (
+                tables,
+                files,
+                references,
+                _archived_preferences(snapshot.get("preferences")),
+                _archived_artifact_states(snapshot.get("artifact_states")),
+            )
 
     def prepare_restore(
         self,
@@ -819,7 +901,9 @@ class DataSovereignty:
         source_tombstone_key: bytes | None = None,
     ) -> Callable[[], dict[str, int | str]]:
         """Validate an archive and return the operation that applies it."""
-        tables, files, references, preferences = self._validate_snapshot(snapshot)
+        tables, files, references, preferences, artifact_states = (
+            self._validate_snapshot(snapshot)
+        )
         return partial(
             self._apply_restore,
             tables,
@@ -827,6 +911,7 @@ class DataSovereignty:
             references,
             legacy=snapshot["version"] == 1,
             preferences=preferences,
+            artifact_states=artifact_states,
             target_restore_token=target_restore_token,
             extra_never_store=tuple(extra_never_store),
             extra_tombstones=tuple(dict(row) for row in extra_tombstones),
@@ -898,12 +983,14 @@ class DataSovereignty:
         set[str],
         int,
         list[tuple[str, Literal["summary", "title", "recap"]]],
+        int,
     ]:
         """Filter derived snapshot rows matching active `never_store` rules before insert."""
         filtered: dict[str, list[dict[str, object]]] = {
             name: [dict(row) for row in rows] for name, rows in tables.items()
         }
         now = _utc_now()
+        preserved_live_rows = 0
         boundary_rows = filtered["boundaries"]
         existing_pairs = {
             (str(row.get("kind", "")), str(row.get("value", "")))
@@ -926,6 +1013,7 @@ class DataSovereignty:
                 )
                 existing_pairs.add(("never_store", val))
                 next_boundary_id += 1
+                preserved_live_rows += 1
         for raw_val in extra_never_store:
             val = raw_val.strip()
             if val and ("never_store", val) not in existing_pairs:
@@ -939,6 +1027,7 @@ class DataSovereignty:
                 )
                 existing_pairs.add(("never_store", val))
                 next_boundary_id += 1
+                preserved_live_rows += 1
 
         # Preserve deletion tombstones keyed by the same tombstone key.
         tombstone_rows = filtered["tombstones"]
@@ -958,6 +1047,7 @@ class DataSovereignty:
                     }
                 )
                 existing_tombstones.add((kind, digest))
+                preserved_live_rows += 1
 
         active_patterns = [
             str(row.get("value", "")).strip()
@@ -965,7 +1055,7 @@ class DataSovereignty:
             if row.get("kind") == "never_store" and str(row.get("value", "")).strip()
         ]
         if not active_patterns:
-            return filtered, set(), 0, []
+            return filtered, set(), 0, [], preserved_live_rows
 
         def matches_any(text: object) -> bool:
             if not isinstance(text, str) or not text:
@@ -1153,6 +1243,7 @@ class DataSovereignty:
             dropped_artifact_paths,
             rows_filtered,
             suppressed_session_artifacts,
+            preserved_live_rows,
         )
 
     def _apply_restore(
@@ -1163,6 +1254,7 @@ class DataSovereignty:
         *,
         legacy: bool,
         preferences: Mapping[str, str | float] | None = None,
+        artifact_states: Sequence[Mapping[str, object]] = (),
         target_restore_token: str | None = None,
         extra_never_store: tuple[str, ...] = (),
         extra_tombstones: tuple[dict[str, object], ...] = (),
@@ -1209,6 +1301,7 @@ class DataSovereignty:
                     dropped_artifact_paths,
                     rows_filtered,
                     suppressed_session_artifacts,
+                    preserved_live_rows,
                 ) = self._filter_tables_for_never_store(
                     tables,
                     live_never_store_rows=live_never_store,
@@ -1216,6 +1309,22 @@ class DataSovereignty:
                     preserved_tombstones=preserved_tombstones,
                     effective_key=effective_key,
                 )
+                # R2 #9: if the archive omitted tombstone.key and we preserved tombstones
+                # under the live/effective key, stage that exact key into key_root BEFORE
+                # activating owner_restore_generation so the activated generation matches.
+                if (
+                    TOMBSTONE_KEY_FILE not in files
+                    and effective_key is not None
+                    and not (staging_root / TOMBSTONE_KEY_FILE).exists()
+                ):
+                    _write_restore_file(
+                        staging_root / TOMBSTONE_KEY_FILE, effective_key, staged
+                    )
+                    key_dir_fd = os.open(staging_root, os.O_RDONLY)
+                    try:
+                        os.fsync(key_dir_fd)
+                    finally:
+                        os.close(key_dir_fd)
                 with _sovereignty_stage("restore", "database_clear"):
                     had_reading_table = emotion_readings_exist(connection)
                     if had_reading_table:
@@ -1226,9 +1335,42 @@ class DataSovereignty:
                     for table in reversed(TABLES):
                         connection.execute(f"DELETE FROM {table}")
                 self._insert_snapshot_rows(connection, retained_tables)
-                if suppressed_session_artifacts:
-                    from therapy.memory.store import record_session_artifact_state_tx
+                if artifact_states or suppressed_session_artifacts:
+                    from therapy.memory.store import (
+                        ensure_session_artifact_state_table,
+                        record_session_artifact_state_tx,
+                    )
 
+                    retained_session_ids = {
+                        str(row["id"]) for row in retained_tables["sessions"]
+                    }
+                    if artifact_states:
+                        ensure_session_artifact_state_table(connection)
+                        for item in artifact_states:
+                            sid = str(item["session_id"])
+                            if sid not in retained_session_ids:
+                                continue
+                            connection.execute(
+                                """
+                                INSERT INTO session_artifact_state (
+                                    session_id, artifact, status, attempts,
+                                    extractor_version, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(session_id, artifact) DO UPDATE SET
+                                    status = excluded.status,
+                                    attempts = excluded.attempts,
+                                    extractor_version = excluded.extractor_version,
+                                    updated_at = excluded.updated_at
+                                """,
+                                (
+                                    sid,
+                                    str(item["artifact"]),
+                                    str(item["status"]),
+                                    int(cast(int, item["attempts"])),
+                                    str(item["extractor_version"]),
+                                    str(item["updated_at"]),
+                                ),
+                            )
                     for sid, artifact_col in suppressed_session_artifacts:
                         record_session_artifact_state_tx(
                             connection, sid, artifact_col, "suppressed"
@@ -1287,9 +1429,15 @@ class DataSovereignty:
             if operation is not None:
                 complete_operation(operation)
             restored: dict[str, int | str] = {
-                "rows_restored": sum(len(rows) for rows in retained_tables.values()),
+                "rows_restored": max(
+                    0,
+                    sum(len(rows) for rows in retained_tables.values())
+                    - preserved_live_rows,
+                ),
                 "files_restored": max(0, len(staged) - files_filtered),
             }
+            if preserved_live_rows:
+                restored["rows_preserved"] = preserved_live_rows
             if rows_filtered:
                 restored["rows_filtered"] = rows_filtered
             if files_filtered:

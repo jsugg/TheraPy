@@ -2400,19 +2400,20 @@ class DataOperations:
             return state, generation
 
     def _read_source_privacy_state(
-        self,
+        self, source_db: Path
     ) -> tuple[tuple[str, ...], tuple[dict[str, object], ...], bytes | None]:
-        """Read verified source account `never_store` rules and tombstones before staging."""
+        """Read verified source account `never_store` rules and tombstones from a backup image."""
         from therapy.database import owner_key_directory
         from therapy.knowledge.schema import TOMBSTONE_KEY_FILE
 
-        source_db = self.root / "therapy-v2.db"
         if not source_db.is_file():
             return (), (), None
-        key_path = owner_key_directory(self.root) / TOMBSTONE_KEY_FILE
-        source_key = key_path.read_bytes() if key_path.is_file() else None
-        with closing(sqlite3.connect(source_db, timeout=30.0)) as reader:
+        with closing(
+            sqlite3.connect(f"{source_db.resolve().as_uri()}?mode=ro", uri=True, timeout=30.0)
+        ) as reader:
             reader.row_factory = sqlite3.Row
+            key_path = owner_key_directory(self.root, reader) / TOMBSTONE_KEY_FILE
+            source_key = key_path.read_bytes() if key_path.is_file() else None
             tables = {
                 str(row[0])
                 for row in reader.execute(
@@ -2463,9 +2464,25 @@ class DataOperations:
                     snapshot = json.loads(data)
                     if not _is_object(snapshot):
                         raise ValueError("The archive must contain an object")
-                    source_never_store, source_tombstones, source_key = (
-                        self._read_source_privacy_state()
-                    )
+                except (ValueError, RecursionError) as exc:
+                    raise StateConflict("The chosen file is not a valid owner archive") from exc
+
+                # Capture the original auxiliary/WAL files and consistent backup image
+                # BEFORE opening any SQLite reader on the source data so therapy-v2.db-wal
+                # is preserved untouched in the recovery evidence.
+                backup = stage / ".source-backup.sqlite3"
+                auxiliary = stage / ".source-auxiliary"
+                backed_up = self._backup_database(backup, auxiliary)
+                publication.save_backup(self.root, backup, auxiliary)
+                source_never_store, source_tombstones, source_key = (
+                    self._read_source_privacy_state(backup)
+                    if backed_up
+                    else ((), (), None)
+                )
+                if backup.exists():
+                    backup.unlink()
+
+                try:
                     DataSovereignty(stage).restore_snapshot(
                         snapshot,
                         extra_never_store=source_never_store,
@@ -2474,12 +2491,6 @@ class DataOperations:
                     )
                 except (ValueError, RecursionError) as exc:
                     raise StateConflict("The chosen file is not a valid owner archive") from exc
-
-                backup = stage / ".source-backup.sqlite3"
-                auxiliary = stage / ".source-auxiliary"
-                self._backup_database(backup, auxiliary)
-                publication.save_backup(self.root, backup, auxiliary)
-                backup.unlink()
 
                 incomplete = self._settle_for_publication(state, lease)
                 verified = self._publication_state()
