@@ -11940,9 +11940,11 @@ def test_a_spoken_turn_becomes_the_words_that_were_spoken(
 
     del data_dir
     monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
-    # The model comes from the image's cache; faster-whisper would otherwise
-    # ask huggingface.co for the latest revision first.
-    monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", True)
+    # Keep local/container runs strictly offline against the baked model cache;
+    # cold CI runners opt in with THERAPY_TESTS_ALLOW_NETWORK=1 to download the
+    # pinned model weights on whichever shard executes this test first.
+    if os.environ.get("THERAPY_TESTS_ALLOW_NETWORK") != "1":
+        monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", True)
     monkeypatch.setattr(pipeline, "make_llm_service", pipeline.DeterministicTestLLM)
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
     turn_id = "a-sentence-said-out-loud"

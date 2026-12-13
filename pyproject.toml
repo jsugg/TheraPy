@@ -210,6 +210,12 @@ omit = [
   "*/session/timeline.py",
 ]
 
+[tool.coverage.paths]
+source = [
+  "src/therapy",
+  "*/src/therapy",
+]
+
 [tool.coverage.report]
 show_missing = true
 # Non-executable lines that must not count against the floor: typing-only import

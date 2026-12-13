@@ -113,6 +113,8 @@ pytest_plugins = (
     "tests.utils.gate_void_plugin",
     # Kills a node that never returns, so a lane fails instead of hanging.
     "tests.utils.hard_timeout_plugin",
+    # Deterministic CI node-sharding filter and shard-verdict JSON writer (opt-in flags).
+    "tests.utils.ci_shard_plugin",
 )
 
 
@@ -598,6 +600,27 @@ def write_fence_isolation() -> Iterator[None]:
 
     yield
     write_fence.WRITES = write_fence.WriteFence()
+
+
+@pytest.fixture(autouse=True)
+def attention_isolation() -> Iterator[None]:
+    """Start and end every test with an idle process-wide attention state.
+
+    Ending a voice pipeline sets `_the_last_conversation_ended_at` for 30s so
+    production housekeeping gives the next connection room. Across unrelated
+    tests in a shard that hold leaks into later housekeeping tests as a 30s
+    stall. Defined before `foreground_isolation` so teardown runs after any
+    arbiter has been detached.
+    """
+    from therapy.voice import attention
+
+    attention.the_owner_was_answered()
+    attention.the_owner_is_connected()
+    attention.forget_the_last_conversation_ending()
+    yield
+    attention.the_owner_was_answered()
+    attention.the_owner_is_connected()
+    attention.forget_the_last_conversation_ending()
 
 
 @pytest.fixture(autouse=True)
