@@ -4239,21 +4239,71 @@ class MemoryStore:
                 else f"http-text:{uuid.uuid4().hex}"
             )
             presentation_seq = _next_presentation_seq(connection, session_id)
-            row = connection.execute(
-                """
-                INSERT INTO turns (
-                    session_id, ts, role, modality, language, text,
-                    client_turn_id, presentation_seq, observation_state
+            suppressed_at_accept = False
+            lowered_text = text.strip().casefold()
+            if (
+                lowered_text
+                and connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'boundaries'"
+                ).fetchone()
+                is not None
+            ):
+                suppressed_at_accept = any(
+                    str(b["value"]).casefold() in lowered_text
+                    for b in connection.execute(
+                        "SELECT value FROM boundaries WHERE kind = 'never_store'"
+                    )
+                    if b["value"]
                 )
-                VALUES (?, ?, 'user', 'text', ?, ?, ?, ?, 'pending') RETURNING id
-                """,
-                (session_id, now, language, text, stored_client_turn_id, presentation_seq),
-            ).fetchone()
+            if suppressed_at_accept:
+                row = connection.execute(
+                    """
+                    INSERT INTO turns (
+                        session_id, ts, role, modality, language, text,
+                        client_turn_id, presentation_seq, observation_state
+                    )
+                    VALUES (?, ?, 'user', 'text', ?, ?, ?, ?, 'recorded') RETURNING id
+                    """,
+                    (
+                        session_id,
+                        now,
+                        language,
+                        text,
+                        stored_client_turn_id,
+                        presentation_seq,
+                    ),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    """
+                    INSERT INTO turns (
+                        session_id, ts, role, modality, language, text,
+                        client_turn_id, presentation_seq, observation_state
+                    )
+                    VALUES (?, ?, 'user', 'text', ?, ?, ?, ?, 'pending') RETURNING id
+                    """,
+                    (
+                        session_id,
+                        now,
+                        language,
+                        text,
+                        stored_client_turn_id,
+                        presentation_seq,
+                    ),
+                ).fetchone()
             assert row is not None
             title = provisional_title(text)
             if title:
                 connection.execute("UPDATE sessions SET title = ? WHERE id = ? AND title IS NULL", (title, session_id))
             turn_id = cast(int, row["id"])
+        if suppressed_at_accept:
+            from therapy.observability import telemetry
+
+            telemetry.record_metric(
+                "therapy_never_store_suppressions_total",
+                1,
+                {"table_class": "turn"},
+            )
         wake_user_commit(self.data_dir, session_id, turn_id, expected_generation)
         return (
             session_id,
@@ -4262,6 +4312,7 @@ class MemoryStore:
                 True,
                 presentation_seq=presentation_seq,
                 legacy_observation=False,
+                observation_completed=suppressed_at_accept,
             ),
             text,
             language,
@@ -5419,6 +5470,42 @@ class MemoryStore:
         with self._connect() as connection:
             row = connection.execute(sql + " ORDER BY question.presentation_seq, question.id LIMIT 1", parameters).fetchone()
         return None if row is None else cast(int, row["id"])
+
+    def next_unowned_earlier_http_turn(
+        self, session_id: str, *, before_turn_id: int
+    ) -> tuple[int, str, str, int | None] | None:
+        """Return the oldest unanswered, unowned earlier HTTP text turn blocking admission."""
+        now = time.time()
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT question.id, question.text, question.language, question.presentation_seq
+                FROM turns AS question
+                JOIN turns AS target ON target.id = ? AND target.session_id = ?
+                WHERE question.session_id = ?
+                  AND question.role = 'user'
+                  AND question.modality = 'text'
+                  AND (question.presentation_seq, question.id) < (target.presentation_seq, target.id)
+                  AND question.reconnect_history_settled = 0
+                  AND question.covered_by_reply IS NULL
+                  AND question.reconnect_failure_turn IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = question.id)
+                  AND question.reconnect_attempt_count < ?
+                  AND (question.reconnect_attempt_token IS NULL OR question.reconnect_attempt_expires <= ?)
+                  AND (question.client_turn_id IS NULL OR question.client_turn_id NOT LIKE 'webrtc-text:%')
+                ORDER BY question.presentation_seq ASC, question.id ASC
+                LIMIT 1
+                """,
+                (before_turn_id, session_id, session_id, VOICE_RECOVERY_ATTEMPTS, now),
+            ).fetchone()
+        if row is None:
+            return None
+        return (
+            cast(int, row["id"]),
+            str(row["text"] or ""),
+            str(row["language"] or "en"),
+            cast(int | None, row["presentation_seq"]),
+        )
 
     def resolved_http_history(self, session_id: str, before_turn_id: int) -> list[RowDict]:
         """Read prior resolved questions and their replies without other owed work."""

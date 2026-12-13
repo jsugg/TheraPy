@@ -1238,7 +1238,22 @@ function reconcileTypedEcho(
   const effectiveSessionId = sessionId || openSessionId || null;
   const alreadyDrawn = turnId != null && effectiveSessionId
     ? messageForTurn(effectiveSessionId, turnId) : null;
-  if (index < 0) {
+  let element = null;
+  if (index >= 0) {
+    const [matched] = pendingTypedEchoes.splice(index, 1);
+    clearTimeout(matched.timer);
+    element = matched.element;
+  } else if (hasClientKey) {
+    // Reconcile against an unacknowledged DOM bubble carrying this submission key
+    // even if it was evicted from the bounded pendingTypedEchoes timer queue.
+    element = [...chat.querySelectorAll(".msg.user[data-typed-turn]")].find(
+      (el) =>
+        (el.dataset.rtcSubmissionId === clientTurnId ||
+          el.dataset.clientTurnId === clientTurnId) &&
+        (!effectiveSessionId || !el.dataset.sessionId || el.dataset.sessionId === effectiveSessionId),
+    ) || null;
+  }
+  if (!element) {
     if (!alreadyDrawn) return false;
     if (hasClientKey && !alreadyDrawn.dataset.clientTurnId) {
       alreadyDrawn.dataset.clientTurnId = clientTurnId;
@@ -1254,8 +1269,6 @@ function reconcileTypedEcho(
     if (waitingVoiceTurns.size > 0) syncWaitingVoiceIndicator();
     return true;
   }
-  const [{ element, timer }] = pendingTypedEchoes.splice(index, 1);
-  clearTimeout(timer);
   if (alreadyDrawn && alreadyDrawn !== element) {
     // History/status/delta recovery already rendered this canonical turn before
     // the separate RTC echo arrived: retire the superseded optimistic bubble.

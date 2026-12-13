@@ -616,6 +616,24 @@ class UserModel:
                 f"DELETE FROM observation_inbox WHERE id IN ({placeholders})",
                 tuple(inbox_ids),
             )
+        pending_turn_ids: list[int] = []
+        if self._table_exists(connection, "turns") and any(
+            str(col["name"]) == "observation_state"
+            for col in connection.execute("PRAGMA table_info(turns)")
+        ):
+            pending_turn_ids = [
+                int(row["id"])
+                for row in connection.execute(
+                    "SELECT id, text FROM turns WHERE observation_state = 'pending'"
+                )
+                if pattern in str(row["text"] or "").casefold()
+            ]
+            if pending_turn_ids:
+                placeholders = ",".join("?" for _ in pending_turn_ids)
+                connection.execute(
+                    f"UPDATE turns SET observation_state = 'recorded' WHERE id IN ({placeholders})",
+                    tuple(pending_turn_ids),
+                )
         summaries_removed = 0
         if self._table_exists(connection, "sessions"):
             for row in connection.execute("SELECT id, summary, title FROM sessions"):
@@ -827,34 +845,60 @@ class UserModel:
                     if keyed is not None:
                         _mark_turn_recorded(connection, has_obs_state)
                         return cast(int, keyed["id"])
-                    unkeyed_rows = connection.execute(
-                        """
-                        SELECT id FROM observation_inbox
-                        WHERE session_id = ? AND text = ? AND language IS ?
-                          AND client_turn_id IS NULL
-                        ORDER BY id ASC
-                        """,
-                        (session_id, text, language),
-                    ).fetchall()
-                    earlier_unpaired = 0
+                    turn_ts: str | None = None
+                    next_same_ts: str | None = None
                     if source_turn_id is not None and has_obs_state:
-                        earlier_row = connection.execute(
+                        ts_row = connection.execute(
+                            "SELECT ts FROM turns WHERE id = ?",
+                            (source_turn_id,),
+                        ).fetchone()
+                        if ts_row is not None and ts_row["ts"] is not None:
+                            turn_ts = str(ts_row["ts"])
+                        next_row = connection.execute(
                             """
-                            SELECT COUNT(*) AS cnt FROM turns t
-                            WHERE t.role = 'user' AND t.modality = 'text'
-                              AND t.session_id = ? AND t.text = ? AND t.language IS ?
-                              AND t.id < ? AND t.observation_state IS NULL
-                              AND NOT EXISTS (
-                                  SELECT 1 FROM observation_inbox oi
-                                  WHERE oi.client_turn_id = 'http-turn:' || t.session_id || ':' || t.id
-                              )
+                            SELECT MIN(ts) AS next_ts FROM turns
+                            WHERE role = 'user' AND modality = 'text'
+                              AND session_id = ? AND text = ? AND language IS ?
+                              AND id > ? AND observation_state IS NULL
                             """,
                             (session_id, text, language, source_turn_id),
                         ).fetchone()
-                        if earlier_row is not None:
-                            earlier_unpaired = int(earlier_row["cnt"])
-                    if len(unkeyed_rows) > earlier_unpaired:
-                        existing_id = cast(int, unkeyed_rows[earlier_unpaired]["id"])
+                        if next_row is not None and next_row["next_ts"] is not None:
+                            next_same_ts = str(next_row["next_ts"])
+                    if turn_ts is not None and next_same_ts is not None:
+                        unkeyed = connection.execute(
+                            """
+                            SELECT id FROM observation_inbox
+                            WHERE session_id = ? AND text = ? AND language IS ?
+                              AND client_turn_id IS NULL
+                              AND created_at >= ? AND created_at < ?
+                            ORDER BY id ASC LIMIT 1
+                            """,
+                            (session_id, text, language, turn_ts, next_same_ts),
+                        ).fetchone()
+                    elif turn_ts is not None:
+                        unkeyed = connection.execute(
+                            """
+                            SELECT id FROM observation_inbox
+                            WHERE session_id = ? AND text = ? AND language IS ?
+                              AND client_turn_id IS NULL
+                              AND created_at >= ?
+                            ORDER BY id ASC LIMIT 1
+                            """,
+                            (session_id, text, language, turn_ts),
+                        ).fetchone()
+                    else:
+                        unkeyed = connection.execute(
+                            """
+                            SELECT id FROM observation_inbox
+                            WHERE session_id = ? AND text = ? AND language IS ?
+                              AND client_turn_id IS NULL
+                            ORDER BY id ASC LIMIT 1
+                            """,
+                            (session_id, text, language),
+                        ).fetchone()
+                    if unkeyed is not None:
+                        existing_id = cast(int, unkeyed["id"])
                         connection.execute(
                             "UPDATE observation_inbox SET client_turn_id = ? WHERE id = ?",
                             (client_turn_id, existing_id),

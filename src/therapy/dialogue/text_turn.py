@@ -398,6 +398,7 @@ class TextTurnService:
         processing_failed = False
         safety_action = False
         last_store_error: Exception | None = None
+        unadmitted_polls = 0
         while True:
             try:
                 current_gen = await run_in_thread(
@@ -517,6 +518,89 @@ class TextTurnService:
                 except _ProviderAttemptFailed:
                     continue
                 break
+            unadmitted_polls += 1
+            if unadmitted_polls >= 2:
+                # If an earlier HTTP turn in this conversation was orphaned by a
+                # process crash between turn commit and reply (zero active lease),
+                # recover and answer that older turn first so this request is not
+                # stranded behind oldest-first admission.
+                earlier_turn: tuple[int, str, str, int | None] | None = None
+                with suppress(OSError, sqlite3.Error):
+                    earlier_turn = await run_in_thread(
+                        WorkloadClass.REALTIME,
+                        self.store.next_unowned_earlier_http_turn,
+                        active,
+                        before_turn_id=accepted.turn_id,
+                    )
+                if earlier_turn is not None:
+                    e_id, e_text, e_lang, e_pseq = earlier_turn
+                    e_rem = deadline - loop.time()
+                    if e_rem > 0:
+                        e_attempt = uuid.uuid4().hex
+                        e_budget = min(e_rem, FOREGROUND_REPLY_DEADLINE_S)
+                        e_hold = min(
+                            e_rem, e_budget + voice_commit_wait_s(CONNECT_TIMEOUT_S)
+                        )
+                        e_admit_future = asyncio.ensure_future(
+                            run_in_thread(
+                                WorkloadClass.REALTIME,
+                                self.store.admit_reconnect_answer,
+                                active,
+                                e_id,
+                                e_attempt,
+                                hold_seconds=e_hold,
+                                refund_window_seconds=warm_timeout_s(),
+                                expected_generation=generation,
+                                oldest_first=True,
+                                allow_earlier_pending_voice=allow_pending_voice,
+                            )
+                        )
+                        try:
+                            e_admitted = await asyncio.shield(e_admit_future)
+                        except asyncio.CancelledError:
+                            def _cleanup_late_earlier(
+                                done: asyncio.Future[bool],
+                                tok: str = e_attempt,
+                                tid: int = e_id,
+                                lang_e: str = e_lang,
+                            ) -> None:
+                                with suppress(BaseException):
+                                    if not done.cancelled() and done.result():
+                                        def _rel_e() -> tuple[int, str] | None:
+                                            with track_display_delivery():
+                                                return self.store.release_reconnect_answer(
+                                                    active,
+                                                    tid,
+                                                    tok,
+                                                    language=lang_e,
+                                                    never_dispatched=True,
+                                                )
+
+                                        _schedule_background_release(
+                                            _rel_e,
+                                            owner=owner_for_release,
+                                            generation=generation,
+                                            session_id=active,
+                                        )
+
+                            e_admit_future.add_done_callback(_cleanup_late_earlier)
+                            raise
+                        except (OSError, sqlite3.Error):
+                            e_admitted = False
+                        if e_admitted:
+                            with suppress(_ProviderAttemptFailed):
+                                await self._answer(
+                                    active,
+                                    e_id,
+                                    e_text,
+                                    e_lang,
+                                    generation,
+                                    e_attempt,
+                                    loop.time() + e_budget,
+                                    allow_pending_voice=allow_pending_voice,
+                                    typed_pseq=e_pseq,
+                                )
+                            continue
             sleep_for = min(0.05, remaining)
             if not allow_pending_voice:
                 sleep_for = min(sleep_for, max(0.0, voice_hold_deadline - now_mono))

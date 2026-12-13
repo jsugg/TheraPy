@@ -572,6 +572,22 @@ class DataSovereignty:
                 )
                 if synthesized_obs:
                     tables.setdefault("observation_inbox", []).extend(synthesized_obs)
+                # Record which user text turns already completed delivery or
+                # suppression (including pending turns materialized/suppressed in
+                # this snapshot) so restoring an older backup without this field
+                # still repairs unresolved legacy observations while restoring a
+                # completed suppression stays terminal on replay.
+                recorded_turn_ids = sorted(
+                    {
+                        tid
+                        for turn in raw_turns
+                        if turn.get("role") == "user"
+                        and turn.get("modality") == "text"
+                        and isinstance((tid := turn.get("id")), int)
+                        and not isinstance(tid, bool)
+                        and turn.get("observation_state") in {"recorded", "pending"}
+                    }
+                )
                 readings = (
                     [
                         _sqlite_row(row)
@@ -599,6 +615,8 @@ class DataSovereignty:
         }
         if preferences:
             snapshot["preferences"] = preferences
+        if recorded_turn_ids:
+            snapshot["recorded_turn_ids"] = recorded_turn_ids
         from therapy.accounts.scope import auth_required
 
         if auth_required():
@@ -825,6 +843,22 @@ class DataSovereignty:
     ) -> Callable[[], dict[str, int | str]]:
         """Validate an archive and return the operation that applies it."""
         tables, files, references, preferences = self._validate_snapshot(snapshot)
+        raw_recorded = snapshot.get("recorded_turn_ids")
+        recorded_turn_ids: tuple[int, ...] = ()
+        if raw_recorded is not None:
+            if not isinstance(raw_recorded, list):
+                raise _SnapshotRejection(
+                    "format", "recorded_turn_ids must be a list of integers"
+                )
+            raw_recorded_items = cast(list[object], raw_recorded)
+            if any(
+                not isinstance(item, int) or isinstance(item, bool)
+                for item in raw_recorded_items
+            ):
+                raise _SnapshotRejection(
+                    "format", "recorded_turn_ids must be a list of integers"
+                )
+            recorded_turn_ids = tuple(cast(list[int], raw_recorded_items))
         return partial(
             self._apply_restore,
             tables,
@@ -833,6 +867,7 @@ class DataSovereignty:
             legacy=snapshot["version"] == 1,
             preferences=preferences,
             target_restore_token=target_restore_token,
+            recorded_turn_ids=recorded_turn_ids,
         )
 
     def restore_snapshot(
@@ -850,6 +885,7 @@ class DataSovereignty:
         legacy: bool,
         preferences: Mapping[str, str | float] | None = None,
         target_restore_token: str | None = None,
+        recorded_turn_ids: tuple[int, ...] = (),
     ) -> dict[str, int | str]:
         self._check_restore_private_paths()
         token = uuid4().hex if target_restore_token is None else target_restore_token
@@ -883,16 +919,14 @@ class DataSovereignty:
                     for table in reversed(TABLES):
                         connection.execute(f"DELETE FROM {table}")
                 self._insert_snapshot_rows(connection, tables)
-                if any(
+                if recorded_turn_ids and any(
                     str(col["name"]) == "observation_state"
                     for col in connection.execute("PRAGMA table_info(turns)")
                 ):
+                    placeholders = ",".join("?" for _ in recorded_turn_ids)
                     connection.execute(
-                        """
-                        UPDATE turns SET observation_state = 'recorded'
-                        WHERE role = 'user' AND modality = 'text'
-                          AND observation_state IS NULL
-                        """
+                        f"UPDATE turns SET observation_state = 'recorded' WHERE id IN ({placeholders})",
+                        recorded_turn_ids,
                     )
                 connection.execute(
                     "CREATE TABLE IF NOT EXISTS owner_restore_generation "

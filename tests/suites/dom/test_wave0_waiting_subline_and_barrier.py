@@ -1125,3 +1125,41 @@ def test_waiting_subline_skips_voice_placeholder_and_keeps_fifo_across_rapid_sen
             )
             assert after_typed == expected_typed, (delivery_mode, pending_copies, after_typed)
     app.page.evaluate("() => { activeTranscriptGeneration = null; authoritativeTranscript = null; }")
+
+    # 22. R14 P2 #5: With 21 unacknowledged typed messages (past the 20-entry timer queue cap),
+    #     delivering the first message's keyed echo reconciles its visible bubble by submission ID
+    #     rather than appending a 22nd duplicate bubble.
+    burst_sid = "burst-21-r14"
+    app.page.evaluate("() => { resetTranscript(true); historyLoaded = false; }")
+    app.receive({"type": "session", "session_id": burst_sid, "resumed": True, "turns": []})
+    burst_words = [f"Follow-up number {i + 1}." for i in range(21)]
+    burst_start = len(app.sent())
+    for line in burst_words:
+        app.type_message(line)
+    burst_sends = [
+        m for m in app.sent()[burst_start:] if m.get("type") == "user_text"
+    ]
+    assert [m["text"] for m in burst_sends] == burst_words
+    first_burst_key = burst_sends[0]["client_turn_id"]
+    assert isinstance(first_burst_key, str)
+    assert first_burst_key.startswith("webrtc-text:")
+    app.receive(
+        {
+            "type": "transcript",
+            "role": "user",
+            "modality": "text",
+            "language": "en",
+            "session_id": burst_sid,
+            "pc_id": cur_peer,
+            "row_id": 101,
+            "text": burst_words[0],
+            "client_turn_id": first_burst_key,
+            "presentation_seq": 1,
+        }
+    )
+    burst_rendered = app.page.locator("#chat .msg.user[data-typed-turn]").evaluate_all(
+        "(els) => els.map((e) => [e.dataset.turnId || null, e.textContent])"
+    )
+    assert [row[1] for row in burst_rendered] == burst_words
+    assert burst_rendered[0][0] == "101"
+    app.page.evaluate("() => { activeTranscriptGeneration = null; authoritativeTranscript = null; }")

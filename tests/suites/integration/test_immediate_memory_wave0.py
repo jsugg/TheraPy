@@ -3240,9 +3240,9 @@ def test_r13_export_restore_generation_replay_suppression_legacy_pair_and_wire_k
                 c4 = cast(HttpTestClient, raw_c4)
                 svc4 = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
                 sid4 = svc4.store.create_session()
-                # Create both turns through the real HTTP endpoint, then rewrite them into
-                # genuine pre-migration R10 state: turns.observation_state = NULL, only t1's
-                # observation committed unkeyed (client_turn_id = NULL), t2's observation lost.
+                # Create t1 first (keeping its real earlier unkeyed observation timestamp),
+                # then create t2 with its observation missing so t1.ts <= obs1.created_at < t2.ts,
+                # matching genuine R10 history before upgrade.
                 seed1 = c4.post(
                     "/api/turn",
                     json={
@@ -3253,6 +3253,16 @@ def test_r13_export_restore_generation_replay_suppression_legacy_pair_and_wire_k
                     },
                 )
                 assert seed1.status_code == 200
+                with svc4.store._connect() as conn4:  # pyright: ignore[reportPrivateUsage]
+                    with conn4:
+                        conn4.execute(
+                            "UPDATE turns SET observation_state = NULL WHERE session_id = ?",
+                            (sid4,),
+                        )
+                        conn4.execute(
+                            "UPDATE observation_inbox SET client_turn_id = NULL WHERE session_id = ?",
+                            (sid4,),
+                        )
                 seed2 = c4.post(
                     "/api/turn",
                     json={
@@ -3264,20 +3274,21 @@ def test_r13_export_restore_generation_replay_suppression_legacy_pair_and_wire_k
                 )
                 assert seed2.status_code == 200
                 with svc4.store._connect() as conn4:  # pyright: ignore[reportPrivateUsage]
+                    t_rows4 = conn4.execute(
+                        "SELECT id FROM turns WHERE session_id = ? AND role = 'user' ORDER BY id ASC",
+                        (sid4,),
+                    ).fetchall()
+                    t1_id, t2_id = int(t_rows4[0]["id"]), int(t_rows4[1]["id"])
                     with conn4:
                         conn4.execute(
-                            "UPDATE turns SET observation_state = NULL WHERE session_id = ?",
-                            (sid4,),
+                            "UPDATE turns SET observation_state = NULL WHERE id = ?",
+                            (t2_id,),
                         )
                         conn4.execute(
-                            "DELETE FROM observation_inbox WHERE session_id = ?",
-                            (sid4,),
+                            "DELETE FROM observation_inbox WHERE client_turn_id = ?",
+                            (f"http-turn:{sid4}:{t2_id}",),
                         )
-                # Only t1's unkeyed observation landed before upgrade; t2's write failed.
-                svc4.model.add_observation(
-                    "Rio.", session_id=sid4, language="en", client_turn_id=None
-                )
-                # Replay t2 first: must NOT steal t1's unkeyed row.
+                # Replay t2 first: must NOT steal t1's unkeyed row (verify IMMEDIATELY before t1 replay).
                 r4_two = c4.post(
                     "/api/turn",
                     json={
@@ -3289,6 +3300,18 @@ def test_r13_export_restore_generation_replay_suppression_legacy_pair_and_wire_k
                 )
                 assert r4_two.status_code == 200
                 assert r4_two.json()["answer_id"] == seed2.json()["answer_id"]
+                with svc4.store._connect() as conn4:  # pyright: ignore[reportPrivateUsage]
+                    mid_obs4 = [
+                        (str(r["text"]), str(r["language"]), r["client_turn_id"])
+                        for r in conn4.execute(
+                            "SELECT text, language, client_turn_id FROM observation_inbox WHERE session_id = ? ORDER BY id ASC",
+                            (sid4,),
+                        ).fetchall()
+                    ]
+                assert mid_obs4 == [
+                    ("Rio.", "en", None),
+                    ("Rio.", second_lang, f"http-turn:{sid4}:{t2_id}"),
+                ]
                 # Replaying t1 afterward adopts t1's own unkeyed row without duplicating.
                 r4_one = c4.post(
                     "/api/turn",
@@ -3301,10 +3324,17 @@ def test_r13_export_restore_generation_replay_suppression_legacy_pair_and_wire_k
                 )
                 assert r4_one.status_code == 200
                 assert r4_one.json()["answer_id"] == seed1.json()["answer_id"]
-                obs4 = svc4.model.pending_observations(sid4, include_processed=True)
-                assert [(r["text"], r["language"]) for r in obs4] == [
-                    ("Rio.", "en"),
-                    ("Rio.", second_lang),
+                with svc4.store._connect() as conn4:  # pyright: ignore[reportPrivateUsage]
+                    end_obs4 = [
+                        (str(r["text"]), str(r["language"]), r["client_turn_id"])
+                        for r in conn4.execute(
+                            "SELECT text, language, client_turn_id FROM observation_inbox WHERE session_id = ? ORDER BY id ASC",
+                            (sid4,),
+                        ).fetchall()
+                    ]
+                assert end_obs4 == [
+                    ("Rio.", "en", f"http-turn:{sid4}:{t1_id}"),
+                    ("Rio.", second_lang, f"http-turn:{sid4}:{t2_id}"),
                 ]
 
     # 5. R13 P3 #6: Real Pipecat user_text handler preserves the client-supplied
@@ -3370,3 +3400,347 @@ def test_r13_export_restore_generation_replay_suppression_legacy_pair_and_wire_k
         ]
         assert len(stored5) == 1
         assert stored5[0]["client_turn_id"] == client_key
+
+
+def test_r14_purge_pending_legacy_restore_same_session_crash_and_boundary_order(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """Permanent regressions for Wave 0 R14 P1 #1-#3, P2 #4, and unkeyed-voice guard."""
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.server import app as server_app
+
+    def _restore(client: HttpTestClient, archive: dict[str, object]) -> None:
+        resp = client.post(
+            "/api/data/restore",
+            files={
+                "file": (
+                    "archive.json",
+                    json.dumps(archive).encode("utf-8"),
+                    "application/json",
+                )
+            },
+        )
+        assert resp.status_code == 200, resp.text
+
+    # 1. R14 P1 #1: Both (a) an active never_store rule at turn acceptance and
+    #    (b) adding never_store while a turn is still pending retire the obligation
+    #    so deleting the boundary after restart never restores the purged fact.
+    for existing_rule in (False, True):
+        d1 = data_dir / f"r14-purge-{existing_rule}"
+        d1.mkdir()
+        with monkeypatch.context() as mp:
+            mp.setenv("THERAPY_DATA_DIR", str(d1))
+            mp.setenv("THERAPY_TEST_MODE", "1")
+            _reset_app_singletons()
+            bnd = {"kind": "never_store", "value": "Lyra"}
+            with TestClient(server_app.app) as raw_c1:
+                c1 = cast(HttpTestClient, raw_c1)
+                svc1 = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+                if existing_rule:
+                    assert c1.post("/api/graph/boundaries", json=bnd).status_code == 200
+                sid1 = svc1.store.create_session()
+                gen1 = svc1.store.transcript_generation()
+                # Accept directly (simulating crash before in-memory observation worker runs).
+                _, acc1, _, _ = svc1.store.accept_http_turn(
+                    sid1,
+                    "My violin is named Lyra.",
+                    "en",
+                    submission_id="purge-crash-1",
+                    expected_generation=gen1,
+                )
+                assert acc1.inserted is True
+                assert acc1.observation_completed is existing_rule
+            # Simulate process restart.
+            _reset_app_singletons()
+            with TestClient(server_app.app) as raw_c1b:
+                c1b = cast(HttpTestClient, raw_c1b)
+                if not existing_rule:
+                    assert c1b.post("/api/graph/boundaries", json=bnd).status_code == 200
+                assert (
+                    c1b.request("DELETE", "/api/graph/boundaries", json=bnd).status_code
+                    == 200
+                )
+                assert (
+                    c1b.post(
+                        "/api/turn", json={"text": "Hello again.", "language": "en"}
+                    ).status_code
+                    == 200
+                )
+                inbox1 = cast(
+                    list[dict[str, object]],
+                    cast(dict[str, object], c1b.get("/api/data/export").json()["tables"])[
+                        "observation_inbox"
+                    ],
+                )
+                assert [r["text"] for r in inbox1 if r["session_id"] == sid1] == []
+
+    # 2. R14 P1 #2: Restoring an older backup (no recorded_turn_ids) or an export of
+    #    unresolved legacy turns still lets replay repair a missing observation.
+    for strip_recorded_key in (True, False):
+        d2 = data_dir / f"r14-legacy-restore-{strip_recorded_key}"
+        d2.mkdir()
+        with monkeypatch.context() as mp:
+            mp.setenv("THERAPY_DATA_DIR", str(d2))
+            mp.setenv("THERAPY_TEST_MODE", "1")
+            _reset_app_singletons()
+            with TestClient(server_app.app) as raw_c2:
+                c2 = cast(HttpTestClient, raw_c2)
+                svc2 = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+                sid2 = svc2.store.create_session()
+                s1 = c2.post(
+                    "/api/turn",
+                    json={
+                        "session_id": sid2,
+                        "text": "Rio.",
+                        "language": "en",
+                        "client_turn_id": "one",
+                    },
+                )
+                assert s1.status_code == 200
+                with svc2.store._connect() as conn2:  # pyright: ignore[reportPrivateUsage]
+                    with conn2:
+                        conn2.execute(
+                            "UPDATE turns SET observation_state = NULL WHERE session_id = ?",
+                            (sid2,),
+                        )
+                        conn2.execute(
+                            "UPDATE observation_inbox SET client_turn_id = NULL WHERE session_id = ?",
+                            (sid2,),
+                        )
+                s2 = c2.post(
+                    "/api/turn",
+                    json={
+                        "session_id": sid2,
+                        "text": "Porto.",
+                        "language": "pt",
+                        "client_turn_id": "two",
+                    },
+                )
+                assert s2.status_code == 200
+                with svc2.store._connect() as conn2:  # pyright: ignore[reportPrivateUsage]
+                    t2_row = conn2.execute(
+                        "SELECT id FROM turns WHERE session_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1",
+                        (sid2,),
+                    ).fetchone()
+                    assert t2_row is not None
+                    t2_pk = int(t2_row["id"])
+                    with conn2:
+                        conn2.execute(
+                            "UPDATE turns SET observation_state = NULL WHERE id = ?",
+                            (t2_pk,),
+                        )
+                        conn2.execute(
+                            "DELETE FROM observation_inbox WHERE client_turn_id = ?",
+                            (f"http-turn:{sid2}:{t2_pk}",),
+                        )
+                snap2 = cast(dict[str, object], c2.get("/api/data/export").json())
+                if strip_recorded_key:
+                    snap2.pop("recorded_turn_ids", None)
+                _restore(c2, snap2)
+                rep2 = c2.post(
+                    "/api/turn",
+                    json={
+                        "session_id": sid2,
+                        "text": "Porto.",
+                        "language": "pt",
+                        "client_turn_id": "two",
+                    },
+                )
+                assert rep2.status_code == 200
+                assert rep2.json()["answer_id"] == s2.json()["answer_id"]
+                tbl2 = cast(
+                    dict[str, list[dict[str, object]]],
+                    c2.get("/api/data/export").json()["tables"],
+                )
+                notes2 = [(r["text"], r["language"]) for r in tbl2["observation_inbox"]]
+                turns2 = [
+                    (r["text"], r["language"])
+                    for r in tbl2["turns"]
+                    if r["role"] == "user"
+                ]
+                assert notes2 == turns2 == [("Rio.", "en"), ("Porto.", "pt")]
+
+    # 3. R14 P1 #3: After a crash between HTTP turn commit and reply, posting a new
+    #    message in the SAME session recovers the orphaned earlier turn and answers
+    #    both turns in order promptly (HTTP 200, never 375s / 409).
+    d3 = data_dir / "r14-same-session-crash"
+    d3.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d3))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+        with TestClient(server_app.app):
+            svc3 = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+            sid3 = svc3.store.create_session()
+            gen3 = svc3.store.transcript_generation()
+            _, acc3, _, _ = svc3.store.accept_http_turn(
+                sid3,
+                "My violin is named Lyra.",
+                "en",
+                submission_id="http/orphaned-before-reply",
+                expected_generation=gen3,
+            )
+            assert acc3.inserted is True
+        # Restart process and send a brand-new message in the SAME session without original ID.
+        _reset_app_singletons()
+        with TestClient(server_app.app) as raw_c3b:
+            c3b = cast(HttpTestClient, raw_c3b)
+            next3 = c3b.post(
+                "/api/turn",
+                json={
+                    "session_id": sid3,
+                    "text": "Did you hear me?",
+                    "language": "en",
+                    "client_turn_id": "ordinary-next",
+                },
+            )
+            assert next3.status_code == 200, next3.text
+            sess_turns = cast(
+                list[dict[str, object]],
+                c3b.get(f"/api/sessions/{sid3}").json()["turns"],
+            )
+            assert [str(r["role"]) for r in sess_turns] == [
+                "user",
+                "user",
+                "assistant",
+                "assistant",
+            ]
+            exp3 = cast(
+                dict[str, list[dict[str, object]]],
+                c3b.get("/api/data/export").json()["tables"],
+            )
+            turns3 = [r for r in exp3["turns"] if r["session_id"] == sid3]
+            assert [
+                r["answers_turn_id"] for r in turns3 if r["role"] == "assistant"
+            ] == [turns3[0]["id"], turns3[1]["id"]]
+            inbox3 = exp3["observation_inbox"]
+            assert [r["text"] for r in inbox3 if r["session_id"] == sid3] == [
+                "My violin is named Lyra.",
+                "Did you hear me?",
+            ]
+
+    # 4. R14 P2 #4: Replaying a recorded legacy submission after an earlier suppressed
+    #    identical submission adopts the existing observation instead of duplicating it.
+    d4 = data_dir / "r14-suppressed-then-recorded"
+    d4.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d4))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+        with TestClient(server_app.app) as raw_c4:
+            c4 = cast(HttpTestClient, raw_c4)
+            svc4 = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+            bnd4 = {"kind": "never_store", "value": "Rio"}
+            assert c4.post("/api/graph/boundaries", json=bnd4).status_code == 200
+            first4 = c4.post(
+                "/api/turn",
+                json={"text": "Rio.", "language": "en", "client_turn_id": "first"},
+            )
+            assert first4.status_code == 200
+            sid4 = str(first4.json()["session_id"])
+            assert (
+                c4.request("DELETE", "/api/graph/boundaries", json=bnd4).status_code
+                == 200
+            )
+            second4 = c4.post(
+                "/api/turn",
+                json={
+                    "session_id": sid4,
+                    "text": "Rio.",
+                    "language": "en",
+                    "client_turn_id": "second",
+                },
+            )
+            assert second4.status_code == 200
+            # Rewrite into pre-migration R10 state (observation_state=NULL, obs2 unkeyed).
+            with svc4.store._connect() as conn4:  # pyright: ignore[reportPrivateUsage]
+                with conn4:
+                    conn4.execute(
+                        "UPDATE turns SET observation_state = NULL WHERE session_id = ?",
+                        (sid4,),
+                    )
+                    conn4.execute(
+                        "UPDATE observation_inbox SET client_turn_id = NULL WHERE session_id = ?",
+                        (sid4,),
+                    )
+            rep4 = c4.post(
+                "/api/turn",
+                json={
+                    "session_id": sid4,
+                    "text": "Rio.",
+                    "language": "en",
+                    "client_turn_id": "second",
+                },
+            )
+            assert rep4.status_code == 200
+            assert rep4.json()["answer_id"] == second4.json()["answer_id"]
+            inbox4 = cast(
+                list[dict[str, object]],
+                cast(dict[str, object], c4.get("/api/data/export").json()["tables"])[
+                    "observation_inbox"
+                ],
+            )
+            assert [r["text"] for r in inbox4 if r["session_id"] == sid4] == ["Rio."]
+
+    # 5. Unkeyed-voice mutation guard (kills r13-adopt-fresh): retrying a fresh HTTP
+    #    turn with equal words never steals an earlier settled unkeyed voice observation.
+    d5 = data_dir / "r14-fresh-after-voice"
+    d5.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d5))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+        with TestClient(server_app.app) as raw_c5:
+            c5 = cast(HttpTestClient, raw_c5)
+            svc5 = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+            sid5 = svc5.store.create_session()
+            words5 = "My violin is named Lyra."
+            v_tid = svc5.store.add_turn(
+                sid5, "user", "voice", "en", words5, audio=bytes(3200), sample_rate=16000
+            )
+            svc5.store.commit_answer(sid5, v_tid, "text", "en", "I understand.")
+            svc5.model.add_observation(words5, session_id=sid5, language="en")
+            orig_acc5 = svc5.store.accept_http_turn
+
+            class _StopAfterCommit(RuntimeError):
+                pass
+
+            def _stop_after_accept(*args: object, **kwargs: object) -> object:
+                res_acc = orig_acc5(*args, **kwargs)  # type: ignore[arg-type]
+                assert res_acc[1].inserted
+                raise _StopAfterCommit("interrupted after commit")
+
+            body5 = {
+                "session_id": sid5,
+                "text": words5,
+                "language": "en",
+                "client_turn_id": "fresh-after-voice",
+            }
+            with monkeypatch.context() as mp5:
+                mp5.setattr(svc5.store, "accept_http_turn", _stop_after_accept)
+                with pytest.raises(_StopAfterCommit):
+                    c5.post("/api/turn", json=body5)
+            r5 = c5.post("/api/turn", json=body5)
+            assert r5.status_code == 200, r5.text
+            inbox5 = cast(
+                list[dict[str, object]],
+                cast(dict[str, object], c5.get("/api/data/export").json()["tables"])[
+                    "observation_inbox"
+                ],
+            )
+            notes5 = [
+                (r["text"], r["client_turn_id"])
+                for r in inbox5
+                if r["session_id"] == sid5
+            ]
+            assert len(notes5) == 2
+            assert notes5[0] == (words5, None)
+            assert notes5[1][0] == words5
+            assert notes5[1][1] is not None
