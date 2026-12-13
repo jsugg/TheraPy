@@ -59,6 +59,15 @@ from therapy.voice.recovery_policy import (
     voice_commit_wait_s,
 )
 
+#: Bounded hold matching the WebRTC path before answering HTTP text ahead of
+#: an earlier still-transcribing voice intake.
+_HTTP_VOICE_HOLD_DEADLINE_S = 8.0
+_HTTP_VOICE_STILL_TRANSCRIBING_NOTE = (
+    "[An earlier voice message from the user is still being transcribed and is not yet "
+    "available. Answer what they just typed without guessing what the voice message says "
+    "or claiming they did not send one.]"
+)
+
 
 @dataclass(frozen=True)
 class TextTurnResult:
@@ -115,7 +124,10 @@ class TextTurnService:
         if accepted.inserted:
             self.model.add_observation(text, session_id=active, language=language)
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + recognized_reply_observation_s()
+        accepted_at = loop.time()
+        voice_hold_deadline = accepted_at + _HTTP_VOICE_HOLD_DEADLINE_S
+        typed_pseq = self.store.turn_presentation_seq(active, accepted.turn_id)
+        deadline = accepted_at + recognized_reply_observation_s()
         processing_failed = False
         safety_action = False
         while True:
@@ -126,24 +138,37 @@ class TextTurnService:
                 break
             if self.store.owed_reconnect_reply(active, turn_id=accepted.turn_id) is None:
                 raise AnswerMembershipConflict("The HTTP question is no longer eligible")
-            remaining = deadline - loop.time()
+            now_mono = loop.time()
+            remaining = deadline - now_mono
             if remaining <= 0:
                 raise AnswerMembershipConflict("The HTTP question already has an active attempt")
+            allow_pending_voice = now_mono >= voice_hold_deadline
+            voice_still_transcribing = bool(
+                allow_pending_voice
+                and typed_pseq is not None
+                and self.store.has_earlier_pending_voice_intakes(active, typed_pseq)
+            )
             attempt = uuid.uuid4().hex
             provider_budget = min(remaining, FOREGROUND_REPLY_DEADLINE_S)
             if self.store.admit_reconnect_answer(
                 active, accepted.turn_id, attempt,
                 hold_seconds=min(remaining, provider_budget + voice_commit_wait_s(CONNECT_TIMEOUT_S)),
-                refund_window_seconds=warm_timeout_s(), expected_generation=generation, oldest_first=True,
+                refund_window_seconds=warm_timeout_s(), expected_generation=generation,
+                oldest_first=True, allow_earlier_pending_voice=allow_pending_voice,
             ):
                 try:
                     answer, safety_action = await self._answer(
-                        active, accepted.turn_id, text, language, generation, attempt, loop.time() + provider_budget,
+                        active, accepted.turn_id, text, language, generation, attempt,
+                        loop.time() + provider_budget,
+                        voice_still_transcribing=voice_still_transcribing,
                     )
                 except _ProviderAttemptFailed:
                     continue
                 break
-            await asyncio.sleep(min(0.05, remaining))
+            sleep_for = min(0.05, remaining)
+            if not allow_pending_voice:
+                sleep_for = min(sleep_for, max(0.0, voice_hold_deadline - now_mono))
+            await asyncio.sleep(sleep_for)
         if not safety_action:
             account = current_account.get()
             owner = account.account_id if account else DEFAULT_ACCOUNT_ID
@@ -169,6 +194,7 @@ class TextTurnService:
     async def _answer(
         self, session_id: str, turn_id: int, text: str, language: str,
         generation: str, attempt: str, deadline: float,
+        *, voice_still_transcribing: bool = False,
     ) -> tuple[VoiceReplyWriteResult, bool]:
         dispatched = False
         safety_action = False
@@ -180,6 +206,13 @@ class TextTurnService:
             try:
                 async with asyncio.timeout_at(deadline):
                     history = self._history(session_id, before_turn_id=turn_id)
+                    if voice_still_transcribing:
+                        history.append(
+                            {
+                                "role": "system",
+                                "content": _HTTP_VOICE_STILL_TRANSCRIBING_NOTE,
+                            }
+                        )
                     with recall_priority("live_recall"):
                         context = await run_in_thread(
                             WorkloadClass.REALTIME, self.context.assemble, text, session_id,

@@ -6711,11 +6711,7 @@ async function connect(
         Turn.report(msg.state, msg.reason);
       }
       if (msg.type === "turn_waiting") {
-        if (msg.reason === "voice_transcribing") {
-          setStatus(I18n.t("waitingForVoice"));
-        } else {
-          setStatus("");
-        }
+        handleTurnWaiting(msg);
       }
       if (msg.type === "session" && !renderSessionFrame(msg)) return;
       if (msg.type === "presence" && window.Companion) {
@@ -7024,6 +7020,55 @@ async function connect(
   }
 }
 
+const waitingVoiceTurns = new Map();
+
+function syncWaitingVoiceIndicator() {
+  const existing = document.querySelector(".msg-waiting-subline[data-turn-waiting='true']");
+  if (waitingVoiceTurns.size === 0) {
+    existing?.remove();
+    setStatus("");
+    return;
+  }
+  const label = I18n.t("waitingForVoice");
+  setStatus(label);
+  const chat = $("chat");
+  if (!chat) return;
+  const subline = existing || document.createElement("div");
+  subline.className = "msg-waiting-subline";
+  subline.dataset.turnWaiting = "true";
+  subline.setAttribute("role", "status");
+  subline.textContent = label;
+  const userBubbles = chat.querySelectorAll(".msg.user");
+  const anchor = userBubbles.length > 0 ? userBubbles[userBubbles.length - 1] : null;
+  if (anchor && anchor.parentNode === chat) {
+    anchor.insertAdjacentElement("afterend", subline);
+  } else if (!subline.isConnected) {
+    chat.appendChild(subline);
+  }
+}
+
+function handleTurnWaiting(msg) {
+  if (msg.session_id && openSessionId && msg.session_id !== openSessionId) {
+    return;
+  }
+  const turnKey = msg.turn_id != null ? String(msg.turn_id) : "current";
+  if (msg.reason === "voice_transcribing") {
+    waitingVoiceTurns.set(turnKey, {
+      sessionId: msg.session_id || openSessionId || null,
+      turnId: msg.turn_id ?? null,
+    });
+    Turn.report("transcribing", "voice_transcribing");
+    syncWaitingVoiceIndicator();
+    return;
+  }
+  if (msg.turn_id != null) {
+    waitingVoiceTurns.delete(turnKey);
+  } else {
+    waitingVoiceTurns.clear();
+  }
+  syncWaitingVoiceIndicator();
+}
+
 function sendText(value = $("text").value, waiting = null) {
   const text = typeof value === "string" ? value.trim() : "";
   if (!text || !isActiveChannel()) return;
@@ -7054,7 +7099,9 @@ function sendText(value = $("text").value, waiting = null) {
     clearTimeout(pendingTypedEchoes.shift().timer);
   }
   // The server echo later supplies the authoritative language without duplicating it.
-  $("text").value = "";
+  if (!waiting) {
+    $("text").value = "";
+  }
   return true;
 }
 

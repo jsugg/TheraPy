@@ -5156,7 +5156,7 @@ class MemoryStore:
     def admit_reconnect_answer(
         self, session_id: str, user_turn_id: int, token: str, *,
         hold_seconds: float, refund_window_seconds: float = 0.0, expected_generation: str | None = None,
-        oldest_first: bool = False,
+        oldest_first: bool = False, allow_earlier_pending_voice: bool = False,
     ) -> bool:
         """Reserve a reply attempt and retain the first verified-refund horizon."""
         with self._connect() as connection, _voice_write(connection):
@@ -5183,17 +5183,18 @@ class MemoryStore:
                             AND older.reconnect_failure_turn IS NULL
                             AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = older.id)
                       )
-                      AND NOT EXISTS (
+                      AND (? OR NOT EXISTS (
                           SELECT 1 FROM voice_intake AS intake
                           WHERE intake.session_id = question.session_id
                             AND intake.presentation_seq < question.presentation_seq
                             AND intake.state IN ('pending_transcription', 'transcribing')
-                      )
+                      ))
                   ))
                 """,
                 (
                     token, now + hold_seconds, now + refund_window_seconds,
-                    user_turn_id, session_id, VOICE_RECOVERY_ATTEMPTS, now, oldest_first,
+                    user_turn_id, session_id, VOICE_RECOVERY_ATTEMPTS, now,
+                    oldest_first, allow_earlier_pending_voice,
                 ),
             ).rowcount == 1
 
@@ -5355,7 +5356,9 @@ class MemoryStore:
                            COALESCE(earlier.covered_by_reply, earlier.reconnect_failure_turn, answer.id) AS reply_id
                     FROM earlier LEFT JOIN turns AS answer ON answer.answers_turn_id = earlier.id
                 )
-                SELECT turn.role, turn.text FROM turns AS turn
+                SELECT turn.id, turn.role, turn.text, turn.presentation_seq,
+                       turn.answers_turn_id, turn.covered_by_reply
+                FROM turns AS turn
                 WHERE turn.session_id = ? AND (
                     turn.id IN (SELECT id FROM resolved WHERE reconnect_history_settled = 1 OR reply_id IS NOT NULL)
                     OR turn.id IN (SELECT reply_id FROM resolved)
@@ -5364,8 +5367,42 @@ class MemoryStore:
                 ORDER BY turn.id
                 """,
                 (before_turn_id, session_id, session_id, before_turn_id),
-            )
-            return [dict(row) for row in rows]
+            ).fetchall()
+            raw = [dict(row) for row in rows]
+        # Order co-covered user turns within the same reply group by presentation_seq
+        # while keeping distinct reply epochs in causal insertion order.
+        reply_for_user: dict[int, int] = {}
+        users_by_reply: dict[int, list[int]] = {}
+        for item in raw:
+            tid = item.get("id")
+            if not isinstance(tid, int):
+                continue
+            if item.get("role") == "assistant":
+                answered = item.get("answers_turn_id")
+                if isinstance(answered, int):
+                    reply_for_user[answered] = tid
+            elif item.get("role") == "user":
+                covered = item.get("covered_by_reply")
+                if isinstance(covered, int):
+                    reply_for_user[tid] = covered
+        for uid, rid in reply_for_user.items():
+            users_by_reply.setdefault(rid, []).append(uid)
+
+        def _order_key(item: dict[str, object]) -> tuple[int, int, int, int]:
+            tid = cast(int, item["id"])
+            raw_pseq = item.get("presentation_seq")
+            pseq = raw_pseq if isinstance(raw_pseq, int) else tid
+            if item.get("role") == "assistant":
+                return (tid, 1, pseq, tid)
+            rid = reply_for_user.get(tid)
+            if rid is not None:
+                group = users_by_reply.get(rid, [tid])
+                anchor = min(group) if len(group) > 1 else tid
+                return (anchor, 0, pseq, tid)
+            return (tid, 0, pseq, tid)
+
+        raw.sort(key=_order_key)
+        return [{"role": item["role"], "text": item["text"]} for item in raw]
 
     def session_turns(self, session_id: str) -> list[RowDict]:
         """Return a session's turns in durable insertion order.

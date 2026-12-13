@@ -7567,11 +7567,7 @@ async function connect(
         Turn.report(msg.state, msg.reason);
       }
       if (msg.type === "turn_waiting") {
-        if (msg.reason === "voice_transcribing") {
-          setStatus(I18n.t("waitingForVoice"));
-        } else {
-          setStatus("");
-        }
+        handleTurnWaiting(msg);
       }
       if (msg.type === "session" && !renderSessionFrame(msg)) return;
       if (msg.type === "session" && Reconnect.recovering && !channelAwaitsItsName(dataChannel)) Reconnect.stop();
@@ -7900,34 +7896,95 @@ async function connect(
 
 const VOICE_UPLOAD_BARRIER_MS = 2000;
 const inFlightVoiceUploads = new Set();
+const waitingVoiceTurns = new Map();
+
+function syncWaitingVoiceIndicator() {
+  const existing = document.querySelector(".msg-waiting-subline[data-turn-waiting='true']");
+  if (waitingVoiceTurns.size === 0) {
+    existing?.remove();
+    setStatus("");
+    return;
+  }
+  const label = I18n.t("waitingForVoice");
+  setStatus(label);
+  const chat = $("chat");
+  if (!chat) return;
+  const subline = existing || document.createElement("div");
+  subline.className = "msg-waiting-subline";
+  subline.dataset.turnWaiting = "true";
+  subline.setAttribute("role", "status");
+  subline.textContent = label;
+  const userBubbles = chat.querySelectorAll(".msg.user");
+  const anchor = userBubbles.length > 0 ? userBubbles[userBubbles.length - 1] : null;
+  if (anchor && anchor.parentNode === chat) {
+    anchor.insertAdjacentElement("afterend", subline);
+  } else if (!subline.isConnected) {
+    chat.appendChild(subline);
+  }
+}
+
+function handleTurnWaiting(msg) {
+  if (msg.session_id && openSessionId && msg.session_id !== openSessionId) {
+    return;
+  }
+  const turnKey = msg.turn_id != null ? String(msg.turn_id) : "current";
+  if (msg.reason === "voice_transcribing") {
+    waitingVoiceTurns.set(turnKey, {
+      sessionId: msg.session_id || openSessionId || null,
+      turnId: msg.turn_id ?? null,
+    });
+    Turn.report("transcribing", "voice_transcribing");
+    syncWaitingVoiceIndicator();
+    return;
+  }
+  if (msg.turn_id != null) {
+    waitingVoiceTurns.delete(turnKey);
+  } else {
+    waitingVoiceTurns.clear();
+  }
+  syncWaitingVoiceIndicator();
+}
 
 function sendText(value = $("text").value, waiting = null) {
   const text = typeof value === "string" ? value.trim() : "";
   if (!text || !isActiveChannel()) return;
-  if (!waiting && inFlightVoiceUploads.size > 0) {
+  const pendingUploads = !waiting
+    ? [...inFlightVoiceUploads]
+        .filter(
+          (item) =>
+            !openSessionId ||
+            !item.sessionId ||
+            item.sessionId === openSessionId,
+        )
+        .map((item) => item.promise)
+    : [];
+  if (!waiting && pendingUploads.length > 0) {
     const queued = drawQueuedMessage(text);
-    const targetSessionId = openSessionId;
-    const targetToken = conversationOwnershipToken;
     $("text").value = "";
-    const pendingUploads = [...inFlightVoiceUploads];
+    const entry = {
+      text,
+      sessionId: openSessionId,
+      ownershipToken: conversationOwnershipToken,
+      rehomedFrom: openSessionId === null ? pendingReplacementSessionId : null,
+      bubble: queued,
+      waitingUploadBarrier: true,
+    };
+    queuedMessages.push(entry);
     Promise.race([
       Promise.allSettled(pendingUploads),
       new Promise((resolve) => setTimeout(resolve, VOICE_UPLOAD_BARRIER_MS)),
     ]).then(() => {
-      const sameConversation =
-        openSessionId === targetSessionId &&
-        conversationOwnershipToken === targetToken;
-      if (sameConversation && isActiveChannel()) {
-        sendText(text, queued);
-        return;
+      entry.waitingUploadBarrier = false;
+      if (
+        entry.sessionId === null &&
+        openSessionId !== null &&
+        entry.ownershipToken === conversationOwnershipToken
+      ) {
+        entry.sessionId = openSessionId;
       }
-      queuedMessages.push({
-        text,
-        sessionId: targetSessionId,
-        ownershipToken: targetToken,
-        rehomedFrom: targetSessionId === null ? pendingReplacementSessionId : null,
-        bubble: queued,
-      });
+      if (isActiveChannel()) {
+        flushQueuedMessages();
+      }
     });
     return true;
   }
@@ -7958,7 +8015,11 @@ function sendText(value = $("text").value, waiting = null) {
     clearTimeout(pendingTypedEchoes.shift().timer);
   }
   // The server echo later supplies the authoritative language without duplicating it.
-  $("text").value = "";
+  // Never clear the composer when sending an already-queued message; the user may be
+  // typing their next sentence while an upload barrier or reconnect resolves.
+  if (!waiting) {
+    $("text").value = "";
+  }
   return true;
 }
 
@@ -7992,12 +8053,27 @@ function queueMessage(value) {
 
 function flushQueuedMessages() {
   const waiting = [];
-  for (let index = queuedMessages.length - 1; index >= 0; index -= 1) {
+  let blockedSessionOrder = false;
+  for (let index = 0; index < queuedMessages.length; ) {
     const entry = queuedMessages[index];
-    if (queuedMessageBelongsToOpenSession(entry)) {
-      waiting.unshift(entry);
-      queuedMessages.splice(index, 1);
+    if (
+      entry.sessionId === null &&
+      openSessionId !== null &&
+      entry.ownershipToken === conversationOwnershipToken
+    ) {
+      entry.sessionId = openSessionId;
     }
+    if (queuedMessageBelongsToOpenSession(entry)) {
+      if (entry.waitingUploadBarrier || blockedSessionOrder) {
+        blockedSessionOrder = true;
+        index += 1;
+        continue;
+      }
+      waiting.push(entry);
+      queuedMessages.splice(index, 1);
+      continue;
+    }
+    index += 1;
   }
   for (const entry of waiting) {
     const bubble = entry.bubble?.isConnected && entry.bubble.hasAttribute("data-queued")
@@ -11109,8 +11185,11 @@ function uploadVoiceTurn({id, session, pcm, persona, accountId = null, signal, o
     method: "POST", body: pcm, signal,
     headers: {"Content-Type": "application/octet-stream", "X-Therapy-Account": accountId ?? "local"},
   });
-  const tracked = request.finally(() => inFlightVoiceUploads.delete(tracked));
-  inFlightVoiceUploads.add(tracked);
+  const uploadEntry = { sessionId: session || null, promise: null };
+  uploadEntry.promise = request
+    .catch(() => {})
+    .finally(() => inFlightVoiceUploads.delete(uploadEntry));
+  inFlightVoiceUploads.add(uploadEntry);
   return request;
 }
 

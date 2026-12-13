@@ -90,6 +90,68 @@ class DialogueContext(LLMContext):
         if omitted:
             self.set_messages([item for item in self.get_messages() if id(item) not in omitted])
 
+    def relocate_notes(self, from_rows: frozenset[int], to_row: int) -> None:
+        """Move anchored notes from `from_rows` to immediately before `to_row`."""
+        if not from_rows or to_row not in self._rows:
+            return
+        moving = [
+            (row, note)
+            for row, note in self._notes
+            if row in from_rows and row != to_row
+        ]
+        if not moving:
+            return
+        moving_ids = {id(note) for _, note in moving}
+        messages = [m for m in self.get_messages() if id(m) not in moving_ids]
+        anchor = self._rows[to_row]
+        try:
+            at = messages.index(anchor)
+        except ValueError:
+            return
+        for offset, (_, note) in enumerate(moving):
+            messages.insert(at + offset, note)
+        self.set_messages(messages)
+        # Preserve original row membership in self._notes so emotion anchor
+        # discard_notes(later_row) still finds the relocated note if invalidated.
+        self._notes = [
+            (row, note) for row, note in self._notes if id(note) not in moving_ids
+        ] + moving
+
+    def reorder_by_orders(self) -> None:
+        """Physically order tracked dialogue rows (with their preceding notes) by OrderKey."""
+        if len(self._rows) < 2 or not self._orders:
+            return
+        messages = self.get_messages()
+        owned = {id(msg): row for row, msg in self._rows.items()}
+        leading_prefix: list[LLMContextMessage] = []
+        blocks: list[tuple[int, list[LLMContextMessage]]] = []
+        pending_notes: list[LLMContextMessage] = []
+        seen_dialogue = False
+        for item in messages:
+            row_id = owned.get(id(item))
+            if row_id is not None:
+                seen_dialogue = True
+                blocks.append((row_id, [*pending_notes, item]))
+                pending_notes = []
+            elif _is_dialogue(item):
+                # Untracked dialogue row: keep relative position untouched.
+                return
+            elif not seen_dialogue:
+                leading_prefix.append(item)
+            else:
+                pending_notes.append(item)
+        if len(blocks) < 2:
+            return
+        order_keys = [self._order_for(row_id) for row_id, _ in blocks]
+        if all(order_keys[i] <= order_keys[i + 1] for i in range(len(order_keys) - 1)):
+            return
+        blocks.sort(key=lambda pair: self._order_for(pair[0]))
+        rebuilt: list[LLMContextMessage] = list(leading_prefix)
+        for _, chunk in blocks:
+            rebuilt.extend(chunk)
+        rebuilt.extend(pending_notes)
+        self.set_messages(rebuilt)
+
     def identify_tail(
         self,
         rows: Sequence[int | None],
@@ -107,6 +169,7 @@ class DialogueContext(LLMContext):
                 for row in rows:
                     if row is not None and row in orders and row in self._rows:
                         self._orders[row] = orders[row]
+                self.reorder_by_orders()
 
     def restrict(
         self, through: int, *, through_order: OrderKey | None = None
@@ -178,6 +241,7 @@ class DialogueContext(LLMContext):
     ) -> tuple[DialogueRow, ...]:
         """Install the eligible rows of this history, by its own membership."""
         merged: list[DialogueRow] = []
+        orders_updated = False
         for row in rows:
             row_order = row.order_key
             if through_order is not None:
@@ -187,11 +251,14 @@ class DialogueContext(LLMContext):
             elif through is not None and row.id > through:
                 continue
             if row.id in self._rows:
-                if row_order is not None:
+                if row_order is not None and self._orders.get(row.id) != row_order:
                     self._orders[row.id] = row_order
+                    orders_updated = True
                 continue
             if self.install_words(row.id, row.role, row.words, order_key=row_order):
                 merged.append(row)
+        if orders_updated:
+            self.reorder_by_orders()
         return tuple(merged)
 
     def install_words(

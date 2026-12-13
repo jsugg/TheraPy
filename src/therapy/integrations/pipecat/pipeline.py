@@ -5686,10 +5686,22 @@ class _ReplyLedger:
             if obligation is not None:
                 obligation.admitted_overlap = rows
 
+    def bind_answers_turn(self, generation: int, answers_turn_id: int) -> bool:
+        """Attach a primary typed `answers_turn_id` to an existing voice obligation."""
+        with self._lock:
+            obligation = self._open.get(generation)
+            if obligation is None:
+                return False
+            obligation.target = replace(
+                obligation.target, answers_turn_id=answers_turn_id
+            )
+            self._hold(generation, obligation)
+            return True
+
     def prune_unseen_claims(
         self, generation: int, seen_client_ids: Container[str]
     ) -> tuple[tuple[str, str], ...]:
-        """Release any taken-over voice claim whose row was not present in the request context."""
+        """Release any primary or taken-over voice claim absent from the request context."""
         with self._lock:
             obligation = self._open.get(generation)
             if obligation is None:
@@ -5701,7 +5713,7 @@ class _ReplyLedger:
                     kept_taken.append(item)
                 else:
                     dropped.append(item)
-            if obligation.target.answers_turn_id is not None and obligation.target.claims:
+            if obligation.target.claims:
                 kept_target: list[tuple[str, str]] = []
                 for item in obligation.target.claims:
                     if item[0] in seen_client_ids:
@@ -6154,12 +6166,31 @@ class _VoiceReplyTurn:
     client_turn_id: str | None
     text: str
     language: str | None
+    presentation_seq: int | None = None
+
+
+@dataclass
+class _HeldTypedEntry:
+    """One persisted typed turn waiting in the shared voice-transcription hold batch."""
+
+    turn_id: int
+    text: str
+    label: str
+    reply_lang: str
+    pseq: int
+    accepted_at: float
+    dispatch_done: threading.Event
+    row_stored: threading.Event
+    queued: bool = False
+    waiting_sent: bool = False
+    waiting_cleared: bool = False
 
 
 #: Bounded server-side hold for typed Q2 waiting on an earlier pending/transcribing V1.
 _TYPED_VOICE_HOLD_DEADLINE_S: float = 8.0
 _UNANSWERED_EPOCH: Final = 10**18
 _ANSWERED_TURN_ORDER: Final = "therapy.answered_turn_order"
+_TYPED_COVERED_TURNS: Final = "therapy.typed_covered_turns"
 _VOICE_STILL_TRANSCRIBING: Final = "therapy.voice_still_transcribing"
 _LATE_VOICE_TURN: Final = "therapy.late_voice_turn"
 _VOICE_STILL_TRANSCRIBING_NOTE: Final = (
@@ -7344,12 +7375,14 @@ class UserTurnAssembler(FrameProcessor):
         emotion: EmotionReadings | None = None,
         emotion_notes: Callable[[], bool] | None = None,
         captured_audio: Callable[[str, str], bytes | None] | None = None,
+        absorb_held_typed: Callable[[int], Awaitable[list[_HeldTypedEntry]]] | None = None,
     ) -> None:
         _initialize_frame_processor(self)
         self._turn_clock = clock or TurnClock()
         #: The claimed recording as captured, which is what is archived; None keeps
         #: the audio STT was fed (warm-up silence and pre-roll included).
         self._captured_audio = captured_audio
+        self._absorb_held_typed = absorb_held_typed
         #: Voice-tone readings, one context line per message; None while switched off.
         self._emotion = emotion
         #: Whether a reading may reach the reply as a note; it is claimed and
@@ -7467,6 +7500,40 @@ class UserTurnAssembler(FrameProcessor):
                 through = turn.id if through is None else max(through, turn.id)
             if generation is _NoRequest.WITHDRAWN or (speech and through is None):
                 return
+            absorbed_typed: list[_HeldTypedEntry] = []
+            if (
+                typed_row is None
+                and committed
+                and isinstance(generation, int)
+                and self._absorb_held_typed is not None
+            ):
+                absorbed_typed = await self._absorb_held_typed(generation)
+                if absorbed_typed:
+                    for item in absorbed_typed:
+                        item_order = (_UNANSWERED_EPOCH, 0, item.pseq, item.turn_id)
+                        if isinstance(shared, DialogueContext):
+                            shared.install_words(
+                                item.turn_id, "user", item.text, order_key=item_order
+                            )
+                        else:
+                            shared.add_message({"role": "user", "content": item.text})
+                        projected.install_words(
+                            item.turn_id, "user", item.text, order_key=item_order
+                        )
+                        through = (
+                            item.turn_id
+                            if through is None
+                            else max(through, item.turn_id)
+                        )
+                    primary_typed = absorbed_typed[-1]
+                    typed_row = primary_typed.turn_id
+                    frame.metadata[_ANSWERED_TURN] = primary_typed.turn_id
+                    frame.metadata[_ANSWERED_TURN_ORDER] = (
+                        _UNANSWERED_EPOCH,
+                        0,
+                        primary_typed.pseq,
+                        primary_typed.turn_id,
+                    )
             emotion_anchors: list[EmotionAnchor] = []
             raw_typed_order = frame.metadata.get(_ANSWERED_TURN_ORDER)
             through_order = (
@@ -7507,10 +7574,29 @@ class UserTurnAssembler(FrameProcessor):
                 request.history_through_row = through
                 request.history_through_order = through_order
                 request.emotion_anchors = tuple(emotion_anchors)
-                request.covered_turn_ids = tuple(turn.id for _, claim, turn in committed if claim is None)
-                if typed_row is None:
+                raw_typed_covered = frame.metadata.pop(_TYPED_COVERED_TURNS, ())
+                extra_typed_covered = tuple(
+                    r for r in cast(tuple[object, ...], raw_typed_covered) if isinstance(r, int)
+                )
+                absorbed_covered = tuple(item.turn_id for item in absorbed_typed[:-1])
+                request.covered_turn_ids = tuple(
+                    dict.fromkeys(
+                        (
+                            *(turn.id for _, claim, turn in committed if claim is None),
+                            *extra_typed_covered,
+                            *absorbed_covered,
+                        )
+                    )
+                )
+                if typed_row is None or absorbed_typed:
                     request.voice_turns = tuple(
-                        _VoiceReplyTurn(turn.id, client_turn_id, turn.text, turn.language)
+                        _VoiceReplyTurn(
+                            turn.id,
+                            client_turn_id,
+                            turn.text,
+                            turn.language,
+                            turn.presentation_seq,
+                        )
                         for client_turn_id, _, turn in committed
                         if turn.text is not None and client_turn_id not in self._answered_by_their_notes
                     )
@@ -8069,7 +8155,7 @@ class TurnRelay(FrameProcessor):
         row = request.voice_turns[0].row
         if len(request.voice_turns) > 1:
             later_rows = frozenset(turn.row for turn in request.voice_turns[1:])
-            context.discard_notes(later_rows)
+            context.relocate_notes(later_rows, row)
         language_note: LLMContextMessage = {"role": "system", "content": note}
         if note != language_pin_note(reply) or language_note not in context.get_messages():
             context.note_before(row, language_note)
@@ -8573,6 +8659,9 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         self._owned_interruption_ids: set[int] = set()
         self._generation = 0
         self._active = False
+        self._idle_event = asyncio.Event()
+        self._idle_event.set()
+        self._active_user_pseq: int | None = None
         self._response_started = False
         self._has_text = False
         self._suppress_provider_frames = False
@@ -8626,6 +8715,8 @@ class _ForegroundReplyFinalizer(FrameProcessor):
                 return None
             self._request = None
             self._active = False
+            self._active_user_pseq = None
+            self._idle_event.set()
             self._cancel_deadline()
             self._cancel_guarded_provider()
             self._covered_turn_ids = ()
@@ -8802,6 +8893,8 @@ class _ForegroundReplyFinalizer(FrameProcessor):
                     self._covered_turn_ids = covered_turn_ids
                     self.voice_reply_language = None
                     self._active = True
+                    self._idle_event.clear()
+                    self._active_user_pseq = None
                     self._response_started = False
                     self._has_text = False
                     self._started_at = boundary_started_at or time.monotonic()
@@ -8866,6 +8959,8 @@ class _ForegroundReplyFinalizer(FrameProcessor):
             self._guarded_task = None
             self._guarded_fallback = None
             self._active = False
+            self._active_user_pseq = None
+            self._idle_event.set()
             self._cancel_deadline()
             end = self._retired(LLMFullResponseEndFrame())
             end.metadata[_GUARDED_REPLY_KEY] = key
@@ -8987,13 +9082,39 @@ class _ForegroundReplyFinalizer(FrameProcessor):
         async with self._turn_lock:
             if self.dispatch_epoch == epoch:
                 self._active = False
+                self._active_user_pseq = None
+                self._idle_event.set()
                 self._let_go_of_the_request()
                 self._cancel_deadline()
+
+    def set_covered_turn_ids(self, epoch: int, covered_turn_ids: tuple[int, ...]) -> None:
+        """Store validated covered turn IDs after shared-reply membership filtering."""
+        if self._generation == epoch and self._active:
+            self._covered_turn_ids = covered_turn_ids
+
+    def set_active_user_pseq(self, epoch: int, user_pseq: int | None) -> None:
+        """Record the active reply's earliest user presentation_seq for late-voice ordering."""
+        if self._generation == epoch and self._active:
+            self._active_user_pseq = user_pseq
+
+    def streaming_state(self) -> tuple[bool, int | None, int | None]:
+        """Return `(is_streaming, active_user_pseq, active_request_generation)`."""
+        return (
+            self._active and self._response_started and self._has_text,
+            self._active_user_pseq,
+            self._request,
+        )
+
+    async def wait_until_idle(self) -> None:
+        """Wait until the current foreground reply has finished streaming."""
+        await self._idle_event.wait()
 
     async def close(self) -> None:
         """Cancel and join the standalone deadline task during teardown."""
         async with self._turn_lock:
             self._active = False
+            self._active_user_pseq = None
+            self._idle_event.set()
             self._let_go_of_the_request()
             task = self._deadline_task
             self._cancel_deadline()
@@ -9030,6 +9151,8 @@ class _ForegroundReplyFinalizer(FrameProcessor):
     async def _abort(self) -> None:
         async with self._turn_lock:
             self._active = False
+            self._active_user_pseq = None
+            self._idle_event.set()
             self._let_go_of_the_request()
             self._cancel_deadline()
             self._cancel_guarded_provider()
@@ -9051,6 +9174,8 @@ class _ForegroundReplyFinalizer(FrameProcessor):
                 if generation != self._generation or self._deadline_task is not asyncio.current_task():
                     return
                 self._active = False
+                self._active_user_pseq = None
+                self._idle_event.set()
                 fallback_reply = self._guarded_fallback
                 self._cancel_guarded_provider()
                 if (
@@ -9166,11 +9291,13 @@ class _ForegroundReplyFinalizer(FrameProcessor):
                     self._has_text = self._has_text or bool(frame.text.strip())
                 else:
                     self._active = False
+                    self._active_user_pseq = None
                     self._cancel_deadline()
                     self._retired(frame)
                     # Retired, it is the relay's to record or report lost: past here an
                     # interruption cancelling this task must not keep it from the relay.
                     await asyncio.shield(self.push_frame(frame, direction))
+                    self._idle_event.set()
                     return
             await self.push_frame(frame, direction)
 
@@ -9261,12 +9388,14 @@ class _ForegroundReplyDeadline(FrameProcessor):
         barged_in: Callable[[Iterable[object]], tuple[_BargedInReply, ...]] = lambda _turns: (),
         prior_barged_in: Callable[[], tuple[_BargedInReply, ...]] = lambda: (),
         prepare_voice_reply: Callable[[_ReplyRequestFrame], tuple[Frame, ...]] | None = None,
+        is_generation_open: Callable[[int], bool] = lambda _generation: False,
     ) -> None:
         _initialize_frame_processor(self)
         self._typed_request_arrived = typed_request_arrived
         #: The replies the owner talked over with these turns, taken for their request.
         self._barged_in = barged_in
         self._prior_barged_in = prior_barged_in
+        self._is_generation_open = is_generation_open
         self._floor = floor
         self._floor_holds = floor_holds
         self._floor_held = floor_held
@@ -9343,6 +9472,40 @@ class _ForegroundReplyDeadline(FrameProcessor):
                 and await self._finalizer.yield_to_a_newer_request(generation)
             ):
                 return
+            incoming_pseq: int | None = None
+            if isinstance(frame, _ReplyRequestFrame):
+                voice_pseqs = [
+                    vt.presentation_seq
+                    for vt in frame.voice_turns
+                    if vt.presentation_seq is not None
+                ]
+                if voice_pseqs:
+                    incoming_pseq = min(voice_pseqs)
+                else:
+                    raw_order = frame.metadata.get(_ANSWERED_TURN_ORDER)
+                    if isinstance(raw_order, tuple):
+                        order_items = cast(tuple[object, ...], raw_order)
+                        if len(order_items) >= 3 and isinstance(order_items[2], int):
+                            incoming_pseq = order_items[2]
+                if frame.voice_turns and incoming_pseq is not None:
+                    while True:
+                        streaming, active_pseq, active_gen = (
+                            self._finalizer.streaming_state()
+                        )
+                        if not (
+                            streaming
+                            and active_pseq is not None
+                            and incoming_pseq < active_pseq
+                        ):
+                            break
+                        await self._finalizer.wait_until_idle()
+                        if active_gen is not None:
+                            settle_deadline = time.monotonic() + 2.0
+                            while (
+                                self._is_generation_open(active_gen)
+                                and time.monotonic() < settle_deadline
+                            ):
+                                await asyncio.sleep(0.01)
             if not await self._finalizer.begin(
                 generation, may_replace=not isinstance(frame, _ReconnectCourtesyRequestFrame),
                 covered_turn_ids=frame.covered_turn_ids if isinstance(frame, _ReplyRequestFrame) else (),
@@ -9357,6 +9520,9 @@ class _ForegroundReplyDeadline(FrameProcessor):
             epoch = self._finalizer.dispatch_epoch
             if epoch is None:
                 return
+            set_pseq = getattr(self._finalizer, "set_active_user_pseq", None)
+            if callable(set_pseq):
+                set_pseq(epoch, incoming_pseq)
             if generation is not None and isinstance(frame, _ReplyRequestFrame):
                 self._carry_what_it_took_over(generation, frame, self._finalizer.replaced_generation)
             await self._reconcile(frame)
@@ -9383,6 +9549,9 @@ class _ForegroundReplyDeadline(FrameProcessor):
                     return
                 if epoch != self._finalizer.dispatch_epoch:
                     return
+                set_covered = getattr(self._finalizer, "set_covered_turn_ids", None)
+                if callable(set_covered):
+                    set_covered(epoch, frame.covered_turn_ids)
             # W0-3: replacing a reconnect courtesy releases U1's courtesy claim without
             # deleting U1 from V2's LLM conversation history (the user sees U1 above V2).
             if isinstance(frame, _ReplyRequestFrame) and self._prepare_voice_reply is not None:
@@ -14650,6 +14819,15 @@ async def run_bot(
                 store.reopen_session(session_id)
                 store.retire_exhausted_reconnect_answer(session_id)
                 resumed_turns = store.session_turns_with_causal_fields(session_id)
+                resumed_orders = _causal_turn_orders(resumed_turns)
+                resumed_turns.sort(
+                    key=lambda item: resumed_orders.get(
+                        cast(int, item["id"]),
+                        (_UNANSWERED_EPOCH, 0, cast(int, item["id"]), cast(int, item["id"])),
+                    )
+                    if isinstance(item.get("id"), int)
+                    else (_UNANSWERED_EPOCH, 0, 0, 0)
+                )
                 resumed_transcript = store.session_transcript(session_id)
             emit_event(
                 "voice.session_resumed",
@@ -15536,7 +15714,7 @@ async def run_bot(
         if obligation is None:
             return False
         target = obligation.target
-        # Hard settlement invariant (W0-4): a reply may ONLY cover or take over user
+        # Hard settlement invariant (W0-4): a reply may ONLY cover or settle user
         # turns that are actually present in its winning request context.
         if isinstance(frame.context, DialogueContext):
             frame.covered_turn_ids = tuple(
@@ -15545,7 +15723,7 @@ async def run_bot(
                 if frame.context.holds(row) and row not in frame.history_excluding_rows
             )
             all_claims = (*target.claims, *obligation.taken_over)
-            if obligation.taken_over or (target.answers_turn_id is not None and target.claims):
+            if frame.recognized_input is None and all_claims:
                 voice_row_by_cid = {
                     t.client_turn_id: t.row
                     for t in frame.voice_turns
@@ -15577,6 +15755,13 @@ async def run_bot(
                         return False
                     obligation = refreshed
                     target = obligation.target
+                if (
+                    target.answers_turn_id is None
+                    and not target.claims
+                    and not frame.covered_turn_ids
+                    and not obligation.replaced_user_rows
+                ):
+                    return False
         overlap = tuple(
             row for row in obligation.replaced_user_rows
             if isinstance(frame.context, DialogueContext) and frame.context.holds(row)
@@ -18099,6 +18284,7 @@ async def run_bot(
         # A tone estimate is an inference about hidden feelings, which
         # short_clear promises not to make.
         emotion_notes=lambda: active_style != "short_clear",
+        absorb_held_typed=lambda generation: _absorb_held_typed_for_voice(generation),
     )
     display_receipts_negotiated = False
     answer_display = _OrderedAnswerDisplay(store, lambda: display_receipts_negotiated, webrtc_connection.pc_id)
@@ -18267,6 +18453,7 @@ async def run_bot(
                 notes_allowed=lambda: active_style != "short_clear",
                 typed_request_arrived=_a_typed_request_arrived,
                 barged_in=barge_ins.take,
+                is_generation_open=lambda g: reply_ledger.obligation(g) is not None,
             ),
             llm,
             foreground_reply_finalizer,
@@ -19624,16 +19811,92 @@ async def run_bot(
 
     intake_scheduler_wakeup = asyncio.Event()
     voice_intake_settled_wakeup = asyncio.Event()
-    active_typed_hold_deadline: float | None = None
-    held_typed_tasks: set[asyncio.Task[None]] = set()
+    held_typed_entries: list[_HeldTypedEntry] = []
+    held_typed_deadline: float | None = None
+    held_typed_task: asyncio.Task[None] | None = None
+
+    async def _clear_waiting_notice(entry: _HeldTypedEntry) -> None:
+        if not entry.waiting_sent or entry.waiting_cleared:
+            return
+        entry.waiting_cleared = True
+        with suppress(Exception):
+            await answer_display.queue_frame(
+                OutputTransportMessageUrgentFrame(
+                    message={
+                        "type": "turn_waiting",
+                        "session_id": session_id,
+                        "turn_id": entry.turn_id,
+                        "reason": None,
+                    }
+                )
+            )
+
+    def _release_unqueued_held_entries() -> None:
+        nonlocal held_typed_deadline
+        unqueued = [e for e in held_typed_entries if not e.queued]
+        held_typed_entries.clear()
+        held_typed_deadline = None
+        any_stored = False
+        for entry in unqueued:
+            if entry.waiting_sent and not entry.waiting_cleared:
+                entry.waiting_cleared = True
+                with suppress(Exception):
+                    pipeline_loop.create_task(
+                        answer_display.queue_frame(
+                            OutputTransportMessageUrgentFrame(
+                                message={
+                                    "type": "turn_waiting",
+                                    "session_id": session_id,
+                                    "turn_id": entry.turn_id,
+                                    "reason": None,
+                                }
+                            )
+                        )
+                    )
+            if typed_turns_coming:
+                typed_turns_coming.pop()
+                _watch_the_floor()
+            entry.dispatch_done.set()
+            if entry.row_stored.is_set():
+                any_stored = True
+        if any_stored:
+            _wake_reconnect_continuation()
+
+    async def _absorb_held_typed_for_voice(generation: int) -> list[_HeldTypedEntry]:
+        nonlocal held_typed_deadline
+        if not held_typed_entries:
+            return []
+        max_pseq = held_typed_entries[-1].pseq
+        still_pending = await run_in_thread(
+            WorkloadClass.REALTIME,
+            store.has_earlier_pending_voice_intakes,
+            session_id,
+            max_pseq,
+        )
+        if still_pending or not held_typed_entries:
+            return []
+        batch = list(held_typed_entries)
+        held_typed_entries.clear()
+        held_typed_deadline = None
+        reply_ledger.bind_answers_turn(generation, batch[-1].turn_id)
+        for entry in batch:
+            entry.queued = True
+            await _clear_waiting_notice(entry)
+            if typed_turns_coming:
+                typed_turns_coming.pop()
+            entry.dispatch_done.set()
+        voice_intake_settled_wakeup.set()
+        return batch
 
     async def _cancel_held_typed_tasks() -> None:
-        tasks = list(held_typed_tasks)
-        for task in tasks:
+        nonlocal held_typed_task
+        task = held_typed_task
+        held_typed_task = None
+        if task is not None and not task.done():
             task.cancel()
-        for task in tasks:
             with suppress(asyncio.CancelledError, Exception):
                 await task
+        _release_unqueued_held_entries()
 
     start.resources.push_async_callback(_cancel_held_typed_tasks)
 
@@ -20588,7 +20851,7 @@ async def run_bot(
         language = dominant_language(text, current=stt.current_language)
         label = label_language(text, fallback=language)
         reply = reply_language.note_phrase(text)
-        nonlocal active_typed_hold_deadline
+        nonlocal held_typed_deadline, held_typed_task
         # Echo the typed turn immediately so the user sees it right away even if we
         # briefly hold dispatch for an earlier voice recording still transcribing.
         echo_frame = OutputTransportMessageUrgentFrame(
@@ -20619,18 +20882,19 @@ async def run_bot(
         typed_dispatch_done = threading.Event()
         typed_row_stored = threading.Event()
         typed_request_queued = False
-        typed_hold_spawned = False
+        typed_hold_owned = False
         typed_turns_coming.append(time.monotonic() + _RECOGNITION_HOLD_S)
 
-        async def _queue_typed_request(
-            typed_turn_id: int,
-            typed_pseq: int | None,
+        async def _queue_typed_batch(
+            batch: Sequence[_HeldTypedEntry],
+            base_frames: list[Frame],
             *,
             voice_still_transcribing: bool,
         ) -> None:
-            nonlocal typed_request_queued
-            turn_memory = await refresh_memory(text, require_stored_session=True)
-            frames.append(
+            primary = batch[-1]
+            turn_memory = await refresh_memory(primary.text, require_stored_session=True)
+            batch_frames: list[Frame] = list(base_frames)
+            batch_frames.append(
                 LLMMessagesTransformFrame(
                     transform=lambda messages: _replace_pipecat_context(
                         messages, turn_memory
@@ -20640,49 +20904,99 @@ async def run_bot(
             )
             speak = modality.note_turn(TEXT)
             if speak:
-                frames.append(
+                batch_frames.append(
                     LLMMessagesAppendFrame(
                         messages=[
-                            {"role": "system", "content": plain_text_reply_note(reply)}
+                            {
+                                "role": "system",
+                                "content": plain_text_reply_note(primary.reply_lang),
+                            }
                         ]
                     )
                 )
-            frames.append(LLMConfigureOutputFrame(skip_tts=not speak))
-            typed_order = (
-                (_UNANSWERED_EPOCH, 0, typed_pseq, typed_turn_id)
-                if typed_pseq is not None
-                else None
-            )
-            frames.append(
-                _StoredTypedMessage(
-                    messages=[{"role": "user", "content": text}],
-                    run_llm=False,
-                    row_id=typed_turn_id,
-                    order_key=typed_order,
+            batch_frames.append(LLMConfigureOutputFrame(skip_tts=not speak))
+            for item in batch:
+                item_order = (_UNANSWERED_EPOCH, 0, item.pseq, item.turn_id)
+                batch_frames.append(
+                    _StoredTypedMessage(
+                        messages=[{"role": "user", "content": item.text}],
+                        run_llm=False,
+                        row_id=item.turn_id,
+                        order_key=item_order,
+                    )
                 )
-            )
-            # Its own request, naming the stored turn it answers. Ordinary up to the
-            # assembler, as the frames that put the words in its context are, and
-            # registered there, where nothing can flush it: one a barge-in flushes on its
-            # way leaves nothing owed behind it (Sol #6).
+            primary_order = (_UNANSWERED_EPOCH, 0, primary.pseq, primary.turn_id)
             typed_request = LLMContextFrame(context=context)
-            typed_request.metadata[_ANSWERED_TURN] = typed_turn_id
-            if typed_order is not None:
-                typed_request.metadata[_ANSWERED_TURN_ORDER] = typed_order
+            typed_request.metadata[_ANSWERED_TURN] = primary.turn_id
+            typed_request.metadata[_ANSWERED_TURN_ORDER] = primary_order
+            if len(batch) > 1:
+                typed_request.metadata[_TYPED_COVERED_TURNS] = tuple(
+                    item.turn_id for item in batch[:-1]
+                )
             if voice_still_transcribing:
                 typed_request.metadata[_VOICE_STILL_TRANSCRIBING] = True
             typed_request.metadata[_TYPED_REQUEST] = True
             typed_request.metadata[_REPLY_CAPTURE_MODE] = "text"
-            frames.append(typed_request)
-            # Queued at the pipeline source normally; if an earlier voice decode
-            # is still blocking STT past the hold cap, inject immediately after
-            # STT at turn_relay so Q2 is not head-of-line blocked behind Whisper.
+            batch_frames.append(typed_request)
             if voice_still_transcribing:
-                for frame in frames:
+                for frame in batch_frames:
                     await turn_relay.queue_frame(frame)
             else:
-                await worker.queue_frames(frames)
-            typed_request_queued = True
+                await worker.queue_frames(batch_frames)
+
+        async def _run_held_typed_batch() -> None:
+            nonlocal held_typed_deadline, held_typed_task
+            voice_still_transcribing = False
+            try:
+                while held_typed_entries:
+                    voice_intake_settled_wakeup.clear()
+                    max_pseq = held_typed_entries[-1].pseq
+                    still_waiting = await run_in_thread(
+                        WorkloadClass.REALTIME,
+                        store.has_earlier_pending_voice_intakes,
+                        session_id,
+                        max_pseq,
+                    )
+                    if not held_typed_entries:
+                        return
+                    if not still_waiting:
+                        # Serialize with any in-flight voice boundary in UserTurnAssembler
+                        # so V1 absorbs the held batch cleanly into one combined reply.
+                        async with user_turn_assembler._boundaries:  # pyright: ignore[reportPrivateUsage]
+                            if not held_typed_entries:
+                                return
+                        voice_still_transcribing = False
+                        break
+                    deadline = held_typed_deadline
+                    remaining = 0.0 if deadline is None else deadline - time.monotonic()
+                    if remaining <= 0:
+                        voice_still_transcribing = True
+                        break
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            voice_intake_settled_wakeup.wait(),
+                            timeout=min(0.05, remaining),
+                        )
+                if not held_typed_entries:
+                    return
+                batch = list(held_typed_entries)
+                held_typed_entries.clear()
+                held_typed_deadline = None
+                primary = batch[-1]
+                lang_note = reply_language_reminder(primary.reply_lang)
+                await _queue_typed_batch(
+                    batch,
+                    [LLMMessagesAppendFrame(messages=[{"role": "system", "content": lang_note}])],
+                    voice_still_transcribing=voice_still_transcribing,
+                )
+                for entry in batch:
+                    entry.queued = True
+                    await _clear_waiting_notice(entry)
+                    entry.dispatch_done.set()
+            finally:
+                if held_typed_task is asyncio.current_task():
+                    held_typed_task = None
+                _release_unqueued_held_entries()
 
         try:
             typed_turn_id = await run_in_thread(
@@ -20693,26 +21007,39 @@ async def run_bot(
                 typed_dispatch_done,
                 typed_row_stored,
             )
+            accepted_at = time.monotonic()
             await answer_display.queue_frame(echo_frame)
-            await run_in_thread(
-                WorkloadClass.REALTIME,
-                user_model.add_observation,
-                text,
-                session_id=session_id,
-                language=label,
-            )
             typed_pseq = await run_in_thread(
                 WorkloadClass.REALTIME,
                 store.turn_presentation_seq,
                 session_id,
                 typed_turn_id,
             )
-            if typed_pseq is not None and await run_in_thread(
-                WorkloadClass.REALTIME,
-                store.has_earlier_pending_voice_intakes,
-                session_id,
-                typed_pseq,
+            if typed_pseq is not None and (
+                held_typed_entries
+                or await run_in_thread(
+                    WorkloadClass.REALTIME,
+                    store.has_earlier_pending_voice_intakes,
+                    session_id,
+                    typed_pseq,
+                )
             ):
+                entry = _HeldTypedEntry(
+                    turn_id=typed_turn_id,
+                    text=text,
+                    label=label,
+                    reply_lang=reply,
+                    pseq=typed_pseq,
+                    accepted_at=accepted_at,
+                    dispatch_done=typed_dispatch_done,
+                    row_stored=typed_row_stored,
+                )
+                held_typed_entries.append(entry)
+                if held_typed_deadline is None:
+                    held_typed_deadline = accepted_at + _TYPED_VOICE_HOLD_DEADLINE_S
+                typed_turns_coming[-1] = max(
+                    typed_turns_coming[-1], held_typed_deadline + _RECOGNITION_HOLD_S
+                )
                 await answer_display.queue_frame(
                     OutputTransportMessageUrgentFrame(
                         message={
@@ -20723,77 +21050,47 @@ async def run_bot(
                         }
                     )
                 )
-                now_mono = time.monotonic()
-                if active_typed_hold_deadline is None or active_typed_hold_deadline <= now_mono:
-                    active_typed_hold_deadline = now_mono + _TYPED_VOICE_HOLD_DEADLINE_S
-                hold_deadline = active_typed_hold_deadline
-                typed_turns_coming[-1] = max(
-                    typed_turns_coming[-1], hold_deadline + _RECOGNITION_HOLD_S
+                entry.waiting_sent = True
+                if held_typed_task is None or held_typed_task.done():
+                    task = asyncio.create_task(
+                        _run_held_typed_batch(),
+                        name=f"therapy-typed-voice-hold-{typed_turn_id}",
+                    )
+                    held_typed_task = task
+                    task.add_done_callback(lambda _t: _release_unqueued_held_entries())
+                typed_hold_owned = True
+                # Persist observation off the hold budget so slow inbox writes never stretch the 8s cap.
+                await run_in_thread(
+                    WorkloadClass.REALTIME,
+                    user_model.add_observation,
+                    text,
+                    session_id=session_id,
+                    language=label,
                 )
-
-                async def _finish_held_typed_turn() -> None:
-                    nonlocal active_typed_hold_deadline
-                    voice_still_transcribing = False
-                    try:
-                        while True:
-                            voice_intake_settled_wakeup.clear()
-                            still_waiting = await run_in_thread(
-                                WorkloadClass.REALTIME,
-                                store.has_earlier_pending_voice_intakes,
-                                session_id,
-                                typed_pseq,
-                            )
-                            if not still_waiting:
-                                voice_still_transcribing = False
-                                break
-                            remaining = hold_deadline - time.monotonic()
-                            if remaining <= 0:
-                                voice_still_transcribing = True
-                                break
-                            with suppress(TimeoutError):
-                                await asyncio.wait_for(
-                                    voice_intake_settled_wakeup.wait(),
-                                    timeout=min(0.1, remaining),
-                                )
-                        await _queue_typed_request(
-                            typed_turn_id,
-                            typed_pseq,
-                            voice_still_transcribing=voice_still_transcribing,
-                        )
-                    finally:
-                        if not voice_still_transcribing or time.monotonic() >= hold_deadline:
-                            active_typed_hold_deadline = None
-                        with suppress(Exception):
-                            await answer_display.queue_frame(
-                                OutputTransportMessageUrgentFrame(
-                                    message={
-                                        "type": "turn_waiting",
-                                        "session_id": session_id,
-                                        "turn_id": typed_turn_id,
-                                        "reason": None,
-                                    }
-                                )
-                            )
-                        if not typed_request_queued and typed_turns_coming:
-                            typed_turns_coming.pop()
-                            _watch_the_floor()
-                        typed_dispatch_done.set()
-                        if not typed_request_queued and typed_row_stored.is_set():
-                            _wake_reconnect_continuation()
-
-                hold_task = asyncio.create_task(
-                    _finish_held_typed_turn(),
-                    name=f"therapy-typed-voice-hold-{typed_turn_id}",
-                )
-                held_typed_tasks.add(hold_task)
-                hold_task.add_done_callback(held_typed_tasks.discard)
-                typed_hold_spawned = True
             else:
-                await _queue_typed_request(
-                    typed_turn_id, typed_pseq, voice_still_transcribing=False
+                await run_in_thread(
+                    WorkloadClass.REALTIME,
+                    user_model.add_observation,
+                    text,
+                    session_id=session_id,
+                    language=label,
                 )
+                single_entry = _HeldTypedEntry(
+                    turn_id=typed_turn_id,
+                    text=text,
+                    label=label,
+                    reply_lang=reply,
+                    pseq=typed_pseq if typed_pseq is not None else typed_turn_id,
+                    accepted_at=accepted_at,
+                    dispatch_done=typed_dispatch_done,
+                    row_stored=typed_row_stored,
+                )
+                await _queue_typed_batch(
+                    [single_entry], frames, voice_still_transcribing=False
+                )
+                typed_request_queued = True
         finally:
-            if not typed_hold_spawned:
+            if not typed_hold_owned:
                 if not typed_request_queued and typed_turns_coming:
                     typed_turns_coming.pop()
                     _watch_the_floor()
@@ -21019,6 +21316,7 @@ async def run_bot(
         # Before anything else, and before finalization in particular: finalizing
         # summarizes and closes the session, and doing that around a model still
         # writing into it would race the answer this exists to save.
+        await _cancel_held_typed_tasks()
         await _deliver_owner_left()
         schedule_finalize()
         # Do not cancel the worker while an owner-left detach wait is still in

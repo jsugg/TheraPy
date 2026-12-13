@@ -467,6 +467,7 @@ def rehydrated_turns[T: Mapping[str, object]](
     if limit <= 0 or not turns:
         return []
     start = max(0, len(turns) - limit)
+    extra_indices: set[int] = set()
     if start > 0:
         kept_reply_ids: set[int] = set()
         kept_answered_user_ids: set[int] = set()
@@ -480,19 +481,31 @@ def rehydrated_turns[T: Mapping[str, object]](
             answered = item.get("answers_turn_id")
             if isinstance(answered, int):
                 kept_answered_user_ids.add(answered)
-        while start > 0:
-            prev = turns[start - 1]
-            prev_id = prev.get("id")
-            prev_covered = prev.get("covered_by_reply")
-            belongs = (
-                isinstance(prev_covered, int) and prev_covered in kept_reply_ids
-            ) or (isinstance(prev_id, int) and prev_id in kept_answered_user_ids)
-            if not belongs:
-                break
-            start -= 1
-            if isinstance(prev_covered, int):
-                kept_reply_ids.add(prev_covered)
-    return [turn for turn in turns[start:] if turn.get("text")]
+        changed = True
+        while changed:
+            changed = False
+            for idx in range(start):
+                if idx in extra_indices:
+                    continue
+                prev = turns[idx]
+                prev_id = prev.get("id")
+                prev_covered = prev.get("covered_by_reply")
+                belongs = (
+                    isinstance(prev_covered, int) and prev_covered in kept_reply_ids
+                ) or (isinstance(prev_id, int) and prev_id in kept_answered_user_ids)
+                if belongs:
+                    extra_indices.add(idx)
+                    changed = True
+                    if isinstance(prev_covered, int):
+                        kept_reply_ids.add(prev_covered)
+                    prev_answered = prev.get("answers_turn_id")
+                    if isinstance(prev_answered, int):
+                        kept_answered_user_ids.add(prev_answered)
+    selected = [
+        *[turns[idx] for idx in sorted(extra_indices)],
+        *turns[start:],
+    ]
+    return [turn for turn in selected if turn.get("text")]
 
 
 def rehydrate_messages(
