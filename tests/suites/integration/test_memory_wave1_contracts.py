@@ -2858,3 +2858,377 @@ def test_r12_release_gate_regressions(
     ]
     for claim, query, expected in r12_topics:
         assert meaningful_topic_overlap(query, claim) is expected, (claim, query)
+
+
+def test_r13_handoff_sources_language_and_voice_loop_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Permanent regression checks for all Wave 1 R13 P1 and P2 findings."""
+    import base64
+    import io
+    import zlib
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import UTC, datetime, timedelta
+    from threading import Event
+
+    import pymupdf
+    from PIL import Image, ImageDraw
+
+    from tests.suites.integration.test_research import SemanticEmbedder
+    from therapy import database as db_mod
+    from therapy.data import DataSovereignty
+    from therapy.dialogue.text_turn import TextTurnService
+    from therapy.knowledge.context import ContextAssembler
+    from therapy.knowledge.insight import DeliveredInsight, reflection_surfaced_in_reply
+    from therapy.knowledge.research import ResearchKB
+    from therapy.knowledge.user_model import meaningful_topic_overlap
+    from therapy.memory.store import (
+        AnswerMembershipConflict,
+        StaleTranscriptGenerationError,
+    )
+
+    # 1. R13 P1 #1: Handoff guard catches writes after confirm_responder_handoff AND
+    #    releases BEGIN IMMEDIATE before awaiting provider network I/O.
+    def _run_handoff_case(action: str) -> None:
+        root = tmp_path / f"handoff-{action}"
+        root.mkdir()
+        data = DataSovereignty(root)
+        sid = data.store.create_session()
+        marker = "Make a green garden bench"
+        node_id = data.model.add_user_statement("thread", marker)
+        assert node_id is not None
+        snap = data.export_snapshot() if action == "restore" else None
+        seen_notes: list[bool] = []
+
+        class _CaptureResponder:
+            async def respond(
+                self, text: str, context: TurnContext, **_kwargs: object
+            ) -> str:
+                del text
+                seen_notes.append(marker in (context["note"] or ""))
+                return "Okay."
+
+        assembler = ContextAssembler(
+            data.model, data.store, embedder=SemanticEmbedder()
+        )
+        svc = TextTurnService(
+            store=data.store,
+            model=data.model,
+            context=assembler,
+            responder=_CaptureResponder(),
+        )
+        orig_confirm = data.store.confirm_responder_handoff
+
+        def _mutate_after_confirm(s: str, g: str) -> tuple[str, int, int]:
+            res = orig_confirm(s, g)
+            if action == "edit":
+                assert data.model.edit_node(
+                    node_id, statement="Start a watercolor sketchbook"
+                )
+            elif action == "revalidate":
+                assert data.model.revalidate_stale(
+                    datetime.now(UTC) + timedelta(days=90)
+                )
+            elif action == "delete-node":
+                assert data.model.delete_node(node_id)
+            elif action == "delete-session":
+                assert data.store.delete_session(sid, mode="remove_derived")
+            elif action == "restore":
+                assert snap is not None
+                data.restore_snapshot(snap)
+            return res
+
+        with monkeypatch.context() as mp:
+            mp.setattr(data.store, "confirm_responder_handoff", _mutate_after_confirm)
+            if action == "delete-session":
+                with pytest.raises(AnswerMembershipConflict):
+                    asyncio.run(
+                        svc.turn("Let's plan the garden bench.", "en", session_id=sid)
+                    )
+                assert seen_notes == []
+            elif action == "restore":
+                with pytest.raises(StaleTranscriptGenerationError):
+                    asyncio.run(
+                        svc.turn("Let's plan the garden bench.", "en", session_id=sid)
+                    )
+                assert seen_notes == []
+            else:
+                asyncio.run(
+                    svc.turn("Let's plan the garden bench.", "en", session_id=sid)
+                )
+                assert seen_notes == [False], (action, seen_notes)
+
+    for handoff_action in ("edit", "revalidate", "delete-node", "delete-session", "restore"):
+        _run_handoff_case(handoff_action)
+
+    # Verify BEGIN IMMEDIATE is released BEFORE awaiting provider network I/O.
+    io_root = tmp_path / "handoff-nonblocking"
+    io_root.mkdir()
+    io_data = DataSovereignty(io_root)
+    io_sid = io_data.store.create_session()
+    io_node = io_data.model.add_user_statement("thread", "Build a bird house")
+    assert io_node is not None
+    payload_accepted = Event()
+    writer_committed = Event()
+
+    class _SlowProviderResponder:
+        async def respond(
+            self, text: str, context: TurnContext, **_kwargs: object
+        ) -> str:
+            del text, context
+            payload_accepted.set()
+            # Provider I/O wait: concurrent owner write must commit without blocking on us.
+            assert await asyncio.to_thread(writer_committed.wait, 5.0)
+            return "Done."
+
+    io_svc = TextTurnService(
+        store=io_data.store,
+        model=io_data.model,
+        context=ContextAssembler(
+            io_data.model, io_data.store, embedder=SemanticEmbedder()
+        ),
+        responder=_SlowProviderResponder(),
+    )
+
+    def _concurrent_writer() -> None:
+        assert payload_accepted.wait(5.0)
+        assert io_data.model.edit_node(io_node, statement="Paint a wooden shed")
+        writer_committed.set()
+
+    with ThreadPoolExecutor(1) as pool:
+        fut = pool.submit(_concurrent_writer)
+        res = asyncio.run(io_svc.turn("Bird house ideas?", "en", session_id=io_sid))
+        fut.result(timeout=5.0)
+    assert res.reply == "Done."
+    updated = io_data.model.get_node(io_node)
+    assert updated is not None
+    assert updated["statement"] == "Paint a wooden shed"
+
+    # 2. R13 P1 #2, #5, #6 & P2 #10: Generated PDF page heading, inline-image mixed PDF,
+    #    standalone/consecutive HTML headings, and reindex with active never_store anchor.
+    src_root = tmp_path / "sources"
+    src_root.mkdir()
+    src_data = DataSovereignty(src_root)
+    kb = ResearchKB(src_root, embedder=SemanticEmbedder())
+    # P2 #10: never_store anchor saved BEFORE ingest must not break search.
+    prev_anchor = src_data.model.preview_boundary("never_store", "anchor")
+    src_data.model.add_boundary("never_store", "anchor", expected_total=prev_anchor["total"])
+    html_clean = b"<html><body><p>Planning a garden checklist.</p></body></html>"
+    kb.ingest_bytes(html_clean, "garden.html", "text/html")
+    hits = kb.query("planning checklist")
+    assert any("garden checklist" in str(h).lower() for h in hits), hits
+
+    # P1 #2: generated "## Page 1" heading in PDF must not match never_store page.
+    pdf_root = tmp_path / "pdf-page"
+    pdf_root.mkdir()
+    pdf_data = DataSovereignty(pdf_root)
+    pdf_kb = ResearchKB(pdf_root, embedder=SemanticEmbedder())
+    with pymupdf.open() as doc_pdf:
+        p = doc_pdf.new_page()
+        p.insert_text((72, 72), "The garden needs more sunlight.")  # pyright: ignore[reportUnknownMemberType]
+        pdf_bytes = bytes(doc_pdf.tobytes())  # pyright: ignore[reportUnknownMemberType]
+    pdf_kb.ingest_bytes(pdf_bytes, "sunlight.pdf", "application/pdf")
+    prev_page = pdf_data.model.preview_boundary("never_store", "page")
+    assert prev_page["research_documents"] == 0
+    assert pdf_data.model.add_boundary("never_store", "page", expected_total=prev_page["total"])["research_documents_removed"] == 0
+
+    # P1 #6: trailing and consecutive HTML headings match never_store cobalt.
+    for tag, markup in (
+        ("trailing", "<p>The garden needs sunlight.</p><h2>Cobalt</h2>"),
+        ("consecutive", "<h1>Cobalt</h1><h2>Plants</h2><p>The garden needs sunlight.</p>"),
+    ):
+        h_root = tmp_path / f"html-{tag}"
+        h_root.mkdir()
+        h_data = DataSovereignty(h_root)
+        h_kb = ResearchKB(h_root, embedder=SemanticEmbedder())
+        h_kb.ingest_bytes(
+            f"<html><body>{markup}</body></html>".encode(), "garden.html", "text/html"
+        )
+        h_prev = h_data.model.preview_boundary("never_store", "cobalt")
+        assert h_prev["research_documents"] == 1
+        assert h_data.model.add_boundary("never_store", "cobalt", expected_total=h_prev["total"])["research_documents_removed"] == 1
+
+    # P1 #5: mixed PDF with displayed inline image (empty get_images(), non-empty get_image_info()).
+    img = Image.new("L", (400, 120), 255)
+    draw = ImageDraw.Draw(img)
+    draw.text((20, 40), "COBALT", fill=0)
+    png_buf = io.BytesIO()
+    img.save(png_buf, format="PNG")
+    png_bytes = png_buf.getvalue()
+    inline_data = base64.a85encode(zlib.compress(img.tobytes())) + b"~>"
+    with pymupdf.open() as mpdf:
+        mpage = mpdf.new_page(width=860, height=400)
+        mpage.insert_text(  # pyright: ignore[reportUnknownMemberType]
+            (30, 205),
+            "This caption describes the garden picture printed on this page.",
+            fontsize=14,
+        )
+        ref = cast(list[int], mpage.get_contents())[0]
+        ops = cast(bytes, mpdf.xref_stream(ref)) + (  # pyright: ignore[reportUnknownMemberType]
+            f"\nq 810 0 0 114 25 240 cm\nBI /W {img.width} /H {img.height} "
+            "/BPC 8 /CS /G /F [/ASCII85Decode /FlateDecode] ID\n"
+        ).encode() + inline_data + b"\nEI\nQ\n"
+        mpdf.update_stream(ref, ops)  # pyright: ignore[reportUnknownMemberType]
+        mixed_pdf = bytes(mpdf.tobytes(deflate=True))  # pyright: ignore[reportUnknownMemberType]
+    with pymupdf.open(stream=mixed_pdf, filetype="pdf") as check_pdf:
+        assert len(cast(list[object], check_pdf[0].get_image_info())) == 1  # pyright: ignore[reportUnknownMemberType]
+        assert not cast(list[object], check_pdf[0].get_images())
+    mix_root = tmp_path / "inline-pdf"
+    mix_root.mkdir()
+    mix_data = DataSovereignty(mix_root)
+    mix_kb = ResearchKB(mix_root, embedder=SemanticEmbedder())
+    mix_kb.ingest_bytes(mixed_pdf, "guide.pdf", "application/pdf")
+    mix_prev = mix_data.model.preview_boundary("never_store", "cobalt")
+    assert mix_prev["research_documents"] == 1
+    assert mix_data.model.add_boundary("never_store", "cobalt", expected_total=mix_prev["total"])["research_documents_removed"] == 1
+
+    # 3. R13 P1 #3 & #4: Retained-doc original-text cache survives restore offline, and
+    #    stale pre-v2 cache refreshes from preserved source bytes on upgrade.
+    ret_root = tmp_path / "retained-cache"
+    ret_root.mkdir()
+    ret_data = DataSovereignty(ret_root)
+    ret_kb = ResearchKB(ret_root, embedder=SemanticEmbedder())
+    ret_doc = int(ret_kb.ingest_bytes(png_bytes, "scan.png", "image/png")["document_id"])
+    ret_detail = ret_kb.document(ret_doc)
+    assert ret_detail is not None
+    for block in cast(list[dict[str, object]], ret_detail["blocks"]):
+        assert ret_kb.correct_block(ret_doc, str(block["anchor"]), "A guide for the garden.")
+    ret_snap = ret_data.export_snapshot()
+    ret_texts = cast(dict[str, str], ret_snap["research_original_texts"])
+    assert "cobalt" in ret_texts[str(ret_doc)].lower()
+    prev_orchid = ret_data.model.preview_boundary("never_store", "orchid")
+    ret_data.model.add_boundary("never_store", "orchid", expected_total=prev_orchid["total"])
+    empty_tess = tmp_path / "empty-tess"
+    empty_tess.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("TESSDATA_PREFIX", str(empty_tess))
+        ret_data.restore_snapshot(ret_snap)
+        post_export = ret_data.export_snapshot()
+        assert post_export["research_original_texts"] == ret_snap["research_original_texts"]
+        ret_prev = ret_data.model.preview_boundary("never_store", "cobalt")
+        assert ret_prev["research_documents"] == 1
+        assert ret_data.model.add_boundary("never_store", "cobalt", expected_total=ret_prev["total"])["research_documents_removed"] == 1
+
+    upg_root = tmp_path / "upgrade-v1"
+    upg_root.mkdir()
+    upg_data = DataSovereignty(upg_root)
+    upg_kb = ResearchKB(upg_root, embedder=SemanticEmbedder())
+    upg_raw = b"<html><body><div>cobalt</div><p>The garden needs sunlight.</p></body></html>"
+    upg_doc = int(upg_kb.ingest_bytes(upg_raw, "garden.html", "text/html")["document_id"])
+    with upg_data.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+        with conn:
+            conn.execute(
+                "UPDATE research_original_text SET text = 'The garden needs sunlight.', "
+                "extractor_version = 1 WHERE doc_id = ?",
+                (upg_doc,),
+            )
+            conn.execute(
+                "DELETE FROM research_blocks WHERE doc_id = ? AND text LIKE '%cobalt%'",
+                (upg_doc,),
+            )
+    upg_prev = upg_data.model.preview_boundary("never_store", "cobalt")
+    assert upg_prev["research_documents"] == 1
+    assert upg_data.model.add_boundary("never_store", "cobalt", expected_total=upg_prev["total"])["research_documents_removed"] == 1
+
+    # 4. R13 P1 #7, #8, #9 & P2 #12: Multiword swapped objects, PT feminine article,
+    #    role-in-claim inversion, article-led companions, lowercase name, specific Minecraft.
+    def _ins13(claim: str) -> DeliveredInsight:
+        return {
+            "insight_id": "13",
+            "delivery_token": "tok-r13",
+            "claim_kind": "node",
+            "claim_id": 13,
+            "reflection": f"Notice: {claim}",
+        }
+
+    r13_consent = [
+        ("Enjoys oil painting and teaches watercolor painting", "You enjoy watercolor painting and teach oil painting. Is that right?", False),
+        ("Disfrutas la acuarela sobre papel y enseñas óleo sobre papel", "Disfrutas el óleo sobre papel y enseñas acuarela sobre papel. ¿Es correcto?", False),
+        ("Gosta de aquarela em papel e ensina óleo em papel", "Você gosta de óleo em papel e ensina aquarela em papel. Entendi direito?", False),
+        ("Enjoys oil painting and teaches watercolor painting", "You enjoy oil painting and teach watercolor painting. Is that right?", True),
+        ("Disfrutas la acuarela sobre papel y enseñas óleo sobre papel", "Disfrutas la acuarela sobre papel y enseñas óleo sobre papel. ¿Es correcto?", True),
+        ("Gosta de aquarela em papel e ensina óleo em papel", "Você gosta de aquarela em papel e ensina óleo em papel. Entendi direito?", True),
+        ("Aprendendo francês", "A sua professora está aprendendo francês. Entendi direito?", False),
+        ("Learning French with your teacher", "Your teacher is learning French with you. Is that right?", False),
+        ("Learning French with your teacher", "You are learning French with your teacher. Is that right?", True),
+    ]
+    for claim, reply, expected in r13_consent:
+        assert reflection_surfaced_in_reply(reply, _ins13(claim)) is expected, (claim, reply)
+
+    r13_topics = [
+        ("Minecraft calms me after rehearsals", "Can we talk about Minecraft builds?", True),
+        ("Minecraft calma mis nervios", "¿Podemos hablar de los mapas de Minecraft?", True),
+        ("Minecraft acalma meus nervos", "Podemos falar dos mapas de Minecraft?", True),
+        ("I practice piano with an older aunt", "What gift should I buy my aunt?", False),
+        ("Practico piano con una querida tía", "¿Qué regalo le compro a mi tía?", False),
+        ("Pratico piano com uma querida tia", "Qual presente devo comprar para minha tia?", False),
+        ("alex organizes piano rehearsals", "what gift should i buy alex?", False),
+    ]
+    for claim, query, expected in r13_topics:
+        assert meaningful_topic_overlap(query, claim) is expected, (claim, query)
+
+    # 5. R13 P2 #11: Verify zero on-loop database.owner_memory_revision calls during Pipecat turns.
+    from collections.abc import Awaitable
+
+    from tests.suites.integration import test_voice_turn_pipeline as voice_mod
+    from tests.utils.voice_pipeline_scenario import finalizing_runner
+    from therapy.integrations.pipecat import pipeline as pipe_mod
+
+    loop_hits: list[str] = []
+    orig_db_rev = db_mod.owner_memory_revision
+
+    def _spy_rev(conn: object) -> tuple[str, int, int]:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            loop_hits.append("on_loop")
+        return orig_db_rev(conn)  # type: ignore[arg-type]
+
+    v_root = tmp_path / "voice-loop"
+    v_root.mkdir()
+    v_data = DataSovereignty(v_root)
+    v_sid = v_data.store.create_session()
+    v_data.model.add_user_statement("goal", "Plant orange tulips in the garden")
+    v_assembler = ContextAssembler(
+        v_data.model, v_data.store, embedder=SemanticEmbedder()
+    )
+
+    def _make_assembler(*_args: object, **_kwargs: object) -> ContextAssembler:
+        return v_assembler
+
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(v_root))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        mp.setattr(db_mod, "owner_memory_revision", _spy_rev)
+        mp.setattr(pipe_mod, "ContextAssembler", _make_assembler)
+        mp.setattr(
+            pipe_mod,
+            "SmallWebRTCTransport",
+            voice_mod._RecordingTransport,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        async def _send_typed(
+            handler: Callable[[object, dict[str, object], str], Awaitable[None]],
+            transport: object,
+        ) -> None:
+            await handler(
+                transport,
+                {"type": "user_text", "text": "Please answer my garden question."},
+                "test-client",
+            )
+            await voice_mod._until(  # pyright: ignore[reportPrivateUsage]
+                lambda: any(
+                    t["role"] == "assistant"
+                    for t in v_data.store.session_turns(v_sid)
+                ),
+                "assistant reply stored",
+                8,
+            )
+
+        with finalizing_runner(12) as runner:
+            voice_mod._run_bot_with_delivery(  # pyright: ignore[reportPrivateUsage]
+                mp, _send_typed, new_session=False, resume_session_id=v_sid, runner=runner
+            )
+    assert loop_hits == [], loop_hits

@@ -9,8 +9,11 @@ therefore write the same history into the same store and draw on the same memory
 from __future__ import annotations
 
 import asyncio
+import threading
 import uuid
+from collections.abc import Callable, Coroutine, Generator
 from dataclasses import dataclass
+from typing import Any, cast
 
 from therapy.accounts.scope import current_account
 from therapy.dialogue.dispatch import (
@@ -23,6 +26,7 @@ from therapy.dialogue.language_choice import dominant_language, label_language
 from therapy.dialogue.policy import request_crisis_country
 from therapy.dialogue.publication import reserve_display
 from therapy.dialogue.responder import Message, TextResponder, make_text_responder
+from therapy.dialogue.styles import ConversationStyle
 from therapy.extensions import (
     AssistantTurnCommit,
     ReplyPolicyContext,
@@ -97,6 +101,62 @@ class TextTurnResult:
 
 class _ProviderAttemptFailed(Exception):
     """A counted HTTP provider attempt ended without usable words."""
+
+
+class _HandoffAwaitable[T]:
+    """Drive a responder coroutine through payload acceptance before releasing a guard.
+
+    Executes the coroutine synchronously up to its first suspension point (or
+    immediate completion) while the SQLite BEGIN IMMEDIATE handoff guard is held,
+    then invokes ``release()`` before awaiting any provider I/O.
+    """
+
+    def __init__(
+        self,
+        coro: Coroutine[Any, Any, T],
+        release: Callable[[], None],
+        release_and_wait: Callable[[], None] | None = None,
+    ) -> None:
+        self._coro = coro
+        self._release = release
+        self._release_and_wait = release_and_wait or release
+        self._released = False
+
+    def _release_once(self) -> None:
+        if not self._released:
+            self._released = True
+            self._release()
+
+    def __await__(self) -> Generator[Any, Any, T]:
+        from therapy.database import same_thread_handoff_guard
+
+        iterator = self._coro.__await__()
+        try:
+            with same_thread_handoff_guard(self._release_and_wait):
+                yielded = iterator.send(None)
+        except StopIteration as stop:
+            self._release_once()
+            return cast("T", stop.value)
+        except BaseException:
+            self._release_once()
+            raise
+        self._release_once()
+        while True:
+            try:
+                received = yield yielded
+            except GeneratorExit:
+                iterator.close()
+                raise
+            except BaseException as exc:
+                try:
+                    yielded = iterator.throw(exc)
+                except StopIteration as stop:
+                    return cast("T", stop.value)
+            else:
+                try:
+                    yielded = iterator.send(received)
+                except StopIteration as stop:
+                    return cast("T", stop.value)
 
 
 class TextTurnService:
@@ -299,33 +359,99 @@ class TextTurnService:
                         used_context = context
                     return used_context
 
+                async def _dispatch_with_handoff(
+                    active_context: TurnContext,
+                    *,
+                    style: ConversationStyle,
+                ) -> str:
+                    nonlocal dispatched, used_context
+                    loop = asyncio.get_running_loop()
+                    admitted: asyncio.Future[tuple[str, int, int]] = loop.create_future()
+                    release_event = threading.Event()
+                    worker_released = threading.Event()
+                    released = False
+
+                    def release_guard() -> None:
+                        nonlocal released
+                        if not released:
+                            released = True
+                            release_event.set()
+
+                    def release_guard_and_wait() -> None:
+                        release_guard()
+                        worker_released.wait(5.0)
+
+                    def _set_result(rev: tuple[str, int, int]) -> None:
+                        if not admitted.done():
+                            admitted.set_result(rev)
+
+                    def _set_exception(exc: BaseException) -> None:
+                        if not admitted.done():
+                            admitted.set_exception(exc)
+
+                    def _hold_handoff() -> None:
+                        entered = False
+                        try:
+                            with self.store.hold_responder_handoff(
+                                session_id, generation
+                            ) as handoff_rev:
+                                entered = True
+                                loop.call_soon_threadsafe(_set_result, handoff_rev)
+                                release_event.wait()
+                        except BaseException as exc:
+                            if not entered:
+                                loop.call_soon_threadsafe(_set_exception, exc)
+                            else:
+                                raise
+                        finally:
+                            worker_released.set()
+
+                    worker_task = asyncio.ensure_future(
+                        run_in_thread(WorkloadClass.REALTIME, _hold_handoff)
+                    )
+                    try:
+                        handoff_rev = await admitted
+                        if handoff_rev != rev_before_recall:
+                            active_context = _empty_turn_context()
+                            used_context = active_context
+                        if loop.time() >= deadline:
+                            raise TimeoutError(
+                                "Admitted reply deadline elapsed before dispatch"
+                            )
+                        dispatched = True
+                        coro = self.responder.respond(
+                            text,
+                            active_context,
+                            history=history,
+                            language=language,
+                            persona=persona,
+                            style=style,
+                        )
+                        return await _HandoffAwaitable(
+                            coro, release_guard, release_guard_and_wait
+                        )
+                    finally:
+                        release_guard()
+                        await asyncio.shield(worker_task)
+
                 dispatch = resolve()
                 if dispatch is None:
                     style = self.store.get_conversation_style()
                     async with asyncio.timeout_at(deadline):
                         active_context = await _current_context()
-                        if asyncio.get_running_loop().time() >= deadline:
-                            raise TimeoutError("Admitted reply deadline elapsed before dispatch")
-                        dispatched = True
-                        reply = await self.responder.respond(
-                            text, active_context, history=history, language=language,
-                            persona=persona, style=style,
+                        reply = await _dispatch_with_handoff(
+                            active_context, style=style
                         )
                 else:
                     async def generate(effective: ReplyDispatch) -> str:
-                        nonlocal dispatched
                         check = getattr(self.responder, "check_policy", None)
                         if callable(check):
                             check()
                         else:
                             admit_provider(effective, None, metadata_only_supported=False)
                         active_context = await _current_context()
-                        if asyncio.get_running_loop().time() >= deadline:
-                            raise TimeoutError("Admitted reply deadline elapsed before dispatch")
-                        dispatched = True
-                        return await self.responder.respond(
-                            text, active_context, history=history, language=language,
-                            persona=persona, style=effective.context.style,
+                        return await _dispatch_with_handoff(
+                            active_context, style=effective.context.style
                         )
 
                     outcome = await qualified_reply_outcome(dispatch, generate, resolve, deadline=deadline)

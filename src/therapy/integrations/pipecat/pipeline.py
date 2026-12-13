@@ -7562,7 +7562,7 @@ class TurnRelay(FrameProcessor):
         clock: TurnClock | None = None,
         claim_is_current: Callable[[str, str], bool] | None = None,
         defer_voice_reply: bool = False,
-        memory_revision: Callable[[], object] | None = None,
+        memory_revision: Callable[[], Awaitable[object]] | None = None,
     ) -> None:
         _initialize_frame_processor(self)
         self._language: str | None = None
@@ -8053,26 +8053,10 @@ class TurnRelay(FrameProcessor):
                                 turn_id=getattr(frame, "client_turn_id", None),
                             )
                             raise
-                    voice_note_rev = (
-                        self._memory_revision()
-                        if self._memory_revision is not None
-                        else None
-                    )
-                    rev_reader = self._memory_revision
-
                     def _apply_voice_memory(
                         messages: list[LLMContextMessage],
                         note: str | None = memory_note,
-                        expected_rev: object = voice_note_rev,
-                        reader: Callable[[], object] | None = rev_reader,
                     ) -> list[LLMContextMessage]:
-                        if (
-                            note
-                            and expected_rev is not None
-                            and reader is not None
-                            and reader() != expected_rev
-                        ):
-                            return _replace_pipecat_context(messages, None)
                         return _replace_pipecat_context(messages, note)
 
                     await self.push_frame(
@@ -8986,7 +8970,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
         typed_request_arrived: Callable[[], None] = lambda: None,
         barged_in: Callable[[Iterable[object]], tuple[_BargedInReply, ...]] = lambda _turns: (),
         prepare_voice_reply: Callable[[_ReplyRequestFrame], tuple[Frame, ...]] | None = None,
-        validate_memory: Callable[[LLMContextFrame], None] | None = None,
+        validate_memory: Callable[[LLMContextFrame], Awaitable[None]] | None = None,
     ) -> None:
         _initialize_frame_processor(self)
         self._typed_request_arrived = typed_request_arrived
@@ -9125,7 +9109,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
                     await self.push_frame(settings, direction)
             frame = _provider_request(frame)
             if self._validate_memory is not None:
-                self._validate_memory(frame)
+                await self._validate_memory(frame)
             if self._guarded_provider is not None:
                 guarded = await self._guarded_provider(frame)
                 if guarded is not None:
@@ -9134,7 +9118,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
                     )
                     return
                 if self._validate_memory is not None:
-                    self._validate_memory(frame)
+                    await self._validate_memory(frame)
             if not self._finalizer.dispatch_provider(epoch):
                 return
             frame.metadata[_PROVIDER_REQUEST_TOKEN] = token
@@ -14280,6 +14264,9 @@ async def run_bot(
         with user_model._connect() as conn:  # pyright: ignore[reportPrivateUsage]
             return owner_memory_revision(conn)
 
+    async def _read_memory_privacy_revision() -> tuple[object, ...]:
+        return await run_in_thread(WorkloadClass.REALTIME, _memory_privacy_revision)
+
     def _turn_context_has_private(turn_context: TurnContext) -> bool:
         from therapy.knowledge.user_model import boundary_matches
 
@@ -14342,7 +14329,7 @@ async def run_bot(
             return None
         opening_memory.supersede()
         pending_opening_insight.clear()
-        rev_before = _memory_privacy_revision()
+        rev_before = await _read_memory_privacy_revision()
         recall_generation = str(rev_before[0])
         recalled_has_private = False
 
@@ -14361,7 +14348,9 @@ async def run_bot(
                     turn_context = await run_in_thread(
                         WorkloadClass.REALTIME, assembler.assemble, text, session_id
                     )
-            recalled_has_private = _turn_context_has_private(turn_context)
+            recalled_has_private = await run_in_thread(
+                WorkloadClass.REALTIME, _turn_context_has_private, turn_context
+            )
             entry = (
                 recall_generation,
                 turn_context.get("insight"),
@@ -14381,7 +14370,7 @@ async def run_bot(
             priority="live_recall" if session_is_live() else "departing",
             session_id=session_id,
         )
-        current_rev = _memory_privacy_revision()
+        current_rev = await _read_memory_privacy_revision()
         if answered:
             if current_rev == rev_before:
                 latest_memory_note = note
@@ -16480,7 +16469,7 @@ async def run_bot(
         clock=turn_clock,
         claim_is_current=_claim_is_current,
         defer_voice_reply=True,
-        memory_revision=_memory_privacy_revision,
+        memory_revision=_read_memory_privacy_revision,
     )
     if test_mode:
         tts: FrameProcessor = _DeterministicTestTTS()
@@ -17718,16 +17707,16 @@ async def run_bot(
         async def generate(effective: ReplyDispatch) -> str:
             nonlocal current
             current = effective
+            memory_stale = (
+                guarded_memory_rev is not None
+                and await _read_memory_privacy_revision() != guarded_memory_rev
+            )
 
             def messages() -> list[Message]:
                 prompt = build_system_prompt(
                     persona, style=effective.context.style,
                     style_user_set=effective.context.style_user_set,
                     crisis_country=effective.context.country, override=effective.override,
-                )
-                memory_stale = (
-                    guarded_memory_rev is not None
-                    and _memory_privacy_revision() != guarded_memory_rev
                 )
                 return [
                     {"role": "system", "content": prompt},
@@ -17751,11 +17740,11 @@ async def run_bot(
 
         return _GuardedVoiceReply(guarded, policy_fallback)
 
-    def _validate_request_memory(frame: LLMContextFrame) -> None:
+    async def _validate_request_memory(frame: LLMContextFrame) -> None:
         expected_rev = (
             latest_memory_revision if memory_refreshed else opening_memory_revision
         )
-        if expected_rev is not None and _memory_privacy_revision() != expected_rev:
+        if expected_rev is not None and await _read_memory_privacy_revision() != expected_rev:
             frame.context.set_messages(
                 _replace_pipecat_context(frame.context.get_messages(), None)
             )
@@ -18008,7 +17997,7 @@ async def run_bot(
         """Before a reply no turn refreshed memory for: the opening note, if any."""
         note = await opening_memory.settle()
         if note:
-            current_rev = _memory_privacy_revision()
+            current_rev = await _read_memory_privacy_revision()
             if opening_memory_revision != current_rev:
                 pending_opening_insight.clear()
                 context.set_messages(_replace_pipecat_context(context.get_messages(), None))
@@ -18037,7 +18026,7 @@ async def run_bot(
 
         await _settle_opening_memory()
         expected_rev = latest_memory_revision if memory_refreshed else opening_memory_revision
-        if expected_rev is not None and expected_rev != _memory_privacy_revision():
+        if expected_rev is not None and expected_rev != await _read_memory_privacy_revision():
             context.set_messages(_replace_pipecat_context(context.get_messages(), None))
             pending_opening_insight.clear()
         messages = context.get_messages()
@@ -18119,7 +18108,7 @@ async def run_bot(
         turn_id: int, words: object, *, continuation: bool = False,
     ) -> None:
         expected_rev = latest_memory_revision if memory_refreshed else opening_memory_revision
-        if expected_rev is not None and expected_rev != _memory_privacy_revision():
+        if expected_rev is not None and expected_rev != await _read_memory_privacy_revision():
             context.set_messages(_replace_pipecat_context(context.get_messages(), None))
             pending_opening_insight.clear()
         projected = DialogueContext(context)
@@ -20162,15 +20151,11 @@ async def run_bot(
             turn_memory = await refresh_memory(
                 text, require_stored_session=True, answered_turn_id=typed_turn_id
             )
-            turn_memory_rev = latest_memory_revision if memory_refreshed else opening_memory_revision
 
             def _apply_typed_memory(
                 messages: list[LLMContextMessage],
                 note: str | None = turn_memory,
-                expected_rev: tuple[object, ...] | None = turn_memory_rev,
             ) -> list[LLMContextMessage]:
-                if note and expected_rev is not None and _memory_privacy_revision() != expected_rev:
-                    return _replace_pipecat_context(messages, None)
                 return _replace_pipecat_context(messages, note)
 
             frames.append(

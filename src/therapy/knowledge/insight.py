@@ -539,12 +539,77 @@ _POSSESSIVE_OBJECT_PREPS: frozenset[str] = frozenset(
         "no", "na", "nos", "nas", "do", "da", "dos", "das", "del", "al",
     }
 )
+_ARTICLE_A_CLAUSE_OPENERS: frozenset[str] = frozenset(
+    {
+        "que", "e", "y", "mas", "pero", "porque", "quando", "cuando",
+        "se", "si", "como", "onde", "donde", "entao", "tambem", "agora",
+        "hoje", "ontem", "sempre", "talvez", "realmente", "aparentemente",
+        "parece", "sinto", "notei", "notado", "acho", "penso", "disse",
+        "diz", "fala", "verdade", "claro", "certo", "pois", "ou", "nem",
+    }
+)
+_STATEMENT_NP_DETS: frozenset[str] = frozenset(
+    {
+        "your", "my", "our", "his", "her", "their", "its",
+        "tu", "tus", "mi", "mis", "su", "sus",
+        "seu", "seus", "sua", "suas", "meu", "meus", "minha", "minhas",
+        "teu", "teus", "tua", "tuas", "nosso", "nossa", "nossos", "nossas",
+        "the", "a", "an", "el", "la", "los", "las", "o", "os", "as",
+        "un", "una", "unos", "unas", "um", "uma", "uns", "umas",
+    }
+)
+
+
+def _term_is_subject_in_statement(head: str, statement: str) -> bool:
+    """Return True only when ``head`` appears in ``statement`` outside a prepositional phrase."""
+    s_toks = _normalize_reply(statement).split()
+    if not s_toks:
+        return False
+    for idx, tok in enumerate(s_toks):
+        if not _term_matches_clause(
+            head, {tok}, _stemmed_terms(tok), _concept_tokens(tok)
+        ):
+            continue
+        j = idx - 1
+        skipped_modifier = False
+        while j >= 0:
+            prev = s_toks[j]
+            if prev in _STATEMENT_NP_DETS and not (
+                prev == "a" and j > 0 and s_toks[j - 1] not in _ARTICLE_A_CLAUSE_OPENERS
+            ):
+                j -= 1
+                continue
+            if prev in _POSSESSIVE_OBJECT_PREPS:
+                # Clause-initial Portuguese feminine article "A sua professora..."
+                # is a subject determiner, not an object preposition.
+                if prev == "a" and (
+                    j == 0 or s_toks[j - 1] in _ARTICLE_A_CLAUSE_OPENERS
+                ):
+                    j -= 1
+                    continue
+                break
+            if not skipped_modifier and len(prev) >= 3 and j > 0 and s_toks[j - 1] in _STATEMENT_NP_DETS | _POSSESSIVE_OBJECT_PREPS:
+                skipped_modifier = True
+                j -= 1
+                continue
+            break
+        in_prep_phrase = (
+            j >= 0
+            and s_toks[j] in _POSSESSIVE_OBJECT_PREPS
+            and not (
+                s_toks[j] == "a"
+                and (j == 0 or s_toks[j - 1] in _ARTICLE_A_CLAUSE_OPENERS)
+            )
+        )
+        if not in_prep_phrase:
+            return True
+    return False
 
 
 def _has_third_person_possessive_subject(
     statement: str, clause_words: list[str], raw_clause: str
 ) -> bool:
-    """Return True when the clause attributes the claim to 'your/tu/seu <role>' not in `statement`."""
+    """Return True when the clause attributes the claim to 'your/tu/seu <role>' not as subject in `statement`."""
     stmt_words = set(_normalize_reply(statement).split())
     stmt_stems = _stemmed_terms(statement)
     stmt_concepts = _concept_tokens(statement)
@@ -566,13 +631,24 @@ def _has_third_person_possessive_subject(
             continue
         prev = norm_tokens[idx - 1] if idx > 0 else ""
         if prev in _POSSESSIVE_OBJECT_PREPS:
-            continue
+            # In Portuguese, clause-initial "A sua professora..." or
+            # "que a sua professora..." uses feminine definite article "a",
+            # NOT the object preposition "a" (which contracts to "à" before "sua").
+            if not (
+                prev == "a"
+                and raw_tokens[idx - 1].casefold() == "a"
+                and (
+                    idx == 1
+                    or norm_tokens[idx - 2] in _ARTICLE_A_CLAUSE_OPENERS
+                )
+            ):
+                continue
         if prev and _term_matches_clause(prev, stmt_words, stmt_stems, stmt_concepts):
             continue
         head = norm_tokens[idx + 1]
         if head in _NON_POSSESSIVE_AFTER_TU:
             continue
-        if _term_matches_clause(head, stmt_words, stmt_stems, stmt_concepts):
+        if _term_is_subject_in_statement(head, statement):
             continue
         return True
     return False
@@ -744,8 +820,8 @@ def _coordinated_clauses_align(clause: str, statement: str) -> bool:
         _TOPIC_STOPWORDS,  # pyright: ignore[reportPrivateUsage]
     )
 
-    # Each branch requires (obj_term, pred_term, pred_is_positive_pref).
-    stmt_branch_reqs: list[tuple[str, str | None, bool]] = []
+    # Each branch requires (obj_tokens, pred_term, pred_is_positive_pref).
+    stmt_branch_reqs: list[tuple[tuple[str, ...], str | None, bool]] = []
     for part in stmt_parts:
         part_norm_words = _normalize_reply(part).split()
         toks = [
@@ -755,10 +831,23 @@ def _coordinated_clauses_align(clause: str, statement: str) -> bool:
         ]
         if not toks:
             continue
-        obj = toks[-1]
-        pred: str | None = toks[0] if len(toks) >= 2 else None
         has_pref = bool(set(part_norm_words) & _POSITIVE_PREFERENCE_WORDS)
-        stmt_branch_reqs.append((obj, pred, has_pref))
+        pred: str | None = None
+        obj_slice = toks
+        if has_pref and len(toks) >= 2:
+            pref_idx = next(
+                (i for i, t in enumerate(toks[:-1]) if t in _POSITIVE_PREFERENCE_WORDS),
+                0,
+            )
+            pred = toks[pref_idx]
+            obj_slice = toks[pref_idx + 1 :]
+        elif len(toks) >= 2:
+            pred = toks[0]
+            obj_slice = toks[1:]
+        obj_tokens = tuple(
+            t for t in obj_slice if t not in _POSSESSIVE_OBJECT_PREPS
+        ) or (toks[-1],)
+        stmt_branch_reqs.append((obj_tokens, pred, has_pref))
     # Enforce 1-to-1 branch alignment whenever >=2 coordinated claim branches
     # each carry both a predicate (including preference predicates like
     # "enjoys"/"disfrutas"/"te gusta"/"gosta") and an object.
@@ -776,12 +865,15 @@ def _coordinated_clauses_align(clause: str, statement: str) -> bool:
     used_reply_indices: set[int] = set()
 
     def _branch_matches(
-        req: tuple[str, str | None, bool],
+        req: tuple[tuple[str, ...], str | None, bool],
         view: tuple[set[str], set[str], set[str], set[str]],
     ) -> bool:
-        obj, pred, has_pref = req
+        obj_tokens, pred, has_pref = req
         r_terms, r_stems, r_concepts, r_words = view
-        if not _term_matches_clause(obj, r_terms, r_stems, r_concepts):
+        if not all(
+            _term_matches_clause(obj, r_terms, r_stems, r_concepts)
+            for obj in obj_tokens
+        ):
             return False
         if has_pref:
             return bool(r_words & _POSITIVE_PREFERENCE_WORDS) or (

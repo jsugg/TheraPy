@@ -5,7 +5,9 @@ from __future__ import annotations
 import fcntl
 import os
 import sqlite3
-from contextlib import closing
+import threading
+from collections.abc import Callable, Generator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Final
 
@@ -193,3 +195,27 @@ def bump_owner_research_revision(connection: sqlite3.Connection) -> None:
         "INSERT INTO owner_research_revision (id, rev) VALUES (1, 1) "
         "ON CONFLICT(id) DO UPDATE SET rev = rev + 1"
     )
+
+
+_same_thread_handoff = threading.local()
+
+
+@contextmanager
+def same_thread_handoff_guard(
+    release_and_wait: Callable[[], None],
+) -> Generator[None, None, None]:
+    """Register a release hook for same-thread re-entrant writes during responder entry."""
+    prev = getattr(_same_thread_handoff, "release", None)
+    _same_thread_handoff.release = release_and_wait
+    try:
+        yield
+    finally:
+        _same_thread_handoff.release = prev
+
+
+def release_same_thread_handoff() -> None:
+    """Release an active responder handoff lock held on behalf of this thread before a write."""
+    release = getattr(_same_thread_handoff, "release", None)
+    if callable(release):
+        _same_thread_handoff.release = None
+        release()

@@ -594,6 +594,9 @@ _EXPIRED_CLAIM: Final = f"intake.claim_token IS NOT NULL AND {_INTAKE_CLAIM_UNTI
 @contextmanager
 def _voice_write(connection: sqlite3.Connection, *, enforce_process: bool = True) -> Generator[None]:
     """Hold SQLite before the process fence; consult claim clocks only inside."""
+    from therapy.database import release_same_thread_handoff
+
+    release_same_thread_handoff()
     with ExitStack() as process, connection:
         connection.execute("BEGIN IMMEDIATE")
         if enforce_process:
@@ -5438,19 +5441,35 @@ class MemoryStore:
         finally:
             _snapshot_immediate.reset(token)
 
-    def confirm_responder_handoff(
+    @contextmanager
+    def hold_responder_handoff(
         self, session_id: str, expected_generation: str
-    ) -> tuple[str, int, int]:
-        """Final off-loop BEGIN IMMEDIATE verification right before responder invocation."""
+    ) -> Generator[tuple[str, int, int], None, None]:
+        """Hold an off-loop BEGIN IMMEDIATE admission lock across responder entry.
+
+        Verifies transcript generation, session membership, and live owner
+        memory revision under ``BEGIN IMMEDIATE``, then keeps the SQLite
+        RESERVED write lock held until the caller exits the context (rolling
+        back cleanly). Callers must run this off the event loop and release it
+        immediately after the responder has accepted the payload and before
+        awaiting provider I/O.
+        """
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
-                return self._check_turn_admission_in_conn(
+                yield self._check_turn_admission_in_conn(
                     connection, session_id, expected_generation
                 )
             finally:
                 if getattr(self._thread_local, "conn", None) is connection:
                     connection.rollback()
+
+    def confirm_responder_handoff(
+        self, session_id: str, expected_generation: str
+    ) -> tuple[str, int, int]:
+        """Final off-loop BEGIN IMMEDIATE verification right before responder invocation."""
+        with self.hold_responder_handoff(session_id, expected_generation) as rev:
+            return rev
 
     def pending_http_display_token(self, session_id: str, answer_id: int, generation: str | None) -> str | None:
         """Replay a negotiated HTTP receipt from this publisher, without extending the bound."""

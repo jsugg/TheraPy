@@ -413,7 +413,11 @@ _POSSESSIVE_WORDS: frozenset[str] = frozenset(
     }
 )
 _ARTICLE_WORDS: frozenset[str] = frozenset(
-    {"the", "a", "an", "el", "la", "los", "las", "o", "os", "as"}
+    {
+        "the", "a", "an",
+        "el", "la", "los", "las", "un", "una", "unos", "unas",
+        "o", "os", "as", "um", "uma", "uns", "umas",
+    }
 )
 _RAW_TOPIC_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9]+")
 
@@ -513,11 +517,39 @@ _COMITATIVE_BOUNDARY_WORDS: frozenset[str] = frozenset(
 )
 
 
+_EXPLICIT_TOPIC_PHRASES: tuple[str, ...] = (
+    "talk about", "talking about", "discuss", "discussing", "about my",
+    "tell me about", "ask about", "mention", "focus on", "think about",
+    "hablar de", "hablar sobre", "hablando de", "hablando sobre",
+    "conversar sobre", "conversar de", "cuentame sobre", "cuentame de",
+    "falar de", "falar do", "falar da", "falar dos", "falar das",
+    "falar sobre", "falando de", "falando sobre", "fale sobre", "fale de",
+)
+_INCIDENTAL_GIFT_WORDS: frozenset[str] = frozenset(
+    {
+        "gift", "gifts", "birthday", "present", "presents",
+        "regalo", "regalos", "cumpleanos", "presente", "presentes", "aniversario",
+    }
+)
+
+
+def _is_explicit_topic_query(topic: str) -> bool:
+    """Whether `topic` explicitly asks to discuss a subject rather than mentioning it incidentally."""
+    folded = fold_boundary_text(topic)
+    words = set(_TOKEN_RE.findall(folded))
+    if words & _INCIDENTAL_GIFT_WORDS:
+        return False
+    if len(meaningful_tokens(topic)) == 1:
+        return True
+    padded = f" {folded} "
+    return any(f" {phrase} " in padded for phrase in _EXPLICIT_TOPIC_PHRASES)
+
+
 def _core_meaningful_tokens(
     text: str,
     *,
     drop_incidental_proper: bool = False,
-    explicit_single_topic: str | None = None,
+    allow_initial_subject: bool = False,
 ) -> set[str]:
     """Substantive topic tokens excluding adjuncts, generic light verbs, and incidental people."""
     raw_words = _RAW_TOPIC_WORD_RE.findall(text)
@@ -536,17 +568,18 @@ def _core_meaningful_tokens(
             if j < n:
                 next_folded = fold_boundary_text(raw_words[j])
                 if low in _COMITATIVE_PREPS or next_folded not in _POSSESSIVE_WORDS:
-                    has_poss = (
-                        low in _COMITATIVE_PREPS and next_folded in _POSSESSIVE_WORDS
+                    has_comitative_det = low in _COMITATIVE_PREPS and (
+                        next_folded in _POSSESSIVE_WORDS
+                        or next_folded in _ARTICLE_WORDS
                     )
-                    if next_folded in _ARTICLE_WORDS or has_poss:
+                    if next_folded in _ARTICLE_WORDS or has_comitative_det:
                         j += 1
                     if j < n:
                         j += 1
-                        if has_poss:
-                            # Consume short modified possessive companion NPs
-                            # such as "with my older aunt" / "con mi querida tía"
-                            # / "com minha querida tia".
+                        if has_comitative_det:
+                            # Consume short modified companion NPs such as
+                            # "with my/an older aunt", "con mi/una querida tía",
+                            # "com minha/uma querida tia".
                             extra = 0
                             while (
                                 j < n
@@ -567,14 +600,13 @@ def _core_meaningful_tokens(
             and low not in _PRIVATE_TOPIC_GENERIC_WORDS
         ):
             core.add(low)
-            if raw[0].isupper():
-                prev2_low = fold_boundary_text(raw_words[i - 2]) if i >= 2 else ""
-                if (
-                    (i > 0 and prev_low in _PERSON_ROLE_NOUNS)
-                    or (i >= 2 and prev2_low in _POSSESSIVE_WORDS)
-                    or (i == 0 and low != explicit_single_topic)
-                ):
-                    incidental_persons.add(low)
+            prev2_low = fold_boundary_text(raw_words[i - 2]) if i >= 2 else ""
+            if (
+                (i > 0 and raw[0].isupper() and prev_low in _PERSON_ROLE_NOUNS)
+                or (i >= 2 and raw[0].isupper() and prev2_low in _POSSESSIVE_WORDS)
+                or (i == 0 and not allow_initial_subject)
+            ):
+                incidental_persons.add(low)
         i += 1
     if drop_incidental_proper:
         non_person = core - incidental_persons
@@ -591,13 +623,12 @@ def meaningful_topic_overlap(topic: str, statement: str) -> bool:
         return False
     if boundary_matches(statement, topic):
         return True
-    topic_all = meaningful_tokens(topic)
-    explicit_single = next(iter(topic_all)) if len(topic_all) == 1 else None
+    allow_initial = _is_explicit_topic_query(topic)
     topic_core = _core_meaningful_tokens(topic, drop_incidental_proper=False)
     stmt_core = _core_meaningful_tokens(
         statement,
         drop_incidental_proper=True,
-        explicit_single_topic=explicit_single,
+        allow_initial_subject=allow_initial,
     )
     if not topic_core or not stmt_core:
         return False
@@ -1439,47 +1470,100 @@ class UserModel:
         ]
         if not text_columns and "artifact_path" not in columns:
             return []
-        from therapy.knowledge.research_ingest import strip_generated_markdown_markup
+        from therapy.knowledge.research_ingest import (
+            ORIGINAL_TEXT_EXTRACTOR_VERSION,
+            strip_generated_markdown_markup,
+        )
 
         artifact_root = (self.data_dir / "research" / "sources").resolve()
         has_artifact_path = "artifact_path" in columns
+        has_blocks_table = self._table_exists(connection, "research_blocks")
+        has_block_heading = (
+            has_blocks_table
+            and "heading"
+            in {
+                str(r["name"])
+                for r in connection.execute("PRAGMA table_info(research_blocks)")
+            }
+        )
         has_original_text = self._table_exists(connection, "research_original_text")
+        has_orig_version = (
+            has_original_text
+            and "extractor_version"
+            in {
+                str(r["name"])
+                for r in connection.execute("PRAGMA table_info(research_original_text)")
+            }
+        )
         matched: list[object] = []
         for row in connection.execute("SELECT * FROM research_documents"):
             block_match = False
-            if self._table_exists(connection, "research_blocks"):
-                block_match = any(
-                    boundary_matches(value, str(block["text"]))
-                    for block in connection.execute(
-                        "SELECT text FROM research_blocks WHERE doc_id = ?",
-                        (row["id"],),
-                    )
-                )
+            doc_has_blocks = False
+            if has_blocks_table:
+                block_rows = connection.execute(
+                    (
+                        "SELECT text, heading FROM research_blocks WHERE doc_id = ?"
+                        if has_block_heading
+                        else "SELECT text FROM research_blocks WHERE doc_id = ?"
+                    ),
+                    (row["id"],),
+                ).fetchall()
+                doc_has_blocks = bool(block_rows)
+                for block in block_rows:
+                    if boundary_matches(value, str(block["text"] or "")):
+                        block_match = True
+                        break
+                    if (
+                        has_block_heading
+                        and block["heading"]
+                        and boundary_matches(value, str(block["heading"]))
+                    ):
+                        block_match = True
+                        break
             artifact_match = False
             if not block_match:
                 orig_row = (
                     connection.execute(
-                        "SELECT text FROM research_original_text WHERE doc_id = ?",
+                        (
+                            "SELECT text, extractor_version FROM research_original_text WHERE doc_id = ?"
+                            if has_orig_version
+                            else "SELECT text FROM research_original_text WHERE doc_id = ?"
+                        ),
                         (row["id"],),
                     ).fetchone()
                     if has_original_text
                     else None
                 )
-                if orig_row is not None:
+                orig_ver = (
+                    int(orig_row["extractor_version"])
+                    if orig_row is not None and has_orig_version
+                    else 1
+                )
+                if orig_row is not None and orig_ver >= ORIGINAL_TEXT_EXTRACTOR_VERSION:
                     artifact_match = boundary_matches(
                         value, strip_generated_markdown_markup(str(orig_row["text"]))
                     )
-                elif has_artifact_path and row["artifact_path"]:
-                    artifact_match = self._artifact_matches_boundary(
-                        artifact_root,
-                        str(row["artifact_path"]),
-                        str(row["filename"] or "") if "filename" in columns else "",
-                        str(row["media_type"] or "") if "media_type" in columns else "",
-                        value,
-                    )
+                else:
+                    # Stale pre-v2 cache or missing cache: check preserved
+                    # source via the current format-aware extractor first, and
+                    # fall back to any cached text if offline extraction fails.
+                    if has_artifact_path and row["artifact_path"]:
+                        artifact_match = self._artifact_matches_boundary(
+                            artifact_root,
+                            str(row["artifact_path"]),
+                            str(row["filename"] or "") if "filename" in columns else "",
+                            str(row["media_type"] or "") if "media_type" in columns else "",
+                            value,
+                        )
+                    if not artifact_match and orig_row is not None:
+                        artifact_match = boundary_matches(
+                            value, strip_generated_markdown_markup(str(orig_row["text"]))
+                        )
             doc_text_match = False
             if not block_match and not artifact_match:
                 for name in text_columns:
+                    if name == "extracted_markdown" and doc_has_blocks:
+                        continue
                     raw_val = str(row[name] or "")
                     if not raw_val:
                         continue

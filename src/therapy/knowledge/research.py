@@ -576,12 +576,28 @@ class ResearchKB:
                             )
                         if concurrent_duplicate is None:
                             self._insert_blocks(connection, document_id, extracted)
+                            from therapy.knowledge.research_ingest import (
+                                ORIGINAL_TEXT_EXTRACTOR_VERSION,
+                            )
+
                             connection.execute(
                                 "CREATE TABLE IF NOT EXISTS research_original_text ("
                                 "doc_id INTEGER PRIMARY KEY "
                                 "REFERENCES research_documents(id) ON DELETE CASCADE, "
-                                "text TEXT NOT NULL)"
+                                "text TEXT NOT NULL, "
+                                "extractor_version INTEGER NOT NULL DEFAULT 1)"
                             )
+                            orig_cols = {
+                                str(r["name"])
+                                for r in connection.execute(
+                                    "PRAGMA table_info(research_original_text)"
+                                )
+                            }
+                            if "extractor_version" not in orig_cols:
+                                connection.execute(
+                                    "ALTER TABLE research_original_text "
+                                    "ADD COLUMN extractor_version INTEGER NOT NULL DEFAULT 1"
+                                )
                             original_text = "\n".join(
                                 part
                                 for block in extracted.blocks
@@ -593,9 +609,13 @@ class ResearchKB:
                                 if part
                             )
                             connection.execute(
-                                "INSERT OR REPLACE INTO research_original_text (doc_id, text) "
-                                "VALUES (?, ?)",
-                                (document_id, original_text),
+                                "INSERT OR REPLACE INTO research_original_text "
+                                "(doc_id, text, extractor_version) VALUES (?, ?, ?)",
+                                (
+                                    document_id,
+                                    original_text,
+                                    ORIGINAL_TEXT_EXTRACTOR_VERSION,
+                                ),
                             )
                             from therapy.database import (
                                 bump_owner_memory_revision,
@@ -727,7 +747,7 @@ class ResearchKB:
                 with self._connect() as connection:
                     rows = connection.execute(
                         """
-                        SELECT id, anchor, text, needs_review
+                        SELECT id, anchor, heading, text, needs_review
                         FROM research_blocks WHERE doc_id = ? ORDER BY id
                         """,
                         (doc_id,),
@@ -792,7 +812,12 @@ class ResearchKB:
                                     str(doc_row["source_title"] or ""),
                                     str(doc_row["source_ref"] or ""),
                                     str(doc_row["filename"] or ""),
-                                    str(doc_row["extracted_markdown"] or ""),
+                                    *(
+                                        str(r["heading"])
+                                        for r in rows
+                                        if r["heading"] is not None
+                                    ),
+                                    *(str(r["text"]) for r in rows if r["text"]),
                                     *(item[3] for item in items),
                                 ]
                                 if any(

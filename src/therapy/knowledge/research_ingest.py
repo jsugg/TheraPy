@@ -352,14 +352,16 @@ class TesseractOCR:
         return result
 
 
+ORIGINAL_TEXT_EXTRACTOR_VERSION = 2
+
 _GENERATED_MARKUP_RE = re.compile(
-    r"<!--\s*anchor:[^>]*-->|\[OCR REVIEW REQUIRED\]",
-    re.IGNORECASE,
+    r"<!--\s*anchor:[^>]*-->|\[OCR REVIEW REQUIRED\]|^##\s+Page\s+\d+\s*$",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
 def strip_generated_markdown_markup(text: str) -> str:
-    """Remove generated anchor comments and OCR-review badges before boundary matching."""
+    """Remove generated anchor comments, page headings, and OCR-review badges."""
     return _GENERATED_MARKUP_RE.sub(" ", text)
 
 
@@ -379,6 +381,7 @@ class _SafeHTMLParser(HTMLParser):
         self.ignored_depth = 0
         self.current_tag: str | None = None
         self.current_heading: str | None = None
+        self._heading_emitted = True
         self.buffer: list[str] = []
         self.blocks: list[tuple[str | None, str]] = []
 
@@ -414,12 +417,19 @@ class _SafeHTMLParser(HTMLParser):
         if not text:
             return
         if self.current_tag and self.current_tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            if self.current_heading is not None and not self._heading_emitted:
+                self.blocks.append((self.current_heading, self.current_heading))
             self.current_heading = text
+            self._heading_emitted = False
         else:
             self.blocks.append((self.current_heading, text))
+            self._heading_emitted = True
 
     def close(self) -> None:
         self._flush()
+        if self.current_heading is not None and not self._heading_emitted:
+            self.blocks.append((self.current_heading, self.current_heading))
+            self._heading_emitted = True
         super().close()
 
 
@@ -605,7 +615,15 @@ def _pdf_blocks(
                 if isinstance(raw_images, Sequence)
                 else []
             )
-            if digital and (not page_images or len(" ".join(digital)) >= 40):
+            get_image_info_fn = getattr(loaded_page, "get_image_info", None)
+            raw_image_info = get_image_info_fn() if callable(get_image_info_fn) else ()
+            page_image_info: list[object] = (
+                list(cast(Sequence[object], raw_image_info))
+                if isinstance(raw_image_info, Sequence)
+                else []
+            )
+            has_any_images = bool(page_images) or bool(page_image_info)
+            if digital and (not has_any_images or len(" ".join(digital)) >= 40):
                 blocks.extend(
                     SourceBlock(
                         anchor=f"page-{page_index}-block-{index}",
@@ -616,52 +634,77 @@ def _pdf_blocks(
                     )
                     for index, text in enumerate(digital, start=1)
                 )
-                if not page_images:
+                if not has_any_images:
                     skipped_ocr_runs += 1
                     continue
-                # Mixed page with digital caption AND embedded raster image(s):
-                # OCR the embedded image(s) too so visible image text is captured.
-                extract_image_fn = getattr(document, "extract_image", None)
-                if callable(extract_image_fn):
-                    seen_xrefs: set[int] = set()
-                    img_ocr_added = False
-                    for img_idx, img_info in enumerate(page_images, start=1):
-                        if (
-                            not isinstance(img_info, Sequence)
-                            or not img_info
-                            or not isinstance(img_info[0], int)
-                        ):
-                            continue
-                        xref = int(img_info[0])
-                        if xref in seen_xrefs:
-                            continue
-                        seen_xrefs.add(xref)
-                        extracted_img = extract_image_fn(xref)
-                        if not isinstance(extracted_img, dict):
-                            continue
-                        img_dict = cast(dict[object, object], extracted_img)
-                        img_bytes = img_dict.get("image")
-                        if not isinstance(img_bytes, bytes) or not img_bytes:
-                            continue
-                        if local_backend is None:
-                            local_backend = TesseractOCR()
-                        emb_image = Image.open(io.BytesIO(img_bytes))
-                        if emb_image.width * emb_image.height > MAX_IMAGE_PIXELS:
-                            continue
-                        ocr_img_blocks = _ocr_blocks(
-                            emb_image,
-                            local_backend,
-                            prefix=f"page-{page_index}-img-{img_idx}",
-                            page=page_index,
-                        )
-                        if ocr_img_blocks:
-                            blocks.extend(ocr_img_blocks)
-                            img_ocr_added = True
-                            if not ocr_metadata:
-                                ocr_metadata = local_backend.metadata
-                    if img_ocr_added:
+                # Mixed page with digital caption AND XObject image(s): OCR each XObject image.
+                if page_images:
+                    extract_image_fn = getattr(document, "extract_image", None)
+                    if callable(extract_image_fn):
+                        seen_xrefs: set[int] = set()
+                        for img_idx, img_info in enumerate(page_images, start=1):
+                            if (
+                                not isinstance(img_info, Sequence)
+                                or not img_info
+                                or not isinstance(img_info[0], int)
+                            ):
+                                continue
+                            xref = int(img_info[0])
+                            if xref in seen_xrefs:
+                                continue
+                            seen_xrefs.add(xref)
+                            extracted_img = extract_image_fn(xref)
+                            if not isinstance(extracted_img, dict):
+                                continue
+                            img_dict = cast(dict[object, object], extracted_img)
+                            img_bytes = img_dict.get("image")
+                            if not isinstance(img_bytes, bytes) or not img_bytes:
+                                continue
+                            if local_backend is None:
+                                local_backend = TesseractOCR()
+                            emb_image = Image.open(io.BytesIO(img_bytes))
+                            if emb_image.width * emb_image.height > MAX_IMAGE_PIXELS:
+                                continue
+                            ocr_img_blocks = _ocr_blocks(
+                                emb_image,
+                                local_backend,
+                                prefix=f"page-{page_index}-img-{img_idx}",
+                                page=page_index,
+                            )
+                            if ocr_img_blocks:
+                                blocks.extend(ocr_img_blocks)
+                                if not ocr_metadata:
+                                    ocr_metadata = local_backend.metadata
+                    if not page_image_info or len(page_image_info) <= len(page_images):
                         continue
-                    continue
+                # Mixed page containing displayed inline image(s) (BI..ID..EI):
+                # render the page pixmap and OCR it alongside the digital blocks.
+                if local_backend is None:
+                    local_backend = TesseractOCR()
+                rendered = loaded_page.get_pixmap(dpi=150, alpha=False, annots=False)
+                if not isinstance(rendered, _PdfPixmap):
+                    raise RuntimeError("PyMuPDF returned an incompatible pixmap")
+                width = rendered.width
+                height = rendered.height
+                if not isinstance(width, int) or not isinstance(height, int):
+                    raise RuntimeError("PyMuPDF pixmap dimensions are invalid")
+                if width * height > MAX_IMAGE_PIXELS:
+                    raise ValueError("rendered PDF page exceeds pixel limit")
+                png = rendered.tobytes("png")
+                if not isinstance(png, bytes):
+                    raise RuntimeError("PyMuPDF pixmap bytes are invalid")
+                inline_image = Image.open(io.BytesIO(png))
+                ocr_inline_blocks = _ocr_blocks(
+                    inline_image,
+                    local_backend,
+                    prefix=f"page-{page_index}-inline",
+                    page=page_index,
+                )
+                if ocr_inline_blocks:
+                    blocks.extend(ocr_inline_blocks)
+                    if not ocr_metadata:
+                        ocr_metadata = local_backend.metadata
+                continue
             if local_backend is None:
                 local_backend = TesseractOCR()
             rendered = loaded_page.get_pixmap(dpi=150, alpha=False, annots=False)
@@ -810,6 +853,7 @@ __all__ = [
     "MAX_SOURCE_BYTES",
     "OCRBackend",
     "OCRBlock",
+    "ORIGINAL_TEXT_EXTRACTOR_VERSION",
     "SourceBlock",
     "SUPPORTED_EXTENSIONS",
     "TesseractOCR",
