@@ -509,7 +509,9 @@ def test_sharded_sysmon_run_matches_serial_outcomes_and_covered_lines_and_reject
         )
 
 
-def test_canonical_cov_min_tracks_makefile_floor(tmp_path: Path) -> None:
+def test_canonical_cov_min_tracks_makefile_floor(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
     canonical = ci_shard_tests.read_canonical_cov_min()
     makefile_text = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
     assert "--cov-fail-under=$(COV_MIN)" in makefile_text
@@ -545,7 +547,7 @@ def test_canonical_cov_min_tracks_makefile_floor(tmp_path: Path) -> None:
         assert float(override_match.group(1)) == 90.0
 
     # Exercise the aggregate CLI default (no --cov-min) against a 7/8 (87.5%) sample package:
-    # passes at the repo Makefile floor (85%) and fails when the Makefile ratchets to 90%.
+    # passes with an 85% fixture Makefile and fails when the fixture Makefile ratchets to 90%.
     floor_pkg = tmp_path / "floor_pkg"
     floor_pkg.mkdir()
     (floor_pkg / "mod.py").write_text(
@@ -607,18 +609,21 @@ def test_canonical_cov_min_tracks_makefile_floor(tmp_path: Path) -> None:
         )
         assert res.returncode == 0, res.stdout + res.stderr
 
-    # Default Makefile (85%) passes through the real CLI without --cov-min.
+    # Independent 85% fixture Makefile passes through the real CLI without --cov-min.
+    baseline_mk = tmp_path / "Makefile.85"
+    baseline_mk.write_text("COV_MIN ?= 85\n", encoding="utf-8")
     assert ci_shard_tests.main([
         "aggregate",
         "--shards", "2",
         "--artifacts-dir", str(artifacts),
+        "--makefile", str(baseline_mk),
         "--require-coverage-core", "sysmon",
-        "--cov-xml", str(tmp_path / "floor-default.xml"),
+        "--cov-xml", str(tmp_path / "floor-85.xml"),
         *targets,
     ]) == 0
 
-    # Ratcheted Makefile (90%) fails through the real CLI without --cov-min.
-    ratcheted = tmp_path / "Makefile"
+    # Ratcheted 90% fixture Makefile fails through the real CLI without --cov-min.
+    ratcheted = tmp_path / "Makefile.90"
     ratcheted.write_text("COV_MIN ?= 90\n", encoding="utf-8")
     assert ci_shard_tests.read_canonical_cov_min(ratcheted) == 90.0
     with pytest.raises(RuntimeError, match=r"coverage report failed \(floor 90\.0%"):
@@ -631,6 +636,57 @@ def test_canonical_cov_min_tracks_makefile_floor(tmp_path: Path) -> None:
             "--cov-xml", str(tmp_path / "floor-ratchet.xml"),
             *targets,
         ])
+
+    # Independently verify the live repo Makefile default (no --makefile, no --cov-min)
+    # on a 100%-covered fixture so raising repo COV_MIN to 90 never breaks this test.
+    full_pkg = tmp_path / "full_pkg"
+    full_pkg.mkdir()
+    (full_pkg / "mod.py").write_text("def ok() -> int:\n    return 1\n", encoding="utf-8")
+    f1 = tmp_path / "test_full_1.py"
+    f1.write_text("def test_a() -> None:\n    from full_pkg.mod import ok\n    assert ok() == 1\n", encoding="utf-8")
+    f2 = tmp_path / "test_full_2.py"
+    f2.write_text("def test_b() -> None:\n    from full_pkg.mod import ok\n    assert ok() == 1\n", encoding="utf-8")
+    full_targets = [str(f1), str(f2)]
+    full_collected = ci_shard_tests.collect_nodeids(full_targets, cwd=REPO_ROOT)
+    full_artifacts = tmp_path / "full-artifacts"
+    for idx, nodeid in enumerate(full_collected, start=1):
+        shard_dir = full_artifacts / f"ci-shard-{idx}"
+        shard_dir.mkdir(parents=True, exist_ok=True)
+        manifest = shard_dir / f"manifest-{idx}.json"
+        manifest.write_text(
+            json.dumps({"shard_index": idx, "shard_count": 2, "nodeids": [nodeid]}),
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [
+                sys.executable, "-m", "pytest", *full_targets,
+                "-p", "tests.utils.ci_shard_plugin",
+                f"--cov={full_pkg}", "--cov-report=",
+                f"--ci-shard-file={manifest}",
+                f"--ci-shard-report={shard_dir / f'shard-report-{idx}.json'}",
+                "-p", "no:cacheprovider", "-q",
+            ],
+            cwd=REPO_ROOT,
+            env={**py_env, "COVERAGE_FILE": str(shard_dir / f"coverage.shard-{idx}")},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+
+    capsys.readouterr()
+    assert ci_shard_tests.main([
+        "aggregate",
+        "--shards", "2",
+        "--artifacts-dir", str(full_artifacts),
+        "--require-coverage-core", "sysmon",
+        "--cov-xml", str(tmp_path / "full-live.xml"),
+        *full_targets,
+    ]) == 0
+    cli_out = capsys.readouterr().out
+    summary_json = cli_out.split("=== CI shard verification summary ===", 1)[1].strip()
+    summary = cast(dict[str, object], json.loads(summary_json))
+    assert summary["cov_min"] == canonical
 
 
 def test_disk_monitor_samples_periodically_and_tracks_pytest_basetemp(
@@ -762,6 +818,27 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
             else:
                 assert proc.returncode != 0, (static_res, test_res, proc.stdout, proc.stderr)
 
+    # Both test and quality jobs collect the full unit+integration suite, so both must
+    # provision the native shared libraries (libGL/glib/xcb/atomic) before collection.
+    for job_key in ("test", "quality"):
+        job_steps = cast(list[dict[str, object]], jobs[job_key]["steps"])
+        deps_idx = next(
+            (
+                idx for idx, step in enumerate(job_steps)
+                if all(
+                    lib in str(step.get("run", ""))
+                    for lib in ("libatomic1", "libgl1", "libglib2.0-0t64", "libxcb1")
+                )
+            ),
+            None,
+        )
+        collect_idx = next(
+            idx for idx, step in enumerate(job_steps)
+            if "ci_shard_tests.py " in str(step.get("run", ""))
+        )
+        assert deps_idx is not None, f"{job_key} job must install native collection libraries"
+        assert deps_idx < collect_idx, f"{job_key} must install native libraries before collection"
+
     aggregate_step = next(
         step for step in quality_steps
         if "ci_shard_tests.py aggregate" in str(step.get("run", ""))
@@ -770,12 +847,13 @@ def test_ci_workflow_pins_actions_enables_sysmon_and_never_skips_quality_gate() 
     assert "--require-coverage-core sysmon" in agg_script
     assert "--cov-min" not in agg_script
 
-    # Container meta lane (`make test-meta`) must see the live workflow and Makefile.
+    # Container meta lane (`make test-meta`) must see the live workflow, Makefile, and compose.yaml.
     compose_data = cast(
         dict[str, object],
         yaml.safe_load((REPO_ROOT / "compose.yaml").read_text(encoding="utf-8")),
     )
     services = cast(dict[str, dict[str, object]], compose_data["services"])
     volumes = [str(v) for v in cast(list[object], services["therapy"]["volumes"])]
+    assert "./compose.yaml:/app/compose.yaml:ro" in volumes
     assert "./.github/workflows/ci.yml:/app/.github/workflows/ci.yml:ro" in volumes
     assert "./Makefile:/app/Makefile:ro" in volumes

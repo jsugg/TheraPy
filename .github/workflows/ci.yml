@@ -146,6 +146,13 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
 
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libatomic1 libgl1 libglib2.0-0t64 libxcb1 \
+            tesseract-ocr tesseract-ocr-eng tesseract-ocr-spa tesseract-ocr-por age ffmpeg
+
       - name: Sync locked dependencies
         run: uv sync --locked
 
