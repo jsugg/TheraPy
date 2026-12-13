@@ -561,48 +561,32 @@ _STATEMENT_NP_DETS: frozenset[str] = frozenset(
 
 
 def _term_is_subject_in_statement(head: str, statement: str) -> bool:
-    """Return True only when ``head`` appears in ``statement`` outside a prepositional phrase."""
-    s_toks = _normalize_reply(statement).split()
-    if not s_toks:
-        return False
-    for idx, tok in enumerate(s_toks):
-        if not _term_matches_clause(
-            head, {tok}, _stemmed_terms(tok), _concept_tokens(tok)
-        ):
-            continue
-        j = idx - 1
-        skipped_modifier = False
-        while j >= 0:
-            prev = s_toks[j]
-            if prev in _STATEMENT_NP_DETS and not (
-                prev == "a" and j > 0 and s_toks[j - 1] not in _ARTICLE_A_CLAUSE_OPENERS
-            ):
-                j -= 1
+    """Return True only when ``head`` occupies grammatical subject position in ``statement``.
+
+    Rejects both prepositional objects (``Learning French with your teacher``) and
+    direct/indirect verb objects (``Teaching your brother French``).
+    """
+    clauses = re.split(r"[.;!?]+", statement)
+    for clause in clauses:
+        for subclause in _COORD_CONJ_RE.split(clause):
+            s_toks = _normalize_reply(subclause).split()
+            if not s_toks:
                 continue
-            if prev in _POSSESSIVE_OBJECT_PREPS:
-                # Clause-initial Portuguese feminine article "A sua professora..."
-                # is a subject determiner, not an object preposition.
-                if prev == "a" and (
-                    j == 0 or s_toks[j - 1] in _ARTICLE_A_CLAUSE_OPENERS
+            for idx, tok in enumerate(s_toks):
+                if not _term_matches_clause(
+                    head, {tok}, _stemmed_terms(tok), _concept_tokens(tok)
                 ):
-                    j -= 1
                     continue
-                break
-            if not skipped_modifier and len(prev) >= 3 and j > 0 and s_toks[j - 1] in _STATEMENT_NP_DETS | _POSSESSIVE_OBJECT_PREPS:
-                skipped_modifier = True
-                j -= 1
-                continue
-            break
-        in_prep_phrase = (
-            j >= 0
-            and s_toks[j] in _POSSESSIVE_OBJECT_PREPS
-            and not (
-                s_toks[j] == "a"
-                and (j == 0 or s_toks[j - 1] in _ARTICLE_A_CLAUSE_OPENERS)
-            )
-        )
-        if not in_prep_phrase:
-            return True
+                # Walk backwards from `idx`: in SVO (EN/ES/PT), a subject NP
+                # may only be preceded by clause-leading determiners/articles/
+                # possessives/openers (never by a verb like "teaching" or a
+                # preposition like "with").
+                prefix = s_toks[:idx]
+                if all(
+                    w in _STATEMENT_NP_DETS or w in _ARTICLE_A_CLAUSE_OPENERS
+                    for w in prefix
+                ):
+                    return True
     return False
 
 

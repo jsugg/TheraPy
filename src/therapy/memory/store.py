@@ -5442,6 +5442,19 @@ class MemoryStore:
             _snapshot_immediate.reset(token)
 
     @contextmanager
+    def hold_memory_revision_guard(self) -> Generator[tuple[str, int, int], None, None]:
+        """Hold an off-loop BEGIN IMMEDIATE read of owner memory revision across provider entry."""
+        from therapy.database import owner_memory_revision as db_owner_memory_revision
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield db_owner_memory_revision(connection)
+            finally:
+                if getattr(self._thread_local, "conn", None) is connection:
+                    connection.rollback()
+
+    @contextmanager
     def hold_responder_handoff(
         self, session_id: str, expected_generation: str
     ) -> Generator[tuple[str, int, int], None, None]:

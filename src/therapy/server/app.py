@@ -3985,8 +3985,12 @@ def boundaries() -> dict[str, object]:
 @app.post("/api/graph/boundaries/preview")
 def preview_boundary(body: BoundaryRequest) -> dict[str, object]:
     """Dry-run preview of derived memories matching a privacy boundary."""
+    from therapy.knowledge.user_model import BoundaryEvaluationUnavailableError
+
     try:
         preview = _model().preview_boundary(body.kind, body.value)
+    except BoundaryEvaluationUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {"preview": preview}
@@ -3995,12 +3999,17 @@ def preview_boundary(body: BoundaryRequest) -> dict[str, object]:
 @app.post("/api/graph/boundaries")
 def add_boundary(body: BoundaryRequest) -> dict[str, object]:
     """Add a `never_store` pattern or `never_initiate` topic."""
-    from therapy.knowledge.user_model import BoundaryPreviewMismatch
+    from therapy.knowledge.user_model import (
+        BoundaryEvaluationUnavailableError,
+        BoundaryPreviewMismatch,
+    )
 
     try:
         counts, created = _model().add_boundary_with_status(
             body.kind, body.value, expected_total=body.expected_total
         )
+    except BoundaryEvaluationUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except BoundaryPreviewMismatch as exc:
         raise HTTPException(
             status_code=409,

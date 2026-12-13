@@ -577,3 +577,74 @@ def test_needs_revalidation_claim_card_exposes_confirm_action(
     assert confirm_btns.count() == 1
     assert confirm_btns.first.is_visible()
     assert card.locator(".claim-decide button").count() == 1
+
+
+def test_never_store_preview_names_uploaded_original_documents_at_320px(
+    app: AppHarness,
+) -> None:
+    """R14 P1 #3: erase confirmation warns about uploaded original files with singular/plural grammar at 320 px."""
+    app.page.set_viewport_size({"width": 320, "height": 740})
+    _stub_workspace(app, claims=0, conversations=0)
+    _open_data_panel(app)
+
+    # 1. Single uploaded document only -> singular "1 uploaded document" + "1 uploaded original file".
+    app.api["/api/graph/boundaries/preview"] = {
+        "preview": {
+            "kind": "never_store",
+            "value": "cobalt",
+            "graph_claims": 0,
+            "inbox_rows": 0,
+            "summaries": 0,
+            "research_documents": 1,
+            "matching_sessions_kept": 0,
+            "total": 1,
+            "sample_statements": [],
+        }
+    }
+    app.page.select_option("#boundary-kind", "never_store")
+    app.page.fill("#boundary-value", "cobalt")
+    app.page.click("#boundary-form button[type='submit']")
+    sheet = app.page.locator(".sheet[role='dialog']").first
+    sheet.wait_for(state="visible", timeout=3_000)
+    doc_wording = sheet.inner_text()
+    assert "1 uploaded document" in doc_wording
+    assert "1 uploaded original file" in doc_wording
+    assert "memories" not in doc_wording.lower().split("blocks future")[0]
+    overflow = app.page.evaluate(
+        """() => {
+            const dialog = document.querySelector(".sheet[role='dialog']");
+            const rect = dialog.getBoundingClientRect();
+            const kids = [...dialog.querySelectorAll("button, p, h2, h3, li")];
+            const out = kids.filter((el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && (r.right > rect.right + 1 || r.left < rect.left - 1);
+            }).length;
+            return { dialogOverflow: rect.right > window.innerWidth + 1 || rect.left < -1, childOverflow: out };
+        }"""
+    )
+    assert overflow == {"dialogOverflow": False, "childOverflow": 0}
+    sheet.locator("button").last.click()
+    sheet.wait_for(state="hidden", timeout=3_000)
+
+    # 2. Mixed derived memories + uploaded document -> names both clearly.
+    app.api["/api/graph/boundaries/preview"] = {
+        "preview": {
+            "kind": "never_store",
+            "value": "cobalt",
+            "graph_claims": 1,
+            "inbox_rows": 0,
+            "summaries": 0,
+            "research_documents": 2,
+            "matching_sessions_kept": 0,
+            "total": 3,
+            "sample_statements": [],
+        }
+    }
+    app.page.click("#boundary-form button[type='submit']")
+    sheet.wait_for(state="visible", timeout=3_000)
+    mixed_wording = sheet.inner_text()
+    assert "1 memory" in mixed_wording
+    assert "2 uploaded documents" in mixed_wording
+    assert "uploaded original files" in mixed_wording
+    sheet.locator("button").last.click()
+    sheet.wait_for(state="hidden", timeout=3_000)

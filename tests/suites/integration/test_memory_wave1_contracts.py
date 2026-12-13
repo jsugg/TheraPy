@@ -3232,3 +3232,430 @@ def test_r13_handoff_sources_language_and_voice_loop_contracts(
                 mp, _send_typed, new_session=False, resume_session_id=v_sid, runner=runner
             )
     assert loop_hits == [], loop_hits
+
+
+def test_r14_dispatch_concurrency_sources_formats_and_language_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Permanent regression checks for all Wave 1 R14 P1 and P2 findings."""
+    import base64
+    import io
+    import time
+    import zlib
+    from collections.abc import Awaitable
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event, Timer
+
+    import httpx
+    import pymupdf
+    from PIL import Image, ImageDraw
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.suites.integration.test_research import SemanticEmbedder
+    from therapy.data import DataSovereignty
+    from therapy.dialogue import text_turn as tt_mod
+    from therapy.dialogue.text_turn import (
+        TextTurnService,
+        _empty_turn_context,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.knowledge.context import ContextAssembler
+    from therapy.knowledge.insight import DeliveredInsight, reflection_surfaced_in_reply
+    from therapy.knowledge.research import ResearchKB
+    from therapy.knowledge.research_ingest import ORIGINAL_TEXT_EXTRACTOR_VERSION
+    from therapy.knowledge.user_model import (
+        BoundaryEvaluationUnavailableError,
+        meaningful_topic_overlap,
+    )
+    from therapy.observability import telemetry
+    from therapy.server import app as server_app
+
+    # 1. R14 P1 #2: Two concurrent HTTP turns on the same event loop must not deadlock on
+    #    hold_responder_handoff vs accept_http_turn (both return 200 promptly).
+    d_http = tmp_path / "r14-http-concurrent"
+    d_http.mkdir()
+    with monkeypatch.context() as mp:
+        _reset_app_singletons()
+        mp.setenv("THERAPY_DATA_DIR", str(d_http))
+        data_h = DataSovereignty(d_http)
+        s1 = data_h.store.create_session()
+        s2 = data_h.store.create_session()
+
+        class _MinCtx:
+            def assemble(self, *_a: object, **_kw: object) -> TurnContext:
+                return _empty_turn_context()
+
+        class _OkResp:
+            async def respond(
+                self, text: str, context: TurnContext, **_kw: object
+            ) -> str:
+                del text, context
+                return "Okay."
+
+        svc_h = TextTurnService(
+            store=data_h.store,
+            model=data_h.model,
+            context=_MinCtx(),  # type: ignore[arg-type]
+            responder=_OkResp(),
+        )
+        mp.setattr(server_app, "_text_turn_service", lambda: svc_h)
+        mp.setattr(server_app, "_prewarm_done", True)
+        orig_hold = data_h.store.hold_responder_handoff
+
+        async def _run_concurrent() -> list[int]:
+            wake = asyncio.Event()
+            before_turn = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            actual_turn = svc_h.turn
+            calls = 0
+
+            async def _sched(*args: object, **kwargs: object) -> object:
+                if kwargs.get("session_id") == s2:
+                    before_turn.set()
+                    await wake.wait()
+                else:
+                    await before_turn.wait()
+                return await actual_turn(*args, **kwargs)  # type: ignore[arg-type]
+
+            @contextmanager
+            def _observe(s: str, g: str) -> Generator[tuple[str, int, int], None, None]:
+                nonlocal calls
+                with orig_hold(s, g) as rev:
+                    if s == s1:
+                        calls += 1
+                        if calls == 2:
+                            loop.call_soon_threadsafe(wake.set)
+                    yield rev
+
+            mp.setattr(svc_h, "turn", _sched)
+            mp.setattr(data_h.store, "hold_responder_handoff", _observe)
+            async with httpx.AsyncClient(
+                base_url="http://testserver",
+                transport=httpx.ASGITransport(
+                    app=server_app.app, raise_app_exceptions=False
+                ),
+            ) as client:
+                async def _post(sid_val: str, msg: str) -> int:
+                    r = await client.post(
+                        "/api/turn",
+                        json={"session_id": sid_val, "text": msg, "language": "en"},
+                    )
+                    if sid_val == s1:
+                        wake.set()
+                    return r.status_code
+
+                t0 = time.monotonic()
+                codes = list(
+                    await asyncio.gather(_post(s2, "Second"), _post(s1, "First"))
+                )
+                assert time.monotonic() - t0 < 5.0
+                return codes
+
+        assert asyncio.run(_run_concurrent()) == [200, 200]
+
+    # 2. R14 P2 #13: Cancelling a turn queued behind a busy REALTIME worker returns promptly (< 0.45s).
+    d_cancel = tmp_path / "r14-cancel"
+    d_cancel.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d_cancel))
+        data_c = DataSovereignty(d_cancel)
+        sid_c = data_c.store.create_session()
+        used_c: list[bool] = []
+
+        class _NeverResp:
+            async def respond(
+                self, text: str, context: TurnContext, **_kw: object
+            ) -> str:
+                del text, context
+                used_c.append(True)
+                return "Okay."
+
+        class _MinCtx2:
+            def assemble(self, *_a: object, **_kw: object) -> TurnContext:
+                return _empty_turn_context()
+
+        svc_c = TextTurnService(
+            store=data_c.store,
+            model=data_c.model,
+            context=_MinCtx2(),  # type: ignore[arg-type]
+            responder=_NeverResp(),
+        )
+        keep_busy = Event()
+        queued = Event()
+        orig_exec = telemetry.executor_for
+        orig_run = tt_mod.run_in_thread
+        with ThreadPoolExecutor(1) as single_rt:
+            def _select_exec(kind: telemetry.WorkloadClass) -> ThreadPoolExecutor:
+                return (
+                    single_rt
+                    if kind == telemetry.WorkloadClass.REALTIME
+                    else orig_exec(kind)
+                )
+
+            mp.setattr(telemetry, "executor_for", _select_exec)
+
+            async def _obs_run(
+                lane: telemetry.WorkloadClass, fn: object, *a: object, **kw: object
+            ) -> object:
+                if getattr(fn, "__name__", "") == "_hold_handoff":
+                    single_rt.submit(keep_busy.wait, 4.0)
+                    queued.set()
+                return await orig_run(lane, fn, *a, **kw)  # type: ignore[arg-type]
+
+            mp.setattr(tt_mod, "run_in_thread", _obs_run)
+
+            async def _cancel_queued() -> None:
+                task = asyncio.create_task(svc_c.turn("Hello", "en", session_id=sid_c))
+                assert await asyncio.to_thread(queued.wait, 4.0)
+                timer = Timer(0.8, keep_busy.set)
+                timer.start()
+                try:
+                    t0 = time.monotonic()
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                    assert time.monotonic() - t0 < 0.45
+                    assert not used_c
+                finally:
+                    keep_busy.set()
+                    timer.cancel()
+
+            asyncio.run(_cancel_queued())
+
+    # 3. R14 P1 #7: Inline PDF image alongside an unused XObject resource still triggers OCR.
+    img = Image.new("L", (400, 120), 255)
+    ImageDraw.Draw(img).text((20, 40), "COBALT", fill=0)
+    png_buf = io.BytesIO()
+    img.save(png_buf, format="PNG")
+    png_bytes = png_buf.getvalue()
+    inline_data = base64.a85encode(zlib.compress(img.tobytes())) + b"~>"
+    with pymupdf.open() as mpdf:
+        mpage = mpdf.new_page(width=860, height=400)
+        logo = io.BytesIO()
+        Image.new("RGB", (40, 30), "white").save(logo, format="PNG")
+        mpage.insert_image(pymupdf.Rect(5, 5, 45, 35), stream=logo.getvalue())  # pyright: ignore[reportUnknownMemberType]
+        mpdf.update_stream(cast(list[int], mpage.get_contents())[0], b"")  # pyright: ignore[reportUnknownMemberType]
+        mpage.insert_text(  # pyright: ignore[reportUnknownMemberType]
+            (30, 205),
+            "This caption describes the garden picture printed on this page.",
+            fontsize=14,
+        )
+        ref = cast(list[int], mpage.get_contents())[-1]
+        ops = cast(bytes, mpdf.xref_stream(ref)) + (  # pyright: ignore[reportUnknownMemberType]
+            f"\nq 810 0 0 114 25 240 cm\nBI /W {img.width} /H {img.height} "
+            "/BPC 8 /CS /G /F [/ASCII85Decode /FlateDecode] ID\n"
+        ).encode() + inline_data + b"\nEI\nQ\n"
+        mpdf.update_stream(ref, ops)  # pyright: ignore[reportUnknownMemberType]
+        inline_unused_pdf = bytes(mpdf.tobytes(deflate=True))  # pyright: ignore[reportUnknownMemberType]
+
+    d_pdf = tmp_path / "r14-inline-unused"
+    d_pdf.mkdir()
+    data_pdf = DataSovereignty(d_pdf)
+    kb_pdf = ResearchKB(d_pdf, embedder=SemanticEmbedder())
+    kb_pdf.ingest_bytes(inline_unused_pdf, "guide.pdf", "application/pdf")
+    prev_pdf = data_pdf.model.preview_boundary("never_store", "cobalt")
+    assert prev_pdf["research_documents"] == 1
+    assert data_pdf.model.add_boundary("never_store", "cobalt", expected_total=prev_pdf["total"])["research_documents_removed"] == 1
+
+    # 4. R14 P1 #8: Multipage TIFF matches text on page 2.
+    garden_img = Image.new("RGB", (400, 120), "white")
+    ImageDraw.Draw(garden_img).text((20, 40), "Garden sunlight", fill="black")
+    tiff_buf = io.BytesIO()
+    garden_img.save(tiff_buf, format="TIFF", save_all=True, append_images=[img.convert("RGB")])
+    tiff_bytes = tiff_buf.getvalue()
+    d_tiff = tmp_path / "r14-tiff"
+    d_tiff.mkdir()
+    data_tiff = DataSovereignty(d_tiff)
+    kb_tiff = ResearchKB(d_tiff, embedder=SemanticEmbedder())
+    kb_tiff.ingest_bytes(tiff_bytes, "scan.tiff", "image/tiff")
+    prev_tiff = data_tiff.model.preview_boundary("never_store", "cobalt")
+    assert prev_tiff["research_documents"] == 1
+    assert data_tiff.model.add_boundary("never_store", "cobalt", expected_total=prev_tiff["total"])["research_documents_removed"] == 1
+
+    # 5. R14 P1 #11 & #12: Literal "## Page 7" / "<!-- anchor:cobalt -->" after block correction,
+    #    and trailing Markdown heading "## Cobalt".
+    for label, raw_bytes, fname, mtype, term, correct in (
+        ("md-tail", b"# Growth\n\nA garden checklist.\n\n## Cobalt\n", "guide.md", "text/markdown", "cobalt", False),
+        ("lit-page", b"## Page 7", "guide.txt", "text/plain", "page", True),
+        ("lit-anchor", b"<!-- anchor:cobalt -->", "guide.txt", "text/plain", "cobalt", True),
+    ):
+        d_lit = tmp_path / f"r14-{label}"
+        d_lit.mkdir()
+        data_lit = DataSovereignty(d_lit)
+        kb_lit = ResearchKB(d_lit, embedder=SemanticEmbedder())
+        doc_id = int(kb_lit.ingest_bytes(raw_bytes, fname, mtype)["document_id"])
+        if correct:
+            detail = kb_lit.document(doc_id)
+            assert detail is not None
+            for blk in cast(list[dict[str, object]], detail["blocks"]):
+                assert kb_lit.correct_block(doc_id, str(blk["anchor"]), "A garden checklist.")
+        prev_lit = data_lit.model.preview_boundary("never_store", term)
+        assert prev_lit["research_documents"] == 1, label
+        assert data_lit.model.add_boundary("never_store", term, expected_total=prev_lit["total"])["research_documents_removed"] == 1
+
+    # 6. R14 P1 #4, #5 & #6: Offline export never promotes stale v1 cache to current version,
+    #    live offline preview/apply fails closed on stale unevaluable PDF, and online restore of a
+    #    legacy cache-free backup persists extracted original text for subsequent offline purge.
+    empty_tess = tmp_path / "r14-empty-tess"
+    empty_tess.mkdir()
+    d_stale = tmp_path / "r14-stale-pdf"
+    d_stale.mkdir()
+    data_st = DataSovereignty(d_stale)
+    kb_st = ResearchKB(d_stale, embedder=SemanticEmbedder())
+    st_doc = int(kb_st.ingest_bytes(inline_unused_pdf, "guide.pdf", "application/pdf")["document_id"])
+    with data_st.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+        with conn:
+            conn.execute(
+                "UPDATE research_original_text SET text = 'Caption only.', extractor_version = 1 WHERE doc_id = ?",
+                (st_doc,),
+            )
+            conn.execute("DELETE FROM research_blocks WHERE doc_id = ? AND text LIKE '%cobalt%'", (st_doc,))
+            conn.execute(
+                "UPDATE research_blocks SET text = 'Caption only.' WHERE doc_id = ?",
+                (st_doc,),
+            )
+    with monkeypatch.context() as mp:
+        mp.setenv("TESSDATA_PREFIX", str(empty_tess))
+        # P1 #5: live preview/apply refuses to return 0 when stale original cannot be evaluated offline.
+        with pytest.raises(BoundaryEvaluationUnavailableError):
+            data_st.model.preview_boundary("never_store", "cobalt")
+        with pytest.raises(BoundaryEvaluationUnavailableError):
+            data_st.model.add_boundary("never_store", "cobalt")
+        assert data_st.model.boundaries() == []
+        # P1 #4: offline export keeps version 1 (does not promote incomplete cache).
+        offline_snap = data_st.export_snapshot()
+        assert int(cast(int, offline_snap["research_original_texts_version"])) < ORIGINAL_TEXT_EXTRACTOR_VERSION
+    # Back online: purge live doc, restore offline export -> re-extracts and purges cobalt!
+    prev_on = data_st.model.preview_boundary("never_store", "cobalt")
+    assert prev_on["research_documents"] == 1
+    data_st.model.add_boundary("never_store", "cobalt", expected_total=prev_on["total"])
+    data_st.restore_snapshot(offline_snap)
+    assert kb_st.export_all()["documents"] == []
+
+    # P1 #6: online restore of legacy cache-free backup populates research_original_text for offline purge.
+    d_leg = tmp_path / "r14-legacy-online"
+    d_leg.mkdir()
+    data_leg = DataSovereignty(d_leg)
+    kb_leg = ResearchKB(d_leg, embedder=SemanticEmbedder())
+    leg_doc = int(kb_leg.ingest_bytes(png_bytes, "scan.png", "image/png")["document_id"])
+    leg_det = kb_leg.document(leg_doc)
+    assert leg_det is not None
+    for blk in cast(list[dict[str, object]], leg_det["blocks"]):
+        assert kb_leg.correct_block(leg_doc, str(blk["anchor"]), "Plant more tulips.")
+    leg_snap = data_leg.export_snapshot()
+    leg_snap.pop("research_original_texts", None)
+    leg_snap.pop("research_original_texts_version", None)
+    leg_snap.pop("research_original_text_versions", None)
+    prev_orc = data_leg.model.preview_boundary("never_store", "orchid")
+    data_leg.model.add_boundary("never_store", "orchid", expected_total=prev_orc["total"])
+    data_leg.restore_snapshot(leg_snap)
+    with monkeypatch.context() as mp:
+        mp.setenv("TESSDATA_PREFIX", str(empty_tess))
+        prev_off = data_leg.model.preview_boundary("never_store", "cobalt")
+        assert prev_off["research_documents"] == 1
+        assert data_leg.model.add_boundary("never_store", "cobalt", expected_total=prev_off["total"])["research_documents_removed"] == 1
+
+    # 7. R14 P1 #9, #10 & P2 #14: Direct-object role inversion, train-ticket for Alex, direct Minecraft questions.
+    def _ins14(claim: str) -> DeliveredInsight:
+        return {
+            "insight_id": "14",
+            "delivery_token": "tok-r14",
+            "claim_kind": "node",
+            "claim_id": 14,
+            "reflection": f"Notice: {claim}",
+        }
+
+    assert reflection_surfaced_in_reply("Your brother is teaching you French. Is that right?", _ins14("Teaching your brother French")) is False
+    assert reflection_surfaced_in_reply("You are teaching your brother French. Is that right?", _ins14("Teaching your brother French")) is True
+    for claim, query, expected in (
+        ("Alex organizes piano rehearsals", "Can we talk about booking a train ticket for Alex?", False),
+        ("Alex organiza ensayos de piano", "¿Podemos hablar de los billetes de tren para Alex?", False),
+        ("Alex organiza ensaios de piano", "Podemos falar dos bilhetes de trem para Alex?", False),
+        ("Minecraft calms me after rehearsals", "How can I improve my Minecraft builds?", True),
+        ("Minecraft calma mis nervios", "¿Cómo puedo mejorar mis mapas de Minecraft?", True),
+        ("Minecraft acalma meus nervos", "Como posso melhorar meus mapas de Minecraft?", True),
+    ):
+        assert meaningful_topic_overlap(query, claim) is expected, (claim, query)
+
+    # 8. R14 P1 #1: Pipecat ordinary dispatch strips memory edited after _validate_request_memory returns.
+    from tests.suites.integration import (
+        test_memory_recall_stays_off_the_event_loop as recall_mod,
+    )
+    from tests.suites.integration import test_voice_turn_pipeline as voice_mod
+    from tests.utils.voice_pipeline_scenario import finalizing_runner
+    from therapy.integrations.pipecat import pipeline as pipe_mod
+
+    d_v = tmp_path / "r14-voice-handoff"
+    d_v.mkdir()
+    data_v = DataSovereignty(d_v)
+    sid_v = data_v.store.create_session()
+    goal_v = "Plant orange tulips in the garden"
+    node_v = data_v.model.add_user_statement("goal", goal_v)
+    assert node_v is not None
+    words_v = "Please answer my garden question."
+    asm_v = ContextAssembler(data_v.model, data_v.store, embedder=SemanticEmbedder())
+    with monkeypatch.context() as mp:
+        mp.setenv("THERAPY_DATA_DIR", str(d_v))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+
+        def _make_asm(*_a: object, **_kw: object) -> ContextAssembler:
+            return asm_v
+
+        mp.setattr(pipe_mod, "ContextAssembler", _make_asm)
+        mp.setattr(
+            pipe_mod,
+            "SmallWebRTCTransport",
+            voice_mod._RecordingTransport,  # pyright: ignore[reportPrivateUsage]
+        )
+        ordinary_msgs = recall_mod._first_reply_messages(mp)  # pyright: ignore[reportPrivateUsage]
+        edited_after_validate: list[bool] = []
+        orig_pipe_run = pipe_mod.run_in_thread
+
+        async def _mutate_after_validate(
+            lane: telemetry.WorkloadClass, fn: object, *a: object, **kw: object
+        ) -> object:
+            res: object = cast(object, await orig_pipe_run(lane, fn, *a, **kw))  # type: ignore[arg-type]
+            if (
+                getattr(fn, "__name__", "") == "_memory_privacy_revision"
+                and not edited_after_validate
+                and any(
+                    t["role"] == "user" for t in data_v.store.session_turns(sid_v)
+                )
+            ):
+                edited_after_validate.append(True)
+                assert await asyncio.to_thread(
+                    data_v.model.delete_node, node_v
+                )
+            return res
+
+        mp.setattr(pipe_mod, "run_in_thread", _mutate_after_validate)
+
+        def _has_target_words(ms: list[object]) -> bool:
+            return any(
+                isinstance(m, dict)
+                and cast(dict[str, object], m).get("role") == "user"
+                and cast(dict[str, object], m).get("content") == words_v
+                for m in ms
+            )
+
+        async def _send_v(
+            handler: Callable[[object, dict[str, object], str], Awaitable[None]],
+            transport: object,
+        ) -> None:
+            await handler(transport, {"type": "user_text", "text": words_v}, "client")
+            await voice_mod._until(  # pyright: ignore[reportPrivateUsage]
+                lambda: any(_has_target_words(ms) for ms in ordinary_msgs),
+                "provider saw question",
+                8,
+            )
+
+        with finalizing_runner(12) as runner_v:
+            voice_mod._run_bot_with_delivery(  # pyright: ignore[reportPrivateUsage]
+                mp, _send_v, new_session=False, resume_session_id=sid_v, runner=runner_v
+            )
+        target_msgs = [ms for ms in ordinary_msgs if _has_target_words(ms)]
+        assert edited_after_validate == [True]
+        assert target_msgs
+        assert goal_v not in str(recall_mod._memory_notes(target_msgs[0]))  # pyright: ignore[reportPrivateUsage]

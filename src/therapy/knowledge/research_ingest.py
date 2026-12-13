@@ -6,7 +6,7 @@ import io
 import logging
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
@@ -352,7 +352,7 @@ class TesseractOCR:
         return result
 
 
-ORIGINAL_TEXT_EXTRACTOR_VERSION = 2
+ORIGINAL_TEXT_EXTRACTOR_VERSION = 3
 
 _GENERATED_MARKUP_RE = re.compile(
     r"<!--\s*anchor:[^>]*-->|\[OCR REVIEW REQUIRED\]|^##\s+Page\s+\d+\s*$",
@@ -436,38 +436,51 @@ class _SafeHTMLParser(HTMLParser):
 def _text_blocks(text: str, *, markdown: bool) -> list[SourceBlock]:
     result: list[SourceBlock] = []
     heading: str | None = None
+    heading_emitted = True
     section_counts: dict[str, int] = {}
     paragraph: list[str] = []
 
-    def flush() -> None:
-        if not paragraph:
-            return
-        body = _normalize(" ".join(paragraph))
-        paragraph.clear()
-        if not body:
-            return
-        section = _slug(heading or "document")
+    def emit_block(body: str, block_heading: str | None) -> None:
+        section = _slug(block_heading or "document")
         section_counts[section] = section_counts.get(section, 0) + 1
         result.append(
             SourceBlock(
                 anchor=f"section-{section}-block-{section_counts[section]}",
                 text=body,
                 extraction_method="digital",
-                heading=heading,
+                heading=block_heading,
                 confidence=1.0,
             )
         )
+
+    def flush() -> None:
+        nonlocal heading_emitted
+        if not paragraph:
+            return
+        body = _normalize(" ".join(paragraph))
+        paragraph.clear()
+        if not body:
+            return
+        emit_block(body, heading)
+        heading_emitted = True
 
     for line in text.splitlines():
         match = _HEADING_RE.match(line) if markdown else None
         if match:
             flush()
-            heading = _normalize(match.group(2))
+            if heading is not None and not heading_emitted:
+                emit_block(heading, heading)
+                heading_emitted = True
+            next_heading = _normalize(match.group(2))
+            heading = next_heading or None
+            heading_emitted = heading is None
         elif line.strip():
             paragraph.append(line)
         else:
             flush()
     flush()
+    if heading is not None and not heading_emitted:
+        emit_block(heading, heading)
     return result
 
 
@@ -616,7 +629,13 @@ def _pdf_blocks(
                 else []
             )
             get_image_info_fn = getattr(loaded_page, "get_image_info", None)
-            raw_image_info = get_image_info_fn() if callable(get_image_info_fn) else ()
+            if callable(get_image_info_fn):
+                try:
+                    raw_image_info = get_image_info_fn(xrefs=True)
+                except TypeError:
+                    raw_image_info = get_image_info_fn()
+            else:
+                raw_image_info = ()
             page_image_info: list[object] = (
                 list(cast(Sequence[object], raw_image_info))
                 if isinstance(raw_image_info, Sequence)
@@ -638,10 +657,10 @@ def _pdf_blocks(
                     skipped_ocr_runs += 1
                     continue
                 # Mixed page with digital caption AND XObject image(s): OCR each XObject image.
+                seen_xrefs: set[int] = set()
                 if page_images:
                     extract_image_fn = getattr(document, "extract_image", None)
                     if callable(extract_image_fn):
-                        seen_xrefs: set[int] = set()
                         for img_idx, img_info in enumerate(page_images, start=1):
                             if (
                                 not isinstance(img_info, Sequence)
@@ -675,8 +694,19 @@ def _pdf_blocks(
                                 blocks.extend(ocr_img_blocks)
                                 if not ocr_metadata:
                                     ocr_metadata = local_backend.metadata
-                    if not page_image_info or len(page_image_info) <= len(page_images):
-                        continue
+                # Check whether every displayed image on the page was already
+                # covered by an extracted XObject xref. Inline images (BI..ID..EI)
+                # report xref == 0 (even when unused XObjects exist on the page),
+                # so render and OCR the page whenever any displayed image is uncovered.
+                has_uncovered_displayed_image = any(
+                    not isinstance(info, Mapping)
+                    or not isinstance(cast(Mapping[object, object], info).get("xref"), int)
+                    or int(cast(int, cast(Mapping[object, object], info)["xref"])) <= 0
+                    or int(cast(int, cast(Mapping[object, object], info)["xref"])) not in seen_xrefs
+                    for info in page_image_info
+                )
+                if not has_uncovered_displayed_image:
+                    continue
                 # Mixed page containing displayed inline image(s) (BI..ID..EI):
                 # render the page pixmap and OCR it alongside the digital blocks.
                 if local_backend is None:
@@ -748,13 +778,30 @@ def _image_blocks(
         image = Image.open(io.BytesIO(data))
     except Exception as exc:
         raise ValueError("invalid image source") from exc
-    if image.width * image.height > MAX_IMAGE_PIXELS:
-        raise ValueError("image exceeds pixel limit")
+    raw_frames = getattr(image, "n_frames", 1)
+    frame_count = raw_frames if isinstance(raw_frames, int) and raw_frames >= 1 else 1
+    if frame_count > MAX_SOURCE_PAGES:
+        raise ValueError("image exceeds page limit")
     local_backend = backend or TesseractOCR()
-    return (
-        _ocr_blocks(image, local_backend, prefix="image-1", page=1),
-        local_backend.metadata,
-    )
+    blocks: list[SourceBlock] = []
+    total_pixels = 0
+    for frame_index in range(frame_count):
+        if frame_count > 1:
+            image.seek(frame_index)
+        frame_pixels = image.width * image.height
+        total_pixels += frame_pixels
+        if frame_pixels > MAX_IMAGE_PIXELS or total_pixels > MAX_IMAGE_PIXELS * MAX_SOURCE_PAGES:
+            raise ValueError("image exceeds pixel limit")
+        page_num = frame_index + 1
+        blocks.extend(
+            _ocr_blocks(
+                image.copy() if frame_count > 1 else image,
+                local_backend,
+                prefix=f"image-{page_num}",
+                page=page_num,
+            )
+        )
+    return blocks, local_backend.metadata
 
 
 def _markdown(blocks: list[SourceBlock]) -> str:

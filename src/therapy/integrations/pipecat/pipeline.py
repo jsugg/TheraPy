@@ -8971,6 +8971,11 @@ class _ForegroundReplyDeadline(FrameProcessor):
         barged_in: Callable[[Iterable[object]], tuple[_BargedInReply, ...]] = lambda _turns: (),
         prepare_voice_reply: Callable[[_ReplyRequestFrame], tuple[Frame, ...]] | None = None,
         validate_memory: Callable[[LLMContextFrame], Awaitable[None]] | None = None,
+        dispatch_with_memory_guard: Callable[
+            [LLMContextFrame, Callable[[], Coroutine[object, object, None]]],
+            Awaitable[None],
+        ]
+        | None = None,
     ) -> None:
         _initialize_frame_processor(self)
         self._typed_request_arrived = typed_request_arrived
@@ -8987,6 +8992,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
         self._prepare_shared = prepare_shared
         self._prepare_voice_reply = prepare_voice_reply
         self._validate_memory = validate_memory
+        self._dispatch_with_memory_guard = dispatch_with_memory_guard
         self._dispatch_reconnect = dispatch_reconnect
         self._on_dropped = on_dropped
 
@@ -9122,6 +9128,13 @@ class _ForegroundReplyDeadline(FrameProcessor):
             if not self._finalizer.dispatch_provider(epoch):
                 return
             frame.metadata[_PROVIDER_REQUEST_TOKEN] = token
+            if self._dispatch_with_memory_guard is not None:
+                guarded_frame = frame
+                await self._dispatch_with_memory_guard(
+                    guarded_frame,
+                    lambda: self.push_frame(guarded_frame, direction),
+                )
+                return
         await self.push_frame(frame, direction)
 
 
@@ -17706,30 +17719,47 @@ async def run_bot(
 
         async def generate(effective: ReplyDispatch) -> str:
             nonlocal current
+            from therapy.dialogue.handoff import run_with_handoff_guard
+
             current = effective
-            memory_stale = (
+            pre_stale = (
                 guarded_memory_rev is not None
                 and await _read_memory_privacy_revision() != guarded_memory_rev
             )
 
-            def messages() -> list[Message]:
-                prompt = build_system_prompt(
-                    persona, style=effective.context.style,
-                    style_user_set=effective.context.style_user_set,
-                    crisis_country=effective.context.country, override=effective.override,
+            def _invoke_policy(
+                live_rev: tuple[str, int, int],
+            ) -> Coroutine[object, object, str]:
+                final_stale = pre_stale or (
+                    guarded_memory_rev is not None and live_rev != guarded_memory_rev
                 )
-                return [
-                    {"role": "system", "content": prompt},
-                    *[
-                        {"role": message["role"], "content": content}
-                        for message in frame.context.get_messages()[1:]
-                        if isinstance(message, dict)
-                        and isinstance(content := message.get("content"), str)
-                        and not (memory_stale and _is_memory_note(message))
-                    ],
-                ]
 
-            return await complete_policy_reply(messages)
+                def messages() -> list[Message]:
+                    prompt = build_system_prompt(
+                        persona,
+                        style=effective.context.style,
+                        style_user_set=effective.context.style_user_set,
+                        crisis_country=effective.context.country,
+                        override=effective.override,
+                    )
+                    return [
+                        {"role": "system", "content": prompt},
+                        *[
+                            {"role": message["role"], "content": content}
+                            for message in frame.context.get_messages()[1:]
+                            if isinstance(message, dict)
+                            and isinstance(content := message.get("content"), str)
+                            and not (final_stale and _is_memory_note(message))
+                        ],
+                    ]
+
+                return complete_policy_reply(messages)
+
+            return await run_with_handoff_guard(
+                store.hold_memory_revision_guard,
+                _invoke_policy,
+                run_worker=run_in_thread,
+            )
 
         async def refresh() -> ReplyDispatch | None:
             return await _resolve_voice_reply_dispatch(frame)
@@ -17740,17 +17770,42 @@ async def run_bot(
 
         return _GuardedVoiceReply(guarded, policy_fallback)
 
+    def _strip_stale_frame_memory(frame: LLMContextFrame) -> None:
+        frame.context.set_messages(
+            _replace_pipecat_context(frame.context.get_messages(), None)
+        )
+        pending_opening_insight.clear()
+        pending_voice_insight.clear()
+        pending_turn_insights.clear()
+
     async def _validate_request_memory(frame: LLMContextFrame) -> None:
         expected_rev = (
             latest_memory_revision if memory_refreshed else opening_memory_revision
         )
         if expected_rev is not None and await _read_memory_privacy_revision() != expected_rev:
-            frame.context.set_messages(
-                _replace_pipecat_context(frame.context.get_messages(), None)
+            _strip_stale_frame_memory(frame)
+
+    async def _dispatch_ordinary_with_memory_guard(
+        frame: LLMContextFrame,
+        push_fn: Callable[[], Coroutine[object, object, None]],
+    ) -> None:
+        from therapy.dialogue.handoff import run_with_handoff_guard
+
+        def _invoke_ordinary(
+            live_rev: tuple[str, int, int],
+        ) -> Coroutine[object, object, None]:
+            expected_rev = (
+                latest_memory_revision if memory_refreshed else opening_memory_revision
             )
-            pending_opening_insight.clear()
-            pending_voice_insight.clear()
-            pending_turn_insights.clear()
+            if expected_rev is not None and live_rev != expected_rev:
+                _strip_stale_frame_memory(frame)
+            return push_fn()
+
+        await run_with_handoff_guard(
+            store.hold_memory_revision_guard,
+            _invoke_ordinary,
+            run_worker=run_in_thread,
+        )
 
     pipeline = Pipeline(
         stages
@@ -17776,6 +17831,7 @@ async def run_bot(
                 prepare_shared=_prepare_shared_reply,
                 prepare_voice_reply=turn_relay.prepare_voice_reply,
                 validate_memory=_validate_request_memory,
+                dispatch_with_memory_guard=_dispatch_ordinary_with_memory_guard,
                 dispatch_reconnect=reply_ledger.dispatch_reconnect,
                 on_dropped=_let_go_of_a_dropped_request,
                 floor=floor_hold,

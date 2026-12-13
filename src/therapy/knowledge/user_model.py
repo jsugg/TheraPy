@@ -95,6 +95,10 @@ class BoundaryPreviewMismatch(RuntimeError):
         )
         self.preview = preview
 
+
+class BoundaryEvaluationUnavailableError(RuntimeError):
+    """Raised when a preserved research original cannot be evaluated (e.g. OCR offline)."""
+
 _STATUS_WEIGHT = {
     "confirmed": 4.0,
     "proposed": 2.5,
@@ -531,25 +535,51 @@ _INCIDENTAL_GIFT_WORDS: frozenset[str] = frozenset(
         "regalo", "regalos", "cumpleanos", "presente", "presentes", "aniversario",
     }
 )
+_STIMULUS_VERBS: frozenset[str] = frozenset(
+    {
+        "calm", "calms", "calma", "acalma",
+        "relax", "relaxes", "relaja", "relaxa",
+        "soothe", "soothes", "ground", "grounds",
+        "comfort", "comforts", "reconforta",
+        "relieve", "relieves", "alivia",
+        "ease", "eases", "quiet", "quiets", "steady", "steadies",
+        "distract", "distracts", "distrae", "distrai",
+        "inspire", "inspires", "inspira",
+        "energize", "energizes", "absorb", "absorbs", "engage", "engages",
+    }
+)
 
 
-def _is_explicit_topic_query(topic: str) -> bool:
-    """Whether `topic` explicitly asks to discuss a subject rather than mentioning it incidentally."""
+def _explicit_topic_heads(topic: str) -> set[str]:
+    """Return subject tokens explicitly named as the direct head of a topic opener."""
     folded = fold_boundary_text(topic)
-    words = set(_TOKEN_RE.findall(folded))
-    if words & _INCIDENTAL_GIFT_WORDS:
-        return False
-    if len(meaningful_tokens(topic)) == 1:
-        return True
-    padded = f" {folded} "
-    return any(f" {phrase} " in padded for phrase in _EXPLICIT_TOPIC_PHRASES)
+    words = _TOKEN_RE.findall(folded)
+    if set(words) & _INCIDENTAL_GIFT_WORDS:
+        return set()
+    mtoks = meaningful_tokens(topic)
+    if len(mtoks) == 1:
+        return set(mtoks)
+    heads: set[str] = set()
+    for phrase in _EXPLICIT_TOPIC_PHRASES:
+        pwords = phrase.split()
+        plen = len(pwords)
+        for idx in range(len(words) - plen + 1):
+            if words[idx : idx + plen] == pwords:
+                j = idx + plen
+                while j < len(words) and (
+                    words[j] in _ARTICLE_WORDS or words[j] in _POSSESSIVE_WORDS
+                ):
+                    j += 1
+                if j < len(words) and len(words[j]) >= 3:
+                    heads.add(words[j])
+    return heads
 
 
 def _core_meaningful_tokens(
     text: str,
     *,
     drop_incidental_proper: bool = False,
-    allow_initial_subject: bool = False,
+    allow_initial_subjects: frozenset[str] | set[str] = frozenset(),
 ) -> set[str]:
     """Substantive topic tokens excluding adjuncts, generic light verbs, and incidental people."""
     raw_words = _RAW_TOPIC_WORD_RE.findall(text)
@@ -601,10 +631,19 @@ def _core_meaningful_tokens(
         ):
             core.add(low)
             prev2_low = fold_boundary_text(raw_words[i - 2]) if i >= 2 else ""
+            is_stimulus_subject = (
+                i == 0
+                and n >= 2
+                and fold_boundary_text(raw_words[1]) in _STIMULUS_VERBS
+            )
             if (
                 (i > 0 and raw[0].isupper() and prev_low in _PERSON_ROLE_NOUNS)
                 or (i >= 2 and raw[0].isupper() and prev2_low in _POSSESSIVE_WORDS)
-                or (i == 0 and not allow_initial_subject)
+                or (
+                    i == 0
+                    and not is_stimulus_subject
+                    and low not in allow_initial_subjects
+                )
             ):
                 incidental_persons.add(low)
         i += 1
@@ -623,12 +662,12 @@ def meaningful_topic_overlap(topic: str, statement: str) -> bool:
         return False
     if boundary_matches(statement, topic):
         return True
-    allow_initial = _is_explicit_topic_query(topic)
+    explicit_heads = _explicit_topic_heads(topic)
     topic_core = _core_meaningful_tokens(topic, drop_incidental_proper=False)
     stmt_core = _core_meaningful_tokens(
         statement,
         drop_incidental_proper=True,
-        allow_initial_subject=allow_initial,
+        allow_initial_subjects=explicit_heads,
     )
     if not topic_core or not stmt_core:
         return False
@@ -1428,6 +1467,8 @@ class UserModel:
         filename: str,
         media_type: str,
         value: str,
+        *,
+        raise_on_error: bool = False,
     ) -> bool:
         artifact = (self.data_dir / artifact_path).resolve()
         if not artifact.is_relative_to(artifact_root) or not artifact.is_file():
@@ -1435,14 +1476,26 @@ class UserModel:
         try:
             raw = artifact.read_bytes()
         except OSError:
+            if raise_on_error:
+                raise BoundaryEvaluationUnavailableError(
+                    f"Cannot read preserved research document {filename or artifact.name!r} to evaluate privacy boundary"
+                ) from None
             return False
         from therapy.knowledge.research_ingest import extract_searchable_source_text
 
-        searchable = extract_searchable_source_text(
-            raw,
-            filename or artifact.name,
-            media_type or None,
-        )
+        try:
+            searchable = extract_searchable_source_text(
+                raw,
+                filename or artifact.name,
+                media_type or None,
+                raise_on_error=raise_on_error,
+            )
+        except Exception as exc:
+            if raise_on_error:
+                raise BoundaryEvaluationUnavailableError(
+                    f"Cannot evaluate preserved research document {filename or artifact.name!r}: {exc}"
+                ) from exc
+            return False
         return bool(searchable and boundary_matches(value, searchable))
 
     def _matching_research_ids(
@@ -1540,13 +1593,12 @@ class UserModel:
                     else 1
                 )
                 if orig_row is not None and orig_ver >= ORIGINAL_TEXT_EXTRACTOR_VERSION:
-                    artifact_match = boundary_matches(
-                        value, strip_generated_markdown_markup(str(orig_row["text"]))
-                    )
+                    artifact_match = boundary_matches(value, str(orig_row["text"]))
                 else:
-                    # Stale pre-v2 cache or missing cache: check preserved
-                    # source via the current format-aware extractor first, and
-                    # fall back to any cached text if offline extraction fails.
+                    # Stale pre-current cache or missing cache: re-extract the
+                    # preserved artifact via the current format-aware extractor
+                    # and fail closed if extraction/OCR is unavailable so the
+                    # owner is never told 0 matches while an unevaluated original stays.
                     if has_artifact_path and row["artifact_path"]:
                         artifact_match = self._artifact_matches_boundary(
                             artifact_root,
@@ -1554,11 +1606,10 @@ class UserModel:
                             str(row["filename"] or "") if "filename" in columns else "",
                             str(row["media_type"] or "") if "media_type" in columns else "",
                             value,
+                            raise_on_error=True,
                         )
                     if not artifact_match and orig_row is not None:
-                        artifact_match = boundary_matches(
-                            value, strip_generated_markdown_markup(str(orig_row["text"]))
-                        )
+                        artifact_match = boundary_matches(value, str(orig_row["text"]))
             doc_text_match = False
             if not block_match and not artifact_match:
                 for name in text_columns:

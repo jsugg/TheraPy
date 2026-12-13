@@ -701,8 +701,10 @@ class DataSovereignty:
                             cached_versions[key_id] = (
                                 int(row["extractor_version"]) if has_ver_col else 1
                             )
-                # Refresh any missing or pre-v2 cached original text from the
+                # Refresh any missing or pre-current cached original text from the
                 # preserved artifact on disk so upgraded exports carry complete text.
+                # Record per-document extractor versions so an unavailable offline
+                # refresh never promotes an incomplete cache to the current version.
                 research_root = (self.data_dir / "research" / "sources").resolve()
                 for doc_row in tables.get("research_documents", ()):
                     raw_doc_id = doc_row.get("id")
@@ -721,13 +723,18 @@ class DataSovereignty:
                         raw_bytes = art_file.read_bytes()
                     except OSError:
                         continue
-                    refreshed = extract_searchable_source_text(
-                        raw_bytes,
-                        str(doc_row.get("filename") or art_file.name),
-                        str(doc_row.get("media_type") or "") or None,
-                    )
+                    try:
+                        refreshed = extract_searchable_source_text(
+                            raw_bytes,
+                            str(doc_row.get("filename") or art_file.name),
+                            str(doc_row.get("media_type") or "") or None,
+                            raise_on_error=True,
+                        )
+                    except Exception:
+                        continue
                     if refreshed:
                         research_original_texts[key_id] = refreshed
+                        cached_versions[key_id] = ORIGINAL_TEXT_EXTRACTOR_VERSION
                 key_root = owner_key_directory(self.data_dir, connection)
                 files = self._export_files(tables, key_root)
         snapshot: dict[str, object] = {
@@ -743,8 +750,14 @@ class DataSovereignty:
         if artifact_states:
             snapshot["artifact_states"] = artifact_states
         if research_original_texts:
+            exported_versions = {
+                k: cached_versions.get(k, 1) for k in research_original_texts
+            }
             snapshot["research_original_texts"] = research_original_texts
-            snapshot["research_original_texts_version"] = ORIGINAL_TEXT_EXTRACTOR_VERSION
+            snapshot["research_original_text_versions"] = exported_versions
+            snapshot["research_original_texts_version"] = min(
+                exported_versions.values(), default=1
+            )
         from therapy.accounts.scope import auth_required
 
         if auth_required():
@@ -1069,6 +1082,16 @@ class DataSovereignty:
         research_original_texts_version = (
             raw_orig_ver if type(raw_orig_ver) is int else 1
         )
+        raw_orig_vers = snapshot.get("research_original_text_versions")
+        research_original_text_versions: dict[str, int] = (
+            {
+                str(k): v
+                for k, v in cast(dict[object, object], raw_orig_vers).items()
+                if isinstance(k, str) and type(v) is int
+            }
+            if isinstance(raw_orig_vers, dict)
+            else {}
+        )
         return partial(
             self._apply_restore,
             tables,
@@ -1079,6 +1102,7 @@ class DataSovereignty:
             artifact_states=artifact_states,
             research_original_texts=research_original_texts,
             research_original_texts_version=research_original_texts_version,
+            research_original_text_versions=research_original_text_versions,
             target_restore_token=target_restore_token,
             extra_never_store=tuple(extra_never_store),
             extra_tombstones=tuple(dict(row) for row in extra_tombstones),
@@ -1156,6 +1180,7 @@ class DataSovereignty:
         data_dir: Path | None = None,
         research_original_texts: Mapping[str, str] | None = None,
         research_original_texts_version: int = 1,
+        research_original_text_versions: Mapping[str, int] | None = None,
     ) -> tuple[
         dict[str, list[dict[str, object]]],
         set[str],
@@ -1163,6 +1188,7 @@ class DataSovereignty:
         list[tuple[str, Literal["summary", "title", "recap"]]],
         int,
         int,
+        dict[str, tuple[str, int]],
     ]:
         """Filter derived snapshot rows matching active `never_store` rules before insert."""
         filtered: dict[str, list[dict[str, object]]] = {
@@ -1235,7 +1261,7 @@ class DataSovereignty:
             if row.get("kind") == "never_store" and str(row.get("value", "")).strip()
         ]
         if not active_patterns:
-            return filtered, set(), 0, [], preserved_live_rows, generated_rows
+            return filtered, set(), 0, [], preserved_live_rows, generated_rows, {}
 
         def matches_any(text: object) -> bool:
             if not isinstance(text, str) or not text:
@@ -1437,33 +1463,38 @@ class DataSovereignty:
                 matches_any(row.get("text")) or matches_any(row.get("heading"))
             ):
                 matched_doc_ids.add(int(cast(int, row["doc_id"])))
+        extracted_original_texts: dict[str, tuple[str, int]] = {}
         if active_patterns and (files or data_dir is not None or research_original_texts):
             research_root = (
                 (data_dir / "research" / "sources").resolve()
                 if data_dir is not None
                 else None
             )
-            cache_is_current = (
-                research_original_texts_version >= ORIGINAL_TEXT_EXTRACTOR_VERSION
-            )
             for row in filtered["research_documents"]:
                 doc_id = row.get("id")
                 artifact_path = row.get("artifact_path")
                 if not isinstance(doc_id, int) or doc_id in matched_doc_ids:
                     continue
+                key_id = str(doc_id)
                 cached_orig = (
-                    research_original_texts.get(str(doc_id))
+                    research_original_texts.get(key_id)
                     if research_original_texts
                     else None
                 )
+                doc_ver = (
+                    research_original_text_versions.get(
+                        key_id, research_original_texts_version
+                    )
+                    if research_original_text_versions
+                    else research_original_texts_version
+                )
+                cache_is_current = doc_ver >= ORIGINAL_TEXT_EXTRACTOR_VERSION
                 if cached_orig is not None and cache_is_current:
-                    if matches_any(strip_generated_markdown_markup(cached_orig)):
+                    if matches_any(cached_orig):
                         matched_doc_ids.add(doc_id)
                     continue
                 if not isinstance(artifact_path, str):
-                    if cached_orig is not None and matches_any(
-                        strip_generated_markdown_markup(cached_orig)
-                    ):
+                    if cached_orig is not None and matches_any(cached_orig):
                         matched_doc_ids.add(doc_id)
                     continue
                 raw_bytes: bytes | None = None
@@ -1477,23 +1508,25 @@ class DataSovereignty:
                         except OSError:
                             raw_bytes = None
                 if raw_bytes is None:
-                    if cached_orig is not None and matches_any(
-                        strip_generated_markdown_markup(cached_orig)
-                    ):
+                    if cached_orig is not None and matches_any(cached_orig):
                         matched_doc_ids.add(doc_id)
                     continue
                 # Fail closed during restore if an active never_store rule
                 # cannot evaluate a preserved source artifact (for example when
-                # OCR data is unavailable for an older backup lacking v2 cached text).
+                # OCR data is unavailable for an older backup lacking current cached text).
                 searchable = extract_searchable_source_text(
                     raw_bytes,
                     str(row.get("filename") or artifact_path),
                     str(row.get("media_type") or "") or None,
                     raise_on_error=True,
                 )
+                if searchable:
+                    extracted_original_texts[key_id] = (
+                        searchable,
+                        ORIGINAL_TEXT_EXTRACTOR_VERSION,
+                    )
                 if (searchable and matches_any(searchable)) or (
-                    cached_orig is not None
-                    and matches_any(strip_generated_markdown_markup(cached_orig))
+                    cached_orig is not None and matches_any(cached_orig)
                 ):
                     matched_doc_ids.add(doc_id)
         dropped_artifact_paths: set[str] = set()
@@ -1512,6 +1545,7 @@ class DataSovereignty:
             suppressed_session_artifacts,
             preserved_live_rows,
             generated_rows,
+            extracted_original_texts,
         )
 
     def _apply_restore(
@@ -1525,6 +1559,7 @@ class DataSovereignty:
         artifact_states: Sequence[Mapping[str, object]] = (),
         research_original_texts: Mapping[str, str] | None = None,
         research_original_texts_version: int = 1,
+        research_original_text_versions: Mapping[str, int] | None = None,
         target_restore_token: str | None = None,
         extra_never_store: tuple[str, ...] = (),
         extra_tombstones: tuple[dict[str, object], ...] = (),
@@ -1590,6 +1625,7 @@ class DataSovereignty:
                     suppressed_session_artifacts,
                     preserved_live_rows,
                     generated_rows,
+                    extracted_original_texts,
                 ) = self._filter_tables_for_never_store(
                     tables,
                     live_never_store_rows=live_never_store,
@@ -1600,6 +1636,7 @@ class DataSovereignty:
                     data_dir=self.data_dir,
                     research_original_texts=research_original_texts,
                     research_original_texts_version=research_original_texts_version,
+                    research_original_text_versions=research_original_text_versions,
                 )
                 # R2 #9 / R3 #8: if the archive omitted tombstone.key and we have an
                 # effective key (source key for chosen-file recovery or live key for
@@ -1632,36 +1669,95 @@ class DataSovereignty:
                 self._insert_snapshot_rows(connection, retained_tables)
                 if _table_exists(connection, "research_original_text"):
                     connection.execute("DELETE FROM research_original_text")
-                if research_original_texts and retained_tables.get("research_documents"):
-                    connection.execute(
-                        "CREATE TABLE IF NOT EXISTS research_original_text ("
-                        "doc_id INTEGER PRIMARY KEY "
-                        "REFERENCES research_documents(id) ON DELETE CASCADE, "
-                        "text TEXT NOT NULL, "
-                        "extractor_version INTEGER NOT NULL DEFAULT 1)"
+                if retained_tables.get("research_documents"):
+                    from therapy.knowledge.research_ingest import (
+                        ORIGINAL_TEXT_EXTRACTOR_VERSION,
+                        extract_searchable_source_text,
                     )
-                    orig_cols_r = {
-                        str(r["name"])
-                        for r in connection.execute(
-                            "PRAGMA table_info(research_original_text)"
-                        )
-                    }
-                    if "extractor_version" not in orig_cols_r:
-                        connection.execute(
-                            "ALTER TABLE research_original_text "
-                            "ADD COLUMN extractor_version INTEGER NOT NULL DEFAULT 1"
-                        )
+
+                    merged_orig: dict[str, tuple[str, int]] = {}
+                    if research_original_texts:
+                        for key_id, text_val in research_original_texts.items():
+                            if text_val:
+                                ver_val = (
+                                    research_original_text_versions.get(
+                                        key_id, research_original_texts_version
+                                    )
+                                    if research_original_text_versions
+                                    else research_original_texts_version
+                                )
+                                merged_orig[key_id] = (text_val, ver_val)
+                    merged_orig.update(extracted_original_texts)
+                    # For retained documents from legacy backups restored with
+                    # no active never_store rules, also populate current-version
+                    # original text when extraction is available so later offline
+                    # privacy rules can evaluate them without needing OCR again.
+                    research_root = (self.data_dir / "research" / "sources").resolve()
                     for doc_row in retained_tables["research_documents"]:
                         raw_doc_id = doc_row.get("id")
                         if not isinstance(raw_doc_id, int):
                             continue
-                        cached = research_original_texts.get(str(raw_doc_id))
-                        if cached:
-                            connection.execute(
-                                "INSERT OR REPLACE INTO research_original_text "
-                                "(doc_id, text, extractor_version) VALUES (?, ?, ?)",
-                                (raw_doc_id, cached, research_original_texts_version),
+                        key_id = str(raw_doc_id)
+                        existing = merged_orig.get(key_id)
+                        if existing is not None and existing[1] >= ORIGINAL_TEXT_EXTRACTOR_VERSION:
+                            continue
+                        rel_art = doc_row.get("artifact_path")
+                        if not isinstance(rel_art, str) or not rel_art:
+                            continue
+                        art_bytes: bytes | None = files.get(rel_art)
+                        if art_bytes is None:
+                            staged_art = (self.data_dir / rel_art).resolve()
+                            if staged_art.is_relative_to(research_root) and staged_art.is_file():
+                                try:
+                                    art_bytes = staged_art.read_bytes()
+                                except OSError:
+                                    art_bytes = None
+                        if art_bytes is None:
+                            continue
+                        try:
+                            refreshed = extract_searchable_source_text(
+                                art_bytes,
+                                str(doc_row.get("filename") or rel_art),
+                                str(doc_row.get("media_type") or "") or None,
+                                raise_on_error=True,
                             )
+                        except Exception:
+                            continue
+                        if refreshed:
+                            merged_orig[key_id] = (
+                                refreshed,
+                                ORIGINAL_TEXT_EXTRACTOR_VERSION,
+                            )
+                    if merged_orig:
+                        connection.execute(
+                            "CREATE TABLE IF NOT EXISTS research_original_text ("
+                            "doc_id INTEGER PRIMARY KEY "
+                            "REFERENCES research_documents(id) ON DELETE CASCADE, "
+                            "text TEXT NOT NULL, "
+                            "extractor_version INTEGER NOT NULL DEFAULT 1)"
+                        )
+                        orig_cols_r = {
+                            str(r["name"])
+                            for r in connection.execute(
+                                "PRAGMA table_info(research_original_text)"
+                            )
+                        }
+                        if "extractor_version" not in orig_cols_r:
+                            connection.execute(
+                                "ALTER TABLE research_original_text "
+                                "ADD COLUMN extractor_version INTEGER NOT NULL DEFAULT 1"
+                            )
+                        for doc_row in retained_tables["research_documents"]:
+                            raw_doc_id = doc_row.get("id")
+                            if not isinstance(raw_doc_id, int):
+                                continue
+                            entry = merged_orig.get(str(raw_doc_id))
+                            if entry is not None and entry[0]:
+                                connection.execute(
+                                    "INSERT OR REPLACE INTO research_original_text "
+                                    "(doc_id, text, extractor_version) VALUES (?, ?, ?)",
+                                    (raw_doc_id, entry[0], entry[1]),
+                                )
                 if artifact_states or suppressed_session_artifacts:
                     from therapy.memory.store import (
                         ensure_session_artifact_state_table,

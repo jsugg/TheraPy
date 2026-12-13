@@ -8813,9 +8813,47 @@ $("boundary-form").addEventListener("submit", async (event) => {
         if (destructiveTotal > 0) {
           const sampleItems = (preview.sample_statements || []).slice(0, 3);
           const samplesText = sampleItems.length ? `\n\n${sampleItems.map((s) => `• ${s}`).join("\n")}` : "";
+          const docCount = Number(preview.research_documents || 0);
+          const derivedCount = Math.max(0, destructiveTotal - docCount);
+          let titleText;
+          let descText;
+          if (docCount > 0 && derivedCount === 0) {
+            titleText = I18n.t(
+              docCount === 1 ? "neverStorePreviewDocsTitle_one" : "neverStorePreviewDocsTitle",
+              { count: docCount, value: boundary.value },
+            );
+            descText = I18n.t(
+              docCount === 1 ? "neverStorePreviewDocsDesc_one" : "neverStorePreviewDocsDesc",
+              { count: docCount, value: boundary.value, samples: samplesText },
+            );
+          } else if (docCount > 0 && derivedCount > 0) {
+            const derivedLabel = I18n.t(
+              derivedCount === 1 ? "neverStoreDerivedCount_one" : "neverStoreDerivedCount_other",
+              { count: derivedCount },
+            );
+            const docsLabel = I18n.t(
+              docCount === 1 ? "neverStoreDocCount_one" : "neverStoreDocCount_other",
+              { count: docCount },
+            );
+            titleText = I18n.t("neverStorePreviewMixedTitle", {
+              derived: derivedLabel, docs: docsLabel, value: boundary.value,
+            });
+            descText = I18n.t("neverStorePreviewMixedDesc", {
+              derived: derivedLabel, docs: docsLabel, value: boundary.value, samples: samplesText,
+            });
+          } else {
+            titleText = I18n.t(
+              derivedCount === 1 ? "neverStorePreviewTitle_one" : "neverStorePreviewTitle",
+              { count: derivedCount, value: boundary.value },
+            );
+            descText = I18n.t(
+              derivedCount === 1 ? "neverStorePreviewDesc_one" : "neverStorePreviewDesc",
+              { count: derivedCount, value: boundary.value, samples: samplesText },
+            );
+          }
           const confirmed = await confirmSheet(
-            I18n.t("neverStorePreviewTitle", { count: destructiveTotal, value: boundary.value }),
-            I18n.t("neverStorePreviewDesc", { count: destructiveTotal, value: boundary.value, samples: samplesText }),
+            titleText,
+            descText,
             I18n.t("neverStoreConfirmButton"),
           );
           if (!confirmed) return;
