@@ -3817,14 +3817,49 @@ class MultilingualWhisperSTTService(WhisperSTTService):
                     raise _TranscriptionUnavailable from None
                 raise
         else:
+            from therapy.extensions import InferenceRouteUnavailable
+            from therapy.inference_routing import (
+                local_speech_permitted,
+                local_stt_route_stamp,
+                voice_account_id,
+            )
+            from therapy.voice.fence import session_owner
+
             model = self._model
             if model is None:
                 raise RuntimeError("speech model did not load")
-            if samples is None:
-                samples = np.frombuffer(pcm_int16, dtype=np.int16).astype(np.float32) / 32768.0
-            decoded = await _within_the_decode_deadline(run_in_thread(
-                WorkloadClass.REALTIME, _transcribe_utterance, model, samples, language, no_speech,
-            ))
+            audio_samples = (
+                np.frombuffer(pcm_int16, dtype=np.int16).astype(np.float32) / 32768.0
+                if samples is None
+                else samples
+            )
+            inproc_owner: str | None = None
+            inproc_stamp: str | None = None
+            has_speech_policy = any(
+                policy.resolve_stt is not None
+                or policy.admit_speech_provider is not None
+                or policy.is_route_current is not None
+                for policy in extensions.worker_policies()
+            )
+            if has_speech_policy:
+                inproc_owner = await asyncio.to_thread(voice_account_id, session_owner().account_id)
+                try:
+                    inproc_stamp = await asyncio.to_thread(local_stt_route_stamp, inproc_owner, "batch_stt")
+                except InferenceRouteUnavailable:
+                    raise _TranscriptionUnavailable from None
+
+            def _decode_in_process() -> DecodedUtterance:
+                if has_speech_policy and inproc_owner is not None:
+                    if not local_speech_permitted(inproc_owner, "batch_stt", route_stamp=inproc_stamp):
+                        raise InferenceRouteUnavailable("not_admitted", allow_local_fallback=False)
+                return _transcribe_utterance(model, audio_samples, language, no_speech)
+
+            try:
+                decoded = await _within_the_decode_deadline(run_in_thread(
+                    WorkloadClass.REALTIME, _decode_in_process,
+                ))
+            except InferenceRouteUnavailable:
+                raise _TranscriptionUnavailable from None
         self._handed_over(claim)
         if decoded.text and not latin_speech(decoded.text):
             from therapy.observability.telemetry import record_metric

@@ -37,28 +37,59 @@ def canonical_account_id(account_id: str, data_dir: Path) -> str:
     return account_for_root(data_dir) if account_id == DEFAULT_ACCOUNT_ID else account_id
 
 
+def _route_forbids_local(route: object) -> bool:
+    return (
+        isinstance(route, (TTSRoute, STTRoute))
+        and route.provider not in ("kokoro", "local")
+        and not route.allow_local_fallback
+    )
+
+
 def _resolve[T](resolvers: Iterable[Callable[[], T | None]]) -> T | None:
     selected: T | None = None
+    first_failure: InferenceRouteUnavailable | None = None
+    strict_failure: InferenceRouteUnavailable | None = None
+    forbid_local = False
     for resolve in resolvers:
-        failure: InferenceRouteUnavailable | None = None
         try:
             route = resolve()
         except InferenceRouteUnavailable as error:
-            route = None
             failure = InferenceRouteUnavailable(
                 error.reason,
                 allow_local_fallback=error.allow_local_fallback,
                 route_stamp=error.route_stamp,
             )
+            if first_failure is None:
+                first_failure = failure
+            if not failure.allow_local_fallback:
+                forbid_local = True
+                if strict_failure is None:
+                    strict_failure = failure
+            continue
         except Exception:
-            route = None
             failure = InferenceRouteUnavailable("resolver_error", allow_local_fallback=False)
-        if failure is not None:
-            raise failure
-        if route is not None:
-            if selected is not None:
-                raise InferenceRouteUnavailable("multiple_routes", allow_local_fallback=False)
+            forbid_local = True
+            if first_failure is None:
+                first_failure = failure
+            if strict_failure is None:
+                strict_failure = failure
+            continue
+        if route is None:
+            continue
+        if _route_forbids_local(route):
+            forbid_local = True
+        if selected is not None:
+            forbid_local = True
+            if strict_failure is None:
+                strict_failure = InferenceRouteUnavailable("multiple_routes", allow_local_fallback=False)
+        else:
             selected = route
+    if strict_failure is not None:
+        raise strict_failure
+    if first_failure is not None:
+        if forbid_local:
+            raise InferenceRouteUnavailable(first_failure.reason, allow_local_fallback=False)
+        raise first_failure
     return selected
 
 

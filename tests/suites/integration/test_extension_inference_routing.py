@@ -2326,3 +2326,225 @@ def test_conflicting_strict_speech_resolvers_preserve_local_fallback_denial(
             await pipeline._heard_by_scribe(b"\x01\x10" * 1600, "en", 0.5, turn_id=None)  # pyright: ignore[reportPrivateUsage]
 
     asyncio.run(run_batch())
+
+
+@pytest.mark.parametrize("strict_first", [True, False])
+def test_permissive_resolver_error_cannot_override_strict_speech_route_in_either_order(
+    monkeypatch: pytest.MonkeyPatch, strict_first: bool,
+) -> None:
+    from pipecat.frames.frames import Frame
+    from pipecat.services.kokoro.tts import KokoroTTSSettings
+    from pipecat.transcriptions.language import Language
+
+    from tests.suites.unit.test_tts_providers import (
+        _AnsweringSynthesis,  # pyright: ignore[reportPrivateUsage]
+        _audio,  # pyright: ignore[reportPrivateUsage]
+        _delegated_voice,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.extensions import (
+        InferenceRouteUnavailable,
+        STTRoute,
+        TTSRoute,
+        WorkerPolicy,
+    )
+    from therapy.inference_routing import resolve_stt, resolve_tts
+    from therapy.integrations.pipecat import pipeline
+    from therapy.voice.fence import own_session
+
+    strict_tts = TTSRoute("elevenlabs", api_key="k-strict", allow_local_fallback=False, route_id="tts-strict")
+    strict_stt = STTRoute("elevenlabs", api_key="k-strict", allow_local_fallback=False, route_id="stt-strict")
+
+    def permissive_tts_err(_acct: str) -> TTSRoute | None:
+        raise InferenceRouteUnavailable(
+            "credential_unavailable", allow_local_fallback=True, route_stamp="local-tts:1::3",
+        )
+
+    def permissive_stt_err(_acct: str) -> STTRoute | None:
+        raise InferenceRouteUnavailable(
+            "credential_unavailable", allow_local_fallback=True, route_stamp="local-stt:1::3",
+        )
+
+    strict_policy = WorkerPolicy(resolve_tts=lambda _acct: strict_tts, resolve_stt=lambda _acct: strict_stt)
+    permissive_policy = WorkerPolicy(resolve_tts=permissive_tts_err, resolve_stt=permissive_stt_err)
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (strict_policy, permissive_policy) if strict_first else (permissive_policy, strict_policy),
+    )
+
+    with pytest.raises(InferenceRouteUnavailable, match="credential_unavailable") as tts_err:
+        resolve_tts("example")
+    assert not tts_err.value.allow_local_fallback
+    assert tts_err.value.route_stamp is None
+    with pytest.raises(InferenceRouteUnavailable, match="credential_unavailable") as stt_err:
+        resolve_stt("example")
+    assert not stt_err.value.allow_local_fallback
+    assert stt_err.value.route_stamp is None
+
+    synthesis = _AnsweringSynthesis()
+    _delegated_voice(monkeypatch, synthesis)
+    voice = pipeline._bind_connection_voice(  # pyright: ignore[reportPrivateUsage]
+        KokoroTTSSettings(voice="af_heart", language=Language.EN),
+        account_id="example", route_unavailable=True,
+    )
+    voice._sample_rate = 16000  # pyright: ignore[reportPrivateUsage]
+
+    async def speak() -> list[Frame | None]:
+        return [frame async for frame in voice.run_tts("Strict beats permissive error.", "ctx-order")]
+
+    frames = asyncio.run(speak())
+    assert len(synthesis.requests) == 0
+    assert len(_audio(frames)) == 0
+
+    async def run_batch() -> None:
+        own_session("order-session", account_id="example")
+        with pytest.raises(pipeline._TranscriptionUnavailable):  # pyright: ignore[reportPrivateUsage]
+            await pipeline._heard_by_scribe(b"\x01\x10" * 1600, "en", 0.5, turn_id=None)  # pyright: ignore[reportPrivateUsage]
+
+    asyncio.run(run_batch())
+
+    # Control: lone permissive resolver still preserves its authorized fallback and epoch stamp.
+    monkeypatch.setattr(extensions, "_worker_policies", (permissive_policy,))
+    with pytest.raises(InferenceRouteUnavailable, match="credential_unavailable") as lone_stt:
+        resolve_stt("example")
+    assert lone_stt.value.allow_local_fallback is True
+    assert lone_stt.value.route_stamp == "local-stt:1::3"
+
+
+def test_queued_in_process_stt_rechecks_route_stamp_before_decoder_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from collections.abc import Callable
+    from concurrent.futures import Future, ThreadPoolExecutor
+
+    from therapy.extensions import SpeechProviderIdentity, STTRoute, WorkerPolicy
+    from therapy.inference.types import DecodedUtterance
+    from therapy.integrations.pipecat import pipeline
+    from therapy.observability import telemetry
+    from therapy.voice.fence import own_session
+
+    monkeypatch.delenv("THERAPY_INFERENCE_SOCKET", raising=False)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    strict_route = STTRoute(
+        "elevenlabs", api_key="synthetic", allow_local_fallback=False,
+        route_id="strict-stt", route_stamp="strict-stt:1:g:9",
+    )
+    active_route = STTRoute("local", retention_policy="local_only", route_id="local-stt", route_stamp="local-stt:1::8")
+    allow_local_admit = True
+
+    def resolve_stt(_acct: str) -> STTRoute:
+        return active_route
+
+    def admit(_acct: str, ident: SpeechProviderIdentity) -> bool:
+        return allow_local_admit if ident.endpoint is None else True
+
+    def current(_acct: str, _slot: str, stamp: str) -> bool:
+        return stamp == active_route.route_stamp
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        resolve_stt=resolve_stt, admit_speech_provider=admit, is_route_current=current,
+    ),))
+
+    decoder_calls = 0
+
+    def spy_transcribe(
+        _model: object, _samples: object, _language: str | None, no_speech: float,
+    ) -> DecodedUtterance:
+        nonlocal decoder_calls
+        decoder_calls += 1
+        return DecodedUtterance(
+            text="decoded text", language="en", language_probability=1.0,
+            segments=1, implausible=0, rejected=False, no_speech_threshold=no_speech,
+        )
+
+    monkeypatch.setattr(pipeline, "_transcribe_utterance", spy_transcribe)
+
+    class _SignalingPool(ThreadPoolExecutor):
+        def __init__(self) -> None:
+            super().__init__(max_workers=1)
+            self.submitted: threading.Event | None = None
+
+        def submit[R, **P](self, fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> Future[R]:
+            future = super().submit(fn, *args, **kwargs)
+            if self.submitted is not None:
+                self.submitted.set()
+            return future
+
+    pool = _SignalingPool()
+
+    def one_worker_pool(_wc: object) -> ThreadPoolExecutor:
+        return pool
+
+    monkeypatch.setattr(telemetry, "executor_for", one_worker_pool)
+
+    stt_service = object.__new__(pipeline.MultilingualWhisperSTTService)
+    stt_service._model = object()  # type: ignore[assignment]
+
+    async def exercise_queued(after_submit: Callable[[], None], *, expect_unavailable: bool) -> None:
+        gate_entered = threading.Event()
+        gate_release = threading.Event()
+
+        def hold_executor() -> None:
+            gate_entered.set()
+            assert gate_release.wait(timeout=5.0)
+
+        own_session("inproc-session", account_id="example")
+        pool.submitted = None
+        blocker = pool.submit(hold_executor)
+        try:
+            assert await asyncio.to_thread(gate_entered.wait, 5.0)
+            submitted = threading.Event()
+            pool.submitted = submitted
+            decode_task = asyncio.create_task(
+                stt_service._decode_audio(  # pyright: ignore[reportPrivateUsage]
+                    b"\x01\x10" * 1600, None, 0.5, remote=False, claim=None, language="en",
+                )
+            )
+            assert await asyncio.to_thread(submitted.wait, 5.0)
+            after_submit()
+            gate_release.set()
+            blocker.result(timeout=5.0)
+            if expect_unavailable:
+                with pytest.raises(pipeline._TranscriptionUnavailable):  # pyright: ignore[reportPrivateUsage]
+                    await decode_task
+            else:
+                decoded = await decode_task
+                assert decoded.text == "decoded text"
+        finally:
+            pool.submitted = None
+            gate_release.set()
+
+    def switch_to_strict() -> None:
+        nonlocal active_route, allow_local_admit
+        active_route = strict_route
+        allow_local_admit = False
+
+    def bump_local_epoch_only() -> None:
+        nonlocal active_route
+        active_route = STTRoute(
+            "local", retention_policy="local_only", route_id="local-stt", route_stamp="local-stt:1::10",
+        )
+
+    def keep_unchanged() -> None:
+        return None
+
+    try:
+        # 1. Queued local decode switched to strict STT after executor submission -> 0 decoder calls.
+        asyncio.run(exercise_queued(switch_to_strict, expect_unavailable=True))
+        assert decoder_calls == 0
+
+        # 2. Queued local decode with stamp-only epoch bump (admission still True) -> 0 decoder calls.
+        active_route = STTRoute(
+            "local", retention_policy="local_only", route_id="local-stt", route_stamp="local-stt:1::8",
+        )
+        allow_local_admit = True
+        asyncio.run(exercise_queued(bump_local_epoch_only, expect_unavailable=True))
+        assert decoder_calls == 0
+
+        # 3. Control: unchanged epoch after executor submission -> decodes once.
+        asyncio.run(exercise_queued(keep_unchanged, expect_unavailable=False))
+        assert decoder_calls == 1
+    finally:
+        pool.shutdown(wait=True)
