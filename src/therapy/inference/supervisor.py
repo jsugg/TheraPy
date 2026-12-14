@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Final, TypedDict, cast
 
 from therapy.inference.client import InferenceClient, InferenceUnavailable
-from therapy.inference.protocol import WEDGED_EXIT_STATUS
+from therapy.inference.protocol import PROTOCOL_VERSION, WEDGED_EXIT_STATUS
 from therapy.observability import clock
 from therapy.observability.logging import emit_event
 from therapy.owned_sockets import OwnedSocketPath
@@ -237,3 +237,142 @@ class InferenceSupervisor(WarmProcessSupervisor[InferenceClient]):
 
     async def _cleanup(self) -> None:
         remove_socket(self.socket_path)
+
+
+class ExternalInferenceObserver:
+    """Read-only observer for an externally supervised inference socket.
+
+    Exposes the same readiness properties as `InferenceSupervisor` without ever
+    spawning, signalling, or unlinking the shared socket.
+    """
+
+    def __init__(
+        self,
+        socket_path: Path,
+        *,
+        state_changed: Callable[[bool], None],
+        poll_interval_s: float = 1.0,
+        expected_protocol_version: int = PROTOCOL_VERSION,
+    ) -> None:
+        self.socket_path = socket_path
+        self._state_changed = state_changed
+        self._poll_interval_s = max(0.05, poll_interval_s)
+        self._expected_protocol_version = expected_protocol_version
+        self._warm = False
+        self._ever_warm = False
+        self._full_models_loaded = False
+        self._protocol_version: int | None = None
+        self._protocol_compatible = True
+        self._health: InferenceHealth = "starting"
+        self._stop = asyncio.Event()
+        self._warm_event = asyncio.Event()
+        self._client = InferenceClient(socket_path, deadline_s=1.0)
+
+    @property
+    def warm(self) -> bool:
+        return self._warm
+
+    @property
+    def health(self) -> InferenceHealth:
+        return self._health
+
+    @property
+    def unresponsive(self) -> bool:
+        return self._health == "unresponsive"
+
+    def begin_stopping(self) -> None:
+        self._stop.set()
+
+    @property
+    def models_ready(self) -> bool:
+        return self._warm and self._full_models_loaded
+
+    @property
+    def protocol_version(self) -> int | None:
+        return self._protocol_version
+
+    @property
+    def protocol_compatible(self) -> bool:
+        return self._protocol_compatible
+
+    async def probe_once(self, *, deadline_s: float = 1.0) -> bool:
+        """Query `hello` once and update readiness & protocol compatibility."""
+        try:
+            hello = await self._client.hello(deadline_s=deadline_s)
+        except Exception:
+            self._set_state(
+                warm=False,
+                full_models=False,
+                health="unresponsive" if self._ever_warm else "starting",
+            )
+            return False
+        raw_version = hello.get("protocol_version")
+        if raw_version is None:
+            self._protocol_version = None
+            self._protocol_compatible = True
+        elif isinstance(raw_version, int) and not isinstance(raw_version, bool):
+            self._protocol_version = raw_version
+            self._protocol_compatible = raw_version == self._expected_protocol_version
+        else:
+            self._protocol_version = None
+            self._protocol_compatible = False
+        warm = hello.get("warm") is True and self._protocol_compatible
+        models = hello.get("models")
+        full = False
+        failed = False
+        if isinstance(models, dict):
+            states = cast(dict[object, object], models)
+            full = all(states.get(name) == "ready" for name in ("stt", "tts", "recall"))
+            failed = any(states.get(name) == "failed" for name in ("stt", "tts"))
+        if warm:
+            self._ever_warm = True
+            health: InferenceHealth = "ready"
+        elif failed or not self._protocol_compatible:
+            health = "unresponsive"
+        else:
+            health = "restarting" if self._ever_warm else "starting"
+        self._set_state(warm=warm, full_models=full, health=health)
+        return warm
+
+    def _set_state(
+        self,
+        *,
+        warm: bool,
+        full_models: bool,
+        health: InferenceHealth,
+    ) -> None:
+        prev = self._warm
+        self._warm = warm
+        self._full_models_loaded = full_models
+        self._health = health
+        if warm:
+            self._warm_event.set()
+        else:
+            self._warm_event.clear()
+        if warm != prev:
+            self._state_changed(warm)
+
+    async def wait_warm(self) -> None:
+        while not self._warm and not self._stop.is_set():
+            if await self.probe_once():
+                return
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=min(0.25, self._poll_interval_s))
+            except TimeoutError:
+                pass
+
+    async def run(self) -> None:
+        try:
+            while not self._stop.is_set():
+                await self.probe_once()
+                try:
+                    await asyncio.wait_for(self._stop.wait(), timeout=self._poll_interval_s)
+                except TimeoutError:
+                    pass
+        finally:
+            await self._client.close()
+
+    async def stop(self) -> None:
+        self._stop.set()
+        self._warm_event.set()
+        await self._client.close()

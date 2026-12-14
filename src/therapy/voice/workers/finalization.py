@@ -138,6 +138,17 @@ class SessionClosings:
     def holds_any(self) -> bool:
         return bool(self._closings)
 
+    @property
+    def pending_count(self) -> int:
+        """Active closing timers, granted finalizers, owed closings, and store reads."""
+        return len(self._closings) + len(self._owed) + len(self._reads)
+
+    @property
+    def pending_sessions(self) -> frozenset[tuple[str, str]]:
+        """`(account_id, session_id)` for every armed, running, or owed closing."""
+        keys = set(self._closings.keys()) | set(self._owed.keys())
+        return frozenset((str(acc), str(sid)) for acc, sid in keys)
+
     def requested(
         self, account: AccountId, session: SessionId, requester: SlotAddress
     ) -> None:

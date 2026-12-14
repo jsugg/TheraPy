@@ -180,7 +180,49 @@ class IngestHub(Protocol):
     def subscribe(self, callback: Callable[[TurnAudioStream], None]) -> Callable[[], None]: ...
 
 
-def attach(hub: IngestHub, stt: scribe.ScribeSTT | None = None) -> Callable[[], None] | None:
+class WatcherHandle:
+    """Callable unsubscribe handle that also tracks and joins active watcher tasks."""
+
+    def __init__(
+        self,
+        unsubscribe: Callable[[], None],
+        watching: set[asyncio.Task[None]],
+    ) -> None:
+        self._unsubscribe = unsubscribe
+        self._watching = watching
+        self._unsubscribed = False
+
+    def __call__(self) -> None:
+        if not self._unsubscribed:
+            self._unsubscribed = True
+            self._unsubscribe()
+
+    @property
+    def active_count(self) -> int:
+        return sum(1 for task in self._watching if not task.done())
+
+    async def drain(self, timeout: float | None = None) -> bool:
+        """Wait for currently active watcher tasks to finish without cancelling them."""
+        tasks = tuple(task for task in self._watching if not task.done())
+        if not tasks:
+            return True
+        pending = asyncio.gather(*tasks, return_exceptions=True)
+        if timeout is None:
+            await pending
+            return self.active_count == 0
+        try:
+            await asyncio.wait_for(asyncio.shield(pending), timeout=timeout)
+        except TimeoutError:
+            return False
+        return self.active_count == 0
+
+    async def close(self, timeout: float | None = None) -> bool:
+        """Stop subscribing to new turns and wait for in-flight watchers to settle."""
+        self()
+        return await self.drain(timeout=timeout)
+
+
+def attach(hub: IngestHub, stt: scribe.ScribeSTT | None = None) -> WatcherHandle | None:
     """Stream every live turn on `hub` to Scribe; None when Scribe or the service is off."""
     if not os.environ.get("THERAPY_INFERENCE_SOCKET"):
         return None
@@ -197,4 +239,4 @@ def attach(hub: IngestHub, stt: scribe.ScribeSTT | None = None) -> Callable[[], 
         watching.add(task)
         task.add_done_callback(watching.discard)
 
-    return hub.subscribe(on_turn)
+    return WatcherHandle(hub.subscribe(on_turn), watching)

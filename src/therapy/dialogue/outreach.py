@@ -301,7 +301,7 @@ class VapidKeys:
         return owner_key_directory(self.data_dir) / "vapid-private.pem"
 
     def ensure(self) -> Path:
-        """Create the P-256 key once, entirely on the owner host."""
+        """Create the P-256 key once atomically, entirely on the owner host."""
         path = self.path
         if path.exists():
             os.chmod(path, 0o600)
@@ -315,18 +315,32 @@ class VapidKeys:
             serialization.PrivateFormat.PKCS8,
             serialization.NoEncryption(),
         )
-        descriptor = os.open(
-            confined_data_path(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
-        )
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(payload)
-        from therapy.observability.telemetry import record_metric
+        target = confined_data_path(path)
+        staging = confined_data_path(path.with_name(f".{path.name}.{uuid4().hex}.tmp"))
+        created = False
+        try:
+            descriptor = os.open(
+                staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+            )
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.link(staging, target)
+                created = True
+            except FileExistsError:
+                os.chmod(target, 0o600)
+        finally:
+            staging.unlink(missing_ok=True)
+        if created:
+            from therapy.observability.telemetry import record_metric
 
-        record_metric(
-            "therapy_webpush_subscription_events_total",
-            1,
-            {"event": "key_created"},
-        )
+            record_metric(
+                "therapy_webpush_subscription_events_total",
+                1,
+                {"event": "key_created"},
+            )
         return path
 
     def public_key(self) -> str:
@@ -434,26 +448,44 @@ class ProactivityService:
         *,
         model: UserModel | None = None,
         push_sender: PushSender | None = None,
+        standby: bool = False,
     ) -> None:
         self.data_dir = Path(
             data_dir or os.getenv("THERAPY_DATA_DIR", str(_DEFAULT_DATA_DIR))
         )
-        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self._delivery_enabled = not standby
         self.db_path = open_database_path(self.data_dir)
-        migrate_database(self.db_path)
+        if not standby:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            migrate_database(self.db_path)
         self.model = model or UserModel(self.data_dir)
         self.vapid = VapidKeys(self.data_dir)
         self.push_sender = push_sender or WebPushSender(self.vapid)
+        if not standby:
+            self.recover_interrupted_jobs()
+
+    @property
+    def delivery_enabled(self) -> bool:
+        return self._delivery_enabled
+
+    def set_delivery_enabled(self, enabled: bool) -> None:
+        """Gate scheduler ticks and request-triggered outreach delivery."""
+        self._delivery_enabled = enabled
+
+    def recover_interrupted_jobs(self) -> int:
+        """Return interrupted `processing` jobs to `retry` once any prior owner stopped."""
+        now_iso = _iso(_utc_now())
         with self._connect() as connection:
             with connection:
-                connection.execute(
+                cursor = connection.execute(
                     """
                     UPDATE proactivity_jobs SET state = 'retry',
                         next_attempt_at = ?, updated_at = ?
                     WHERE state = 'processing'
                     """,
-                    (_iso(_utc_now()), _iso(_utc_now())),
+                    (now_iso, now_iso),
                 )
+        return int(cursor.rowcount)
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
@@ -709,6 +741,8 @@ class ProactivityService:
 
     def queue_greeting(self, now: datetime | None = None) -> str | None:
         """Queue at most one opted-in in-app reflection per local day."""
+        if not self._delivery_enabled:
+            return None
         settings = self.channel_settings(GREETING)
         if not settings["enabled"]:
             return None
@@ -1133,6 +1167,8 @@ class ProactivityService:
                     if row is None:
                         raise KeyError(job_id)
                     job = self._job(row)
+                    if not self._delivery_enabled:
+                        return job
                     ready_at = job["next_attempt_at"] or job["due_at"]
                     if (
                         job["state"] not in {"pending", "retry"}
@@ -1295,6 +1331,8 @@ class ProactivityService:
 
     def tick(self, *, now: datetime | None = None, limit: int = 10) -> int:
         """Schedule and deliver a bounded due batch."""
+        if not self._delivery_enabled:
+            return 0
         current = (now or _utc_now()).astimezone(UTC)
         try:
             self.ensure_scheduled(current)
@@ -1496,6 +1534,25 @@ class ProactivityScheduler:
     def stop(self) -> None:
         """Request prompt scheduler shutdown."""
         self._stop.set()
+
+    async def stop_and_join(
+        self,
+        task: asyncio.Task[None] | None,
+        *,
+        timeout: float | None = None,
+    ) -> bool:
+        """Stop the scheduler and await completion of any active tick without cancelling it."""
+        self.stop()
+        if task is None or task.done():
+            return True
+        if timeout is None:
+            await asyncio.shield(task)
+            return task.done()
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except TimeoutError:
+            return False
+        return task.done()
 
 
 __all__ = [

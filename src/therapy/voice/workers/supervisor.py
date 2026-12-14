@@ -522,43 +522,79 @@ class WorkerPoolSupervisor:
         warm_timeout_s: float,
         record_path: Path | None = None,
         ownership: DataDirOwnership | None = None,
+        boot_id: str | None = None,
+        skip_earlier_cleanup: bool = False,
+        active_slot_limit: int | None = None,
+        slot_released: Callable[[int], None] | None = None,
     ) -> None:
         """With `record_path`, each worker spawned is recorded there (`BootRecord`),
         under `ownership`, main's hold on the data (R31), or one the pool takes."""
         if worker_count < 1:
             raise ValueError("a worker pool has at least one worker")
+        if active_slot_limit is not None and not 1 <= active_slot_limit <= worker_count:
+            raise ValueError(f"active_slot_limit must be between 1 and {worker_count}")
         self._state_changed = state_changed
+        self._liveness = liveness
+        self._warm_timeout_s = warm_timeout_s
+        self._worker_count = worker_count
+        self._skip_earlier_cleanup = skip_earlier_cleanup
+        self._slot_released = slot_released
+        self._observers: list[IncarnationObserver] = []
         self._reported: WorkerPoolHealth = "starting"
         #: This boot of the server; every worker it spawns carries it (C2 §3).
-        self.boot_id = uuid.uuid4().hex
+        self.boot_id = boot_id or uuid.uuid4().hex
         self._record = (
             None
             if record_path is None
             else BootRecord(record_path, boot_id=self.boot_id, ownership=ownership)
         )
         self._socket_dir = Path(tempfile.mkdtemp(prefix="therapy-workers-"))
-        self._slots = tuple(
-            WorkerSupervisor(
-                self._socket_dir / f"worker-{index}.sock",
-                index=index,
-                worker_count=worker_count,
-                boot_id=self.boot_id,
-                state_changed=self._slot_changed,
-                liveness=liveness,
-                warm_timeout_s=warm_timeout_s,
-                spawned=None if self._record is None else self._record.spawned,
-            )
-            for index in range(1, worker_count + 1)
-        )
+        self._slots: list[WorkerSupervisor] = [
+            self._make_slot(index) for index in range(1, worker_count + 1)
+        ]
+        limit = worker_count if active_slot_limit is None else active_slot_limit
+        self._deferred: set[int] = set(range(limit + 1, worker_count + 1))
+        self._slot_tasks: dict[int, asyncio.Task[Exception | None]] = {}
         self._tasks: tuple[asyncio.Task[Exception | None], ...] = ()
+        self._running = False
         self._preboot: asyncio.Task[None] | None = None
         self._recycling: asyncio.Task[Exception | None] | None = None
         self._shutdown: asyncio.Task[None] | None = None
 
+    def _make_slot(self, index: int) -> WorkerSupervisor:
+        slot = WorkerSupervisor(
+            self._socket_dir / f"worker-{index}.sock",
+            index=index,
+            worker_count=self._worker_count,
+            boot_id=self.boot_id,
+            state_changed=self._slot_changed,
+            liveness=self._liveness,
+            warm_timeout_s=self._warm_timeout_s,
+            spawned=None if self._record is None else self._record.spawned,
+        )
+        for observer in self._observers:
+            slot.observe(observer)
+        return slot
+
+    def _active_slots(self) -> tuple[WorkerSupervisor, ...]:
+        return tuple(slot for slot in self._slots if slot.index not in self._deferred)
+
+    @property
+    def deferred_slots(self) -> frozenset[int]:
+        """Slot indices waiting for an external worker-budget grant."""
+        return frozenset(self._deferred)
+
+    @property
+    def active_slot_count(self) -> int:
+        return len(self._slots) - len(self._deferred)
+
     @property
     def health(self) -> WorkerPoolHealth:
-        """Every slot's current incarnation, summed up for readiness."""
-        states = {_slot_health(slot) for slot in self._slots}
+        """Every active (non-deferred) slot's current incarnation, summed up for readiness."""
+        active = self._active_slots()
+        if not active:
+            return "starting"
+        states = {_slot_health(slot) for slot in active}
         for state in _BY_PRECEDENCE:
             if state in states:
                 return state
@@ -566,13 +602,58 @@ class WorkerPoolSupervisor:
 
     @property
     def workers(self) -> tuple[WorkerProcessState, ...]:
-        """Each slot now, in index order."""
-        return tuple(slot.state for slot in self._slots)
+        """Each active slot now, in index order."""
+        return tuple(slot.state for slot in self._active_slots())
 
     def observe(self, observer: IncarnationObserver) -> None:
         """Tell `observer` of every slot's incarnations, from each current one on."""
+        self._observers.append(observer)
         for slot in self._slots:
             slot.observe(observer)
+
+    def grant_slot(self, index: int | None = None) -> int | None:
+        """Activate a deferred slot once global worker budget is granted."""
+        if self._shutdown is not None:
+            return None
+        target = min(self._deferred) if index is None and self._deferred else index
+        if target is None or target not in self._deferred:
+            return None
+        self._deferred.discard(target)
+        slot = self._slots[target - 1]
+        if not slot.replacing:
+            slot = self._make_slot(target)
+            self._slots[target - 1] = slot
+        if self._running and (
+            target not in self._slot_tasks or self._slot_tasks[target].done()
+        ):
+            task = asyncio.create_task(
+                self._supervise(slot), name=f"worker-{slot.index}-supervisor"
+            )
+            self._slot_tasks[target] = task
+            self._tasks = tuple(self._slot_tasks.values())
+        self._slot_changed(False)
+        return target
+
+    async def release_slot(self, index: int) -> bool:
+        """Stop an idle slot, wait for verified child reap, and mark it deferred."""
+        if not 1 <= index <= self._worker_count or index in self._deferred:
+            return False
+        slot = self._slots[index - 1]
+        slot.begin_stopping()
+        await slot.stop()
+        task = self._slot_tasks.pop(index, None)
+        if task is not None:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._tasks = tuple(self._slot_tasks.values())
+        self._deferred.add(index)
+        if self._record is not None:
+            self._record.forget(index)
+        self._slot_changed(False)
+        if self._slot_released is not None:
+            self._slot_released(index)
+        return True
 
     def _slot_changed(self, _warm: bool) -> None:
         current = self.health
@@ -589,7 +670,8 @@ class WorkerPoolSupervisor:
         reads `restarting` until the last is warm. A recycle asked for while one
         runs retires the fresh ones too, and the same pass carries on to them.
         """
-        for slot in self._slots:
+        active = self._active_slots()
+        for slot in active:
             slot.retire()
         self._slot_changed(False)
         emit_event(
@@ -597,7 +679,7 @@ class WorkerPoolSupervisor:
             component="worker",
             operation="recycle",
             outcome="started",
-            count=len(self._slots),
+            count=len(active),
         )
         if self._recycling is None or self._recycling.done():
             self._recycling = asyncio.create_task(
@@ -612,7 +694,7 @@ class WorkerPoolSupervisor:
         """
         while True:
             slot = next(
-                (slot for slot in self._slots if slot.retired and slot.replacing),
+                (slot for slot in self._active_slots() if slot.retired and slot.replacing),
                 None,
             )
             if slot is None:
@@ -643,12 +725,18 @@ class WorkerPoolSupervisor:
                 )
 
     async def wait_warm(self) -> None:
-        """Wait until every slot's current incarnation is warm at once."""
-        while not all(slot.warm for slot in self._slots):
-            await asyncio.gather(*(slot.wait_warm() for slot in self._slots))
+        """Wait until every active (non-deferred) slot's current incarnation is warm at once."""
+        while True:
+            active = self._active_slots()
+            if active and all(slot.warm for slot in active):
+                return
+            if not active:
+                await asyncio.sleep(_REPLACEMENT_POLL_S)
+                continue
+            await asyncio.gather(*(slot.wait_warm() for slot in active))
 
     async def run(self) -> None:
-        """Supervise every slot until the pool is stopped or cancelled."""
+        """Supervise every active slot until the pool is stopped or cancelled."""
         if self._tasks or self._preboot is not None:
             raise RuntimeError("the worker pool is already running")
         if self._shutdown is not None:
@@ -657,23 +745,36 @@ class WorkerPoolSupervisor:
             if not any(slot.replacing for slot in self._slots):
                 return
             if self._record is not None:
-                # An earlier boot can still signal until this owned operation settles.
-                preboot = self._preboot = asyncio.create_task(
-                    end_earlier_boots(self._record), name="worker-pool-preboot",
-                )
-                await asyncio.shield(preboot)
-                if not any(slot.replacing for slot in self._slots):
-                    return
+                if not self._skip_earlier_cleanup:
+                    # An earlier boot can still signal until this owned operation settles.
+                    preboot = self._preboot = asyncio.create_task(
+                        end_earlier_boots(self._record), name="worker-pool-preboot",
+                    )
+                    await asyncio.shield(preboot)
+                    if not any(slot.replacing for slot in self._slots):
+                        return
+                else:
+                    self._record.claim()
                 if self._record.claimed:
                     self._record.start()
-            self._tasks = tuple(
-                asyncio.create_task(
+            self._running = True
+            self._slot_tasks = {
+                slot.index: asyncio.create_task(
                     self._supervise(slot), name=f"worker-{slot.index}-supervisor"
                 )
-                for slot in self._slots
-            )
-            await asyncio.shield(asyncio.gather(*self._tasks))
+                for slot in self._active_slots()
+            }
+            self._tasks = tuple(self._slot_tasks.values())
+            while self._shutdown is None:
+                pending = tuple(task for task in self._slot_tasks.values() if not task.done())
+                if not pending:
+                    if self._deferred and any(slot.replacing for slot in self._slots):
+                        await asyncio.sleep(_REPLACEMENT_POLL_S)
+                        continue
+                    break
+                await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            self._running = False
             try:
                 await self.stop()
             except Exception as error:

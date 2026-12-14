@@ -151,23 +151,37 @@ class ArchiveQualityService:
                 os.close(fd)
         self._reader = self._writer = -1
 
-    def close(self) -> None:
+    @property
+    def is_stopped(self) -> bool:
+        worker = self._worker
+        return self._finished.is_set() and (worker is None or not worker.is_alive())
+
+    def stop_and_join(self, *, timeout: float | None = None) -> bool:
+        """Stop the observer and return True only once the worker thread has positively exited."""
         with _IO:
             if self._reader < 0:
-                return
+                return self.is_stopped
             self._stopping.set()
-            with suppress(BlockingIOError):
+            with suppress(BlockingIOError, OSError):
                 os.write(self._writer, b"R")
-        drained = self._finished.wait(_SHUTDOWN_SECONDS)
+        wait_s = _SHUTDOWN_SECONDS if timeout is None else max(0.0, timeout)
+        drained = self._finished.wait(wait_s)
         if drained and self._worker is not None:
-            self._worker.join()
+            self._worker.join(timeout=max(0.1, wait_s))
+        stopped = drained and (self._worker is None or not self._worker.is_alive())
         with _IO:
             if _SERVICES.get(self.root) is self:
                 _SERVICES.pop(self.root)
-                with suppress(FileNotFoundError):
-                    if os.path.samestat(os.fstat(self._reader), self.wake_path.lstat()):
-                        self.wake_path.unlink()
-            self.close_descriptors()
+                if stopped and self._reader >= 0:
+                    with suppress(FileNotFoundError, OSError):
+                        if os.path.samestat(os.fstat(self._reader), self.wake_path.lstat()):
+                            self.wake_path.unlink()
+            if stopped:
+                self.close_descriptors()
+        return stopped
+
+    def close(self) -> None:
+        self.stop_and_join()
 
     def _start_worker(self) -> None:
         while not self._stopping.is_set():

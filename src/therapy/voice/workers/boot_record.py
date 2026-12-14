@@ -40,6 +40,7 @@ import selectors
 import signal
 import sys
 import tempfile
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -240,8 +241,37 @@ class DataDirOwnership:
     until it exits. Conversation workers do not inherit it.
     """
 
-    def __init__(self, lock: int) -> None:
+    def __init__(
+        self,
+        lock: int,
+        *,
+        on_adopted: Callable[[int, Path], None] | None = None,
+    ) -> None:
         self._lock: int | None = lock
+        self._on_adopted = on_adopted
+
+    @classmethod
+    def adopt_inherited_fd(
+        cls,
+        fd: int,
+        lock_path: Path,
+        *,
+        on_adopted: Callable[[int, Path], None] | None = None,
+    ) -> DataDirOwnership:
+        """Adopt an already-locked descriptor inherited from an external supervisor.
+
+        Duplicates the descriptor with `O_CLOEXEC` so child workers never inherit it,
+        verifies its inode matches `lock_path`, and verifies the exclusive flock.
+        """
+        dup_fd = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 0)
+        try:
+            if not os.path.samestat(os.fstat(dup_fd), lock_path.stat()):
+                raise RuntimeError(f"inherited lock fd does not match {lock_path}")
+            fcntl.flock(dup_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            os.close(dup_fd)
+            raise
+        return cls(dup_fd, on_adopted=on_adopted)
 
     @classmethod
     def take(cls, lock_path: Path) -> DataDirOwnership | None:
@@ -301,6 +331,10 @@ class DataDirOwnership:
             return ()
         return (lock,)
 
+    def set_on_adopted(self, callback: Callable[[int, Path], None] | None) -> None:
+        """Register a hook notified with `(new_fd, path)` after a root-exchange `adopt()`."""
+        self._on_adopted = callback
+
     def adopt(self, replacement: DataDirOwnership, path: Path) -> None:
         """Replace this hold after an elected directory exchange."""
         if replacement is self or not self.held or not replacement.subprocess_fds(path):
@@ -309,6 +343,8 @@ class DataDirOwnership:
         replacement._lock = None
         assert old is not None
         os.close(old)
+        if self._on_adopted is not None and self._lock is not None:
+            self._on_adopted(self._lock, path)
 
     def release(self) -> None:
         lock, self._lock = self._lock, None
@@ -387,6 +423,11 @@ class BootRecord:
         """`worker` is its slot's process from now on."""
         self._workers[worker.index] = worker
         self._save()
+
+    def forget(self, index: int) -> None:
+        """Drop a slot whose worker was intentionally stopped and reaped."""
+        if self._workers.pop(index, None) is not None:
+            self._save()
 
     def spawned(self, index: int, pid: int) -> None:
         """The process just spawned for slot `index`, under the start time it has now.

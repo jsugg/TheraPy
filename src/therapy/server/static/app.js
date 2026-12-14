@@ -7460,6 +7460,7 @@ async function api(path, options = {}) {
   if (!response.ok) {
     const error = new Error(payload.detail || `Request failed (${response.status})`);
     error.status = response.status;
+    error.code = typeof payload.code === "string" ? payload.code : null;
     throw error;
   }
   return payload;
@@ -7723,11 +7724,16 @@ document.addEventListener("therapy:session-new", () => {
 document.addEventListener("therapy:session-end-live", () => { void endConversation(); });
 
 async function afterVoiceStops(path, options) {
+  try {
+    await api("/api/data/destructive-readiness");
+  } catch (error) {
+    if (error.status === 409 && error.code === "drain_in_progress") throw error;
+  }
   await hangUpTheLivePeer();
   for (let attempt = 0; attempt < 40; attempt += 1) {
     try { return await api(path, options); }
     catch (error) {
-      if (error.status !== 409 || attempt === 39) throw error;
+      if (error.status !== 409 || error.code === "drain_in_progress" || attempt === 39) throw error;
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
   }
@@ -8819,6 +8825,27 @@ function syncRestoreButton() {
 }
 $("data-restore-file").addEventListener("change", syncRestoreButton);
 syncRestoreButton();
+function reportDestructiveError(anchorId, error) {
+  const message = error?.code === "drain_in_progress"
+    ? I18n.t("destructiveDrainBusy")
+    : (error?.message || I18n.t("requestFailed"));
+  setStatus(`error: ${message}`);
+  Toast.show({ message, duration: 6000, noticeKey: "destructive-blocked" });
+  const anchor = $(anchorId);
+  if (anchor?.parentElement) {
+    let note = anchor.parentElement.querySelector(".destructive-error-note");
+    if (!note) {
+      note = document.createElement("p");
+      note.className = "destructive-error-note";
+      note.setAttribute("role", "alert");
+      anchor.insertAdjacentElement("afterend", note);
+    }
+    note.textContent = message;
+  }
+}
+function clearDestructiveError(anchorId) {
+  $(anchorId)?.parentElement?.querySelector(".destructive-error-note")?.remove();
+}
 $("data-restore").addEventListener("click", async () => {
   const file = $("data-restore-file").files[0];
   if (!file) return;
@@ -8830,11 +8857,12 @@ $("data-restore").addEventListener("click", async () => {
     cancelLabel: I18n.t("cancel"),
   });
   if (confirmation !== "RESTORE") return;
+  clearDestructiveError("data-restore");
   const body = new FormData(); body.append("file", file);
   try {
     await afterVoiceStops("/api/data/restore", { method: "POST", body });
   } catch (error) {
-    setStatus(`error: ${error.message}`);
+    reportDestructiveError("data-restore", error);
     return;
   }
   $("data-restore-file").value = "";
@@ -8851,6 +8879,7 @@ function confirmDeletion(buttonId, title, subtitle, path, phrase, onDeleted) {
       cancelLabel: I18n.t("cancel"),
     });
     if (confirmation !== phrase) return;
+    clearDestructiveError(buttonId);
     try {
       await afterVoiceStops(path, {
         method: "DELETE",
@@ -8858,7 +8887,7 @@ function confirmDeletion(buttonId, title, subtitle, path, phrase, onDeleted) {
         body: JSON.stringify({ confirmation }),
       });
     } catch (error) {
-      setStatus(`error: ${error.message}`);
+      reportDestructiveError(buttonId, error);
       return;
     }
     await onDeleted();

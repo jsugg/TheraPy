@@ -24,6 +24,7 @@ from therapy.inference.decode_progress import (
 )
 from therapy.inference.protocol import (
     DECODE_ADMISSION_EXPIRED,
+    PROTOCOL_VERSION,
     WEDGED_EXIT_STATUS,
     Frame,
     HoldReason,
@@ -833,6 +834,7 @@ class InferenceService:
                 "type": "hello",
                 # Echoed, so the asker can tell this answer from an earlier one's.
                 **({} if asked is None else {"id": asked}),
+                "protocol_version": PROTOCOL_VERSION,
                 # A wedged service is on its way out: nothing should wait on it.
                 "warm": _is_warm(self._model_states) and not self._wedged,
                 "pid": os.getpid(),

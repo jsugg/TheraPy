@@ -84,7 +84,7 @@ class Limits:
 
     def client_key(self, scope: Scope) -> str:
         client = scope.get("client")
-        peer = str(client[0]) if client else ""
+        peer = str(client[0]) if client else _unix_socket_peer(scope)
         address = _address(peer)
         if address is not None and any(address in net for net in self.trusted):
             forwarded = ",".join(
@@ -135,6 +135,23 @@ class Limits:
     def leave(self, group: str) -> None:
         if group in self.inflight:
             self._running[group] -= 1
+
+
+def _unix_socket_peer(scope: Scope) -> str:
+    """Trusted direct TCP peer forwarded by a local Unix-socket ingress.
+
+    Only consulted when ASGI `scope['client']` is empty/None (Unix domain socket),
+    so direct TCP clients can never spoof `X-Therapy-Peer`.
+    """
+    values = [
+        value.decode("latin-1").strip()
+        for name, value in scope.get("headers", ())
+        if name == b"x-therapy-peer"
+    ]
+    if len(values) != 1:
+        return ""
+    candidate = values[0]
+    return candidate if _address(candidate) is not None else ""
 
 
 def _address(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
