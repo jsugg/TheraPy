@@ -148,8 +148,11 @@ Step = tuple[str, Callable[[AppHarness], None]]
 
 
 def _touch(app: AppHarness, width: int) -> CDPSession | None:
-    """A phone width is driven by a finger, so the page gets a touch screen."""
+    """A phone width is driven by a finger on Chromium, falling back to wheel elsewhere."""
     if width >= DESKTOP:
+        return None
+    browser = app.page.context.browser
+    if browser is None or browser.browser_type.name != "chromium":
         return None
     cdp = app.page.context.new_cdp_session(app.page)
     cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
@@ -178,6 +181,37 @@ def _open_a_long_conversation(app: AppHarness, width: int) -> None:
     assert found["fromEnd"] <= 1, f"the conversation did not open at its end: {found}"
 
 
+def _touch_drag(
+    cdp: CDPSession, x: float, box_y: float, box_h: float, up: float
+) -> None:
+    """Drag a finger across the transcript using direct CDP touch events.
+
+    Positive `up` pulls content down (scrolling up into history); negative `up`
+    pushes content up (scrolling down toward the newest message). Long drags are
+    split across strokes that fit inside the transcript's visible height.
+    """
+    margin = min(36.0, box_h * 0.15)
+    usable = max(40.0, box_h - 2 * margin)
+    remaining = abs(up)
+    direction = 1.0 if up > 0 else -1.0
+    while remaining > 0.5:
+        stroke = min(remaining, usable)
+        start_y = box_y + margin if direction > 0 else box_y + box_h - margin
+        steps = max(6, int(stroke / 24))
+        cdp.send(
+            "Input.dispatchTouchEvent",
+            {"type": "touchStart", "touchPoints": [{"x": x, "y": start_y, "id": 1}]},
+        )
+        for step in range(1, steps + 1):
+            cur_y = start_y + direction * stroke * (step / steps)
+            cdp.send(
+                "Input.dispatchTouchEvent",
+                {"type": "touchMove", "touchPoints": [{"x": x, "y": cur_y, "id": 1}]},
+            )
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        remaining -= stroke
+
+
 def _scroll(app: AppHarness, cdp: CDPSession | None, up: float) -> None:
     """Move the transcript by `up` pixels (negative is down) the way the owner does."""
     box = app.page.locator("#chat").bounding_box()
@@ -187,12 +221,14 @@ def _scroll(app: AppHarness, cdp: CDPSession | None, up: float) -> None:
     before = cast("float", app.page.evaluate("() => document.getElementById('chat').scrollTop"))
     if cdp is None:
         app.page.mouse.move(x, y)
-        app.page.mouse.wheel(0, -up)
+        remaining = abs(up)
+        sign = -1.0 if up > 0 else 1.0
+        while remaining > 0.5:
+            chunk = min(remaining, 300.0)
+            app.page.mouse.wheel(0, sign * chunk)
+            remaining -= chunk
     else:
-        cdp.send(
-            "Input.synthesizeScrollGesture",
-            {"x": x, "y": y, "yDistance": up, "gestureSourceType": "touch", "speed": 1200},
-        )
+        _touch_drag(cdp, x, box["y"], box["height"], up)
     app.page.wait_for_function(
         "(before) => Math.abs(document.getElementById('chat').scrollTop - before) > 2",
         arg=before,
