@@ -3874,6 +3874,19 @@ def test_r15_legacy_purge_r14_restore_orphan_delivery_rtc_exhausted_voice_window
             upper = {"kind": "never_store", "value": "STRASSE"}
             assert c1.post("/api/graph/boundaries", json=upper).status_code == 200
             assert _inbox(c1, sid1) == []
+            exp_after_purge = cast(dict[str, object], c1.get("/api/data/export").json())
+            user_turn_ids1 = {
+                cast(int, row["id"])
+                for row in cast(
+                    list[dict[str, object]],
+                    cast(dict[str, object], exp_after_purge["tables"])["turns"],
+                )
+                if row["session_id"] == sid1 and row["role"] == "user"
+            }
+            assert len(user_turn_ids1) == 3
+            assert user_turn_ids1 <= set(
+                cast(list[int], exp_after_purge["recorded_turn_ids"])
+            )
             assert c1.request("DELETE", "/api/graph/boundaries", json=upper).status_code == 200
             replay1 = c1.post("/api/turn", json=body1)
             assert replay1.status_code == 200
