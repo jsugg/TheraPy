@@ -76,9 +76,9 @@ def test_an_operator_override_outranks_the_persona(
     assert voice_for("en", "luna") == "af_bella"
 
 
-@pytest.mark.parametrize("persona_id", ["alder", "rowan", " ALDER "])
+@pytest.mark.parametrize("persona_id", ["nico", " NICO ", "alder", "rowan", " ALDER "])
 def test_persona_lookup_resolves_current_and_legacy_ids(persona_id: str) -> None:
-    assert persona_for(persona_id).id == "alder"
+    assert persona_for(persona_id).id == "nico"
 
 
 @pytest.mark.parametrize("persona_id", [None, "", "unknown"])
