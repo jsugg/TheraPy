@@ -3950,7 +3950,6 @@ def test_r16_approval_token_stale_html_regions_roles_and_cleanup_contracts(
     )
     from tests.suites.integration.test_context import SemanticTestEmbedder
     from tests.suites.integration.test_research import SemanticEmbedder
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.data import DataSovereignty
     from therapy.dialogue.text_turn import (
         TextTurnService,
@@ -4368,7 +4367,6 @@ def test_r17_restore_v3_html_form_hidden_roles_edited_token_and_admission_retry(
     )
     from tests.suites.integration.test_context import SemanticTestEmbedder
     from tests.suites.integration.test_research import SemanticEmbedder
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.data import DataSovereignty
     from therapy.dialogue.text_turn import (
         TextTurnService,
@@ -4718,7 +4716,6 @@ def test_r18_backup_roundtrip_placeholders_multiword_names_v5_ocr_shutdown_and_t
     )
     from tests.suites.integration.test_context import SemanticTestEmbedder
     from tests.suites.integration.test_research import SemanticEmbedder
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.data import DataSovereignty
     from therapy.dialogue.text_turn import (
         TextTurnService,
@@ -5095,7 +5092,6 @@ def test_r19_inherited_heading_html_visibility_refresh_multipart_names_shutdown_
     )
     from tests.suites.integration.test_context import SemanticTestEmbedder
     from tests.suites.integration.test_research import SemanticEmbedder
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.data import DataSovereignty
     from therapy.dialogue.text_turn import (
         TextTurnService,
@@ -5679,7 +5675,6 @@ def test_r20_html_visibility_stable_anchors_legacy_restore_apostrophes_and_provi
     from tests.conftest import (
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.dialogue.text_turn import (
         _empty_turn_context,  # pyright: ignore[reportPrivateUsage]
     )
@@ -6139,7 +6134,6 @@ def test_r21_css_cascade_rcdata_anchor_uniqueness_unicode_names_and_cancel_relea
     from tests.conftest import (
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.dialogue.text_turn import (
         _empty_turn_context,  # pyright: ignore[reportPrivateUsage]
     )
@@ -6603,7 +6597,6 @@ def test_r22_single_parse_css_cascade_three_gen_anchors_unicode_names_and_handof
     from tests.conftest import (
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.dialogue.handoff import run_with_handoff_guard
     from therapy.knowledge import research_ingest
     from therapy.knowledge.insight import DeliveredInsight, reflection_surfaced_in_reply
@@ -6968,7 +6961,6 @@ def test_r24_layered_responsive_erasure_document_tokens_alignment_and_accented_n
     from tests.conftest import (
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.dialogue import text_turn
     from therapy.knowledge import research_ingest
     from therapy.knowledge.insight import DeliveredInsight, reflection_surfaced_in_reply
@@ -7402,7 +7394,6 @@ def test_r25_source_text_erasure_version_split_and_preview_binding(
     from tests.conftest import (
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.knowledge import research_ingest
     from therapy.server import app as server_app
 
@@ -7621,7 +7612,6 @@ def test_r25_document_tokens_provenance_ambiguity_and_linear_placement(
     from tests.conftest import (
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.knowledge import research as research_module
     from therapy.knowledge import research_ingest
     from therapy.server import app as server_app
