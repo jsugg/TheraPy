@@ -149,7 +149,7 @@ def test_a_recovery_job_answers_in_the_stored_style(
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     store = MemoryStore()
     store.set_conversation_style("short_clear")
-    session_id = store.create_session(persona="alder")
+    session_id = store.create_session(persona="nico")
     built: list[str] = []
     real = pipeline.build_system_prompt
 
@@ -171,7 +171,7 @@ def test_a_recovery_job_answers_in_the_stored_style(
     assert run.failure is None, run
     assert built, "the recovery job built no prompt"
     assert SHORT in built[0]
-    assert "Alder" in built[0]
+    assert "Nico" in built[0]
 
 
 @pytest.mark.parametrize(("stored", "noted"), [("short_clear", False), ("standard", True)])

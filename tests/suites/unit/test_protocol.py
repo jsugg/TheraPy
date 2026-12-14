@@ -99,8 +99,8 @@ def test_session_state_names_the_persona_that_spoke_it() -> None:
     # The resumed transcript this message renders was spoken by a character;
     # naming it lets the client render each turn as that persona instead of
     # whatever the picker now reads.
-    message = session_state_message("abc123", True, [_turn(0)], persona="alder")
-    assert message["persona"] == "alder"
+    message = session_state_message("abc123", True, [_turn(0)], persona="nico")
+    assert message["persona"] == "nico"
 
 
 def test_session_state_defaults_to_the_default_persona() -> None:
@@ -127,13 +127,13 @@ def test_presence_message_only_server_witnessable_states() -> None:
 
 
 def test_live_ownership_tokens() -> None:
-    first = live.claim("sess", persona="alder", allow_materialization=True)
+    first = live.claim("sess", persona="nico", allow_materialization=True)
     assert live.is_active("sess")
     assert live.owns("sess", first)
-    assert live.session_persona("sess") == "alder"
+    assert live.session_persona("sess") == "nico"
     lease = live.snapshot("sess")
     assert lease is not None
-    assert lease.persona == "alder"
+    assert lease.persona == "nico"
     assert lease.materialization_capability is not None
 
     second = live.claim("sess", persona="luna")  # reconnect takes over

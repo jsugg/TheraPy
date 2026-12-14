@@ -18,7 +18,7 @@ def _session() -> str:
 
 def test_a_registered_start_takes_nothing_until_it_commits() -> None:
     session_id = _session()
-    first = live.claim(session_id, persona="alder")
+    first = live.claim(session_id, persona="nico")
     second = live.register(session_id, persona="luna")
 
     standing_aside = live.owns(session_id, first)
@@ -27,7 +27,7 @@ def test_a_registered_start_takes_nothing_until_it_commits() -> None:
 
     try:
         assert not standing_aside, "an owner's finalizer ran while a resume started"
-        assert persona_while_starting == "alder"
+        assert persona_while_starting == "nico"
         assert live.owns(session_id, second)
         assert not live.owns(session_id, first)
     finally:
@@ -85,7 +85,7 @@ def test_a_start_is_abandoned_once_and_a_stale_token_changes_nothing() -> None:
 
 def test_without_an_owner_the_newest_start_answers_for_the_session() -> None:
     session_id = _session()
-    older = live.register(session_id, persona="alder", allow_materialization=True)
+    older = live.register(session_id, persona="nico", allow_materialization=True)
     newer = live.register(session_id, persona="luna", allow_materialization=True)
 
     lease = live.snapshot(session_id)

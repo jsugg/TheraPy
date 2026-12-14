@@ -2,7 +2,7 @@
 
 The server opens a fresh conversation as whatever persona its offer names and
 defaults to Luna when the offer names none. The page never named one, so a
-conversation the owner opened as Alder was answered, voiced and stored as Luna.
+conversation the owner opened as Nico was answered, voiced and stored as Luna.
 
 The picker is the new conversation's choice. It stays offered while the
 conversation on screen is still empty, live or not, and a pick then reopens it
@@ -124,11 +124,11 @@ def _open_from_history(app: AppHarness) -> None:
 def test_a_persona_picked_before_connecting_opens_the_conversation(
     app: AppHarness,
 ) -> None:
-    _pick(app, "alder")
+    _pick(app, "nico")
 
     app.start_conversation()
 
-    assert _query(app.offers[-1]).get("persona") == ["alder"], app.offers
+    assert _query(app.offers[-1]).get("persona") == ["nico"], app.offers
 
 
 def test_a_pick_inside_an_empty_live_conversation_reopens_it_as_that_persona(
@@ -140,12 +140,12 @@ def test_a_pick_inside_an_empty_live_conversation_reopens_it_as_that_persona(
     assert _query(app.offers[0]).get("persona") == ["luna"], app.offers
 
     assert _picker_enabled(app), "an empty conversation put the picker away"
-    _pick(app, "alder")
+    _pick(app, "nico")
     _wait_for_peer(app, 2)
 
     reopened = _query(app.offers[-1])
     assert reopened.get("new_session") == ["1"], app.offers
-    assert reopened.get("persona") == ["alder"], app.offers
+    assert reopened.get("persona") == ["nico"], app.offers
 
 
 def test_a_new_conversation_keeps_the_picker_and_follows_each_pick(
@@ -158,9 +158,9 @@ def test_a_new_conversation_keeps_the_picker_and_follows_each_pick(
     _wait_for_peer(app, 1)
     assert _picker_enabled(app), "New conversation put the picker away"
 
-    _pick(app, "alder")
+    _pick(app, "nico")
     _wait_for_peer(app, 2)
-    assert _query(app.offers[-1]).get("persona") == ["alder"], app.offers
+    assert _query(app.offers[-1]).get("persona") == ["nico"], app.offers
     assert _query(app.offers[-1]).get("new_session") == ["1"], app.offers
 
     _pick(app, "luna")
@@ -172,9 +172,9 @@ def test_a_new_conversation_keeps_the_picker_and_follows_each_pick(
 def test_a_typed_first_message_is_answered_by_the_persona_picked(
     app: AppHarness,
 ) -> None:
-    _pick(app, "alder")
+    _pick(app, "nico")
 
-    app.type_message("Hey Alder, how are you doing?")
+    app.type_message("Hey Nico, how are you doing?")
     app.await_connection_attempt()
     app.open_channel()
     app.drive("connected")
@@ -182,7 +182,7 @@ def test_a_typed_first_message_is_answered_by_the_persona_picked(
         "() => document.querySelector('#chat .msg.user') !== null", timeout=8000
     )
 
-    assert _query(app.offers[-1]).get("persona") == ["alder"], app.offers
+    assert _query(app.offers[-1]).get("persona") == ["nico"], app.offers
     assert not _picker_enabled(app), (
         "the conversation holds a turn; the picker still offered to change it"
     )
@@ -191,7 +191,7 @@ def test_a_typed_first_message_is_answered_by_the_persona_picked(
 def test_an_existing_conversation_shows_its_own_persona_and_locks_the_picker(
     app: AppHarness,
 ) -> None:
-    _pick(app, "alder")
+    _pick(app, "nico")
     _server_has_a_luna_conversation(app)
 
     _open_from_history(app)
@@ -199,21 +199,21 @@ def test_an_existing_conversation_shows_its_own_persona_and_locks_the_picker(
     app.page.wait_for_function(
         "() => window.Companion.avatarId() === 'luna'", timeout=8000
     )
-    assert _header(app) == {"persona": "luna", "name": "Luna", "picked": "alder"}
+    assert _header(app) == {"persona": "luna", "name": "Luna", "picked": "nico"}
     assert not _picker_enabled(app), "an existing conversation left the picker offered"
 
     app.start_conversation()
 
     reopened = _query(app.offers[-1])
     assert reopened.get("session") == [SESSION], app.offers
-    assert reopened.get("persona") != ["alder"], app.offers
+    assert reopened.get("persona") != ["nico"], app.offers
     assert _header(app)["persona"] == "luna"
 
 
 def test_leaving_an_existing_conversation_for_a_new_one_restores_the_pick(
     app: AppHarness,
 ) -> None:
-    _pick(app, "alder")
+    _pick(app, "nico")
     _server_has_a_luna_conversation(app)
     _open_from_history(app)
     app.page.wait_for_function(
@@ -232,9 +232,9 @@ def test_leaving_an_existing_conversation_for_a_new_one_restores_the_pick(
     )
     _wait_for_peer(app, 1)
 
-    assert _header(app)["persona"] == "alder"
+    assert _header(app)["persona"] == "nico"
     assert _picker_enabled(app), "a new conversation put the picker away"
-    assert _query(app.offers[-1]).get("persona") == ["alder"], app.offers
+    assert _query(app.offers[-1]).get("persona") == ["nico"], app.offers
 
 
 def _fresh_offers(app: AppHarness) -> None:
@@ -267,12 +267,12 @@ def test_a_pick_while_a_new_conversation_is_still_being_offered_reopens_it(
     assert _query(app.offers[0]).get("persona") == ["luna"], app.offers
 
     app.hung.discard("/api/offer")
-    _pick(app, "alder")
+    _pick(app, "nico")
     _wait_for_peer(app, 1)
 
     reopened = _query(app.offers[-1])
     assert reopened.get("new_session") == ["1"], app.offers
-    assert reopened.get("persona") == ["alder"], app.offers
+    assert reopened.get("persona") == ["nico"], app.offers
 
 
 def test_reopening_a_conversation_after_picking_another_persona_shows_its_own(
@@ -291,7 +291,7 @@ def test_reopening_a_conversation_after_picking_another_persona_shows_its_own(
         "() => document.dispatchEvent(new CustomEvent('therapy:session-new'))"
     )
     _wait_for_peer(app, 1)
-    _pick(app, "alder")
+    _pick(app, "nico")
     _wait_for_peer(app, 2)
 
     app.api["/api/offer"] = luna_offer
@@ -300,4 +300,4 @@ def test_reopening_a_conversation_after_picking_another_persona_shows_its_own(
     app.page.wait_for_function(
         "() => window.Companion.avatarId() === 'luna'", timeout=8000
     )
-    assert _header(app) == {"persona": "luna", "name": "Luna", "picked": "alder"}
+    assert _header(app) == {"persona": "luna", "name": "Luna", "picked": "nico"}

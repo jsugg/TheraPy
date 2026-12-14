@@ -31,7 +31,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from therapy.dialogue.llm_transport import denial_from_response
-from therapy.dialogue.persona import persona_for
+from therapy.dialogue.persona import persona_for, persona_read_ids
 from therapy.extensions import (
     InferenceRouteUnavailable,
     SpeechProviderIdentity,
@@ -51,10 +51,10 @@ PCM_SAMPLE_RATE: Final = tts.KOKORO_SAMPLE_RATE
 
 ELEVENLABS_URL: Final = "https://api.elevenlabs.io"
 ELEVENLABS_MODEL: Final = "eleven_flash_v2_5"
-#: Premade voices: Sarah (soft, calm) for Luna and Adam (deep, steady) for Alder.
+#: Premade voices: Sarah (soft, calm) for Luna and Adam (deep, steady) for Nico.
 ELEVENLABS_VOICES: Final[Mapping[str, str]] = {
     "luna": "EXAVITQu4vr4xnSDxMaL",
-    "alder": "pNInz6obpgDQGcFmaJgB",
+    "nico": "pNInz6obpgDQGcFmaJgB",
 }
 ELEVENLABS_COOLDOWN_S: Final = 60.0
 _ELEVENLABS_TIMEOUT: Final = httpx.Timeout(20.0, connect=5.0)
@@ -273,11 +273,12 @@ class ElevenLabsProvider:
     def voice_for(self, language: str, persona: str | None = None) -> str:
         """The persona's voice for this language, else its voice for every one."""
         resolved = persona_for(persona).id
-        return (
-            self._voices.get(f"{resolved}_{_primary_language(language)}")
-            or self._voices.get(resolved)
-            or ELEVENLABS_VOICES[resolved]
-        )
+        ids = persona_read_ids(resolved)
+        for suffix in (f"_{_primary_language(language)}", ""):
+            for read_id in ids:
+                if voice := self._voices.get(f"{read_id}{suffix}"):
+                    return voice
+        return ELEVENLABS_VOICES[resolved]
 
     def _body(self, text: str, language: str, speed: float) -> dict[str, object]:
         body: dict[str, object] = {
@@ -427,13 +428,14 @@ def _elevenlabs_key(environ: Mapping[str, str]) -> str:
 
 
 def _elevenlabs_voices(environ: Mapping[str, str]) -> dict[str, str]:
-    """Voices keyed `luna` (every language) and `luna_pt` (one language)."""
+    """Read voice overrides keyed by a current or retired persona id."""
     keys = [
         key
         for persona in ELEVENLABS_VOICES
+        for read_id in persona_read_ids(persona)
         for key in (
-            persona,
-            *(f"{persona}_{language}" for language in tts.VOICE_BY_LANGUAGE),
+            read_id,
+            *(f"{read_id}_{language}" for language in tts.VOICE_BY_LANGUAGE),
         )
     ]
     voices = {

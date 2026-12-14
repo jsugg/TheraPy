@@ -421,7 +421,7 @@ def test_resolve_session_rejects_a_finalizer_only_live_owner(tmp_path: Path) -> 
     """A finalizer lease cannot authorize recreation of an absent session."""
     store = MemoryStore(tmp_path)
     session_id = uuid.uuid4().hex
-    owner = live.claim(session_id, persona="alder")
+    owner = live.claim(session_id, persona="nico")
     try:
         snapshot = live.snapshot(session_id)
         assert snapshot is not None
@@ -439,7 +439,7 @@ def test_resolve_session_prefers_a_concurrent_durable_transition(
     """The durable recheck outranks a stale ephemeral capability snapshot."""
     store = MemoryStore(tmp_path)
     session_id = uuid.uuid4().hex
-    owner = live.claim(session_id, persona="alder", allow_materialization=True)
+    owner = live.claim(session_id, persona="nico", allow_materialization=True)
     real_has_session = store.has_session
     checks = 0
 
@@ -528,7 +528,7 @@ def test_marking_a_session_durable_cannot_undo_a_reconnects_claim(
     owners = _InterleavingOwners(rival, 0.5)
     monkeypatch.setattr(live, "_owners", owners)
 
-    first = live.claim(session_id, persona="alder", allow_materialization=True)
+    first = live.claim(session_id, persona="nico", allow_materialization=True)
     live.mark_persisted(session_id, first)
     rival.join(5.0)
 
@@ -550,7 +550,7 @@ def test_a_reconnect_survives_its_lineage_turning_durable_mid_claim() -> None:
     reconnect over a race it cannot avoid, for a session that by then exists.
     """
     session_id = uuid.uuid4().hex
-    first = live.claim(session_id, persona="alder", allow_materialization=True)
+    first = live.claim(session_id, persona="nico", allow_materialization=True)
     snapshot = live.snapshot(session_id)
     assert snapshot is not None
     capability = snapshot.materialization_capability
@@ -560,7 +560,7 @@ def test_a_reconnect_survives_its_lineage_turning_durable_mid_claim() -> None:
 
     second = live.claim(
         session_id,
-        persona="alder",
+        persona="nico",
         allow_materialization=True,
         materialization_parent=capability,
     )
@@ -584,7 +584,7 @@ def test_two_offers_for_one_ephemeral_session_both_get_it() -> None:
     exactly the reconnect this authority exists to serve.
     """
     session_id = uuid.uuid4().hex
-    owner = live.claim(session_id, persona="alder", allow_materialization=True)
+    owner = live.claim(session_id, persona="nico", allow_materialization=True)
     try:
         snapshot = live.snapshot(session_id)
         assert snapshot is not None

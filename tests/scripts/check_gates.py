@@ -237,12 +237,20 @@ def gate_08_memory_surface() -> Result:
     )
 
 
-def gate_09_rowan_to_alder() -> Result:
-    if (STATIC / "avatars/rowan").exists():
-        return Result(False, "avatars/rowan still present")
-    if 'rowan: "alder"' not in _read(STATIC / "companion.js"):
-        return Result(False, "the rowan → alder read alias is gone")
-    return Result(True, "renamed, legacy id aliased on read")
+def gate_09_nico_with_read_aliases() -> Result:
+    for legacy_id in ("rowan", "alder"):
+        if (STATIC / "avatars" / legacy_id).exists():
+            return Result(False, f"avatars/{legacy_id} still present")
+    manifest_path = "avatars/nico/manifest.json"
+    if not (STATIC / manifest_path).is_file():
+        return Result(False, "Nico's avatar pack is missing")
+    aliases = 'AVATAR_ALIASES = Object.freeze({ rowan: "nico", alder: "nico" })'
+    if aliases not in _read(STATIC / "companion.js"):
+        return Result(False, "both retired ids must resolve to Nico")
+    for path in ("index.html", "ui/i18n.js", "capture-v62/i18n.js", manifest_path):
+        if "Alder" in _read(STATIC / path):
+            return Result(False, f"retired display name still present in {path}")
+    return Result(True, "Nico pack present with both read aliases")
 
 
 def gate_10_peaks_rendered() -> Result:
@@ -354,7 +362,7 @@ CHECKS: list[tuple[str, Callable[[], Result]]] = [
     ),
     ("gate 07  delete sheet offers both modes", gate_07_delete_sheet_modes),
     ("gate 08  memory surface", gate_08_memory_surface),
-    ("gate 09  rowan → alder", gate_09_rowan_to_alder),
+    ("gate 09  Nico with read aliases", gate_09_nico_with_read_aliases),
     ("gate 10  peaks returned and rendered", gate_10_peaks_rendered),
     ("gate 11  PWA and a11y floor", gate_11_pwa_and_a11y),
     ("gate 12  wire contract unchanged", gate_12_wire_unchanged),

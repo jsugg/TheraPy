@@ -4,8 +4,8 @@ Recording here runs through an audio worklet, and on a cold start that worklet's
 module is still being fetched and compiled when the owner reaches for the button.
 The mid-hold case is already handled: if the worklet comes up while the button is
 still down, `setupAudioCapture` starts the turn from that instant. The case that
-was not handled is the short one — press, a quick "Hola Alder", release — all of
-it finishing inside the load window. There is genuinely no audio: with no worklet
+was not handled is a short utterance with the press and release both inside the
+load window. There is genuinely no audio: with no worklet
 there is no capture source, so not one sample of that turn was ever taken.
 
 That much is physics. What was a defect is what happened next: the release ran

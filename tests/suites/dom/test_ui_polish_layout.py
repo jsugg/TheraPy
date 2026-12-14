@@ -2863,14 +2863,14 @@ def test_sign_in_speaks_the_chosen_app_language(static_page: Page) -> None:
     assert static_page.evaluate("() => document.documentElement.lang") == "es"
 
 
-def test_alders_listening_ring_glows_in_alders_colour(app: AppHarness) -> None:
+def test_nicos_listening_ring_glows_in_nicos_colour(app: AppHarness) -> None:
     page = app.page
     glow = page.evaluate(
-        """() => { document.documentElement.dataset.persona = 'alder';
+        """() => { document.documentElement.dataset.persona = 'nico';
           const f = document.getElementById('avatar-frame'); f.dataset.presence = 'listening';
           return getComputedStyle(f.querySelector('.breath-ring')).boxShadow; }"""
     )
-    assert "127, 184, 174" not in glow, f"Alder listens in Luna's teal: {glow}"
+    assert "127, 184, 174" not in glow, f"Nico listens in Luna's teal: {glow}"
 
 
 @pytest.mark.fake_clock
