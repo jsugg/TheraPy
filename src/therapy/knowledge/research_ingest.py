@@ -7,9 +7,11 @@ import logging
 import math
 import os
 import re
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import date
+from functools import cache
+from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, cast, runtime_checkable
@@ -112,7 +114,7 @@ _VALID_CSS_VISIBILITY_VALUES: frozenset[str] = frozenset(
         "initial", "inherit", "unset", "revert", "revert-layer",
     }
 )
-_CSS_IMPORTANT_RE = re.compile(r"\s*!\s*important\s*\Z")
+_CSS_IMPORTANT_RE = re.compile(r"\s*!\s*important\s*\Z", re.IGNORECASE)
 _HTML_NUMBER_RE = re.compile(
     r"^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\Z", re.ASCII
 )
@@ -127,7 +129,9 @@ _HTML_DATETIME_RE = re.compile(
     re.ASCII,
 )
 _ATTR_SEL_RE = re.compile(
-    r"^([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*([~|^$*]?=)\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\]]+)))?$"
+    r"""([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*([~|^$*]?=)\s*"""
+    r"""(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^\s\]]+?))(?:\s+([is]))?)?""",
+    re.IGNORECASE,
 )
 
 
@@ -225,7 +229,7 @@ def _split_css_declarations(block: str) -> list[tuple[str, str, bool]]:
             continue
         raw_prop = chunk[:colon].strip()
         raw_val = chunk[colon + 1 :].strip()
-        if not raw_prop or not raw_val:
+        if not raw_prop or (not raw_val and not raw_prop.startswith("--")):
             continue
         prop = raw_prop if raw_prop.startswith("--") else raw_prop.lower()
         important = bool(_CSS_IMPORTANT_RE.search(raw_val))
@@ -234,18 +238,25 @@ def _split_css_declarations(block: str) -> list[tuple[str, str, bool]]:
     return decls
 
 
+_CSS_VAR_TOKENS = re.compile(
+    r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?<![\w-])(var)\(""", re.IGNORECASE | re.DOTALL
+)
+
+
+def _css_var_calls(value: str) -> Iterator[re.Match[str]]:
+    return (match for match in _CSS_VAR_TOKENS.finditer(value) if match[1])
+
+
 def _resolve_css_vars(
-    value: str, custom_props: Mapping[str, str], depth: int = 0
+    value: str, get_property: Callable[[str], str | None], depth: int = 0
 ) -> str | None:
     """Resolve CSS `var(--name[, fallback])` references up to bounded recursion depth."""
-    if "var(" not in value.lower():
+    call = next(_css_var_calls(value), None)
+    if call is None:
         return value
-    if depth >= 8:
+    if depth >= 32:
         return None
-    low = value.lower()
-    pos = low.find("var(")
-    if pos < 0:
-        return value
+    pos = call.start()
     # Find matching closing parenthesis.
     i = pos + 4
     n = len(value)
@@ -284,352 +295,334 @@ def _resolve_css_vars(
         fallback = None
     if not var_name.startswith("--"):
         return None
-    replacement = custom_props.get(var_name)
+    replacement = get_property(var_name)
     if replacement is None:
         if fallback is None:
             return None
         replacement = fallback
-    resolved_rep = _resolve_css_vars(replacement, custom_props, depth + 1)
+    resolved_rep = _resolve_css_vars(replacement, get_property, depth + 1)
     if resolved_rep is None:
         return None
-    combined = value[:pos] + resolved_rep + value[inner_end + 1 :]
-    return _resolve_css_vars(combined, custom_props, depth + 1)
+    combined = f"{value[:pos]} {resolved_rep} {value[inner_end + 1:]}"
+    return _resolve_css_vars(combined, get_property, depth + 1)
+
+
+_CSS_ESCAPE_RE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|([^\r\n\f]))")
+_CSS_IDENT_RE = re.compile(r"(?:[\w-]|[^\x00-\x7f]|" + _CSS_ESCAPE_RE.pattern + r")+")
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_CSS_RULE_DELIMITER_RE = re.compile(r"[;{]")
+_CSS_WIDE = frozenset({"initial", "inherit", "unset", "revert", "revert-layer"})
+
+
+def _css_unescape(text: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        if match[1] is None:
+            return match[2]
+        code = int(match[1], 16)
+        return chr(code) if 0 < code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF else "\ufffd"
+
+    return _CSS_ESCAPE_RE.sub(replace, text)
+
+
+def _css_tokens(text: str, separators: str) -> list[str]:
+    """Split at top-level separators, keeping selectors and function arguments intact."""
+    parts: list[str] = []
+    start = index = depth = 0
+    quote = ""
+    while index < len(text):
+        ch = text[index]
+        if ch == "\\":
+            escape = _CSS_ESCAPE_RE.match(text, index)
+            if escape:
+                index = escape.end()
+                continue
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        elif depth == 0 and ch in separators:
+            if index > start:
+                parts.append(text[start:index])
+            parts.append(ch)
+            start = index + 1
+        index += 1
+    if start < len(text):
+        parts.append(text[start:])
+    return parts
+
+
+def _css_arguments(text: str) -> list[str]:
+    return [part.strip() for part in _css_tokens(text, ",") if part != ","]
+
+
+def _screen_media(value: str) -> bool:
+    if not value.strip():
+        return True
+    for query in _css_arguments(value.lower()):
+        tokens = query.split()
+        negated = bool(tokens and tokens[0] == "not")
+        if tokens and tokens[0] in {"not", "only"}:
+            tokens = tokens[1:]
+        if tokens:
+            applies = tokens[0] in {"all", "screen"} or tokens[0].startswith("(")
+            if applies != negated:
+                return True
+    return False
+
+
+type _Specificity = tuple[int, int, int]
+type _Selector = tuple[tuple[str, _CompoundSelector], ...]
 
 
 @dataclass(frozen=True, slots=True)
 class _CompoundSelector:
     tag: str | None
-    elem_id: str | None
+    ids: tuple[str, ...]
     classes: tuple[str, ...]
-    attrs: tuple[tuple[str, str | None, str | None], ...]
+    attrs: tuple[tuple[str, str | None, str | None, bool], ...]
     root_only: bool
-    specificity: tuple[int, int, int]
+    functions: tuple[tuple[str, tuple[_Selector, ...]], ...]
+    specificity: _Specificity
 
 
 @dataclass(frozen=True, slots=True)
 class _CSSRule:
-    # Sequence of (combinator, compound) from right to left; combinator is "" | " " | ">".
-    parts: tuple[tuple[str, _CompoundSelector], ...]
-    specificity: tuple[int, int, int]
+    parts: _Selector
+    specificity: _Specificity
     order: int
     declarations: tuple[tuple[str, str, bool], ...]
 
 
-def _parse_compound_selector(token: str) -> _CompoundSelector | None:
-    s = token.strip()
-    if not s:
-        return None
+def _css_closing_delimiter(text: str, start: int, left: str, right: str) -> int:
+    depth = 1
+    quote = ""
+    index = start + 1
+    while index < len(text):
+        ch = text[index]
+        if ch == "\\":
+            escape = _CSS_ESCAPE_RE.match(text, index)
+            if escape:
+                index = escape.end()
+                continue
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch == left:
+            depth += 1
+        elif ch == right:
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return -1
+
+
+def _parse_compound_selector(token: str, depth: int) -> _CompoundSelector | None:
     tag: str | None = None
-    elem_id: str | None = None
+    ids: list[str] = []
     classes: list[str] = []
-    attrs: list[tuple[str, str | None, str | None]] = []
+    attrs: list[tuple[str, str | None, str | None, bool]] = []
     root_only = False
-    i = 0
-    n = len(s)
-    if s[0] == "*":
-        i = 1
-    elif s[0].isalpha():
-        j = i
-        while j < n and (s[j].isalnum() or s[j] in ("-", "_")):
-            j += 1
-        tag = s[i:j].lower()
-        i = j
-    while i < n:
-        ch = s[i]
-        if ch == "#":
-            j = i + 1
-            while j < n and (s[j].isalnum() or s[j] in ("-", "_")):
-                j += 1
-            if j == i + 1:
+    functions: list[tuple[str, tuple[_Selector, ...]]] = []
+    additional: list[_Specificity] = []
+    index = 0
+    if token.startswith("*"):
+        index = 1
+    elif match := _CSS_IDENT_RE.match(token):
+        tag = _css_unescape(match[0]).translate(_ASCII_LOWER)
+        index = match.end()
+    while index < len(token):
+        marker = token[index]
+        if marker == "[":
+            end = _css_closing_delimiter(token, index, "[", "]")
+            match = _ATTR_SEL_RE.fullmatch(token[index + 1:end].strip()) if end >= 0 else None
+            if match is None:
                 return None
-            elem_id = s[i + 1 : j]
-            i = j
-        elif ch == ".":
-            j = i + 1
-            while j < n and (s[j].isalnum() or s[j] in ("-", "_")):
-                j += 1
-            if j == i + 1:
-                return None
-            classes.append(s[i + 1 : j])
-            i = j
-        elif ch == "[":
-            end = s.find("]", i + 1)
-            if end < 0:
-                return None
-            m = _ATTR_SEL_RE.match(s[i + 1 : end].strip())
-            if m is None:
-                return None
-            attr_name = m.group(1).lower()
-            op = m.group(2)
-            val = (
-                m.group(3)
-                if m.group(3) is not None
-                else (m.group(4) if m.group(4) is not None else m.group(5))
-            )
-            attrs.append((attr_name, op, val))
-            i = end + 1
-        elif ch == ":":
-            if s[i:].lower().startswith(":root"):
+            _, op, double, single, bare, flag = match.groups()
+            value = next((v for v in (double, single, bare) if v is not None), None)
+            attrs.append((match[1].lower(), op, _css_unescape(value) if value is not None else None, flag == "i"))
+            index = end + 1
+            continue
+        match = _CSS_IDENT_RE.match(token, index + 1)
+        if match is None:
+            return None
+        name = _css_unescape(match[0])
+        index = match.end()
+        if marker == "#":
+            ids.append(name)
+        elif marker == ".":
+            classes.append(name)
+        elif marker == ":":
+            name = name.lower()
+            if name == "root":
                 root_only = True
-                i += 5
+            elif name in {"is", "where", "not"} and token[index:index + 1] == "(":
+                end = _css_closing_delimiter(token, index, "(", ")")
+                if end < 0:
+                    return None
+                choices = [_parse_selector(sel, depth + 1) for sel in _css_arguments(token[index + 1:end])]
+                valid = [choice for choice in choices if choice is not None]
+                if not valid or (name == "not" and len(valid) != len(choices)):
+                    return None
+                functions.append((name, tuple(parts for parts, _ in valid)))
+                if name != "where":
+                    additional.append(max(spec for _, spec in valid))
+                index = end + 1
             else:
-                # Dynamic/unsupported pseudo-classes (:hover, :focus, etc.) do not apply statically.
                 return None
         else:
             return None
-    spec = (
-        1 if elem_id is not None else 0,
-        len(classes) + len(attrs) + (1 if root_only else 0),
-        1 if tag is not None else 0,
+    specificity = (
+        len(ids) + sum(spec[0] for spec in additional),
+        len(classes) + len(attrs) + int(root_only) + sum(spec[1] for spec in additional),
+        int(tag is not None) + sum(spec[2] for spec in additional),
     )
-    return _CompoundSelector(
-        tag=tag,
-        elem_id=elem_id,
-        classes=tuple(classes),
-        attrs=tuple(attrs),
-        root_only=root_only,
-        specificity=spec,
-    )
+    return _CompoundSelector(tag, tuple(ids), tuple(classes), tuple(attrs), root_only, tuple(functions), specificity)
 
 
-def _parse_selector(raw_sel: str) -> tuple[tuple[tuple[str, _CompoundSelector], ...], tuple[int, int, int]] | None:
-    s = raw_sel.strip()
-    if not s or "+" in s or "~" in s:
-        return None
-    tokens: list[str] = []
-    buf: list[str] = []
-    bracket = 0
-    quote: str | None = None
-    for ch in s:
-        if quote is not None:
-            buf.append(ch)
-            if ch == quote:
-                quote = None
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            buf.append(ch)
-        elif ch == "[":
-            bracket += 1
-            buf.append(ch)
-        elif ch == "]":
-            bracket = max(0, bracket - 1)
-            buf.append(ch)
-        elif bracket == 0 and ch == ">":
-            if buf:
-                tokens.append("".join(buf).strip())
-                buf.clear()
-            tokens.append(">")
-        elif bracket == 0 and ch.isspace():
-            if buf:
-                tokens.append("".join(buf).strip())
-                buf.clear()
-        else:
-            buf.append(ch)
-    if buf:
-        tokens.append("".join(buf).strip())
-    if not tokens:
+def _parse_selector(raw: str, depth: int = 0) -> tuple[_Selector, _Specificity] | None:
+    if depth >= 8:
         return None
     parsed: list[tuple[str, _CompoundSelector]] = []
-    pending_comb = ""
-    spec_a = spec_b = spec_c = 0
-    for tok in tokens:
-        if tok == ">":
-            pending_comb = ">"
+    pending = ""
+    for token in _css_tokens(raw.strip(), " \t\r\n\f>+~"):
+        if token.isspace():
             continue
-        comp = _parse_compound_selector(tok)
-        if comp is None:
+        if token in {">", "+", "~"}:
+            if not parsed or pending:
+                return None
+            pending = token
+            continue
+        comp = _parse_compound_selector(token, depth)
+        if comp is None or len(parsed) >= 16:
             return None
-        comb = pending_comb if pending_comb else (" " if parsed else "")
-        parsed.append((comb, comp))
-        spec_a += comp.specificity[0]
-        spec_b += comp.specificity[1]
-        spec_c += comp.specificity[2]
-        pending_comb = ""
-    if not parsed:
+        parsed.append((pending or (" " if parsed else ""), comp))
+        pending = ""
+    if not parsed or pending:
         return None
-    return tuple(parsed), (spec_a, spec_b, spec_c)
+    return tuple(parsed), (
+        sum(comp.specificity[0] for _, comp in parsed),
+        sum(comp.specificity[1] for _, comp in parsed),
+        sum(comp.specificity[2] for _, comp in parsed),
+    )
 
 
-def _parse_stylesheet(css: str, start_order: int = 0) -> list[_CSSRule]:
-    """Parse `<style>` rules relevant to visibility/display/custom properties."""
+def _parse_stylesheet(css: str, start_order: int = 0, depth: int = 0) -> list[_CSSRule]:
+    if depth >= 16:
+        return []
     cleaned = _strip_css_comments(css)
     rules: list[_CSSRule] = []
-    order = start_order
-    i = 0
-    n = len(cleaned)
-
-    def _scan_block(pos: int) -> tuple[str, int]:
-        depth = 1
-        j = pos
-        quote: str | None = None
-        while j < n and depth > 0:
-            ch = cleaned[j]
-            if quote is not None:
-                if ch == "\\" and j + 1 < n:
-                    j += 2
-                    continue
-                if ch == quote:
-                    quote = None
-                j += 1
-                continue
-            if ch in ("'", '"'):
-                quote = ch
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    return cleaned[pos:j], j + 1
-            j += 1
-        return cleaned[pos:n], n
-
-    while i < n:
-        while i < n and cleaned[i].isspace():
-            i += 1
-        if i >= n:
-            break
-        brace = cleaned.find("{", i)
-        semi = cleaned.find(";", i)
-        if semi >= 0 and (brace < 0 or semi < brace):
-            i = semi + 1
+    pos = 0
+    while match := _CSS_RULE_DELIMITER_RE.search(cleaned, pos):
+        delim = match.start()
+        prelude = cleaned[pos:delim].strip()
+        pos = delim + 1
+        if match[0] == ";":
             continue
-        if brace < 0:
-            break
-        prelude = cleaned[i:brace].strip()
-        body, i = _scan_block(brace + 1)
+        end = _css_closing_delimiter(cleaned, delim, "{", "}")
+        body = cleaned[pos:end if end >= 0 else len(cleaned)]
+        pos = end + 1 if end >= 0 else len(cleaned)
         if prelude.startswith("@"):
-            low_p = prelude.lower()
-            if low_p.startswith("@media") and "print" not in low_p:
-                nested = _parse_stylesheet(body, start_order=order)
-                rules.extend(nested)
-                order += len(nested)
+            group = re.match(r"@(media|layer)\b(.*)", prelude, re.I | re.S)
+            if group and (group[1].lower() == "layer" or _screen_media(group[2])):
+                rules.extend(_parse_stylesheet(body, start_order + len(rules), depth + 1))
             continue
-        decls = tuple(_split_css_declarations(body))
-        if not decls:
+        declarations = tuple(_split_css_declarations(body))
+        if not declarations:
             continue
-        for raw_sel in prelude.split(","):
-            parsed_sel = _parse_selector(raw_sel)
-            if parsed_sel is None:
-                continue
-            parts, spec = parsed_sel
-            rules.append(_CSSRule(parts=parts, specificity=spec, order=order, declarations=decls))
-            order += 1
+        selectors = [_parse_selector(raw) for raw in _css_arguments(prelude)]
+        for selector in selectors:
+            if selector is not None:
+                parts, spec = selector
+                rules.append(_CSSRule(parts, spec, start_order + len(rules), declarations))
     return rules
 
 
-class _StyleCollector(HTMLParser):
-    """Collect active `<style>` blocks (excluding `<template>`/`<noscript>`)."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=False)
-        self._skip_depth = 0
-        self._in_style = False
-        self._buf: list[str] = []
-        self.rules: list[_CSSRule] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        del attrs
-        if tag in {"template", "noscript"}:
-            self._skip_depth += 1
-            return
-        if self._skip_depth == 0 and tag == "style":
-            self._in_style = True
-            self._buf.clear()
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag in {"template", "noscript"}:
-            self._skip_depth = max(0, self._skip_depth - 1)
-            return
-        if self._in_style and tag == "style":
-            self._in_style = False
-            css = "".join(self._buf)
-            self._buf.clear()
-            self.rules.extend(_parse_stylesheet(css, start_order=len(self.rules)))
-
-    def handle_data(self, data: str) -> None:
-        if self._in_style:
-            self._buf.append(data)
-
-
-def _extract_stylesheet_rules(raw_html: str) -> tuple[_CSSRule, ...]:
-    if "<style" not in raw_html.casefold():
-        return ()
-    collector = _StyleCollector()
-    collector.feed(raw_html)
-    collector.close()
-    return tuple(collector.rules)
-
-
-@dataclass(frozen=True, slots=True)
-class _OpenElem:
+@dataclass(eq=False, slots=True)
+class _HTMLElement:
     tag: str
-    elem_id: str
-    classes: frozenset[str]
-    attrs: Mapping[str, str]
-    effective_display_none: bool
-    effective_ignored: bool
-    visibility_hidden: bool
-    custom_props: Mapping[str, str]
-    is_visible_block: bool
+    attrs: dict[str, str]
+    parent: _HTMLElement | None = None
+    previous: _HTMLElement | None = None
+    last_child: _HTMLElement | None = None
+    children: list[_HTMLElement | str] = field(default_factory=list)
 
 
-def _compound_matches(comp: _CompoundSelector, elem: _OpenElem, *, is_root: bool) -> bool:
-    if comp.root_only and not (elem.tag == "html" or is_root):
+def _attribute_matches(actual: str, op: str, expected: str) -> bool:
+    if op == "=":
+        return actual == expected
+    if op == "~=":
+        return expected in actual.split()
+    if op == "|=":
+        return actual == expected or actual.startswith(expected + "-")
+    if not expected:
+        return False
+    if op == "^=":
+        return actual.startswith(expected)
+    if op == "$=":
+        return actual.endswith(expected)
+    return expected in actual
+
+
+def _compound_matches(comp: _CompoundSelector, elem: _HTMLElement, quirks: bool) -> bool:
+    if comp.root_only and elem.parent is not None:
         return False
     if comp.tag is not None and elem.tag != comp.tag:
         return False
-    if comp.elem_id is not None and elem.elem_id != comp.elem_id:
+    elem_id = elem.attrs.get("id")
+    classes = elem.attrs.get("class", "").split()
+    if quirks:
+        elem_id = elem_id.translate(_ASCII_LOWER) if elem_id is not None else None
+        classes = [cls.translate(_ASCII_LOWER) for cls in classes]
+    if any((ident.translate(_ASCII_LOWER) if quirks else ident) != elem_id for ident in comp.ids):
         return False
-    if comp.classes and not all(cls in elem.classes for cls in comp.classes):
+    if any((cls.translate(_ASCII_LOWER) if quirks else cls) not in classes for cls in comp.classes):
         return False
-    for attr_name, op, expected in comp.attrs:
-        if attr_name not in elem.attrs:
+    for name, op, expected, insensitive in comp.attrs:
+        actual = elem.attrs.get(name)
+        if actual is None:
             return False
-        if op is None or expected is None:
-            continue
-        actual = elem.attrs[attr_name]
-        if op == "=" and actual != expected:
-            return False
-        if op == "~=" and expected not in actual.split():
-            return False
-        if op == "|=" and not (actual == expected or actual.startswith(expected + "-")):
-            return False
-        if op == "^=" and (not expected or not actual.startswith(expected)):
-            return False
-        if op == "$=" and (not expected or not actual.endswith(expected)):
-            return False
-        if op == "*=" and (not expected or expected not in actual):
+        if op is not None and expected is not None:
+            if insensitive:
+                actual = actual.translate(_ASCII_LOWER)
+                expected = expected.translate(_ASCII_LOWER)
+            if not _attribute_matches(actual, op, expected):
+                return False
+    for name, choices in comp.functions:
+        matched = any(_rule_matches(parts, elem, quirks) for parts in choices)
+        if matched == (name == "not"):
             return False
     return True
 
 
-def _rule_matches(rule: _CSSRule, chain: Sequence[_OpenElem]) -> bool:
-    parts = rule.parts
-    if not chain or not _compound_matches(parts[-1][1], chain[-1], is_root=len(chain) == 1):
+def _rule_matches(parts: _Selector, elem: _HTMLElement, quirks: bool) -> bool:
+    @cache
+    def match(position: int, node: _HTMLElement) -> bool:
+        combinator, compound = parts[position]
+        if not _compound_matches(compound, node, quirks):
+            return False
+        if position == 0:
+            return True
+        sibling = combinator in {"+", "~"}
+        candidate = node.previous if sibling else node.parent
+        while candidate is not None:
+            if match(position - 1, candidate):
+                return True
+            if combinator in {">", "+"}:
+                break
+            candidate = candidate.previous if sibling else candidate.parent
         return False
-    idx = len(parts) - 2
-    pos = len(chain) - 2
-    while idx >= 0:
-        comb = parts[idx + 1][0]
-        comp = parts[idx][1]
-        if comb == ">":
-            if pos < 0 or not _compound_matches(comp, chain[pos], is_root=pos == 0):
-                return False
-            pos -= 1
-            idx -= 1
-        else:
-            found = False
-            while pos >= 0:
-                if _compound_matches(comp, chain[pos], is_root=pos == 0):
-                    found = True
-                    pos -= 1
-                    break
-                pos -= 1
-            if not found:
-                return False
-            idx -= 1
-    return True
+
+    result = match(len(parts) - 1, elem)
+    match.cache_clear()
+    return result
 
 
 def _normalize_input_type(raw_type: str) -> str:
@@ -822,6 +815,7 @@ class ExtractedSource:
     blocks: tuple[SourceBlock, ...]
     status: str
     ocr_metadata: dict[str, object]
+    searchable_text: str | None = None
 
 
 class OCRBackend(Protocol):
@@ -1051,7 +1045,7 @@ class TesseractOCR:
         return result
 
 
-ORIGINAL_TEXT_EXTRACTOR_VERSION = 10
+ORIGINAL_TEXT_EXTRACTOR_VERSION = 11
 _NON_HTML_MIN_ORIGINAL_TEXT_VERSION = 5
 
 
@@ -1098,340 +1092,546 @@ _HTML_BLOCK_TAGS: frozenset[str] = frozenset(
 )
 
 
-class _SafeHTMLParser(HTMLParser):
-    def __init__(
-        self,
-        *,
-        ignored_tags: frozenset[str] = _IGNORED_HTML,
-        style_rules: Sequence[_CSSRule] = (),
-        track_visibility: bool = False,
-    ) -> None:
+_HEAD_TAGS = frozenset({"base", "link", "meta", "title", "style", "script", "template", "noscript", "noframes"})
+_HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+_TABLE_SECTIONS = frozenset({"thead", "tbody", "tfoot"})
+_TABLE_TEXT_CONTEXTS = _TABLE_SECTIONS | {"table", "tr"}
+_CELL_TAGS = frozenset({"td", "th"})
+_SCOPE_BOUNDARIES = frozenset({"html", "table", "td", "th", "caption", "button", "object", "applet", "marquee", "template", "noscript", "svg"})
+_INERT_HTML = frozenset({"script", "style", "noscript", "template", "svg", "iframe", "canvas", "noframes", "noembed"})
+_LEGACY_INERT = frozenset({"template", "noscript"})
+_STYLESHEET_BARRIERS = _INERT_HTML | {"title", "textarea"}
+
+
+class _HTMLTreeBuilder(HTMLParser):
+    """Build the document tree used by the screen-text extractor."""
+
+    def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self._ignored_tags = ignored_tags
-        self._style_rules = tuple(style_rules)
-        self._track_visibility = track_visibility
-        self._stack: list[_OpenElem] = []
-        self._head_depth = 0
-        self._textarea_placeholder = ""
-        self._in_textarea = False
-        self.current_tag: str | None = None
-        self.current_heading: str | None = None
-        self._heading_emitted = True
-        self.buffer: list[str] = []
-        self._hidden_buffer: list[str] = []
-        self.blocks: list[tuple[str | None, str]] = []
-        self.all_blocks: list[tuple[bool, str | None, str]] = []
-        self.has_body_blocks = False
+        self.root = _HTMLElement("html", {})
+        self.head = self._append(self.root, "head", {})
+        self.body = self._append(self.root, "body", {})
+        self.quirks_mode = True
+        self._stack = [self.root, self.head]
+        self._in_body = False
+        self._head_closed = False
+        self._rcdata: _HTMLElement | None = None
+        self._in_rcdata_fallback = False
 
-    def _emit_block(self, heading: str | None, text: str) -> None:
-        self.blocks.append((heading, text))
-        if self._track_visibility:
-            self.all_blocks.append((True, heading, text))
-        if self._head_depth == 0 and self.current_tag != "title":
-            self.has_body_blocks = True
+    @staticmethod
+    def _append(parent: _HTMLElement, tag: str, attrs: dict[str, str]) -> _HTMLElement:
+        node = _HTMLElement(tag, attrs, parent, parent.last_child)
+        parent.children.append(node)
+        parent.last_child = node
+        return node
 
-    def _flush_hidden(self) -> None:
-        if not self._hidden_buffer:
-            return
-        text = _normalize("".join(self._hidden_buffer))
-        self._hidden_buffer.clear()
-        if text and self._track_visibility:
-            self.all_blocks.append((False, None, text))
+    def _start_body(self) -> None:
+        self._in_body = True
+        self._stack = [self.root, self.body]
 
-    def _is_suppressed(self) -> bool:
-        if not self._stack:
-            return False
-        top = self._stack[-1]
-        return (
-            top.effective_display_none
-            or top.effective_ignored
-            or top.visibility_hidden
-        )
+    def _close_to(self, tags: frozenset[str], barriers: frozenset[str]) -> bool:
+        for idx in range(len(self._stack) - 1, 1, -1):
+            tag = self._stack[idx].tag
+            if tag in tags:
+                del self._stack[idx:]
+                return True
+            if tag in barriers:
+                break
+        return False
 
-    def _is_box_free_context(self) -> bool:
-        return bool(self._stack and self._stack[-1].effective_display_none)
-
-    def _pop_frame(self) -> _OpenElem:
-        frame = self._stack.pop()
-        if frame.tag == "head" and not frame.effective_display_none:
-            self._head_depth = max(0, self._head_depth - 1)
-        if frame.is_visible_block:
-            self._flush()
-            if frame.tag == self.current_tag:
-                self.current_tag = None
-        elif self._track_visibility and frame.tag in _HTML_BLOCK_TAGS:
-            self._flush_hidden()
-        return frame
-
-    def _apply_implicit_close_on_start(self, tag: str) -> None:
-        if self._stack and self._stack[-1].tag == "p" and tag in _HTML_P_CLOSING_TAGS:
-            self._pop_frame()
+    def _close_optional(self, tag: str) -> None:
+        if tag in _HTML_P_CLOSING_TAGS:
+            self._close_to(frozenset({"p"}), _SCOPE_BOUNDARIES)
+        if tag in _HEADINGS:
+            self._close_to(_HEADINGS, _SCOPE_BOUNDARIES)
+        if tag in _TABLE_SECTIONS or tag in {"tr", "td", "th", "caption", "colgroup"}:
+            scope = frozenset({"table", "template", "noscript", "svg"})
+            self._close_to(frozenset({"caption", "colgroup"}), scope)
+            if tag not in _CELL_TAGS:
+                self._close_to(frozenset({"tr"}), scope)
+            if tag not in _CELL_TAGS and tag != "tr":
+                self._close_to(_TABLE_SECTIONS, scope)
         rule = _IMPLICIT_CLOSE_RULES.get(tag)
-        if rule is None:
-            return
-        close_targets, barriers = rule
-        for idx in range(len(self._stack) - 1, -1, -1):
-            open_tag = self._stack[idx].tag
-            if open_tag in barriers:
-                break
-            if open_tag in close_targets:
-                while len(self._stack) > idx:
-                    self._pop_frame()
-                break
+        if rule is not None and tag not in _TABLE_TEXT_CONTEXTS:
+            targets, barriers = rule
+            if tag == "optgroup":
+                self._close_to(frozenset({"option"}), barriers | {"noscript", "svg"})
+                targets = frozenset({"optgroup"})
+            self._close_to(targets, barriers | {"noscript", "svg"})
 
-    def _compute_elem_frame(
-        self, tag: str, attr_names: set[str], attr_map: dict[str, str]
-    ) -> _OpenElem:
-        parent = self._stack[-1] if self._stack else None
-        parent_dn = parent.effective_display_none if parent is not None else False
-        parent_ign = parent.effective_ignored if parent is not None else False
-        parent_vis = parent.visibility_hidden if parent is not None else False
-        custom_props: dict[str, str] = (
-            dict(parent.custom_props) if parent is not None else {}
-        )
-        elem_id = attr_map.get("id", "")
-        classes = frozenset(attr_map.get("class", "").split())
-        probe_elem = _OpenElem(
-            tag=tag,
-            elem_id=elem_id,
-            classes=classes,
-            attrs=attr_map,
-            effective_display_none=parent_dn,
-            effective_ignored=parent_ign,
-            visibility_hidden=parent_vis,
-            custom_props=custom_props,
-            is_visible_block=False,
-        )
-        # Collect CSS declarations from matching <style> rules + inline style.
-        # Sort key: (important, is_inline, specificity, order).
-        matched_decls: list[tuple[tuple[int, int, tuple[int, int, int], int], str, str]] = []
-        if self._style_rules:
-            chain = (*self._stack, probe_elem)
-            for rule in self._style_rules:
-                if _rule_matches(rule, chain):
-                    for prop, val, imp in rule.declarations:
-                        matched_decls.append(
-                            ((1 if imp else 0, 0, rule.specificity, rule.order), prop, val)
-                        )
-        raw_style = attr_map.get("style", "")
-        if raw_style:
-            for idx_s, (prop, val, imp) in enumerate(_split_css_declarations(raw_style)):
-                matched_decls.append(
-                    ((1 if imp else 0, 1, (0, 0, 0), idx_s), prop, val)
-                )
-        matched_decls.sort(key=lambda item: item[0])
-        # Pass 1: apply custom properties (--*).
-        for _prio, prop, val in matched_decls:
-            if prop.startswith("--"):
-                custom_props[prop] = val
-        # Pass 2: resolve display and visibility declarations.
-        author_display: str | None = None
-        author_visibility: str | None = None
-        for _prio, prop, val in matched_decls:
-            if prop == "display":
-                resolved = _resolve_css_vars(val, custom_props)
-                if resolved is not None:
-                    cand = resolved.strip().lower()
-                    if cand in _VALID_CSS_DISPLAY_VALUES:
-                        author_display = cand
-            elif prop == "visibility":
-                resolved = _resolve_css_vars(val, custom_props)
-                if resolved is not None:
-                    cand = resolved.strip().lower()
-                    if cand in _VALID_CSS_VISIBILITY_VALUES:
-                        author_visibility = cand
-        if tag in _NON_VISIBLE_HTML:
-            own_dn = True
-        elif author_display is not None:
-            own_dn = author_display == "none"
-        else:
-            own_dn = "hidden" in attr_names or (
-                tag == "dialog" and "open" not in attr_names
-            )
-        if author_visibility in {"hidden", "collapse"}:
-            vis_hidden = True
-        elif author_visibility in {"visible", "initial"}:
-            vis_hidden = False
-        else:
-            vis_hidden = parent_vis
-        eff_dn = parent_dn or own_dn
-        eff_ign = parent_ign or (tag in self._ignored_tags)
-        is_vis_block = (
-            not eff_dn
-            and not eff_ign
-            and tag in _HTML_BLOCK_TAGS
-            and tag != "textarea"
-            and author_display != "inline"
-        )
-        return _OpenElem(
-            tag=tag,
-            elem_id=elem_id,
-            classes=classes,
-            attrs=attr_map,
-            effective_display_none=eff_dn,
-            effective_ignored=eff_ign,
-            visibility_hidden=vis_hidden,
-            custom_props=custom_props,
-            is_visible_block=is_vis_block,
-        )
+    def _insert_table_wrappers(self, tag: str) -> None:
+        current = self._stack[-1]
+        if tag == "col" and current.tag == "table":
+            self._stack.append(self._append(current, "colgroup", {}))
+        if tag in _CELL_TAGS or tag == "tr":
+            if current.tag == "table":
+                current = self._append(current, "tbody", {})
+                self._stack.append(current)
+            if tag in _CELL_TAGS and current.tag in _TABLE_SECTIONS:
+                self._stack.append(self._append(current, "tr", {}))
+
+    def handle_decl(self, decl: str) -> None:
+        if not self._in_body and decl.lower().startswith("doctype"):
+            self.quirks_mode = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        # On runtimes where HTMLParser does not natively handle RCDATA elements,
-        # switch to escapable cdata mode; on Python 3.12+ HTMLParser handles them natively.
-        if tag in {"textarea", "title"} and tag not in getattr(
-            self, "RCDATA_CONTENT_ELEMENTS", ()
-        ):
-            self.set_cdata_mode(tag)
-        self._apply_implicit_close_on_start(tag)
-        attr_names = {k.lower() for k, _ in attrs if k}
-        attr_map = {k.lower(): (v or "") for k, v in attrs if k}
-        if tag == "input":
-            input_type = _normalize_input_type(attr_map.get("type", "text"))
-            frame = self._compute_elem_frame(tag, attr_names, attr_map)
-            # Hidden inputs and display:none inputs occupy zero layout space, so
-            # never flush surrounding text (`Co<input type=hidden>balt` -> `Cobalt`).
-            if (
-                input_type == "hidden"
-                or frame.effective_display_none
-                or frame.effective_ignored
-                or frame.visibility_hidden
-            ):
+        attributes: dict[str, str] = {}
+        for key, value in attrs:
+            attributes.setdefault(key, value or "")
+        if tag in {"html", "head", "body"}:
+            if any(node.tag in _LEGACY_INERT for node in self._stack[2:]):
                 return
-            self._flush()
-            sanitized_value = _sanitize_input_value(
-                input_type,
-                attr_map.get("value", ""),
-                multiple="multiple" in attr_names,
-            )
-            has_value = bool(sanitized_value)
-            visible_attrs: list[str] = []
-            if input_type not in _NON_VISIBLE_INPUT_TYPES and has_value:
-                visible_attrs.append(sanitized_value)
-            if input_type in _PLACEHOLDER_INPUT_TYPES and not has_value:
-                visible_attrs.append(attr_map.get("placeholder", ""))
-            if input_type == "image":
-                visible_attrs.append(attr_map.get("alt", ""))
-            for raw_attr in visible_attrs:
-                normalized = _normalize(raw_attr)
-                if normalized:
-                    self._emit_block(self.current_heading, normalized)
-                    self._heading_emitted = True
+            if tag == "html":
+                for key, value in attributes.items():
+                    self.root.attrs.setdefault(key, value)
+            elif tag == "head" and not self._in_body and not self._head_closed:
+                self.head.attrs.update(attributes)
+            elif tag == "body":
+                if not self._in_body:
+                    self._start_body()
+                for key, value in attributes.items():
+                    self.body.attrs.setdefault(key, value)
             return
-        frame = self._compute_elem_frame(tag, attr_names, attr_map)
-        if tag == "img":
-            if (
-                frame.effective_display_none
-                or frame.effective_ignored
-                or frame.visibility_hidden
-            ):
-                return
-            alt = _normalize(attr_map.get("alt", ""))
-            if alt:
-                self._flush()
-                self._emit_block(self.current_heading, alt)
-                self._heading_emitted = True
-            return
-        if frame.effective_display_none:
-            # Box-free elements (display:none, hidden, template, script, style,
-            # noscript, closed dialog) never separate surrounding visible text.
-            if self._track_visibility and tag in _HTML_BLOCK_TAGS:
-                self._flush_hidden()
-            if tag not in _HTML_VOID_TAGS:
-                self._stack.append(frame)
-            return
-        if frame.effective_ignored:
-            if tag in _HTML_BLOCK_TAGS or tag in self._ignored_tags:
-                self._flush()
-            if tag not in _HTML_VOID_TAGS:
-                self._stack.append(frame)
-            return
-        if tag == "head":
-            self._head_depth += 1
-        if tag == "textarea":
-            self._flush()
-            if not frame.visibility_hidden:
-                self._in_textarea = True
-                self._textarea_placeholder = _normalize(attr_map.get("placeholder", ""))
-                self.current_tag = tag
-            self._stack.append(frame)
-            return
-        if frame.is_visible_block:
-            self._flush()
-            self.current_tag = tag
+        if not self._in_body and len(self._stack) == 2 and tag not in _HEAD_TAGS:
+            self._start_body()
+        self._close_optional(tag)
+        self._insert_table_wrappers(tag)
+        node = self._append(self._stack[-1], tag, attributes)
         if tag not in _HTML_VOID_TAGS:
-            self._stack.append(frame)
+            self._stack.append(node)
+        if tag in {"textarea", "title"}:
+            self._rcdata = node
+            self._in_rcdata_fallback = tag not in getattr(self, "RCDATA_CONTENT_ELEMENTS", ())
+            if self._in_rcdata_fallback:
+                self.set_cdata_mode(tag)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        if self._rcdata is not None:
+            self._in_rcdata_fallback = True
+            self.set_cdata_mode(tag)
+        elif tag in {"script", "style", "iframe", "noembed", "noframes"}:
+            self.set_cdata_mode(tag)
+        elif any(node.tag == "svg" for node in self._stack[2:]):
+            self.handle_endtag(tag)
+
+    def _finish_rcdata(self) -> None:
+        node = self._rcdata
+        if node is not None and self._in_rcdata_fallback:
+            node.children[:] = [unescape("".join(text for text in node.children if isinstance(text, str)))]
+        self._rcdata = None
+        self._in_rcdata_fallback = False
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "textarea" and self._in_textarea:
-            raw_body = "".join(self.buffer)
-            self.buffer.clear()
-            self._in_textarea = False
-            # HTML5 strips at most one single initial newline (\r\n, \n, or \r)
-            # inside <textarea>; any remaining character suppresses placeholder.
-            if raw_body.startswith("\r\n"):
-                raw_body = raw_body[2:]
-            elif raw_body.startswith(("\n", "\r")):
-                raw_body = raw_body[1:]
-            displayed = _normalize(raw_body) if raw_body else self._textarea_placeholder
-            self._textarea_placeholder = ""
-            if displayed:
-                self._emit_block(self.current_heading, displayed)
-                self._heading_emitted = True
-            if tag == self.current_tag:
-                self.current_tag = None
-            for idx in range(len(self._stack) - 1, -1, -1):
-                if self._stack[idx].tag == "textarea":
-                    del self._stack[idx:]
-                    break
+        if tag == "br":
+            self.handle_starttag("br", [])
             return
-        # Pop matching open element from the stack without crossing a <template> barrier
-        # unless closing <template> itself.
-        for idx in range(len(self._stack) - 1, -1, -1):
-            open_tag = self._stack[idx].tag
-            if open_tag == tag:
-                while len(self._stack) > idx:
-                    self._pop_frame()
-                return
-            if open_tag == "template":
-                break
+        if tag == "head" and not self._in_body and len(self._stack) == 2:
+            self._head_closed = True
+        if self._rcdata is not None and tag == self._rcdata.tag:
+            self._finish_rcdata()
+        barriers = _SCOPE_BOUNDARIES if tag == "p" else _LEGACY_INERT | {"svg"}
+        self._close_to(frozenset({tag}), barriers)
 
     def handle_data(self, data: str) -> None:
-        if not self._is_suppressed():
-            self.buffer.append(data)
-        elif self._track_visibility:
-            # Record hidden text inside non-script/style regions separately
-            # so visibility-aware migration can identify hidden duplicate blocks.
-            if not any(
-                e.tag in {"script", "style", "svg"} for e in self._stack
-            ):
-                self._hidden_buffer.append(data)
-
-    def _flush(self) -> None:
-        # Concatenate inline text chunks without injecting spaces so inline
-        # tags and box-free hidden elements stay joined (`Co<span hidden>x</span>balt`).
-        text = _normalize("".join(self.buffer))
-        self.buffer.clear()
-        if not text:
-            return
-        if self.current_tag and self.current_tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
-            if self.current_heading is not None and not self._heading_emitted:
-                self._emit_block(self.current_heading, self.current_heading)
-            self.current_heading = text
-            self._heading_emitted = False
-        else:
-            self._emit_block(self.current_heading, text)
-            self._heading_emitted = True
+        if not self._in_body and len(self._stack) == 2:
+            if not data.strip():
+                return
+            self._start_body()
+        current = self._stack[-1]
+        if current.tag == "colgroup" and data.strip():
+            self._stack.pop()
+            current = self._stack[-1]
+        if current.tag in _TABLE_TEXT_CONTEXTS and data.strip():
+            for node in reversed(self._stack):
+                if node.tag in _LEGACY_INERT:
+                    break
+                if node.tag == "table" and node.parent is not None:
+                    siblings = node.parent.children
+                    position = siblings.index(node)
+                    if position and isinstance(previous := siblings[position - 1], str):
+                        siblings[position - 1] = previous + data
+                    else:
+                        siblings.insert(position, data)
+                    return
+        current.children.append(data)
 
     def close(self) -> None:
-        self._flush()
-        self._flush_hidden()
-        if self._textarea_placeholder:
-            self._emit_block(self.current_heading, self._textarea_placeholder)
-            self._textarea_placeholder = ""
-        if self.current_heading is not None and not self._heading_emitted:
-            self._emit_block(self.current_heading, self.current_heading)
-            self._heading_emitted = True
         super().close()
+        if self._rcdata is not None:
+            remaining = cast(str, getattr(self, "rawdata", ""))
+            if remaining:
+                self._rcdata.children.append(
+                    remaining if self._in_rcdata_fallback else unescape(remaining)
+                )
+            self._finish_rcdata()
+
+
+def _collect_stylesheets(tree: _HTMLTreeBuilder) -> list[_CSSRule]:
+    rules: list[_CSSRule] = []
+    queue = [tree.root]
+    while queue:
+        node = queue.pop()
+        if (
+            node.tag == "style"
+            and node.attrs.get("type", "").strip().lower() in {"", "text/css"}
+            and _screen_media(node.attrs.get("media", ""))
+        ):
+            sheet = "".join(child for child in node.children if isinstance(child, str))
+            rules.extend(_parse_stylesheet(sheet, len(rules)))
+        if node.tag not in _STYLESHEET_BARRIERS:
+            queue.extend(child for child in reversed(node.children) if isinstance(child, _HTMLElement))
+    return rules
+
+
+def _css_display(value: str) -> str | None:
+    if value in _VALID_CSS_DISPLAY_VALUES:
+        return value
+    if value == "flow":
+        return "block"
+    words = value.split()
+    outer = [word for word in words if word in {"block", "inline", "run-in"}]
+    inner = [word for word in words if word in {"flow", "flow-root", "table", "flex", "grid", "ruby"}]
+    list_items = words.count("list-item")
+    if (
+        len(words) < 2 or len(outer) > 1 or len(inner) > 1 or list_items > 1
+        or len(words) != len(outer) + len(inner) + list_items
+        or (list_items and inner and inner[0] not in {"flow", "flow-root"})
+    ):
+        return None
+    if outer == ["inline"]:
+        return "inline"
+    if outer == ["run-in"]:
+        return "run-in"
+    if not outer and inner == ["ruby"]:
+        return "ruby"
+    return "block"
+
+
+def _valid_css_value(prop: str, value: str) -> str | None:
+    value = value.strip().lower()
+    if prop == "display":
+        return _css_display(value)
+    if prop == "visibility" and value in _VALID_CSS_VISIBILITY_VALUES:
+        return value
+    if prop == "content-visibility" and value in _CSS_WIDE | {"visible", "hidden", "auto"}:
+        return value
+    return None
+
+
+def _computed_custom_properties(
+    local: Mapping[str, str], inherited: Mapping[str, str]
+) -> dict[str, str]:
+    computed = dict(inherited)
+    active: list[str] = []
+    cyclic: set[str] = set()
+    done: set[str] = set()
+
+    def get(name: str) -> str | None:
+        if name not in local or name in done:
+            return computed.get(name)
+        if name in active:
+            cyclic.update(active[active.index(name):])
+            return None
+        if len(active) >= 64:
+            return None
+        active.append(name)
+        raw = local[name]
+        # References in fallbacks are dependencies even if the fallback is unused.
+        for call in _css_var_calls(raw):
+            reference = re.match(r"\s*(--[\w-]+)", raw[call.end():])
+            if reference is not None:
+                get(reference[1])
+        keyword = raw.lower()
+        value = (
+            inherited.get(name) if keyword in _CSS_WIDE - {"initial"}
+            else None if keyword == "initial" or name in cyclic
+            else _resolve_css_vars(raw, get)
+        )
+        active.pop()
+        done.add(name)
+        if value is None:
+            computed.pop(name, None)
+        else:
+            computed[name] = value
+        return value
+
+    for name in local:
+        get(name)
+    return computed
+
+
+_DEFAULT_BLOCK_TAGS = (
+    _HTML_BLOCK_TAGS - {"head", "title", "textarea", "br", "option", "optgroup"}
+) | {"html", "ol", "ul", "center", "dir", "search", "menu", "hgroup"}
+_BLOCK_DISPLAYS = frozenset({
+    "block", "flex", "grid", "table", "list-item", "flow-root",
+    "table-row", "table-cell", "table-caption", "table-row-group",
+    "table-header-group", "table-footer-group",
+})
+
+
+def _ua_display(node: _HTMLElement) -> str:
+    if (
+        node.tag in _INERT_HTML | {"head", "datalist", "rp"}
+        or "hidden" in node.attrs
+        or "popover" in node.attrs
+        or (node.tag == "dialog" and "open" not in node.attrs)
+    ):
+        return "none"
+    return "block" if node.tag in _DEFAULT_BLOCK_TAGS else "inline"
+
+
+@dataclass(frozen=True, slots=True)
+class _ComputedHTMLStyle:
+    display: str = "inline"
+    visibility: str = "visible"
+    content_visibility: str = "visible"
+    custom_properties: dict[str, str] = field(default_factory=dict)
+
+
+def _compute_html_style(
+    node: _HTMLElement, parent: _ComputedHTMLStyle, rules: Sequence[_CSSRule], quirks: bool
+) -> _ComputedHTMLStyle:
+    type Priority = tuple[bool, bool, _Specificity, int]
+    winners: dict[str, tuple[Priority, str]] = {}
+
+    def apply(
+        declarations: Sequence[tuple[str, str, bool]], specificity: _Specificity,
+        order: int, *, inline: bool = False,
+    ) -> None:
+        for prop, raw, important in declarations:
+            if not prop.startswith("--") and prop not in {"display", "visibility", "content-visibility"}:
+                continue
+            value = _css_unescape(raw)
+            if (
+                not prop.startswith("--") and next(_css_var_calls(value), None) is None
+                and _valid_css_value(prop, value) is None
+            ):
+                continue
+            priority = (important, inline, specificity, order)
+            previous = winners.get(prop)
+            if previous is None or priority >= previous[0]:
+                winners[prop] = (priority, value)
+
+    for rule in rules:
+        if _rule_matches(rule.parts, node, quirks):
+            apply(rule.declarations, rule.specificity, rule.order)
+    if inline_style := node.attrs.get("style"):
+        apply(_split_css_declarations(inline_style), (0, 0, 0), 0, inline=True)
+
+    custom = _computed_custom_properties(
+        {prop: value for prop, (_, value) in winners.items() if prop.startswith("--")},
+        parent.custom_properties,
+    )
+
+    def computed(prop: str, *, initial: str, inherited: str, ua: str, inherits: bool = False) -> str:
+        winner = winners.get(prop)
+        if winner is None:
+            return ua
+        resolved = _resolve_css_vars(winner[1], custom.get)
+        value = _valid_css_value(prop, resolved) if resolved is not None else None
+        if value in {"revert", "revert-layer"}:
+            return ua
+        if value == "inherit":
+            return inherited
+        if value in {None, "unset"}:
+            return inherited if inherits else initial
+        return initial if value == "initial" else value
+
+    return _ComputedHTMLStyle(
+        display=computed("display", initial="inline", inherited=parent.display, ua=_ua_display(node)),
+        visibility=computed(
+            "visibility", initial="visible", inherited=parent.visibility,
+            ua=parent.visibility, inherits=True,
+        ),
+        content_visibility=computed(
+            "content-visibility", initial="visible", inherited=parent.content_visibility,
+            ua="hidden" if node.attrs.get("hidden") == "until-found" else "visible",
+        ),
+        custom_properties=custom,
+    )
+
+
+class _HTMLText:
+    def __init__(self) -> None:
+        self.buffer: list[str] = []
+        self.blocks: list[tuple[str | None, str]] = []
+        self.visibility_map: list[tuple[bool, str]] = []
+        self.heading: str | None = None
+        self.pending_heading = False
+        self.has_body_text = False
+
+    def emit(self, value: str, *, in_head: bool = False) -> None:
+        text = _normalize(value)
+        if text:
+            self.blocks.append((self.heading, text))
+            self.visibility_map.append((True, text))
+            self.pending_heading = False
+            self.has_body_text |= not in_head
+
+    def flush(self) -> None:
+        if self.buffer:
+            self.emit("".join(self.buffer))
+            self.buffer.clear()
+
+    def finish_heading(self) -> None:
+        if self.pending_heading and self.heading:
+            self.emit(self.heading)
+
+
+def _control_text(node: _HTMLElement) -> str | None:
+    if node.tag == "textarea":
+        raw = "".join(child for child in node.children if isinstance(child, str)).removeprefix("\n")
+        return raw or node.attrs.get("placeholder", "")
+    if node.tag == "img":
+        return node.attrs.get("alt", "")
+    if node.tag == "input":
+        kind = _normalize_input_type(node.attrs.get("type", "text"))
+        if kind == "image":
+            return node.attrs.get("alt", "")
+        value = _sanitize_input_value(kind, node.attrs.get("value", ""), multiple="multiple" in node.attrs)
+        if not value and kind in _PLACEHOLDER_INPUT_TYPES:
+            return node.attrs.get("placeholder", "")
+        return value if kind not in _NON_VISIBLE_INPUT_TYPES else ""
+    return None
+
+
+def _legacy_hidden_blocks(node: _HTMLElement) -> list[tuple[bool, str]]:
+    blocks: list[tuple[bool, str]] = []
+    buffer: list[str] = []
+
+    def flush() -> None:
+        text = _normalize("".join(buffer))
+        buffer.clear()
+        if text:
+            blocks.append((False, text))
+
+    pending: list[_HTMLElement | str | None] = list(reversed(node.children))
+    while pending:
+        child = pending.pop()
+        if child is None:
+            flush()
+        elif isinstance(child, str):
+            buffer.append(child)
+        elif child.tag not in _INERT_HTML - _LEGACY_INERT:
+            if child.tag in _HTML_BLOCK_TAGS:
+                flush()
+                pending.append(None)
+            pending.extend(reversed(child.children))
+    flush()
+    return blocks
+
+
+def _render_html_text(
+    tree: _HTMLTreeBuilder, rules: Sequence[_CSSRule], *, main_content: bool
+) -> _HTMLText:
+    result = _HTMLText()
+    heading_buffer: list[str] | None = None
+    type Event = tuple[_HTMLElement | str, _ComputedHTMLStyle, bool, bool]
+    pending: list[Event] = [(tree.root, _ComputedHTMLStyle(), False, False)]
+    while pending:
+        child, style, exiting, heading = pending.pop()
+        if isinstance(child, str):
+            if style.visibility == "visible":
+                (heading_buffer if heading_buffer is not None else result.buffer).append(child)
+            continue
+        if exiting:
+            if heading and heading_buffer is not None:
+                title = _normalize("".join(heading_buffer))
+                heading_buffer = None
+                if title:
+                    result.finish_heading()
+                    result.heading = title
+                    result.pending_heading = True
+            result.flush()
+            continue
+        tag = child.tag
+        if tag in _LEGACY_INERT:
+            result.visibility_map.extend(_legacy_hidden_blocks(child))
+            continue
+        if tag in _INERT_HTML:
+            continue
+        if main_content and tag in _IGNORED_HTML:
+            result.flush()
+            continue
+        style = _compute_html_style(child, style, rules, tree.quirks_mode)
+        if tag == "head" and style.display == "none":
+            pending.extend(
+                (node, style, False, False) for node in reversed(child.children)
+                if isinstance(node, _HTMLElement) and node.tag in _LEGACY_INERT | {"title"}
+            )
+            continue
+        if tag == "title":
+            result.flush()
+            result.emit("".join(t for t in child.children if isinstance(t, str)), in_head=True)
+            continue
+        children = child.children
+        if style.display == "none" or style.content_visibility == "hidden":
+            continue
+        visible = style.visibility == "visible"
+        if tag == "input" and _normalize_input_type(child.attrs.get("type", "text")) == "hidden":
+            continue
+        if tag in {"br", "hr"} and visible:
+            result.flush()
+            continue
+        if (control := _control_text(child)) is not None:
+            if visible and control:
+                result.flush()
+                result.emit(control)
+            continue
+        if tag == "details" and "open" not in child.attrs:
+            summary = next((node for node in children if isinstance(node, _HTMLElement) and node.tag == "summary"), None)
+            children = [summary] if summary is not None else []
+        boundary = visible and style.display in _BLOCK_DISPLAYS
+        if boundary:
+            result.flush()
+            heading = tag in _HEADINGS
+            if heading:
+                heading_buffer = []
+            pending.append((child, style, True, heading))
+        pending.extend((node, style, False, False) for node in reversed(children))
+    result.flush()
+    result.finish_heading()
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class HTMLSourceViews:
+    blocks: list[SourceBlock]
+    searchable_text: str
+    visibility_map: list[tuple[bool, str]]
+
+
+def _parse_html_views(text: str) -> HTMLSourceViews:
+    builder = _HTMLTreeBuilder()
+    builder.feed(text.replace("\r\n", "\n").replace("\r", "\n"))
+    builder.close()
+    rules = _collect_stylesheets(builder)
+    indexed = _render_html_text(builder, rules, main_content=True)
+    visible = _render_html_text(builder, rules, main_content=False)
+    use_main = indexed.has_body_text or (indexed.pending_heading or indexed.heading is not None)
+    rows = indexed.blocks if use_main else visible.blocks
+    searchable = "\n".join(part for heading, body in visible.blocks for part in (heading, body) if part)
+    visibility_map = indexed.visibility_map if use_main else visible.visibility_map
+    return HTMLSourceViews(_html_blocks(rows), searchable, visibility_map)
+
+
+def _html_blocks(rows: Sequence[tuple[str | None, str]]) -> list[SourceBlock]:
+    counts: dict[str, int] = {}
+    blocks: list[SourceBlock] = []
+    for heading, body in rows:
+        section = _slug(heading or "document")
+        counts[section] = counts.get(section, 0) + 1
+        blocks.append(SourceBlock(
+            anchor=f"section-{section}-block-{counts[section]}",
+            text=body, extraction_method="digital", heading=heading, confidence=1.0,
+        ))
+    return blocks
+
+
+def extract_html_views(raw_bytes: bytes) -> HTMLSourceViews:
+    return _parse_html_views(_decode_text(raw_bytes))
 
 
 def _text_blocks(text: str, *, markdown: bool) -> list[SourceBlock]:
@@ -1485,50 +1685,9 @@ def _text_blocks(text: str, *, markdown: bool) -> list[SourceBlock]:
     return result
 
 
-def _html_blocks(text: str) -> list[SourceBlock]:
-    rules = _extract_stylesheet_rules(text)
-    parser = _SafeHTMLParser(style_rules=rules)
-    parser.feed(text)
-    parser.close()
-    if not parser.has_body_blocks:
-        # When an HTML document contains visible body text only inside regions
-        # normally skipped for main-content indexing (header/footer/nav/form),
-        # even if a <head><title> block was present, fall back to all visible
-        # HTML regions while still excluding script/style/noscript/template/svg.
-        parser = _SafeHTMLParser(ignored_tags=_NON_VISIBLE_HTML, style_rules=rules)
-        parser.feed(text)
-        parser.close()
-    counts: dict[str, int] = {}
-    blocks: list[SourceBlock] = []
-    for heading, body in parser.blocks:
-        section = _slug(heading or "document")
-        counts[section] = counts.get(section, 0) + 1
-        blocks.append(
-            SourceBlock(
-                anchor=f"section-{section}-block-{counts[section]}",
-                text=body,
-                extraction_method="digital",
-                heading=heading,
-                confidence=1.0,
-            )
-        )
-    return blocks
-
-
 def extract_html_visibility_map(raw_bytes: bytes) -> list[tuple[bool, str]]:
-    """Return ordered `(is_visible, normalized_text)` entries for HTML migration alignment."""
-    decoded = raw_bytes.decode("utf-8", errors="replace")
-    rules = _extract_stylesheet_rules(decoded)
-    parser = _SafeHTMLParser(style_rules=rules, track_visibility=True)
-    parser.feed(decoded)
-    parser.close()
-    if not parser.has_body_blocks:
-        parser = _SafeHTMLParser(
-            ignored_tags=_NON_VISIBLE_HTML, style_rules=rules, track_visibility=True
-        )
-        parser.feed(decoded)
-        parser.close()
-    return [(vis, body) for vis, _heading, body in parser.all_blocks if body]
+    """Return ordered text entries from the visible document and legacy inert regions."""
+    return extract_html_views(raw_bytes).visibility_map
 
 
 def _ocr_blocks(
@@ -1855,6 +2014,7 @@ def extract_source(
 ) -> ExtractedSource:
     """Validate and normalize one supported local source without network access."""
     format_ = validate_input(data, filename, declared_type)
+    searchable_text = None
     if format_ == "pdf":
         blocks, metadata = _pdf_blocks(data, ocr_backend)
         media_type = "application/pdf"
@@ -1863,11 +2023,12 @@ def extract_source(
         media_type = declared_type or "image/*"
     else:
         text = _decode_text(data)
-        blocks = (
-            _html_blocks(text)
-            if format_ == "html"
-            else _text_blocks(text, markdown=format_ == "markdown")
-        )
+        if format_ == "html":
+            views = _parse_html_views(text)
+            blocks = views.blocks
+            searchable_text = views.searchable_text
+        else:
+            blocks = _text_blocks(text, markdown=format_ == "markdown")
         media_type = {
             "html": "text/html",
             "markdown": "text/markdown",
@@ -1882,7 +2043,7 @@ def extract_source(
         "review_required" if any(block.needs_review for block in blocks) else "indexed"
     )
     return ExtractedSource(
-        format_, media_type, _markdown(blocks), tuple(blocks), status, metadata
+        format_, media_type, _markdown(blocks), tuple(blocks), status, metadata, searchable_text
     )
 
 
@@ -1911,22 +2072,11 @@ def extract_searchable_source_text(
         # (<script>, <style>, <noscript>, <template>, <svg>).
         try:
             validate_input(data, filename, declared_type)
-            decoded = data.decode("utf-8", errors="replace")
-            rules = _extract_stylesheet_rules(decoded)
-            parser = _SafeHTMLParser(ignored_tags=_NON_VISIBLE_HTML, style_rules=rules)
-            parser.feed(decoded)
-            parser.close()
+            return extract_html_views(data).searchable_text
         except Exception:
             if raise_on_error:
                 raise
             return ""
-        html_parts: list[str] = []
-        for heading, body in parser.blocks:
-            if heading:
-                html_parts.append(heading)
-            if body:
-                html_parts.append(body)
-        return "\n".join(html_parts)
     try:
         extracted = extract_source(
             data, filename, declared_type, ocr_backend=ocr_backend

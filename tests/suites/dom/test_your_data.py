@@ -869,3 +869,86 @@ def test_erasure_reconfirms_when_restore_reuses_previewed_document_id_at_320px(
             base64.b64decode(str(f["content_base64"])) == replacement
             for f in exported_files
         )
+
+
+@pytest.mark.parametrize(
+    ("width", "locale", "failure", "message"),
+    [
+        (320, "en", 404, "This paragraph changed"),
+        (414, "es", 409, "El párrafo cambió"),
+        (320, "pt", 422, "limite de privacidade"),
+        (414, "en", 503, "Could not save"),
+        (320, "en", 200, "Source updated"),
+    ],
+)
+def test_research_edit_reports_failures_and_keeps_the_draft(
+    app: AppHarness, width: int, locale: str, failure: int, message: str
+) -> None:
+    from playwright.sync_api import expect
+
+    page = app.page
+    page.set_viewport_size({"width": width, "height": 740})
+    page.evaluate("(locale) => I18n.setLocale(locale)", locale)
+    page.evaluate("""() => {
+        window.__researchRejections = [];
+        addEventListener('unhandledrejection', ev => window.__researchRejections.push(String(ev.reason)));
+    }""")
+    _stub_workspace(app)
+    source = {"id": 1, "title": "Garden worksheet", "format": "html", "status": "indexed"}
+    app.api["/api/research"] = {"documents": [source]}
+    app.api["/api/research/1"] = {"document": {
+        "id": 1, "source_title": source["title"], "source_ref": "ref",
+        "filename": "notes.html", "blocks": [{"anchor": "p1", "text": "Original text."}],
+    }}
+    bodies: list[object] = []
+
+    def patch_block(route: Route) -> None:
+        bodies.append(route.request.post_data_json)
+        if failure in (404, 409):
+            app.api["/api/research/1"] = {"document": {
+                "id": 1, "source_title": source["title"], "source_ref": "ref",
+                "filename": "notes.html", "blocks": [] if failure == 404 else [
+                    {"anchor": "p1", "text": "Latest text."}
+                ],
+            }}
+        status = 409 if len(bodies) > 1 else failure
+        route.fulfill(status=status, json={"detail": "Test PATCH response"})
+
+    def list_research(route: Route) -> None:
+        if bodies and failure == 200:
+            route.fulfill(status=503, json={"detail": "List unavailable"})
+        else:
+            route.fallback()
+
+    page.route("**/api/research", list_research)
+    page.route("**/api/research/1/blocks/p1", patch_block)
+    _open_data_panel(app)
+    page.locator("#research-documents button").first.click()
+    page.locator("#model-detail-body article button").first.click()
+    sheet = page.locator(".sheet[role=dialog]")
+    field = sheet.locator("[data-sheet-input]")
+    expect(field).to_have_value("Original text.")
+    field.fill("Kept draft.")
+    sheet.locator('[data-id="save"]').click()
+    expect(sheet).to_be_hidden()
+    toast = page.locator(".toast.show")
+    expect(toast).to_contain_text(message)
+    assert bodies == [{"text": "Kept draft.", "expected_text": "Original text."}]
+    assert toast.evaluate("""el => {
+        const box = el.getBoundingClientRect();
+        return box.left >= 0 && box.right <= innerWidth &&
+          [...el.children].every(child => {
+            const rect = child.getBoundingClientRect();
+            return rect.left >= box.left && rect.right <= box.right;
+          });
+    }""")
+    toast.get_by_role("button").click()
+    if failure == 200:
+        expect(toast).to_contain_text("This paragraph changed")
+        assert bodies == [
+            {"text": "Kept draft.", "expected_text": "Original text."},
+            {"text": "Original text.", "expected_text": "Kept draft."},
+        ]
+    else:
+        expect(field).to_have_value("Kept draft.")
+    assert page.evaluate("() => window.__researchRejections") == []

@@ -1045,6 +1045,22 @@ def _observation_client_turn_id(connection: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_research_block_columns(connection: sqlite3.Connection) -> None:
+    fields = (
+        ("blocks_extractor_version", "INTEGER"),
+        ("retired_anchors_json", "TEXT"),
+    )
+    columns = _columns(connection, "research_documents")
+    if all(name in columns for name, _ in fields):
+        return
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        columns = _columns(connection, "research_documents")
+        for name, declaration in fields:
+            if name not in columns:
+                connection.execute(f"ALTER TABLE research_documents ADD COLUMN {name} {declaration}")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, _phase4_graph),
     Migration(2, _phase4_proactivity),
@@ -1245,6 +1261,7 @@ def migrate_database(db_path: Path, *, create_backup: bool = True) -> Path | Non
                     {"outcome": "success"},
                 )
                 current = migration.version
+            _migrate_research_block_columns(connection)
             record_metric("therapy_schema_version", current, {"component": "knowledge"})
             return backup
     except Exception as exc:

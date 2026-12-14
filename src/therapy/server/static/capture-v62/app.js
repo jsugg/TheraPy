@@ -9153,6 +9153,130 @@ function renderBoundaries(boundaries) {
   if (!boundaries.length) root.appendChild(textElement("p", I18n.t("noBoundaries")));
 }
 
+const researchEditDrafts = new Map();
+
+function renderResearchDrafts() {
+  const root = $("research-documents");
+  root.querySelector(".research-edit-drafts")?.remove();
+  if (!researchEditDrafts.size) return;
+  const actions = document.createElement("div");
+  actions.className = "research-edit-drafts item-actions";
+  for (const draft of researchEditDrafts.values()) {
+    actions.appendChild(actionButton(I18n.t("researchEditDraft"), () => openResearchEditor(draft)));
+  }
+  root.prepend(actions);
+}
+
+function renderResearchDetail(detail) {
+  $("model-detail-title").textContent = detail.source_title;
+  const body = $("model-detail-body"); body.replaceChildren();
+  body.append(textElement("p", `${detail.source_ref} · ${detail.filename}`));
+  for (const block of detail.blocks || []) {
+    const article = document.createElement("article"); article.className = "model-item";
+    article.append(textElement("strong", `${block.anchor}${block.needs_review ? ` · ${I18n.t("reviewRequired")}` : ""}`));
+    article.append(textElement("p", block.text));
+    const path = `/api/research/${detail.id}/blocks/${encodeURIComponent(block.anchor)}`;
+    article.append(actionButton(I18n.t("correct"), () => {
+      $("model-detail").close();
+      const draft = researchEditDrafts.get(path);
+      if (draft && !draft.removed) {
+        draft.latest = draft.latest || draft.previous !== block.text;
+        draft.previous = block.text;
+      }
+      return openResearchEditor(draft || { id: detail.id, path, anchor: block.anchor, previous: block.text, text: block.text });
+    }));
+    body.appendChild(article);
+  }
+}
+
+async function refreshResearchEditor(draft) {
+  try {
+    await loadResearchDocuments();
+  } catch {
+    // A failed list refresh does not undo a saved edit or discard the draft.
+  }
+  if (!draft) return;
+  try {
+    const detail = (await api(`/api/research/${draft.id}`)).document;
+    const block = detail.blocks?.find((entry) => entry.anchor === draft.anchor);
+    draft.removed = draft.removed || !block;
+    if (block && !draft.removed) {
+      draft.latest = draft.latest || draft.previous !== block.text;
+      draft.previous = block.text;
+    }
+    if (!$("model-detail").open) renderResearchDetail(detail);
+  } catch (error) {
+    if (error.status === 404) draft.removed = true;
+  }
+}
+
+function reportResearchEditFailure(error, draft) {
+  const stale = error.status === 404 || error.status === 409;
+  if (draft) {
+    if (error.status === 404) draft.removed = true;
+    researchEditDrafts.set(draft.path, draft);
+    renderResearchDrafts();
+  }
+  Toast.show({
+    message: I18n.t(stale ? (draft ? "researchEditChanged" : "researchUndoChanged")
+      : error.status === 422 ? "researchEditBoundary" : "researchEditFailed"),
+    ...(draft ? {
+      undoLabel: I18n.t("researchEditDraft"), onUndo: () => openResearchEditor(draft),
+    } : {}),
+    onError: Toast.reportFailure,
+    duration: 12000,
+  });
+  return stale;
+}
+
+async function openResearchEditor(draft) {
+  const { previous, removed } = draft;
+  const correction = await Sheet.text({
+    title: I18n.t("correctExtracted"),
+    subtitle: removed ? I18n.t("researchEditRemoved")
+      : draft.latest ? `${I18n.t("researchEditLatest")} ${previous.slice(0, 140)}` : "",
+    label: I18n.t("extractedText"),
+    value: draft.text,
+    maxLength: 10000,
+    multiline: true,
+    saveLabel: I18n.t(removed ? "close" : "save"),
+    cancelLabel: I18n.t("cancel"),
+  }, { overCrisis: true });
+  if (!correction || removed) return;
+  const trimmed = correction.trim();
+  if (trimmed === previous) {
+    researchEditDrafts.delete(draft.path);
+    renderResearchDrafts();
+    return;
+  }
+  const patch = (text, expected_text) => api(draft.path, {
+    method: "PATCH", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text, expected_text }),
+  });
+  try {
+    await patch(trimmed, previous);
+  } catch (error) {
+    draft.text = trimmed;
+    if (reportResearchEditFailure(error, draft)) await refreshResearchEditor(draft);
+    return;
+  }
+  researchEditDrafts.delete(draft.path);
+  renderResearchDrafts();
+  Toast.show({
+    message: I18n.t("sourceUpdated"), undoLabel: I18n.t("undo"), duration: 5000,
+    onUndo: async () => {
+      try {
+        await patch(previous, trimmed);
+      } catch (error) {
+        if (reportResearchEditFailure(error)) await refreshResearchEditor();
+        return;
+      }
+      await refreshResearchEditor();
+    },
+  });
+  await refreshResearchEditor();
+}
+
 async function loadResearchDocuments() {
   const payload = await api("/api/research");
   const root = $("research-documents"); root.replaceChildren();
@@ -9164,44 +9288,7 @@ async function loadResearchDocuments() {
     actions.append(actionButton(I18n.t("previewCorrect"), async () => {
       const detail = (await api(`/api/research/${source.id}`)).document;
       if (document.documentElement.classList.contains("therapy-covered")) return;
-      $("model-detail-title").textContent = detail.source_title;
-      const body = $("model-detail-body"); body.replaceChildren();
-      body.append(textElement("p", `${detail.source_ref} · ${detail.filename}`));
-      for (const block of detail.blocks || []) {
-        const article = document.createElement("article"); article.className = "model-item";
-        article.append(textElement("strong", `${block.anchor}${block.needs_review ? ` · ${I18n.t("reviewRequired")}` : ""}`));
-        article.append(textElement("p", block.text));
-        article.append(actionButton(I18n.t("correct"), async () => {
-          $("model-detail").close();
-          const correction = await Sheet.text({
-            title: I18n.t("correctExtracted"),
-            label: I18n.t("extractedText"),
-            value: block.text,
-            maxLength: 10000,
-            multiline: true,
-            saveLabel: I18n.t("save"),
-            cancelLabel: I18n.t("cancel"),
-          }, { overCrisis: true });
-          if (!correction || correction.trim() === block.text) return;
-          await api(`/api/research/${detail.id}/blocks/${encodeURIComponent(block.anchor)}`, {
-            method: "PATCH", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text: correction.trim() }),
-          });
-          await loadResearchDocuments();
-          Toast.show({
-            message: I18n.t("sourceUpdated"), undoLabel: I18n.t("undo"), duration: 5000,
-            onUndo: async () => {
-              await api(`/api/research/${detail.id}/blocks/${encodeURIComponent(block.anchor)}`, {
-                method: "PATCH", headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ text: block.text }),
-              });
-              await loadResearchDocuments();
-            },
-            onError: Toast.reportFailure,
-          });
-        }));
-        body.appendChild(article);
-      }
+      renderResearchDetail(detail);
       $("model-detail").showModal();
     }));
     actions.append(actionButton(I18n.t("reindex"), async () => {
@@ -9227,6 +9314,7 @@ async function loadResearchDocuments() {
     root.appendChild(item);
   }
   if (!root.children.length) root.appendChild(textElement("p", I18n.t("noResearch")));
+  renderResearchDrafts();
 }
 
 function settingField(label, input) {

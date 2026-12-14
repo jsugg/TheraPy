@@ -147,7 +147,9 @@ async def run_with_handoff_guard[G, R](
         release_guard()
         if not started.is_set():
             worker_task.cancel()
-        elif worker_released.is_set() or not outer_cancelled:
+        elif not outer_cancelled:
+            await asyncio.shield(worker_task)
+        elif worker_released.is_set():
             with suppress(asyncio.CancelledError):
                 await asyncio.shield(worker_task)
 

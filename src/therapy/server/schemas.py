@@ -80,6 +80,7 @@ class ResearchBlockCorrection(APIRequest):
     """Owner correction for one stable OCR block anchor."""
 
     text: str = Field(min_length=1, max_length=20_000)
+    expected_text: str | None = None
 
 
 class DeleteAllRequest(APIRequest):

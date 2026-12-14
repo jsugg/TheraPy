@@ -4231,6 +4231,7 @@ def test_r16_approval_token_stale_html_regions_roles_and_cleanup_contracts(
     data7 = DataSovereignty(d7)
     sid7 = data7.store.create_session()
     hold_entered = Event()
+    proceed = Event()
     release_calls = 0
     release_done = Event()
     orig_release = data7.store.release_reconnect_answer
@@ -4248,6 +4249,7 @@ def test_r16_approval_token_stale_html_regions_roles_and_cleanup_contracts(
 
     def _signal_hold(s: str, g: str) -> object:
         hold_entered.set()
+        assert proceed.wait(5.0)
         return orig_hold(s, g)
 
     class _Ctx7:
@@ -4273,12 +4275,14 @@ def test_r16_approval_token_stale_html_regions_roles_and_cleanup_contracts(
 
         async def _run_cancel_retry() -> None:
             task = asyncio.create_task(svc7.turn("Hello", "en", session_id=sid7))
-            assert await asyncio.to_thread(hold_entered.wait, 5.0)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
+            try:
+                assert await asyncio.to_thread(hold_entered.wait, 5.0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            finally:
+                proceed.set()
             assert await asyncio.to_thread(release_done.wait, 5.0)
-            await asyncio.sleep(0.05)
 
         asyncio.run(_run_cancel_retry())
     assert dispatches7 == []
@@ -4790,6 +4794,10 @@ def test_r18_backup_roundtrip_placeholders_multiword_names_v5_ocr_shutdown_and_t
                         "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
                         (doc_id,),
                     )
+                    conn.execute(
+                        "UPDATE research_documents SET blocks_extractor_version = 5 WHERE id = ?",
+                        (doc_id,),
+                    )
             counts = _apply_with_token(client, "cobalt")
             if owner_edit:
                 assert counts == (1, 1)
@@ -5168,6 +5176,10 @@ def test_r19_inherited_heading_html_visibility_refresh_multipart_names_shutdown_
                         "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
                         (did,),
                     )
+                    conn.execute(
+                        "UPDATE research_documents SET blocks_extractor_version = 5 WHERE id = ?",
+                        (did,),
+                    )
             want_delete = case_h != "hidden-title"
             # Capture a pre-rule backup, then re-stamp stale R17 state in both
             # the snapshot JSON (restore path) and live SQLite (live erasure path)
@@ -5180,6 +5192,8 @@ def test_r19_inherited_heading_html_visibility_refresh_multipart_names_shutdown_
                     blk_row["text"] = edited_text
                     blk_row["extraction_method"] = "owner_edit"
                     blk_row["edited_at"] = "2026-12-13T00:00:00Z"
+            for doc_row in snap_tables["research_documents"]:
+                doc_row.pop("blocks_extractor_version", None)
             pre_snap["research_original_texts_version"] = 5
             pre_snap["research_original_text_versions"] = {str(did): 5}
             with data.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
@@ -5195,6 +5209,10 @@ def test_r19_inherited_heading_html_visibility_refresh_multipart_names_shutdown_
                     )
                     conn.execute(
                         "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
+                        (did,),
+                    )
+                    conn.execute(
+                        "UPDATE research_documents SET blocks_extractor_version = 5 WHERE id = ?",
                         (did,),
                     )
             assert _apply_with_token(client, "cobalt") == (
@@ -5299,6 +5317,10 @@ def test_r19_inherited_heading_html_visibility_refresh_multipart_names_shutdown_
                     "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
                     (did_l,),
                 )
+                conn.execute(
+                    "UPDATE research_documents SET blocks_extractor_version = 5 WHERE id = ?",
+                    (did_l,),
+                )
         kb_l.reindex(did_l)
         assert _apply_with_token(client_l, "cobalt") == (0, 0)
         detail_l = cast(
@@ -5339,6 +5361,10 @@ def test_r19_inherited_heading_html_visibility_refresh_multipart_names_shutdown_
                 )
                 conn.execute(
                     "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
+                    (did_sh,),
+                )
+                conn.execute(
+                    "UPDATE research_documents SET blocks_extractor_version = 5 WHERE id = ?",
                     (did_sh,),
                 )
         det_sh = cast(
@@ -5760,6 +5786,10 @@ def test_r20_html_visibility_stable_anchors_legacy_restore_apostrophes_and_provi
                     "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
                     (did_ed,),
                 )
+                conn.execute(
+                    "UPDATE research_documents SET blocks_extractor_version = 5 WHERE id = ?",
+                    (did_ed,),
+                )
         # First library read triggers refresh.
         assert c_ed.get("/api/research").status_code == 200
         # Open editor PATCHing Morning's original anchor (-2) updates Morning, NOT Sam (-3).
@@ -5806,6 +5836,10 @@ def test_r20_html_visibility_stable_anchors_legacy_restore_apostrophes_and_provi
                     "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
                     (did_adj,),
                 )
+                conn.execute(
+                    "UPDATE research_documents SET blocks_extractor_version = 5 WHERE id = ?",
+                    (did_adj,),
+                )
         det_adj = cast(
             dict[str, object], c_adj.get(f"/api/research/{did_adj}").json()["document"]
         )
@@ -5836,6 +5870,10 @@ def test_r20_html_visibility_stable_anchors_legacy_restore_apostrophes_and_provi
                 )
                 conn.execute(
                     "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
+                    (did_exp,),
+                )
+                conn.execute(
+                    "UPDATE research_documents SET blocks_extractor_version = 5 WHERE id = ?",
                     (did_exp,),
                 )
         kb_exp.reindex(did_exp)
@@ -5871,6 +5909,8 @@ def test_r20_html_visibility_stable_anchors_legacy_restore_apostrophes_and_provi
         stale_snap["research_original_texts"] = {
             str(did_exp): "Garden worksheet. Cobalt sleep entry."
         }
+        for doc_row in stale_tables["research_documents"]:
+            doc_row.pop("blocks_extractor_version", None)
         stale_snap["research_original_texts_version"] = 5
         stale_snap["research_original_text_versions"] = {str(did_exp): 5}
         for rule_first in (True, False):
@@ -5927,6 +5967,10 @@ def test_r20_html_visibility_stable_anchors_legacy_restore_apostrophes_and_provi
                 )
                 conn.execute(
                     "UPDATE research_original_text SET text = 'Cobalt sleep entry.', extractor_version = 5 WHERE doc_id = ?",
+                    (did_oh,),
+                )
+                conn.execute(
+                    "UPDATE research_documents SET blocks_extractor_version = 5 WHERE id = ?",
                     (did_oh,),
                 )
         assert _apply_with_token(c_oh, "cobalt") == (0, 0)
@@ -6229,6 +6273,10 @@ def test_r21_css_cascade_rcdata_anchor_uniqueness_unicode_names_and_cancel_relea
                             "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
                             (did_ed,),
                         )
+                        conn.execute(
+                            "UPDATE research_documents SET blocks_extractor_version = 5 WHERE id = ?",
+                            (did_ed,),
+                        )
                 if read_first:
                     assert c_ed.get("/api/research").status_code == 200
                 patch_r = c_ed.patch(
@@ -6269,6 +6317,10 @@ def test_r21_css_cascade_rcdata_anchor_uniqueness_unicode_names_and_cancel_relea
                     "UPDATE research_original_text SET extractor_version = 5 WHERE doc_id = ?",
                     (did_res,),
                 )
+                conn.execute(
+                    "UPDATE research_documents SET blocks_extractor_version = 5 WHERE id = ?",
+                    (did_res,),
+                )
         det_res0 = cast(
             dict[str, object], c_res.get(f"/api/research/{did_res}").json()["document"]
         )
@@ -6304,6 +6356,8 @@ def test_r21_css_cascade_rcdata_anchor_uniqueness_unicode_names_and_cancel_relea
                 {"id": 4, "doc_id": did_g, "anchor": "section-document-block-4", "page": None, "heading": None, "text": "Weekly plan.", "extraction_method": "digital", "confidence": 1.0, "needs_review": 0, "bbox_json": None, "edited_at": None},
             ]
             snap_g["research_original_texts"] = {str(did_g): "Co\nbalt\nEvening routine.\nWeekly plan."}
+            for doc_row in snap_tables_g["research_documents"]:
+                doc_row.pop("blocks_extractor_version", None)
             snap_g["research_original_texts_version"] = 8
             snap_g["research_original_text_versions"] = {str(did_g): 8}
             if mode_g == "upgrade":
@@ -6321,6 +6375,10 @@ def test_r21_css_cascade_rcdata_anchor_uniqueness_unicode_names_and_cancel_relea
                             )
                         conn.execute(
                             "UPDATE research_original_text SET extractor_version = 8 WHERE doc_id = ?",
+                            (did_g,),
+                        )
+                        conn.execute(
+                            "UPDATE research_documents SET blocks_extractor_version = 8 WHERE id = ?",
                             (did_g,),
                         )
             else:
@@ -6520,3 +6578,339 @@ def test_r21_css_cascade_rcdata_anchor_uniqueness_unicode_names_and_cancel_relea
         )
         assert res_ad.reply == "Okay."
         assert admit_calls >= 2
+
+
+def test_r22_single_parse_css_cascade_three_gen_anchors_unicode_names_and_handoff_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from threading import Event
+
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.dialogue.handoff import run_with_handoff_guard
+    from therapy.knowledge import research_ingest
+    from therapy.knowledge.insight import DeliveredInsight, reflection_surfaced_in_reply
+    from therapy.server import app as server_app
+
+    examples = (
+        ('<style media="print">.n{display:none}</style><p class=n>Cobalt', True),
+        ('<style>body .n{display:none}</style><p class=n>Cobalt', False),
+        ('<style>html .n{display:none}</style><p class=n>Cobalt', False),
+        ('<style>:root .n{display:none}</style><p class=n>Cobalt', False),
+        ('<p style="display:none;display:var(--missing)">Cobalt', True),
+        ('<div style="--tone:block;--mode:var(--tone)"><p style="--tone:none;display:var(--mode)">Cobalt', True),
+        ('<p style="display:none !IMPORTANT;display:block">Cobalt', False),
+        ('<details><summary>Contents</summary><p>Cobalt</p></details>', False),
+        ('<details><div><summary>Cobalt</summary></div><summary>Contents</summary></details>', False),
+        ('<details><summary>Contents</summary><summary>Cobalt</summary></details>', False),
+        ('<details open><summary>Contents</summary><p>Cobalt</p></details>', True),
+        ('<p hidden><span>Draft<div>Cobalt</div>', True),
+        ('<table><tr hidden><td>Draft<tr><td>Cobalt</table>', True),
+        ('<p>Co<span style="display:block flow">balt</span></p>', False),
+        ('<style>.a > .b p{display:none}</style><div class=a><div class=b><div class=b><p>Cobalt', False),
+        ('<style>[data-tags~=old]{display:none}</style><p data-tags="new old">Cobalt', False),
+        ('<style>@media print, screen {.n{display:none}}</style><p class=n>Cobalt', False),
+        ('<style media="not print">.n{display:none}</style><p class=n>Cobalt', False),
+        ('<style media="not screen">.n{display:none}</style><p class=n>Cobalt', True),
+        ('<style>@layer notes {.n{display:none}}</style><p class=n>Cobalt', False),
+        (r'<p style="display:n\6f ne">Cobalt', False),
+        ('<h2 hidden>Draft<h1>Cobalt', True),
+        ('<p>Co</br>balt</p>', False),
+        ('<div popover>Cobalt</div>', False),
+        ('<style>table > tr{display:none}</style><table><tr><td>Cobalt</table>', True),
+        ('<table hidden><tr>Cobalt<td>Draft</table>', True),
+        ('<p hidden style="display:revert">Cobalt', False),
+        ('Co<div style="display:contents">balt</div>', True),
+        ('Co<div style="display:inline-block">balt</div>', True),
+        ('<table><caption hidden>Draft<tr><td>Cobalt</table>', True),
+        ('<table><colgroup hidden><col><tr><td>Cobalt</table>', True),
+        ('<p style="--a:var(--b);--b:var(--a);display:var(--a, none)">Cobalt', False),
+        ('<style>.a + :is(.b,.c){display:none}</style><p class=a>Draft<p class=b>Cobalt', False),
+        ('<style>.a ~ :where(p.b){display:none}.b{display:block}</style><p class=a>Draft<p><p class=b>Cobalt', True),
+        ('<div style="visibility:hidden">Draft<p style="visibility:visible">Cobalt</p></div>', True),
+        ('<style>.notes > p{display:none}</style><main class=notes><section><p>Cobalt</p></section></main>', True),
+        ('<style>.notes > p{display:none}</style><main class=notes><p>Cobalt</p></main>', False),
+        ('<style>#NOTE{display:none}</style><p id=note>Cobalt', False),
+        ('<!doctype html><style>#NOTE{display:none}</style><p id=note>Cobalt', True),
+        ('\ufeff<style>body .n{display:none}</style><p class=n>Cobalt', False),
+    )
+    for i, (fragment, matches) in enumerate(examples):
+        root = tmp_path / f"html-{i}"
+        root.mkdir()
+        with monkeypatch.context() as mp:
+            mp.setenv("THERAPY_DATA_DIR", str(root))
+            _reset_app_singletons()
+            data = DataSovereignty(root)
+            kb = ResearchKB(root, embedder=SemanticEmbedder())
+            mp.setattr(server_app, "_model", lambda model=data.model: model)
+            mp.setattr(server_app, "_research", lambda library=kb: library)
+            client = cast(HttpTestClient, TestClient(server_app.app))
+            raw = (fragment + "<main>Garden worksheet.</main>").encode()
+            result = kb.ingest_bytes(raw, "notes.html", "text/html")
+            artifact = next((root / "research" / "sources").glob("*"))
+            rule = {"kind": "never_store", "value": "Cobalt"}
+            preview = cast(
+                dict[str, object],
+                client.post("/api/graph/boundaries/preview", json=rule).json()["preview"],
+            )
+            assert preview["research_documents"] == int(matches), fragment
+            response = client.post(
+                "/api/graph/boundaries",
+                json={
+                    **rule,
+                    "expected_total": preview["total"],
+                    "expected_research_documents": preview["research_documents"],
+                    "expected_approval_token": preview["approval_token"],
+                },
+            )
+            assert response.status_code == 200, (fragment, response.text)
+            assert artifact.exists() is not matches, fragment
+            assert (kb.document(int(result["document_id"])) is None) == matches, fragment
+            exported = cast(list[dict[str, str]], client.get("/api/data/export").json()["files"])
+            assert any(item["path"].startswith("research/sources/") for item in exported) is not matches, fragment
+
+    builder = research_ingest._HTMLTreeBuilder  # pyright: ignore[reportPrivateUsage]
+
+    class LegacyHTMLTreeBuilder(research_ingest._HTMLTreeBuilder):  # pyright: ignore[reportPrivateUsage]
+        pass
+
+    monkeypatch.setattr(LegacyHTMLTreeBuilder, "RCDATA_CONTENT_ELEMENTS", (), raising=False)
+
+    for tokenizer in (builder, LegacyHTMLTreeBuilder):
+        with monkeypatch.context() as mp:
+            mp.setattr(research_ingest, "_HTMLTreeBuilder", tokenizer)
+            for tag in ("title", "textarea"):
+                for literal, expected in (
+                    ("Co&#98;alt", "Cobalt"),
+                    ("Co&amp;#98;alt", "Co&#98;alt"),
+                    ("Co<!---->balt", "Co<!---->balt"),
+                    ("<style>.n{display:none}</style>", "<style>.n{display:none}</style>"),
+                ):
+                    raw = f"<{tag}>{literal}</{tag}><p class=n>Garden</p>".encode()
+                    visible = research_ingest.extract_searchable_source_text(raw, "notes.html")
+                    assert visible.splitlines() == [expected, "Garden"], (tokenizer, tag, visible)
+                    assert research_ingest.extract_html_visibility_map(raw) == [
+                        (True, expected), (True, "Garden")
+                    ]
+
+    root = tmp_path / "anchors"
+    root.mkdir()
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(root))
+    _reset_app_singletons()
+    data = DataSovereignty(root)
+    kb = ResearchKB(root, embedder=SemanticEmbedder())
+    monkeypatch.setattr(server_app, "_model", lambda: data.model)
+    monkeypatch.setattr(server_app, "_research", lambda: kb)
+    client = cast(HttpTestClient, TestClient(server_app.app))
+
+    def seed(
+        source: str, rows: Sequence[tuple[str, bool]], producer: int
+    ) -> int:
+        doc_id = int(kb.ingest_bytes(source.encode(), "notes.html", "text/html")["document_id"])
+        with data.store._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+            conn.execute("DELETE FROM research_blocks WHERE doc_id = ?", (doc_id,))
+            conn.executemany(
+                "INSERT INTO research_blocks (doc_id, anchor, text, extraction_method) VALUES (?, ?, ?, ?)",
+                [
+                    (doc_id, f"section-document-block-{i}", body, "owner_edit" if edited else "digital")
+                    for i, (body, edited) in enumerate(rows, 1)
+                ],
+            )
+            conn.execute(
+                "UPDATE research_documents SET blocks_extractor_version = ? WHERE id = ?",
+                (producer, doc_id),
+            )
+        return doc_id
+
+    def blocks(doc_id: int) -> list[tuple[str, str]]:
+        response = client.get(f"/api/research/{doc_id}")
+        assert response.status_code == 200, response.text
+        document = cast(dict[str, object], response.json()["document"])
+        return [(row["anchor"], row["text"]) for row in cast(list[dict[str, str]], document["blocks"])]
+
+    first = "section-document-block-1"
+    second = "section-document-block-2"
+    duplicate = "Daily routine."
+    old = seed(
+        "<template><p>Daily routine.</p></template><p>Daily routine.</p><p>Daily routine.</p>",
+        [(duplicate, False), (duplicate, False)], 9,
+    )
+    url = f"/api/research/{old}/blocks/{second}"
+    assert client.patch(url, json={"text": "Evening walk.", "expected_text": duplicate}).status_code == 200
+    assert blocks(old) == [(first, duplicate), (second, "Evening walk.")]
+    assert client.patch(url, json={"text": "Evening run.", "expected_text": "Evening walk."}).status_code == 200
+    assert client.patch(url, json={"text": duplicate, "expected_text": "Evening walk."}).status_code == 409
+    assert blocks(old) == [(first, duplicate), (second, "Evening run.")]
+
+    retired = seed(
+        "<template><p>Daily routine.</p></template><p>Daily routine.</p>"
+        "<style media=print>.n{display:none}</style><p class=n>New paragraph.</p>",
+        [(duplicate, False), (duplicate, False)], 5,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(research_ingest, "ORIGINAL_TEXT_EXTRACTOR_VERSION", 10)
+        assert client.get(f"/api/research/{retired}").status_code == 200
+    with data.store._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+        conn.execute(
+            "DELETE FROM research_blocks WHERE doc_id = ? AND text = 'New paragraph.'",
+            (retired,),
+        )
+    retired_url = f"/api/research/{retired}/blocks/{first}"
+    assert client.patch(retired_url, json={"text": "Wrong paragraph."}).status_code == 404
+    refreshed = blocks(retired)
+    assert refreshed[0] == (second, duplicate)
+    assert len(refreshed) == 2
+    assert refreshed[1][1] == "New paragraph."
+    assert refreshed[1][0].endswith("-v11")
+
+    plans = '<style>.old{display:none}</style><p>Morning <span class=old>old </span>plan.</p>'
+    evening = "<p>Evening routine.</p>"
+    for label, source, rows, expected in (
+        ("changed-neighbors", plans + evening + '<p>Weekly <span class=old>old </span>plan.</p>',
+         [("Morning old plan.", False), ("Call Sam at five.", True), ("Weekly old plan.", False)],
+         ["Morning plan.", "Call Sam at five.", "Weekly plan."]),
+        ("align-right", plans + evening,
+         [("Morning old plan.", False), ("Call Sam at five.", True)],
+         ["Morning plan.", "Call Sam at five."]),
+        ("align-right-no-overlap", "<p>Morning plan.</p>" + evening,
+         [("Unrelated archive draft.", False), ("Call Sam at five.", True)],
+         ["Morning plan.", "Call Sam at five."]),
+        ("combined-gap", "<p>Co<span hidden>X</span>balt</p>" + evening + "<p>Gar<span hidden>Y</span>den</p>",
+         [("Co", False), ("balt", False), ("Call Sam at five.", True), ("Gar", False), ("den", False)],
+         ["Cobalt", "Call Sam at five.", "Garden"]),
+    ):
+        doc_id = seed(source, rows, 9)
+        assert [body for _, body in blocks(doc_id)] == expected, label
+
+    stale_edit = seed(plans, [("Morning old plan.", False)], 9)
+    patch_url = f"/api/research/{stale_edit}/blocks/{first}"
+    assert client.patch(
+        patch_url, json={"text": "From a stale editor.", "expected_text": "Morning old plan."}
+    ).status_code == 409
+    assert blocks(stale_edit) == [(first, "Morning plan.")]
+
+    ambiguous = seed(
+        "<noscript><p>Daily routine.</p></noscript><p>Daily routine.</p>",
+        [(duplicate, False)], 5,
+    )
+    assert client.patch(f"/api/research/{ambiguous}/blocks/{first}", json={"text": "Wrong."}).status_code == 404
+    assert blocks(ambiguous) == [(f"{first}-v11", duplicate)]
+
+    backup = data.export_snapshot()
+    tables = cast(dict[str, list[dict[str, object]]], backup["tables"])
+    for row in tables["research_blocks"]:
+        if row["doc_id"] == old:
+            row.update(text=duplicate, extraction_method="digital", edited_at=None)
+    old_doc = next(row for row in tables["research_documents"] if row["id"] == old)
+    cache_versions = cast(dict[str, int], backup["research_original_text_versions"])
+    for producer_on_document in (True, False):
+        if producer_on_document:
+            old_doc["blocks_extractor_version"] = 9
+            cache_versions[str(old)] = 11
+        else:
+            old_doc.pop("blocks_extractor_version")
+            cache_versions[str(old)] = 9
+        response = client.post(
+            "/api/data/restore",
+            files={"file": ("library.json", json.dumps(backup).encode(), "application/json")},
+        )
+        assert response.status_code == 200, response.text
+        assert client.patch(retired_url, json={"text": "Still retired."}).status_code == 404
+        assert client.patch(url, json={"text": "Evening walk.", "expected_text": duplicate}).status_code == 200
+        assert blocks(old) == [(first, duplicate), (second, "Evening walk.")]
+
+    pairs = (
+        ("Alex 王", "Alex 陳"), ("Alex חסון", "Alex כהן"),
+        ("Alex がく", "Alex かく"), ("Alex ガク", "Alex カク"),
+        ("Alex d’王", "Alex d’陳"), ("Dr. 王 明", "Dr. 王 華"),
+        ("Alex Lee-Smith", "Alex Lee-Jones"), ("Alex कुमार", "Alex शर्मा"),
+    )
+    for language, frame, pattern, topic, question, yes in (
+        ("en", "It sounds like ", "{0} teaches {1} French", "French", "Is that right?", "Yes"),
+        ("es", "Parece que ", "{0} enseña francés a {1}", "francés", "¿Es correcto?", "Sí"),
+        ("pt", "Parece que ", "{0} ensina francês a {1}", "francês", "Entendi direito?", "Sim"),
+    ):
+        for index, (one, two) in enumerate(pairs):
+            claim = pattern.format(one, two)
+            reflection = f"{frame}{claim}. {question}"
+            reversed_reply = f"{frame}{pattern.format(two, one)}. {question}"
+            insight: DeliveredInsight = {
+                "insight_id": "one", "delivery_token": "delivery", "claim_kind": "node",
+                "claim_id": 1, "reflection": reflection,
+            }
+            assert reflection_surfaced_in_reply(reflection, insight)
+            assert not reflection_surfaced_in_reply(reversed_reply, insight), reversed_reply
+            for aligned, reply_text in ((True, reflection), (False, reversed_reply)):
+                name_root = tmp_path / f"name-{language}-{index}-{aligned}"
+                name_root.mkdir()
+                owner = DataSovereignty(name_root)
+                session = owner.store.create_session()
+                owner.model.upsert_node("pattern", claim, session_id="first")
+                owner.model.upsert_node("pattern", claim, session_id="first")
+                node_id = owner.model.upsert_node("pattern", claim, session_id="second")
+                assert node_id is not None
+                assert owner.model.propose(node_id)
+                queue = InsightService(owner.model)
+                context = ContextAssembler(
+                    owner.model, owner.store, embedder=SemanticTestEmbedder(), insight_service=queue,
+                )
+
+                class Responder:
+                    def __init__(self, subject: str, response: str) -> None:
+                        self.subject = subject
+                        self.response = response
+
+                    async def respond(self, text: str, context: TurnContext, **_kw: object) -> str:
+                        if text == self.subject:
+                            assert context["insight"]
+                            return self.response
+                        return "Okay."
+
+                service = TextTurnService(
+                    store=owner.store, model=owner.model, context=context,
+                    responder=Responder(topic, reply_text),
+                )
+
+                async def confirm(
+                    service: TextTurnService, language: str, session: str, topic: str, yes: str,
+                ) -> None:
+                    await service.turn(topic, language, session_id=session)
+                    await service.turn(yes, language, session_id=session)
+
+                asyncio.run(confirm(service, language, session, topic, yes))
+                node = owner.model.get_node(node_id)
+                assert node is not None
+                assert (queue.list()[0]["state"], node["status"]) == (
+                    ("confirmed", "confirmed") if aligned else ("queued", "proposed")
+                ), reply_text
+
+    exiting = Event()
+    proceed = Event()
+
+    @contextmanager
+    def guard() -> Generator[None, None, None]:
+        try:
+            yield
+        finally:
+            exiting.set()
+            assert proceed.wait(5.0)
+
+    async def reply(_guard: None) -> str:
+        return "Finished"
+
+    async def cancel_during_exit() -> None:
+        task = asyncio.create_task(run_with_handoff_guard(guard, reply))
+        try:
+            assert await asyncio.to_thread(exiting.wait, 5.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2.0)
+        finally:
+            proceed.set()
+
+    asyncio.run(cancel_during_exit())

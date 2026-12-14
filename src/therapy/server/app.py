@@ -4181,9 +4181,15 @@ def correct_research_block(
     document_id: int, anchor: str, body: ResearchBlockCorrection
 ) -> dict[str, object]:
     """Apply one owner OCR correction and rebuild the semantic index."""
+    from therapy.knowledge.research import StaleBlockConflictError
+
     with _audit("correct_research_block", "research"):
         try:
-            changed = _research().correct_block(document_id, anchor, body.text)
+            changed = _research().correct_block(
+                document_id, anchor, body.text, expected_text=body.expected_text
+            )
+        except StaleBlockConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if not changed:

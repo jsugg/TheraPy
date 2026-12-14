@@ -652,21 +652,22 @@ def test_http_recall_stays_read_only_across_timeout_cancel_and_restore(
                 return ins["reflection"]
             return "No reflection"
 
-    monkeypatch.setattr(text_turn_mod, "_TEXT_RECALL_DEADLINE_S", 0.08)
-    monkeypatch.setattr(assembler, "assemble", slow_assemble)
     service = TextTurnService(
         store=store, model=model, context=assembler, responder=_ReflectionResponder()
     )
 
     async def run_timeout_case() -> None:
-        try:
-            res = await service.turn("lunch", "en", session_id=session)
-            assert res.reply == "No reflection"
-        finally:
-            release.set()
-        assert await asyncio.to_thread(finished.wait, 5.0)
-        assert insights.list()[0]["state"] == "queued"
-        monkeypatch.setattr(assembler, "assemble", real_assemble)
+        with monkeypatch.context() as mp:
+            mp.setattr(text_turn_mod, "_TEXT_RECALL_DEADLINE_S", 0.08)
+            mp.setattr(assembler, "assemble", slow_assemble)
+            try:
+                res = await service.turn("lunch", "en", session_id=session)
+                assert res.reply == "No reflection", (res, store.session_transcript(session))
+            finally:
+                release.set()
+            assert await asyncio.to_thread(finished.wait, 5.0)
+            queued = insights.list()
+            assert queued[0]["state"] == "queued", queued
         await service.turn("Yes", "en", session_id=session)
 
     asyncio.run(run_timeout_case())
@@ -699,8 +700,8 @@ def test_http_recall_stays_read_only_across_timeout_cancel_and_restore(
             del text
             assert context.get("insight") is not None
             entered_responder.set()
-            await asyncio.sleep(5.0)
-            return "Never sent"
+            await asyncio.Event().wait()
+            raise AssertionError("Suspended responder resumed without cancellation")
 
     service2 = TextTurnService(
         store=store2, model=model2, context=assembler2, responder=_CancellingResponder()
@@ -708,17 +709,17 @@ def test_http_recall_stays_read_only_across_timeout_cancel_and_restore(
 
     async def run_cancel_case() -> None:
         task = asyncio.create_task(service2.turn("lunch", "en", session_id=session2))
-        await entered_responder.wait()
+        await asyncio.wait_for(entered_responder.wait(), 5.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
     asyncio.run(run_cancel_case())
-    assistant_turns = [
-        t for t in store2.session_transcript(session2) if t["role"] == "assistant"
-    ]
-    assert assistant_turns == []
-    assert insights2.list()[0]["state"] == "queued"
+    transcript = store2.session_transcript(session2)
+    assistant_turns = [turn for turn in transcript if turn["role"] == "assistant"]
+    assert assistant_turns == [], transcript
+    queued = insights2.list()
+    assert queued[0]["state"] == "queued", queued
 
     # 3. Archive restore replacing the generation with the same session_id prevents
     # stale delivery AND stale conversational resolution in the replacement generation.

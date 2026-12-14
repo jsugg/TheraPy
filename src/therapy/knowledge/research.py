@@ -10,11 +10,16 @@ import os
 import re
 import shutil
 import sqlite3
-from collections.abc import Callable, Generator, Sequence
+from array import array
+from collections import Counter
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
+from difflib import SequenceMatcher
+from functools import lru_cache
 from pathlib import Path
-from typing import Literal, ParamSpec, TypedDict, TypeVar
+from typing import Literal, ParamSpec, TypedDict, TypeVar, cast
 from uuid import uuid4
 
 import numpy as np
@@ -53,6 +58,10 @@ type ArtifactOperation = Literal["write", "delete"]
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
+
+
+class StaleBlockConflictError(ValueError):
+    """The correction was based on text that has since changed."""
 
 
 def _record_metric(name: str, value: float, attributes: dict[str, str]) -> None:
@@ -374,6 +383,8 @@ class ResearchKB:
         force: bool,
         ocr_backend: OCRBackend | None,
     ) -> IngestResult:
+        from therapy.knowledge.research_ingest import ORIGINAL_TEXT_EXTRACTOR_VERSION
+
         with _research_stage("validate"):
             title, reference = self._validate_metadata(
                 source_title or Path(filename).stem,
@@ -420,11 +431,9 @@ class ResearchKB:
             len({block.page for block in extracted.blocks if block.page is not None}),
             {"format": extracted.format},
         )
-        from therapy.knowledge.research_ingest import extract_searchable_source_text
-
         visible_original_text = (
-            extract_searchable_source_text(data, filename, extracted.media_type)
-            if extracted.format == "html"
+            extracted.searchable_text
+            if extracted.searchable_text is not None
             else "\n".join(
                 part
                 for block in extracted.blocks
@@ -476,8 +485,8 @@ class ResearchKB:
                                 "Source matches an active never_store boundary"
                             )
                         locked_existing = connection.execute(
-                            "SELECT id, status, artifact_path FROM research_documents "
-                            "WHERE content_hash = ? AND corpus_state = 'active'",
+                            "SELECT id, status, artifact_path, retired_anchors_json "
+                            "FROM research_documents WHERE content_hash = ? AND corpus_state = 'active'",
                             (digest,),
                         ).fetchone()
                         if locked_existing is not None and not force:
@@ -555,6 +564,28 @@ class ResearchKB:
                                 artifact = self._write_artifact(digest, filename, data)
                                 wrote_new_artifact = True
                                 written_artifact = artifact
+                            if extracted.format == "html":
+                                retired = _retired_html_anchors(locked_existing["retired_anchors_json"])
+                                retired.update(
+                                    str(row["anchor"]) for row in connection.execute(
+                                        "SELECT anchor FROM research_blocks WHERE doc_id = ?", (document_id,)
+                                    )
+                                )
+                                used: set[str] = set()
+                                replacement = tuple(
+                                    replace(block, anchor=_unique_new_anchor(
+                                        block.anchor, ORIGINAL_TEXT_EXTRACTOR_VERSION, used, retired
+                                    ))
+                                    for block in extracted.blocks
+                                )
+                                extracted = replace(
+                                    extracted, blocks=replacement,
+                                    markdown=_render_research_markdown(list(replacement)),
+                                )
+                                connection.execute(
+                                    "UPDATE research_documents SET retired_anchors_json = ? WHERE id = ?",
+                                    (json.dumps(sorted(retired)), document_id),
+                                )
                             connection.execute(
                                 "DELETE FROM research_blocks WHERE doc_id = ?",
                                 (document_id,),
@@ -591,10 +622,10 @@ class ResearchKB:
                             )
                         if concurrent_duplicate is None:
                             self._insert_blocks(connection, document_id, extracted)
-                            from therapy.knowledge.research_ingest import (
-                                ORIGINAL_TEXT_EXTRACTOR_VERSION,
+                            connection.execute(
+                                "UPDATE research_documents SET blocks_extractor_version = ? WHERE id = ?",
+                                (ORIGINAL_TEXT_EXTRACTOR_VERSION, document_id),
                             )
-
                             connection.execute(
                                 "CREATE TABLE IF NOT EXISTS research_original_text ("
                                 "doc_id INTEGER PRIMARY KEY "
@@ -1321,7 +1352,9 @@ class ResearchKB:
             if text
         )
 
-    def correct_block(self, document_id: int, anchor: str, text: str) -> bool:
+    def correct_block(
+        self, document_id: int, anchor: str, text: str, *, expected_text: str | None = None
+    ) -> bool:
         """Apply owner OCR correction, rebuild Markdown, and reindex deterministically."""
         normalized = " ".join(text.split())
         if not normalized or len(normalized) > 20_000:
@@ -1331,9 +1364,17 @@ class ResearchKB:
             refresh_stale_html_documents(connection, self.data_dir, doc_id=document_id)
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
+                current = connection.execute(
+                    "SELECT text FROM research_blocks WHERE doc_id = ? AND anchor = ?",
+                    (document_id, anchor),
+                ).fetchone()
+                if current is None:
+                    return False
+                if expected_text is not None and current["text"] != _normalized_block(expected_text):
+                    raise StaleBlockConflictError("Research paragraph changed after it was opened")
                 if self._matches_never_store(connection, [normalized]):
                     raise ValueError("Source matches an active never_store boundary")
-                cursor = connection.execute(
+                connection.execute(
                     """
                     UPDATE research_blocks SET text = ?, extraction_method = 'owner_edit',
                         confidence = 1.0, needs_review = 0, edited_at = ?
@@ -1341,8 +1382,6 @@ class ResearchKB:
                     """,
                     (normalized, now, document_id, anchor),
                 )
-                if not cursor.rowcount:
-                    return False
                 rows = connection.execute(
                     "SELECT * FROM research_blocks WHERE doc_id = ? ORDER BY id",
                     (document_id,),
@@ -1498,304 +1537,260 @@ def _render_research_markdown(blocks: list[SourceBlock]) -> str:
     return "\n\n".join(sections)
 
 
+type _HTMLBlockRow = tuple[
+    str, int | None, str | None, str, str, float | None, int, str | None, str | None
+]
+type _HTMLSlot = tuple[SourceBlock | None, str]
+# (old start, old end, fresh slot, unique match)
+type _HTMLMatch = tuple[int, int, int, bool]
+
+
+def _normalized_block(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _is_edited_block(row: sqlite3.Row) -> bool:
+    return row["extraction_method"] == "owner_edit" or bool(row["edited_at"])
+
+
+def _html_alignment(old: Sequence[str | None], fresh: Sequence[str]) -> list[_HTMLMatch]:
+    """Find the highest scoring monotonic matches and mark contested anchors."""
+    old_count, fresh_count = len(old), len(fresh)
+    if not old_count or not fresh_count:
+        return []
+    if old_count == fresh_count and all(one == two for one, two in zip(old, fresh, strict=True)):
+        return [(i, i + 1, i, True) for i in range(old_count)]
+    if old_count * fresh_count > 250_000:
+        return _align_large_html(old, fresh)
+
+    @lru_cache(maxsize=8192)
+    def similarity(one: str, two: str) -> int:
+        if one == two:
+            return 100
+        if min(len(one), len(two)) < 5 or min(len(one), len(two)) < 0.4 * max(len(one), len(two)):
+            return 0
+        # Bound work for very long paragraphs while retaining exact matches above.
+        left, right = one[:512], two[:512]
+        if left[:4] != right[:4] and left[-4:] != right[-4:] and not (
+            set(left.split()) & set(right.split())
+        ):
+            return 0
+        matcher = SequenceMatcher(None, left, right, autojunk=False)
+        if matcher.quick_ratio() < 0.6:
+            return 0
+        ratio = matcher.ratio()
+        return round(50 * ratio) if ratio >= 0.6 else 0
+
+    @lru_cache(maxsize=4096)
+    def joined(end: int, length: int) -> tuple[str, str]:
+        pieces = old[end - length:end]
+        if any(piece is None for piece in pieces):
+            return "", ""
+        words = [piece for piece in pieces if piece is not None]
+        return "".join(words), " ".join(words)
+
+    def edges(i: int, j: int) -> Iterator[tuple[int, int, int]]:
+        if i and j and old[i - 1] is not None:
+            text = old[i - 1]
+            assert text is not None
+            target = fresh[j - 1]
+            score = similarity(text, target)
+            if score:
+                yield i - 1, j - 1, score
+            for length in range(2, min(8, i) + 1):
+                head = old[i - length]
+                if head is None:
+                    break
+                if not target.startswith(head):
+                    continue
+                if target in joined(i, length):
+                    yield i - length, j - 1, 80
+        if i:
+            yield i - 1, j, 0
+        if j:
+            yield i, j - 1, 0
+
+    scores = [array("I", [0]) * (fresh_count + 1) for _ in range(old_count + 1)]
+    for i in range(1, old_count + 1):
+        for j in range(1, fresh_count + 1):
+            scores[i][j] = max(scores[x][y] + gain for x, y, gain in edges(i, j))
+
+    # A writable anchor is safe only if every optimal path assigns the same old
+    # row to the same slot. This distinguishes equal hidden and visible text.
+    choices: dict[int, set[int | None]] = {}
+    winners: dict[tuple[int, int], tuple[int, int, int]] = {}
+    visited: set[tuple[int, int]] = set()
+    pending = [(old_count, fresh_count)]
+    while pending:
+        i, j = pending.pop()
+        if (i, j) in visited:
+            continue
+        visited.add((i, j))
+        for x, y, gain in edges(i, j):
+            if scores[x][y] + gain != scores[i][j]:
+                continue
+            winners.setdefault((i, j), (x, y, gain))
+            for old_idx in range(x, i):
+                choices.setdefault(old_idx, set()).add(y if gain and i - x == 1 else None)
+            pending.append((x, y))
+
+    matches: list[_HTMLMatch] = []
+    i, j = old_count, fresh_count
+    while (i, j) in winners:
+        x, y, gain = winners[i, j]
+        if gain:
+            matches.append((x, i, y, i == x + 1 and choices.get(x) == {y}))
+        i, j = x, y
+    return list(reversed(matches))
+
+
+def _align_large_html(old: Sequence[str | None], fresh: Sequence[str]) -> list[_HTMLMatch]:
+    """Partition oversized alignments at order-preserving, unique exact matches."""
+    old_counts = Counter(old)
+    fresh_counts = Counter(fresh)
+    positions = {text: j for j, text in enumerate(fresh) if fresh_counts[text] == 1}
+    pivots = [
+        (i, positions[text])
+        for i, text in enumerate(old)
+        if text is not None and old_counts[text] == 1 and text in positions
+    ]
+    # Keep pivots that have no competing order, even when a section moved.
+    minimums = [len(fresh)] * (len(pivots) + 1)
+    for index in range(len(pivots) - 1, -1, -1):
+        minimums[index] = min(minimums[index + 1], pivots[index][1])
+    matches: list[_HTMLMatch] = []
+    old_start = fresh_start = 0
+    maximum = -1
+    for index, (i, j) in enumerate(pivots):
+        if maximum < j < minimums[index + 1]:
+            if (i - old_start) * (j - fresh_start) <= 250_000:
+                matches.extend(
+                    (x + old_start, y + old_start, slot + fresh_start, unique)
+                    for x, y, slot, unique in _html_alignment(old[old_start:i], fresh[fresh_start:j])
+                )
+            matches.append((i, i + 1, j, True))
+            old_start, fresh_start = i + 1, j + 1
+        maximum = max(maximum, j)
+    if (len(old) - old_start) * (len(fresh) - fresh_start) <= 250_000:
+        matches.extend(
+            (x + old_start, y + old_start, slot + fresh_start, unique)
+            for x, y, slot, unique in _html_alignment(old[old_start:], fresh[fresh_start:])
+        )
+    return matches
+
+
+def _retired_html_anchors(raw: object) -> set[str]:
+    if not isinstance(raw, str):
+        return set()
+    try:
+        decoded: object = json.loads(raw)
+    except ValueError:
+        return set()
+    if not isinstance(decoded, list):
+        return set()
+    return {item for item in cast(list[object], decoded) if isinstance(item, str)}
+
+
+def _unique_new_anchor(
+    candidate: str, version: int, used: set[str], reserved: set[str]
+) -> str:
+    base = f"{candidate}-v{version}"
+    anchor = base
+    suffix = 2
+    while anchor in used or anchor in reserved:
+        anchor = f"{base}-{suffix}"
+        suffix += 1
+    used.add(anchor)
+    return anchor
+
+
 def _merge_refreshed_html_blocks(
     existing_blocks: list[sqlite3.Row],
     fresh_blocks: list[SourceBlock],
     visible_text: str,
     *,
-    visibility_map: Sequence[tuple[bool, str]] = (),
-) -> list[
-    tuple[
-        str,
-        int | None,
-        str | None,
-        str,
-        str,
-        float | None,
-        int,
-        str | None,
-        str | None,
-    ]
-]:
-    """Merge freshly extracted HTML blocks with preserved owner-edited block text.
-
-    Aligns unedited historical blocks against ``visibility_map`` (or ``fresh_blocks``)
-    so hidden duplicate paragraphs (e.g. a template block with the same text as a
-    visible paragraph) are retired without transferring their anchors, and owner
-    edits stay attached to the exact visible paragraph they corrected even when
-    neighboring blocks split, merge, or disappear.
-    """
-    import difflib
-
-    def _is_edit(blk: sqlite3.Row) -> bool:
-        return (
-            str(blk["extraction_method"] or "") == "owner_edit"
-            or bool(blk["edited_at"])
-        )
-
-    def _norm_blk(text: str) -> str:
-        return " ".join(text.split())
-
-    unedited_positions: list[int] = [
-        i for i, blk in enumerate(existing_blocks) if not _is_edit(blk)
-    ]
-    unedited_texts = [_norm_blk(str(existing_blocks[i]["text"] or "")) for i in unedited_positions]
-    fresh_texts = [_norm_blk(fb.text) for fb in fresh_blocks]
-
-    anchor_pairs: list[tuple[int, int]] = []
-    if visibility_map:
-        # Map each visible entry in visibility_map to its exact index in fresh_blocks.
-        vis_to_fresh: dict[int, int] = {}
-        f_cursor = 0
-        for v_idx, (is_vis, v_text) in enumerate(visibility_map):
-            if not is_vis:
-                continue
-            v_norm = _norm_blk(v_text)
-            while f_cursor < len(fresh_texts) and fresh_texts[f_cursor] != v_norm:
-                f_cursor += 1
-            if f_cursor < len(fresh_texts):
-                vis_to_fresh[v_idx] = f_cursor
-                f_cursor += 1
-        vis_texts = [_norm_blk(t) for _, t in visibility_map]
-        matcher = difflib.SequenceMatcher(None, unedited_texts, vis_texts, autojunk=False)
-        for match in matcher.get_matching_blocks():
-            for offset in range(match.size):
-                old_idx = unedited_positions[match.a + offset]
-                vis_idx = match.b + offset
-                mapped_fresh = vis_to_fresh.get(vis_idx)
-                if mapped_fresh is not None:
-                    anchor_pairs.append((old_idx, mapped_fresh))
-    else:
-        matcher = difflib.SequenceMatcher(None, unedited_texts, fresh_texts, autojunk=False)
-        for match in matcher.get_matching_blocks():
-            for offset in range(match.size):
-                old_idx = unedited_positions[match.a + offset]
-                fresh_idx = match.b + offset
-                anchor_pairs.append((old_idx, fresh_idx))
-
-    merged_rows: list[
-        tuple[
-            str,
-            int | None,
-            str | None,
-            str,
-            str,
-            float | None,
-            int,
-            str | None,
-            str | None,
+    visibility_map: Sequence[tuple[bool, str]],
+    producer_version: int,
+    extractor_version: int,
+    retired_anchors: set[str],
+) -> list[_HTMLBlockRow]:
+    slots: list[_HTMLSlot] = [(block, _normalized_block(block.text)) for block in fresh_blocks]
+    if producer_version < 6 and [text for vis, text in visibility_map if vis] == [
+        block.text for block in fresh_blocks
+    ]:
+        visible = iter(fresh_blocks)
+        slots = [
+            (next(visible) if is_visible else None, _normalized_block(text))
+            for is_visible, text in visibility_map
         ]
-    ] = []
-    used_anchors: set[str] = set()
-    # Reserve every historical anchor from existing_blocks so a brand-new fresh
-    # block (or shifted ordinal) can NEVER reuse an anchor that previously named
-    # a different paragraph (which would let an open correction overwrite it).
-    reserved_old_anchors: set[str] = {
-        str(blk["anchor"]) for blk in existing_blocks if blk["anchor"]
-    }
+    old = [
+        None if _is_edited_block(row) else _normalized_block(str(row["text"]))
+        for row in existing_blocks
+    ]
+    matches = _html_alignment(old, [text for _, text in slots])
+    existing_anchors = {str(row["anchor"]) for row in existing_blocks}
+    reserved = retired_anchors | existing_anchors
+    used: set[str] = set()
+    merged: list[_HTMLBlockRow] = []
+    visible_lower = visible_text.casefold()
 
-    def _keep_old_anchor(old_blk: sqlite3.Row, fb: SourceBlock | None) -> str | None:
-        old_anchor = str(old_blk["anchor"] or "")
-        if not old_anchor or old_anchor in used_anchors:
-            return None
-        old_heading = str(old_blk["heading"] or "")
-        if old_heading:
-            new_heading = fb.heading if fb is not None else None
-            if (
-                old_heading != new_heading
-                and old_heading.casefold() not in visible_text.casefold()
-            ):
-                # Do not carry forward an anchor slug derived from a hidden heading.
-                return None
-        used_anchors.add(old_anchor)
-        return old_anchor
-
-    def _unique_new_anchor(candidate: str) -> str:
-        forbidden = used_anchors | reserved_old_anchors
-        if candidate not in forbidden:
-            used_anchors.add(candidate)
-            return candidate
-        suffix = 2
-        while f"{candidate}-r{suffix}" in forbidden:
-            suffix += 1
-        final = f"{candidate}-r{suffix}"
-        used_anchors.add(final)
-        return final
-
-    def _fresh_tuple(
-        fb: SourceBlock, *, existing_row: sqlite3.Row | None = None
-    ) -> tuple[
-        str,
-        int | None,
-        str | None,
-        str,
-        str,
-        float | None,
-        int,
-        str | None,
-        str | None,
-    ]:
-        anchor = (
-            _keep_old_anchor(existing_row, fb) if existing_row is not None else None
-        ) or _unique_new_anchor(fb.anchor)
-        return (
-            anchor,
-            fb.page,
-            fb.heading,
-            fb.text,
-            fb.extraction_method,
-            fb.confidence,
-            int(fb.needs_review),
-            None,
-            None,
-        )
-
-    def _edited_on_fresh_tuple(
-        fb: SourceBlock, edited: sqlite3.Row
-    ) -> tuple[
-        str,
-        int | None,
-        str | None,
-        str,
-        str,
-        float | None,
-        int,
-        str | None,
-        str | None,
-    ]:
-        anchor = _keep_old_anchor(edited, fb) or _unique_new_anchor(fb.anchor)
-        return (
-            anchor,
-            fb.page,
-            fb.heading,
-            str(edited["text"]),
-            "owner_edit",
-            1.0,
-            0,
-            str(edited["bbox_json"]) if edited["bbox_json"] is not None else None,
-            str(edited["edited_at"]) if edited["edited_at"] is not None else _utc_now(),
-        )
-
-    def _standalone_edit_tuple(
-        edited: sqlite3.Row,
-    ) -> tuple[
-        str,
-        int | None,
-        str | None,
-        str,
-        str,
-        float | None,
-        int,
-        str | None,
-        str | None,
-    ]:
-        clean_heading = (
-            str(edited["heading"])
-            if edited["heading"]
-            and str(edited["heading"]).casefold() in visible_text.casefold()
-            else None
-        )
-        anchor = _keep_old_anchor(edited, None) or _unique_new_anchor("section-document-block-1")
-        return (
-            anchor,
-            int(edited["page"]) if edited["page"] is not None else None,
-            clean_heading,
-            str(edited["text"]),
-            "owner_edit",
-            1.0,
-            0,
-            str(edited["bbox_json"]) if edited["bbox_json"] is not None else None,
-            str(edited["edited_at"]) if edited["edited_at"] is not None else _utc_now(),
-        )
-
-    def _emit_gap(
-        old_start: int, old_end: int, fresh_start: int, fresh_end: int
-    ) -> None:
-        gap_edits = [
-            existing_blocks[i]
-            for i in range(old_start, old_end)
-            if _is_edit(existing_blocks[i])
-        ]
-        gap_fresh = fresh_blocks[fresh_start:fresh_end]
-        if not gap_edits:
-            for fb in gap_fresh:
-                merged_rows.append(_fresh_tuple(fb))
+    def append(fresh: SourceBlock | None, historical: sqlite3.Row | None = None) -> None:
+        if fresh is None and historical is None:
             return
-        # First detect any contiguous run of unedited old blocks whose joined text
-        # (with or without space) reconstructs a fresh block (e.g. R20 split
-        # `Co` + `balt` merging into `Cobalt`), so those unedited fresh slots are
-        # never overwritten by a neighboring owner correction.
-        for f_rel, fb in enumerate(gap_fresh):
-            target_norm = _norm_blk(fb.text)
-            if not target_norm:
-                continue
-            found_run: tuple[int, int] | None = None
-            for i in range(old_start, old_end):
-                if _is_edit(existing_blocks[i]):
-                    continue
-                parts: list[str] = []
-                for j in range(i, old_end):
-                    if _is_edit(existing_blocks[j]):
-                        break
-                    piece = _norm_blk(str(existing_blocks[j]["text"] or ""))
-                    if not piece:
-                        continue
-                    parts.append(piece)
-                    joined_tight = "".join(parts)
-                    joined_spaced = " ".join(parts)
-                    if joined_tight == target_norm or joined_spaced == target_norm:
-                        found_run = (i, j + 1)
-                        break
-                    if len(joined_tight) > len(target_norm):
-                        break
-                if found_run is not None:
-                    break
-            if found_run is not None:
-                run_start, run_end = found_run
-                f_abs = fresh_start + f_rel
-                _emit_gap(old_start, run_start, fresh_start, f_abs)
-                merged_rows.append(_fresh_tuple(fb))
-                _emit_gap(run_end, old_end, f_abs + 1, fresh_end)
-                return
-        # Pair owner edits with fresh slots in document order. When preceding
-        # unedited old blocks changed/merged and all edits sit flush against the
-        # right boundary of the gap, right-align them so earlier fresh paragraphs
-        # stay intact.
-        edit_indices = [
-            i for i in range(old_start, old_end) if _is_edit(existing_blocks[i])
-        ]
-        lead_unedited = edit_indices[0] - old_start
-        trail_unedited = (old_end - 1) - edit_indices[-1]
+        historical_heading = str(historical["heading"] or "") if historical is not None else ""
+        heading = fresh.heading if fresh is not None else (
+            historical_heading if historical_heading and historical_heading.casefold() in visible_lower else None
+        )
+        anchor = str(historical["anchor"]) if historical is not None else ""
         if (
-            len(gap_edits) < len(gap_fresh)
-            and lead_unedited > 0
-            and trail_unedited == 0
+            not anchor or anchor in used or anchor in retired_anchors
+            or (historical_heading and historical_heading != heading and historical_heading.casefold() not in visible_lower)
         ):
-            offset = len(gap_fresh) - len(gap_edits)
-            for fb in gap_fresh[:offset]:
-                merged_rows.append(_fresh_tuple(fb))
-            for idx, edited in enumerate(gap_edits):
-                merged_rows.append(_edited_on_fresh_tuple(gap_fresh[offset + idx], edited))
-            return
-        paired_count = min(len(gap_edits), len(gap_fresh))
-        for idx in range(paired_count):
-            merged_rows.append(_edited_on_fresh_tuple(gap_fresh[idx], gap_edits[idx]))
-        for fb in gap_fresh[paired_count:]:
-            merged_rows.append(_fresh_tuple(fb))
-        for edited in gap_edits[paired_count:]:
-            merged_rows.append(_standalone_edit_tuple(edited))
+            candidate = fresh.anchor if fresh is not None else "section-document-block-1"
+            anchor = _unique_new_anchor(candidate, extractor_version, used, reserved)
+        used.add(anchor)
+        if historical is not None and _is_edited_block(historical):
+            page = fresh.page if fresh is not None else historical["page"]
+            merged.append((
+                anchor, page, heading, str(historical["text"]), "owner_edit", 1.0, 0,
+                historical["bbox_json"], historical["edited_at"] or _utc_now(),
+            ))
+        elif fresh is not None:
+            merged.append((
+                anchor, fresh.page, heading, fresh.text, fresh.extraction_method,
+                fresh.confidence, int(fresh.needs_review), None, None,
+            ))
 
-    prev_old = 0
-    prev_fresh = 0
-    for old_idx, fresh_idx in anchor_pairs:
-        _emit_gap(prev_old, old_idx, prev_fresh, fresh_idx)
-        merged_rows.append(
-            _fresh_tuple(fresh_blocks[fresh_idx], existing_row=existing_blocks[old_idx])
-        )
-        prev_old = old_idx + 1
-        prev_fresh = fresh_idx + 1
-    _emit_gap(prev_old, len(existing_blocks), prev_fresh, len(fresh_blocks))
-    return merged_rows
+    def emit_gap(old_start: int, old_end: int, start: int, end: int) -> None:
+        gap = existing_blocks[old_start:old_end]
+        edits = [row for row in gap if _is_edited_block(row)]
+        current = [block for block, _ in slots[start:end] if block is not None]
+        if len(gap) * (end - start) > 250_000:
+            for block in current:
+                append(block)
+            for edit in edits:
+                append(None, edit)
+            return
+        # A trailing run of corrections belongs against the right gap boundary.
+        offset = 0
+        if edits and len(edits) < len(current) and len(edits) < len(gap):
+            if all(_is_edited_block(row) for row in gap[-len(edits):]):
+                offset = len(current) - len(edits)
+        for index, block in enumerate(current):
+            edit_idx = index - offset
+            append(block, edits[edit_idx] if 0 <= edit_idx < len(edits) else None)
+        for edit in edits[len(current):]:
+            append(None, edit)
+
+    old_start = fresh_start = 0
+    for first, end, slot, unique in matches:
+        emit_gap(old_start, first, fresh_start, slot)
+        block, _ = slots[slot]
+        if block is not None:
+            append(block, existing_blocks[first] if unique else None)
+        old_start, fresh_start = end, slot + 1
+    emit_gap(old_start, len(existing_blocks), fresh_start, len(slots))
+    return merged
 
 
 def refresh_stale_html_documents(
@@ -1803,181 +1798,126 @@ def refresh_stale_html_documents(
     data_dir: Path,
     *,
     doc_id: int | None = None,
-    force_doc_ids: set[int] | None = None,
+    producer_versions: Mapping[int, int] | None = None,
 ) -> list[int]:
-    """Rebuild stale pre-current HTML generated blocks and clear stale search index rows.
-
-    Preserves owner-edited block text and stable block anchors while discarding
-    stale generated blocks and stale inherited hidden headings (such as R17
-    <template>/<noscript> content). Returns the refreshed document IDs.
-    """
+    """Refresh generated HTML blocks, preserving corrections and retiring old anchors."""
     from therapy.knowledge.research_ingest import (
         ORIGINAL_TEXT_EXTRACTOR_VERSION,
-        extract_html_visibility_map,
-        extract_searchable_source_text,
+        extract_html_views,
     )
 
     tables = {
-        str(r["name"])
-        for r in connection.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table'"
-        )
+        str(row["name"])
+        for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
     }
-    if "research_documents" not in tables or "research_blocks" not in tables:
+    if not {"research_documents", "research_blocks"} <= tables:
         return []
-    has_orig_table = "research_original_text" in tables
-    has_orig_ver = (
-        has_orig_table
-        and "extractor_version"
-        in {
-            str(r["name"])
-            for r in connection.execute("PRAGMA table_info(research_original_text)")
-        }
+    has_cache = "research_original_text" in tables
+    versioned_cache = has_cache and any(
+        row["name"] == "extractor_version"
+        for row in connection.execute("PRAGMA table_info(research_original_text)")
     )
-    where = "WHERE corpus_state = 'active'"
-    params: tuple[object, ...] = ()
-    if doc_id is not None:
-        where += " AND id = ?"
-        params = (doc_id,)
-    doc_rows = connection.execute(
-        f"SELECT id, filename, media_type, format, artifact_path FROM research_documents {where} ORDER BY id",
-        params,
+    version = ORIGINAL_TEXT_EXTRACTOR_VERSION
+    where = """
+        FROM research_documents
+        WHERE corpus_state = 'active'
+          AND (format = 'html' OR lower(media_type) = 'text/html'
+               OR lower(filename) LIKE '%.html' OR lower(filename) LIKE '%.htm')
+    """
+    stale = "AND (blocks_extractor_version IS NULL OR blocks_extractor_version < ?)"
+    ids = connection.execute(
+        "SELECT id " + where + stale + (" AND id = ?" if doc_id is not None else "") + " ORDER BY id",
+        (version, doc_id) if doc_id is not None else (version,),
     ).fetchall()
+    select_doc = (
+        "SELECT filename, media_type, artifact_path, content_hash, blocks_extractor_version, retired_anchors_json "
+        + where + stale + " AND id = ?"
+    )
+    select_blocks = (
+        "SELECT id, anchor, page, heading, text, extraction_method, confidence, needs_review, bbox_json, edited_at "
+        "FROM research_blocks WHERE doc_id = ? ORDER BY id"
+    )
     artifact_root = (data_dir / "research" / "sources").resolve()
-    forced = force_doc_ids or set()
     refreshed: list[int] = []
-    for drow in doc_rows:
-        did = int(drow["id"])
-        fmt = str(drow["format"] or "").casefold()
-        fname = str(drow["filename"] or "")
-        mtype = str(drow["media_type"] or "")
-        if not (
-            fmt == "html"
-            or fname.casefold().endswith((".html", ".htm"))
-            or mtype.casefold() == "text/html"
-        ):
-            continue
-        orig_ver = 0
-        if has_orig_table:
-            orow = connection.execute(
-                (
-                    "SELECT extractor_version FROM research_original_text WHERE doc_id = ?"
-                    if has_orig_ver
-                    else "SELECT 1 AS extractor_version FROM research_original_text WHERE doc_id = ?"
-                ),
-                (did,),
-            ).fetchone()
-            if orow is not None:
-                orig_ver = int(orow["extractor_version"]) if has_orig_ver else 1
-        if orig_ver >= ORIGINAL_TEXT_EXTRACTOR_VERSION and did not in forced:
-            continue
-        rel_art = str(drow["artifact_path"] or "")
-        if not rel_art:
-            continue
-        art_path = (data_dir / rel_art).resolve()
-        if not art_path.is_relative_to(artifact_root) or not art_path.is_file():
-            continue
-        try:
-            raw_bytes = art_path.read_bytes()
-        except OSError:
-            continue
-        try:
-            extracted = extract_source(raw_bytes, fname or art_path.name, mtype or None)
-            fresh_blocks = list(extracted.blocks)
-        except ValueError:
-            # HTML whose only prior content came from now-hidden/template markup
-            # has zero visible blocks; still clear stale generated blocks & index.
-            fresh_blocks = []
-        except Exception:
-            continue
-        try:
-            visible_text = extract_searchable_source_text(
-                raw_bytes, fname or art_path.name, mtype or None, raise_on_error=True
+
+    for candidate in ids:
+        did = int(candidate["id"])
+        while True:
+            document = connection.execute(select_doc, (version, did)).fetchone()
+            if document is None or not document["artifact_path"]:
+                break
+            artifact = (data_dir / str(document["artifact_path"])).resolve()
+            if not artifact.is_relative_to(artifact_root):
+                break
+
+            producer = document["blocks_extractor_version"]
+            if producer is None and producer_versions is not None:
+                producer = producer_versions.get(did)
+            if producer is None and versioned_cache:
+                cache_row = connection.execute(
+                    "SELECT extractor_version FROM research_original_text WHERE doc_id = ?", (did,)
+                ).fetchone()
+                if cache_row is not None:
+                    producer = cache_row["extractor_version"]
+            producer = int(producer) if producer is not None else 1
+
+            try:
+                views = extract_html_views(artifact.read_bytes())
+            except (OSError, ValueError):
+                break
+            existing = connection.execute(select_blocks, (did,)).fetchall()
+            retired = _retired_html_anchors(document["retired_anchors_json"])
+            merged = _merge_refreshed_html_blocks(
+                existing, views.blocks, views.searchable_text,
+                visibility_map=views.visibility_map, producer_version=producer,
+                extractor_version=version, retired_anchors=retired,
             )
-        except Exception:
-            visible_text = ""
-        try:
-            visibility_map = extract_html_visibility_map(raw_bytes)
-        except Exception:
-            visibility_map = []
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            existing_blocks = connection.execute(
-                "SELECT anchor, page, heading, text, extraction_method, confidence, needs_review, bbox_json, edited_at "
-                "FROM research_blocks WHERE doc_id = ? ORDER BY id",
-                (did,),
-            ).fetchall()
-            merged_rows = _merge_refreshed_html_blocks(
-                existing_blocks,
-                fresh_blocks,
-                visible_text,
-                visibility_map=visibility_map,
+            retired.update(
+                {str(row["anchor"]) for row in existing} - {row[0] for row in merged}
             )
-            connection.execute("DELETE FROM research_blocks WHERE doc_id = ?", (did,))
-            if "research_index" in tables:
-                connection.execute("DELETE FROM research_index WHERE doc_id = ?", (did,))
-            for (
-                anchor,
-                page,
-                heading,
-                text_val,
-                method,
-                conf,
-                needs_rev,
-                bbox_json,
-                edited_at,
-            ) in merged_rows:
-                connection.execute(
+            rendered_blocks = [
+                SourceBlock(
+                    anchor=row[0], page=row[1], heading=row[2], text=row[3],
+                    extraction_method=row[4], confidence=row[5] if row[5] is not None else 1.0,
+                    needs_review=bool(row[6]),
+                )
+                for row in merged
+            ]
+            markdown = _render_research_markdown(rendered_blocks)
+            status = "review_required" if any(block.needs_review for block in rendered_blocks) else "indexed"
+            retired_json = json.dumps(sorted(retired)) if retired else None
+
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                locked_doc = connection.execute(select_doc, (version, did)).fetchone()
+                if locked_doc is None:
+                    break
+                if locked_doc != document or connection.execute(select_blocks, (did,)).fetchall() != existing:
+                    continue
+                connection.execute("DELETE FROM research_blocks WHERE doc_id = ?", (did,))
+                if "research_index" in tables:
+                    connection.execute("DELETE FROM research_index WHERE doc_id = ?", (did,))
+                connection.executemany(
                     """
                     INSERT INTO research_blocks
                       (doc_id, anchor, page, heading, text, extraction_method,
                        confidence, needs_review, bbox_json, edited_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (
-                        did,
-                        anchor,
-                        page,
-                        heading,
-                        text_val,
-                        method,
-                        conf,
-                        needs_rev,
-                        bbox_json,
-                        edited_at,
-                    ),
+                    ((did, *row) for row in merged),
                 )
-            rendered_blocks = [
-                SourceBlock(
-                    anchor=r[0],
-                    text=r[3],
-                    extraction_method=r[4],
-                    page=r[1],
-                    heading=r[2],
-                    confidence=r[5] if r[5] is not None else 1.0,
-                    needs_review=bool(r[6]),
+                connection.execute(
+                    """
+                    UPDATE research_documents
+                    SET extracted_markdown = ?, status = ?, index_model_name = NULL,
+                        index_model_revision = NULL, index_dimension = NULL,
+                        chunk_policy_version = NULL, updated_at = ?,
+                        blocks_extractor_version = ?, retired_anchors_json = ?
+                    WHERE id = ?
+                    """,
+                    (markdown, status, _utc_now(), version, retired_json, did),
                 )
-                for r in merged_rows
-            ]
-            markdown = _render_research_markdown(rendered_blocks)
-            status = (
-                "review_required"
-                if any(block.needs_review for block in rendered_blocks)
-                else "indexed"
-            )
-            now = _utc_now()
-            connection.execute(
-                """
-                UPDATE research_documents
-                SET extracted_markdown = ?, status = ?, index_model_name = NULL,
-                    index_model_revision = NULL, index_dimension = NULL,
-                    chunk_policy_version = NULL, updated_at = ?
-                WHERE id = ?
-                """,
-                (markdown, status, now, did),
-            )
-            if has_orig_table:
-                if has_orig_ver:
+                if versioned_cache:
                     connection.execute(
                         """
                         INSERT INTO research_original_text (doc_id, text, extractor_version)
@@ -1985,18 +1925,19 @@ def refresh_stale_html_documents(
                         ON CONFLICT(doc_id) DO UPDATE
                         SET text = excluded.text, extractor_version = excluded.extractor_version
                         """,
-                        (did, visible_text, ORIGINAL_TEXT_EXTRACTOR_VERSION),
+                        (did, views.searchable_text, version),
                     )
-                else:
+                elif has_cache:
                     connection.execute(
                         """
                         INSERT INTO research_original_text (doc_id, text)
                         VALUES (?, ?)
                         ON CONFLICT(doc_id) DO UPDATE SET text = excluded.text
                         """,
-                        (did, visible_text),
+                        (did, views.searchable_text),
                     )
             refreshed.append(did)
+            break
     return refreshed
 
 
@@ -2006,5 +1947,6 @@ __all__ = [
     "IngestResult",
     "ResearchKB",
     "SearchResult",
+    "StaleBlockConflictError",
     "refresh_stale_html_documents",
 ]

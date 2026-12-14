@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Literal, TypedDict, cast
 from uuid import uuid4
 
+import regex
+
 from therapy.database import open_database_path, owner_generation
 from therapy.knowledge.user_model import (
     GRADUATION_MIN_SESSIONS,
@@ -314,6 +316,7 @@ def _has_disjunctive_alternative(
     return False
 
 _SENTENCE_SPLIT_RE = re.compile(r"[.!?;]+")
+_NAME_TITLE_PERIOD_RE = re.compile(r"\b(dr|mr|mrs|ms|prof|sr|sra|dra)\.(?=\s+[^.!?;])", re.IGNORECASE)
 
 # Canonical multilingual concept families (EN / ES / PT) for paraphrase & cross-lingual grounding.
 _CONCEPT_FAMILIES: tuple[tuple[str, frozenset[str]], ...] = (
@@ -454,9 +457,8 @@ _COMMON_OPENERS: frozenset[str] = frozenset(
 )
 
 _APOSTROPHE_RE = re.compile(r"[\u2018\u2019\u02bc\u2032]")
-_RAW_WORD_RE = re.compile(
-    r"[^\W\d_]+(?:['\u2018\u2019\u02bc\u2032][^\W\d_]+)*",
-    re.UNICODE,
+_RAW_WORD_RE: regex.Pattern[str] = regex.compile(
+    r"\p{L}[\p{L}\p{M}]*(?:['\u2018\u2019\u02bc\u2032\u2010-]\p{L}[\p{L}\p{M}]*)*"
 )
 
 
@@ -492,7 +494,7 @@ def _has_unexpected_named_subject(statement: str, raw_clause: str) -> bool:
         )
 
     for idx, word in enumerate(raw_words):
-        if not word[0].isupper():
+        if not _is_capitalized_name_form(word):
             continue
         low = clause_norm_words[idx]
         if not low or low in {"i", "ive", "im", "id"}:
@@ -572,7 +574,7 @@ def _term_is_subject_in_statement(head: str, statement: str) -> bool:
     most one pre-nominal modifier between a leading determiner and ``head``
     (e.g. ``Your older brother``).
     """
-    clauses = re.split(r"[.;!?]+", statement)
+    clauses = _SENTENCE_SPLIT_RE.split(_NAME_TITLE_PERIOD_RE.sub(r"\1", statement))
     for clause in clauses:
         for subclause in _COORD_CONJ_RE.split(clause):
             s_toks = _normalize_reply(subclause).split()
@@ -652,16 +654,20 @@ _NAME_PARTICLES: frozenset[str] = frozenset(
 )
 
 
+def _is_uncased_letter(letter: str) -> bool:
+    return letter.isalpha() and not letter.islower() and not letter.isupper() and letter not in {"ª", "º"}
+
+
 def _is_capitalized_name_form(raw: str) -> bool:
     if not raw:
         return False
-    if raw[0].isupper():
+    if raw[0].isupper() or any(_is_uncased_letter(letter) for letter in raw):
         return True
-    norm_raw = _APOSTROPHE_RE.sub("'", raw)
+    normalized = _APOSTROPHE_RE.sub("'", raw)
     return (
-        len(norm_raw) >= 3
-        and norm_raw[:2].casefold() in {"d'", "l'", "o'"}
-        and norm_raw[2].isupper()
+        len(normalized) >= 3
+        and normalized[:2].casefold() in {"d'", "l'", "o'"}
+        and normalized[2].isupper()
     )
 
 
@@ -718,7 +724,7 @@ def _extract_possessive_subject_nps(
     equality rather than singular/plural stemming or unordered token sets.
     """
     nps: list[tuple[set[str], tuple[str, ...]]] = []
-    for clause in re.split(r"[.;!?]+", text):
+    for clause in _SENTENCE_SPLIT_RE.split(_NAME_TITLE_PERIOD_RE.sub(r"\1", text)):
         for subclause in _COORD_CONJ_RE.split(clause):
             raw_tokens = _RAW_WORD_RE.findall(subclause)
             norm_tokens = [_normalize_reply(w) for w in raw_tokens]
@@ -793,7 +799,7 @@ def _extract_possessive_subject_nps(
 def _mid_clause_proper_names(text: str) -> set[str]:
     """Return accent-folded capitalized participant names appearing mid-clause."""
     names: set[str] = set()
-    for clause in re.split(r"[.;!?]+", text):
+    for clause in _SENTENCE_SPLIT_RE.split(_NAME_TITLE_PERIOD_RE.sub(r"\1", text)):
         raw_tokens = _RAW_WORD_RE.findall(clause)
         for idx, raw in enumerate(raw_tokens):
             if idx == 0 or not _is_capitalized_name_form(raw):
@@ -817,7 +823,7 @@ def _extract_plain_named_subjects(
     if not known_names:
         return []
     subjects: list[tuple[str, ...]] = []
-    for clause in re.split(r"[.;!?]+", text):
+    for clause in _SENTENCE_SPLIT_RE.split(_NAME_TITLE_PERIOD_RE.sub(r"\1", text)):
         for subclause in _COORD_CONJ_RE.split(clause):
             raw_tokens = _RAW_WORD_RE.findall(subclause)
             norm_tokens = [_normalize_reply(w) for w in raw_tokens]
@@ -1330,7 +1336,7 @@ def reflection_surfaced_in_reply(
     embedder: object | None = None,
 ) -> bool:
     """Return True only when the committed reply actually raised `insight` for confirmation."""
-    cleaned_reply = fold_boundary_text(reply)
+    cleaned_reply = " ".join(_fold_reply_marks(reply).casefold().split())
     if not cleaned_reply:
         return False
     normalized_reply = _normalize_reply(reply)
@@ -1338,14 +1344,14 @@ def reflection_surfaced_in_reply(
         return False
     if not reply.rstrip().endswith("?"):
         return False
-    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(reply) if s.strip()]
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(_NAME_TITLE_PERIOD_RE.sub(r"\1", reply)) if s.strip()]
     if not sentences:
         return False
     last_sentence_norm = _normalize_reply(sentences[-1])
     if not any(_contains_phrase(last_sentence_norm, cue) for cue in _CONFIRMATION_CUES):
         return False
     reflection = str(insight.get("reflection") or "")
-    cleaned_reflection = fold_boundary_text(reflection)
+    cleaned_reflection = " ".join(_fold_reply_marks(reflection).casefold().split())
     if cleaned_reflection and cleaned_reply.rstrip().endswith(cleaned_reflection):
         return True
     statement = reflection
@@ -1569,18 +1575,33 @@ _SNOOZE = {
     "mais tarde",
     "agora nao",
 }
-_PUNCTUATION_RE = re.compile(r"[^\w\s]", re.UNICODE)
+_PUNCTUATION_RE: regex.Pattern[str] = regex.compile(r"[^\w\s\p{M}]")
+_ACCENT_FOLDING_SCRIPT_RE: regex.Pattern[str] = regex.compile(
+    r"[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}]"
+)
 
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
-def _normalize_reply(value: str) -> str:
+def _fold_reply_marks(value: str) -> str:
     value = _APOSTROPHE_RE.sub("'", value)
-    decomposed = unicodedata.normalize("NFKD", value)
-    folded = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
-    return " ".join(_PUNCTUATION_RE.sub("", folded.casefold()).split())
+    output: list[str] = []
+    fold_marks = False
+    for char in unicodedata.normalize("NFKD", value):
+        category = unicodedata.category(char)
+        if category == "Mn" and fold_marks:
+            continue
+        if not category.startswith("M"):
+            fold_marks = bool(_ACCENT_FOLDING_SCRIPT_RE.fullmatch(char))
+        output.append(char)
+    return unicodedata.normalize("NFC", "".join(output))
+
+
+def _normalize_reply(value: str) -> str:
+    folded = _fold_reply_marks(value).casefold()
+    return " ".join(_PUNCTUATION_RE.sub("", folded).split())
 
 
 def cross_session_patterns(model: UserModel) -> list[dict[str, object]]:
