@@ -4273,6 +4273,7 @@ def test_r16_intermediate_seal_version_live_mic_voice_durability_and_delayed_r10
     import json
     import time
     from collections.abc import Mapping
+    from hashlib import sha256
 
     from fastapi.testclient import TestClient
 
@@ -4331,8 +4332,14 @@ def test_r16_intermediate_seal_version_live_mic_voice_durability_and_delayed_r10
             row = conn.execute("SELECT version FROM observation_seal WHERE id = 1").fetchone()
         return None if row is None else row[0]
 
+    def _http_key(client_turn_id: str) -> str:
+        identity = json.dumps(
+            (server_app.OWNER_PRINCIPAL, client_turn_id), separators=(",", ":")
+        )
+        return "http/" + sha256(identity.encode()).hexdigest()
+
     def _turn_id(store: MemoryStore, client_turn_id: str) -> int:
-        stored = store.stored_client_turn(client_turn_id)
+        stored = store.stored_client_turn(_http_key(client_turn_id))
         assert stored is not None
         assert stored.turn_id is not None
         return stored.turn_id
@@ -4364,7 +4371,7 @@ def test_r16_intermediate_seal_version_live_mic_voice_durability_and_delayed_r10
                 sid1,
                 city,
                 "en",
-                submission_id="r14-pending",
+                submission_id=_http_key("r14-pending"),
                 expected_generation=svc1.store.transcript_generation(),
             )
             voice1 = svc1.store.add_turn(
@@ -4654,7 +4661,7 @@ def test_r16_intermediate_seal_version_live_mic_voice_durability_and_delayed_r10
             turn7: dict[str, int] = {}
             for name in ("first", "second"):
                 turn7[name] = svc7.store.add_turn(
-                    sid7, "user", "text", "en", words7, client_turn_id=name
+                    sid7, "user", "text", "en", words7, client_turn_id=_http_key(name)
                 )
                 svc7.store.commit_answer(sid7, turn7[name], "text", "en", "Noted.")
             late7 = svc7.model.add_observation(words7, session_id=sid7, language="en")
@@ -4690,7 +4697,7 @@ def test_r16_intermediate_seal_version_live_mic_voice_durability_and_delayed_r10
             rows8: dict[str, int | None] = {}
             for name in ("a", "b", "c"):
                 turn8[name] = svc8.store.add_turn(
-                    sid8, "user", "text", "en", words7, client_turn_id=name
+                    sid8, "user", "text", "en", words7, client_turn_id=_http_key(name)
                 )
                 svc8.store.commit_answer(sid8, turn8[name], "text", "en", "Noted.")
                 if name == "b":

@@ -2961,7 +2961,12 @@ def _record_dispatches(monkeypatch: pytest.MonkeyPatch) -> list[_Dispatch]:
 
 
 def _leave_a_recognized_turn(
-    session_id: str, turn_id: str, words: str, *, release: bool = True,
+    session_id: str,
+    turn_id: str,
+    words: str,
+    *,
+    release: bool = True,
+    pending_observation: bool = False,
 ) -> None:
     """U recognized and stored by an earlier peer that let go of it unanswered: the
     recognition a reconnect's scheduler claims, with no hand-off anywhere."""
@@ -2978,6 +2983,7 @@ def _leave_a_recognized_turn(
         words,
         client_turn_id=turn_id,
         voice_intake_claim=claim.claim_token,
+        pending_observation=pending_observation,
     )
     if release:
         assert store.release_voice_intake_claims("earlier-peer") == 1
@@ -27428,3 +27434,56 @@ def test_a_posted_turn_is_answered_once_and_its_empty_close_mid_answer_changes_n
         {"type": "audio_turn_ack", "turn_id": turn, "status": "rejected", "reason": "empty"}
     ], acks
     assert not [c for c in metric_calls if c[0] == "therapy_turn_unanswered_total"]
+
+
+def test_recognized_recovery_writes_owed_observation_without_followup_or_export(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, broad_log: io.StringIO
+) -> None:
+    """R16 P2 #3: headless recognized-intake recovery writes the spoken turn's
+    owed observation directly to memory without an HTTP follow-up or export."""
+    del data_dir
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    words = "My violin is named Lyra."
+    peers = _HandOffPeers()
+    peers.install(monkeypatch)
+    store = MemoryStore()
+    session_id = store.create_session()
+    turn_id = str(uuid.uuid4())
+    job = "recovery-observation-job"
+    within_s = 10.0
+
+    async def until(condition: Callable[[], bool], what: str) -> None:
+        await _until(condition, what, within_s)
+
+    async def scenario() -> None:
+        gateway = peers.gateway()
+        try:
+            _leave_a_recognized_turn(
+                session_id, turn_id, words, pending_observation=True
+            )
+            await gateway.recover(job, session_id)
+            await until(
+                lambda: _roles(session_id).count("assistant") == 1,
+                "recognized turn answered",
+            )
+            await until(lambda: not gateway.holds_departure(job), "recovery job ended")
+        finally:
+            await gateway.close()
+
+    with finalizing_runner(5.0) as scenario_runner:
+        try:
+            scenario_runner.run(scenario())
+        except AssertionError as exc:
+            raise AssertionError(f"{exc}; trail={_event_trail(broad_log)}") from exc
+
+    with closing(sqlite3.connect(store.db_path)) as connection:
+        inbox_rows = connection.execute(
+            "SELECT text, client_turn_id FROM observation_inbox WHERE session_id = ? ORDER BY id",
+            (session_id,),
+        ).fetchall()
+        user_states = connection.execute(
+            "SELECT observation_state FROM turns WHERE session_id = ? AND role = 'user'",
+            (session_id,),
+        ).fetchall()
+    assert inbox_rows == [(words, turn_id)], inbox_rows
+    assert user_states == [("recorded",)], user_states
