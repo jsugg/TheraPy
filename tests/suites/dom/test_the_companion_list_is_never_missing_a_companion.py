@@ -93,6 +93,13 @@ def test_a_saved_companion_uses_nicos_pack_and_fits_in_the_picker(
         "src", "/avatars/nico/portrait-sm.webp"
     )
     assert page.evaluate("() => localStorage.getItem('avatar')") == "nico"
+    assert (
+        page.evaluate(
+            "() => getComputedStyle(document.documentElement)"
+            ".getPropertyValue('--accent').trim().toUpperCase()"
+        )
+        == "#C08457"
+    )
 
     page.locator("#avatar-pick").click()
     sheet = page.locator(".sheet")
