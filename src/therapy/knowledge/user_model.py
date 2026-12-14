@@ -1313,6 +1313,8 @@ class UserModel:
         created = False
         try:
             with self._connect() as connection:
+                if valid_kind == "never_store":
+                    connection.execute("PRAGMA secure_delete=ON")
                 with connection:
                     if valid_kind == "never_store":
                         connection.execute("BEGIN IMMEDIATE")

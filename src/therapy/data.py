@@ -1681,6 +1681,7 @@ class DataSovereignty:
             retained_tables: dict[str, list[dict[str, object]]] = tables
             with self._connect() as connection, connection:
                 connection.execute("PRAGMA synchronous=FULL")
+                connection.execute("PRAGMA secure_delete=ON")
                 connection.execute("BEGIN IMMEDIATE")
                 connection.execute("PRAGMA defer_foreign_keys=ON")
                 live_never_store, live_tombstones = self._read_live_privacy_state(
@@ -1738,7 +1739,6 @@ class DataSovereignty:
                     finally:
                         os.close(key_dir_fd)
                 with _sovereignty_stage("restore", "database_clear"):
-                    connection.execute("PRAGMA secure_delete=ON")
                     had_reading_table = emotion_readings_exist(connection)
                     if had_reading_table:
                         connection.execute(f"DELETE FROM {EMOTION_READINGS}")
