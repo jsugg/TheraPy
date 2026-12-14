@@ -4086,13 +4086,13 @@ def test_r16_approval_token_stale_html_regions_roles_and_cleanup_contracts(
             assert _apply_with_token(client, term) == (want, want)
             assert _has_bytes(client, root, raw) == (not want, not want)
 
-    # 4. Adjacent HTML block tags (fieldset/form/details) and visible regions (header/footer/h1 vs style).
-    for tag in ("fieldset", "form", "details"):
+    # 4. Adjacent HTML block tags (fieldset/form/open details) and visible regions (header/footer/h1 vs style).
+    for tag, open_tag in (("fieldset", "fieldset"), ("form", "form"), ("details", "details open")):
         with monkeypatch.context() as mp:
             root = tmp_path / f"r16-adj-{tag}"
             _data, kb, client = _make_owner(root, mp)
             raw = (
-                f"<html><body><main>Worksheet</main><{tag}>Garden</{tag}><{tag}>Cobalt</{tag}></body></html>"
+                f"<html><body><main>Worksheet</main><{open_tag}>Garden</{tag}><{open_tag}>Cobalt</{tag}></body></html>"
             ).encode()
             kb.ingest_bytes(raw, "worksheet.html", "text/html")
             assert _apply_with_token(client, "cobalt") == (1, 1)

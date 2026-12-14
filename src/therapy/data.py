@@ -1738,9 +1738,9 @@ class DataSovereignty:
                     finally:
                         os.close(key_dir_fd)
                 with _sovereignty_stage("restore", "database_clear"):
+                    connection.execute("PRAGMA secure_delete=ON")
                     had_reading_table = emotion_readings_exist(connection)
                     if had_reading_table:
-                        connection.execute("PRAGMA secure_delete=ON")
                         connection.execute(f"DELETE FROM {EMOTION_READINGS}")
                     if _table_exists(connection, "session_artifact_state"):
                         connection.execute("DELETE FROM session_artifact_state")

@@ -545,6 +545,14 @@ def _parse_stylesheet(css: str, start_order: int = 0, depth: int = 0) -> list[_C
     return rules
 
 
+def _empty_children() -> list[_HTMLElement | str]:
+    return []
+
+
+def _empty_custom_props() -> dict[str, str]:
+    return {}
+
+
 @dataclass(eq=False, slots=True)
 class _HTMLElement:
     tag: str
@@ -552,7 +560,7 @@ class _HTMLElement:
     parent: _HTMLElement | None = None
     previous: _HTMLElement | None = None
     last_child: _HTMLElement | None = None
-    children: list[_HTMLElement | str] = field(default_factory=list)
+    children: list[_HTMLElement | str] = field(default_factory=_empty_children)
 
 
 def _attribute_matches(actual: str, op: str, expected: str) -> bool:
@@ -1387,14 +1395,17 @@ class _ComputedHTMLStyle:
     display: str = "inline"
     visibility: str = "visible"
     content_visibility: str = "visible"
-    custom_properties: dict[str, str] = field(default_factory=dict)
+    custom_properties: dict[str, str] = field(default_factory=_empty_custom_props)
+
+
+type _StylePriority = tuple[bool, bool, _Specificity, int]
+type _RenderEvent = tuple[_HTMLElement | str, _ComputedHTMLStyle, bool, bool]
 
 
 def _compute_html_style(
     node: _HTMLElement, parent: _ComputedHTMLStyle, rules: Sequence[_CSSRule], quirks: bool
 ) -> _ComputedHTMLStyle:
-    type Priority = tuple[bool, bool, _Specificity, int]
-    winners: dict[str, tuple[Priority, str]] = {}
+    winners: dict[str, tuple[_StylePriority, str]] = {}
 
     def apply(
         declarations: Sequence[tuple[str, str, bool]], specificity: _Specificity,
@@ -1435,7 +1446,7 @@ def _compute_html_style(
             return ua
         if value == "inherit":
             return inherited
-        if value in {None, "unset"}:
+        if value is None or value == "unset":
             return inherited if inherits else initial
         return initial if value == "initial" else value
 
@@ -1528,8 +1539,7 @@ def _render_html_text(
 ) -> _HTMLText:
     result = _HTMLText()
     heading_buffer: list[str] | None = None
-    type Event = tuple[_HTMLElement | str, _ComputedHTMLStyle, bool, bool]
-    pending: list[Event] = [(tree.root, _ComputedHTMLStyle(), False, False)]
+    pending: list[_RenderEvent] = [(tree.root, _ComputedHTMLStyle(), False, False)]
     while pending:
         child, style, exiting, heading = pending.pop()
         if isinstance(child, str):
@@ -1585,6 +1595,13 @@ def _render_html_text(
             children = [summary] if summary is not None else []
         boundary = visible and style.display in _BLOCK_DISPLAYS
         if boundary:
+            if heading_buffer is not None:
+                title = _normalize("".join(heading_buffer))
+                heading_buffer = None
+                if title:
+                    result.finish_heading()
+                    result.heading = title
+                    result.pending_heading = True
             result.flush()
             heading = tag in _HEADINGS
             if heading:

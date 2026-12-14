@@ -8127,7 +8127,7 @@ function renderResearchDrafts() {
   for (const draft of researchEditDrafts.values()) {
     actions.appendChild(actionButton(I18n.t("researchEditDraft"), () => openResearchEditor(draft)));
   }
-  root.prepend(actions);
+  root.append(actions);
 }
 
 function renderResearchDetail(detail) {
