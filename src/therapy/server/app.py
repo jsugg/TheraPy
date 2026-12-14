@@ -2067,8 +2067,11 @@ def _store(data_dir: Path | None) -> MemoryStore:
 
 
 def _recover_voice_intakes() -> None:
-    """Return the turns a stopped run left claimed to whoever takes them next."""
+    """Return the turns a stopped run left claimed to whoever takes them next, and
+    write what turns from before this start still owe memory, without waiting on traffic."""
     _store().recover_voice_intakes()
+    with suppress(OSError, RuntimeError, sqlite3.Error):
+        _model().drain_pending_turn_observations(busy_timeout_ms=1500)
 
 
 @per_account

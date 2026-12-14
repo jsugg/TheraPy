@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+from collections.abc import Mapping
+from contextlib import closing
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
+from therapy.data import DataSovereignty
 from therapy.dialogue.policy import rehydrated_turns
+from therapy.knowledge.user_model import UserModel
 from therapy.memory import MemoryStore
+from therapy.memory.store import OBSERVATION_SEAL_VERSION
 
 
 def _msg_content(message: object) -> str:
@@ -3755,7 +3761,7 @@ def test_r15_legacy_purge_r14_restore_orphan_delivery_rtc_exhausted_voice_window
     """Permanent regressions for Wave 0 R15 P1 #1-#4, P2 #5/#6, and four missed mutations."""
     import json
     import time
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable
 
     from fastapi.testclient import TestClient
 
@@ -4272,7 +4278,6 @@ def test_r16_intermediate_seal_version_live_mic_voice_durability_and_delayed_r10
     """Permanent regressions for Wave 0 R16 P1 #1/#2 and P2 #3/#4."""
     import json
     import time
-    from collections.abc import Mapping
     from hashlib import sha256
 
     from fastapi.testclient import TestClient
@@ -4403,7 +4408,7 @@ def test_r16_intermediate_seal_version_live_mic_voice_durability_and_delayed_r10
             pending1.turn_id: "recorded",
             voice1: "recorded",
         }
-        assert _seal(reopened1) == 1
+        assert _seal(reopened1) == OBSERVATION_SEAL_VERSION
         with TestClient(server_app.app) as raw_c1b:
             c1b = cast(HttpTestClient, raw_c1b)
             svc1b = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
@@ -4459,13 +4464,13 @@ def test_r16_intermediate_seal_version_live_mic_voice_durability_and_delayed_r10
                         "UPDATE turns SET observation_state = NULL WHERE id = ?", (rio2,)
                     )
             snap2 = cast(dict[str, object], c2.get("/api/data/export").json())
-            assert snap2["observation_seal_version"] == 1
+            assert snap2["observation_seal_version"] == OBSERVATION_SEAL_VERSION
             recorded2 = cast(list[int], snap2["recorded_turn_ids"])
             assert recorded2
             assert rio2 not in recorded2
             assert cast(dict[str, list[object]], snap2["tables"])["privacy_purge_events"]
             r15_archive = {k: v for k, v in snap2.items() if k != "observation_seal_version"}
-            assert _seal(svc2.store) == 1
+            assert _seal(svc2.store) == OBSERVATION_SEAL_VERSION
             assert _post_restore(c2, r15_archive) == 200
             assert _states(svc2.store, sid2)[rio2] == "recorded"
             replay2 = c2.post("/api/turn", json={**body2, "session_id": sid2})
@@ -4501,7 +4506,7 @@ def test_r16_intermediate_seal_version_live_mic_voice_durability_and_delayed_r10
                     )
                     conn3.execute("DELETE FROM observation_inbox WHERE session_id = ?", (sid3,))
             snap3 = cast(dict[str, object], c3.get("/api/data/export").json())
-            assert snap3["observation_seal_version"] == 1
+            assert snap3["observation_seal_version"] == OBSERVATION_SEAL_VERSION
             assert snap3["recorded_turn_ids"] == []
             assert cast(dict[str, list[object]], snap3["tables"])["privacy_purge_events"] == []
             assert _post_restore(c3, snap3) == 200
@@ -4649,8 +4654,9 @@ def test_r16_intermediate_seal_version_live_mic_voice_durability_and_delayed_r10
             ]
 
     # 4. R16 P2 #4: an earlier R10 turn's observation that landed after a later
-    #    identical turn is never taken by the later turn's repair; replaying the
-    #    earlier turn afterwards adopts it, leaving one row per turn.
+    #    identical turn is never taken by the later turn's repair. Either turn may
+    #    have written it, so it keeps no owner; replaying the earlier turn after
+    #    that leaves one row per turn.
     words7 = "I live in Porto."
     with monkeypatch.context() as mp:
         _fresh(mp, "r16-delayed-two")
@@ -4681,10 +4687,8 @@ def test_r16_intermediate_seal_version_live_mic_voice_durability_and_delayed_r10
                 json={"session_id": sid7, "text": words7, "language": "en", "client_turn_id": "first"},
             )
             assert replay7b.status_code == 200, replay7b.text
-            assert [(r["id"], r["client_turn_id"]) for r in _inbox(c7, sid7)] == [
-                (late7, f"http-turn:{sid7}:{turn7['first']}"),
-                (notes7[1][0], keyed7),
-            ]
+            assert [(r["id"], r["client_turn_id"]) for r in _inbox(c7, sid7)] == notes7
+            assert set(_states(svc7.store, sid7).values()) == {"recorded"}
 
     #    Three turns: B's row landed before C, A's after C, C's write failed.
     with monkeypatch.context() as mp:
@@ -4716,3 +4720,605 @@ def test_r16_intermediate_seal_version_live_mic_voice_durability_and_delayed_r10
             notes8 = [(r["id"], r["client_turn_id"]) for r in _inbox(c8, sid8)]
             assert notes8[:2] == [(rows8["b"], None), (rows8["a"], None)]
             assert [key for _, key in notes8] == [None, None, f"http-turn:{sid8}:{turn8['c']}"]
+
+
+# Wave 0 R17 findings: the seal names its generation and purge history, archives
+# say sealed only under this version with a validated list, observations keep the
+# turn that wrote them, and legacy cohorts keep rows no turn provably owns.
+
+_PORTO = "I live in Porto."
+_ORDERS = ("cba", "cab", "abc", "bac", "bca", "acb")
+
+
+def _owner_db(root: Path) -> sqlite3.Connection:
+    from therapy.database import database_path
+
+    connection = sqlite3.connect(database_path(root))
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys=ON")
+    return connection
+
+
+def _seal_row(root: Path) -> tuple[object, ...]:
+    with closing(_owner_db(root)) as connection:
+        return tuple(
+            connection.execute(
+                "SELECT version, generation, max_purge_id FROM observation_seal WHERE id = 1"
+            ).fetchone()
+        )
+
+
+def _user_states(root: Path, sid: str) -> dict[int, object]:
+    with closing(_owner_db(root)) as connection:
+        return {
+            int(row["id"]): row["observation_state"]
+            for row in connection.execute(
+                "SELECT id, observation_state FROM turns WHERE session_id = ? AND role = 'user'",
+                (sid,),
+            )
+        }
+
+
+def _notes(root: Path, sid: str) -> list[tuple[int, object]]:
+    with closing(_owner_db(root)) as connection:
+        return [
+            (int(row["id"]), row["client_turn_id"])
+            for row in connection.execute(
+                "SELECT id, client_turn_id FROM observation_inbox WHERE session_id = ? ORDER BY id",
+                (sid,),
+            )
+        ]
+
+
+def _exported_notes(snapshot: Mapping[str, object], sid: str) -> list[tuple[object, object]]:
+    tables = cast(Mapping[str, list[Mapping[str, object]]], snapshot["tables"])
+    return [
+        (row["text"], row["client_turn_id"])
+        for row in tables["observation_inbox"]
+        if row["session_id"] == sid
+    ]
+
+
+def _purge(model: UserModel, value: str) -> None:
+    model.add_boundary("never_store", value)
+    assert model.remove_boundary("never_store", value)
+
+
+def _legacy_and_owed(data: DataSovereignty) -> tuple[str, int, int]:
+    """A turn an earlier build stored without an observation state, and a fresh owed one."""
+    sid = data.store.create_session()
+    legacy = data.store.add_turn(sid, "user", "text", "en", "Old words.", client_turn_id="http/old")
+    owed = data.store.add_turn(
+        sid, "user", "voice", "en", "Remember my boat.", client_turn_id="boat",
+        pending_observation=True,
+    )
+    return sid, legacy, owed
+
+
+def _replay_legacy(model: UserModel, sid: str, turn: int, words: str = _PORTO) -> int | None:
+    """The write an HTTP retry of an earlier build's turn makes."""
+    return model.add_observation(
+        words,
+        session_id=sid,
+        language="en",
+        client_turn_id=f"http-turn:{sid}:{turn}",
+        require_stored_session=True,
+        adopt_unkeyed=True,
+        source_turn_id=turn,
+    )
+
+
+def _r10_cohort(data: DataSovereignty, plan: str) -> tuple[str, dict[str, int], list[int]]:
+    """Identical turns and unowned rows in `plan` order, as an R10 build left them."""
+    import time
+
+    sid = data.store.create_session()
+    turns: dict[str, int] = {}
+    rows: list[int] = []
+    for step in plan:
+        time.sleep(0.002)
+        if step == "r":
+            row = data.model.add_observation(_PORTO, session_id=sid, language="en")
+            assert row is not None
+            rows.append(row)
+        else:
+            turns[step] = data.store.add_turn(
+                sid, "user", "text", "en", _PORTO, client_turn_id=f"http/{step}"
+            )
+            data.store.commit_answer(sid, turns[step], "text", "en", "Noted.")
+    assert set(_user_states(data.data_dir, sid).values()) == {None}
+    return sid, turns, rows
+
+
+def test_r17_seal_reapplies_after_an_older_restore_or_purge_only(tmp_path: Path) -> None:
+    """R17 P1 #1: the seal names the generation and purge history it vouched for."""
+    # An older build's restore after this one sealed brings back turns it cannot
+    # vouch for; the next open seals them, and a retry stays out of memory.
+    root = tmp_path / "older-restore"
+    data = DataSovereignty(root)
+    sid = data.store.create_session()
+    rio = data.store.add_turn(sid, "user", "text", "en", "Rio.", client_turn_id="http/rio")
+    assert data.model.add_observation(
+        "Rio.", session_id=sid, language="en",
+        client_turn_id=f"http-turn:{sid}:{rio}", source_turn_id=rio,
+    ) is not None
+    _purge(data.model, "Rio")
+    sealed = _seal_row(root)
+    assert sealed == (OBSERVATION_SEAL_VERSION, "original", 1)
+    data.restore_snapshot(data.export_snapshot())
+    with closing(_owner_db(root)) as connection, connection:
+        connection.execute(
+            "UPDATE observation_seal SET version = ?, generation = ?, max_purge_id = ?", sealed
+        )
+        connection.execute("UPDATE turns SET observation_state = NULL")
+    reopened = DataSovereignty(root)
+    assert _user_states(root, sid) == {rio: "recorded"}
+    assert _seal_row(root)[1] == reopened.store.transcript_generation() != "original"
+    assert _replay_legacy(reopened.model, sid, rio, "Rio.") is None
+    assert _notes(root, sid) == []
+
+    # An R17 seal (version 1, no generation or purge) is widened in place; only the
+    # turns it could not vouch for are sealed, and the owed turn survives a later
+    # purge and reopen.
+    root = tmp_path / "r17-upgrade"
+    data = DataSovereignty(root)
+    _purge(data.model, "obsolete")
+    sid, legacy, owed = _legacy_and_owed(data)
+    with closing(_owner_db(root)) as connection, connection:
+        connection.execute("DROP TABLE observation_seal")
+        connection.execute(
+            "CREATE TABLE observation_seal (id INTEGER PRIMARY KEY CHECK(id = 1), version INTEGER NOT NULL)"
+        )
+        connection.execute("INSERT INTO observation_seal (id, version) VALUES (1, 1)")
+    upgraded = DataSovereignty(root)
+    assert _user_states(root, sid) == {legacy: "recorded", owed: "pending"}
+    assert _seal_row(root) == (OBSERVATION_SEAL_VERSION, "original", 1)
+    _purge(upgraded.model, "unrelated")
+    reopened = DataSovereignty(root)
+    assert _user_states(root, sid) == {legacy: "recorded", owed: "pending"}
+    assert _exported_notes(reopened.export_snapshot(), sid) == [("Remember my boat.", "boat")]
+
+    # A purge an older build ran (its event, no seal update) seals the turns left
+    # unresolved beside it; the owed turn keeps its obligation.
+    root = tmp_path / "older-purge"
+    data = DataSovereignty(root)
+    sid, legacy, owed = _legacy_and_owed(data)
+    with closing(_owner_db(root)) as connection, connection:
+        connection.execute(
+            "INSERT INTO privacy_purge_events (boundary_digest, graph_claims_removed, "
+            "inbox_rows_removed, summaries_removed, research_documents_removed, created_at) "
+            "VALUES ('older-build', 0, 0, 0, 0, '2026-01-01T00:00:00+00:00')"
+        )
+    reopened = DataSovereignty(root)
+    assert _user_states(root, sid) == {legacy: "recorded", owed: "pending"}
+    assert _replay_legacy(reopened.model, sid, legacy, "Old words.") is None
+    assert _exported_notes(reopened.export_snapshot(), sid) == [("Remember my boat.", "boat")]
+
+    # This build's own purge keeps the seal current in the same write: an
+    # unrelated legacy turn and an owed turn both survive the reopen.
+    root = tmp_path / "own-purge"
+    data = DataSovereignty(root)
+    sid, legacy, owed = _legacy_and_owed(data)
+    _purge(data.model, "Zebra")
+    assert _seal_row(root) == (OBSERVATION_SEAL_VERSION, "original", 1)
+    reopened = DataSovereignty(root)
+    assert _user_states(root, sid) == {legacy: None, owed: "pending"}
+    assert _replay_legacy(reopened.model, sid, legacy, "Old words.") is not None
+    assert sorted(_exported_notes(reopened.export_snapshot(), sid), key=str) == sorted(
+        [("Old words.", f"http-turn:{sid}:{legacy}"), ("Remember my boat.", "boat")], key=str
+    )
+
+    # Delete All leaves the original generation with no purge history, sealed.
+    root = tmp_path / "delete-all"
+    data = DataSovereignty(root)
+    _purge(data.model, "Zebra")
+    data.restore_snapshot(data.export_snapshot())
+    assert _seal_row(root)[1] != "original"
+    data.delete_all()
+    assert _seal_row(root) == (OBSERVATION_SEAL_VERSION, "original", 0)
+    sid, legacy, owed = _legacy_and_owed(data)
+    reopened = DataSovereignty(root)
+    assert _user_states(root, sid) == {legacy: None, owed: "pending"}
+    assert _exported_notes(reopened.export_snapshot(), sid) == [("Remember my boat.", "boat")]
+
+
+def test_r17_archive_seal_authority_and_validation(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """R17 P1 #2 and P2 #7: an archive's ID list counts only under this seal version,
+    and a malformed list or provenance map is refused before anything changes."""
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.server import app as server_app
+
+    def _restore(client: HttpTestClient, archive: Mapping[str, object]) -> int:
+        return client.post(
+            "/api/data/restore",
+            files={"file": ("archive.json", json.dumps(archive).encode("utf-8"), "application/json")},
+        ).status_code
+
+    def _fresh(mp: pytest.MonkeyPatch, name: str) -> Path:
+        directory = data_dir / name
+        directory.mkdir()
+        mp.setenv("THERAPY_DATA_DIR", str(directory))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+        return directory
+
+    def _observed(root: Path, sid: str, count: int) -> None:
+        import time
+
+        for _ in range(200):
+            if len(_notes(root, sid)) >= count:
+                return
+            time.sleep(0.025)
+        raise AssertionError(f"session {sid} never reached {count} observations")
+
+    def _texts(client: HttpTestClient, sid: str) -> list[object]:
+        snapshot = cast(Mapping[str, object], client.get("/api/data/export").json())
+        return [text for text, _ in _exported_notes(snapshot, sid)]
+
+    untrusted: list[object] = ["missing", 0, 1, OBSERVATION_SEAL_VERSION + 1]
+
+    def _with_seal(snapshot: Mapping[str, object], seal: object) -> dict[str, object]:
+        archive = {k: v for k, v in snapshot.items() if k != "observation_seal_version"}
+        if seal != "missing":
+            archive["observation_seal_version"] = seal
+        return archive
+
+    # A clean archive whose turn missed its observation: an ID list the seal does
+    # not vouch for is ignored, so the retry repairs the observation; under this
+    # version's seal the list is honored.
+    for seal in [*untrusted, OBSERVATION_SEAL_VERSION]:
+        with monkeypatch.context() as mp:
+            root = _fresh(mp, f"clean-{seal}")
+            with TestClient(server_app.app) as raw:
+                client = cast(HttpTestClient, raw)
+                body = {"text": "Rio.", "language": "en", "client_turn_id": "one"}
+                first = client.post("/api/turn", json=body)
+                assert first.status_code == 200, first.text
+                sid = str(first.json()["session_id"])
+                _observed(root, sid, 1)
+                with closing(_owner_db(root)) as connection, connection:
+                    connection.execute("UPDATE turns SET observation_state = NULL")
+                    connection.execute("DELETE FROM observation_inbox")
+                snapshot = cast(dict[str, object], client.get("/api/data/export").json())
+                assert snapshot["observation_seal_version"] == OBSERVATION_SEAL_VERSION
+                assert snapshot["recorded_turn_ids"] == []
+                [turn] = list(_user_states(root, sid))
+                archive = _with_seal({**snapshot, "recorded_turn_ids": [turn]}, seal)
+                assert _restore(client, archive) == 200
+                replay = client.post("/api/turn", json={**body, "session_id": sid})
+                assert replay.status_code == 200, replay.text
+                if seal != OBSERVATION_SEAL_VERSION:
+                    _observed(root, sid, 1)
+                expected = [] if seal == OBSERVATION_SEAL_VERSION else ["Rio."]
+                assert _texts(client, sid) == expected, seal
+
+    # After a purge, an archive whose seal is not this version takes the fallback:
+    # every unresolved turn is done and the retry stays out of memory.
+    for seal in untrusted:
+        with monkeypatch.context() as mp:
+            _fresh(mp, f"purged-{seal}")
+            with TestClient(server_app.app) as raw:
+                client = cast(HttpTestClient, raw)
+                body = {"text": "My boat is named Wren.", "language": "en", "client_turn_id": "boat"}
+                first = client.post("/api/turn", json=body)
+                assert first.status_code == 200, first.text
+                sid = str(first.json()["session_id"])
+                rule = {"kind": "never_store", "value": "Wren"}
+                assert client.post("/api/graph/boundaries", json=rule).status_code == 200
+                assert client.request("DELETE", "/api/graph/boundaries", json=rule).status_code == 200
+                snapshot = cast(dict[str, object], client.get("/api/data/export").json())
+                assert _restore(client, _with_seal({**snapshot, "recorded_turn_ids": []}, seal)) == 200
+                replay = client.post("/api/turn", json={**body, "session_id": sid})
+                assert replay.status_code == 200, replay.text
+                assert _texts(client, sid) == [], seal
+
+    # Malformed metadata is refused with 422 before staging: rows and generation
+    # stay as they were.
+    with monkeypatch.context() as mp:
+        root = _fresh(mp, "malformed")
+        with TestClient(server_app.app) as raw:
+            client = cast(HttpTestClient, raw)
+            body = {"text": "My boat is named Wren.", "language": "en", "client_turn_id": "boat"}
+            first = client.post("/api/turn", json=body)
+            assert first.status_code == 200, first.text
+            sid = str(first.json()["session_id"])
+            _observed(root, sid, 1)
+            assert _restore(client, client.get("/api/data/export").json()) == 200
+            snapshot = cast(dict[str, object], client.get("/api/data/export").json())
+            links = cast(dict[str, int], snapshot["observation_source_turns"])
+            [(observation, turn)] = links.items()
+            store = server_app._text_turn_service().store  # pyright: ignore[reportPrivateUsage]
+            generation = store.transcript_generation()
+            before = (_user_states(root, sid), _notes(root, sid), _seal_row(root))
+            assistant = next(
+                cast(int, row["id"])
+                for row in cast(Mapping[str, list[Mapping[str, object]]], snapshot["tables"])["turns"]
+                if row["role"] == "assistant"
+            )
+            malformed: list[tuple[str, object]] = [
+                ("recorded_turn_ids", None),
+                ("recorded_turn_ids", str(turn)),
+                ("recorded_turn_ids", [True]),
+                ("recorded_turn_ids", [str(turn)]),
+                ("recorded_turn_ids", [turn + 1000]),
+                ("recorded_turn_ids", [assistant]),
+                ("observation_seal_version", None),
+                ("observation_seal_version", True),
+                ("observation_seal_version", str(OBSERVATION_SEAL_VERSION)),
+                ("observation_source_turns", None),
+                ("observation_source_turns", [[observation, turn]]),
+                ("observation_source_turns", {observation: str(turn)}),
+                ("observation_source_turns", {f"0{observation}": turn}),
+                ("observation_source_turns", {observation: assistant}),
+                ("observation_source_turns", {str(int(observation) + 1000): turn}),
+            ]
+            for key, value in malformed:
+                assert _restore(client, {**snapshot, key: value}) == 422, (key, value)
+                assert store.transcript_generation() == generation, (key, value)
+                assert (_user_states(root, sid), _notes(root, sid), _seal_row(root)) == before
+
+
+def test_r17_clean_older_archive_and_long_id_lists(tmp_path: Path) -> None:
+    """A clean R15 archive (no seal, no provenance) dedups keyed rows on retry, and
+    a sealed archive applies an ID list longer than one statement binds."""
+    data = DataSovereignty(tmp_path)
+    sid = data.store.create_session()
+    keyed: list[tuple[int, str]] = []
+    for modality, key, words in (
+        ("text", None, "Typed words."),
+        ("text", "webrtc-text:k", "Data channel words."),
+        ("voice", "rec-1", "Recorded words."),
+    ):
+        turn = data.store.add_turn(
+            sid, "user", modality, "en", words, client_turn_id=key or "http/typed"
+        )
+        observation_key = key or f"http-turn:{sid}:{turn}"
+        assert data.model.add_observation(
+            words, session_id=sid, language="en", client_turn_id=observation_key,
+            source_turn_id=turn,
+        ) is not None
+        keyed.append((turn, observation_key))
+    rows = _notes(tmp_path, sid)
+    snapshot = data.export_snapshot()
+    older = {
+        k: v for k, v in snapshot.items()
+        if k not in {"observation_seal_version", "observation_source_turns"}
+    }
+    data.restore_snapshot(older)
+    assert set(_user_states(tmp_path, sid).values()) == {None}
+    for (turn, key), words in zip(
+        keyed, ("Typed words.", "Data channel words.", "Recorded words."), strict=True
+    ):
+        assert data.model.add_observation(
+            words, session_id=sid, language="en", client_turn_id=key,
+            require_stored_session=True, adopt_unkeyed=True, source_turn_id=turn,
+        ) is not None
+    assert _notes(tmp_path, sid) == rows
+    assert set(_user_states(tmp_path, sid).values()) == {"recorded"}
+
+    many = data.store.create_session()
+    with closing(_owner_db(tmp_path)) as connection, connection:
+        connection.executemany(
+            "INSERT INTO turns (session_id, ts, role, modality, language, text, observation_state) "
+            "VALUES (?, '2026-01-01T00:00:00+00:00', 'user', 'text', 'en', ?, 'recorded')",
+            [(many, f"Line {index}.") for index in range(1200)],
+        )
+    snapshot = data.export_snapshot()
+    assert len(cast(list[int], snapshot["recorded_turn_ids"])) >= 1200
+    data.restore_snapshot(snapshot)
+    assert set(_user_states(tmp_path, many).values()) == {"recorded"}
+    assert len(_user_states(tmp_path, many)) == 1200
+
+
+@pytest.mark.parametrize("order", _ORDERS)
+@pytest.mark.parametrize("plan", ["abrcr", "abrrc"], ids=["delayed", "asymmetric"])
+def test_r17_legacy_cohort_keeps_unowned_rows_and_one_row_per_turn(
+    tmp_path: Path, plan: str, order: str
+) -> None:
+    """R17 P2 #5: whatever order three identical R10 turns replay in, across an
+    export/restore and repeated replays, the rows nobody provably owns keep their
+    ids and no owner, and the inbox ends with one row per turn."""
+    data = DataSovereignty(tmp_path)
+    sid, turns, rows = _r10_cohort(data, plan)
+    first, *rest = order
+    _replay_legacy(data.model, sid, turns[first])
+    data.restore_snapshot(data.export_snapshot())
+    for name in rest:
+        _replay_legacy(data.model, sid, turns[name])
+    for name in order:
+        _replay_legacy(data.model, sid, turns[name])
+    notes = _notes(tmp_path, sid)
+    assert notes[:2] == [(rows[0], None), (rows[1], None)]
+    assert len(notes) == 3
+    assert set(_user_states(tmp_path, sid).values()) == {"recorded"}
+    if plan == "abrrc":
+        assert notes[2][1] == f"http-turn:{sid}:{turns['c']}"
+
+
+@pytest.mark.parametrize("order", ["ab", "ba"])
+def test_r17_two_turn_cohorts_adopt_only_a_provable_row(tmp_path: Path, order: str) -> None:
+    """A row written between the first turn and the second can only be the first's;
+    one written after both stays unowned while each turn still ends with a row."""
+    data = DataSovereignty(tmp_path / "forced")
+    sid, turns, [row] = _r10_cohort(data, "arb")
+    for name in order:
+        _replay_legacy(data.model, sid, turns[name])
+    notes = _notes(data.data_dir, sid)
+    assert notes[0] == (row, f"http-turn:{sid}:{turns['a']}")
+    assert notes[1:] == [(notes[1][0], f"http-turn:{sid}:{turns['b']}")]
+
+    data = DataSovereignty(tmp_path / "late")
+    sid, turns, [row] = _r10_cohort(data, "abr")
+    for name in order:
+        _replay_legacy(data.model, sid, turns[name])
+    notes = _notes(data.data_dir, sid)
+    assert notes[0] == (row, None)
+    assert [key for _, key in notes[1:]] == [f"http-turn:{sid}:{turns[order[0]]}"]
+    assert set(_user_states(data.data_dir, sid).values()) == {"recorded"}
+
+
+@pytest.mark.parametrize("roundtrip", [False, True], ids=["in-place", "restored"])
+@pytest.mark.parametrize("linked", [True, False], ids=["r18-voice", "r17-voice"])
+def test_r17_legacy_http_retry_never_takes_a_live_mic_row(
+    tmp_path: Path, linked: bool, roundtrip: bool
+) -> None:
+    """R17 P2 #4: an R10 HTTP turn whose write failed, then the same words spoken on
+    the live mic; the HTTP retry writes its own row and the voice row stays unkeyed."""
+    data = DataSovereignty(tmp_path)
+    sid = data.store.create_session()
+    http = data.store.add_turn(sid, "user", "text", "en", _PORTO, client_turn_id="http/first")
+    voice = data.store.add_turn(sid, "user", "voice", "en", _PORTO, pending_observation=True)
+    voice_row = data.model.add_observation(
+        _PORTO, session_id=sid, language="en", source_turn_id=voice
+    )
+    assert voice_row is not None
+    with closing(_owner_db(tmp_path)) as connection, connection:
+        assert connection.execute(
+            "SELECT observation_id, turn_id FROM observation_sources"
+        ).fetchall() == [(voice_row, voice)]
+        if not linked:
+            connection.execute("DELETE FROM observation_sources")
+    if roundtrip:
+        data.restore_snapshot(data.export_snapshot())
+    _replay_legacy(data.model, sid, http)
+    notes = _notes(tmp_path, sid)
+    assert notes == [(voice_row, None), (notes[1][0], f"http-turn:{sid}:{http}")]
+    assert _user_states(tmp_path, sid) == {http: "recorded", voice: "recorded"}
+
+
+def test_r17_prune_keeps_a_row_a_legacy_turn_may_still_settle(tmp_path: Path) -> None:
+    """A processed unowned row outlives retention while a legacy turn of its words is
+    unresolved; keyed rows and rows with no such turn are pruned."""
+    data = DataSovereignty(tmp_path)
+    sid, turns, [row] = _r10_cohort(data, "ar")
+    other = data.store.create_session()
+    pruned = [
+        data.model.add_observation("Unrelated words.", session_id=other, language="en"),
+        data.model.add_observation(
+            "Keyed words.", session_id=other, language="en", client_turn_id="keyed"
+        ),
+    ]
+    with closing(_owner_db(tmp_path)) as connection, connection:
+        connection.execute("UPDATE observation_inbox SET processed_at = '2000-01-01T00:00:00+00:00'")
+    assert data.model.prune_processed_observations(older_than_days=1) == len(pruned)
+    assert _notes(tmp_path, sid) == [(row, None)]
+    assert _notes(tmp_path, other) == []
+    assert _replay_legacy(data.model, sid, turns["a"]) == row
+    assert _notes(tmp_path, sid) == [(row, f"http-turn:{sid}:{turns['a']}")]
+
+
+def test_r17_transport_keys_match_across_live_drain_and_locked_export(tmp_path: Path) -> None:
+    """Each transport's observation key is the same literal from the drain and from
+    an export that has to materialize the rows while a writer holds the lock."""
+    data = DataSovereignty(tmp_path)
+    store, model = data.store, data.model
+    sid = store.create_session()
+    _, http, _, _ = store.accept_http_turn(
+        sid, "HTTP words.", "en", submission_id="http/internal",
+        expected_generation=store.transcript_generation(),
+    )
+    live = store.add_turn(sid, "user", "voice", "en", "Live words.", pending_observation=True)
+    rtc = store.add_turn(sid, "user", "text", "en", "RTC words.", client_turn_id="webrtc-text:z")
+    recording = store.add_turn(
+        sid, "user", "voice", "en", "Recording words.", client_turn_id="recording",
+        pending_observation=True,
+    )
+    assert http.turn_id is not None
+    expected = [
+        ("HTTP words.", f"http-turn:{sid}:{http.turn_id}"),
+        ("Live words.", None),
+        ("RTC words.", "webrtc-text:z"),
+        ("Recording words.", "recording"),
+    ]
+    lock = _owner_db(tmp_path)
+    try:
+        lock.execute("BEGIN IMMEDIATE")
+        locked = data.export_snapshot()
+    finally:
+        lock.rollback()
+        lock.close()
+    assert _exported_notes(locked, sid) == expected
+    observations = {
+        cast(int, row["id"]): row
+        for row in cast(Mapping[str, list[Mapping[str, object]]], locked["tables"])["observation_inbox"]
+    }
+    links = {
+        int(observation): turn
+        for observation, turn in cast(dict[str, int], locked["observation_source_turns"]).items()
+    }
+    assert sorted(links.values()) == [http.turn_id, live, rtc, recording]
+    assert all(observations[observation]["session_id"] == sid for observation in links)
+    with closing(_owner_db(tmp_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM observation_inbox").fetchone()[0] == 0
+    model.drain_pending_turn_observations()
+    with closing(_owner_db(tmp_path)) as connection:
+        drained = [
+            (row["text"], row["client_turn_id"])
+            for row in connection.execute(
+                "SELECT text, client_turn_id FROM observation_inbox ORDER BY id"
+            )
+        ]
+    assert drained == expected
+
+
+def test_r17_a_stale_earlier_voice_commit_retries_the_followup(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """When the earlier live-mic answer loses its claim once, the HTTP follow-up
+    retries and returns its own answer, one answer per turn."""
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.memory.store import StaleVoiceIntakeClaimError
+    from therapy.server import app as server_app
+
+    del data_dir
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    _reset_app_singletons()
+    with TestClient(server_app.app) as raw:
+        client = cast(HttpTestClient, raw)
+        service = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+        sid = service.store.create_session()
+        voice = service.store.add_turn(
+            sid, "user", "voice", "en", "Earlier live words.", pending_observation=True
+        )
+        original = service.store.commit_answer
+        failures: list[int] = []
+
+        def lose_the_claim_once(session: str, turn_id: int, *args: Any, **kwargs: Any) -> Any:
+            if turn_id == voice and not failures:
+                failures.append(turn_id)
+                raise StaleVoiceIntakeClaimError("earlier voice writer changed")
+            return original(session, turn_id, *args, **kwargs)
+
+        monkeypatch.setattr(service.store, "commit_answer", lose_the_claim_once)
+        reply = client.post(
+            "/api/turn",
+            json={"text": "Did you hear me?", "language": "en", "session_id": sid, "client_turn_id": "next"},
+        )
+        assert reply.status_code == 200, reply.text
+        assert str(reply.json()["reply"]).strip()
+        tables = cast(
+            Mapping[str, list[Mapping[str, object]]], client.get("/api/data/export").json()["tables"]
+        )
+    _reset_app_singletons()
+    answers = [row for row in tables["turns"] if row["role"] == "assistant" and row["session_id"] == sid]
+    follow = next(
+        row["id"] for row in tables["turns"]
+        if row["role"] == "user" and row["session_id"] == sid and row["id"] != voice
+    )
+    assert failures == [voice]
+    assert sorted(cast(int, row["answers_turn_id"]) for row in answers) == sorted([voice, cast(int, follow)])
+    assert answers[-1]["id"] == reply.json()["answer_id"]

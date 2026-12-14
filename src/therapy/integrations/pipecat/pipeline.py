@@ -527,6 +527,24 @@ _emotion_readings: dict[str, EmotionReadings] = {}
 _lease_clocks: dict[str, LeaseClock] = {}
 
 
+#: A recovered turn's observation write retries only another writer's lock: a
+#: short wait per attempt, these pauses between, about two seconds in all.
+_OBSERVATION_RETRY_PAUSES_S: Final = (0.05, 0.15, 0.35)
+_OBSERVATION_BUSY_TIMEOUT_MS: Final = 250
+_OBSERVATION_RETRY_BUDGET_S: Final = 2.0
+
+
+def _sqlite_contention(error: BaseException) -> bool:
+    """Whether a write lost only to another connection's lock (SQLITE_BUSY or SQLITE_LOCKED)."""
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    code = getattr(error, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return (code & 0xFF) in (5, 6)
+    message = str(error).lower()
+    return "busy" in message or "locked" in message
+
+
 def _memory_store_for(data_dir: Path | None) -> MemoryStore:
     """The MemoryStore for a data directory, built once per process.
 
@@ -19233,23 +19251,38 @@ async def run_bot(
             or not words
         ):
             return None
-        # A recovered transcript may still owe its observation; finish it once,
-        # before any reply or distillation reads the inbox.
+        # A recovered transcript may still owe its observation, an earlier
+        # build's included; finish it once, before any reply or distillation
+        # reads the inbox. A turn whose write keeps losing the lock stays
+        # pending for the drain, and the reply goes on.
         spoken_language = turn.get("language")
-        try:
-            await run_in_thread(
-                WorkloadClass.REALTIME,
-                user_model.add_observation,
-                words,
-                session_id=session_id,
-                language=spoken_language if isinstance(spoken_language, str) else None,
-                client_turn_id=intake.client_turn_id,
-                require_stored_session=True,
-                source_turn_id=row,
-                require_pending_source_turn=True,
-            )
-        except Exception:
-            _persisted("observation", "error")
+        retry_started = asyncio.get_running_loop().time()
+        for pause in (*_OBSERVATION_RETRY_PAUSES_S, None):
+            try:
+                await run_in_thread(
+                    WorkloadClass.REALTIME,
+                    user_model.add_observation,
+                    words,
+                    session_id=session_id,
+                    language=spoken_language if isinstance(spoken_language, str) else None,
+                    client_turn_id=intake.client_turn_id,
+                    require_stored_session=True,
+                    expected_generation=transcript_generation,
+                    source_turn_id=row,
+                    busy_timeout_ms=_OBSERVATION_BUSY_TIMEOUT_MS,
+                )
+            except Exception as error:
+                if (
+                    pause is None
+                    or not _sqlite_contention(error)
+                    or asyncio.get_running_loop().time() - retry_started + pause
+                    > _OBSERVATION_RETRY_BUDGET_S
+                ):
+                    _persisted("observation", "error")
+                    break
+                await asyncio.sleep(pause)
+            else:
+                break
 
         await _settle_opening_memory()
         messages = context.get_messages()
@@ -22328,6 +22361,18 @@ async def run_bot(
         if reply_releases:
             await asyncio.gather(*reply_releases, return_exceptions=True)
         reply_ledger.let_go_of_all()
+        if recovering and writes_permitted():
+            # What a recovered turn still owes memory is written before the job
+            # lets its claims go; whatever still loses the lock waits for a drain.
+            with suppress(Exception):
+                await run_in_thread(
+                    WorkloadClass.REALTIME,
+                    partial(
+                        user_model.drain_pending_turn_observations,
+                        expected_generation=transcript_generation,
+                        busy_timeout_ms=_OBSERVATION_BUSY_TIMEOUT_MS,
+                    ),
+                )
         if writes_permitted():
             # With main gone the claims stay as they are: its next boot recovers them.
             await run_in_thread(

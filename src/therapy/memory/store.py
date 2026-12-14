@@ -1603,18 +1603,16 @@ class MemoryStore:
                                 "UPDATE turns SET observation_state = 'recorded' "
                                 "WHERE role = 'user'"
                             )
-            # Builds that added the column before this seal left unresolved rows
-            # beside a purge; they get the same fallback once, stamped atomically.
-            if observation_seal_version(connection) < OBSERVATION_SEAL_VERSION:
+            # An older build's restore or purge since the last seal left rows the
+            # seal cannot vouch for; they get the fallback, stamped atomically.
+            if not observation_seal_current(connection):
                 with _voice_write(connection):
-                    if observation_seal_version(connection) < OBSERVATION_SEAL_VERSION:
-                        if privacy_history_exists(connection):
-                            connection.execute(
-                                "UPDATE turns SET observation_state = 'recorded' "
-                                "WHERE role = 'user' AND "
-                                "(observation_state IS NULL OR observation_state = 'pending')"
-                            )
-                        stamp_observation_seal(connection)
+                    repair_observation_seal(connection)
+            if _table_present(connection, "observation_inbox") and not _table_present(
+                connection, "observation_sources"
+            ):
+                with _voice_write(connection):
+                    ensure_observation_sources(connection)
             intake_columns = {
                 row["name"]
                 for row in connection.execute("PRAGMA table_info(voice_intake)")
@@ -2747,6 +2745,15 @@ class MemoryStore:
                 )
                 if claimed.rowcount != 1:
                     return []
+                # A transcript an earlier build stored before it owed observations
+                # owes one now, durably, whatever becomes of this claim.
+                if observation_seal_current(connection):
+                    connection.execute(
+                        "UPDATE turns SET observation_state = 'pending' "
+                        "WHERE role = 'user' AND modality = 'voice' AND client_turn_id = ? "
+                        "AND session_id = ? AND observation_state IS NULL",
+                        (turn_id, session_id),
+                    )
                 claimed_row = connection.execute(
                     """
                     SELECT client_turn_id, session_id, session_ordinal, NULL AS pcm,
@@ -6150,29 +6157,116 @@ def privacy_history_exists(connection: sqlite3.Connection) -> bool:
     ).fetchone() is not None
 
 
-#: Every user turn's observation_state is authoritative from this version on.
-OBSERVATION_SEAL_VERSION: Final = 1
+#: Every user turn's observation_state is authoritative from this version on,
+#: for the generation and purge history the seal row names.
+OBSERVATION_SEAL_VERSION: Final = 2
+
+
+def ensure_observation_seal_schema(connection: sqlite3.Connection) -> None:
+    """Create the seal table, or widen one an earlier build made, in the caller's write."""
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS observation_seal "
+        "(id INTEGER PRIMARY KEY CHECK(id = 1), version INTEGER NOT NULL, "
+        "generation TEXT NOT NULL DEFAULT '', max_purge_id INTEGER NOT NULL DEFAULT 0)"
+    )
+    columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(observation_seal)")}
+    if "generation" not in columns:
+        connection.execute(
+            "ALTER TABLE observation_seal ADD COLUMN generation TEXT NOT NULL DEFAULT ''"
+        )
+    if "max_purge_id" not in columns:
+        connection.execute(
+            "ALTER TABLE observation_seal ADD COLUMN max_purge_id INTEGER NOT NULL DEFAULT 0"
+        )
+
+
+def current_max_purge_id(connection: sqlite3.Connection) -> int:
+    """The newest purge event's id in the caller's view, 0 when none ran."""
+    if not _table_present(connection, "privacy_purge_events"):
+        return 0
+    row = connection.execute("SELECT COALESCE(MAX(id), 0) FROM privacy_purge_events").fetchone()
+    return int(row[0])
+
+
+def _observation_seal_row(connection: sqlite3.Connection) -> tuple[int, str, int]:
+    if not _table_present(connection, "observation_seal"):
+        return 0, "", 0
+    columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(observation_seal)")}
+    generation = "generation" if "generation" in columns else "''"
+    purge = "max_purge_id" if "max_purge_id" in columns else "0"
+    row = connection.execute(
+        f"SELECT version, {generation}, {purge} FROM observation_seal WHERE id = 1"  # noqa: S608 - fixed column names
+    ).fetchone()
+    return (0, "", 0) if row is None else (int(row[0]), str(row[1]), int(row[2]))
 
 
 def observation_seal_version(connection: sqlite3.Connection) -> int:
     """The observation seal this database completed, 0 before any."""
-    if not _table_present(connection, "observation_seal"):
-        return 0
-    row = connection.execute("SELECT version FROM observation_seal WHERE id = 1").fetchone()
-    return 0 if row is None else int(row[0])
+    return _observation_seal_row(connection)[0]
+
+
+def observation_seal_current(connection: sqlite3.Connection) -> bool:
+    """Whether the seal is this version's and still names this generation and purge history."""
+    version, generation, max_purge_id = _observation_seal_row(connection)
+    return (
+        version == OBSERVATION_SEAL_VERSION
+        and generation == owner_generation(connection)
+        and max_purge_id == current_max_purge_id(connection)
+    )
 
 
 def stamp_observation_seal(connection: sqlite3.Connection) -> None:
     """Record the current seal in the caller's write transaction."""
+    ensure_observation_seal_schema(connection)
     connection.execute(
-        "CREATE TABLE IF NOT EXISTS observation_seal "
-        "(id INTEGER PRIMARY KEY CHECK(id = 1), version INTEGER NOT NULL)"
+        "INSERT INTO observation_seal (id, version, generation, max_purge_id) "
+        "VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version, "
+        "generation = excluded.generation, max_purge_id = excluded.max_purge_id",
+        (OBSERVATION_SEAL_VERSION, owner_generation(connection), current_max_purge_id(connection)),
     )
+
+
+def repair_observation_seal(connection: sqlite3.Connection) -> bool:
+    """Reapply the purge fallback when the seal no longer vouches for this database.
+
+    Runs in the caller's write transaction. A database never sealed gives up its
+    pending turns too; once sealed, only a sealing build wrote them, and an older
+    build's restore or purge since then left only NULL turns to doubt.
+    """
+    if observation_seal_current(connection):
+        return False
+    if (
+        _table_present(connection, "turns")
+        and any(
+            str(row[1]) == "observation_state"
+            for row in connection.execute("PRAGMA table_info(turns)")
+        )
+        and privacy_history_exists(connection)
+    ):
+        if observation_seal_version(connection) < 1:
+            connection.execute(
+                "UPDATE turns SET observation_state = 'recorded' WHERE role = 'user' AND "
+                "(observation_state IS NULL OR observation_state = 'pending')"
+            )
+        else:
+            connection.execute(
+                "UPDATE turns SET observation_state = 'recorded' "
+                "WHERE role = 'user' AND observation_state IS NULL"
+            )
+    stamp_observation_seal(connection)
+    return True
+
+
+def ensure_observation_sources(connection: sqlite3.Connection) -> bool:
+    """Install the link from an observation to the turn that wrote it; whether it exists."""
+    if not (_table_present(connection, "observation_inbox") and _table_present(connection, "turns")):
+        return _table_present(connection, "observation_sources")
     connection.execute(
-        "INSERT INTO observation_seal (id, version) VALUES (1, ?) "
-        "ON CONFLICT(id) DO UPDATE SET version = excluded.version",
-        (OBSERVATION_SEAL_VERSION,),
+        "CREATE TABLE IF NOT EXISTS observation_sources ("
+        "observation_id INTEGER PRIMARY KEY REFERENCES observation_inbox(id) ON DELETE CASCADE, "
+        "turn_id INTEGER NOT NULL UNIQUE REFERENCES turns(id) ON DELETE CASCADE)"
     )
+    return True
 
 
 def _emotion_intake_matches(

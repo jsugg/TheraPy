@@ -112,8 +112,10 @@ _OWNER_COLUMNS = {
     'voice_intake': frozenset('client_turn_id session_id session_ordinal pcm sample_rate sample_count sha256 state attempts synthesis_attempts created_at updated_at outcome claim_token claim_expires_at assistant_turn_id published_by revision presentation_seq recovery_phase recovery_seq recovery_observed_at recovery_due recovery_admit_until recovery_placement_paused_at recovery_outage_until recovery_voice_claims recovery_fenced_headless_token stream_provenance'.split()),
     'voice_reply_publication': frozenset('assistant_turn_id session_id client_turn_ids published_at published_by'.split()),
 }
-_OWNER_IDENTITY_SCHEMAS = {'answer_display_outbox': 'cd3e4bacece44d0ec7a3fd2572acc2693ed8f4c6d345c45ba3bb3362c0dfcd23', 'lease_clock': '03b83cba7dcd4da8624fc041c148c94b9fb7a769d7058a0fe2b13affbfcecd83', 'observation_inbox': '53da9d90fa94e71259a34f682876820a9a42df1e0290017dc1597b0acfea4d2d', 'schema_migrations': 'a792fb9666619f7af415f037640580998678bf0ee3a38ef4cf9f9699ace5d057', 'sessions': '1f15ac95375ad268cb243dc584b8446989ba56858cea3834ce0efb074ef0ced2', 'turns': '880937929f2679a840fc6ee654efb07d017de00ce17393e4c3b1fbd5cd1695eb', 'voice_intake': '1f6283f800ea0f5fa26fbf9fa14fffc3a72aaf2b3adddd4dcce55d18b88fd1aa', 'voice_reply_publication': 'd3889d5a526a6af6743c0a298bdd2ee848d930decf092a2b6629229acef56be3', 'owner_restore_generation': 'a19bc2d67cb71a520da2ebe221e0738c57b2178b3880a92d2e5c00289a84e6dd'}
+_OWNER_IDENTITY_SCHEMAS = {'answer_display_outbox': 'cd3e4bacece44d0ec7a3fd2572acc2693ed8f4c6d345c45ba3bb3362c0dfcd23', 'lease_clock': '03b83cba7dcd4da8624fc041c148c94b9fb7a769d7058a0fe2b13affbfcecd83', 'observation_inbox': '53da9d90fa94e71259a34f682876820a9a42df1e0290017dc1597b0acfea4d2d', 'schema_migrations': 'a792fb9666619f7af415f037640580998678bf0ee3a38ef4cf9f9699ace5d057', 'sessions': '1f15ac95375ad268cb243dc584b8446989ba56858cea3834ce0efb074ef0ced2', 'turns': '66e9407e5ca8227a8ce18db05fedb10709a33eb31fb13aeb7ef2188d134b1e1f', 'voice_intake': '1f6283f800ea0f5fa26fbf9fa14fffc3a72aaf2b3adddd4dcce55d18b88fd1aa', 'voice_reply_publication': 'd3889d5a526a6af6743c0a298bdd2ee848d930decf092a2b6629229acef56be3', 'owner_restore_generation': 'a19bc2d67cb71a520da2ebe221e0738c57b2178b3880a92d2e5c00289a84e6dd'}
 _OPTIONAL_OWNER_COLUMNS = {"owner_restore_generation": frozenset({"id", "token"})}
+#: turns before observation_state, which a database keeps until the store first opens it.
+_EARLIER_OWNER_IDENTITY_SCHEMAS = {"turns": frozenset({"880937929f2679a840fc6ee654efb07d017de00ce17393e4c3b1fbd5cd1695eb"})}
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS schema_migrations(component TEXT PRIMARY KEY, version INTEGER NOT NULL, applied_at TEXT NOT NULL)",
     """CREATE TABLE data_control(
@@ -1367,7 +1369,7 @@ class DataOperations:
             if table == "owner_restore_generation" and table not in names:
                 continue
             actual = sha256(_canonical(self._identity_schema(reader, table)).encode()).hexdigest()
-            if actual != expected:
+            if actual != expected and actual not in _EARLIER_OWNER_IDENTITY_SCHEMAS.get(table, ()):
                 raise ControlDamaged(f"Unrecognized owner identity constraints: {table}")
 
     def initialize(self, ownership: DataDirOwnership | None, *, boot_id: str) -> Control:
