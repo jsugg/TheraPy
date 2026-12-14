@@ -867,9 +867,15 @@ def test_a_long_live_turn_keeps_every_segment_scribe_commits_on_its_own(monkeypa
 
 def test_a_release_just_after_scribe_commits_on_its_own_keeps_that_transcript() -> None:
     """Scribe throttles the release commit and closes when its own commit left nothing to commit."""
-    pcm = _long(24)
+    pcm = _long(16)
+    stream = _Stream(pcm)
+
+    async def wait_for_auto_commit() -> None:
+        await asyncio.sleep(0.05)
+
+    stream.before_end = wait_for_auto_commit
     service, server, _ = _live(
-        _Stream(pcm), reply=_by_segment, auto_commit_bytes=len(pcm) - 1_600, throttle_empty_commit=True,
+        stream, reply=_by_segment, auto_commit_bytes=len(pcm) - 1_600, throttle_empty_commit=True,
     )
 
     [connection] = server.connections
@@ -879,6 +885,24 @@ def test_a_release_just_after_scribe_commits_on_its_own_keeps_that_transcript() 
     assert service.remembered == [
         (hashlib.sha256(pcm).hexdigest(), len(pcm) // 2, _first_loud(pcm), _label(pcm), "en"),
     ]
+
+    # A forced-language session ignores timestamped copies even when commit_throttled flushes on close.
+    async def forced_throttled() -> tuple[scribe.ScribeTranscript, bool]:
+        async with scribe_server(
+            reply=_by_segment,
+            auto_commit_bytes=len(pcm) - 1_600,
+            throttle_empty_commit=True,
+            always_timestamps=True,
+        ) as forced_server:
+            stt = _stt(forced_server)
+            async with stt.session("es") as session:
+                await session.hear(pcm)
+                await asyncio.sleep(0.05)
+                return await session.finish(), stt.available
+
+    heard, available = asyncio.run(forced_throttled())
+    assert heard == scribe.ScribeTranscript(_label(pcm), "es")
+    assert available
 
 
 class _Recall:
