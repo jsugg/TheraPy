@@ -4941,7 +4941,7 @@ def _drain_conflict_response() -> JSONResponse:
     )
 
 
-@app.get("/api/data/destructive-readiness")
+@app.get("/api/data/destructive-readiness", response_model=dict[str, bool])
 def destructive_readiness() -> dict[str, bool] | JSONResponse:
     """Report whether destructive data actions can proceed before client teardown."""
     if SUPERVISION.external_drain_active or SUPERVISION.draining:

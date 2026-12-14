@@ -108,8 +108,9 @@ def test_catalog_resolve_session_handles_concurrent_disable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     catalog = Catalog(tmp_path)
+    invite_token, _ = catalog.create_invitation(ttl_seconds=300.0, owner=True)
     owner_id = catalog.register_with_password(
-        "owner@example.com", hash_password("secret-pass-123456"), invitation=None
+        "owner@example.com", hash_password("secret-pass-123456"), invitation=invite_token
     )
     token = catalog.issue_session(owner_id, method="password")
     assert catalog.resolve_session(token) is not None
@@ -260,7 +261,7 @@ def test_recover_voice_intakes_excludes_resident_sessions_on_both_passes(
     assert rows["turn-res-pub"][0] == "transcribed"
     assert rows["turn-res-exp"] == ("transcribing", "c1")
     # Dead session rows recovered.
-    assert rows["turn-dead-pub"][0] == "answered"
+    assert rows["turn-dead-pub"][0] == "completed"
     assert rows["turn-dead-exp"][0] == "pending_transcription"
     assert rows["turn-dead-exp"][1] is None
 
