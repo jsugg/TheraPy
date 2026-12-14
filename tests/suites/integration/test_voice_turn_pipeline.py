@@ -27821,6 +27821,7 @@ def test_r16_busy_recovery_persists_debt_at_claim(
         return real_observe(self, text, **kwargs)
 
     def upgrade() -> None:
+        UserModel()
         _leave_a_recognized_turn(sid, key, words)
         _as_written_by_r16(store.db_path)
         MemoryStore()

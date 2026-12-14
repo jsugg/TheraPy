@@ -5434,14 +5434,18 @@ def test_restore_refuses_a_contradictory_source_link(
 
     from fastapi.testclient import TestClient
 
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
     from tests.utils.type_contracts import HttpTestClient
     from therapy.server import app as server_app
 
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    _reset_app_singletons()
     data = DataSovereignty(data_dir)
     sid, turns, _ = _r10_cohort(data, "ab")
     assert _replay_legacy(data.model, sid, turns["a"]) is not None
-    before = data.export_snapshot()
+    data.store.end_session(sid, summary="done")
     archive = data.export_snapshot()
     [observation] = cast(dict[str, list[dict[str, object]]], archive["tables"])["observation_inbox"]
     observation["client_turn_id"] = f"http-turn:{sid}:{turns['b']}"
@@ -5455,6 +5459,7 @@ def test_restore_refuses_a_contradictory_source_link(
 
     with TestClient(server_app.app) as raw:
         client = cast(HttpTestClient, raw)
+        before = cast(dict[str, object], client.get("/api/data/export").json())
         response = client.post(
             "/api/data/restore",
             files={"file": ("archive.json", json.dumps(archive).encode(), "application/json")},
