@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+import zlib
 from collections import deque
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -106,10 +107,12 @@ class MainArbiter:
     @staticmethod
     def _external_key(source_boot_id: str) -> ArbitrationKey:
         tag = f"__external__:{source_boot_id}"
+        # Negative integer sentinel so external holds never collide with positive worker SlotIds.
+        external_slot = SlotId(-1 - (zlib.crc32(source_boot_id.encode("utf-8")) & 0x3FFFFFFF))
         return ArbitrationKey(
             account=AccountId("__external__"),
             session=None,
-            slot=SlotId(tag),
+            slot=external_slot,
             generation=None,
             incarnation=Incarnation(tag),
         )

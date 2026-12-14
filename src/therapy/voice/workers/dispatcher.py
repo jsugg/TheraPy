@@ -512,7 +512,7 @@ class WorkerDispatcher:
         if leases is not None:
             self._leases = leases
         if page_high_water:
-            self._state.seed_page_high_water(page_high_water)
+            self._state.seed_page_high_water(dict(page_high_water))
         if publication_cursor is not None and self._publications is not None:
             self._publications.set_cursor(publication_cursor)
         self.set_external_resident_sessions(external_sessions)
@@ -566,7 +566,7 @@ class WorkerDispatcher:
         return self._state.page_high_water()
 
     def seed_page_high_water(self, marks: Mapping[tuple[str, str], int]) -> None:
-        self._state.seed_page_high_water(marks)
+        self._state.seed_page_high_water(dict(marks))
 
     def publication_cursor(self) -> tuple[str, int] | None:
         return None if self._publications is None else self._publications.cursor

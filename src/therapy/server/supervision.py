@@ -19,16 +19,16 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 from therapy.accounts.catalog import CATALOG_NAME
 from therapy.accounts.scope import auth_required
 from therapy.control_format import (
-    CONTROL_FORMAT_VERSION,
-    CONTROL_MARKER_NAME,
+    FORMAT_MARKER,
+    SUPPORTED_CONTROL_FORMAT,
     check_compatibility,
 )
 from therapy.database import database_path
@@ -55,16 +55,24 @@ _REQUIRED_CATALOG_TABLES: Final[frozenset[str]] = frozenset(
 )
 
 
+def _empty_str_obj_dict() -> dict[str, object]:
+    return {}
+
+
+def _empty_page_hw_dict() -> dict[tuple[str, str], int]:
+    return {}
+
+
 @dataclass(frozen=True, slots=True)
 class CompatibilityManifest:
     """Declared storage and protocol contract for overlap admission."""
 
-    control_format_version: int = CONTROL_FORMAT_VERSION
+    control_format_version: int = SUPPORTED_CONTROL_FORMAT
     journal_schema_version: int = JOURNAL_SCHEMA_VERSION
     inference_protocol_version: int = INFERENCE_PROTOCOL_VERSION
     api_envelope_version: int = API_ENVELOPE_VERSION
     requires_journal_writer_boot_id: bool = True
-    extensions: Mapping[str, object] = field(default_factory=dict)
+    extensions: Mapping[str, object] = field(default_factory=_empty_str_obj_dict)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -83,7 +91,7 @@ class CompatibilityResult:
 
     compatible: bool
     reason: str | None = None
-    details: dict[str, object] = field(default_factory=dict)
+    details: dict[str, object] = field(default_factory=_empty_str_obj_dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +103,9 @@ class ResidencySnapshot:
     pages: frozenset[tuple[str, str]] = frozenset()
     sessions: frozenset[tuple[str, str]] = frozenset()
     turns: frozenset[tuple[str, str, str]] = frozenset()
-    page_high_water: Mapping[tuple[str, str], int] = field(default_factory=dict)
+    page_high_water: Mapping[tuple[str, str], int] = field(
+        default_factory=_empty_page_hw_dict
+    )
 
     @property
     def empty(self) -> bool:
@@ -122,30 +132,31 @@ class ResidencySnapshot:
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> ResidencySnapshot:
         accounts = frozenset(
-            str(x) for x in _seq(raw.get("accounts")) if isinstance(x, str)
+            x for x in _seq(raw.get("accounts")) if isinstance(x, str)
         )
         peers = frozenset(
-            str(x) for x in _seq(raw.get("peers")) if isinstance(x, str)
+            x for x in _seq(raw.get("peers")) if isinstance(x, str)
         )
-        pages = frozenset(
-            (str(pair[0]), str(pair[1]))
-            for pair in _seq(raw.get("pages"))
-            if isinstance(pair, (list, tuple)) and len(pair) == 2
-        )
-        sessions = frozenset(
-            (str(pair[0]), str(pair[1]))
-            for pair in _seq(raw.get("sessions"))
-            if isinstance(pair, (list, tuple)) and len(pair) == 2
-        )
-        turns = frozenset(
-            (str(item[0]), str(item[1]), str(item[2]))
-            for item in _seq(raw.get("turns"))
-            if isinstance(item, (list, tuple)) and len(item) == 3
-        )
+        pages_set: set[tuple[str, str]] = set()
+        for pair in _seq(raw.get("pages")):
+            items = _seq(pair)
+            if len(items) == 2:
+                pages_set.add((str(items[0]), str(items[1])))
+        sessions_set: set[tuple[str, str]] = set()
+        for pair in _seq(raw.get("sessions")):
+            items = _seq(pair)
+            if len(items) == 2:
+                sessions_set.add((str(items[0]), str(items[1])))
+        turns_set: set[tuple[str, str, str]] = set()
+        for entry in _seq(raw.get("turns")):
+            items = _seq(entry)
+            if len(items) == 3:
+                turns_set.add((str(items[0]), str(items[1]), str(items[2])))
         high_water: dict[tuple[str, str], int] = {}
         raw_hw = raw.get("page_high_water")
         if isinstance(raw_hw, Mapping):
-            for key, value in raw_hw.items():
+            typed_hw = cast(Mapping[object, object], raw_hw)
+            for key, value in typed_hw.items():
                 if (
                     isinstance(key, str)
                     and ":" in key
@@ -157,9 +168,9 @@ class ResidencySnapshot:
         return cls(
             accounts=accounts,
             peers=peers,
-            pages=pages,
-            sessions=sessions,
-            turns=turns,
+            pages=frozenset(pages_set),
+            sessions=frozenset(sessions_set),
+            turns=frozenset(turns_set),
             page_high_water=high_water,
         )
 
@@ -214,7 +225,7 @@ class QuiescenceSnapshot:
 
 def _seq(value: object) -> tuple[object, ...]:
     if isinstance(value, (list, tuple, set, frozenset)):
-        return tuple(value)
+        return tuple(cast(Iterable[object], value))
     return ()
 
 
@@ -401,7 +412,7 @@ def check_read_only_compatibility(
     Never creates directories, never opens write transactions, and never runs DDL.
     """
     try:
-        if (data_dir / CONTROL_MARKER_NAME).exists():
+        if (data_dir / FORMAT_MARKER).exists():
             check_compatibility(data_dir)
     except Exception as exc:
         return CompatibilityResult(

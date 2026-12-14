@@ -716,10 +716,10 @@ class PublicationSweep:
         self._closed = False
 
     @property
-    def cursor(self) -> tuple[str, int]:
+    def cursor(self) -> tuple[str, int] | None:
         return self._after
 
-    def set_cursor(self, after: tuple[str, int]) -> None:
+    def set_cursor(self, after: tuple[str, int] | None) -> None:
         self._after = after
 
     def set_defer_predicate(

@@ -13,7 +13,6 @@ loop, and nothing here takes a lock.
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Final, Literal, NewType
@@ -1128,7 +1127,7 @@ class DispatchState:
                 marks[(str(account), str(client_id))] = seq
         return marks
 
-    def seed_page_high_water(self, marks: Mapping[tuple[str, str], int]) -> None:
+    def seed_page_high_water(self, marks: dict[tuple[str, str], int]) -> None:
         """Raise per-(account, client_id) sequence high-water marks without lowering existing ones."""
         for (account_str, client_id), seq in marks.items():
             ledger = self._ledger(AccountId(account_str))

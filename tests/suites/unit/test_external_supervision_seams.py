@@ -9,24 +9,21 @@ import sqlite3
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
+from tests.suites.integration.test_interaction_journal import (
+    _record,  # pyright: ignore[reportPrivateUsage]
+)
+from tests.utils.type_contracts import HttpTestClient
 from therapy.accounts.catalog import Catalog
+from therapy.accounts.unlock import hash_password
 from therapy.dialogue.outreach import ProactivityService, VapidKeys
 from therapy.inference.protocol import PROTOCOL_VERSION, ProtocolError, validate_message
 from therapy.memory.store import MemoryStore, PushEligibleReply
 from therapy.observability.audio_quality import ArchiveQualityService
-from therapy.observability.interactions import (
-    InteractionOperation,
-    InteractionProvider,
-    InteractionRecord,
-    InteractionRequest,
-    ProviderNative,
-)
 from therapy.observability.journal import JournalStore
-from therapy.observability.model import InteractionStatus
 from therapy.server import limits
 from therapy.server.supervision import (
     SUPERVISION,
@@ -58,22 +55,10 @@ from therapy.voice.workers.dispatch_state import (
 from therapy.voice.workers.recovery import PublicationSweep
 
 
-def _make_record(interaction_id: str) -> InteractionRecord:
-    return InteractionRecord(
-        interaction_id=interaction_id,
-        trace_id="t" * 32,
-        span_id="s" * 16,
-        operation=InteractionOperation.CONVERSATION,
-        provider=InteractionProvider.ANTHROPIC,
-        status=InteractionStatus.STARTED,
-        started_at="2026-12-14T00:00:00+00:00",
-        request=InteractionRequest(
-            model="test-model",
-            system="sys",
-            messages=({"role": "user", "content": "hi"},),
-        ),
-        provider_native=ProviderNative(request={"model": "test-model"}),
-    )
+def _journal_status(store: JournalStore, interaction_id: str) -> str:
+    loaded = store.load(interaction_id)
+    assert loaded is not None
+    return loaded["interaction"]["status"]
 
 
 def test_unix_socket_peer_isolates_rate_limit_buckets() -> None:
@@ -123,13 +108,18 @@ def test_catalog_resolve_session_handles_concurrent_disable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     catalog = Catalog(tmp_path)
-    owner = catalog.create_owner("Owner", "secret-pass-123456")
-    token = catalog.issue_session(owner.id, method="password")
+    owner_id = catalog.register_with_password(
+        "owner@example.com", hash_password("secret-pass-123456"), invitation=None
+    )
+    token = catalog.issue_session(owner_id, method="password")
     assert catalog.resolve_session(token) is not None
 
     import therapy.accounts.catalog as catalog_mod
 
-    monkeypatch.setattr(catalog_mod, "_session_lock", lambda _conn, _sid: None)
+    def _missing_lock(_conn: sqlite3.Connection, _sid: str) -> None:
+        return None
+
+    monkeypatch.setattr(catalog_mod, "_session_lock", _missing_lock)
     assert catalog.resolve_session(token) is None
 
 
@@ -159,7 +149,17 @@ def test_vapid_ensure_is_atomic_across_concurrent_callers(tmp_path: Path) -> Non
 
 def test_proactivity_standby_constructor_preserves_processing_jobs(tmp_path: Path) -> None:
     active = ProactivityService(tmp_path)
-    active.update_settings("greeting", enabled=True)
+    active.update_settings(
+        "greeting",
+        enabled=True,
+        timezone="UTC",
+        quiet_start="22:00",
+        quiet_end="08:00",
+        schedule_time="09:00",
+        schedule_day=0,
+        frequency="daily",
+        topic=None,
+    )
     job_id = active.enqueue("greeting", datetime.now(UTC), idempotency_key="standby-test")
     with active._connect() as conn:  # pyright: ignore[reportPrivateUsage]
         with conn:
@@ -188,13 +188,13 @@ def test_journal_writer_boot_id_scoped_recovery_and_read_only(tmp_path: Path) ->
     dead_store = JournalStore(journal_path, writer_boot_id="boot-dead")
     new_store = JournalStore(journal_path, writer_boot_id="boot-new")
 
-    old_store.start_attempt(_make_record("int-old"))
-    dead_store.start_attempt(_make_record("int-dead"))
-    new_store.start_attempt(_make_record("int-new"))
+    old_store.start_attempt(_record("int-old"))
+    dead_store.start_attempt(_record("int-dead"))
+    new_store.start_attempt(_record("int-new"))
 
     # Read-only open does not mutate anything.
     ro = JournalStore(journal_path, read_only=True)
-    assert ro.load("int-old")["interaction"]["status"] == "started"
+    assert _journal_status(ro, "int-old") == "started"
 
     # Recovering dead boots leaves live boot-old & boot-new open rows untouched.
     recovered = new_store.recover(
@@ -202,14 +202,14 @@ def test_journal_writer_boot_id_scoped_recovery_and_read_only(tmp_path: Path) ->
         include_legacy_null=False,
     )
     assert recovered == 1
-    assert new_store.load("int-dead")["interaction"]["status"] == "incomplete"
-    assert new_store.load("int-old")["interaction"]["status"] == "started"
-    assert new_store.load("int-new")["interaction"]["status"] == "started"
+    assert _journal_status(new_store, "int-dead") == "incomplete"
+    assert _journal_status(new_store, "int-old") == "started"
+    assert _journal_status(new_store, "int-new") == "started"
 
     # Explicit BOOT_DIED closes only boot-old's open attempts.
     assert new_store.close_attempts_of_boot("boot-old") == 1
-    assert new_store.load("int-old")["interaction"]["status"] == "incomplete"
-    assert new_store.load("int-new")["interaction"]["status"] == "started"
+    assert _journal_status(new_store, "int-old") == "incomplete"
+    assert _journal_status(new_store, "int-new") == "started"
 
 
 def test_recover_voice_intakes_excludes_resident_sessions_on_both_passes(
@@ -218,19 +218,17 @@ def test_recover_voice_intakes_excludes_resident_sessions_on_both_passes(
     store = MemoryStore(tmp_path)
     s_resident = store.create_session(persona="luna")
     s_dead = store.create_session(persona="luna")
-
-    audio_file = tmp_path / "reply.wav"
-    audio_file.write_bytes(b"RIFF0000WAVE")
+    pcm = b"\x00\x01" * 160
 
     # Pass 1 rows: transcribed + reply audio published.
-    store.accept_voice_turn(s_resident, "turn-res-pub", b"\x00\x01" * 160, {})
-    store.accept_voice_turn(s_dead, "turn-dead-pub", b"\x00\x01" * 160, {})
-    reply_res = store.add_turn(s_resident, "assistant", "hello", audio_path=str(audio_file))
-    reply_dead = store.add_turn(s_dead, "assistant", "hello", audio_path=str(audio_file))
+    store.accept_voice_intake(s_resident, "turn-res-pub", pcm, 16000)
+    store.accept_voice_intake(s_dead, "turn-dead-pub", pcm, 16000)
+    reply_res = store.add_turn(s_resident, "assistant", "voice", "en", "hello", audio=pcm)
+    reply_dead = store.add_turn(s_dead, "assistant", "voice", "en", "hello", audio=pcm)
 
     # Pass 2 rows: expired transcribing claims.
-    store.accept_voice_turn(s_resident, "turn-res-exp", b"\x00\x01" * 160, {})
-    store.accept_voice_turn(s_dead, "turn-dead-exp", b"\x00\x01" * 160, {})
+    store.accept_voice_intake(s_resident, "turn-res-exp", pcm, 16000)
+    store.accept_voice_intake(s_dead, "turn-dead-exp", pcm, 16000)
 
     past = 1.0
     with store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
@@ -300,10 +298,11 @@ def test_main_arbiter_external_foreground_has_no_feedback_loop() -> None:
     local_changes: list[bool] = []
 
     class _Workers:
-        def broadcast(self, _state: ArbitrationState) -> None:
-            pass
+        def broadcast(self, state: ArbitrationState) -> None:
+            del state
 
-        def grant(self, _to: ArbitrationKey, _job: JobId) -> bool:
+        def grant(self, to: ArbitrationKey, job: JobId) -> bool:
+            del to, job
             return True
 
     async def _run() -> None:
@@ -382,12 +381,9 @@ def test_publication_sweep_defers_resident_session_without_dropping() -> None:
             eligible_at="2026-12-14T00:00:01.000000+00:00",
             publisher=None,
         )
-        calls = 0
 
-        def fetch(after: tuple[str, int], _limit: int) -> list[PushEligibleReply]:
-            nonlocal calls
-            calls += 1
-            return [reply] if reply.cursor > after else []
+        def fetch(after: tuple[str, int] | None, _limit: int) -> list[PushEligibleReply]:
+            return [reply] if (after is None or reply.cursor > after) else []
 
         sweep = PublicationSweep(
             publications=fetch,
@@ -420,9 +416,12 @@ def test_watcher_handles_track_and_join_tasks() -> None:
             nonlocal unsub_called
             unsub_called = True
 
-        task = asyncio.create_task(gate.wait())
-        watching: set[asyncio.Task[None]] = {task}  # type: ignore[arg-type]
-        task.add_done_callback(watching.discard)  # type: ignore[arg-type]
+        async def wait_gate() -> None:
+            await gate.wait()
+
+        task: asyncio.Task[None] = asyncio.create_task(wait_gate())
+        watching: set[asyncio.Task[None]] = {task}
+        task.add_done_callback(watching.discard)
 
         handle_a = live_scribe.WatcherHandle(unsub, watching)
         assert handle_a.active_count == 1
@@ -535,7 +534,8 @@ def test_destructive_readiness_route_returns_drain_conflict(
     monkeypatch.setenv("THERAPY_VOICE_WORKERS", "1")
     SUPERVISION.reset()
     try:
-        with TestClient(app_mod.app) as client:
+        with TestClient(app_mod.app) as raw_client:
+            client = cast(HttpTestClient, raw_client)
             ok = client.get("/api/data/destructive-readiness")
             assert ok.status_code == 200
             assert ok.json() == {"ready": True}
