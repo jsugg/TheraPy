@@ -27694,8 +27694,8 @@ def test_recognized_recovery_of_a_transcript_stored_before_the_seal(
     turn_id = str(uuid.uuid4())
 
     def upgrade_from_r16() -> None:
+        model = UserModel()
         if purged:
-            model = UserModel()
             model.add_boundary("never_store", "Zebra")
             assert model.remove_boundary("never_store", "Zebra")
         _leave_a_recognized_turn(session_id, turn_id, words)

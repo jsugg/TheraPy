@@ -5182,9 +5182,12 @@ def test_r17_legacy_http_retry_never_takes_a_live_mic_row(
     )
     assert voice_row is not None
     with closing(_owner_db(tmp_path)) as connection, connection:
-        assert connection.execute(
-            "SELECT observation_id, turn_id FROM observation_sources"
-        ).fetchall() == [(voice_row, voice)]
+        assert [
+            (int(row[0]), int(row[1]))
+            for row in connection.execute(
+                "SELECT observation_id, turn_id FROM observation_sources"
+            ).fetchall()
+        ] == [(voice_row, voice)]
         if not linked:
             connection.execute("DELETE FROM observation_sources")
     if roundtrip:
