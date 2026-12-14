@@ -492,3 +492,30 @@ def test_the_owners_own_message_brings_them_back_to_the_end(
     _newest_in_view(app, "after the owner sent a message")
     found = cast("dict[str, object]", app.page.evaluate(NEWEST))
     assert "Where was I?" in cast("str", found["text"]), f"the newest message is not mine: {found}"
+
+
+@pytest.mark.parametrize("width", [360, DESKTOP])
+def test_page_drawn_error_notices_leave_an_owner_reading_history_in_place(
+    app: AppHarness, width: int
+) -> None:
+    """Page-drawn recording/delivery error notices stay at the end without yanking a reader.
+
+    Mutation: `(role === "user" && !turn)` instead of explicit `{ scroll: true }` -> RED.
+    """
+    cdp = _touch(app, width)
+    _open_a_long_conversation(app, width)
+    place = _read_back(app, cdp)
+
+    app.page.evaluate(
+        """() => {
+            if (typeof showAudioTurnStorageFullNotice === 'function') showAudioTurnStorageFullNotice();
+            if (typeof showAudioTurnRecoveryUnavailableNotice === 'function') showAudioTurnRecoveryUnavailableNotice();
+            if (typeof showAudioTurnCaptureFailedNotice === 'function') showAudioTurnCaptureFailedNotice('voiceCaptureFailed');
+        }"""
+    )
+    _settle(app)
+
+    assert app.page.locator("#chat [data-voice-storage-full='true']").count() == 1
+    assert app.page.locator("#chat [data-voice-recovery-unavailable='true']").count() == 1
+    _still_reading(app, place, "after page-drawn error notices arrived")
+    assert app.page.evaluate(ESCAPED) == []
