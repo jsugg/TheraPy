@@ -202,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
             if not args.yes:
                 print("Refusing research deletion without --yes.", file=sys.stderr)
                 return 2
-            if not research.delete_document(args.document_id):
+            if not research.delete_document(args.document_id, require_document_token=False):
                 raise ValueError("research document not found")
             _print_json({"deleted": args.document_id})
             return 0

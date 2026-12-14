@@ -4221,7 +4221,9 @@ def delete_research(
     with _audit("delete_research", "research"):
         try:
             deleted = _research().delete_document(
-                document_id, expected_document_token=expected_document_token
+                document_id,
+                expected_document_token=expected_document_token,
+                require_document_token=True,
             )
         except StaleBlockConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc

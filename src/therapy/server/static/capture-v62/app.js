@@ -9305,6 +9305,7 @@ async function loadResearchDocuments() {
       await loadResearchDocuments();
     }));
     actions.append(actionButton(I18n.t("delete"), async () => {
+      const deletePath = `/api/research/${source.id}?expected_document_token=${encodeURIComponent(source.edit_token || "")}`;
       if (!await confirmSheet(
         I18n.t("deleteSourceQuestion"),
         I18n.t("deleteSourceDesc"),
@@ -9313,9 +9314,8 @@ async function loadResearchDocuments() {
       Toast.show({
         message: I18n.t("changePending"), undoLabel: I18n.t("undo"), duration: 5000,
         onExpire: async () => {
-          const token = source.edit_token ? `?expected_document_token=${encodeURIComponent(source.edit_token)}` : "";
           try {
-            await api(`/api/research/${source.id}${token}`, { method: "DELETE" });
+            await api(deletePath, { method: "DELETE" });
           } catch (error) {
             if (error.status !== 409) throw error;
             await loadResearchDocuments();
@@ -10198,6 +10198,9 @@ $("boundary-form").addEventListener("submit", async (event) => {
               derivedCount === 1 ? "neverStorePreviewDesc_one" : "neverStorePreviewDesc",
               { count: derivedCount, value: boundary.value, samples: samplesText },
             );
+          }
+          if (Number(preview.html_documents || 0) > 0) {
+            descText = `${descText}\n\n${I18n.t("neverStoreHtmlNote")}`;
           }
           if (attempt > 0) {
             descText = `${I18n.t("neverStorePreviewChanged")}\n\n${descText}`;

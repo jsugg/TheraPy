@@ -317,6 +317,13 @@ def _has_disjunctive_alternative(
 
 _SENTENCE_SPLIT_RE = re.compile(r"[.!?;]+")
 _NAME_TITLE_PERIOD_RE = re.compile(r"\b(dr|mr|mrs|ms|prof|sr|sra|dra)\.(?=\s+[^.!?;])", re.IGNORECASE)
+_INITIAL_PERIOD_RE: regex.Pattern[str] = regex.compile(r"(?<![\p{L}\p{M}\p{N}])(\p{Script=Latin}\p{M}*)\.(?=\s+\S)")
+
+
+def _split_sentences(text: str) -> list[str]:
+    """Split at sentence punctuation, keeping titles and initials such as `Dr. Peña` or `J. P. Peña` whole."""
+    return _SENTENCE_SPLIT_RE.split(_INITIAL_PERIOD_RE.sub(r"\1", _NAME_TITLE_PERIOD_RE.sub(r"\1", text)))
+
 
 # Canonical multilingual concept families (EN / ES / PT) for paraphrase & cross-lingual grounding.
 _CONCEPT_FAMILIES: tuple[tuple[str, frozenset[str]], ...] = (
@@ -574,7 +581,7 @@ def _term_is_subject_in_statement(head: str, statement: str) -> bool:
     most one pre-nominal modifier between a leading determiner and ``head``
     (e.g. ``Your older brother``).
     """
-    clauses = _SENTENCE_SPLIT_RE.split(_NAME_TITLE_PERIOD_RE.sub(r"\1", statement))
+    clauses = _split_sentences(statement)
     for clause in clauses:
         for subclause in _COORD_CONJ_RE.split(clause):
             s_toks = _normalize_reply(subclause).split()
@@ -724,7 +731,7 @@ def _extract_possessive_subject_nps(
     equality rather than singular/plural stemming or unordered token sets.
     """
     nps: list[tuple[set[str], tuple[str, ...]]] = []
-    for clause in _SENTENCE_SPLIT_RE.split(_NAME_TITLE_PERIOD_RE.sub(r"\1", text)):
+    for clause in _split_sentences(text):
         for subclause in _COORD_CONJ_RE.split(clause):
             raw_tokens = _RAW_WORD_RE.findall(subclause)
             norm_tokens = [_normalize_reply(w) for w in raw_tokens]
@@ -799,7 +806,7 @@ def _extract_possessive_subject_nps(
 def _mid_clause_proper_names(text: str) -> set[str]:
     """Return accent-folded capitalized participant names appearing mid-clause."""
     names: set[str] = set()
-    for clause in _SENTENCE_SPLIT_RE.split(_NAME_TITLE_PERIOD_RE.sub(r"\1", text)):
+    for clause in _split_sentences(text):
         raw_tokens = _RAW_WORD_RE.findall(clause)
         for idx, raw in enumerate(raw_tokens):
             if idx == 0 or not _is_capitalized_name_form(raw):
@@ -823,7 +830,7 @@ def _extract_plain_named_subjects(
     if not known_names:
         return []
     subjects: list[tuple[str, ...]] = []
-    for clause in _SENTENCE_SPLIT_RE.split(_NAME_TITLE_PERIOD_RE.sub(r"\1", text)):
+    for clause in _split_sentences(text):
         for subclause in _COORD_CONJ_RE.split(clause):
             raw_tokens = _RAW_WORD_RE.findall(subclause)
             norm_tokens = [_normalize_reply(w) for w in raw_tokens]
@@ -867,59 +874,48 @@ def _canonical_identity_text(value: str) -> str:
     return " ".join(unicodedata.normalize("NFC", folded).split())
 
 
-def _normalize_identity_token(raw: str) -> str:
-    folded = _canonical_identity_text(raw)
-    return "".join(
-        ch for ch in folded if ch.isalnum() or unicodedata.category(ch).startswith("M")
-    )
+# Spanish and Portuguese function words whose accented and plain forms differ in meaning, not person.
+_ACCENT_FUNCTION_WORDS: frozenset[str] = frozenset(
+    {
+        "el", "tu", "si", "mas", "mi", "te", "se", "de", "que", "como", "cuando",
+        "donde", "quien", "cual", "cuanto", "solo", "aun", "esta", "este", "esa",
+        "ese", "e", "a", "por", "tem", "vem", "pelo", "pode", "para", "o", "as",
+        "nos", "da",
+    }
+)
 
 
-type _ParticipantMention = tuple[tuple[str, ...], tuple[str, ...]]
+def _accent_words(text: str) -> list[tuple[str, str]]:
+    """Every word of `text` as (case- and accent-folded, case-folded) forms."""
+    words: list[tuple[str, str]] = []
+    for raw in _RAW_WORD_RE.findall(text):
+        identity = _canonical_identity_text(raw)
+        words.append((_fold_reply_marks(identity), identity))
+    return words
 
 
-def _participant_mentions(text: str) -> list[_ParticipantMention]:
-    """Ordered proper-name mentions as (accent-folded, accent-preserving) token tuples."""
-    found: list[tuple[tuple[str, ...], tuple[str, ...], bool]] = []
-    for clause in _PUNCT_CLAUSE_SPLIT_RE.split(_NAME_TITLE_PERIOD_RE.sub(r"\1", text)):
-        raw_tokens = _RAW_WORD_RE.findall(clause)
-        norm_tokens = [_normalize_reply(word) for word in raw_tokens]
-        index = 0
-        while index < len(raw_tokens):
-            if not _is_name_token(raw_tokens[index], norm_tokens[index]):
-                index += 1
-                continue
-            names, end = _consume_participant_name(raw_tokens, norm_tokens, index)
-            if not names:
-                index += 1
-                continue
-            identities = tuple(_normalize_identity_token(word) for word in raw_tokens[index:end])
-            found.append((names, identities, index == 0 and end - index == 1))
-            index = end
-    # A lone capitalized clause opener counts only when the same name also appears mid-clause.
-    named = {names for names, _, opener in found if not opener}
-    return [(names, identities) for names, identities, opener in found if not opener or names in named]
+def _accent_collisions(words: Sequence[tuple[str, str]]) -> set[str]:
+    spellings: dict[str, set[str]] = {}
+    for folded, identity in words:
+        if folded not in _ACCENT_FUNCTION_WORDS:
+            spellings.setdefault(folded, set()).add(identity)
+    return {folded for folded, forms in spellings.items() if len(forms) > 1}
 
 
-def _colliding_names(mentions: Sequence[_ParticipantMention]) -> set[tuple[str, ...]]:
-    spellings: dict[tuple[str, ...], set[tuple[str, ...]]] = {}
-    for names, identities in mentions:
-        spellings.setdefault(names, set()).add(identities)
-    return {names for names, forms in spellings.items() if len(forms) > 1}
+def _has_accent_colliding_role_mismatch(statement: str, reply: str) -> bool:
+    """Whether words told apart only by accents appear in another order than in the claim.
 
-
-def _participant_identity_conflict(statement: str, reply_text: str) -> bool:
-    """Whether names that differ only by accents appear in a different order than the claim.
-
-    Applies only when the claim or the reply alone names two people whose names fold to the
-    same spelling; otherwise accent differences stay tolerated.
+    Applies when the claim or the reply alone spells one folded word two ways, as with two
+    people called Peña and Pena, in any case, with initials or titles, NFC or NFD. One
+    person's name written without its accent stays tolerated.
     """
-    claim = _participant_mentions(statement)
-    reply = _participant_mentions(reply_text)
-    colliding = _colliding_names(claim) | _colliding_names(reply)
+    claim = _accent_words(statement)
+    answer = _accent_words(reply)
+    colliding = _accent_collisions(claim) | _accent_collisions(answer)
     if not colliding:
         return False
-    return [ident for names, ident in claim if names in colliding] != [
-        ident for names, ident in reply if names in colliding
+    return [identity for folded, identity in claim if folded in colliding] != [
+        identity for folded, identity in answer if folded in colliding
     ]
 
 
@@ -1414,7 +1410,7 @@ def _confirmation_target(sentences: Sequence[str]) -> str:
 
 
 def _reply_sentences(reply: str) -> list[str]:
-    return [s.strip() for s in _SENTENCE_SPLIT_RE.split(_NAME_TITLE_PERIOD_RE.sub(r"\1", reply)) if s.strip()]
+    return [s.strip() for s in _split_sentences(reply) if s.strip()]
 
 
 def reflection_surfaced_in_reply(
@@ -1441,7 +1437,7 @@ def reflection_surfaced_in_reply(
     reflection = str(insight.get("reflection") or "")
     statement = _reflection_statement(reflection)
     target_text = _confirmation_target(sentences)
-    if statement and _participant_identity_conflict(statement, target_text):
+    if statement and _has_accent_colliding_role_mismatch(statement, target_text):
         return False
     cleaned_reflection = _canonical_identity_text(reflection)
     if cleaned_reflection and cleaned_reply.rstrip().endswith(cleaned_reflection):
@@ -2227,7 +2223,7 @@ class InsightService:
                 return False
             # Receipts recorded before accent-distinguished names were compared are rechecked.
             sentences = _reply_sentences(str(latest_assistant["text"] or ""))
-            return not sentences or not _participant_identity_conflict(
+            return not sentences or not _has_accent_colliding_role_mismatch(
                 str(insight["statement_snapshot"]), _confirmation_target(sentences)
             )
         delivered_at = insight.get("delivered_at")

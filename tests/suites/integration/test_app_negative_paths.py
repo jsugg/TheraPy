@@ -120,9 +120,13 @@ class _MissingResearch:
         return False
 
     def delete_document(
-        self, document_id: int, *, expected_document_token: str | None = None
+        self,
+        document_id: int,
+        *,
+        expected_document_token: str | None = None,
+        require_document_token: bool = False,
     ) -> bool:
-        del document_id, expected_document_token
+        del document_id, expected_document_token, require_document_token
         return False
 
 

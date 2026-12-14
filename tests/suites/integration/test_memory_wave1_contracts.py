@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import sqlite3
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
@@ -23,6 +24,17 @@ from therapy.knowledge.research import ResearchKB
 from therapy.knowledge.user_model import UserModel
 from therapy.memory import MemoryStore, finalizer
 from therapy.voice import floor
+
+
+@pytest.fixture(autouse=True)
+def _close_released_owner_connections() -> Generator[None, None, None]:
+    """Each owner caches a SQLite connection per thread that only cyclic GC closes.
+
+    These tests create dozens of owners each; collecting between tests keeps the file
+    within the descriptor limit however rarely the interpreter runs a full collection.
+    """
+    yield
+    gc.collect()
 
 
 def _make_lunch_fixture(
@@ -3264,7 +3276,7 @@ def test_r14_dispatch_concurrency_sources_formats_and_language_contracts(
     from therapy.knowledge.context import ContextAssembler
     from therapy.knowledge.insight import DeliveredInsight, reflection_surfaced_in_reply
     from therapy.knowledge.research import ResearchKB
-    from therapy.knowledge.research_ingest import ORIGINAL_TEXT_EXTRACTOR_VERSION
+    from therapy.knowledge.research_ingest import ERASURE_TEXT_VERSION
     from therapy.knowledge.user_model import (
         BoundaryEvaluationUnavailableError,
         meaningful_topic_overlap,
@@ -3526,7 +3538,7 @@ def test_r14_dispatch_concurrency_sources_formats_and_language_contracts(
         assert data_st.model.boundaries() == []
         # P1 #4: offline export keeps version 1 (does not promote incomplete cache).
         offline_snap = data_st.export_snapshot()
-        assert int(cast(int, offline_snap["research_original_texts_version"])) < ORIGINAL_TEXT_EXTRACTOR_VERSION
+        assert int(cast(int, offline_snap["research_original_texts_version"])) < ERASURE_TEXT_VERSION
     # Back online: purge live doc, restore offline export -> re-extracts and purges cobalt!
     prev_on = data_st.model.preview_boundary("never_store", "cobalt")
     assert prev_on["research_documents"] == 1
@@ -4454,15 +4466,15 @@ def test_r17_restore_v3_html_form_hidden_roles_edited_token_and_admission_retry(
             assert restored.status_code == 200, restored.text
             assert _has_bytes(client, dst_root, raw_v3) == (keep, keep)
 
-    # 2 & 3. P1 #2 & #3: Visible form inputs match; hidden inputs, template, and noscript do not.
+    # 2 & 3. Erasure reads all HTML source text: form inputs, hidden inputs, template and noscript match.
     #        Single-region HTML uploads (<form>/<header>/<footer>/<nav>) succeed with 200.
     for tag, want in (
         ("input-text", 1),
         ("input-submit", 1),
         ("textarea", 1),
-        ("input-hidden", 0),
-        ("template", 0),
-        ("noscript", 0),
+        ("input-hidden", 1),
+        ("template", 1),
+        ("noscript", 1),
         ("nav", 1),
     ):
         with monkeypatch.context() as mp:
@@ -4766,7 +4778,7 @@ def test_r18_backup_roundtrip_placeholders_multiword_names_v5_ocr_shutdown_and_t
         )
 
     # 1. P1 #1 + historical live/restore mutation guards:
-    #    Stale v5 generated HTML <template> block ("Cobalt") is ignored on live preview,
+    #    A stale v5 generated block ("Cobalt") absent from the original is ignored on live preview,
     #    on same-owner export -> restore round trip, and on restore of a stale backup,
     #    while an owner_edit "Cobalt" block IS matched and filtered.
     for owner_edit in (False, True):
@@ -4774,12 +4786,12 @@ def test_r18_backup_roundtrip_placeholders_multiword_names_v5_ocr_shutdown_and_t
             root = tmp_path / f"r18-roundtrip-{owner_edit}"
             data, kb, client = _make_owner(root, mp)
             raw_tpl = (
-                b"<main>Garden checklist.</main><template><p>Cobalt</p></template>"
+                b"<main>Garden checklist.</main><template><p>Sorrel</p></template>"
             )
             doc_id = int(
                 kb.ingest_bytes(raw_tpl, "notes.html", "text/html")["document_id"]
             )
-            # Simulate a historical v5 generated <template> block alongside v5 cache.
+            # Simulate a historical v5 generated block alongside v5 cache.
             with data.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
                 with conn:
                     conn.execute(
@@ -4820,14 +4832,14 @@ def test_r18_backup_roundtrip_placeholders_multiword_names_v5_ocr_shutdown_and_t
                 assert _has_bytes(client, root, raw_tpl) == (True, True)
                 assert _apply_with_token(client, "cobalt") == (0, 0)
 
-    # 2. P1 #2: Populated inputs/textareas suppress placeholders; empty password placeholder matches.
+    # 2. Placeholders and values are source text: they match whether or not a control is filled.
     form_cases = (
         ("empty-text", "<input placeholder='Cobalt'>", 1),
-        ("filled-text", "<input value='Garden' placeholder='Cobalt'>", 0),
+        ("filled-text", "<input value='Garden' placeholder='Cobalt'>", 1),
         ("empty-textarea", "<textarea placeholder='Cobalt'></textarea>", 1),
-        ("filled-textarea", "<textarea placeholder='Cobalt'>Garden</textarea>", 0),
+        ("filled-textarea", "<textarea placeholder='Cobalt'>Garden</textarea>", 1),
         ("empty-password", "<input type='password' placeholder='Cobalt'>", 1),
-        ("filled-password", "<input type='password' value='Cobalt'>", 0),
+        ("filled-password", "<input type='password' value='Cobalt'>", 1),
     )
     for cname, markup, want in form_cases:
         with monkeypatch.context() as mp:
@@ -5142,8 +5154,8 @@ def test_r19_inherited_heading_html_visibility_refresh_multipart_names_shutdown_
             int(removed["research_documents_removed"]),
         )
 
-    # 1. P1 #1: Owner correction on a visible paragraph with an inherited stale
-    #    hidden <template> heading does NOT delete the original on live or restore.
+    # 1. P1 #1: Owner correction on a paragraph with an inherited stale heading absent
+    #    from the original does NOT delete the original on live or restore.
     for case_h in ("hidden-title", "visible-title", "corrected-to-term"):
         with monkeypatch.context() as mp:
             root = tmp_path / f"r19-heading-{case_h}"
@@ -5151,7 +5163,7 @@ def test_r19_inherited_heading_html_visibility_refresh_multipart_names_shutdown_
             head_tag = (
                 "<h2>Cobalt</h2>"
                 if case_h == "visible-title"
-                else "<template><h2>Cobalt</h2></template>"
+                else "<template><h2>Sorrel</h2></template>"
             )
             raw_h = f"{head_tag}<p>Garden worksheet.</p>".encode()
             did = int(kb.ingest_bytes(raw_h, "notes.html", "text/html")["document_id"])
@@ -5243,26 +5255,25 @@ def test_r19_inherited_heading_html_visibility_refresh_multipart_names_shutdown_
                 not want_delete,
             ), (case_h, "restore")
 
-    # 2. P1 #2: HTML control visibility & value sanitization (textarea space/newline/cr,
-    #    invalid number / leading plus, hidden & nested hidden, whitespace email/url,
-    #    newline-only text, invalid date, closed/open dialog, datalist).
+    # 2. Control values, placeholders and hidden, closed or unlisted elements are all source
+    #    text, so each one matches regardless of how a browser would show it.
     form_checks = (
-        ("textarea-space", '<textarea placeholder="Cobalt"> </textarea>', False),
+        ("textarea-space", '<textarea placeholder="Cobalt"> </textarea>', True),
         ("textarea-initial-newline", '<textarea placeholder="Cobalt">\n</textarea>', True),
         ("textarea-initial-cr", '<textarea placeholder="Cobalt">\r</textarea>', True),
         ("number-invalid", '<input type="number" value="Garden" placeholder="Cobalt">', True),
         ("number-plus", '<input type="number" value="+5" placeholder="Cobalt">', True),
-        ("number-invalid-source", '<input type="number" value="Cobalt" placeholder="Garden">', False),
-        ("date-invalid", '<input type="date" value="Cobalt" placeholder="Garden">', False),
-        ("hidden-paragraph", "<p hidden>Cobalt</p>", False),
-        ("hidden-nested", "<div hidden><div>A</div><p>Cobalt</p></div>", False),
+        ("number-invalid-source", '<input type="number" value="Cobalt" placeholder="Garden">', True),
+        ("date-invalid", '<input type="date" value="Cobalt" placeholder="Garden">', True),
+        ("hidden-paragraph", "<p hidden>Cobalt</p>", True),
+        ("hidden-nested", "<div hidden><div>A</div><p>Cobalt</p></div>", True),
         ("visible-paragraph", "<p>Cobalt</p>", True),
         ("email-whitespace", '<input type="email" value=" " placeholder="Cobalt">', True),
         ("url-whitespace", '<input type="url" value="   " placeholder="Cobalt">', True),
         ("text-newline", '<input type="text" value="&#10;" placeholder="Cobalt">', True),
-        ("dialog-closed", "<dialog><p>Cobalt</p></dialog>", False),
+        ("dialog-closed", "<dialog><p>Cobalt</p></dialog>", True),
         ("dialog-open", "<dialog open><p>Cobalt</p></dialog>", True),
-        ("datalist", "<datalist><option>Cobalt</option></datalist>", False),
+        ("datalist", "<datalist><option>Cobalt</option></datalist>", True),
     )
     for cname, el_html, should_match in form_checks:
         with monkeypatch.context() as mp:
@@ -5285,7 +5296,7 @@ def test_r19_inherited_heading_html_visibility_refresh_multipart_names_shutdown_
 
     # 3. P1 #3 + generated-library mutation guard:
     #    (a) Fresh HTML upload never indexes <template>/<noscript> blocks;
-    #    (b) Stale v5 HTML doc refreshes its preview blocks & search index cleanly.
+    #    (b) Stale v5 HTML doc drops a generated block absent from its original from preview and search.
     with monkeypatch.context() as mp:
         root_f = tmp_path / "r19-fresh-lib"
         _data_f, kb_f, _client_f = _make_owner(root_f, mp)
@@ -5301,7 +5312,7 @@ def test_r19_inherited_heading_html_visibility_refresh_multipart_names_shutdown_
     with monkeypatch.context() as mp:
         root_l = tmp_path / "r19-stale-lib"
         data_l, kb_l, client_l = _make_owner(root_l, mp)
-        raw_l = b"<main>Garden worksheet.</main><template><p>Cobalt sleep entry.</p></template>"
+        raw_l = b"<main>Garden worksheet.</main><template><p>Sorrel</p></template>"
         did_l = int(kb_l.ingest_bytes(raw_l, "notes.html", "text/html")["document_id"])
         with data_l.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
             with conn:
@@ -5722,7 +5733,7 @@ def test_r20_html_visibility_stable_anchors_legacy_restore_apostrophes_and_provi
             int(removed["research_documents_removed"]),
         )
 
-    # 1. P1 #1 + P2 #9 (HTML structural visibility, control sanitization, and mutation guards).
+    # 1. Hidden elements, styled-away text and invalid control values are source text and match.
     vis_cases = (
         ("inline-hidden", "<p>Co<span hidden>unused</span>balt</p>", "cobalt", True),
         ("hidden-li", "<ul><li hidden>Garden<li>Cobalt</ul>", "cobalt", True),
@@ -5731,17 +5742,17 @@ def test_r20_html_visibility_stable_anchors_legacy_restore_apostrophes_and_provi
         ("space-padded-type", '<input type=" hidden " value="Cobalt">', "cobalt", True),
         ("unknown-type", '<input type="unknown" value="Cobalt">', "cobalt", True),
         ("unknown-type-placeholder", '<input type="unknown" placeholder="Cobalt">', "cobalt", True),
-        ("inline-display-none", '<div style="display:none">Cobalt</div>', "cobalt", False),
+        ("inline-display-none", '<div style="display:none">Cobalt</div>', "cobalt", True),
         ("overflow-number", '<input type="number" value="1e999" placeholder="Cobalt">', "cobalt", True),
         ("non-ascii-number", '<input type="number" value="٤٢" placeholder="Cobalt">', "cobalt", True),
-        ("email-multiple", '<input type="email" multiple value="garden@example.org, park@example.org" placeholder="Cobalt">', "cobalt", False),
-        ("bad-date", '<input type="date" value="2025-02-30">', "2025", False),
-        ("bad-leap", '<input type="date" value="2025-02-29">', "2025", False),
+        ("email-multiple", '<input type="email" multiple value="garden@example.org, park@example.org" placeholder="Cobalt">', "cobalt", True),
+        ("bad-date", '<input type="date" value="2025-02-30">', "2025", True),
+        ("bad-leap", '<input type="date" value="2025-02-29">', "2025", True),
         ("good-leap", '<input type="date" value="2024-02-29">', "2024", True),
-        ("bad-time", '<input type="time" value="25:17">', "25", False),
-        ("bad-week", '<input type="week" value="2025-W78">', "2025", False),
-        ("bad-month", '<input type="month" value="2025-13">', "2025", False),
-        ("bad-dt", '<input type="datetime-local" value="2025-12-07T25:15">', "2025", False),
+        ("bad-time", '<input type="time" value="25:17">', "25", True),
+        ("bad-week", '<input type="week" value="2025-W78">', "2025", True),
+        ("bad-month", '<input type="month" value="2025-13">', "2025", True),
+        ("bad-dt", '<input type="datetime-local" value="2025-12-07T25:15">', "2025", True),
     )
     for cname, el_html, term, want in vis_cases:
         with monkeypatch.context() as mp:
@@ -5851,12 +5862,12 @@ def test_r20_html_visibility_stable_anchors_legacy_restore_apostrophes_and_provi
     #    (a) Direct first GET /api/data/export on a stale v5 HTML DB refreshes blocks;
     #    (b) Restoring a genuine stale v5 backup under an active rule (and before rule)
     #        rebuilds blocks and clears stale search citations;
-    #    (c) Template-only historical HTML doc with zero visible text clears stale
+    #    (c) Template-only historical HTML doc with no paragraphs clears stale
     #        generated blocks and citations on both upgrade and restore while keeping bytes.
     with monkeypatch.context() as mp:
         root_exp = tmp_path / "r20-direct-export"
         d_exp, kb_exp, c_exp = _make_owner(root_exp, mp)
-        raw_exp = b"<main>Garden worksheet.</main><template><p>Cobalt sleep entry.</p></template>"
+        raw_exp = b"<main>Garden worksheet.</main><template><p>Sorrel</p></template>"
         did_exp = int(kb_exp.ingest_bytes(raw_exp, "notes.html", "text/html")["document_id"])
         with d_exp.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
             with conn:
@@ -5949,7 +5960,7 @@ def test_r20_html_visibility_stable_anchors_legacy_restore_apostrophes_and_provi
     with monkeypatch.context() as mp:
         root_oh = tmp_path / "r20-only-hidden"
         d_oh, kb_oh, c_oh = _make_owner(root_oh, mp)
-        raw_oh = b"<template><p>Cobalt sleep entry.</p></template>"
+        raw_oh = b"<template><p>Sorrel</p></template>"
         did_oh = int(
             kb_oh.ingest_bytes(b"<p>Placeholder.</p>", "hidden.html", "text/html")[
                 "document_id"
@@ -6182,25 +6193,25 @@ def test_r21_css_cascade_rcdata_anchor_uniqueness_unicode_names_and_cancel_relea
             int(removed["research_documents_removed"]),
         )
 
-    # 1. P1 #1 + P1 #2 + P2 #7 witnesses: CSS cascade, box-free joining, HTML5 scoping,
-    #    single-decode RCDATA, trailing-newline strict match, and 5-digit ISO dates.
+    # 1. Source-text erasure: author styles, hidden scopes and control values never hide a word;
+    #    inline joins hold across removed markup, and RCDATA decodes exactly once.
     html_cases = (
         ("hidden-input", "<p>Co<input type=hidden value=unused>balt</p>", "cobalt", True),
         ("inline-template", "<p>Co<template>old</template>balt</p>", "cobalt", True),
         ("inline-script", "<p>Co<script type=application/json>{}</script>balt</p>", "cobalt", True),
         ("hidden-block", "<div>Co<div hidden>old</div>balt</div>", "cobalt", True),
         ("css-string", "<p style='--label:\"garden;display:none;\"'>Cobalt</p>", "cobalt", True),
-        ("css-invalid-fallback", '<p style="display:none;display:nonsense">Cobalt</p>', "cobalt", False),
-        ("css-variable", '<p style="--state:none;display:var(--state)">Cobalt</p>', "cobalt", False),
-        ("css-class", '<style>.archived{display:none}</style><p class="archived">Cobalt</p>', "cobalt", False),
-        ("css-visibility", '<p style="visibility:hidden">Cobalt</p>', "cobalt", False),
-        ("css-comments", '<p style="display:/**/none">Cobalt</p>', "cobalt", False),
-        ("css-important", '<p style="display:none !important; display:block">Cobalt</p>', "cobalt", False),
-        ("css-order", '<p style="display:block;display:none">Cobalt</p>', "cobalt", False),
+        ("css-invalid-fallback", '<p style="display:none;display:nonsense">Cobalt</p>', "cobalt", True),
+        ("css-variable", '<p style="--state:none;display:var(--state)">Cobalt</p>', "cobalt", True),
+        ("css-class", '<style>.archived{display:none}</style><p class="archived">Cobalt</p>', "cobalt", True),
+        ("css-visibility", '<p style="visibility:hidden">Cobalt</p>', "cobalt", True),
+        ("css-comments", '<p style="display:/**/none">Cobalt</p>', "cobalt", True),
+        ("css-important", '<p style="display:none !important; display:block">Cobalt</p>', "cobalt", True),
+        ("css-order", '<p style="display:block;display:none">Cobalt</p>', "cobalt", True),
         ("hidden-override", '<p hidden style="display:block">Cobalt</p>', "cobalt", True),
-        ("inner-template", "<ul><li hidden>Old<template><li>item</li></template>Cobalt</li><li>Garden</li></ul>", "cobalt", False),
+        ("inner-template", "<ul><li hidden>Old<template><li>item</li></template>Cobalt</li><li>Garden</li></ul>", "cobalt", True),
         ("implicit-li-p", "<ul><li><p hidden>Old<li>Cobalt</ul>", "cobalt", True),
-        ("hidden-scope", "<ul><li hidden>Old<ul><li>Cobalt</li></ul></li><li>Garden</li></ul>", "cobalt", False),
+        ("hidden-scope", "<ul><li hidden>Old<ul><li>Cobalt</li></ul></li><li>Garden</li></ul>", "cobalt", True),
         ("implicit-td", "<table><tr><td hidden>Garden<td>Cobalt</table>", "cobalt", True),
         ("implicit-dd", "<dl><dt>Title<dd hidden>Garden<dt>Cobalt</dl>", "cobalt", True),
         ("implicit-option", '<select size="3"><option hidden>Garden<option>Cobalt</select>', "cobalt", True),
@@ -6209,9 +6220,9 @@ def test_r21_css_cascade_rcdata_anchor_uniqueness_unicode_names_and_cancel_relea
         ("textarea-single-decode-lit", "<textarea>Co&amp;#98;alt</textarea>", "cobalt", False),
         ("textarea-single-decode-vis", "<textarea>Co&#98;alt</textarea>", "cobalt", True),
         ("number-final-nl", '<input type="number" value="12&#10;" placeholder="Cobalt">', "cobalt", True),
-        ("date-final-nl", '<input type="date" value="2025-07-24&#10;">', "2025", False),
-        ("time-final-nl", '<input type="time" value="15:17&#10;">', "17", False),
-        ("dt-final-nl", '<input type="datetime-local" value="2025-07-24T15:17&#10;">', "2025", False),
+        ("date-final-nl", '<input type="date" value="2025-07-24&#10;">', "2025", True),
+        ("time-final-nl", '<input type="time" value="15:17&#10;">', "17", True),
+        ("dt-final-nl", '<input type="datetime-local" value="2025-07-24T15:17&#10;">', "2025", True),
         ("five-digit-date", '<input type="date" value="10000-07-24">', "10000", True),
     )
     for cname, frag, term, want in html_cases:
@@ -6227,12 +6238,12 @@ def test_r21_css_cascade_rcdata_anchor_uniqueness_unicode_names_and_cancel_relea
             assert _apply_with_token(client, term) == (int(want), int(want)), cname
             assert _has_bytes(client, root, raw) == (not want, not want), cname
 
-    # Cache-version invalidation witness: a v9 cache for a doc hidden by CSS class
-    # is invalidated by v10 so the unrelated upload is preserved.
+    # Cache-version invalidation witness: a stale v9 cache naming a word the original lacks
+    # is re-read from the original, so the unrelated upload is preserved.
     with monkeypatch.context() as mp:
         root_cv = tmp_path / "r21-cache-v10"
         d_cv, kb_cv, c_cv = _make_owner(root_cv, mp)
-        raw_cv = b'<style>.archived{display:none}</style><main>Garden worksheet.</main><p class="archived">Cobalt</p>'
+        raw_cv = b"<main>Garden worksheet.</main><p>Sorrel</p>"
         did_cv = int(kb_cv.ingest_bytes(raw_cv, "notes.html", "text/html")["document_id"])
         with d_cv.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
             with conn:
@@ -6597,47 +6608,48 @@ def test_r22_single_parse_css_cascade_three_gen_anchors_unicode_names_and_handof
     from therapy.knowledge.insight import DeliveredInsight, reflection_surfaced_in_reply
     from therapy.server import app as server_app
 
+    # Every text node matches whatever its styles; block elements stay separate units.
     examples = (
         ('<style media="print">.n{display:none}</style><p class=n>Cobalt', True),
-        ('<style>body .n{display:none}</style><p class=n>Cobalt', False),
-        ('<style>html .n{display:none}</style><p class=n>Cobalt', False),
-        ('<style>:root .n{display:none}</style><p class=n>Cobalt', False),
+        ('<style>body .n{display:none}</style><p class=n>Cobalt', True),
+        ('<style>html .n{display:none}</style><p class=n>Cobalt', True),
+        ('<style>:root .n{display:none}</style><p class=n>Cobalt', True),
         ('<p style="display:none;display:var(--missing)">Cobalt', True),
         ('<div style="--tone:block;--mode:var(--tone)"><p style="--tone:none;display:var(--mode)">Cobalt', True),
-        ('<p style="display:none !IMPORTANT;display:block">Cobalt', False),
-        ('<details><summary>Contents</summary><p>Cobalt</p></details>', False),
-        ('<details><div><summary>Cobalt</summary></div><summary>Contents</summary></details>', False),
-        ('<details><summary>Contents</summary><summary>Cobalt</summary></details>', False),
+        ('<p style="display:none !IMPORTANT;display:block">Cobalt', True),
+        ('<details><summary>Contents</summary><p>Cobalt</p></details>', True),
+        ('<details><div><summary>Cobalt</summary></div><summary>Contents</summary></details>', True),
+        ('<details><summary>Contents</summary><summary>Cobalt</summary></details>', True),
         ('<details open><summary>Contents</summary><p>Cobalt</p></details>', True),
         ('<p hidden><span>Draft<div>Cobalt</div>', True),
         ('<table><tr hidden><td>Draft<tr><td>Cobalt</table>', True),
-        ('<p>Co<span style="display:block flow">balt</span></p>', False),
-        ('<style>.a > .b p{display:none}</style><div class=a><div class=b><div class=b><p>Cobalt', False),
-        ('<style>[data-tags~=old]{display:none}</style><p data-tags="new old">Cobalt', False),
-        ('<style>@media print, screen {.n{display:none}}</style><p class=n>Cobalt', False),
-        ('<style media="not print">.n{display:none}</style><p class=n>Cobalt', False),
+        ('<p>Co<span style="display:block flow">balt</span></p>', True),
+        ('<style>.a > .b p{display:none}</style><div class=a><div class=b><div class=b><p>Cobalt', True),
+        ('<style>[data-tags~=old]{display:none}</style><p data-tags="new old">Cobalt', True),
+        ('<style>@media print, screen {.n{display:none}}</style><p class=n>Cobalt', True),
+        ('<style media="not print">.n{display:none}</style><p class=n>Cobalt', True),
         ('<style media="not screen">.n{display:none}</style><p class=n>Cobalt', True),
-        ('<style>@layer notes {.n{display:none}}</style><p class=n>Cobalt', False),
-        (r'<p style="display:n\6f ne">Cobalt', False),
+        ('<style>@layer notes {.n{display:none}}</style><p class=n>Cobalt', True),
+        (r'<p style="display:n\6f ne">Cobalt', True),
         ('<h2 hidden>Draft<h1>Cobalt', True),
         ('<p>Co</br>balt</p>', False),
-        ('<div popover>Cobalt</div>', False),
+        ('<div popover>Cobalt</div>', True),
         ('<style>table > tr{display:none}</style><table><tr><td>Cobalt</table>', True),
         ('<table hidden><tr>Cobalt<td>Draft</table>', True),
-        ('<p hidden style="display:revert">Cobalt', False),
-        ('Co<div style="display:contents">balt</div>', True),
-        ('Co<div style="display:inline-block">balt</div>', True),
+        ('<p hidden style="display:revert">Cobalt', True),
+        ('Co<div style="display:contents">balt</div>', False),
+        ('Co<div style="display:inline-block">balt</div>', False),
         ('<table><caption hidden>Draft<tr><td>Cobalt</table>', True),
         ('<table><colgroup hidden><col><tr><td>Cobalt</table>', True),
-        ('<p style="--a:var(--b);--b:var(--a);display:var(--a, none)">Cobalt', False),
-        ('<style>.a + :is(.b,.c){display:none}</style><p class=a>Draft<p class=b>Cobalt', False),
+        ('<p style="--a:var(--b);--b:var(--a);display:var(--a, none)">Cobalt', True),
+        ('<style>.a + :is(.b,.c){display:none}</style><p class=a>Draft<p class=b>Cobalt', True),
         ('<style>.a ~ :where(p.b){display:none}.b{display:block}</style><p class=a>Draft<p><p class=b>Cobalt', True),
         ('<div style="visibility:hidden">Draft<p style="visibility:visible">Cobalt</p></div>', True),
         ('<style>.notes > p{display:none}</style><main class=notes><section><p>Cobalt</p></section></main>', True),
-        ('<style>.notes > p{display:none}</style><main class=notes><p>Cobalt</p></main>', False),
-        ('<style>#NOTE{display:none}</style><p id=note>Cobalt', False),
+        ('<style>.notes > p{display:none}</style><main class=notes><p>Cobalt</p></main>', True),
+        ('<style>#NOTE{display:none}</style><p id=note>Cobalt', True),
         ('<!doctype html><style>#NOTE{display:none}</style><p id=note>Cobalt', True),
-        ('\ufeff<style>body .n{display:none}</style><p class=n>Cobalt', False),
+        ('\ufeff<style>body .n{display:none}</style><p class=n>Cobalt', True),
     )
     for i, (fragment, matches) in enumerate(examples):
         root = tmp_path / f"html-{i}"
@@ -6738,7 +6750,7 @@ def test_r22_single_parse_css_cascade_three_gen_anchors_unicode_names_and_handof
         assert response.status_code == 200, response.text
         return str(cast(dict[str, object], response.json()["document"])["edit_token"])
 
-    version_suffix = f"-v{research_ingest.ORIGINAL_TEXT_EXTRACTOR_VERSION}"
+    version_suffix = f"-v{research_ingest.HTML_BLOCK_PRODUCER_VERSION}"
     first = "section-document-block-1"
     second = "section-document-block-2"
     duplicate = "Daily routine."
@@ -6767,7 +6779,7 @@ def test_r22_single_parse_css_cascade_three_gen_anchors_unicode_names_and_handof
         [(duplicate, False), (duplicate, False)], 5,
     )
     with monkeypatch.context() as mp:
-        mp.setattr(research_ingest, "ORIGINAL_TEXT_EXTRACTOR_VERSION", 10)
+        mp.setattr(research_ingest, "HTML_BLOCK_PRODUCER_VERSION", 10)
         assert client.get(f"/api/research/{retired}").status_code == 200
     with data.store._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
         conn.execute(
@@ -6782,10 +6794,10 @@ def test_r22_single_parse_css_cascade_three_gen_anchors_unicode_names_and_handof
     assert refreshed[1][1] == "New paragraph."
     assert refreshed[1][0].endswith(version_suffix)
 
-    plans = '<style>.old{display:none}</style><p>Morning <span class=old>old </span>plan.</p>'
+    plans = "<p>Morning <span hidden>old </span>plan.</p>"
     evening = "<p>Evening routine.</p>"
     for label, source, rows, expected in (
-        ("changed-neighbors", plans + evening + '<p>Weekly <span class=old>old </span>plan.</p>',
+        ("changed-neighbors", plans + evening + "<p>Weekly <span hidden>old </span>plan.</p>",
          [("Morning old plan.", False), ("Call Sam at five.", True), ("Weekly old plan.", False)],
          ["Morning plan.", "Call Sam at five.", "Weekly plan."]),
         ("align-right", plans + evening,
@@ -6961,7 +6973,8 @@ def test_r24_layered_responsive_erasure_document_tokens_alignment_and_accented_n
     from therapy.knowledge.insight import DeliveredInsight, reflection_surfaced_in_reply
     from therapy.server import app as server_app
 
-    version = research_ingest.ORIGINAL_TEXT_EXTRACTOR_VERSION
+    version = research_ingest.HTML_BLOCK_PRODUCER_VERSION
+    erasure = research_ingest.ERASURE_TEXT_VERSION
 
     def owner(root: Path, mp: pytest.MonkeyPatch) -> tuple[DataSovereignty, ResearchKB, HttpTestClient]:
         root.mkdir(parents=True, exist_ok=True)
@@ -6996,42 +7009,43 @@ def test_r24_layered_responsive_erasure_document_tokens_alignment_and_accented_n
         exported = any(base64.b64decode(str(item["content_base64"])) == raw for item in files)
         return int(cast(int, preview["research_documents"])), removed, on_disk, exported
 
-    # 1-2. Erasure decides from what a reader sees at each supported width, never across widths.
+    # 1-2. Erasure reads every text node whatever its styles, one unit at a time: a line break
+    #      or a block boundary still separates words, and units never join into a phrase.
     cases: tuple[tuple[str, str | bytes, str, bool], ...] = (
         ("normal-layer", '<style>.note{display:block}@layer base{#note{display:none}}</style><p id=note class=note>Cobalt</p>', "Cobalt", True),
         ("important-layer", '<style>.note{display:none!important}@layer base{p{display:block!important}}</style><p class=note>Cobalt</p>', "Cobalt", True),
-        ("hidden-layer", '<style>.note{display:none}@layer theme{#note{display:block}}</style><p id=note class=note>Cobalt</p>', "Cobalt", False),
+        ("hidden-layer", '<style>.note{display:none}@layer theme{#note{display:block}}</style><p id=note class=note>Cobalt</p>', "Cobalt", True),
         ("nonmatching-media", '<style media="screen and (min-width: 8000px)">p{display:none}</style><p>Cobalt</p>', "Cobalt", True),
-        ("first-child", '<style>section p:first-child{display:none}</style><section><p>Cobalt</p><p>Sorrel</p></section>', "Cobalt", False),
+        ("first-child", '<style>section p:first-child{display:none}</style><section><p>Cobalt</p><p>Sorrel</p></section>', "Cobalt", True),
         ("table-element", '<table hidden><div>Cobalt</div><tr><td>Draft</table>', "Cobalt", True),
         ("heading-br", '<h2>Co<br>balt</h2>', "Cobalt", False),
-        ("nested-heading", '<h2 hidden><span>Draft<h3>Cobalt</h3></span></h2>', "Cobalt", False),
+        ("nested-heading", '<h2 hidden><span>Draft<h3>Cobalt</h3></span></h2>', "Cobalt", True),
         ("mobile-only", '<style>@media (min-width: 601px){.m{display:none}}</style><p class=m>Cobalt</p>', "Cobalt", True),
         ("desktop-only", '<style>@media (max-width: 600px){.d{display:none}}</style><p class=d>Cobalt</p>', "Cobalt", True),
         ("cross-profile", '<style>@media (max-width: 600px){.d{display:none}}</style><p class=d>Cobalt</p>', "Cobalt garden", False),
         ("chained-range-visible", '<style>@media (320px <= width <= 1024px){p.c{display:none}}</style><p class=c>Cobalt</p>', "Cobalt", True),
-        ("chained-range-hidden", '<style>@media (0px <= width <= 2000px){p.c{display:none}}</style><p class=c>Cobalt</p>', "Cobalt", False),
+        ("chained-range-hidden", '<style>@media (0px <= width <= 2000px){p.c{display:none}}</style><p class=c>Cobalt</p>', "Cobalt", True),
         ("not-unknown-feature", '<style>@media not (unknown-feature){p.c{display:none}}</style><p class=c>Cobalt</p>', "Cobalt", True),
-        ("malformed-sibling", '<style>@media screen and, screen{p.c{display:none}}</style><p class=c>Cobalt</p>', "Cobalt", False),
+        ("malformed-sibling", '<style>@media screen and, screen{p.c{display:none}}</style><p class=c>Cobalt</p>', "Cobalt", True),
         ("all-initial", '<style>p.c{display:none}p.c.k{all:initial}</style><p class="c k">Cobalt</p>', "Cobalt", True),
-        ("revert-layer", '<style>@layer base{p.c{display:none}}p.c{display:block}p.c{display:revert-layer}</style><p class=c>Cobalt</p>', "Cobalt", False),
-        ("revert-layer-custom", '<style>@layer base{p.c{--m:none}}p.c{--m:block}p.c{--m:revert-layer}p.c{display:var(--m)}</style><p class=c>Cobalt</p>', "Cobalt", False),
+        ("revert-layer", '<style>@layer base{p.c{display:none}}p.c{display:block}p.c{display:revert-layer}</style><p class=c>Cobalt</p>', "Cobalt", True),
+        ("revert-layer-custom", '<style>@layer base{p.c{--m:none}}p.c{--m:block}p.c{--m:revert-layer}p.c{display:var(--m)}</style><p class=c>Cobalt</p>', "Cobalt", True),
         ("late-sublayer", '<style>@layer a{p.c{display:none}}@layer b{p.c{display:block}}@layer a.c{p.c{display:none}}</style><p class=c>Cobalt</p>', "Cobalt", True),
-        ("quoted-semicolon", '<style>[data-x="a;b"]{display:none}</style><p data-x="a;b">Cobalt</p>', "Cobalt", False),
+        ("quoted-semicolon", '<style>[data-x="a;b"]{display:none}</style><p data-x="a;b">Cobalt</p>', "Cobalt", True),
         ("invalid-selector-list", '<style>p.c, p:bogus{display:none}</style><p class=c>Cobalt</p>', "Cobalt", True),
-        ("dynamic-pseudo", '<style>p.c:not(:hover){display:none}</style><p class=c>Cobalt</p>', "Cobalt", False),
-        ("foster-hidden-cell", '<table hidden><div>Sorrel<tr><td>Cobalt</table>', "Cobalt", False),
+        ("dynamic-pseudo", '<style>p.c:not(:hover){display:none}</style><p class=c>Cobalt</p>', "Cobalt", True),
+        ("foster-hidden-cell", '<table hidden><div>Sorrel<tr><td>Cobalt</table>', "Cobalt", True),
         ("foster-visible-div", '<table hidden><div>Sorrel<tr><td>Cobalt</table>', "Sorrel", True),
-        ("heading-hidden-br", '<h2>Co<br style="display:none">balt</h2>', "Cobalt", True),
+        ("heading-hidden-br", '<h2>Co<br style="display:none">balt</h2>', "Cobalt", False),
         ("inline-heading-br", '<h2 style="display:inline">Co<br>balt</h2>', "Cobalt", False),
-        ("inline-heading-hidden-br", '<h2 style="display:inline">Co<br style="display:none">balt</h2>', "Cobalt", True),
+        ("inline-heading-hidden-br", '<h2 style="display:inline">Co<br style="display:none">balt</h2>', "Cobalt", False),
         ("mismatched-heading-end", '<h2>Co</h3>balt', "Cobalt", False),
         ("empty-whitespace", '<style>div:empty + p.c{display:none}</style><div> </div><p class=c>Cobalt</p>', "Cobalt", True),
         ("empty-hidden-child", '<style>div:empty + p.c{display:none}</style><div><span hidden></span></div><p class=c>Cobalt</p>', "Cobalt", True),
-        ("empty", '<style>div:empty + p.c{display:none}</style><div></div><p class=c>Cobalt</p>', "Cobalt", False),
-        ("nth-child-of", '<style>p:nth-child(2 of .x){display:none}</style><div><p class=x>Sorrel</p><p>Draft</p><p class=x>Cobalt</p></div>', "Cobalt", False),
-        ("inherited-variable", '<div style="--mode:none"><p style="display:var(--mode)">Cobalt</p></div>', "Cobalt", False),
-        ("variable-cycle", '<p style="--a:var(--a, block);display:var(--a, none)">Cobalt</p>', "Cobalt", False),
+        ("empty", '<style>div:empty + p.c{display:none}</style><div></div><p class=c>Cobalt</p>', "Cobalt", True),
+        ("nth-child-of", '<style>p:nth-child(2 of .x){display:none}</style><div><p class=x>Sorrel</p><p>Draft</p><p class=x>Cobalt</p></div>', "Cobalt", True),
+        ("inherited-variable", '<div style="--mode:none"><p style="display:var(--mode)">Cobalt</p></div>', "Cobalt", True),
+        ("variable-cycle", '<p style="--a:var(--a, block);display:var(--a, none)">Cobalt</p>', "Cobalt", True),
         ("bom-standards", b"\xef\xbb\xbf<!doctype html><style>#NOTE{display:none}</style><p id=note>Cobalt</p><main>Garden worksheet.</main>", "Cobalt", True),
     )
     for label, fragment, pattern, matches in cases:
@@ -7090,9 +7104,8 @@ def test_r24_layered_responsive_erasure_document_tokens_alignment_and_accented_n
     shapes: tuple[tuple[str, bytes, list[tuple[str, bool]], list[str]], ...] = (
         (
             "three",
-            b"<style>body .was{display:none}</style><style media=print>.now{display:none}</style>"
-            b"<p><span class=was>Sunrise</span><span class=now>Breakfast</span></p><p>Evening routine.</p>"
-            b"<p><span class=was>Reports</span><span class=now>Garden</span></p>",
+            b"<p><span hidden>Sunrise</span>Breakfast</p><p>Evening routine.</p>"
+            b"<p><span hidden>Reports</span>Garden</p>",
             [("Sunrise", False), (call, True), ("Reports", False)],
             ["Breakfast", call, "Garden"],
         ),
@@ -7160,7 +7173,7 @@ def test_r24_layered_responsive_erasure_document_tokens_alignment_and_accented_n
         chain = seed(data, kb, b"<p>Morning plan.</p><p>Evening routine.</p><p>Weekly plan.</p>",
                      [("Morning old plan.", False), (call, True), ("Weekly old plan.", False)], 10)
         with monkeypatch.context() as chain_mp:
-            chain_mp.setattr(research_ingest, "ORIGINAL_TEXT_EXTRACTOR_VERSION", version - 1)
+            chain_mp.setattr(research_ingest, "HTML_BLOCK_PRODUCER_VERSION", version - 1)
             assert texts(client, chain) == ["Morning plan.", call, "Weekly plan."]
         assert texts(client, chain) == ["Morning plan.", call, "Weekly plan."]
 
@@ -7168,19 +7181,19 @@ def test_r24_layered_responsive_erasure_document_tokens_alignment_and_accented_n
         with data.store._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
             artifact = str(conn.execute("SELECT artifact_path FROM research_documents WHERE id = ?", (hidden,)).fetchone()[0])
             conn.execute("UPDATE research_documents SET blocks_extractor_version = ? WHERE id = ?", (version - 1, hidden))
-            conn.execute("UPDATE research_original_text SET extractor_version = ? WHERE doc_id = ?", (version - 1, hidden))
-        empty_html = b"<style>p:first-child{display:none}</style><p>Hidden later.</p>"
+            conn.execute("UPDATE research_original_text SET extractor_version = ? WHERE doc_id = ?", (erasure - 1, hidden))
+        empty_html = b'<script>var note = "Hidden later.";</script><!-- Hidden later. -->'
         (tmp_path / "duplicates" / artifact).write_bytes(empty_html)
         assert texts(client, hidden) == []
         snapshot = data.export_snapshot()
         assert cast(dict[str, str], snapshot["research_original_texts"])[str(hidden)] == ""
-        assert cast(dict[str, int], snapshot["research_original_text_versions"])[str(hidden)] == version
+        assert cast(dict[str, int], snapshot["research_original_text_versions"])[str(hidden)] == erasure
         # Offline/fileless export must still preserve the cached authoritative empty string.
         with data.store._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
             conn.execute("UPDATE research_documents SET artifact_path = NULL WHERE id = ?", (hidden,))
         fileless_snapshot = data.export_snapshot()
         assert cast(dict[str, str], fileless_snapshot["research_original_texts"])[str(hidden)] == ""
-        assert cast(dict[str, int], fileless_snapshot["research_original_text_versions"])[str(hidden)] == version
+        assert cast(dict[str, int], fileless_snapshot["research_original_text_versions"])[str(hidden)] == erasure
         with data.store._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
             conn.execute("UPDATE research_documents SET artifact_path = ? WHERE id = ?", (artifact, hidden))
         dst, _dst_kb, dst_client = owner(tmp_path / "empty-cache-dst", mp)
@@ -7188,7 +7201,7 @@ def test_r24_layered_responsive_erasure_document_tokens_alignment_and_accented_n
         with dst.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
             assert tuple(conn.execute(
                 "SELECT text, extractor_version FROM research_original_text WHERE doc_id = ?", (hidden,)
-            ).fetchone()) == ("", version)
+            ).fetchone()) == ("", erasure)
         assert erase(dst_client, tmp_path / "empty-cache-dst", empty_html, "Hidden later") == (0, 0, True, True)
 
     # Retired anchors stay retired through export, restore and another producer bump.
@@ -7214,7 +7227,7 @@ def test_r24_layered_responsive_erasure_document_tokens_alignment_and_accented_n
 
         assert "section-document-block-1" in ledger_anchors()
         with monkeypatch.context() as bump:
-            bump.setattr(research_ingest, "ORIGINAL_TEXT_EXTRACTOR_VERSION", version + 1)
+            bump.setattr(research_ingest, "HTML_BLOCK_PRODUCER_VERSION", version + 1)
             token = str(document(client, ledger)["edit_token"])
             assert client.patch(
                 f"/api/research/{ledger}/blocks/section-document-block-1",
@@ -7376,3 +7389,612 @@ def test_r24_layered_responsive_erasure_document_tokens_alignment_and_accented_n
             assert conversation(base / "receipt-aligned", claim, topic, aligned, language, yes, receipt=True) == (
                 "confirmed", "confirmed"
             )
+
+
+def test_r25_source_text_erasure_version_split_and_preview_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.knowledge import research_ingest
+    from therapy.server import app as server_app
+
+    producer = research_ingest.HTML_BLOCK_PRODUCER_VERSION
+    erasure = research_ingest.ERASURE_TEXT_VERSION
+    prefix = "<!doctype html><main>Garden worksheet.</main>"
+
+    def owner(root: Path, mp: pytest.MonkeyPatch) -> tuple[DataSovereignty, ResearchKB, HttpTestClient]:
+        root.mkdir(parents=True, exist_ok=True)
+        mp.setenv("THERAPY_DATA_DIR", str(root))
+        _reset_app_singletons()
+        data = DataSovereignty(root)
+        kb = ResearchKB(root, embedder=SemanticEmbedder())
+        mp.setattr(server_app, "_model", lambda: data.model)
+        mp.setattr(server_app, "_research", lambda: kb)
+        return data, kb, cast(HttpTestClient, TestClient(server_app.app))
+
+    def on_disk(root: Path, raw: bytes) -> bool:
+        return any(path.is_file() and path.read_bytes() == raw for path in (root / "research" / "sources").rglob("*"))
+
+    def exported(client: HttpTestClient, raw: bytes) -> bool:
+        files = cast(list[dict[str, object]], client.get("/api/data/export").json()["files"])
+        return any(base64.b64decode(str(item["content_base64"])) == raw for item in files)
+
+    def erase(client: HttpTestClient, root: Path, raw: bytes, pattern: str) -> tuple[int, int, bool, bool]:
+        rule = {"kind": "never_store", "value": pattern}
+        preview = cast(
+            dict[str, object], client.post("/api/graph/boundaries/preview", json=rule).json()["preview"]
+        )
+        response = client.post(
+            "/api/graph/boundaries",
+            json={
+                **rule,
+                "expected_total": preview["total"],
+                "expected_research_documents": preview["research_documents"],
+                "expected_approval_token": preview["approval_token"],
+            },
+        )
+        assert response.status_code == 200, response.text
+        removed = int(cast(dict[str, int], response.json()["removed"])["research_documents_removed"])
+        return int(cast(int, preview["research_documents"])), removed, on_disk(root, raw), exported(client, raw)
+
+    # 1. Every R24 worksheet holds the word as source text, so every one is erased.
+    worksheets = (
+        '<style>@supports (color: not-a-color){.note{display:none}}</style><p class=note>Cobalt</p>',
+        '<style>@supports (inline-size: 5rem){.note{display:none}}</style><p class=note>Cobalt</p>',
+        '<style>select:has(option:checked) + p{display:none}</style><select><option>Garden</option></select><p>Cobalt</p>',
+        '<style>fieldset:has(input:disabled)+p{display:none}</style><fieldset disabled><input></fieldset><p>Cobalt</p>',
+        '<style>p{display:none}</style><p style="display:revert-layer">Cobalt</p>',
+        '<style>.note,div:has(:has(p)){display:none}</style><p class=note>Cobalt</p>',
+        '<style>p:has(+ div + section){display:none}</style><p>Cobalt</p><div></div><section>Daily</section>',
+        '<table hidden><caption>Cobalt</caption><tr><td>Garden</table>',
+        '<style>p.note{display:none}@media(prefers-reduced-motion:reduce){p.note{display:block}}</style><p class=note>Cobalt</p>',
+        '<style>@media (min-width:50vw){p.note{display:none}}</style><p class=note>Cobalt</p>',
+        '<style>div:dir(rtl) p{display:none}</style><div dir=auto>שלום<p>Cobalt</p></div>',
+    )
+    matching: tuple[tuple[str, str | bytes, str], ...] = (
+        *((f"worksheet-{i}", fragment, "Cobalt") for i, fragment in enumerate(worksheets)),
+        ("inline-markup", "<p>Co<em>balt</em> notes</p>", "Cobalt"),
+        ("image-alt", '<img alt="Cobalt">', "Cobalt"),
+        ("input-value", '<input value="Cobalt">', "Cobalt"),
+        ("aria-label", '<button aria-label="Cobalt">Go</button>', "Cobalt"),
+        ("meta-description", '<meta name="description" content="Cobalt">', "Cobalt"),
+        ("css-content", '<style>p::after{content:"Cobalt"}</style>', "Cobalt"),
+        ("css-content-escape", "<p style='content:\"Co\\62 alt\"'>Garden</p>", "Cobalt"),
+        ("json-ld", '<script type="application/ld+json">{"@type":"Note","note":"Cobalt"}</script>', "Cobalt"),
+        ("closed-details", "<details><summary>Notes</summary><p>Cobalt</p></details>", "Cobalt"),
+        ("template", "<template><p>Cobalt</p></template>", "Cobalt"),
+        ("noscript", "<noscript><p>Cobalt</p></noscript>", "Cobalt"),
+        ("hidden-inline", "<p>Co<span hidden>x</span>balt</p>", "Cobalt"),
+        ("title-rcdata", "<title>Co&#98;alt</title>", "Cobalt"),
+        ("textarea-rcdata", "<textarea>Co&#98;alt</textarea>", "Cobalt"),
+        ("utf8-bom", b"\xef\xbb\xbf" + (prefix + "<p>Cobalt</p>").encode(), "Cobalt"),
+    )
+    surviving: tuple[tuple[str, str, str], ...] = (
+        ("script-code", '<script>var x = "Cobalt";</script>', "Cobalt"),
+        ("style-selector", "<style>.cobalt{display:none}</style>", "cobalt"),
+        ("comment", "<!-- Cobalt -->", "Cobalt"),
+        (
+            "names-and-links",
+            '<a id="cobalt" class="cobalt" href="https://cobalt.example" data-note="cobalt">'
+            "<cobalt-card>Garden</cobalt-card></a>",
+            "cobalt",
+        ),
+        ("json-ld-link", '<script type="application/ld+json">{"url":"https://cobalt.example"}</script>', "cobalt"),
+        ("separate-paragraphs", "<p>Car</p><p>pet</p>", "Carpet"),
+        ("attribute-then-paragraph", '<img alt="Cobalt"><p>garden</p>', "Cobalt garden"),
+        ("line-break", "<h2>Co<br>balt</h2>", "Cobalt"),
+        ("rcdata-decoded-once", "<textarea>Co&amp;#98;alt</textarea>", "Cobalt"),
+    )
+    cases = (
+        *((label, fragment, pattern, True) for label, fragment, pattern in matching),
+        *((label, fragment, pattern, False) for label, fragment, pattern in surviving),
+    )
+    for label, fragment, pattern, matches in cases:
+        with monkeypatch.context() as mp:
+            root = tmp_path / f"erase-{label}"
+            _data, kb, client = owner(root, mp)
+            raw = fragment if isinstance(fragment, bytes) else (prefix + fragment).encode()
+            kb.ingest_bytes(raw, "notes.html", "text/html")
+            want = (1, 1, False, False) if matches else (0, 0, True, True)
+            assert erase(client, root, raw, pattern) == want, label
+
+    # 2. Paragraphs come from structure alone, and each paragraph and heading is itself an erasure unit.
+    for fragment in (
+        "<h2>Plan</h2><p>Co<span hidden>x</span>balt</p><p>Car</p><p>pet</p>",
+        "<h2>Co<br>balt</h2><p>Body.</p><nav>Menu</nav><template><p>Draft</p></template>",
+        "<details><summary>Notes</summary>Cobalt</details><textarea>Typed</textarea><img alt=Chart>",
+    ):
+        views = research_ingest.extract_html_views((prefix + fragment).encode())
+        units = set(views.searchable_text.split(research_ingest.SEARCHABLE_PROFILE_SEPARATOR))
+        assert views.blocks, fragment
+        for block in views.blocks:
+            assert block.text in units, (fragment, block.text)
+            assert block.heading is None or block.heading in units, (fragment, block.heading)
+            assert all(word not in block.text for word in ("Draft", "Menu")), (fragment, block.text)
+
+    # 3. Raising the erasure text version re-reads the original without touching paragraphs or edits.
+    with monkeypatch.context() as mp:
+        root = tmp_path / "split"
+        data, kb, client = owner(root, mp)
+        raw = b"<p>Daily routine.</p><p>Evening routine.</p>"
+        doc_id = int(kb.ingest_bytes(raw, "notes.html", "text/html")["document_id"])
+        kb.ingest_bytes(b"Evening routine in plain text.", "notes.txt", "text/plain")
+        detail = cast(dict[str, object], client.get(f"/api/research/{doc_id}").json()["document"])
+        anchor = str(cast(list[dict[str, object]], detail["blocks"])[1]["anchor"])
+        saved = client.patch(
+            f"/api/research/{doc_id}/blocks/{anchor}",
+            json={"text": "Call Sam at five.", "expected_text": "Evening routine.",
+                  "expected_document_token": detail["edit_token"]},
+        )
+        assert saved.status_code == 200, saved.text
+
+        def stored() -> tuple[list[tuple[object, ...]], object, tuple[object, ...]]:
+            with data.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+                rows = [
+                    tuple(row) for row in conn.execute(
+                        "SELECT id, anchor, text, extraction_method, edited_at, generated_text"
+                        " FROM research_blocks WHERE doc_id = ? ORDER BY id",
+                        (doc_id,),
+                    )
+                ]
+                made_by = conn.execute(
+                    "SELECT blocks_extractor_version FROM research_documents WHERE id = ?", (doc_id,)
+                ).fetchone()[0]
+                cache = tuple(conn.execute(
+                    "SELECT text, extractor_version FROM research_original_text WHERE doc_id = ?", (doc_id,)
+                ).fetchone())
+            return rows, made_by, cache
+
+        rows, made_by, cache = stored()
+        assert (made_by, cache[1]) == (producer, erasure)
+        mp.setattr(research_ingest, "ERASURE_TEXT_VERSION", erasure + 1)
+        assert client.get(f"/api/research/{doc_id}").status_code == 200
+        assert stored() == (rows, producer, (cache[0], erasure + 1))
+
+        # 4. The preview counts HTML originals, and its approval binds the erasure text version.
+        rule = {"kind": "never_store", "value": "Evening"}
+        preview = cast(
+            dict[str, object], client.post("/api/graph/boundaries/preview", json=rule).json()["preview"]
+        )
+        assert (preview["research_documents"], preview["html_documents"]) == (2, 1)
+        mp.setattr(research_ingest, "ERASURE_TEXT_VERSION", erasure + 2)
+        current = cast(
+            dict[str, object], client.post("/api/graph/boundaries/preview", json=rule).json()["preview"]
+        )
+        assert current["approval_token"] != preview["approval_token"]
+        stale = client.post(
+            "/api/graph/boundaries",
+            json={
+                **rule,
+                "expected_total": preview["total"],
+                "expected_research_documents": preview["research_documents"],
+                "expected_approval_token": preview["approval_token"],
+            },
+        )
+        assert stale.status_code == 409, stale.text
+        assert on_disk(root, raw)
+        assert exported(client, raw)
+
+        # Raising the paragraph producer rebuilds paragraphs and keeps the correction in place.
+        mp.setattr(research_ingest, "HTML_BLOCK_PRODUCER_VERSION", producer + 1)
+        rebuilt = cast(dict[str, object], client.get(f"/api/research/{doc_id}").json()["document"])
+        assert [str(row["text"]) for row in cast(list[dict[str, object]], rebuilt["blocks"])] == [
+            "Daily routine.", "Call Sam at five."
+        ]
+        assert stored()[1] == producer + 1
+
+
+def test_r25_document_tokens_provenance_ambiguity_and_linear_placement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+    import json
+    import sys
+    from types import FrameType
+    from typing import TYPE_CHECKING
+
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.knowledge import research as research_module
+    from therapy.knowledge import research_ingest
+    from therapy.server import app as server_app
+
+    if TYPE_CHECKING:
+        from _typeshed import TraceFunction
+
+    producer = research_ingest.HTML_BLOCK_PRODUCER_VERSION
+    call = "Call Sam at five."
+
+    def owner(root: Path, mp: pytest.MonkeyPatch) -> tuple[DataSovereignty, ResearchKB, HttpTestClient]:
+        root.mkdir(parents=True, exist_ok=True)
+        mp.setenv("THERAPY_DATA_DIR", str(root))
+        _reset_app_singletons()
+        data = DataSovereignty(root)
+        kb = ResearchKB(root, embedder=SemanticEmbedder())
+        mp.setattr(server_app, "_model", lambda: data.model)
+        mp.setattr(server_app, "_research", lambda: kb)
+        return data, kb, cast(HttpTestClient, TestClient(server_app.app))
+
+    def document(client: HttpTestClient, doc_id: int) -> dict[str, object]:
+        response = client.get(f"/api/research/{doc_id}")
+        assert response.status_code == 200, response.text
+        return cast(dict[str, object], response.json()["document"])
+
+    def rows_of(client: HttpTestClient, doc_id: int) -> list[tuple[str, str]]:
+        blocks = cast(list[dict[str, object]], document(client, doc_id)["blocks"])
+        return [(str(row["anchor"]), str(row["text"])) for row in blocks]
+
+    def kept(client: HttpTestClient, root: Path, raw: bytes) -> tuple[bool, bool]:
+        files = cast(list[dict[str, object]], client.get("/api/data/export").json()["files"])
+        return (
+            any(path.is_file() and path.read_bytes() == raw for path in (root / "research" / "sources").rglob("*")),
+            any(base64.b64decode(str(item["content_base64"])) == raw for item in files),
+        )
+
+    def restore(client: HttpTestClient, snapshot: Mapping[str, object]) -> None:
+        response = client.post(
+            "/api/data/restore",
+            files={"file": ("library.json", json.dumps(snapshot).encode(), "application/json")},
+        )
+        assert response.status_code == 200, response.text
+
+    # 1. A same-byte re-upload under a frozen clock still gets a new token; Delete needs the current one.
+    with monkeypatch.context() as mp:
+        root = tmp_path / "tokens"
+        _data, kb, client = owner(root, mp)
+        mp.setattr(research_module, "_utc_now", lambda: "2026-12-14T00:00:00.000000+00:00")
+        raw = b"Daily routine."
+        doc_id = int(kb.ingest_bytes(raw, "notes.txt", "text/plain")["document_id"])
+        first = document(client, doc_id)
+        kb.ingest_bytes(raw, "notes.txt", "text/plain", force=True)
+        second = document(client, doc_id)
+        assert second["ingested_at"] == first["ingested_at"]
+        assert second["edit_token"] != first["edit_token"]
+        anchor = str(cast(list[dict[str, object]], second["blocks"])[0]["anchor"])
+        assert client.patch(
+            f"/api/research/{doc_id}/blocks/{anchor}",
+            json={"text": "Stale correction.", "expected_text": "Daily routine.",
+                  "expected_document_token": first["edit_token"]},
+        ).status_code == 409
+        assert client.delete(
+            f"/api/research/{doc_id}", params={"expected_document_token": first["edit_token"]}
+        ).status_code == 409
+        assert client.delete(f"/api/research/{doc_id}").status_code == 409
+        assert kept(client, root, raw) == (True, True)
+        assert client.delete(f"/api/research/{doc_id + 1}").status_code == 404
+        assert client.delete(
+            f"/api/research/{doc_id + 1}", params={"expected_document_token": second["edit_token"]}
+        ).status_code == 404
+        done = client.delete(f"/api/research/{doc_id}", params={"expected_document_token": second["edit_token"]})
+        assert done.status_code == 200
+        assert done.json() == {"deleted": doc_id}
+        assert client.get(f"/api/research/{doc_id}").status_code == 404
+        assert kept(client, root, raw) == (False, False)
+
+    # 2. Two real edits before export keep the first generated text through upgrade and restore,
+    #    so a successor that reveals a paragraph before or after the correction places both in order.
+    def show_hidden(_node: object) -> bool:
+        return False
+
+    for position in ("before", "after"):
+        breakfast, evening = "<p hidden>Breakfast.</p>", "<p>Evening routine.</p>"
+        raw = ("<p>Daily routine.</p>" + (breakfast + evening if position == "before" else evening + breakfast)).encode()
+        for mode in ("upgrade", "restore"):
+            with monkeypatch.context() as mp:
+                root = tmp_path / f"provenance-{position}-{mode}"
+                _data, kb, client = owner(root, mp)
+                doc_id = int(kb.ingest_bytes(raw, "notes.html", "text/html")["document_id"])
+                detail = document(client, doc_id)
+                assert [text for _, text in rows_of(client, doc_id)] == ["Daily routine.", "Evening routine."]
+                path = f"/api/research/{doc_id}/blocks/{rows_of(client, doc_id)[1][0]}"
+                for before, after in (("Evening routine.", "Call Sam."), ("Call Sam.", "Call Pat.")):
+                    edited = client.patch(path, json={
+                        "text": after, "expected_text": before, "expected_document_token": detail["edit_token"],
+                    })
+                    assert edited.status_code == 200, edited.text
+                if mode == "restore":
+                    snapshot = cast(dict[str, object], client.get("/api/data/export").json())
+                    _dst, _dst_kb, client = owner(tmp_path / f"provenance-{position}-{mode}-dst", mp)
+                    restore(client, snapshot)
+                mp.setattr(research_ingest, "HTML_BLOCK_PRODUCER_VERSION", producer + 1)
+                mp.setattr(research_ingest, "_is_hidden", show_hidden)
+                want = ["Daily routine.", "Breakfast.", "Call Pat."]
+                if position == "after":
+                    want = ["Daily routine.", "Call Pat.", "Breakfast."]
+                assert [text for _, text in rows_of(client, doc_id)] == want, (position, mode)
+                exported_rows = cast(
+                    list[dict[str, object]], client.get("/api/data/export").json()["tables"]["research_blocks"]
+                )
+                assert [row["generated_text"] for row in exported_rows if row["text"] == "Call Pat."] == [
+                    "Evening routine."
+                ], (position, mode)
+
+    # 3. Release-base corrections recover the text they replaced when the frozen release-base
+    #    extractor reproduces every other stored paragraph; otherwise nothing is overwritten.
+    def seed(
+        data: DataSovereignty, kb: ResearchKB, raw: bytes, rows: Sequence[tuple[str, bool]], made_by: int | None
+    ) -> int:
+        doc_id = int(kb.ingest_bytes(raw, "notes.html", "text/html")["document_id"])
+        with data.store._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+            conn.execute("DELETE FROM research_blocks WHERE doc_id = ?", (doc_id,))
+            conn.executemany(
+                "INSERT INTO research_blocks (doc_id, anchor, text, extraction_method, edited_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                [
+                    (doc_id, f"section-document-block-{i}", body, "owner_edit" if edited else "digital",
+                     "2026-12-13T00:00:00Z" if edited else None)
+                    for i, (body, edited) in enumerate(rows, 1)
+                ],
+            )
+            conn.execute(
+                "UPDATE research_documents SET blocks_extractor_version = ?, retired_anchors_json = NULL WHERE id = ?",
+                (made_by, doc_id),
+            )
+            if made_by is None:
+                conn.execute("DELETE FROM research_original_text WHERE doc_id = ?", (doc_id,))
+            else:
+                conn.execute(
+                    "UPDATE research_original_text SET extractor_version = ? WHERE doc_id = ?", (made_by, doc_id)
+                )
+        return doc_id
+
+    def legacy_snapshot(
+        data: DataSovereignty, doc_id: int, rows: Sequence[tuple[str, bool]], made_by: int | None
+    ) -> dict[str, object]:
+        snapshot = data.export_snapshot()
+        tables = cast(dict[str, list[dict[str, object]]], snapshot["tables"])
+        tables["research_blocks"] = [
+            {
+                "id": i, "doc_id": doc_id, "anchor": f"section-document-block-{i}", "page": None, "heading": None,
+                "text": body, "extraction_method": "owner_edit" if edited else "digital", "confidence": 1.0,
+                "needs_review": 0, "bbox_json": None, "edited_at": "2026-12-13T00:00:00Z" if edited else None,
+            }
+            for i, (body, edited) in enumerate(rows, 1)
+        ]
+        for row in tables["research_documents"]:
+            for column in ("blocks_extractor_version", "retired_anchors_json", "document_incarnation"):
+                row.pop(column, None)
+        if made_by is None:
+            for key in ("research_original_texts", "research_original_text_versions", "research_original_texts_version"):
+                snapshot.pop(key, None)
+        else:
+            snapshot["research_original_text_versions"] = {str(doc_id): made_by}
+            snapshot["research_original_texts_version"] = made_by
+        return snapshot
+
+    release_raw = b"<p>Monday plan.</p><div>Breakfast.</div><p>Evening routine.</p><p>Weekend plan.</p>"
+    inserted = (
+        ("before", b"<p>Monday plan.</p><p>Breakfast.</p><p>Evening routine.</p><p>Weekend plan.</p>",
+         ["Monday plan.", "Breakfast.", "Evening routine.", call, "Weekend plan."]),
+        ("after", b"<p>Monday plan.</p><p>Evening routine.</p><p>Breakfast.</p><p>Weekend plan.</p>",
+         ["Monday plan.", "Evening routine.", "Breakfast.", call, "Weekend plan."]),
+    )
+    scenarios: tuple[tuple[str, bytes, list[tuple[str, bool]], int | None, list[str], bool], ...] = (
+        ("release-base", release_raw, [("Monday plan.", False), (call, True), ("Weekend plan.", False)], None,
+         ["Monday plan.", "Breakfast.", call, "Weekend plan."], True),
+        ("release-base-mismatch", release_raw, [("Monday old plan.", False), (call, True), ("Weekend plan.", False)],
+         None, ["Monday plan.", "Breakfast.", "Evening routine.", call, "Weekend plan."], False),
+        *(
+            (f"r23-{label}", source, [("Monday plan.", False), (call, True), ("Weekend plan.", False)], 10, want, False)
+            for label, source, want in inserted
+        ),
+    )
+    for name, raw, rows, made_by, want, recovered in scenarios:
+        for mode in ("upgrade", "restore"):
+            with monkeypatch.context() as mp:
+                root = tmp_path / f"placement-{name}-{mode}"
+                data, kb, client = owner(root, mp)
+                doc_id = seed(data, kb, raw, rows, made_by)
+                if mode == "restore":
+                    snapshot = legacy_snapshot(data, doc_id, rows, made_by)
+                    data, _dst_kb, client = owner(tmp_path / f"placement-{name}-{mode}-dst", mp)
+                    restore(client, snapshot)
+                result = rows_of(client, doc_id)
+                assert [text for _, text in result] == want, (name, mode, result)
+                assert [text for _, text in result].count(call) == 1
+                with data.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+                    generated = conn.execute(
+                        "SELECT generated_text FROM research_blocks WHERE doc_id = ? AND text = ?", (doc_id, call)
+                    ).fetchone()[0]
+                assert generated == ("Evening routine." if recovered else None), (name, mode)
+                if not recovered:
+                    assert all(
+                        anchor != "section-document-block-2" for anchor, text in result if text == call
+                    ), (name, mode)
+                    token = str(document(client, doc_id)["edit_token"])
+                    assert client.patch(
+                        f"/api/research/{doc_id}/blocks/section-document-block-2",
+                        json={"text": "Wrong paragraph.", "expected_text": call, "expected_document_token": token},
+                    ).status_code == 404, (name, mode)
+
+    # 4. Placing corrections in an unequal gap is linear: twice the corrections costs about twice the work.
+    target = research_module.__file__
+
+    def traced_document(kb: ResearchKB, doc_id: int) -> tuple[int, dict[str, object] | None]:
+        lines = [0]
+
+        def count(frame: FrameType, event: str, arg: object) -> TraceFunction | None:
+            del frame, arg
+            if event == "line":
+                lines[0] += 1
+            return count
+
+        def trace(frame: FrameType, event: str, arg: object) -> TraceFunction | None:
+            del event, arg
+            return count if frame.f_code.co_filename == target else None
+
+        previous = sys.gettrace()
+        sys.settrace(trace)
+        try:
+            found = kb.document(doc_id)
+        finally:
+            sys.settrace(previous)
+        return lines[0], found
+
+    with monkeypatch.context() as mp:
+        data, kb, _client = owner(tmp_path / "linear", mp)
+        work: list[int] = []
+        for size in (600, 1200):
+            raw = b"".join(b"<p>Current entry %d.</p>" % i for i in range(size + 1))
+            doc_id = int(kb.ingest_bytes(raw, f"notes-{size}.html", "text/html")["document_id"])
+            with data.store._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+                conn.execute("DELETE FROM research_blocks WHERE doc_id = ?", (doc_id,))
+                conn.executemany(
+                    "INSERT INTO research_blocks (doc_id, anchor, text, extraction_method, edited_at)"
+                    " VALUES (?, ?, ?, 'owner_edit', '2026-12-13T00:00:00Z')",
+                    [(doc_id, f"section-document-block-{i + 1}", f"Saved correction {i}.") for i in range(size)],
+                )
+                conn.execute(
+                    "UPDATE research_documents SET blocks_extractor_version = ? WHERE id = ?", (producer - 1, doc_id)
+                )
+            lines, detail = traced_document(kb, doc_id)
+            work.append(lines)
+            assert detail is not None
+            texts = [str(row["text"]) for row in cast(list[dict[str, object]], detail["blocks"])]
+            assert [text for text in texts if text.startswith("Current entry")] == [
+                f"Current entry {i}." for i in range(size + 1)
+            ]
+            assert [text for text in texts if text.startswith("Saved correction")] == [
+                f"Saved correction {i}." for i in range(size)
+            ]
+        assert work[1] <= 2.5 * work[0], work
+
+    # 5. An empty erasure text stays authoritative through a fileless export and restore,
+    #    and stays distinct from a document that never had one.
+    with monkeypatch.context() as mp:
+        root = tmp_path / "fileless"
+        data, kb, _client = owner(root, mp)
+        empty_id = int(kb.ingest_bytes(b"<p>Garden worksheet</p>", "garden.html", "text/html")["document_id"])
+        missing_id = int(kb.ingest_bytes(b"<p>Sorrel notes</p>", "sorrel.html", "text/html")["document_id"])
+        with data.store._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+            paths = [
+                str(conn.execute("SELECT artifact_path FROM research_documents WHERE id = ?", (doc,)).fetchone()[0])
+                for doc in (empty_id, missing_id)
+            ]
+            conn.execute("UPDATE research_documents SET artifact_path = NULL WHERE id IN (?, ?)", (empty_id, missing_id))
+            conn.execute("UPDATE research_original_text SET text = '' WHERE doc_id = ?", (empty_id,))
+            conn.execute("DELETE FROM research_original_text WHERE doc_id = ?", (missing_id,))
+        for rel in paths:
+            (root / rel).unlink()
+        snapshot = data.export_snapshot()
+        assert snapshot["research_original_texts"] == {str(empty_id): ""}
+        assert snapshot["research_original_text_versions"] == {str(empty_id): research_ingest.ERASURE_TEXT_VERSION}
+        assert not any(item.get("path") in paths for item in cast(list[dict[str, object]], snapshot["files"]))
+        dst, _dst_kb, _dst_client = owner(tmp_path / "fileless-dst", mp)
+        dst.restore_snapshot(snapshot)
+        with dst.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+            assert tuple(conn.execute(
+                "SELECT text, extractor_version FROM research_original_text WHERE doc_id = ?", (empty_id,)
+            ).fetchone()) == ("", research_ingest.ERASURE_TEXT_VERSION)
+            assert conn.execute(
+                "SELECT 1 FROM research_original_text WHERE doc_id = ?", (missing_id,)
+            ).fetchone() is None
+
+
+def test_r25_accent_distinguished_people_never_confirm_each_other(tmp_path: Path) -> None:
+    import unicodedata
+
+    from therapy.dialogue import text_turn
+    from therapy.knowledge.insight import DeliveredInsight, reflection_surfaced_in_reply
+
+    frames = (
+        ("en", "It sounds like ", "{0} teaches {1} French", "French", "Is that right?", "Yes"),
+        ("es", "Parece que ", "{0} enseña francés a {1}", "francés", "¿Es correcto?", "Sí"),
+        ("pt", "Parece que ", "{0} ensina francês a {1}", "francês", "Entendi direito?", "Sim"),
+    )
+    pairs = (("alex peña", "alex pena"), ("A. Peña", "A. Pena"), ("Dr. Peña", "Dr. Pena"), ("Alex Hòa", "Alex Hóa"))
+
+    # 1. Delivery: lower-case, initialed and titled names, NFC or NFD, aligned or reversed.
+    for form in ("NFC", "NFD"):
+        for _language, frame, pattern, _topic, question, _yes in frames:
+            for raw_one, raw_two in pairs:
+                one = unicodedata.normalize(form, raw_one)
+                two = unicodedata.normalize(form, raw_two)
+                claim = pattern.format(one, two)
+                for reflection in (
+                    f"{frame}{claim}. {question}",
+                    f"I have noticed this across 3 conversations: {claim} Does that feel accurate to you?",
+                ):
+                    insight: DeliveredInsight = {
+                        "insight_id": "one", "delivery_token": "delivery", "claim_kind": "node",
+                        "claim_id": 1, "reflection": reflection,
+                    }
+                    assert reflection_surfaced_in_reply(f"{frame}{claim}. {question}", insight), (form, reflection)
+                    for wrong in (pattern.format(two, one), pattern.format(one, one)):
+                        assert not reflection_surfaced_in_reply(f"{frame}{wrong}. {question}", insight), (form, wrong)
+    for spoken, written in (("José teaches Sam French", "Jose"), ("josé teaches Sam French", "jose")):
+        drift: DeliveredInsight = {
+            "insight_id": "one", "delivery_token": "delivery", "claim_kind": "node", "claim_id": 1,
+            "reflection": f"I have noticed this across 3 conversations: {spoken} Does that feel accurate to you?",
+        }
+        assert reflection_surfaced_in_reply(f"It sounds like {written} teaches Sam French. Is that right?", drift)
+
+    # 2. Conversations, including a receipt an earlier build recorded for a reversed reply.
+    def conversation(
+        root: Path, claim: str, topic: str, reply_text: str, language: str, yes: str, *, receipt: bool
+    ) -> tuple[str, str]:
+        root.mkdir(parents=True, exist_ok=True)
+        person = DataSovereignty(root)
+        session = person.store.create_session()
+        node_id: int | None = None
+        for origin in ("first", "first", "second"):
+            node_id = person.model.upsert_node("pattern", claim, session_id=origin)
+        assert node_id is not None
+        assert person.model.propose(node_id)
+        queue = InsightService(person.model)
+        context = ContextAssembler(person.model, person.store, embedder=SemanticTestEmbedder(), insight_service=queue)
+
+        class Responder:
+            async def respond(self, text: str, context: TurnContext, **_kw: object) -> str:
+                if text == topic:
+                    assert context["insight"]
+                    return reply_text
+                return "Okay."
+
+        service = TextTurnService(store=person.store, model=person.model, context=context, responder=Responder())
+
+        def surfaced(*_args: object, **_kwargs: object) -> bool:
+            return True
+
+        async def talk() -> None:
+            if receipt:
+                with patch.object(text_turn, "reflection_surfaced_in_reply", surfaced):
+                    await service.turn(topic, language, session_id=session)
+            else:
+                await service.turn(topic, language, session_id=session)
+            await service.turn(yes, language, session_id=session)
+
+        asyncio.run(talk())
+        node = person.model.get_node(node_id)
+        assert node is not None
+        return str(queue.list()[0]["state"]), str(node["status"])
+
+    for index, (language, frame, pattern, topic, question, yes) in enumerate(frames):
+        for pair_index, (one, two) in enumerate(pairs[:3]):
+            claim = pattern.format(one, two)
+            aligned = f"{frame}{claim}. {question}"
+            reversed_reply = f"{frame}{pattern.format(two, one)}. {question}"
+            base = tmp_path / f"r25-names-{index}-{pair_index}"
+            assert conversation(base / "aligned", claim, topic, aligned, language, yes, receipt=False) == (
+                "confirmed", "confirmed"
+            ), (language, one)
+            assert conversation(base / "reversed", claim, topic, reversed_reply, language, yes, receipt=False) == (
+                "queued", "proposed"
+            ), (language, one)
+            outstanding = conversation(base / "receipt", claim, topic, reversed_reply, language, yes, receipt=True)
+            assert outstanding[1] == "proposed", (language, one, outstanding)
+            assert outstanding[0] != "confirmed", (language, one, outstanding)
+            assert conversation(base / "receipt-aligned", claim, topic, aligned, language, yes, receipt=True) == (
+                "confirmed", "confirmed"
+            ), (language, one)

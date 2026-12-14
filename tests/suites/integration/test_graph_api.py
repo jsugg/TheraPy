@@ -272,9 +272,10 @@ def test_research_upload_query_preview_reindex_and_delete(
     detail = client.get(f"/api/research/{document_id}").json()["document"]
     assert detail["blocks"][0]["heading"] == "Starting"
     assert client.post(f"/api/research/{document_id}/reindex").status_code == 200
-    assert client.delete(f"/api/research/{document_id}").json() == {
-        "deleted": document_id
-    }
+    token = client.get(f"/api/research/{document_id}").json()["document"]["edit_token"]
+    assert client.delete(
+        f"/api/research/{document_id}", params={"expected_document_token": token}
+    ).json() == {"deleted": document_id}
 
 
 def test_research_api_accepts_full_source_matrix_with_ocr_review_and_citations(

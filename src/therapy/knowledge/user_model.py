@@ -67,7 +67,7 @@ def boundary_matches(pattern: str, text: str) -> bool:
     if not folded_pattern or not text:
         return False
     if SEARCHABLE_PROFILE_SEPARATOR in text:
-        # Each viewport's rendered text is matched alone, so words from two layouts never join.
+        # Each unit of HTML source text is matched alone, so words from two units never join.
         return any(
             boundary_matches(pattern, profile)
             for profile in text.split(SEARCHABLE_PROFILE_SEPARATOR)
@@ -89,6 +89,7 @@ class BoundaryPreview(TypedDict):
     summaries: int
     research_documents: int
     research_document_ids: list[int]
+    html_documents: int
     approval_token: str
     matching_sessions_kept: int
     total: int
@@ -1109,6 +1110,7 @@ class UserModel:
             int(doc_id) for doc_id in research_ids if isinstance(doc_id, int)
         )
         doc_fingerprints: list[tuple[object, ...]] = []
+        html_documents = 0
         if research_doc_ids and self._table_exists(connection, "research_documents"):
             doc_cols = {
                 str(r["name"])
@@ -1119,19 +1121,28 @@ class UserModel:
                 for col in ("id", "content_hash", "filename", "original_size")
                 if col in doc_cols
             ]
+            kind_cols = [col for col in ("format", "filename", "media_type") if col in doc_cols]
+            read_cols = [*select_cols, *(col for col in kind_cols if col not in select_cols)]
             # Read in chunks to avoid SQLite's SQLITE_MAX_VARIABLE_NUMBER limit
             # when thousands of documents match.
             for start in range(0, len(research_doc_ids), 500):
                 chunk = research_doc_ids[start : start + 500]
                 placeholders = ",".join("?" for _ in chunk)
                 for drow in connection.execute(
-                    f"SELECT {', '.join(select_cols)} FROM research_documents "
+                    f"SELECT {', '.join(read_cols)} FROM research_documents "
                     f"WHERE id IN ({placeholders}) ORDER BY id",
                     tuple(chunk),
                 ):
                     doc_fingerprints.append(
                         tuple(drow[c] for c in select_cols)
                     )
+                    kinds = {c: str(drow[c] or "").casefold() for c in kind_cols}
+                    if (
+                        kinds.get("format") == "html"
+                        or kinds.get("filename", "").endswith((".html", ".htm"))
+                        or kinds.get("media_type") == "text/html"
+                    ):
+                        html_documents += 1
             doc_fingerprints.sort()
         from hashlib import sha256
 
@@ -1231,9 +1242,12 @@ class UserModel:
                         samples = doc_samples[:5]
 
         derived_count = graph_claims + inbox_rows + summaries
+        from therapy.knowledge.research_ingest import ERASURE_TEXT_VERSION
+
         token_payload = json.dumps(
             {
                 "generation": owner_generation(connection),
+                "erasure_text_version": ERASURE_TEXT_VERSION,
                 "kind": kind,
                 "value": value,
                 "derived": derived_count,
@@ -1256,6 +1270,7 @@ class UserModel:
             "summaries": summaries,
             "research_documents": research_documents,
             "research_document_ids": research_doc_ids,
+            "html_documents": html_documents,
             "approval_token": approval_token,
             "matching_sessions_kept": matching_sessions_kept,
             "total": total,

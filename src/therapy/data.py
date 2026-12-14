@@ -688,7 +688,7 @@ class DataSovereignty:
                 preferences = _export_preferences(connection)
                 artifact_states = _export_artifact_states(connection)
                 from therapy.knowledge.research_ingest import (
-                    ORIGINAL_TEXT_EXTRACTOR_VERSION,
+                    ERASURE_TEXT_VERSION,
                     extract_searchable_source_text,
                     min_trusted_original_text_version,
                 )
@@ -752,7 +752,7 @@ class DataSovereignty:
                         continue
                     if refreshed or _is_html_document(doc_row):
                         research_original_texts[key_id] = refreshed
-                        cached_versions[key_id] = ORIGINAL_TEXT_EXTRACTOR_VERSION
+                        cached_versions[key_id] = ERASURE_TEXT_VERSION
                 key_root = owner_key_directory(self.data_dir, connection)
                 files = self._export_files(tables, key_root)
         snapshot: dict[str, object] = {
@@ -1441,7 +1441,7 @@ class DataSovereignty:
 
         # Filter research documents, blocks, index, and collect their staged artifact paths.
         from therapy.knowledge.research_ingest import (
-            ORIGINAL_TEXT_EXTRACTOR_VERSION,
+            ERASURE_TEXT_VERSION,
             extract_searchable_source_text,
             min_trusted_original_text_version,
             strip_generated_markdown_markup,
@@ -1607,7 +1607,7 @@ class DataSovereignty:
                 if searchable or _is_html_document(row):
                     extracted_original_texts[key_id] = (
                         searchable,
-                        ORIGINAL_TEXT_EXTRACTOR_VERSION,
+                        ERASURE_TEXT_VERSION,
                     )
                 # Once fresh format-aware extraction succeeds from the preserved
                 # bytes, treat it as authoritative rather than ORing with a stale
@@ -1757,7 +1757,7 @@ class DataSovereignty:
                 producer_versions: dict[int, int] = {}
                 if retained_tables.get("research_documents"):
                     from therapy.knowledge.research_ingest import (
-                        ORIGINAL_TEXT_EXTRACTOR_VERSION,
+                        ERASURE_TEXT_VERSION,
                         extract_searchable_source_text,
                     )
 
@@ -1804,7 +1804,7 @@ class DataSovereignty:
                             continue
                         key_id = str(raw_doc_id)
                         existing = merged_orig.get(key_id)
-                        if existing is not None and existing[1] >= ORIGINAL_TEXT_EXTRACTOR_VERSION:
+                        if existing is not None and existing[1] >= ERASURE_TEXT_VERSION:
                             continue
                         rel_art = doc_row.get("artifact_path")
                         if not isinstance(rel_art, str) or not rel_art:
@@ -1831,7 +1831,7 @@ class DataSovereignty:
                         if refreshed or _is_html_document(doc_row):
                             merged_orig[key_id] = (
                                 refreshed,
-                                ORIGINAL_TEXT_EXTRACTOR_VERSION,
+                                ERASURE_TEXT_VERSION,
                             )
                     if merged_orig:
                         connection.execute(

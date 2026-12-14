@@ -1049,6 +1049,7 @@ def _migrate_research_block_columns(connection: sqlite3.Connection) -> None:
     fields = (
         ("blocks_extractor_version", "INTEGER"),
         ("retired_anchors_json", "TEXT"),
+        ("document_incarnation", "TEXT"),
     )
     columns = _columns(connection, "research_documents")
     blocks_ready = not _table_exists(connection, "research_blocks") or "generated_text" in _columns(

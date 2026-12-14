@@ -960,7 +960,11 @@ def test_research_edit_reports_failures_and_keeps_the_draft(
 def test_research_editor_and_delete_refuse_a_document_replaced_by_restore(
     app: AppHarness, data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, width: int
 ) -> None:
-    """R23 P1 #2: Save, Undo and deferred Delete never land on a document a restore put in its place."""
+    """R23 P1 #2: Save, Undo and deferred Delete never land on a document a restore put in its place.
+
+    A Delete of the copy the owner is looking at still goes through, from the list, the disk and the export.
+    """
+    import base64
     import json
     from typing import cast
     from urllib.parse import urlsplit
@@ -1085,3 +1089,134 @@ def test_research_editor_and_delete_refuse_a_document_replaced_by_restore(
         assert deleted[3] == 409
         assert stored() == ["Daily routine.", "August notes."]
         assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+
+        page.evaluate("() => Toast.dismiss()")
+        page.evaluate("() => loadResearchDocuments()")
+        current = cast(httpx.Response, client.get(f"/api/research/{doc_id}"))  # pyright: ignore[reportUnknownMemberType]
+        stored_copy = data_dir / str(current.json()["document"]["artifact_path"])
+        assert stored_copy.is_file()
+        page.locator("#research-documents article button").nth(2).click()
+        sheet.locator('[data-id="confirm"]').click()
+        expect(page.locator(".toast.show")).to_contain_text("Change pending")
+        expect(page.locator("#research-documents article")).to_have_count(0, timeout=10_000)
+        removed = writes[-1]
+        assert (removed[0], removed[3]) == ("DELETE", 200)
+        assert "expected_document_token=" in removed[1]
+        gone = cast(httpx.Response, client.get(f"/api/research/{doc_id}"))  # pyright: ignore[reportUnknownMemberType]
+        assert gone.status_code == 404
+        assert not stored_copy.exists()
+        exported = cast(httpx.Response, client.get("/api/data/export"))  # pyright: ignore[reportUnknownMemberType]
+        files = cast(list[dict[str, object]], exported.json()["files"])
+        assert not any(b"August notes." in base64.b64decode(str(item["content_base64"])) for item in files)
+
+
+@pytest.mark.parametrize("width", [320, 414, 1024])
+def test_a_draft_named_for_a_long_filename_stays_inside_its_button(app: AppHarness, width: int) -> None:
+    """R24 P2 #5: a 64-character hexadecimal PDF name wraps inside the recovery button, and the draft opens."""
+    from playwright.sync_api import expect
+
+    page = app.page
+    page.set_viewport_size({"width": width, "height": 780})
+    name = "4936d1bed83f469ea48ce891fd9eb085b39a345aaddf4c05b18631ac67d88a2e.pdf"
+    text = "Please move the appointment to Thursday."
+    _stub_workspace(app)
+    row: dict[str, object] = {
+        "id": 1, "title": "Intake worksheet", "format": "pdf", "status": "indexed", "edit_token": "first",
+    }
+    doc: dict[str, object] = {
+        "id": 1, "filename": name, "source_title": "Intake worksheet", "source_ref": "ref",
+        "edit_token": "first", "blocks": [{"anchor": "p1", "text": "Original."}],
+    }
+    app.api["/api/research"] = {"documents": [row]}
+    app.api["/api/research/1"] = {"document": doc}
+
+    def replace(route: Route) -> None:
+        row["edit_token"] = "second"
+        doc.update(filename="december.pdf", edit_token="second")
+        route.fulfill(status=409, json={"detail": "Research document changed or was replaced"})
+
+    page.route("**/api/research/1/blocks/p1", replace)
+    _open_data_panel(app)
+    page.locator("#research-documents article button").first.click()
+    page.locator("#model-detail-body article button").first.click()
+    sheet = page.locator(".sheet[role=dialog]")
+    field = sheet.locator("[data-sheet-input]")
+    field.fill(text)
+    sheet.locator('[data-id="save"]').click()
+    expect(page.locator(".toast.show")).to_contain_text("This paragraph changed")
+    page.evaluate("() => Toast.dismiss()")
+    button = page.locator(".research-edit-drafts button")
+    expect(button).to_contain_text(name)
+    bounds = button.evaluate("""(el) => {
+        const box = el.getBoundingClientRect();
+        const row = el.closest('.research-edit-drafts').getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const fragments = [...range.getClientRects()].filter((rect) => rect.width > 0);
+        return {
+            text: el.textContent,
+            fragments: fragments.length,
+            textInside: fragments.every((rect) => rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5
+                && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5),
+            buttonInside: box.left >= row.left - 0.5 && box.right <= row.right + 0.5,
+            pageFits: document.documentElement.scrollWidth <= innerWidth,
+        };
+    }""")
+    assert name in bounds["text"], bounds
+    assert bounds["fragments"] > 0, bounds
+    assert (bounds["textInside"], bounds["buttonInside"], bounds["pageFits"]) == (True, True, True), bounds
+    button.click()
+    expect(field).to_have_value(text)
+    assert field.evaluate("(el) => el.readOnly")
+    assert field.evaluate(
+        "(el) => { el.focus(); el.select(); return el.value.slice(el.selectionStart, el.selectionEnd); }"
+    ) == text
+
+
+def test_never_store_preview_says_html_files_are_checked_against_all_their_text(app: AppHarness) -> None:
+    """R25: erasing a word that an HTML original holds says hidden text counts, in each language, at 320 px."""
+    app.page.set_viewport_size({"width": 320, "height": 740})
+    _stub_workspace(app)
+    _open_data_panel(app)
+    notes = {
+        "en": "HTML files are checked against all of their text, including hidden text.",
+        "es": "Los archivos HTML se revisan con todo su texto, incluido el texto oculto.",
+        "pt": "Arquivos HTML são verificados em todo o seu texto, incluindo texto oculto.",
+    }
+    sheet = app.page.locator(".sheet[role='dialog']").first
+    app.page.select_option("#boundary-kind", "never_store")
+    app.page.fill("#boundary-value", "cobalt")
+    for locale, note in notes.items():
+        app.page.evaluate("(l) => I18n.setLocale(l)", locale)
+        for html_documents in (1, 0):
+            app.api["/api/graph/boundaries/preview"] = {
+                "preview": {
+                    "kind": "never_store",
+                    "value": "cobalt",
+                    "total": 1,
+                    "research_documents": 1,
+                    "research_document_ids": [1],
+                    "html_documents": html_documents,
+                    "sample_statements": ["notes.html"],
+                }
+            }
+            app.page.click("#boundary-form button[type='submit']")
+            sheet.wait_for(state="visible", timeout=3_000)
+            body = sheet.inner_text()
+            assert (note in body) == bool(html_documents), (locale, html_documents, body)
+            overflow = app.page.evaluate(
+                """() => {
+                    const dialog = document.querySelector(".sheet[role='dialog']");
+                    const rect = dialog.getBoundingClientRect();
+                    const kids = [...dialog.querySelectorAll("button, p, h2, h3, li")];
+                    const out = kids.filter((el) => {
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && (r.right > rect.right + 1 || r.left < rect.left - 1);
+                    }).length;
+                    return { dialogOverflow: rect.right > window.innerWidth + 1 || rect.left < -1, childOverflow: out };
+                }"""
+            )
+            assert overflow == {"dialogOverflow": False, "childOverflow": 0}, (locale, html_documents)
+            sheet.locator("button").last.click()
+            sheet.wait_for(state="hidden", timeout=3_000)
+    app.page.evaluate("() => I18n.setLocale('en')")
