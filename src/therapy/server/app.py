@@ -4185,16 +4185,20 @@ def correct_research_block(
 
     with _audit("correct_research_block", "research"):
         try:
-            changed = _research().correct_block(
-                document_id, anchor, body.text, expected_text=body.expected_text
+            document = _research().correct_block(
+                document_id,
+                anchor,
+                body.text,
+                expected_text=body.expected_text,
+                expected_document_token=body.expected_document_token,
             )
         except StaleBlockConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        if not changed:
+        if not document:
             raise HTTPException(status_code=404, detail="Research block not found")
-        return {"document": _research().document(document_id)}
+        return {"document": document}
 
 
 @app.post("/api/research/{document_id}/reindex")
@@ -4207,10 +4211,21 @@ def reindex_research(document_id: int) -> dict[str, int]:
 
 
 @app.delete("/api/research/{document_id}")
-def delete_research(document_id: int) -> dict[str, int]:
+def delete_research(
+    document_id: int,
+    expected_document_token: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+) -> dict[str, int]:
     """Delete one source artifact, extraction, and semantic index."""
+    from therapy.knowledge.research import StaleBlockConflictError
+
     with _audit("delete_research", "research"):
-        if not _research().delete_document(document_id):
+        try:
+            deleted = _research().delete_document(
+                document_id, expected_document_token=expected_document_token
+            )
+        except StaleBlockConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not deleted:
             raise HTTPException(status_code=404, detail="Research document not found")
         return {"deleted": document_id}
 

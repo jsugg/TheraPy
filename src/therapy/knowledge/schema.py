@@ -1051,7 +1051,10 @@ def _migrate_research_block_columns(connection: sqlite3.Connection) -> None:
         ("retired_anchors_json", "TEXT"),
     )
     columns = _columns(connection, "research_documents")
-    if all(name in columns for name, _ in fields):
+    blocks_ready = not _table_exists(connection, "research_blocks") or "generated_text" in _columns(
+        connection, "research_blocks"
+    )
+    if all(name in columns for name, _ in fields) and blocks_ready:
         return
     with connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -1059,6 +1062,10 @@ def _migrate_research_block_columns(connection: sqlite3.Connection) -> None:
         for name, declaration in fields:
             if name not in columns:
                 connection.execute(f"ALTER TABLE research_documents ADD COLUMN {name} {declaration}")
+        if _table_exists(connection, "research_blocks") and "generated_text" not in _columns(
+            connection, "research_blocks"
+        ):
+            connection.execute("ALTER TABLE research_blocks ADD COLUMN generated_text TEXT")
 
 
 MIGRATIONS: tuple[Migration, ...] = (

@@ -861,6 +861,68 @@ def _extract_plain_named_subjects(
     return subjects
 
 
+def _canonical_identity_text(value: str) -> str:
+    """Case-fold for comparison while keeping every diacritic that tells two names apart."""
+    folded = unicodedata.normalize("NFC", _APOSTROPHE_RE.sub("'", value)).casefold()
+    return " ".join(unicodedata.normalize("NFC", folded).split())
+
+
+def _normalize_identity_token(raw: str) -> str:
+    folded = _canonical_identity_text(raw)
+    return "".join(
+        ch for ch in folded if ch.isalnum() or unicodedata.category(ch).startswith("M")
+    )
+
+
+type _ParticipantMention = tuple[tuple[str, ...], tuple[str, ...]]
+
+
+def _participant_mentions(text: str) -> list[_ParticipantMention]:
+    """Ordered proper-name mentions as (accent-folded, accent-preserving) token tuples."""
+    found: list[tuple[tuple[str, ...], tuple[str, ...], bool]] = []
+    for clause in _PUNCT_CLAUSE_SPLIT_RE.split(_NAME_TITLE_PERIOD_RE.sub(r"\1", text)):
+        raw_tokens = _RAW_WORD_RE.findall(clause)
+        norm_tokens = [_normalize_reply(word) for word in raw_tokens]
+        index = 0
+        while index < len(raw_tokens):
+            if not _is_name_token(raw_tokens[index], norm_tokens[index]):
+                index += 1
+                continue
+            names, end = _consume_participant_name(raw_tokens, norm_tokens, index)
+            if not names:
+                index += 1
+                continue
+            identities = tuple(_normalize_identity_token(word) for word in raw_tokens[index:end])
+            found.append((names, identities, index == 0 and end - index == 1))
+            index = end
+    # A lone capitalized clause opener counts only when the same name also appears mid-clause.
+    named = {names for names, _, opener in found if not opener}
+    return [(names, identities) for names, identities, opener in found if not opener or names in named]
+
+
+def _colliding_names(mentions: Sequence[_ParticipantMention]) -> set[tuple[str, ...]]:
+    spellings: dict[tuple[str, ...], set[tuple[str, ...]]] = {}
+    for names, identities in mentions:
+        spellings.setdefault(names, set()).add(identities)
+    return {names for names, forms in spellings.items() if len(forms) > 1}
+
+
+def _participant_identity_conflict(statement: str, reply_text: str) -> bool:
+    """Whether names that differ only by accents appear in a different order than the claim.
+
+    Applies only when the claim or the reply alone names two people whose names fold to the
+    same spelling; otherwise accent differences stay tolerated.
+    """
+    claim = _participant_mentions(statement)
+    reply = _participant_mentions(reply_text)
+    colliding = _colliding_names(claim) | _colliding_names(reply)
+    if not colliding:
+        return False
+    return [ident for names, ident in claim if names in colliding] != [
+        ident for names, ident in reply if names in colliding
+    ]
+
+
 def _np_matches(
     left: tuple[set[str], tuple[str, ...]], right: tuple[set[str], tuple[str, ...]]
 ) -> bool:
@@ -1329,6 +1391,32 @@ def _is_standalone_confirmation_sentence(normalized_sentence: str) -> bool:
     return len(leftover) == 0
 
 
+def _reflection_statement(reflection: str) -> str:
+    statement = reflection
+    if ":" in statement:
+        statement = statement.split(":", 1)[1]
+    suffix = "Does that feel accurate to you?"
+    if statement.rstrip().endswith(suffix):
+        statement = statement.rstrip()[: -len(suffix)]
+    return statement.strip()
+
+
+def _confirmation_target(sentences: Sequence[str]) -> str:
+    """The sentences an owner's "Yes" answers.
+
+    After a pure confirmation tag ("Is that right?") that is the preceding sentence too; a final
+    sentence with its own substantive question ("Is your appointment on Friday, is that right?")
+    stands alone.
+    """
+    if len(sentences) >= 2 and _is_standalone_confirmation_sentence(_normalize_reply(sentences[-1])):
+        return ". ".join([sentences[-2], sentences[-1]])
+    return sentences[-1]
+
+
+def _reply_sentences(reply: str) -> list[str]:
+    return [s.strip() for s in _SENTENCE_SPLIT_RE.split(_NAME_TITLE_PERIOD_RE.sub(r"\1", reply)) if s.strip()]
+
+
 def reflection_surfaced_in_reply(
     reply: str,
     insight: DeliveredInsight,
@@ -1336,7 +1424,7 @@ def reflection_surfaced_in_reply(
     embedder: object | None = None,
 ) -> bool:
     """Return True only when the committed reply actually raised `insight` for confirmation."""
-    cleaned_reply = " ".join(_fold_reply_marks(reply).casefold().split())
+    cleaned_reply = _canonical_identity_text(reply)
     if not cleaned_reply:
         return False
     normalized_reply = _normalize_reply(reply)
@@ -1344,34 +1432,22 @@ def reflection_surfaced_in_reply(
         return False
     if not reply.rstrip().endswith("?"):
         return False
-    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(_NAME_TITLE_PERIOD_RE.sub(r"\1", reply)) if s.strip()]
+    sentences = _reply_sentences(reply)
     if not sentences:
         return False
     last_sentence_norm = _normalize_reply(sentences[-1])
     if not any(_contains_phrase(last_sentence_norm, cue) for cue in _CONFIRMATION_CUES):
         return False
     reflection = str(insight.get("reflection") or "")
-    cleaned_reflection = " ".join(_fold_reply_marks(reflection).casefold().split())
+    statement = _reflection_statement(reflection)
+    target_text = _confirmation_target(sentences)
+    if statement and _participant_identity_conflict(statement, target_text):
+        return False
+    cleaned_reflection = _canonical_identity_text(reflection)
     if cleaned_reflection and cleaned_reply.rstrip().endswith(cleaned_reflection):
         return True
-    statement = reflection
-    if ":" in statement:
-        statement = statement.split(":", 1)[1]
-    suffix = "Does that feel accurate to you?"
-    if statement.rstrip().endswith(suffix):
-        statement = statement.rstrip()[: -len(suffix)]
-    statement = statement.strip()
     if not statement:
         return False
-    # If the final sentence is purely a confirmation tag ("Is that right?"), the owner's
-    # "Yes" answers the immediately preceding sentence (`sentences[-2]`). If the final
-    # sentence carries its own substantive question ("Is your appointment on Friday, is that right?"),
-    # the owner's "Yes" answers ONLY `sentences[-1]`.
-    if len(sentences) >= 2 and _is_standalone_confirmation_sentence(last_sentence_norm):
-        target_sentences = [sentences[-2], sentences[-1]]
-    else:
-        target_sentences = [sentences[-1]]
-    target_text = ". ".join(target_sentences)
     target_norm = _normalize_reply(target_text)
     has_reflective_framing = any(
         _contains_phrase(target_norm, cue) for cue in _REFLECTIVE_FRAMING_CUES
@@ -2147,7 +2223,13 @@ class InsightService:
         if delivered_turn_id is not None:
             if int(latest_assistant["id"]) != delivered_turn_id:
                 return False
-            return _no_intervening_user_turns(delivered_turn_id)
+            if not _no_intervening_user_turns(delivered_turn_id):
+                return False
+            # Receipts recorded before accent-distinguished names were compared are rechecked.
+            sentences = _reply_sentences(str(latest_assistant["text"] or ""))
+            return not sentences or not _participant_identity_conflict(
+                str(insight["statement_snapshot"]), _confirmation_target(sentences)
+            )
         delivered_at = insight.get("delivered_at")
         if delivered_at and str(latest_assistant["ts"]) > str(delivered_at):
             return False

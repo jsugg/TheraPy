@@ -6733,6 +6733,12 @@ def test_r22_single_parse_css_cascade_three_gen_anchors_unicode_names_and_handof
         document = cast(dict[str, object], response.json()["document"])
         return [(row["anchor"], row["text"]) for row in cast(list[dict[str, str]], document["blocks"])]
 
+    def token(doc_id: int) -> str:
+        response = client.get(f"/api/research/{doc_id}")
+        assert response.status_code == 200, response.text
+        return str(cast(dict[str, object], response.json()["document"])["edit_token"])
+
+    version_suffix = f"-v{research_ingest.ORIGINAL_TEXT_EXTRACTOR_VERSION}"
     first = "section-document-block-1"
     second = "section-document-block-2"
     duplicate = "Daily routine."
@@ -6741,10 +6747,18 @@ def test_r22_single_parse_css_cascade_three_gen_anchors_unicode_names_and_handof
         [(duplicate, False), (duplicate, False)], 9,
     )
     url = f"/api/research/{old}/blocks/{second}"
-    assert client.patch(url, json={"text": "Evening walk.", "expected_text": duplicate}).status_code == 200
+    old_token = token(old)
+    assert client.patch(
+        url, json={"text": "Evening walk.", "expected_text": duplicate, "expected_document_token": old_token}
+    ).status_code == 200
     assert blocks(old) == [(first, duplicate), (second, "Evening walk.")]
-    assert client.patch(url, json={"text": "Evening run.", "expected_text": "Evening walk."}).status_code == 200
-    assert client.patch(url, json={"text": duplicate, "expected_text": "Evening walk."}).status_code == 409
+    assert client.patch(
+        url, json={"text": "Evening run.", "expected_text": "Evening walk.", "expected_document_token": old_token}
+    ).status_code == 200
+    assert client.patch(
+        url, json={"text": duplicate, "expected_text": "Evening walk.", "expected_document_token": old_token}
+    ).status_code == 409
+    assert client.patch(url, json={"text": duplicate, "expected_text": "Evening run."}).status_code == 409
     assert blocks(old) == [(first, duplicate), (second, "Evening run.")]
 
     retired = seed(
@@ -6766,7 +6780,7 @@ def test_r22_single_parse_css_cascade_three_gen_anchors_unicode_names_and_handof
     assert refreshed[0] == (second, duplicate)
     assert len(refreshed) == 2
     assert refreshed[1][1] == "New paragraph."
-    assert refreshed[1][0].endswith("-v11")
+    assert refreshed[1][0].endswith(version_suffix)
 
     plans = '<style>.old{display:none}</style><p>Morning <span class=old>old </span>plan.</p>'
     evening = "<p>Evening routine.</p>"
@@ -6790,7 +6804,11 @@ def test_r22_single_parse_css_cascade_three_gen_anchors_unicode_names_and_handof
     stale_edit = seed(plans, [("Morning old plan.", False)], 9)
     patch_url = f"/api/research/{stale_edit}/blocks/{first}"
     assert client.patch(
-        patch_url, json={"text": "From a stale editor.", "expected_text": "Morning old plan."}
+        patch_url,
+        json={
+            "text": "From a stale editor.", "expected_text": "Morning old plan.",
+            "expected_document_token": token(stale_edit),
+        },
     ).status_code == 409
     assert blocks(stale_edit) == [(first, "Morning plan.")]
 
@@ -6799,7 +6817,7 @@ def test_r22_single_parse_css_cascade_three_gen_anchors_unicode_names_and_handof
         [(duplicate, False)], 5,
     )
     assert client.patch(f"/api/research/{ambiguous}/blocks/{first}", json={"text": "Wrong."}).status_code == 404
-    assert blocks(ambiguous) == [(f"{first}-v11", duplicate)]
+    assert blocks(ambiguous) == [(f"{first}{version_suffix}", duplicate)]
 
     backup = data.export_snapshot()
     tables = cast(dict[str, list[dict[str, object]]], backup["tables"])
@@ -6821,7 +6839,16 @@ def test_r22_single_parse_css_cascade_three_gen_anchors_unicode_names_and_handof
         )
         assert response.status_code == 200, response.text
         assert client.patch(retired_url, json={"text": "Still retired."}).status_code == 404
-        assert client.patch(url, json={"text": "Evening walk.", "expected_text": duplicate}).status_code == 200
+        assert client.patch(url, json={"text": "Evening walk.", "expected_text": duplicate}).status_code == 409
+        assert client.patch(url, json={"text": "Evening walk."}).status_code == 409
+        assert client.patch(
+            url, json={"text": "Evening walk.", "expected_text": duplicate, "expected_document_token": old_token}
+        ).status_code == 409
+        assert blocks(old) == [(first, duplicate), (second, duplicate)]
+        assert client.patch(
+            url,
+            json={"text": "Evening walk.", "expected_text": duplicate, "expected_document_token": token(old)},
+        ).status_code == 200
         assert blocks(old) == [(first, duplicate), (second, "Evening walk.")]
 
     pairs = (
@@ -6914,3 +6941,424 @@ def test_r22_single_parse_css_cascade_three_gen_anchors_unicode_names_and_handof
             proceed.set()
 
     asyncio.run(cancel_during_exit())
+
+
+def test_r24_layered_responsive_erasure_document_tokens_alignment_and_accented_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+    import json
+    import unicodedata
+
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.dialogue import text_turn
+    from therapy.knowledge import research_ingest
+    from therapy.knowledge.insight import DeliveredInsight, reflection_surfaced_in_reply
+    from therapy.server import app as server_app
+
+    version = research_ingest.ORIGINAL_TEXT_EXTRACTOR_VERSION
+
+    def owner(root: Path, mp: pytest.MonkeyPatch) -> tuple[DataSovereignty, ResearchKB, HttpTestClient]:
+        root.mkdir(parents=True, exist_ok=True)
+        mp.setenv("THERAPY_DATA_DIR", str(root))
+        _reset_app_singletons()
+        data = DataSovereignty(root)
+        kb = ResearchKB(root, embedder=SemanticEmbedder())
+        mp.setattr(server_app, "_model", lambda: data.model)
+        mp.setattr(server_app, "_research", lambda: kb)
+        return data, kb, cast(HttpTestClient, TestClient(server_app.app))
+
+    def erase(client: HttpTestClient, root: Path, raw: bytes, pattern: str) -> tuple[int, int, bool, bool]:
+        rule = {"kind": "never_store", "value": pattern}
+        preview = cast(
+            dict[str, object], client.post("/api/graph/boundaries/preview", json=rule).json()["preview"]
+        )
+        response = client.post(
+            "/api/graph/boundaries",
+            json={
+                **rule,
+                "expected_total": preview["total"],
+                "expected_research_documents": preview["research_documents"],
+                "expected_approval_token": preview["approval_token"],
+            },
+        )
+        assert response.status_code == 200, response.text
+        removed = int(cast(dict[str, int], response.json()["removed"])["research_documents_removed"])
+        on_disk = any(
+            path.is_file() and path.read_bytes() == raw for path in (root / "research" / "sources").glob("*")
+        )
+        files = cast(list[dict[str, object]], client.get("/api/data/export").json()["files"])
+        exported = any(base64.b64decode(str(item["content_base64"])) == raw for item in files)
+        return int(cast(int, preview["research_documents"])), removed, on_disk, exported
+
+    # 1-2. Erasure decides from what a reader sees at each supported width, never across widths.
+    cases: tuple[tuple[str, str | bytes, str, bool], ...] = (
+        ("normal-layer", '<style>.note{display:block}@layer base{#note{display:none}}</style><p id=note class=note>Cobalt</p>', "Cobalt", True),
+        ("important-layer", '<style>.note{display:none!important}@layer base{p{display:block!important}}</style><p class=note>Cobalt</p>', "Cobalt", True),
+        ("hidden-layer", '<style>.note{display:none}@layer theme{#note{display:block}}</style><p id=note class=note>Cobalt</p>', "Cobalt", False),
+        ("nonmatching-media", '<style media="screen and (min-width: 8000px)">p{display:none}</style><p>Cobalt</p>', "Cobalt", True),
+        ("first-child", '<style>section p:first-child{display:none}</style><section><p>Cobalt</p><p>Sorrel</p></section>', "Cobalt", False),
+        ("table-element", '<table hidden><div>Cobalt</div><tr><td>Draft</table>', "Cobalt", True),
+        ("heading-br", '<h2>Co<br>balt</h2>', "Cobalt", False),
+        ("nested-heading", '<h2 hidden><span>Draft<h3>Cobalt</h3></span></h2>', "Cobalt", False),
+        ("mobile-only", '<style>@media (min-width: 601px){.m{display:none}}</style><p class=m>Cobalt</p>', "Cobalt", True),
+        ("desktop-only", '<style>@media (max-width: 600px){.d{display:none}}</style><p class=d>Cobalt</p>', "Cobalt", True),
+        ("cross-profile", '<style>@media (max-width: 600px){.d{display:none}}</style><p class=d>Cobalt</p>', "Cobalt garden", False),
+        ("chained-range-visible", '<style>@media (320px <= width <= 1024px){p.c{display:none}}</style><p class=c>Cobalt</p>', "Cobalt", True),
+        ("chained-range-hidden", '<style>@media (0px <= width <= 2000px){p.c{display:none}}</style><p class=c>Cobalt</p>', "Cobalt", False),
+        ("not-unknown-feature", '<style>@media not (unknown-feature){p.c{display:none}}</style><p class=c>Cobalt</p>', "Cobalt", True),
+        ("malformed-sibling", '<style>@media screen and, screen{p.c{display:none}}</style><p class=c>Cobalt</p>', "Cobalt", False),
+        ("all-initial", '<style>p.c{display:none}p.c.k{all:initial}</style><p class="c k">Cobalt</p>', "Cobalt", True),
+        ("revert-layer", '<style>@layer base{p.c{display:none}}p.c{display:block}p.c{display:revert-layer}</style><p class=c>Cobalt</p>', "Cobalt", False),
+        ("revert-layer-custom", '<style>@layer base{p.c{--m:none}}p.c{--m:block}p.c{--m:revert-layer}p.c{display:var(--m)}</style><p class=c>Cobalt</p>', "Cobalt", False),
+        ("late-sublayer", '<style>@layer a{p.c{display:none}}@layer b{p.c{display:block}}@layer a.c{p.c{display:none}}</style><p class=c>Cobalt</p>', "Cobalt", True),
+        ("quoted-semicolon", '<style>[data-x="a;b"]{display:none}</style><p data-x="a;b">Cobalt</p>', "Cobalt", False),
+        ("invalid-selector-list", '<style>p.c, p:bogus{display:none}</style><p class=c>Cobalt</p>', "Cobalt", True),
+        ("dynamic-pseudo", '<style>p.c:not(:hover){display:none}</style><p class=c>Cobalt</p>', "Cobalt", False),
+        ("foster-hidden-cell", '<table hidden><div>Sorrel<tr><td>Cobalt</table>', "Cobalt", False),
+        ("foster-visible-div", '<table hidden><div>Sorrel<tr><td>Cobalt</table>', "Sorrel", True),
+        ("heading-hidden-br", '<h2>Co<br style="display:none">balt</h2>', "Cobalt", True),
+        ("inline-heading-br", '<h2 style="display:inline">Co<br>balt</h2>', "Cobalt", False),
+        ("inline-heading-hidden-br", '<h2 style="display:inline">Co<br style="display:none">balt</h2>', "Cobalt", True),
+        ("mismatched-heading-end", '<h2>Co</h3>balt', "Cobalt", False),
+        ("empty-whitespace", '<style>div:empty + p.c{display:none}</style><div> </div><p class=c>Cobalt</p>', "Cobalt", True),
+        ("empty-hidden-child", '<style>div:empty + p.c{display:none}</style><div><span hidden></span></div><p class=c>Cobalt</p>', "Cobalt", True),
+        ("empty", '<style>div:empty + p.c{display:none}</style><div></div><p class=c>Cobalt</p>', "Cobalt", False),
+        ("nth-child-of", '<style>p:nth-child(2 of .x){display:none}</style><div><p class=x>Sorrel</p><p>Draft</p><p class=x>Cobalt</p></div>', "Cobalt", False),
+        ("inherited-variable", '<div style="--mode:none"><p style="display:var(--mode)">Cobalt</p></div>', "Cobalt", False),
+        ("variable-cycle", '<p style="--a:var(--a, block);display:var(--a, none)">Cobalt</p>', "Cobalt", False),
+        ("bom-standards", b"\xef\xbb\xbf<!doctype html><style>#NOTE{display:none}</style><p id=note>Cobalt</p><main>Garden worksheet.</main>", "Cobalt", True),
+    )
+    for label, fragment, pattern, matches in cases:
+        with monkeypatch.context() as mp:
+            root = tmp_path / f"erase-{label}"
+            _data, kb, client = owner(root, mp)
+            raw = fragment if isinstance(fragment, bytes) else (
+                "<!doctype html><main>Garden worksheet.</main>" + fragment
+            ).encode()
+            kb.ingest_bytes(raw, "notes.html", "text/html")
+            assert erase(client, root, raw, pattern) == (int(matches), int(matches), not matches, not matches), label
+
+    # 3. Corrections keep their position through upgrade and restore.
+    def seed(
+        data: DataSovereignty, kb: ResearchKB, raw: bytes, rows: Sequence[tuple[str, bool]],
+        producer: int, generated: Mapping[int, str] | None = None,
+    ) -> int:
+        doc_id = int(kb.ingest_bytes(raw, "notes.html", "text/html")["document_id"])
+        with data.store._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+            conn.execute("DELETE FROM research_blocks WHERE doc_id = ?", (doc_id,))
+            conn.executemany(
+                "INSERT INTO research_blocks (doc_id, anchor, text, extraction_method, edited_at, generated_text)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        doc_id, f"section-document-block-{i}", body, "owner_edit" if edited else "digital",
+                        "2026-12-13T00:00:00Z" if edited else None, (generated or {}).get(i),
+                    )
+                    for i, (body, edited) in enumerate(rows, 1)
+                ],
+            )
+            conn.execute(
+                "UPDATE research_documents SET blocks_extractor_version = ?, retired_anchors_json = NULL WHERE id = ?",
+                (producer, doc_id),
+            )
+            conn.execute("UPDATE research_original_text SET extractor_version = ? WHERE doc_id = ?", (producer, doc_id))
+        return doc_id
+
+    def document(client: HttpTestClient, doc_id: int) -> dict[str, object]:
+        response = client.get(f"/api/research/{doc_id}")
+        assert response.status_code == 200, response.text
+        return cast(dict[str, object], response.json()["document"])
+
+    def texts(client: HttpTestClient, doc_id: int) -> list[str]:
+        return [str(row["text"]) for row in cast(list[dict[str, object]], document(client, doc_id)["blocks"])]
+
+    def restore(client: HttpTestClient, snapshot: Mapping[str, object]) -> None:
+        response = client.post(
+            "/api/data/restore",
+            files={"file": ("library.json", json.dumps(snapshot).encode(), "application/json")},
+        )
+        assert response.status_code == 200, response.text
+
+    call = "Call Sam at five."
+    daily = "Daily routine."
+    shapes: tuple[tuple[str, bytes, list[tuple[str, bool]], list[str]], ...] = (
+        (
+            "three",
+            b"<style>body .was{display:none}</style><style media=print>.now{display:none}</style>"
+            b"<p><span class=was>Sunrise</span><span class=now>Breakfast</span></p><p>Evening routine.</p>"
+            b"<p><span class=was>Reports</span><span class=now>Garden</span></p>",
+            [("Sunrise", False), (call, True), ("Reports", False)],
+            ["Breakfast", call, "Garden"],
+        ),
+        (
+            "501",
+            b"<p>Daily routine.</p>" * 250 + b"<p>Evening routine.</p>" + b"<p>Daily routine.</p>" * 250,
+            [(daily, False)] * 250 + [(call, True)] + [(daily, False)] * 250,
+            [daily] * 250 + [call] + [daily] * 250,
+        ),
+        (
+            "multi-edit",
+            b"".join(b"<p>Entry %d.</p>" % i if i in (50, 300, 550) else b"<p>Daily routine.</p>" for i in range(600)),
+            [(f"Fix {i}.", True) if i in (50, 300, 550) else (daily, False) for i in range(600)],
+            [f"Fix {i}." if i in (50, 300, 550) else daily for i in range(600)],
+        ),
+    )
+    for name, raw, rows, want in shapes:
+        for mode in ("upgrade", "restore"):
+            with monkeypatch.context() as mp:
+                data, kb, client = owner(tmp_path / f"shape-{name}-{mode}", mp)
+                doc_id = seed(data, kb, raw, rows, 10)
+                if mode == "restore":
+                    snapshot = data.export_snapshot()
+                    tables = cast(dict[str, list[dict[str, object]]], snapshot["tables"])
+                    tables["research_blocks"] = [
+                        {
+                            "id": i, "doc_id": doc_id, "anchor": f"section-document-block-{i}", "page": None,
+                            "heading": None, "text": body, "extraction_method": "owner_edit" if edited else "digital",
+                            "confidence": 1.0, "needs_review": 0, "bbox_json": None,
+                            "edited_at": "2026-12-13T00:00:00Z" if edited else None,
+                        }
+                        for i, (body, edited) in enumerate(rows, 1)
+                    ]
+                    for row in tables["research_documents"]:
+                        row.update(blocks_extractor_version=10, retired_anchors_json=None)
+                    snapshot["research_original_text_versions"] = {str(doc_id): 10}
+                    snapshot["research_original_texts_version"] = 10
+                    _dst, _dst_kb, client = owner(tmp_path / f"shape-{name}-{mode}-dst", mp)
+                    restore(client, snapshot)
+                assert texts(client, doc_id) == want, (name, mode)
+
+    with monkeypatch.context() as mp:
+        data, kb, client = owner(tmp_path / "duplicates", mp)
+        for generated in (None, {2: daily}):
+            for duplicate_rows in ([(daily, False), (daily, False)], [(daily, False), ("Evening walk.", True)]):
+                doc_id = seed(data, kb, b"<p>Daily routine.</p>", duplicate_rows, 10, generated)
+                current = document(client, doc_id)
+                token = str(current["edit_token"])
+                result = texts(client, doc_id)
+                if duplicate_rows[1][1]:
+                    assert "Evening walk." in result, (generated, result)
+                else:
+                    assert result == [daily]
+                assert client.patch(
+                    f"/api/research/{doc_id}/blocks/section-document-block-1",
+                    json={"text": "Wrong paragraph.", "expected_text": daily, "expected_document_token": token},
+                ).status_code == 404, (generated, duplicate_rows)
+
+        chain = seed(data, kb, b"<p>Morning plan.</p><p>Evening routine.</p><p>Weekly plan.</p>",
+                     [("Morning old plan.", False), (call, True), ("Weekly old plan.", False)], 10)
+        with monkeypatch.context() as chain_mp:
+            chain_mp.setattr(research_ingest, "ORIGINAL_TEXT_EXTRACTOR_VERSION", version - 1)
+            assert texts(client, chain) == ["Morning plan.", call, "Weekly plan."]
+        assert texts(client, chain) == ["Morning plan.", call, "Weekly plan."]
+
+        hidden = int(kb.ingest_bytes(b"<p>Hidden later.</p>", "hidden.html", "text/html")["document_id"])
+        with data.store._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+            artifact = str(conn.execute("SELECT artifact_path FROM research_documents WHERE id = ?", (hidden,)).fetchone()[0])
+            conn.execute("UPDATE research_documents SET blocks_extractor_version = ? WHERE id = ?", (version - 1, hidden))
+            conn.execute("UPDATE research_original_text SET extractor_version = ? WHERE doc_id = ?", (version - 1, hidden))
+        empty_html = b"<style>p:first-child{display:none}</style><p>Hidden later.</p>"
+        (tmp_path / "duplicates" / artifact).write_bytes(empty_html)
+        assert texts(client, hidden) == []
+        snapshot = data.export_snapshot()
+        assert cast(dict[str, str], snapshot["research_original_texts"])[str(hidden)] == ""
+        assert cast(dict[str, int], snapshot["research_original_text_versions"])[str(hidden)] == version
+        dst, _dst_kb, dst_client = owner(tmp_path / "empty-cache-dst", mp)
+        restore(dst_client, snapshot)
+        with dst.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+            assert tuple(conn.execute(
+                "SELECT text, extractor_version FROM research_original_text WHERE doc_id = ?", (hidden,)
+            ).fetchone()) == ("", version)
+        assert erase(dst_client, tmp_path / "empty-cache-dst", empty_html, "Hidden later") == (0, 0, True, True)
+
+    # Retired anchors stay retired through export, restore and another producer bump.
+    with monkeypatch.context() as mp:
+        data, kb, client = owner(tmp_path / "ledger", mp)
+        ledger = seed(data, kb, b"<noscript><p>Daily routine.</p></noscript><p>Daily routine.</p>", [(daily, False)], 5)
+        assert texts(client, ledger) == [daily]
+        snapshot = data.export_snapshot()
+        retired_rows = [
+            row for row in cast(dict[str, list[dict[str, object]]], snapshot["tables"])["research_documents"]
+            if row["id"] == ledger
+        ]
+        assert "section-document-block-1" in json.loads(str(retired_rows[0]["retired_anchors_json"]))
+        ledger_dst, _dst_kb, client = owner(tmp_path / "ledger-dst", mp)
+        restore(client, snapshot)
+
+        def ledger_anchors() -> set[str]:
+            with ledger_dst.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+                row = conn.execute(
+                    "SELECT retired_anchors_json FROM research_documents WHERE id = ?", (ledger,)
+                ).fetchone()
+            return set(cast(list[str], json.loads(str(row[0]))))
+
+        assert "section-document-block-1" in ledger_anchors()
+        with monkeypatch.context() as bump:
+            bump.setattr(research_ingest, "ORIGINAL_TEXT_EXTRACTOR_VERSION", version + 1)
+            token = str(document(client, ledger)["edit_token"])
+            assert client.patch(
+                f"/api/research/{ledger}/blocks/section-document-block-1",
+                json={"text": "Wrong.", "expected_document_token": token},
+            ).status_code == 404
+        assert "section-document-block-1" in ledger_anchors()
+
+    # 4. Save, Undo and deferred Delete stay bound to the stored copy they were opened on.
+    august = b"<p>Daily routine.</p><p>August notes.</p>"
+    december = b"<p>Daily routine.</p><p>December notes.</p>"
+    with monkeypatch.context() as mp:
+        other, other_kb, _other_client = owner(tmp_path / "december-source", mp)
+        other_kb.ingest_bytes(december, "december.html", "text/html")
+        december_backup = other.export_snapshot()
+        data, kb, client = owner(tmp_path / "editor", mp)
+        doc_id = int(kb.ingest_bytes(august, "august.html", "text/html")["document_id"])
+        first = f"/api/research/{doc_id}/blocks/section-document-block-1"
+        august_token = str(document(client, doc_id)["edit_token"])
+        assert client.patch(first, json={"text": "Frozen tab.", "expected_text": daily}).status_code == 409
+        assert client.patch(
+            f"/api/research/{doc_id}/blocks/missing", json={"text": "x", "expected_document_token": august_token}
+        ).status_code == 404
+        august_backup = data.export_snapshot()
+        restore(client, december_backup)
+        assert client.patch(
+            first,
+            json={"text": "August appointment at nine.", "expected_text": daily, "expected_document_token": august_token},
+        ).status_code == 409
+        assert texts(client, doc_id) == [daily, "December notes."]
+        restore(client, august_backup)
+        assert client.patch(
+            first, json={"text": "Same bytes.", "expected_text": daily, "expected_document_token": august_token}
+        ).status_code == 409
+        assert client.patch(first, json={"text": "No token after restore."}).status_code == 409
+        saved_token = str(document(client, doc_id)["edit_token"])
+        saved = client.patch(
+            first, json={"text": "Breakfast at nine.", "expected_text": daily, "expected_document_token": saved_token}
+        )
+        assert saved.status_code == 200, saved.text
+        assert cast(dict[str, object], saved.json()["document"])["edit_token"] == saved_token
+        restore(client, august_backup)
+        assert client.patch(
+            first, json={"text": daily, "expected_text": "Breakfast at nine.", "expected_document_token": saved_token}
+        ).status_code == 409
+        assert client.delete(f"/api/research/{doc_id}", params={"expected_document_token": saved_token}).status_code == 409
+        assert texts(client, doc_id) == [daily, "August notes."]
+        current = str(document(client, doc_id)["edit_token"])
+        assert client.delete(f"/api/research/{doc_id}", params={"expected_document_token": current}).status_code == 200
+
+        erased, erased_kb, erased_client = owner(tmp_path / "erased", mp)
+        erased_id = int(erased_kb.ingest_bytes(august, "august.html", "text/html")["document_id"])
+        before_erase = str(document(erased_client, erased_id)["edit_token"])
+        erased.delete_all()
+        reborn = ResearchKB(tmp_path / "erased", embedder=SemanticEmbedder())
+        mp.setattr(server_app, "_research", lambda: reborn)
+        reborn_id = int(reborn.ingest_bytes(august, "august.html", "text/html")["document_id"])
+        assert erased_client.patch(
+            f"/api/research/{reborn_id}/blocks/section-document-block-1",
+            json={"text": "After erase.", "expected_text": daily, "expected_document_token": before_erase},
+        ).status_code == 409
+
+    # 5. People whose names differ only by accents never confirm each other's memory.
+    pairs = (("Alex Peña", "Alex Pena"), ("Alex Hòa", "Alex Hóa"))
+    frames = (
+        ("en", "It sounds like ", "{0} teaches {1} French", "French", "Is that right?", "Yes"),
+        ("es", "Parece que ", "{0} enseña francés a {1}", "francés", "¿Es correcto?", "Sí"),
+        ("pt", "Parece que ", "{0} ensina francês a {1}", "francês", "Entendi direito?", "Sim"),
+    )
+    for form in ("NFC", "NFD"):
+        for _language, frame, pattern, _topic, question, _yes in frames:
+            for raw_one, raw_two in pairs:
+                one = unicodedata.normalize(form, raw_one)
+                two = unicodedata.normalize(form, raw_two)
+                claim = pattern.format(one, two)
+                for reflection in (
+                    f"{frame}{claim}. {question}",
+                    f"I have noticed this across 3 conversations: {claim} Does that feel accurate to you?",
+                ):
+                    insight: DeliveredInsight = {
+                        "insight_id": "one", "delivery_token": "delivery", "claim_kind": "node",
+                        "claim_id": 1, "reflection": reflection,
+                    }
+                    assert reflection_surfaced_in_reply(f"{frame}{claim}. {question}", insight), reflection
+                    for wrong in (pattern.format(two, one), pattern.format(one, one)):
+                        assert not reflection_surfaced_in_reply(f"{frame}{wrong}. {question}", insight), (form, wrong)
+        possessive = "your friend {0} teaches your friend {1} French"
+        named = tuple(unicodedata.normalize(form, name) for name in pairs[0])
+        possessive_insight: DeliveredInsight = {
+            "insight_id": "one", "delivery_token": "delivery", "claim_kind": "node", "claim_id": 1,
+            "reflection": f"It sounds like {possessive.format(*named)}. Is that right?",
+        }
+        assert reflection_surfaced_in_reply(
+            f"It sounds like {possessive.format(*named)}. Is that right?", possessive_insight
+        )
+        assert not reflection_surfaced_in_reply(
+            f"It sounds like {possessive.format(*reversed(named))}. Is that right?", possessive_insight
+        )
+    drift: DeliveredInsight = {
+        "insight_id": "one", "delivery_token": "delivery", "claim_kind": "node", "claim_id": 1,
+        "reflection": "I have noticed this across 3 conversations: José teaches Sam French Does that feel accurate to you?",
+    }
+    assert reflection_surfaced_in_reply("It sounds like Jose teaches Sam French. Is that right?", drift)
+
+    def conversation(
+        root: Path, claim: str, topic: str, reply_text: str, language: str, yes: str, *, receipt: bool
+    ) -> tuple[str, str]:
+        root.mkdir()
+        person = DataSovereignty(root)
+        session = person.store.create_session()
+        node_id: int | None = None
+        for origin in ("first", "first", "second"):
+            node_id = person.model.upsert_node("pattern", claim, session_id=origin)
+        assert node_id is not None
+        assert person.model.propose(node_id)
+        queue = InsightService(person.model)
+        context = ContextAssembler(person.model, person.store, embedder=SemanticTestEmbedder(), insight_service=queue)
+
+        class Responder:
+            async def respond(self, text: str, context: TurnContext, **_kw: object) -> str:
+                if text == topic:
+                    assert context["insight"]
+                    return reply_text
+                return "Okay."
+
+        service = TextTurnService(store=person.store, model=person.model, context=context, responder=Responder())
+
+        def surfaced(*_args: object, **_kwargs: object) -> bool:
+            return True
+
+        async def talk() -> None:
+            if receipt:
+                # An R23 build accepted these replies and recorded a delivery receipt.
+                with patch.object(text_turn, "reflection_surfaced_in_reply", surfaced):
+                    await service.turn(topic, language, session_id=session)
+            else:
+                await service.turn(topic, language, session_id=session)
+            await service.turn(yes, language, session_id=session)
+
+        asyncio.run(talk())
+        node = person.model.get_node(node_id)
+        assert node is not None
+        return str(queue.list()[0]["state"]), str(node["status"])
+
+    for index, (language, frame, pattern, topic, question, yes) in enumerate(frames):
+        for pair_index, (one, two) in enumerate(pairs):
+            claim = pattern.format(one, two)
+            aligned = f"{frame}{claim}. {question}"
+            reversed_reply = f"{frame}{pattern.format(two, one)}. {question}"
+            base = tmp_path / f"names-{index}-{pair_index}"
+            assert conversation(base / "aligned", claim, topic, aligned, language, yes, receipt=False) == (
+                "confirmed", "confirmed"
+            )
+            assert conversation(base / "reversed", claim, topic, reversed_reply, language, yes, receipt=False) == (
+                "queued", "proposed"
+            )
+            outstanding = conversation(base / "receipt", claim, topic, reversed_reply, language, yes, receipt=True)
+            assert outstanding[1] == "proposed", outstanding
+            assert outstanding[0] != "confirmed", outstanding
+            assert conversation(base / "receipt-aligned", claim, topic, aligned, language, yes, receipt=True) == (
+                "confirmed", "confirmed"
+            )

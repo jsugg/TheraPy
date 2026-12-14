@@ -108,21 +108,35 @@ class _MissingResearch:
         return None
 
     def correct_block(
-        self, document_id: int, anchor: str, text: str, *, expected_text: str | None = None
+        self,
+        document_id: int,
+        anchor: str,
+        text: str,
+        *,
+        expected_text: str | None = None,
+        expected_document_token: str | None = None,
     ) -> bool:
-        del document_id, anchor, text, expected_text
+        del document_id, anchor, text, expected_text, expected_document_token
         return False
 
-    def delete_document(self, document_id: int) -> bool:
-        del document_id
+    def delete_document(
+        self, document_id: int, *, expected_document_token: str | None = None
+    ) -> bool:
+        del document_id, expected_document_token
         return False
 
 
 class _CorrectionFailure(_MissingResearch):
     def correct_block(
-        self, document_id: int, anchor: str, text: str, *, expected_text: str | None = None
+        self,
+        document_id: int,
+        anchor: str,
+        text: str,
+        *,
+        expected_text: str | None = None,
+        expected_document_token: str | None = None,
     ) -> bool:
-        del document_id, anchor, text, expected_text
+        del document_id, anchor, text, expected_text, expected_document_token
         raise ValueError("corrected block must contain visible text")
 
 

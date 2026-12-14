@@ -186,7 +186,12 @@ def main(argv: list[str] | None = None) -> int:
             _print_json({"document": document})
             return 0
         if args.command == "research-correct":
-            if not research.correct_block(args.document_id, args.anchor, args.text):
+            current = research.document(args.document_id)
+            token = current.get("edit_token") if current is not None else None
+            if not research.correct_block(
+                args.document_id, args.anchor, args.text,
+                expected_document_token=token if isinstance(token, str) else None,
+            ):
                 raise ValueError("research block not found")
             _print_json({"document": research.document(args.document_id)})
             return 0

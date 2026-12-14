@@ -23,6 +23,7 @@ from uuid import uuid4
 
 from therapy.control_format import check_compatibility
 from therapy.database import open_database_path, owner_key_directory
+from therapy.knowledge.research_ingest import SEARCHABLE_PROFILE_SEPARATOR
 from therapy.knowledge.schema import (
     CLAIM_STATUSES,
     EDGE_TYPES,
@@ -65,6 +66,12 @@ def boundary_matches(pattern: str, text: str) -> bool:
     folded_pattern = fold_boundary_text(pattern)
     if not folded_pattern or not text:
         return False
+    if SEARCHABLE_PROFILE_SEPARATOR in text:
+        # Each viewport's rendered text is matched alone, so words from two layouts never join.
+        return any(
+            boundary_matches(pattern, profile)
+            for profile in text.split(SEARCHABLE_PROFILE_SEPARATOR)
+        )
     folded_text = fold_boundary_text(text)
     if folded_pattern not in folded_text:
         return False

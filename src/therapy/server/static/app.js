@@ -8116,7 +8116,9 @@ function renderBoundaries(boundaries) {
   if (!boundaries.length) root.appendChild(textElement("p", I18n.t("noBoundaries")));
 }
 
+// Drafts belong to one stored copy of a document: a restore or re-upload gets a new token.
 const researchEditDrafts = new Map();
+const researchDraftKey = (path, token) => `${path}#${token || ""}`;
 
 function renderResearchDrafts() {
   const root = $("research-documents");
@@ -8125,7 +8127,8 @@ function renderResearchDrafts() {
   const actions = document.createElement("div");
   actions.className = "research-edit-drafts item-actions";
   for (const draft of researchEditDrafts.values()) {
-    actions.appendChild(actionButton(I18n.t("researchEditDraft"), () => openResearchEditor(draft)));
+    const label = draft.filename ? `${I18n.t("researchEditDraft")} · ${draft.filename}` : I18n.t("researchEditDraft");
+    actions.appendChild(actionButton(label, () => openResearchEditor(draft)));
   }
   root.append(actions);
 }
@@ -8141,12 +8144,16 @@ function renderResearchDetail(detail) {
     const path = `/api/research/${detail.id}/blocks/${encodeURIComponent(block.anchor)}`;
     article.append(actionButton(I18n.t("correct"), () => {
       $("model-detail").close();
-      const draft = researchEditDrafts.get(path);
+      const key = researchDraftKey(path, detail.edit_token);
+      const draft = researchEditDrafts.get(key);
       if (draft && !draft.removed) {
         draft.latest = draft.latest || draft.previous !== block.text;
         draft.previous = block.text;
       }
-      return openResearchEditor(draft || { id: detail.id, path, anchor: block.anchor, previous: block.text, text: block.text });
+      return openResearchEditor(draft || {
+        id: detail.id, path, key, anchor: block.anchor, previous: block.text, text: block.text,
+        edit_token: detail.edit_token, filename: detail.filename || detail.source_title || "",
+      });
     }));
     body.appendChild(article);
   }
@@ -8161,7 +8168,8 @@ async function refreshResearchEditor(draft) {
   if (!draft) return;
   try {
     const detail = (await api(`/api/research/${draft.id}`)).document;
-    const block = detail.blocks?.find((entry) => entry.anchor === draft.anchor);
+    const block = detail.edit_token === draft.edit_token
+      ? detail.blocks?.find((entry) => entry.anchor === draft.anchor) : undefined;
     draft.removed = draft.removed || !block;
     if (block && !draft.removed) {
       draft.latest = draft.latest || draft.previous !== block.text;
@@ -8177,7 +8185,7 @@ function reportResearchEditFailure(error, draft) {
   const stale = error.status === 404 || error.status === 409;
   if (draft) {
     if (error.status === 404) draft.removed = true;
-    researchEditDrafts.set(draft.path, draft);
+    researchEditDrafts.set(draft.key, draft);
     renderResearchDrafts();
   }
   Toast.show({
@@ -8204,17 +8212,18 @@ async function openResearchEditor(draft) {
     multiline: true,
     saveLabel: I18n.t(removed ? "close" : "save"),
     cancelLabel: I18n.t("cancel"),
+    readOnly: Boolean(removed),
   }, { overCrisis: true });
   if (!correction || removed) return;
   const trimmed = correction.trim();
   if (trimmed === previous) {
-    researchEditDrafts.delete(draft.path);
+    researchEditDrafts.delete(draft.key);
     renderResearchDrafts();
     return;
   }
   const patch = (text, expected_text) => api(draft.path, {
     method: "PATCH", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text, expected_text }),
+    body: JSON.stringify({ text, expected_text, expected_document_token: draft.edit_token }),
   });
   try {
     await patch(trimmed, previous);
@@ -8223,7 +8232,7 @@ async function openResearchEditor(draft) {
     if (reportResearchEditFailure(error, draft)) await refreshResearchEditor(draft);
     return;
   }
-  researchEditDrafts.delete(draft.path);
+  researchEditDrafts.delete(draft.key);
   renderResearchDrafts();
   Toast.show({
     message: I18n.t("sourceUpdated"), undoLabel: I18n.t("undo"), duration: 5000,
@@ -8267,7 +8276,15 @@ async function loadResearchDocuments() {
       Toast.show({
         message: I18n.t("changePending"), undoLabel: I18n.t("undo"), duration: 5000,
         onExpire: async () => {
-          await api(`/api/research/${source.id}`, { method: "DELETE" });
+          const token = source.edit_token ? `?expected_document_token=${encodeURIComponent(source.edit_token)}` : "";
+          try {
+            await api(`/api/research/${source.id}${token}`, { method: "DELETE" });
+          } catch (error) {
+            if (error.status !== 409) throw error;
+            await loadResearchDocuments();
+            Toast.show({ message: I18n.t("researchSourceReplaced"), duration: 8000, onError: Toast.reportFailure });
+            return;
+          }
           await loadResearchDocuments();
         },
         onError: Toast.reportFailure,

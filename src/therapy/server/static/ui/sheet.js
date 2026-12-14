@@ -40,6 +40,7 @@
       multiline: config.multiline === true,
     };
     if (Number.isInteger(config.maxLength)) input.maxLength = config.maxLength;
+    if (config.readOnly === true) input.readOnly = true;
     return enqueue({
       title: config.title,
       subtitle: config.subtitle || "",
@@ -298,6 +299,7 @@
     input.dataset.sheetInput = "";
     input.value = config.value;
     if (config.maxLength) input.maxLength = config.maxLength;
+    if (config.readOnly) input.readOnly = true;
     if (!config.multiline) input.type = "text";
     label.append(text, input);
     return label;

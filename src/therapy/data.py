@@ -362,6 +362,11 @@ def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
     ).fetchone() is not None
 
 
+def _is_html_document(row: Mapping[str, object]) -> bool:
+    """An HTML extraction with no visible text is an authoritative empty original."""
+    return str(row.get("filename") or "").casefold().endswith((".html", ".htm"))
+
+
 def _is_json_object(value: object) -> bool:
     if not isinstance(value, str):
         return False
@@ -703,7 +708,7 @@ class DataSovereignty:
                         if has_ver_col
                         else "SELECT doc_id, text FROM research_original_text ORDER BY doc_id"
                     ):
-                        if row["text"]:
+                        if row["text"] is not None:
                             key_id = str(row["doc_id"])
                             research_original_texts[key_id] = str(row["text"])
                             cached_versions[key_id] = (
@@ -745,7 +750,7 @@ class DataSovereignty:
                         )
                     except Exception:
                         continue
-                    if refreshed:
+                    if refreshed or _is_html_document(doc_row):
                         research_original_texts[key_id] = refreshed
                         cached_versions[key_id] = ORIGINAL_TEXT_EXTRACTOR_VERSION
                 key_root = owner_key_directory(self.data_dir, connection)
@@ -1599,7 +1604,7 @@ class DataSovereignty:
                     str(row.get("media_type") or "") or None,
                     raise_on_error=True,
                 )
-                if searchable:
+                if searchable or _is_html_document(row):
                     extracted_original_texts[key_id] = (
                         searchable,
                         ORIGINAL_TEXT_EXTRACTOR_VERSION,
@@ -1759,15 +1764,14 @@ class DataSovereignty:
                     merged_orig: dict[str, tuple[str, int]] = {}
                     if research_original_texts:
                         for key_id, text_val in research_original_texts.items():
-                            if text_val:
-                                ver_val = (
-                                    research_original_text_versions.get(
-                                        key_id, research_original_texts_version
-                                    )
-                                    if research_original_text_versions
-                                    else research_original_texts_version
+                            ver_val = (
+                                research_original_text_versions.get(
+                                    key_id, research_original_texts_version
                                 )
-                                merged_orig[key_id] = (text_val, ver_val)
+                                if research_original_text_versions
+                                else research_original_texts_version
+                            )
+                            merged_orig[key_id] = (text_val, ver_val)
                     for doc_row in retained_tables["research_documents"]:
                         raw_doc_id = doc_row.get("id")
                         if not isinstance(raw_doc_id, int):
@@ -1824,7 +1828,7 @@ class DataSovereignty:
                             )
                         except Exception:
                             continue
-                        if refreshed:
+                        if refreshed or _is_html_document(doc_row):
                             merged_orig[key_id] = (
                                 refreshed,
                                 ORIGINAL_TEXT_EXTRACTOR_VERSION,
@@ -1853,7 +1857,7 @@ class DataSovereignty:
                             if not isinstance(raw_doc_id, int):
                                 continue
                             entry = merged_orig.get(str(raw_doc_id))
-                            if entry is not None and entry[0]:
+                            if entry is not None:
                                 connection.execute(
                                     "INSERT OR REPLACE INTO research_original_text "
                                     "(doc_id, text, extractor_version) VALUES (?, ?, ?)",

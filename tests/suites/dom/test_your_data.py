@@ -897,7 +897,7 @@ def test_research_edit_reports_failures_and_keeps_the_draft(
     source = {"id": 1, "title": "Garden worksheet", "format": "html", "status": "indexed"}
     app.api["/api/research"] = {"documents": [source]}
     app.api["/api/research/1"] = {"document": {
-        "id": 1, "source_title": source["title"], "source_ref": "ref",
+        "id": 1, "source_title": source["title"], "source_ref": "ref", "edit_token": "tok-1",
         "filename": "notes.html", "blocks": [{"anchor": "p1", "text": "Original text."}],
     }}
     bodies: list[object] = []
@@ -906,7 +906,7 @@ def test_research_edit_reports_failures_and_keeps_the_draft(
         bodies.append(route.request.post_data_json)
         if failure in (404, 409):
             app.api["/api/research/1"] = {"document": {
-                "id": 1, "source_title": source["title"], "source_ref": "ref",
+                "id": 1, "source_title": source["title"], "source_ref": "ref", "edit_token": "tok-1",
                 "filename": "notes.html", "blocks": [] if failure == 404 else [
                     {"anchor": "p1", "text": "Latest text."}
                 ],
@@ -933,7 +933,9 @@ def test_research_edit_reports_failures_and_keeps_the_draft(
     expect(sheet).to_be_hidden()
     toast = page.locator(".toast.show")
     expect(toast).to_contain_text(message)
-    assert bodies == [{"text": "Kept draft.", "expected_text": "Original text."}]
+    assert bodies == [
+        {"text": "Kept draft.", "expected_text": "Original text.", "expected_document_token": "tok-1"}
+    ]
     assert toast.evaluate("""el => {
         const box = el.getBoundingClientRect();
         return box.left >= 0 && box.right <= innerWidth &&
@@ -946,9 +948,138 @@ def test_research_edit_reports_failures_and_keeps_the_draft(
     if failure == 200:
         expect(toast).to_contain_text("This paragraph changed")
         assert bodies == [
-            {"text": "Kept draft.", "expected_text": "Original text."},
-            {"text": "Original text.", "expected_text": "Kept draft."},
+            {"text": "Kept draft.", "expected_text": "Original text.", "expected_document_token": "tok-1"},
+            {"text": "Original text.", "expected_text": "Kept draft.", "expected_document_token": "tok-1"},
         ]
     else:
         expect(field).to_have_value("Kept draft.")
     assert page.evaluate("() => window.__researchRejections") == []
+
+
+@pytest.mark.parametrize("width", [320, 414, 1024])
+def test_research_editor_and_delete_refuse_a_document_replaced_by_restore(
+    app: AppHarness, data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, width: int
+) -> None:
+    """R23 P1 #2: Save, Undo and deferred Delete never land on a document a restore put in its place."""
+    import json
+    from typing import cast
+    from urllib.parse import urlsplit
+
+    import httpx
+    from fastapi.testclient import TestClient
+    from playwright.sync_api import expect
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.suites.integration.test_research import SemanticEmbedder
+    from therapy.data import DataSovereignty
+    from therapy.knowledge.research import ResearchKB
+    from therapy.server import app as server_app
+
+    page = app.page
+    page.set_viewport_size({"width": width, "height": 740})
+    _reset_app_singletons()
+    _stub_workspace(app)
+    kb = ResearchKB(data_dir, embedder=SemanticEmbedder())
+    monkeypatch.setattr(server_app, "_research", lambda: kb)
+    doc_id = int(kb.ingest_bytes(
+        b"<p>Daily routine.</p><p>August notes.</p>", "august.html", "text/html"
+    )["document_id"])
+    august = DataSovereignty(data_dir).export_snapshot()
+    other = tmp_path / "december-installation"
+    other.mkdir()
+    ResearchKB(other, embedder=SemanticEmbedder()).ingest_bytes(
+        b"<p>Daily routine.</p><p>December notes.</p>", "december.html", "text/html"
+    )
+    december = DataSovereignty(other).export_snapshot()
+    writes: list[tuple[str, str, object, int]] = []
+
+    with TestClient(server_app.app) as client:
+        def restore(snapshot: dict[str, object]) -> None:
+            response = cast(httpx.Response, client.post(  # pyright: ignore[reportUnknownMemberType]
+                "/api/data/restore",
+                files={"file": ("backup.json", json.dumps(snapshot).encode("utf-8"), "application/json")},
+            ))
+            assert response.status_code == 200, response.text
+
+        def stored() -> list[str]:
+            response = cast(httpx.Response, client.get(f"/api/research/{doc_id}"))  # pyright: ignore[reportUnknownMemberType]
+            blocks = cast(list[dict[str, object]], response.json()["document"]["blocks"])
+            return [str(block["text"]) for block in blocks]
+
+        def forward(route: Route) -> None:
+            request = route.request
+            parts = urlsplit(request.url)
+            target = parts.path + (f"?{parts.query}" if parts.query else "")
+            payload = cast(object, request.post_data_json) if request.post_data else None
+            response = cast(httpx.Response, client.request(  # pyright: ignore[reportUnknownMemberType]
+                request.method, target, json=payload
+            ))
+            if request.method in {"PATCH", "DELETE"}:
+                writes.append((request.method, target, payload, response.status_code))
+            route.fulfill(status=response.status_code, content_type="application/json", body=response.content)
+
+        page.route("**/api/research**", forward)
+        _open_data_panel(app)
+        sheet = page.locator(".sheet[role=dialog]")
+        field = sheet.locator("[data-sheet-input]")
+        toast = page.locator(".toast.show")
+
+        def open_editor() -> None:
+            page.locator("#research-documents article button").first.click()
+            page.locator("#model-detail-body article button").first.click()
+            expect(sheet).to_be_visible()
+
+        open_editor()
+        expect(field).to_have_value("Daily routine.")
+        field.fill("August appointment at nine.")
+        restore(december)
+        sheet.locator('[data-id="save"]').click()
+        expect(toast).to_contain_text("This paragraph changed")
+        method, _target, body, status = writes[-1]
+        assert (method, status) == ("PATCH", 409)
+        assert cast(dict[str, object], body)["expected_document_token"]
+        assert stored() == ["Daily routine.", "December notes."]
+        toast.get_by_role("button").click()
+        expect(field).to_have_value("August appointment at nine.")
+        assert field.evaluate("el => el.readOnly")
+        sheet.locator('[data-id="save"]').click()
+        expect(sheet).to_be_hidden()
+        assert len(writes) == 1
+        expect(page.locator(".research-edit-drafts")).to_contain_text("august.html")
+        open_editor()
+        expect(field).to_have_value("Daily routine.")
+        sheet.locator("button.ghost").click()
+        expect(sheet).to_be_hidden()
+
+        restore(august)
+        page.evaluate("() => loadResearchDocuments()")
+        open_editor()
+        field.fill("Breakfast at nine.")
+        sheet.locator('[data-id="save"]').click()
+        expect(toast).to_contain_text("Source updated")
+        saved = writes[-1]
+        assert (saved[0], saved[3]) == ("PATCH", 200)
+        restore(august)
+        toast.get_by_role("button").click()
+        expect(page.locator(".toast.show")).to_contain_text("latest text was kept")
+        undo = writes[-1]
+        assert (undo[0], undo[3]) == ("PATCH", 409)
+        assert cast(dict[str, object], undo[2])["expected_document_token"] == cast(
+            dict[str, object], saved[2]
+        )["expected_document_token"]
+        assert stored() == ["Daily routine.", "August notes."]
+
+        page.evaluate("() => loadResearchDocuments()")
+        page.locator("#research-documents article button").nth(2).click()
+        sheet.locator('[data-id="confirm"]').click()
+        expect(page.locator(".toast.show")).to_contain_text("Change pending")
+        restore(august)
+        expect(page.locator(".toast.show")).to_contain_text("Nothing was deleted", timeout=10_000)
+        deleted = writes[-1]
+        assert deleted[0] == "DELETE"
+        assert "expected_document_token=" in deleted[1]
+        assert deleted[3] == 409
+        assert stored() == ["Daily routine.", "August notes."]
+        assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
