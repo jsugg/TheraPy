@@ -5060,6 +5060,11 @@ def test_r17_archive_seal_authority_and_validation(
                 ("observation_source_turns", {f"0{observation}": turn}),
                 ("observation_source_turns", {observation: assistant}),
                 ("observation_source_turns", {str(int(observation) + 1000): turn}),
+                ("ambiguous_observation_turns", [assistant]),
+                ("ambiguous_observation_turns", [True]),
+                ("ambiguous_observations", [int(observation)]),
+                ("ambiguous_observations", [int(observation) + 1000]),
+                ("ambiguous_observations", None),
             ]
             for key, value in malformed:
                 assert _restore(client, {**snapshot, key: value}) == 422, (key, value)
@@ -5164,6 +5169,13 @@ def test_r17_two_turn_cohorts_adopt_only_a_provable_row(tmp_path: Path, order: s
     assert notes[0] == (row, None)
     assert [key for _, key in notes[1:]] == [f"http-turn:{sid}:{turns[order[0]]}"]
     assert set(_user_states(data.data_dir, sid).values()) == {"recorded"}
+    snapshot = data.export_snapshot()
+    assert snapshot["ambiguous_observations"] == [row]
+    assert snapshot["ambiguous_observation_turns"] == [turns[order[1]]]
+    data.restore_snapshot(snapshot)
+    restored = data.export_snapshot()
+    assert restored["ambiguous_observations"] == [row]
+    assert restored["ambiguous_observation_turns"] == [turns[order[1]]]
 
 
 @pytest.mark.parametrize("roundtrip", [False, True], ids=["in-place", "restored"])
@@ -5325,3 +5337,225 @@ def test_r17_a_stale_earlier_voice_commit_retries_the_followup(
     assert failures == [voice]
     assert sorted(cast(int, row["answers_turn_id"]) for row in answers) == sorted([voice, cast(int, follow)])
     assert answers[-1]["id"] == reply.json()["answer_id"]
+
+
+@pytest.mark.parametrize(
+    ("rule", "key_available", "delivered"),
+    [
+        ("remembered", True, False),
+        ("member", True, False),
+        ("my remembered words", True, False),
+        ("Zebra", True, True),
+        ("Zebra", False, False),
+    ],
+    ids=["word", "substring", "phrase", "unrelated", "missing-key"],
+)
+def test_r14_purge_since_seal_keeps_pending_voice_out_of_memory(
+    tmp_path: Path, rule: str, key_available: bool, delivered: bool
+) -> None:
+    from therapy.knowledge.schema import TOMBSTONE_KEY_FILE
+
+    data = DataSovereignty(tmp_path)
+    sid = data.store.create_session()
+    words = "These are my remembered words."
+    turn = data.store.add_turn(sid, "user", "voice", "en", words, pending_observation=True)
+    assert _seal_row(tmp_path) == (OBSERVATION_SEAL_VERSION, "original", 0)
+    assert _user_states(tmp_path, sid) == {turn: "pending"}
+    assert _notes(tmp_path, sid) == []
+
+    # R14 added and removed the rule while the recording was still pending.
+    # Its only lasting write here is the purge event, with the seal untouched.
+    with closing(_owner_db(tmp_path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO privacy_purge_events (boundary_digest, graph_claims_removed, "
+            "inbox_rows_removed, summaries_removed, research_documents_removed, created_at) "
+            "VALUES (?, 0, 0, 0, 0, '2099-01-01T00:00:00+00:00')",
+            (data.model.digest(f"boundary:{rule}"),),
+        )
+    if not key_available:
+        (tmp_path / TOMBSTONE_KEY_FILE).unlink()
+
+    reopened = DataSovereignty(tmp_path)
+    assert _user_states(tmp_path, sid) == {turn: "pending" if delivered else "recorded"}
+    assert _seal_row(tmp_path) == (OBSERVATION_SEAL_VERSION, "original", 1)
+    assert _exported_notes(reopened.export_snapshot(), sid) == ([(words, None)] if delivered else [])
+    assert _user_states(tmp_path, sid) == {turn: "recorded"}
+
+
+def test_startup_delivers_completed_members_pending_voice(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.accounts_mode import accounts_required
+    from therapy.accounts.catalog import catalog_for
+    from therapy.server import app as server_app
+
+    catalog = catalog_for(data_dir)
+    invite, _ = catalog.create_invitation(ttl_seconds=3600)
+    member = catalog.sign_in_with_provider("https://issuer.test", "memory-member", None, invitation=invite)
+    member_root = catalog.account_root(member)
+    assert member_root is not None
+    outstanding: list[tuple[Path, str, int, str]] = []
+    for label, root in [("owner", data_dir), ("member", member_root)]:
+        data = DataSovereignty(root)
+        sid = data.store.create_session()
+        words = f"My {label} recording."
+        tid = data.store.add_turn(
+            sid, "user", "voice", "en", words, client_turn_id="my-recording",
+            pending_observation=True,
+        )
+        data.store.commit_answer(sid, tid, "voice", "en", "I heard you.")
+        assert _user_states(root, sid) == {tid: "pending"}
+        assert _notes(root, sid) == []
+        outstanding.append((root, sid, tid, words))
+        data.store.invalidate_connections()
+        data.model.invalidate_connections()
+
+    _reset_app_singletons()
+    with accounts_required(monkeypatch), TestClient(server_app.app):
+        for root, sid, tid, words in outstanding:
+            assert _user_states(root, sid) == {tid: "recorded"}
+            with closing(_owner_db(root)) as connection:
+                assert [tuple(row) for row in connection.execute(
+                    "SELECT text, client_turn_id FROM observation_inbox WHERE session_id = ?", (sid,)
+                )] == [(words, "my-recording")]
+    _reset_app_singletons()
+
+
+@pytest.mark.parametrize("field", ["text", "language", "client_turn_id"])
+def test_restore_refuses_a_contradictory_source_link(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.server import app as server_app
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    data = DataSovereignty(data_dir)
+    sid, turns, _ = _r10_cohort(data, "ab")
+    assert _replay_legacy(data.model, sid, turns["a"]) is not None
+    before = data.export_snapshot()
+    archive = data.export_snapshot()
+    [observation] = cast(dict[str, list[dict[str, object]]], archive["tables"])["observation_inbox"]
+    observation["client_turn_id"] = f"http-turn:{sid}:{turns['b']}"
+    observation[field] = {
+        "text": "I sail a boat.",
+        "language": "pt",
+        "client_turn_id": f"http-turn:{sid}:{turns['a']}",
+    }[field]
+    archive["observation_source_turns"] = {str(observation["id"]): turns["b"]}
+    generation = data.store.transcript_generation()
+
+    with TestClient(server_app.app) as raw:
+        client = cast(HttpTestClient, raw)
+        response = client.post(
+            "/api/data/restore",
+            files={"file": ("archive.json", json.dumps(archive).encode(), "application/json")},
+        )
+        assert response.status_code == 422, response.text
+        after = cast(dict[str, object], client.get("/api/data/export").json())
+        assert data.store.transcript_generation() == generation
+        assert after["tables"] == before["tables"]
+        assert after["observation_source_turns"] == before["observation_source_turns"]
+
+
+def test_legacy_replay_discards_a_stale_source_link_and_records_the_missing_fact(tmp_path: Path) -> None:
+    data = DataSovereignty(tmp_path)
+    sid = data.store.create_session()
+    apples = data.store.add_turn(sid, "user", "text", "en", "I grow apples.", client_turn_id="apple")
+    boat = data.store.add_turn(sid, "user", "text", "en", "I sail a boat.", client_turn_id="boat")
+    row = _replay_legacy(data.model, sid, apples, "I grow apples.")
+    assert row is not None
+    with closing(_owner_db(tmp_path)) as connection, connection:
+        connection.execute(
+            "UPDATE observation_sources SET turn_id = ? WHERE observation_id = ?", (boat, row),
+        )
+    replay = _replay_legacy(data.model, sid, boat, "I sail a boat.")
+    assert replay is not None
+    assert replay != row
+    snapshot = data.export_snapshot()
+    assert snapshot["observation_source_turns"] == {str(replay): boat}
+    assert _exported_notes(snapshot, sid) == [
+        ("I grow apples.", f"http-turn:{sid}:{apples}"),
+        ("I sail a boat.", f"http-turn:{sid}:{boat}"),
+    ]
+
+
+@pytest.mark.parametrize("plan", ["arbr", "arbcr"], ids=["r17-pruned-key", "r18-pruned-adoption"])
+def test_retention_does_not_make_a_settled_turn_compete_for_unowned_rows(
+    tmp_path: Path, plan: str
+) -> None:
+    data = DataSovereignty(tmp_path)
+    sid, turns, [first, remaining] = _r10_cohort(data, plan)
+    if plan == "arbr":
+        # R17 kept the key on the adopted row and marked the turn recorded.
+        with closing(_owner_db(tmp_path)) as connection, connection:
+            connection.execute(
+                "UPDATE observation_inbox SET client_turn_id = ? WHERE id = ?",
+                (f"http-turn:{sid}:{turns['a']}", first),
+            )
+            connection.execute("UPDATE turns SET observation_state = 'recorded' WHERE id = ?", (turns["a"],))
+    else:
+        assert _replay_legacy(data.model, sid, turns["a"]) == first
+    assert _notes(tmp_path, sid) == [(first, f"http-turn:{sid}:{turns['a']}"), (remaining, None)]
+
+    with closing(_owner_db(tmp_path)) as connection, connection:
+        connection.execute(
+            "UPDATE observation_inbox SET processed_at = '2001-01-01T00:00:00+00:00' WHERE id = ?",
+            (first,),
+        )
+    assert data.model.prune_processed_observations() == 1
+    for name in plan.replace("r", "")[1:]:
+        _replay_legacy(data.model, sid, turns[name])
+    notes = _notes(tmp_path, sid)
+    if plan == "arbr":
+        assert notes == [(remaining, f"http-turn:{sid}:{turns['b']}")]
+    else:
+        assert notes[0] == (remaining, None)
+        assert len(notes) == 2
+    assert set(_user_states(tmp_path, sid).values()) == {"recorded"}
+
+
+@pytest.mark.parametrize("original_writers", ["ac", "bd"])
+def test_four_legacy_turns_keep_ambiguous_rows_unkeyed_in_every_replay_order(
+    tmp_path: Path, original_writers: str
+) -> None:
+    from itertools import permutations
+
+    data = DataSovereignty(tmp_path)
+    sid = data.store.create_session()
+    turns: dict[str, int] = {}
+    submitted: dict[str, str] = {}
+    original: list[int] = []
+    for name in "abcd":
+        submitted[name] = _PORTO
+        turns[name] = data.store.add_turn(
+            sid, "user", "text", "en", submitted[name], client_turn_id=f"http/{name}",
+        )
+        data.store.commit_answer(sid, turns[name], "text", "en", "Noted.")
+        if name in "bd":
+            # Either earlier identical message could have supplied each legacy write.
+            writer = original_writers[len(original)]
+            row = data.model.add_observation(submitted[writer], session_id=sid, language="en")
+            assert row is not None
+            original.append(row)
+
+    seed = data.export_snapshot()
+    expected = [(row, None) for row in original]
+    for order in permutations("abcd"):
+        data.restore_snapshot(seed)
+        for index, name in enumerate(order):
+            _replay_legacy(data.model, sid, turns[name])
+            if index == 0:
+                data.restore_snapshot(data.export_snapshot())
+        notes = _notes(tmp_path, sid)
+        assert notes[:2] == expected, order
+        assert len(notes) == 4, order
+        assert set(_user_states(tmp_path, sid).values()) == {"recorded"}, order

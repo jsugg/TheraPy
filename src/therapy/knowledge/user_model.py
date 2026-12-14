@@ -508,7 +508,7 @@ class UserModel:
                         # Settle what the seal no longer vouches for before this
                         # purge becomes part of the history it names.
                         connection.execute("BEGIN IMMEDIATE")
-                        repair_observation_seal(connection)
+                        repair_observation_seal(connection, data_dir=self.data_dir)
                     connection.execute(
                         """
                         INSERT INTO boundaries (kind, value, created_at)
@@ -1007,7 +1007,10 @@ class UserModel:
             row
             for row in connection.execute(
                 """
-                SELECT id, ts, modality, client_turn_id, observation_state, text FROM turns
+                SELECT id, ts, modality, client_turn_id, observation_state, text,
+                    EXISTS (SELECT 1 FROM ambiguous_observation_turns WHERE turn_id = turns.id)
+                    AS ambiguous
+                FROM turns
                 WHERE role = 'user' AND session_id = ? AND language IS ?
                 ORDER BY id ASC
                 """,
@@ -1019,7 +1022,11 @@ class UserModel:
             row
             for row in connection.execute(
                 """
-                SELECT id, created_at, client_turn_id, text FROM observation_inbox
+                SELECT id, created_at, client_turn_id, text,
+                    EXISTS (
+                        SELECT 1 FROM ambiguous_observations WHERE observation_id = observation_inbox.id
+                    ) AS ambiguous
+                FROM observation_inbox
                 WHERE session_id = ? AND language IS ?
                 ORDER BY id ASC
                 """,
@@ -1056,18 +1063,33 @@ class UserModel:
             return None if found is None else int(found["id"])
 
         own_turn = next((turn for turn in turns if int(turn["id"]) == source), None)
+        own_key = (
+            None
+            if own_turn is None
+            else self._pending_turn_key(
+                session_id, source, str(own_turn["modality"]),
+                cast(str | None, own_turn["client_turn_id"]),
+            )
+        )
         own_row = linked_turns.get(source)
+        if own_row is not None and not any(
+            int(row["id"]) == own_row
+            and (row["client_turn_id"] is None or row["client_turn_id"] == own_key)
+            for row in rows
+        ):
+            connection.execute("DELETE FROM observation_sources WHERE turn_id = ?", (source,))
+            if own_key is not None:
+                connection.execute(
+                    "UPDATE observation_inbox SET client_turn_id = NULL "
+                    "WHERE id = ? AND client_turn_id = ?",
+                    (own_row, own_key),
+                )
+            del linked_rows[own_row]
+            del linked_turns[source]
+            own_row = None
         if own_row is None and own_turn is not None:
             own_row = keyed_row(own_turn)
         if own_row is not None:
-            own_key = (
-                None
-                if own_turn is None
-                else self._pending_turn_key(
-                    session_id, source, str(own_turn["modality"]),
-                    cast(str | None, own_turn["client_turn_id"]),
-                )
-            )
             if own_key is not None and connection.execute(
                 "SELECT 1 FROM observation_inbox WHERE client_turn_id = ?", (own_key,)
             ).fetchone() is None:
@@ -1107,12 +1129,11 @@ class UserModel:
             if turn["observation_state"] is None:
                 open_turns.append(turn)
             elif turn["observation_state"] == "recorded" and (
-                last_purge is None
-                or str(turn["ts"]) >= last_purge
+                turn["ambiguous"] or (turn["modality"] == "voice" and turn["client_turn_id"] is None)
+            ) and (
+                last_purge is None or str(turn["ts"]) >= last_purge
                 or any(str(row["created_at"]) >= str(turn["ts"]) for row in unowned)
             ):
-                # Recorded with neither a key nor a link: an unnamed voice turn
-                # or one settled here before, each holding an unowned row.
                 settled_turns.append(turn)
         if not any(int(turn["id"]) == source for turn in open_turns):
             return False, None
@@ -1142,20 +1163,31 @@ class UserModel:
         }
         open_ids = [int(turn["id"]) for turn in open_turns]
 
-        def record(turn_ids: Sequence[int]) -> None:
-            for turn_id in turn_ids:
-                connection.execute(
-                    "UPDATE turns SET observation_state = 'recorded' WHERE id = ?",
-                    (turn_id,),
-                )
+        def record_ambiguous(turn_ids: Sequence[int]) -> None:
+            values = [(turn_id,) for turn_id in turn_ids]
+            connection.executemany(
+                "INSERT OR IGNORE INTO ambiguous_observation_turns (turn_id) VALUES (?)",
+                values,
+            )
+            connection.executemany(
+                "UPDATE turns SET observation_state = 'recorded' WHERE id = ?",
+                values,
+            )
 
         size = _matching_size(adjacency, adjacency)
+        assignable = {int(row["id"]) for row in unowned if not row["ambiguous"]}
         forced = [
             (turn_id, row_id)
             for turn_id in open_ids
             for row_id in adjacency[turn_id]
-            if _matching_size(adjacency, adjacency, skip_edge=(turn_id, row_id)) < size
+            if row_id in assignable
+            and _matching_size(adjacency, adjacency, skip_edge=(turn_id, row_id)) < size
         ]
+        taken = {row_id for _, row_id in forced}
+        connection.executemany(
+            "INSERT OR IGNORE INTO ambiguous_observations (observation_id) VALUES (?)",
+            [(row_id,) for row_id in assignable - taken],
+        )
         adopted: int | None = None
         for turn_id, row_id in forced:
             key = keys[turn_id]
@@ -1169,16 +1201,18 @@ class UserModel:
                 "INSERT OR IGNORE INTO observation_sources (observation_id, turn_id) VALUES (?, ?)",
                 (row_id, turn_id),
             )
-            record([turn_id])
+            connection.execute(
+                "UPDATE turns SET observation_state = 'recorded' WHERE id = ?", (turn_id,),
+            )
             if turn_id == source:
                 adopted = row_id
         if adopted is not None:
             return True, adopted
-        taken = {row_id for _, row_id in forced}
+        adopted_turns = {turn_id for turn_id, _ in forced}
         remaining = {
             turn_id: [row_id for row_id in rows_of if row_id not in taken]
             for turn_id, rows_of in adjacency.items()
-            if turn_id not in {turn for turn, _ in forced}
+            if turn_id not in adopted_turns
         }
         open_ids = [turn_id for turn_id in open_ids if turn_id in remaining]
         size = _matching_size(remaining, remaining)
@@ -1188,9 +1222,9 @@ class UserModel:
             # own. Turns whose whole component the rows still cover are done.
             for component in _components(remaining, others):
                 if _matching_size(remaining, component) == len(component):
-                    record([turn_id for turn_id in component if turn_id in open_ids])
+                    record_ambiguous([turn_id for turn_id in component if turn_id in open_ids])
             return False, None
-        record(
+        record_ambiguous(
             [
                 turn_id
                 for turn_id in open_ids
@@ -1212,6 +1246,26 @@ class UserModel:
         if (client_turn_id or "").startswith("webrtc-text:"):
             return client_turn_id
         return f"http-turn:{session_id}:{turn_id}"
+
+    @staticmethod
+    def observation_matches_turn(
+        observation: Mapping[str, object], turn: Mapping[str, object]
+    ) -> bool:
+        """Whether an archived observation agrees with the turn it names."""
+        sid, tid, own_key = turn.get("session_id"), turn.get("id"), turn.get("client_turn_id")
+        if not isinstance(sid, str) or type(tid) is not int:
+            return False
+        key = observation.get("client_turn_id")
+        return (
+            observation.get("session_id") == sid
+            and str(observation.get("text") or "").strip() == str(turn.get("text") or "").strip()
+            and observation.get("language") == turn.get("language")
+            and (
+                key is None or key == UserModel._pending_turn_key(
+                    sid, tid, str(turn.get("modality")), own_key if isinstance(own_key, str) else None,
+                )
+            )
+        )
 
     def _drain_pending_turns_tx(
         self,

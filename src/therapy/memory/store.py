@@ -24,21 +24,23 @@ import time
 import uuid
 import wave
 from array import array
-from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import lru_cache
 from io import BufferedReader, BytesIO
+from itertools import islice
 from pathlib import Path
 from time import time as _display_wall_time
 from typing import Final, Literal, NamedTuple, ParamSpec, TypeVar, cast
+from unicodedata import category
 
 from therapy import write_fence
 from therapy.accounts.catalog import deployment_root
 from therapy.control_format import check_compatibility
-from therapy.database import open_database_path, owner_generation
+from therapy.database import open_database_path, owner_generation, owner_key_directory
 from therapy.dialogue.persona import persona_for
 from therapy.dialogue.styles import (
     CONVERSATION_STYLES,
@@ -50,6 +52,11 @@ from therapy.extensions import (
     ReadingComfort,
     VoiceTiming,
     worker_policies,
+)
+from therapy.knowledge.schema import (
+    TOMBSTONE_KEY_FILE,
+    normalize_statement,
+    tombstone_digest,
 )
 from therapy.lifecycle import (
     account_for_root,
@@ -1607,9 +1614,12 @@ class MemoryStore:
             # seal cannot vouch for; they get the fallback, stamped atomically.
             if not observation_seal_current(connection):
                 with _voice_write(connection):
-                    repair_observation_seal(connection)
-            if _table_present(connection, "observation_inbox") and not _table_present(
-                connection, "observation_sources"
+                    repair_observation_seal(connection, data_dir=self.data_dir)
+            if _table_present(connection, "observation_inbox") and any(
+                not _table_present(connection, table)
+                for table in (
+                    "observation_sources", "ambiguous_observation_turns", "ambiguous_observations"
+                )
             ):
                 with _voice_write(connection):
                     ensure_observation_sources(connection)
@@ -6226,12 +6236,86 @@ def stamp_observation_seal(connection: sqlite3.Connection) -> None:
     )
 
 
-def repair_observation_seal(connection: sqlite3.Connection) -> bool:
+def _purge_candidates(text: str) -> Iterator[str]:
+    normalized = normalize_statement(text)
+    yield normalized
+    words = normalized.split()
+    stripped_words = [
+        stripped
+        for word in words
+        if (stripped := "".join(char for char in word if not category(char).startswith("P")))
+    ]
+    for length in range(1, 9):
+        for tokens in (words, stripped_words):
+            for start in range(len(tokens) - length + 1):
+                yield " ".join(tokens[start : start + length])
+    short = len(normalized) <= 160
+    parts = dict.fromkeys(
+        (normalized, *(word for word in stripped_words if word not in words))
+        if short else (*words, *stripped_words)
+    )
+    for part in parts:
+        for start in range(len(part) - 1):
+            for end in range(start + 2, min(len(part), start + 64) + 1):
+                yield part[start:end].strip()
+
+
+def _matches_purge_digest(text: str, key: bytes, digests: set[str]) -> bool:
+    seen: set[str] = set()
+    for candidate in islice(_purge_candidates(text), 12_288):
+        if not candidate or candidate in seen:
+            continue
+        if tombstone_digest(key, f"boundary:{candidate}") in digests:
+            return True
+        seen.add(candidate)
+        if len(seen) == 8_192:
+            break
+    return False
+
+
+def _seal_purged_pending_turns(
+    connection: sqlite3.Connection, data_dir: Path | None, seal_max_purge_id: int
+) -> None:
+    digests = {
+        str(row[0])
+        for row in connection.execute(
+            "SELECT boundary_digest FROM privacy_purge_events WHERE id > ?",
+            (seal_max_purge_id,),
+        )
+    }
+    pending = connection.execute(
+        "SELECT id, text FROM turns WHERE role = 'user' AND observation_state = 'pending'"
+    ).fetchall()
+    if not digests or not pending:
+        return
+    key = b""
+    if data_dir is not None:
+        with suppress(OSError):
+            path = owner_key_directory(data_dir, connection) / TOMBSTONE_KEY_FILE
+            key = confined_data_path(path).read_bytes()
+    if len(key) != 32:
+        connection.execute(
+            "UPDATE turns SET observation_state = 'recorded' "
+            "WHERE role = 'user' AND observation_state = 'pending'"
+        )
+        return
+    connection.executemany(
+        "UPDATE turns SET observation_state = 'recorded' WHERE id = ?",
+        [
+            (int(turn[0]),)
+            for turn in pending
+            if _matches_purge_digest(str(turn[1] or ""), key, digests)
+        ],
+    )
+
+
+def repair_observation_seal(
+    connection: sqlite3.Connection, *, data_dir: Path | None = None
+) -> bool:
     """Reapply the purge fallback when the seal no longer vouches for this database.
 
-    Runs in the caller's write transaction. A database never sealed gives up its
-    pending turns too; once sealed, only a sealing build wrote them, and an older
-    build's restore or purge since then left only NULL turns to doubt.
+    Runs in the caller's write transaction. Pending turns survive an older build's
+    intervening purge only when its digests leave those turns eligible.
     """
     if observation_seal_current(connection):
         return False
@@ -6243,7 +6327,8 @@ def repair_observation_seal(connection: sqlite3.Connection) -> bool:
         )
         and privacy_history_exists(connection)
     ):
-        if observation_seal_version(connection) < 1:
+        version, _, seal_max_purge_id = _observation_seal_row(connection)
+        if version < 1:
             connection.execute(
                 "UPDATE turns SET observation_state = 'recorded' WHERE role = 'user' AND "
                 "(observation_state IS NULL OR observation_state = 'pending')"
@@ -6253,18 +6338,28 @@ def repair_observation_seal(connection: sqlite3.Connection) -> bool:
                 "UPDATE turns SET observation_state = 'recorded' "
                 "WHERE role = 'user' AND observation_state IS NULL"
             )
+            if current_max_purge_id(connection) > seal_max_purge_id:
+                _seal_purged_pending_turns(connection, data_dir, seal_max_purge_id)
     stamp_observation_seal(connection)
     return True
 
 
 def ensure_observation_sources(connection: sqlite3.Connection) -> bool:
-    """Install the link from an observation to the turn that wrote it; whether it exists."""
+    """Install the internal tables for reconciling observations with their turns."""
     if not (_table_present(connection, "observation_inbox") and _table_present(connection, "turns")):
-        return _table_present(connection, "observation_sources")
+        return False
     connection.execute(
         "CREATE TABLE IF NOT EXISTS observation_sources ("
         "observation_id INTEGER PRIMARY KEY REFERENCES observation_inbox(id) ON DELETE CASCADE, "
         "turn_id INTEGER NOT NULL UNIQUE REFERENCES turns(id) ON DELETE CASCADE)"
+    )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS ambiguous_observation_turns ("
+        "turn_id INTEGER PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE)"
+    )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS ambiguous_observations ("
+        "observation_id INTEGER PRIMARY KEY REFERENCES observation_inbox(id) ON DELETE CASCADE)"
     )
     return True
 

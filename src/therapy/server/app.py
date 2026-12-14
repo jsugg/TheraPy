@@ -2069,9 +2069,28 @@ def _store(data_dir: Path | None) -> MemoryStore:
 def _recover_voice_intakes() -> None:
     """Return the turns a stopped run left claimed to whoever takes them next, and
     write what turns from before this start still owe memory, without waiting on traffic."""
-    _store().recover_voice_intakes()
+    from therapy.database import LEGACY_DATABASE_NAME, database_path
+
+    owner = _store()
+    owner.recover_voice_intakes()
     with suppress(OSError, RuntimeError, sqlite3.Error):
         _model().drain_pending_turn_observations(busy_timeout_ms=1500)
+    try:
+        members = member_accounts(owner.data_dir)
+    except (OSError, RuntimeError, sqlite3.Error):
+        return
+    for account_id, _ in members:
+        with suppress(KeyError, OSError, RuntimeError, sqlite3.Error):
+            root = catalog_for(owner.data_dir).active_account_root(account_id)
+            if root is None or not (
+                database_path(root).is_file() or (root / LEGACY_DATABASE_NAME).is_file()
+            ):
+                continue
+            with acting_for(account_id, root):
+                store = _store()
+                with suppress(OSError, RuntimeError, sqlite3.Error):
+                    store.recover_voice_intakes()
+                _model().drain_pending_turn_observations(busy_timeout_ms=1500)
 
 
 @per_account

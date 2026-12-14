@@ -10,7 +10,7 @@ import shutil
 import sqlite3
 import time
 import wave
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from functools import partial
@@ -553,22 +553,26 @@ class DataSovereignty:
                 return
             connection.execute("PRAGMA busy_timeout=1500")
             connection.execute("BEGIN IMMEDIATE")
-            repair_observation_seal(connection)
+            repair_observation_seal(connection, data_dir=self.data_dir)
 
     def export_snapshot(self) -> dict[str, object]:
         """Return complete inspectable personal rows and owner-owned source/audio files."""
         # Before anything drains or is materialized from turns the seal may no
         # longer vouch for; an archive says sealed only if it still holds.
-        with suppress(OSError, sqlite3.Error):
-            self._repair_observation_seal()
-        with suppress(OSError, sqlite3.Error):
-            self.model.drain_pending_turn_observations(busy_timeout_ms=1500)
+        model = cast(UserModel | None, getattr(self, "model", None))
+        if model is not None:
+            with suppress(OSError, sqlite3.Error):
+                self._repair_observation_seal()
+                model.drain_pending_turn_observations(busy_timeout_ms=1500)
         with _sovereignty_stage("export", "tables"):
             with self._connect() as connection:
                 connection.execute("BEGIN")
                 raw_turns: list[dict[str, object]] = []
                 tables: dict[str, list[dict[str, object]]] = {}
                 for table in TABLES:
+                    if table == "observation_inbox" and not _table_exists(connection, table):
+                        tables[table] = []
+                        continue
                     rows = [_sqlite_row(row) for row in connection.execute(f"SELECT * FROM {table}")]
                     if table == "turns":
                         raw_turns = rows
@@ -595,14 +599,31 @@ class DataSovereignty:
                     if _table_exists(connection, "observation_sources")
                     else {}
                 )
-                synthesized_obs = self.model.synthesize_pending_turn_observations(
-                    raw_turns,
-                    tables.get("observation_inbox", []),
-                    tables.get("boundaries", []),
-                    source_links,
+                sealed = observation_seal_current(connection)
+                if sealed:
+                    tables["observation_inbox"].extend(
+                        UserModel.synthesize_pending_turn_observations(
+                            raw_turns, tables["observation_inbox"], tables["boundaries"], source_links,
+                        )
+                    )
+                ambiguous_turns = (
+                    [
+                        int(row[0]) for row in connection.execute(
+                            "SELECT turn_id FROM ambiguous_observation_turns ORDER BY turn_id"
+                        )
+                    ]
+                    if _table_exists(connection, "ambiguous_observation_turns")
+                    else []
                 )
-                if synthesized_obs:
-                    tables.setdefault("observation_inbox", []).extend(synthesized_obs)
+                ambiguous_rows = (
+                    [
+                        int(row[0]) for row in connection.execute(
+                            "SELECT observation_id FROM ambiguous_observations ORDER BY observation_id"
+                        )
+                    ]
+                    if _table_exists(connection, "ambiguous_observations")
+                    else []
+                )
                 # Record which user turns already completed delivery or
                 # suppression (including pending turns materialized/suppressed in
                 # this snapshot). The key is always written, so its absence marks
@@ -614,10 +635,12 @@ class DataSovereignty:
                         if turn.get("role") == "user"
                         and isinstance((tid := turn.get("id")), int)
                         and not isinstance(tid, bool)
-                        and turn.get("observation_state") in {"recorded", "pending"}
+                        and (
+                            turn.get("observation_state") == "recorded"
+                            or (sealed and turn.get("observation_state") == "pending")
+                        )
                     }
                 )
-                sealed = observation_seal_current(connection)
                 readings = (
                     [
                         _sqlite_row(row)
@@ -648,19 +671,27 @@ class DataSovereignty:
         snapshot["recorded_turn_ids"] = recorded_turn_ids
         if sealed:
             snapshot["observation_seal_version"] = OBSERVATION_SEAL_VERSION
-        user_sessions = {
-            turn["id"]: turn.get("session_id") for turn in raw_turns if turn.get("role") == "user"
+        user_turns = {
+            turn.get("id"): turn for turn in raw_turns if turn.get("role") == "user"
         }
-        observation_sessions = {
-            row.get("id"): row.get("session_id") for row in tables.get("observation_inbox", [])
+        observations = {
+            row.get("id"): row for row in tables["observation_inbox"]
         }
         snapshot["observation_source_turns"] = {
             str(observation): turn
             for observation, turn in sorted(source_links.items())
-            if turn in user_sessions
-            and observation in observation_sessions
-            and observation_sessions[observation] == user_sessions[turn]
+            if turn in user_turns and observation in observations
+            and UserModel.observation_matches_turn(observations[observation], user_turns[turn])
         }
+        if ambiguous_turns:
+            snapshot["ambiguous_observation_turns"] = [
+                tid for tid in ambiguous_turns if tid in user_turns
+            ]
+        if ambiguous_rows:
+            snapshot["ambiguous_observations"] = [
+                oid for oid in ambiguous_rows if oid in observations
+                and observations[oid].get("client_turn_id") is None
+            ]
         from therapy.accounts.scope import auth_required
 
         if auth_required():
@@ -887,26 +918,23 @@ class DataSovereignty:
     ) -> Callable[[], dict[str, int | str]]:
         """Validate an archive and return the operation that applies it."""
         tables, files, references, preferences = self._validate_snapshot(snapshot)
-        user_turns: dict[int, object] = {
-            cast(int, row["id"]): row.get("session_id")
+        user_turns = {
+            cast(int, row["id"]): row
             for row in tables["turns"]
             if row.get("role") == "user" and type(row.get("id")) is int
         }
-        recorded_turn_ids: tuple[int, ...] = ()
+        observations = {
+            cast(int, row["id"]): row
+            for row in tables["observation_inbox"]
+            if type(row.get("id")) is int
+        }
         listed = "recorded_turn_ids" in snapshot
-        if listed:
-            raw_recorded = snapshot["recorded_turn_ids"]
-            if not isinstance(raw_recorded, list) or any(
-                type(item) is not int for item in cast(list[object], raw_recorded)
-            ):
-                raise _SnapshotRejection(
-                    "format", "recorded_turn_ids must be a list of integers"
-                )
-            recorded_turn_ids = tuple(cast(list[int], raw_recorded))
-            if any(turn not in user_turns for turn in recorded_turn_ids):
-                raise _SnapshotRejection(
-                    "format", "recorded_turn_ids must name the archive's user turns"
-                )
+        recorded_turn_ids = _archive_ids(snapshot, "recorded_turn_ids", user_turns.keys())
+        ambiguous_turn_ids = _archive_ids(snapshot, "ambiguous_observation_turns", user_turns.keys())
+        ambiguous_observation_ids = _archive_ids(
+            snapshot, "ambiguous_observations",
+            {oid for oid, row in observations.items() if row.get("client_turn_id") is None},
+        )
         raw_seal = snapshot.get("observation_seal_version")
         if "observation_seal_version" in snapshot and type(raw_seal) is not int:
             raise _SnapshotRejection(
@@ -919,11 +947,7 @@ class DataSovereignty:
                 raise _SnapshotRejection(
                     "format", "observation_source_turns must map observations to turns"
                 )
-            observations: dict[int, object] = {
-                cast(int, row["id"]): row.get("session_id")
-                for row in tables["observation_inbox"]
-                if type(row.get("id")) is int
-            }
+            linked_turns: set[int] = set()
             for raw_observation, raw_turn in cast(dict[object, object], raw_links).items():
                 observation = (
                     int(raw_observation)
@@ -937,13 +961,16 @@ class DataSovereignty:
                     or type(raw_turn) is not int
                     or observation not in observations
                     or raw_turn not in user_turns
-                    or observations[observation] != user_turns[raw_turn]
-                    or raw_turn in source_links.values()
+                    or raw_turn in linked_turns
+                    or not UserModel.observation_matches_turn(
+                        observations[observation], user_turns[raw_turn],
+                    )
                 ):
                     raise _SnapshotRejection(
                         "format", "observation_source_turns must map observations to turns"
                     )
                 source_links[observation] = raw_turn
+                linked_turns.add(raw_turn)
         return partial(
             self._apply_restore,
             tables,
@@ -957,6 +984,8 @@ class DataSovereignty:
             # are done; anything else takes the fallback.
             observations_sealed=listed and raw_seal == OBSERVATION_SEAL_VERSION,
             source_links=source_links,
+            ambiguous_turn_ids=ambiguous_turn_ids,
+            ambiguous_observation_ids=ambiguous_observation_ids,
         )
 
     def restore_snapshot(
@@ -977,6 +1006,8 @@ class DataSovereignty:
         recorded_turn_ids: tuple[int, ...] = (),
         observations_sealed: bool = False,
         source_links: Mapping[int, int] | None = None,
+        ambiguous_turn_ids: tuple[int, ...] = (),
+        ambiguous_observation_ids: tuple[int, ...] = (),
     ) -> dict[str, int | str]:
         self._check_restore_private_paths()
         token = uuid4().hex if target_restore_token is None else target_restore_token
@@ -1048,6 +1079,16 @@ class DataSovereignty:
                     connection.executemany(
                         "INSERT INTO observation_sources (observation_id, turn_id) VALUES (?, ?)",
                         links,
+                    )
+                    connection.execute("DELETE FROM ambiguous_observation_turns")
+                    connection.executemany(
+                        "INSERT INTO ambiguous_observation_turns (turn_id) VALUES (?)",
+                        [(turn_id,) for turn_id in ambiguous_turn_ids],
+                    )
+                    connection.execute("DELETE FROM ambiguous_observations")
+                    connection.executemany(
+                        "INSERT INTO ambiguous_observations (observation_id) VALUES (?)",
+                        [(observation_id,) for observation_id in ambiguous_observation_ids],
                     )
                 connection.execute(
                     "CREATE TABLE IF NOT EXISTS owner_restore_generation "
@@ -1459,6 +1500,17 @@ class DataSovereignty:
         if operation is not None:
             complete_operation(operation)
         return removed_exports
+
+
+def _archive_ids(
+    snapshot: Mapping[str, object], field: str, available: Collection[int]
+) -> tuple[int, ...]:
+    raw = snapshot.get(field, [])
+    if not isinstance(raw, list) or any(
+        type(item) is not int or item not in available for item in cast(list[object], raw)
+    ):
+        raise _SnapshotRejection("format", f"{field} must list valid archive row ids")
+    return tuple(sorted(set(cast(list[int], raw))))
 
 
 def _record_turns(connection: sqlite3.Connection, turn_ids: Sequence[int]) -> None:

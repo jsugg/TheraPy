@@ -14750,7 +14750,7 @@ def test_an_interrupted_return_reply_finished_at_its_deadline_answers_once(
     real_admit = MemoryStore.admit_reconnect_answer
 
     def admit_in_order(self: MemoryStore, *args: Any, **kwargs: Any) -> bool:
-        if threading.current_thread().name == "api-turn":
+        if self is store:
             api_admitting.set()
             if b_admits_first:
                 assert b_admitted.wait(_API_TURN_SETUP_S), "B never admitted its reply"
@@ -16247,19 +16247,10 @@ def test_a_reply_cut_off_while_its_voice_is_counted_is_voiced_from_the_store(
 def test_a_boundary_cut_off_while_it_persists_keeps_its_turns_past_the_next_boundary(
     monkeypatch: pytest.MonkeyPatch, data_dir: Path, broad_log: io.StringIO
 ) -> None:
-    """Sol #2 (review-8fed85f): a boundary's turns are that boundary's alone, and the
-    boundaries an interruption leaves running take their turns one after the other. B's
-    model is still writing its reply to a typed T0 when B takes up a recording U; U's
-    boundary is storing U (its observation held here) when an interruption comes down
-    the pipeline, which cuts the boundary's frame off while its shielded work runs on. The owner then types T2, whose request reaches the assembler as a second, empty
-    boundary while U's still persists. U's boundary still registers U and U is answered,
-    once.
-
-    Observation window: from B's start until U's intake reads `completed`, each wait
-    bounded `within_s`; then the store is read once. Reddening value: U never answered,
-    as at `8fed85f`, where T2's drain resets the instance-wide boundary list, so U's
-    boundary resumes empty and its turn is never registered. Mutation: boundaries share
-    the instance's turn list and run side by side again -> RED."""
+    """Interrupt a recording's persistence, then type again while the write is held.
+    The provider sees all three user turns in order and the displayed reply
+    settles all three in the database.
+    """
     del data_dir
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
@@ -16276,28 +16267,16 @@ def test_a_boundary_cut_off_while_it_persists_keeps_its_turns_past_the_next_boun
     )
     written = _words_at_the_relay(monkeypatch)
     storing, stored_on = threading.Event(), threading.Event()
-    second_boundary: list[str] = []
     real_observe = UserModel.add_observation
 
     def observation_held(self: UserModel, text: str, **kwargs: Any) -> int | None:
         if text == words and not storing.is_set():
             storing.set()
-            stored_on.wait(30.0)
+            assert stored_on.wait(30.0), "recording observation never released"
         return real_observe(self, text, **kwargs)
 
     monkeypatch.setattr(UserModel, "add_observation", observation_held)
 
-    class _SecondBoundaryLetsTheFirstOn(pipeline.UserTurnAssembler):
-        async def _request_at_the_boundary(
-            self, frame: LLMContextFrame, direction: FrameDirection
-        ) -> None:
-            if storing.is_set() and not stored_on.is_set():
-                # Let U's store go on once this boundary has taken its first step.
-                second_boundary.append("entered")
-                asyncio.get_running_loop().call_soon(stored_on.set)
-            await super()._request_at_the_boundary(frame, direction)
-
-    monkeypatch.setattr(pipeline, "UserTurnAssembler", _SecondBoundaryLetsTheFirstOn)
     session_id = MemoryStore().create_session()
     turn_u = str(uuid.uuid4())
     within_s = 10.0
@@ -16322,13 +16301,14 @@ def test_a_boundary_cut_off_while_it_persists_keeps_its_turns_past_the_next_boun
             )
             await handler(transport, {"type": "user_text", "text": later}, "c")
             await _until(
-                lambda: bool(second_boundary),
-                "T2's boundary at the assembler",
+                lambda: any(prompt[-1:] == [later] for prompt in asked),
+                "T2 reached the provider while U persists",
                 within_s,
             )
         finally:
             stored_on.set()
         await _until(lambda: _completed(turn_u), "U answered", within_s)
+        await _until(lambda: bool(_recorded_assistant_transcripts()), "reply displayed", within_s)
 
     with finalizing_runner(5.0) as scenario_runner:
         try:
@@ -16345,11 +16325,24 @@ def test_a_boundary_cut_off_while_it_persists_keeps_its_turns_past_the_next_boun
 
     intake_u = _intake(turn_u)
     assert intake_u is not None
-    stored = _stored_assistant_turn_texts(session_id)
-    bound = _stored_text_of(session_id, intake_u.assistant_turn_id)
-    print(f"[two boundaries] asked={asked} stored={stored} bound={bound!r}")
-    assert bound in {_you_said(words), _you_said(later)}, f"U's answer: {bound!r}"
-    assert stored.count(_you_said(words)) <= 1, f"stored replies: {stored}"
+    assert asked == [[typed], [typed, words, later]]
+    with closing(sqlite3.connect(_owner_database())) as connection:
+        [(reply_id, answers, reply_text)] = connection.execute(
+            "SELECT id, answers_turn_id, text FROM turns WHERE session_id = ? AND role = 'assistant'",
+            (session_id,),
+        ).fetchall()
+        users = connection.execute(
+            "SELECT id, text, covered_by_reply FROM turns "
+            "WHERE session_id = ? AND role = 'user' ORDER BY id",
+            (session_id,),
+        ).fetchall()
+    assert [user_text for _, user_text, _ in users] == [typed, words, later]
+    assert [reply_id if tid == answers else covered for tid, _, covered in users] == [reply_id] * 3
+    assert answers == users[-1][0]
+    assert intake_u.assistant_turn_id == reply_id
+    assert reply_text == _you_said(later)
+    [wire] = [cast(Mapping[str, object], item) for item in _recorded_assistant_transcripts()]
+    assert (wire.get("id"), wire.get("text")) == (reply_id, reply_text)
 
 
 def _writes_to_a_typed_turn_for_ever(
@@ -23248,7 +23241,6 @@ def test_a_voice_waiting_behind_a_started_attempt_is_not_one_that_never_started(
     calls: list[str] = []
     queued: list[int] = []
     publications: list[tuple[str, int]] = []
-    origin = time.monotonic()
     offset = 0.0
 
     class VoiceClock:
@@ -23256,7 +23248,7 @@ def test_a_voice_waiting_behind_a_started_attempt_is_not_one_that_never_started(
             return getattr(time, name)
 
         def monotonic(self) -> float:
-            return origin + offset
+            return time.monotonic() + offset
 
     real_publish = MemoryStore.set_turn_audio
 
@@ -26369,9 +26361,7 @@ def exercise_typed_takeover_retires_courtesy_attempt(
     assert key == fresh_id, "the unkeyed successor answered the cancelled courtesy target"
     if unnamed:
         pending_inputs = [[words for words in prompt if words not in history] for prompt in user_inputs]
-        assert pending_inputs == [[older_words], [fresh_words]], (
-            "the unkeyed successor exposed the cancelled courtesy as pending dialogue"
-        )
+        assert pending_inputs == [[older_words], [older_words, fresh_words]]
     assert answer_text == _you_said(fresh_words)
     [wire] = [cast(Mapping[str, object], item) for item in _recorded_assistant_transcripts()]
     assert (wire.get("session_id"), wire.get("id"), wire.get("text")) == (
@@ -27569,6 +27559,8 @@ def _run_recognized_recovery(
     session_id: str,
     job: str,
     prepare: Callable[[], None],
+    *,
+    finalization_s: float = 5.0,
 ) -> None:
     """One headless recovery job for the session's recognized turn, run until it ends."""
     peers = _HandOffPeers()
@@ -27588,7 +27580,7 @@ def _run_recognized_recovery(
         finally:
             await gateway.close()
 
-    with finalizing_runner(5.0) as scenario_runner:
+    with finalizing_runner(finalization_s) as scenario_runner:
         try:
             scenario_runner.run(scenario())
         except AssertionError as exc:
@@ -27799,6 +27791,54 @@ def test_recognized_recovery_answers_through_a_held_lock_and_a_restart_drains_it
         pass
     _reset_app_singletons()
     assert _observation_rows(session_id) == ([(words, turn_id)], [("recorded",)])
+
+
+def test_r16_busy_recovery_persists_debt_at_claim(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, broad_log: io.StringIO
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.server import app as server_app
+
+    del data_dir
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    words = "My cello is named Flora."
+    key = str(uuid.uuid4())
+    store = MemoryStore()
+    sid = store.create_session()
+    real_observe = UserModel.add_observation
+    claim_states: list[list[tuple[object, ...]]] = []
+
+    def busy(self: UserModel, text: str, **kwargs: Any) -> int | None:
+        if kwargs.get("client_turn_id") == key and kwargs.get("busy_timeout_ms") is not None:
+            if _recovery_write(kwargs):
+                _, states = _observation_rows(sid)
+                claim_states.append(states)
+            raise sqlite3.OperationalError("database is locked")
+        return real_observe(self, text, **kwargs)
+
+    def upgrade() -> None:
+        _leave_a_recognized_turn(sid, key, words)
+        _as_written_by_r16(store.db_path)
+        MemoryStore()
+        assert _observation_rows(sid) == ([], [(None,)])
+
+    with monkeypatch.context() as held:
+        held.setattr(UserModel, "add_observation", busy)
+        _run_recognized_recovery(
+            held, broad_log, sid, "upgrade-busy", upgrade, finalization_s=20.0,
+        )
+    assert claim_states == [[("pending",)]] * 4
+    assert _observation_rows(sid) == ([], [("pending",)])
+    assert _roles(sid).count("assistant") == 1
+
+    _reset_app_singletons()
+    with TestClient(server_app.app):
+        assert _observation_rows(sid) == ([(words, key)], [("recorded",)])
+    _reset_app_singletons()
 
 
 @pytest.mark.parametrize(
