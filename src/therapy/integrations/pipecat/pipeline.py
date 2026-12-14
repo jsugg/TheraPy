@@ -15693,6 +15693,7 @@ async def run_bot(
                         text,
                         audio=audio,
                         sample_rate=16_000,
+                        pending_observation=True,
                     )
                     inserted = write.inserted
                     stored_turn_id = write.turn_id
@@ -15713,6 +15714,7 @@ async def run_bot(
                         sample_rate=16_000,
                         client_turn_id=client_turn_id,
                         voice_intake_claim=voice_claim,
+                        pending_observation=True,
                         **emotion_write,
                     )
                     if recording is not None:
@@ -19231,6 +19233,23 @@ async def run_bot(
             or not words
         ):
             return None
+        # A recovered transcript may still owe its observation; finish it once,
+        # before any reply or distillation reads the inbox.
+        spoken_language = turn.get("language")
+        try:
+            await run_in_thread(
+                WorkloadClass.REALTIME,
+                user_model.add_observation,
+                words,
+                session_id=session_id,
+                language=spoken_language if isinstance(spoken_language, str) else None,
+                client_turn_id=intake.client_turn_id,
+                require_stored_session=True,
+                source_turn_id=row,
+                require_pending_source_turn=True,
+            )
+        except Exception:
+            _persisted("observation", "error")
 
         await _settle_opening_memory()
         messages = context.get_messages()

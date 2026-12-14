@@ -3660,10 +3660,13 @@ def test_r14_purge_pending_legacy_restore_same_session_crash_and_boundary_order(
             )
             assert second4.status_code == 200
             # Rewrite into pre-migration R10 state (observation_state=NULL, obs2 unkeyed).
+            # The suppressed first turn stays recorded: acceptance and every seal
+            # path record it, and an unresolved earlier twin would be ambiguous.
             with svc4.store._connect() as conn4:  # pyright: ignore[reportPrivateUsage]
                 with conn4:
                     conn4.execute(
-                        "UPDATE turns SET observation_state = NULL WHERE session_id = ?",
+                        "UPDATE turns SET observation_state = NULL "
+                        "WHERE session_id = ? AND client_turn_id = 'second'",
                         (sid4,),
                     )
                     conn4.execute(
@@ -4261,3 +4264,448 @@ def test_r15_legacy_purge_r14_restore_orphan_delivery_rtc_exhausted_voice_window
                 assert notes8[0] == (foreign_obs8, foreign, None)
                 assert notes8[1][1] == "en"
                 assert notes8[1][2] is not None
+
+
+def test_r16_intermediate_seal_version_live_mic_voice_durability_and_delayed_r10(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> None:
+    """Permanent regressions for Wave 0 R16 P1 #1/#2 and P2 #3/#4."""
+    import json
+    import time
+    from collections.abc import Mapping
+
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.dialogue import text_turn
+    from therapy.knowledge.user_model import UserModel
+    from therapy.memory.store import AnswerMembershipConflict
+    from therapy.server import app as server_app
+
+    def _tables(client: HttpTestClient) -> dict[str, list[dict[str, object]]]:
+        return cast(
+            dict[str, list[dict[str, object]]],
+            client.get("/api/data/export").json()["tables"],
+        )
+
+    def _inbox(client: HttpTestClient, sid: str) -> list[dict[str, object]]:
+        return [r for r in _tables(client)["observation_inbox"] if r["session_id"] == sid]
+
+    def _post_restore(client: HttpTestClient, archive: Mapping[str, object]) -> int:
+        resp = client.post(
+            "/api/data/restore",
+            files={
+                "file": (
+                    "archive.json",
+                    json.dumps(archive).encode("utf-8"),
+                    "application/json",
+                )
+            },
+        )
+        return resp.status_code
+
+    def _wait_observed(sid: str, count: int) -> None:
+        model = server_app._text_turn_service().model  # pyright: ignore[reportPrivateUsage]
+        for _ in range(200):
+            if len(model.pending_observations(sid, include_processed=True)) >= count:
+                return
+            time.sleep(0.025)
+        raise AssertionError(f"session {sid} never reached {count} observations")
+
+    def _states(store: MemoryStore, sid: str) -> dict[int, object]:
+        with store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+            return {
+                int(row["id"]): row["observation_state"]
+                for row in conn.execute(
+                    "SELECT id, observation_state FROM turns "
+                    "WHERE session_id = ? AND role = 'user'",
+                    (sid,),
+                )
+            }
+
+    def _seal(store: MemoryStore) -> object:
+        with store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+            row = conn.execute("SELECT version FROM observation_seal WHERE id = 1").fetchone()
+        return None if row is None else row[0]
+
+    def _turn_id(store: MemoryStore, client_turn_id: str) -> int:
+        stored = store.stored_client_turn(client_turn_id)
+        assert stored is not None
+        assert stored.turn_id is not None
+        return stored.turn_id
+
+    def _fresh(mp: pytest.MonkeyPatch, name: str) -> None:
+        directory = data_dir / name
+        directory.mkdir()
+        mp.setenv("THERAPY_DATA_DIR", str(directory))
+        mp.setenv("THERAPY_TEST_MODE", "1")
+        _reset_app_singletons()
+
+    rio, city, lyra = "Rio.", "Rio is my city.", "My violin is named Lyra."
+
+    # 1. R16 P1 #1: a database from a build that added observation_state but never
+    #    stamped the seal (R14/R15), with purge history, seals its unresolved legacy,
+    #    pending and suppressed voice turns when it is reopened, before any export.
+    with monkeypatch.context() as mp:
+        _fresh(mp, "r16-intermediate")
+        body_rio = {"text": rio, "language": "en", "client_turn_id": "r10-rio"}
+        with TestClient(server_app.app) as raw_c1:
+            c1 = cast(HttpTestClient, raw_c1)
+            svc1 = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+            first1 = c1.post("/api/turn", json=body_rio)
+            assert first1.status_code == 200
+            sid1 = str(first1.json()["session_id"])
+            _wait_observed(sid1, 1)
+            rio1 = _turn_id(svc1.store, "r10-rio")
+            _, pending1, _, _ = svc1.store.accept_http_turn(
+                sid1,
+                city,
+                "en",
+                submission_id="r14-pending",
+                expected_generation=svc1.store.transcript_generation(),
+            )
+            voice1 = svc1.store.add_turn(
+                sid1, "user", "voice", "en", lyra, audio=bytes(3200), sample_rate=16000,
+                client_turn_id="rec-lyra",
+            )
+            svc1.store.commit_answer(sid1, voice1, "text", "en", "Noted.")
+            for value in ("Rio", "Lyra"):
+                rule1 = {"kind": "never_store", "value": value}
+                assert c1.post("/api/graph/boundaries", json=rule1).status_code == 200
+                assert c1.request("DELETE", "/api/graph/boundaries", json=rule1).status_code == 200
+            assert _tables(c1)["privacy_purge_events"]
+            assert _inbox(c1, sid1) == []
+            with svc1.store._connect() as conn1:  # pyright: ignore[reportPrivateUsage]
+                with conn1:
+                    conn1.execute(
+                        "UPDATE turns SET observation_state = NULL WHERE id IN (?, ?)",
+                        (rio1, voice1),
+                    )
+                    conn1.execute(
+                        "UPDATE turns SET observation_state = 'pending' WHERE id = ?",
+                        (pending1.turn_id,),
+                    )
+                    conn1.execute("DROP TABLE IF EXISTS observation_seal")
+        _reset_app_singletons()
+        reopened1 = MemoryStore()
+        assert _states(reopened1, sid1) == {
+            rio1: "recorded",
+            pending1.turn_id: "recorded",
+            voice1: "recorded",
+        }
+        assert _seal(reopened1) == 1
+        with TestClient(server_app.app) as raw_c1b:
+            c1b = cast(HttpTestClient, raw_c1b)
+            svc1b = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+            replay1 = c1b.post("/api/turn", json={**body_rio, "session_id": sid1})
+            assert replay1.status_code == 200, replay1.text
+            assert replay1.json()["answer_id"] == first1.json()["answer_id"]
+            replay1b = c1b.post(
+                "/api/turn",
+                json={
+                    "session_id": sid1,
+                    "text": city,
+                    "language": "en",
+                    "client_turn_id": "r14-pending",
+                },
+            )
+            assert replay1b.status_code == 200, replay1b.text
+            assert svc1b.model.add_observation(
+                lyra,
+                session_id=sid1,
+                language="en",
+                client_turn_id="rec-lyra",
+                source_turn_id=voice1,
+            ) is None
+            assert _inbox(c1b, sid1) == []
+
+    # 1b. Restore follows the archive's own semantics: an R15 archive (an ID list
+    #     naming only a newer turn, no seal version) restored into a database that
+    #     is already sealed still seals the unresolved turn; a boolean seal version
+    #     is refused; a seal version without the ID list falls back the same way.
+    with monkeypatch.context() as mp:
+        _fresh(mp, "r16-r15-archive")
+        body2 = {"text": rio, "language": "en", "client_turn_id": "r10-rio"}
+        with TestClient(server_app.app) as raw_c2:
+            c2 = cast(HttpTestClient, raw_c2)
+            svc2 = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+            first2 = c2.post("/api/turn", json=body2)
+            assert first2.status_code == 200
+            sid2 = str(first2.json()["session_id"])
+            _wait_observed(sid2, 1)
+            rio2 = _turn_id(svc2.store, "r10-rio")
+            rule2 = {"kind": "never_store", "value": "Rio"}
+            assert c2.post("/api/graph/boundaries", json=rule2).status_code == 200
+            assert c2.request("DELETE", "/api/graph/boundaries", json=rule2).status_code == 200
+            newer2 = c2.post(
+                "/api/turn",
+                json={"text": "New unrelated question.", "language": "en", "client_turn_id": "new"},
+            )
+            assert newer2.status_code == 200
+            _wait_observed(str(newer2.json()["session_id"]), 1)
+            with svc2.store._connect() as conn2:  # pyright: ignore[reportPrivateUsage]
+                with conn2:
+                    conn2.execute(
+                        "UPDATE turns SET observation_state = NULL WHERE id = ?", (rio2,)
+                    )
+            snap2 = cast(dict[str, object], c2.get("/api/data/export").json())
+            assert snap2["observation_seal_version"] == 1
+            recorded2 = cast(list[int], snap2["recorded_turn_ids"])
+            assert recorded2
+            assert rio2 not in recorded2
+            assert cast(dict[str, list[object]], snap2["tables"])["privacy_purge_events"]
+            r15_archive = {k: v for k, v in snap2.items() if k != "observation_seal_version"}
+            assert _seal(svc2.store) == 1
+            assert _post_restore(c2, r15_archive) == 200
+            assert _states(svc2.store, sid2)[rio2] == "recorded"
+            replay2 = c2.post("/api/turn", json={**body2, "session_id": sid2})
+            assert replay2.status_code == 200, replay2.text
+            assert replay2.json()["answer_id"] == first2.json()["answer_id"]
+            assert _inbox(c2, sid2) == []
+
+            assert _post_restore(c2, {**snap2, "observation_seal_version": True}) == 422
+            no_ids = {k: v for k, v in snap2.items() if k != "recorded_turn_ids"}
+            assert _post_restore(c2, no_ids) == 200
+            assert _states(svc2.store, sid2)[rio2] == "recorded"
+            replay2b = c2.post("/api/turn", json={**body2, "session_id": sid2})
+            assert replay2b.status_code == 200, replay2b.text
+            assert _inbox(c2, sid2) == []
+
+    # 1c. A sealed archive with no purge history still lets replay repair a
+    #     legacy turn whose observation was never written.
+    with monkeypatch.context() as mp:
+        _fresh(mp, "r16-clean-archive")
+        body3 = {"text": rio, "language": "en", "client_turn_id": "clean"}
+        with TestClient(server_app.app) as raw_c3:
+            c3 = cast(HttpTestClient, raw_c3)
+            svc3 = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+            first3 = c3.post("/api/turn", json=body3)
+            assert first3.status_code == 200
+            sid3 = str(first3.json()["session_id"])
+            _wait_observed(sid3, 1)
+            with svc3.store._connect() as conn3:  # pyright: ignore[reportPrivateUsage]
+                with conn3:
+                    conn3.execute(
+                        "UPDATE turns SET observation_state = NULL WHERE session_id = ?",
+                        (sid3,),
+                    )
+                    conn3.execute("DELETE FROM observation_inbox WHERE session_id = ?", (sid3,))
+            snap3 = cast(dict[str, object], c3.get("/api/data/export").json())
+            assert snap3["observation_seal_version"] == 1
+            assert snap3["recorded_turn_ids"] == []
+            assert cast(dict[str, list[object]], snap3["tables"])["privacy_purge_events"] == []
+            assert _post_restore(c3, snap3) == 200
+            replay3 = c3.post("/api/turn", json={**body3, "session_id": sid3})
+            assert replay3.status_code == 200, replay3.text
+            assert replay3.json()["answer_id"] == first3.json()["answer_id"]
+            assert [r["text"] for r in _inbox(c3, sid3)] == [rio]
+
+    # 2. R16 P1 #2 + P2 #3: after a crash right after an unnamed live-mic transcript
+    #    commit, with no peer hosting the session, the HTTP follow-up answers the
+    #    spoken question without queuing its display, then gets its own words fast;
+    #    the voice observation drains first, unkeyed.
+    with monkeypatch.context() as mp:
+        _fresh(mp, "r16-unhosted-voice")
+        with TestClient(server_app.app):
+            svc4 = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+            sid4 = svc4.store.create_session()
+            voice4 = svc4.store.add_turn(
+                sid4, "user", "voice", "en", lyra, audio=bytes(3200), sample_rate=16000,
+                pending_observation=True,
+            )
+            assert _states(svc4.store, sid4) == {voice4: "pending"}
+        _reset_app_singletons()
+        with TestClient(server_app.app) as raw_c4:
+            c4 = cast(HttpTestClient, raw_c4)
+            svc4b = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+            started4 = time.monotonic()
+            res4 = c4.post(
+                "/api/turn",
+                json={
+                    "session_id": sid4,
+                    "text": "Did you hear me?",
+                    "language": "en",
+                    "client_turn_id": "after-voice",
+                },
+            )
+            elapsed4 = time.monotonic() - started4
+            assert res4.status_code == 200, res4.text
+            assert elapsed4 < 5.0, elapsed4
+            assert str(res4.json()["reply"]).strip()
+            assert not res4.json().get("deferred")
+            follow4 = _turn_id(svc4b.store, "after-voice")
+            turns4 = [r for r in _tables(c4)["turns"] if r["session_id"] == sid4]
+            answers4 = {r["answers_turn_id"]: r for r in turns4 if r["role"] == "assistant"}
+            assert set(answers4) == {voice4, follow4}
+            assert res4.json()["answer_id"] == answers4[follow4]["id"]
+            with svc4b.store._connect() as conn4:  # pyright: ignore[reportPrivateUsage]
+                voice_display4 = conn4.execute(
+                    "SELECT 1 FROM answer_display_outbox WHERE answer_id = ?",
+                    (answers4[voice4]["id"],),
+                ).fetchone()
+            assert voice_display4 is None
+            _wait_observed(sid4, 2)
+            assert [(r["text"], r["client_turn_id"]) for r in _inbox(c4, sid4)] == [
+                (lyra, None),
+                ("Did you hear me?", f"http-turn:{sid4}:{follow4}"),
+            ]
+
+    #    A hosted live-mic turn, or a recording its intake recovery owns, is not
+    #    answered by the HTTP follow-up.
+    def _short_window() -> float:
+        return 2.0
+
+    def _hosted_here(_owner: str, _session_id: str) -> bool:
+        return True
+
+    for owner in ("hosted", "intake"):
+        with monkeypatch.context() as mp:
+            _fresh(mp, f"r16-voice-{owner}")
+            mp.setattr(text_turn, "recognized_reply_observation_s", _short_window)
+            svc5 = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+            if owner == "hosted":
+                mp.setattr(svc5, "_is_session_hosted", _hosted_here)
+            sid5 = svc5.store.create_session()
+            key5 = None
+            if owner == "intake":
+                key5 = "rec-owned"
+                svc5.store.accept_voice_intake(sid5, key5, bytes(3200), 16000)
+            voice5 = svc5.store.add_turn(
+                sid5, "user", "voice", "en", lyra, audio=bytes(3200), sample_rate=16000,
+                client_turn_id=key5, pending_observation=True,
+            )
+            with pytest.raises(AnswerMembershipConflict):
+                asyncio.run(
+                    svc5.turn(
+                        "Did you hear me?", "en", session_id=sid5,
+                        submission_id=f"after-{owner}",
+                    )
+                )
+            with svc5.store._connect() as conn5:  # pyright: ignore[reportPrivateUsage]
+                answered5 = conn5.execute(
+                    "SELECT 1 FROM turns WHERE answers_turn_id = ?", (voice5,)
+                ).fetchone()
+            assert answered5 is None
+
+    # 3. R16 P2 #3: a named recording committed right before a crash keeps a pending
+    #    observation keyed by its own client ID; export drains it once, and the
+    #    live writer's repair and snapshot synthesis never duplicate it.
+    with monkeypatch.context() as mp:
+        _fresh(mp, "r16-named-voice")
+        with TestClient(server_app.app):
+            svc6 = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+            sid6 = svc6.store.create_session()
+            named6 = svc6.store.add_turn(
+                sid6, "user", "voice", "en", lyra, audio=bytes(3200), sample_rate=16000,
+                client_turn_id="rec-r16", pending_observation=True,
+            )
+            svc6.store.commit_answer(sid6, named6, "text", "en", "Noted.")
+            with svc6.store._connect() as conn6:  # pyright: ignore[reportPrivateUsage]
+                raw6 = [
+                    {key: row[key] for key in row.keys()}
+                    for row in conn6.execute("SELECT * FROM turns WHERE id = ?", (named6,))
+                ]
+            assert raw6[0]["observation_state"] == "pending"
+            synthesized6 = UserModel.synthesize_pending_turn_observations(raw6, [], [])
+            assert [(r["text"], r["client_turn_id"]) for r in synthesized6] == [
+                (lyra, "rec-r16")
+            ]
+            assert UserModel.synthesize_pending_turn_observations(
+                raw6, [{"id": 1, "client_turn_id": "rec-r16"}], []
+            ) == []
+        _reset_app_singletons()
+        with TestClient(server_app.app) as raw_c6:
+            c6 = cast(HttpTestClient, raw_c6)
+            svc6b = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+            snap6 = cast(dict[str, object], c6.get("/api/data/export").json())
+            assert named6 in cast(list[int], snap6["recorded_turn_ids"])
+            inbox6 = [
+                r
+                for r in cast(dict[str, list[dict[str, object]]], snap6["tables"])[
+                    "observation_inbox"
+                ]
+                if r["session_id"] == sid6
+            ]
+            assert [(r["text"], r["client_turn_id"]) for r in inbox6] == [(lyra, "rec-r16")]
+            assert svc6b.model.add_observation(
+                lyra,
+                session_id=sid6,
+                language="en",
+                client_turn_id="rec-r16",
+                source_turn_id=named6,
+            ) == inbox6[0]["id"]
+            assert [(r["id"], r["client_turn_id"]) for r in _inbox(c6, sid6)] == [
+                (inbox6[0]["id"], "rec-r16")
+            ]
+
+    # 4. R16 P2 #4: an earlier R10 turn's observation that landed after a later
+    #    identical turn is never taken by the later turn's repair; replaying the
+    #    earlier turn afterwards adopts it, leaving one row per turn.
+    words7 = "I live in Porto."
+    with monkeypatch.context() as mp:
+        _fresh(mp, "r16-delayed-two")
+        with TestClient(server_app.app) as raw_c7:
+            c7 = cast(HttpTestClient, raw_c7)
+            svc7 = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+            sid7 = svc7.store.create_session()
+            turn7: dict[str, int] = {}
+            for name in ("first", "second"):
+                turn7[name] = svc7.store.add_turn(
+                    sid7, "user", "text", "en", words7, client_turn_id=name
+                )
+                svc7.store.commit_answer(sid7, turn7[name], "text", "en", "Noted.")
+            late7 = svc7.model.add_observation(words7, session_id=sid7, language="en")
+            assert late7 is not None
+            replay7 = c7.post(
+                "/api/turn",
+                json={"session_id": sid7, "text": words7, "language": "en", "client_turn_id": "second"},
+            )
+            assert replay7.status_code == 200, replay7.text
+            _wait_observed(sid7, 2)
+            keyed7 = f"http-turn:{sid7}:{turn7['second']}"
+            notes7 = [(r["id"], r["client_turn_id"]) for r in _inbox(c7, sid7)]
+            assert notes7[0] == (late7, None)
+            assert [key for _, key in notes7] == [None, keyed7]
+            replay7b = c7.post(
+                "/api/turn",
+                json={"session_id": sid7, "text": words7, "language": "en", "client_turn_id": "first"},
+            )
+            assert replay7b.status_code == 200, replay7b.text
+            assert [(r["id"], r["client_turn_id"]) for r in _inbox(c7, sid7)] == [
+                (late7, f"http-turn:{sid7}:{turn7['first']}"),
+                (notes7[1][0], keyed7),
+            ]
+
+    #    Three turns: B's row landed before C, A's after C, C's write failed.
+    with monkeypatch.context() as mp:
+        _fresh(mp, "r16-delayed-three")
+        with TestClient(server_app.app) as raw_c8:
+            c8 = cast(HttpTestClient, raw_c8)
+            svc8 = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
+            sid8 = svc8.store.create_session()
+            turn8: dict[str, int] = {}
+            rows8: dict[str, int | None] = {}
+            for name in ("a", "b", "c"):
+                turn8[name] = svc8.store.add_turn(
+                    sid8, "user", "text", "en", words7, client_turn_id=name
+                )
+                svc8.store.commit_answer(sid8, turn8[name], "text", "en", "Noted.")
+                if name == "b":
+                    rows8["b"] = svc8.model.add_observation(
+                        words7, session_id=sid8, language="en"
+                    )
+            rows8["a"] = svc8.model.add_observation(words7, session_id=sid8, language="en")
+            assert rows8["a"] is not None
+            assert rows8["b"] is not None
+            replay8 = c8.post(
+                "/api/turn",
+                json={"session_id": sid8, "text": words7, "language": "en", "client_turn_id": "c"},
+            )
+            assert replay8.status_code == 200, replay8.text
+            _wait_observed(sid8, 3)
+            notes8 = [(r["id"], r["client_turn_id"]) for r in _inbox(c8, sid8)]
+            assert notes8[:2] == [(rows8["b"], None), (rows8["a"], None)]
+            assert [key for _, key in notes8] == [None, None, f"http-turn:{sid8}:{turn8['c']}"]

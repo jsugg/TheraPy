@@ -51,6 +51,7 @@ from therapy.memory.store import (
     AnswerMembershipConflict,
     BlockingUserTurn,
     StaleTranscriptGenerationError,
+    StaleVoiceIntakeClaimError,
     TurnWriteResult,
     VoiceReplyWriteResult,
     track_display_delivery,
@@ -589,9 +590,18 @@ class TextTurnService:
                     and blocking.reconnect_attempt_expires > now_wall
                 ):
                     pass
-                elif blocking.modality == "text" and not (
-                    (blocking.client_turn_id or "").startswith("webrtc-text:")
-                    and self._is_session_hosted(owner_for_release, active)
+                elif (
+                    blocking.modality == "text"
+                    and not (
+                        (blocking.client_turn_id or "").startswith("webrtc-text:")
+                        and self._is_session_hosted(owner_for_release, active)
+                    )
+                ) or (
+                    # Transcribed live speech nobody hosts; a recording stays
+                    # with its intake recovery, which answers it aloud.
+                    blocking.modality == "voice"
+                    and not blocking.intake_owned
+                    and not self._is_session_hosted(owner_for_release, active)
                 ):
                     e_id, e_text, e_lang = blocking.turn_id, blocking.text, blocking.language
                     e_pseq = blocking.presentation_seq
@@ -651,7 +661,11 @@ class TextTurnService:
                         if e_admitted:
                             # A live writer may still commit the canonical answer
                             # first; this request then reads it like any other.
-                            with suppress(_ProviderAttemptFailed, AnswerMembershipConflict):
+                            with suppress(
+                                _ProviderAttemptFailed,
+                                AnswerMembershipConflict,
+                                StaleVoiceIntakeClaimError,
+                            ):
                                 await self._answer(
                                     active,
                                     e_id,

@@ -5588,6 +5588,7 @@ def test_a_resend_while_the_first_copy_is_still_in_the_pipeline_is_injected_once
         sample_rate: int = 16_000,
         client_turn_id: str | None = None,
         voice_intake_claim: str | None = None,
+        pending_observation: bool = False,
     ) -> TurnWriteResult:
         if role == "user" and modality == "voice" and client_turn_id == turn_id:
             first_persist_started.set()
@@ -5605,6 +5606,7 @@ def test_a_resend_while_the_first_copy_is_still_in_the_pipeline_is_injected_once
             sample_rate=sample_rate,
             client_turn_id=client_turn_id,
             voice_intake_claim=voice_intake_claim,
+            pending_observation=pending_observation,
         )
 
     monkeypatch.setattr(
@@ -7340,6 +7342,7 @@ def test_back_to_back_audio_turns_are_each_confirmed_as_themselves(
         sample_rate: int = 16_000,
         client_turn_id: str | None = None,
         voice_intake_claim: str | None = None,
+        pending_observation: bool = False,
     ) -> TurnWriteResult:
         if role == "user" and modality == "voice" and text == "First queued turn.":
             first_persist_started.set()
@@ -7358,6 +7361,7 @@ def test_back_to_back_audio_turns_are_each_confirmed_as_themselves(
             sample_rate=sample_rate,
             client_turn_id=client_turn_id,
             voice_intake_claim=voice_intake_claim,
+            pending_observation=pending_observation,
         )
 
     monkeypatch.setattr(
@@ -12567,6 +12571,7 @@ def test_replay_repairs_an_observation_that_failed_after_turn_persistence(
     _simulate_stt_on_release(monkeypatch, "A replay repairs my observation.")
     first_observation_failed = threading.Event()
     observation_calls = 0
+    source_turn_ids: list[int | None] = []
     real_add_observation = pipeline.UserModel.add_observation
 
     def fail_first_observation(
@@ -12576,9 +12581,11 @@ def test_replay_repairs_an_observation_that_failed_after_turn_persistence(
         session_id: str | None = None,
         language: str | None = None,
         client_turn_id: str | None = None,
+        source_turn_id: int | None = None,
     ) -> int | None:
         nonlocal observation_calls
         observation_calls += 1
+        source_turn_ids.append(source_turn_id)
         if observation_calls == 1:
             first_observation_failed.set()
             raise RuntimeError("forced observation failure")
@@ -12588,6 +12595,7 @@ def test_replay_repairs_an_observation_that_failed_after_turn_persistence(
             session_id=session_id,
             language=language,
             client_turn_id=client_turn_id,
+            source_turn_id=source_turn_id,
         )
 
     monkeypatch.setattr(
@@ -12610,6 +12618,10 @@ def test_replay_repairs_an_observation_that_failed_after_turn_persistence(
         assert len(observations) == 1
 
     assert observation_calls == 2
+    stored = MemoryStore().stored_client_turn(turn_id)
+    assert stored is not None
+    assert stored.turn_id is not None
+    assert source_turn_ids == [stored.turn_id, stored.turn_id]
     assert observations[0]["text"] == "A replay repairs my observation."
     assert _stored_user_turn_count() == 1
     acks = [cast("Mapping[object, object]", ack) for ack in _recorded_acks()]
@@ -12667,6 +12679,7 @@ def test_atomic_turn_loser_repairs_observation_from_the_stored_winner(
         sample_rate: int = 16_000,
         client_turn_id: str | None = None,
         voice_intake_claim: str | None = None,
+        pending_observation: bool = False,
     ) -> TurnWriteResult:
         nonlocal winner_inserted, winner_session_id
         if client_turn_id == turn_id and not winner_inserted:
@@ -12682,6 +12695,7 @@ def test_atomic_turn_loser_repairs_observation_from_the_stored_winner(
                 audio=audio,
                 sample_rate=sample_rate,
                 client_turn_id=client_turn_id,
+                pending_observation=pending_observation,
             )
             assert winner.inserted
         return real_add_turn_once(
@@ -12695,6 +12709,7 @@ def test_atomic_turn_loser_repairs_observation_from_the_stored_winner(
             sample_rate=sample_rate,
             client_turn_id=client_turn_id,
             voice_intake_claim=voice_intake_claim,
+            pending_observation=pending_observation,
         )
 
     monkeypatch.setattr(MemoryStore, "add_turn_once", insert_winner_then_lose)
@@ -23810,17 +23825,20 @@ def exercise_context_identity_ingress(monkeypatch: pytest.MonkeyPatch, case: str
         writer: MemoryStore, owner: str, role: str, modality: str, language: str, words: str,
         *, audio: bytes | None = None, sample_rate: int = 16_000,
         client_turn_id: str | None = None, voice_intake_claim: str | None = None,
+        pending_observation: bool = False,
     ) -> TurnWriteResult:
         if client_turn_id == turn and not winning_rows:
             winner = add_turn_once(
                 other, owner, role, modality, "es", canonical, audio=audio,
                 sample_rate=sample_rate, client_turn_id=client_turn_id,
+                pending_observation=pending_observation,
             )
             assert winner.inserted
             winning_rows.append(winner.turn_id)
         result = add_turn_once(
             writer, owner, role, modality, language, words, audio=audio,
             sample_rate=sample_rate, client_turn_id=client_turn_id, voice_intake_claim=voice_intake_claim,
+            pending_observation=pending_observation,
         )
         if client_turn_id == turn:
             assert not result.inserted

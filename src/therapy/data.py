@@ -48,10 +48,13 @@ from therapy.memory.store import (
     EMOTION_READINGS,
     EMOTION_READINGS_SCHEMA,
     EMOTION_REDACTION_TRIGGER,
+    OBSERVATION_SEAL_VERSION,
     PENDING_SER_DELETES,
     emotion_parent_words,
     emotion_readings_exist,
+    observation_seal_version,
     privacy_history_exists,
+    stamp_observation_seal,
 )
 from therapy.perception.ser_switch import emotion_enabled
 from therapy.server.data_marker import (
@@ -587,6 +590,7 @@ class DataSovereignty:
                         and turn.get("observation_state") in {"recorded", "pending"}
                     }
                 )
+                seal_version = observation_seal_version(connection)
                 readings = (
                     [
                         _sqlite_row(row)
@@ -615,6 +619,8 @@ class DataSovereignty:
         if preferences:
             snapshot["preferences"] = preferences
         snapshot["recorded_turn_ids"] = recorded_turn_ids
+        if seal_version == OBSERVATION_SEAL_VERSION:
+            snapshot["observation_seal_version"] = seal_version
         from therapy.accounts.scope import auth_required
 
         if auth_required():
@@ -857,6 +863,11 @@ class DataSovereignty:
                     "format", "recorded_turn_ids must be a list of integers"
                 )
             recorded_turn_ids = tuple(cast(list[int], raw_recorded_items))
+        raw_seal = snapshot.get("observation_seal_version")
+        if "observation_seal_version" in snapshot and type(raw_seal) is not int:
+            raise _SnapshotRejection(
+                "format", "observation_seal_version must be an integer"
+            )
         return partial(
             self._apply_restore,
             tables,
@@ -866,7 +877,8 @@ class DataSovereignty:
             preferences=preferences,
             target_restore_token=target_restore_token,
             recorded_turn_ids=recorded_turn_ids,
-            has_explicit_recorded_ids="recorded_turn_ids" in snapshot,
+            observations_sealed=raw_seal == OBSERVATION_SEAL_VERSION
+            and "recorded_turn_ids" in snapshot,
         )
 
     def restore_snapshot(
@@ -885,7 +897,7 @@ class DataSovereignty:
         preferences: Mapping[str, str | float] | None = None,
         target_restore_token: str | None = None,
         recorded_turn_ids: tuple[int, ...] = (),
-        has_explicit_recorded_ids: bool = False,
+        observations_sealed: bool = False,
     ) -> dict[str, int | str]:
         self._check_restore_private_paths()
         token = uuid4().hex if target_restore_token is None else target_restore_token
@@ -939,8 +951,8 @@ class DataSovereignty:
                     sealed = [
                         cast(int, row["id"])
                         for row in connection.execute(
-                            "SELECT id, text FROM turns "
-                            "WHERE role = 'user' AND observation_state IS NULL"
+                            "SELECT id, text FROM turns WHERE role = 'user' AND "
+                            "(observation_state IS NULL OR observation_state = 'pending')"
                         ).fetchall()
                         if any(rule in str(row["text"] or "").casefold() for rule in rules)
                     ]
@@ -950,13 +962,14 @@ class DataSovereignty:
                             f"UPDATE turns SET observation_state = 'recorded' WHERE id IN ({placeholders})",
                             sealed,
                         )
-                    # An archive without the key cannot tell a missed write from a
-                    # completed suppression; once a purge ran, treat each as done.
-                    if not has_explicit_recorded_ids and privacy_history_exists(connection):
+                    # Only a sealed archive's ID list tells a missed write from a
+                    # completed suppression; otherwise, once a purge ran, each is done.
+                    if not observations_sealed and privacy_history_exists(connection):
                         connection.execute(
-                            "UPDATE turns SET observation_state = 'recorded' "
-                            "WHERE role = 'user' AND observation_state IS NULL"
+                            "UPDATE turns SET observation_state = 'recorded' WHERE role = 'user' AND "
+                            "(observation_state IS NULL OR observation_state = 'pending')"
                         )
+                    stamp_observation_seal(connection)
                 connection.execute(
                     "CREATE TABLE IF NOT EXISTS owner_restore_generation "
                     "(id INTEGER PRIMARY KEY CHECK(id = 1), token TEXT NOT NULL)"

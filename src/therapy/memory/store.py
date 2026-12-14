@@ -244,6 +244,7 @@ class BlockingUserTurn:
     reconnect_attempt_count: int
     reconnect_attempt_token: str | None
     reconnect_attempt_expires: float | None
+    intake_owned: bool
 
 
 type VoiceIntakeState = Literal[
@@ -1602,6 +1603,18 @@ class MemoryStore:
                                 "UPDATE turns SET observation_state = 'recorded' "
                                 "WHERE role = 'user'"
                             )
+            # Builds that added the column before this seal left unresolved rows
+            # beside a purge; they get the same fallback once, stamped atomically.
+            if observation_seal_version(connection) < OBSERVATION_SEAL_VERSION:
+                with _voice_write(connection):
+                    if observation_seal_version(connection) < OBSERVATION_SEAL_VERSION:
+                        if privacy_history_exists(connection):
+                            connection.execute(
+                                "UPDATE turns SET observation_state = 'recorded' "
+                                "WHERE role = 'user' AND "
+                                "(observation_state IS NULL OR observation_state = 'pending')"
+                            )
+                        stamp_observation_seal(connection)
             intake_columns = {
                 row["name"]
                 for row in connection.execute("PRAGMA table_info(voice_intake)")
@@ -4182,6 +4195,7 @@ class MemoryStore:
         audio: bytes | None = None,
         sample_rate: int = 16000,
         client_turn_id: str | None = None,
+        pending_observation: bool = False,
     ) -> int:
         """Insert or resolve a turn while preserving the integer return contract.
 
@@ -4194,6 +4208,8 @@ class MemoryStore:
             audio: Raw little-endian int16 PCM bytes to archive as a mono WAV.
             sample_rate: WAV framerate used when `audio` is provided.
             client_turn_id: Client id used to recognize a replayed voice turn.
+            pending_observation: Store a user turn's observation as owed, so a
+                crash before it is written leaves the obligation durable.
 
         Returns:
             The persisted turn id.
@@ -4212,6 +4228,7 @@ class MemoryStore:
             audio=audio,
             sample_rate=sample_rate,
             client_turn_id=client_turn_id,
+            pending_observation=pending_observation,
         ).turn_id
 
     def accept_http_turn(
@@ -4354,6 +4371,7 @@ class MemoryStore:
         voice_intake_claim: str | None = None,
         expected_generation: str | None = None,
         emotion_recording: EmotionRecording | None = None,
+        pending_observation: bool = False,
     ) -> TurnWriteResult:
         """Atomically insert a turn or resolve its existing client identity.
 
@@ -4367,6 +4385,8 @@ class MemoryStore:
             sample_rate: WAV framerate used when `audio` is provided.
             client_turn_id: Client id used to recognize a replayed voice turn.
             voice_intake_claim: Fencing token for accepted raw-audio work.
+            pending_observation: Store a user turn's observation as owed, so a
+                crash before it is written leaves the obligation durable.
 
         Returns:
             The durable turn id and whether this call inserted the row.
@@ -4440,8 +4460,9 @@ class MemoryStore:
                 if role == "user":
                     if matches_never_store(connection, text):
                         observation_state = "recorded"
-                    elif modality == "text" and (client_turn_id or "").startswith(
-                        "webrtc-text:"
+                    elif pending_observation or (
+                        modality == "text"
+                        and (client_turn_id or "").startswith("webrtc-text:")
                     ):
                         observation_state = "pending"
                 cursor = connection.execute(
@@ -5544,7 +5565,12 @@ class MemoryStore:
                 SELECT older.id, older.modality, older.text, older.language,
                        older.presentation_seq, older.client_turn_id,
                        older.reconnect_attempt_count, older.reconnect_attempt_token,
-                       older.reconnect_attempt_expires
+                       older.reconnect_attempt_expires,
+                       EXISTS (
+                           SELECT 1 FROM voice_intake
+                           WHERE session_id = older.session_id
+                             AND client_turn_id = older.client_turn_id
+                       ) AS intake_owned
                 FROM turns AS question
                 JOIN turns AS older ON older.session_id = question.session_id
                 WHERE question.id = ? AND question.session_id = ?
@@ -5570,6 +5596,7 @@ class MemoryStore:
             reconnect_attempt_count=int(row["reconnect_attempt_count"] or 0),
             reconnect_attempt_token=cast(str | None, row["reconnect_attempt_token"]),
             reconnect_attempt_expires=cast(float | None, row["reconnect_attempt_expires"]),
+            intake_owned=bool(row["intake_owned"]),
         )
 
     def resolved_http_history(self, session_id: str, before_turn_id: int) -> list[RowDict]:
@@ -6121,6 +6148,31 @@ def privacy_history_exists(connection: sqlite3.Connection) -> bool:
     return _table_present(connection, "boundaries") and connection.execute(
         "SELECT 1 FROM boundaries WHERE kind = 'never_store' LIMIT 1"
     ).fetchone() is not None
+
+
+#: Every user turn's observation_state is authoritative from this version on.
+OBSERVATION_SEAL_VERSION: Final = 1
+
+
+def observation_seal_version(connection: sqlite3.Connection) -> int:
+    """The observation seal this database completed, 0 before any."""
+    if not _table_present(connection, "observation_seal"):
+        return 0
+    row = connection.execute("SELECT version FROM observation_seal WHERE id = 1").fetchone()
+    return 0 if row is None else int(row[0])
+
+
+def stamp_observation_seal(connection: sqlite3.Connection) -> None:
+    """Record the current seal in the caller's write transaction."""
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS observation_seal "
+        "(id INTEGER PRIMARY KEY CHECK(id = 1), version INTEGER NOT NULL)"
+    )
+    connection.execute(
+        "INSERT INTO observation_seal (id, version) VALUES (1, ?) "
+        "ON CONFLICT(id) DO UPDATE SET version = excluded.version",
+        (OBSERVATION_SEAL_VERSION,),
+    )
 
 
 def _emotion_intake_matches(

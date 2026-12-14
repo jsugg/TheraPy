@@ -895,8 +895,32 @@ class UserModel:
                         ).fetchone()
                         if next_row is not None and next_row["next_ts"] is not None:
                             next_same_ts = str(next_row["next_ts"])
+                    ambiguous = False
+                    if turn_ts is not None:
+                        # An earlier legacy turn whose row was not written before
+                        # this turn may have written it late, into this window.
+                        earlier_turns = connection.execute(
+                            """
+                            SELECT COUNT(*) FROM turns
+                            WHERE role = 'user' AND observation_state IS NULL
+                              AND session_id = ? AND trim(text) = ? AND language IS ?
+                              AND id < ?
+                            """,
+                            (session_id, text, language, source),
+                        ).fetchone()[0]
+                        earlier_rows = connection.execute(
+                            """
+                            SELECT COUNT(*) FROM observation_inbox
+                            WHERE session_id = ? AND text = ? AND language IS ?
+                              AND client_turn_id IS NULL AND created_at < ?
+                            """,
+                            (session_id, text, language, turn_ts),
+                        ).fetchone()[0]
+                        ambiguous = int(earlier_turns) > int(earlier_rows)
                     unkeyed: list[sqlite3.Row] = []
-                    if turn_ts is not None and next_same_ts is not None:
+                    if ambiguous:
+                        pass
+                    elif turn_ts is not None and next_same_ts is not None:
                         # A later turn stamped before this one means the clock
                         # moved back; no window can tell the two apart.
                         if turn_ts <= next_same_ts:
@@ -910,6 +934,27 @@ class UserModel:
                                 """,
                                 (session_id, text, language, turn_ts, next_same_ts),
                             ).fetchall()
+                            # This turn's late row, once every later same-words
+                            # turn has its own and it is the only one left.
+                            if not unkeyed and connection.execute(
+                                """
+                                SELECT 1 FROM turns
+                                WHERE role = 'user' AND observation_state IS NOT 'recorded'
+                                  AND session_id = ? AND trim(text) = ? AND language IS ?
+                                  AND id > ?
+                                LIMIT 1
+                                """,
+                                (session_id, text, language, source),
+                            ).fetchone() is None:
+                                unkeyed = connection.execute(
+                                    """
+                                    SELECT id FROM observation_inbox
+                                    WHERE session_id = ? AND text = ? AND language IS ?
+                                      AND client_turn_id IS NULL AND created_at >= ?
+                                    ORDER BY id ASC LIMIT 2
+                                    """,
+                                    (session_id, text, language, next_same_ts),
+                                ).fetchall()
                     elif turn_ts is not None:
                         unkeyed = connection.execute(
                             """
@@ -968,9 +1013,14 @@ class UserModel:
                 return cast(int, existing["id"])
 
     @staticmethod
-    def _pending_turn_key(session_id: str, turn_id: int, client_turn_id: str | None) -> str:
+    def _pending_turn_key(
+        session_id: str, turn_id: int, modality: str, client_turn_id: str | None
+    ) -> str | None:
+        """The key the turn's live writer uses; None for an unnamed voice turn."""
+        if modality == "voice":
+            return client_turn_id
         if (client_turn_id or "").startswith("webrtc-text:"):
-            return f"webrtc-turn:{session_id}:{turn_id}"
+            return client_turn_id
         return f"http-turn:{session_id}:{turn_id}"
 
     def _drain_pending_turns_tx(
@@ -984,7 +1034,7 @@ class UserModel:
         if before_turn_id is not None:
             rows = connection.execute(
                 """
-                SELECT id, session_id, text, language, client_turn_id FROM turns
+                SELECT id, session_id, text, language, modality, client_turn_id FROM turns
                 WHERE role = 'user' AND observation_state = 'pending' AND id < ?
                 ORDER BY id ASC
                 """,
@@ -993,7 +1043,7 @@ class UserModel:
         elif session_id is not None:
             rows = connection.execute(
                 """
-                SELECT id, session_id, text, language, client_turn_id FROM turns
+                SELECT id, session_id, text, language, modality, client_turn_id FROM turns
                 WHERE role = 'user' AND observation_state = 'pending' AND session_id = ?
                 ORDER BY id ASC
                 """,
@@ -1002,7 +1052,7 @@ class UserModel:
         else:
             rows = connection.execute(
                 """
-                SELECT id, session_id, text, language, client_turn_id FROM turns
+                SELECT id, session_id, text, language, modality, client_turn_id FROM turns
                 WHERE role = 'user' AND observation_state = 'pending'
                 ORDER BY id ASC
                 """
@@ -1021,7 +1071,7 @@ class UserModel:
             turn_id = int(row["id"])
             sid = str(row["session_id"])
             own_key = cast(str | None, row["client_turn_id"])
-            key = self._pending_turn_key(sid, turn_id, own_key)
+            key = self._pending_turn_key(sid, turn_id, str(row["modality"]), own_key)
             cleaned = str(row["text"] or "").strip()
             lowered = cleaned.casefold()
             if any(pattern in lowered for pattern in patterns):
@@ -1033,11 +1083,16 @@ class UserModel:
                     "SELECT 1 FROM sessions WHERE id = ?", (sid,)
                 ).fetchone()
                 is not None
-                and connection.execute(
-                    "SELECT 1 FROM observation_inbox WHERE client_turn_id IN (?, ?)",
-                    (key, own_key),
-                ).fetchone()
-                is None
+                # An unnamed voice turn has no key to check; marking it recorded
+                # in this transaction keeps it to one row.
+                and (
+                    key is None
+                    or connection.execute(
+                        "SELECT 1 FROM observation_inbox WHERE client_turn_id IN (?, ?)",
+                        (key, own_key),
+                    ).fetchone()
+                    is None
+                )
             ):
                 connection.execute(
                     """
@@ -1066,7 +1121,7 @@ class UserModel:
         """Deliver durable pending turn observations surviving crashes or retry exhaustion."""
         from therapy.database import owner_generation
 
-        pending_rows: list[tuple[int, str, str, str | None, str | None]] = []
+        pending_rows: list[tuple[int, str, str, str | None, str, str | None]] = []
         effective_generation: str | None = expected_generation
         with self._connect() as connection:
             if busy_timeout_ms is not None:
@@ -1084,7 +1139,7 @@ class UserModel:
                 effective_generation = expected_generation or read_generation
                 rows = connection.execute(
                     """
-                    SELECT id, session_id, text, language, client_turn_id FROM turns
+                    SELECT id, session_id, text, language, modality, client_turn_id FROM turns
                     WHERE role = 'user' AND observation_state = 'pending'
                       AND (? IS NULL OR id < ?)
                     ORDER BY id ASC
@@ -1098,6 +1153,7 @@ class UserModel:
                             str(row["session_id"]),
                             str(row["text"] or ""),
                             str(row["language"]) if row["language"] is not None else None,
+                            str(row["modality"]),
                             cast(str | None, row["client_turn_id"]),
                         )
                     )
@@ -1107,12 +1163,12 @@ class UserModel:
         # Each write first records every earlier pending turn in its own
         # transaction, so the inbox keeps turn order whichever writer runs first.
         drained = 0
-        for tid, sid, text, lang, own_key in pending_rows:
+        for tid, sid, text, lang, modality, own_key in pending_rows:
             self.add_observation(
                 text,
                 session_id=sid,
                 language=lang,
-                client_turn_id=self._pending_turn_key(sid, tid, own_key),
+                client_turn_id=self._pending_turn_key(sid, tid, modality, own_key),
                 require_stored_session=True,
                 expected_generation=effective_generation,
                 source_turn_id=tid,
@@ -1163,8 +1219,10 @@ class UserModel:
                 continue
             raw_key = turn.get("client_turn_id")
             own_key = raw_key if isinstance(raw_key, str) else None
-            key = UserModel._pending_turn_key(sid, tid, own_key)
-            if key in existing_keys or (own_key is not None and own_key in existing_keys):
+            key = UserModel._pending_turn_key(sid, tid, str(turn.get("modality")), own_key)
+            if (key is not None and key in existing_keys) or (
+                own_key is not None and own_key in existing_keys
+            ):
                 continue
             cleaned = str(turn.get("text") or "").strip()
             if not cleaned or len(cleaned) > _MAX_QUOTE_CHARS:
@@ -1172,7 +1230,8 @@ class UserModel:
             lowered = cleaned.casefold()
             if any(val in lowered for val in suppressed_values):
                 continue
-            existing_keys.add(key)
+            if key is not None:
+                existing_keys.add(key)
             synthesized.append(
                 {
                     "id": next_id,
