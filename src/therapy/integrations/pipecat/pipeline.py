@@ -15751,6 +15751,7 @@ async def run_bot(
                 session_id=session_id,
                 language=language,
                 client_turn_id=client_turn_id,
+                source_turn_id=stored_turn_id,
             )
         except Exception:
             _persisted("observation", "error")
@@ -15783,6 +15784,7 @@ async def run_bot(
             session_id=turn.session_id,
             language=turn.language,
             client_turn_id=client_turn_id,
+            source_turn_id=turn.turn_id,
         )
         durably_stored_turns.add(client_turn_id)
         return True
@@ -21953,6 +21955,8 @@ async def run_bot(
                     text,
                     session_id=session_id,
                     language=label,
+                    client_turn_id=typed_client_turn_id,
+                    source_turn_id=typed_turn_id,
                 )
             else:
                 await run_in_thread(
@@ -21961,6 +21965,8 @@ async def run_bot(
                     text,
                     session_id=session_id,
                     language=label,
+                    client_turn_id=typed_client_turn_id,
+                    source_turn_id=typed_turn_id,
                 )
                 single_entry = _HeldTypedEntry(
                     turn_id=typed_turn_id,

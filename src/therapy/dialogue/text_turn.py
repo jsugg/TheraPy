@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import time
 import uuid
 from collections.abc import Callable
 from contextlib import suppress
@@ -48,6 +49,7 @@ from therapy.memory import MemoryStore
 from therapy.memory.store import (
     CONNECT_TIMEOUT_S,
     AnswerMembershipConflict,
+    BlockingUserTurn,
     StaleTranscriptGenerationError,
     TurnWriteResult,
     VoiceReplyWriteResult,
@@ -60,6 +62,7 @@ from therapy.perception.stt import DEFAULT_LANGUAGE, clamp_language
 from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 from therapy.voice.recovery_policy import (
     FOREGROUND_REPLY_DEADLINE_S,
+    VOICE_RECOVERY_ATTEMPTS,
     recognized_reply_observation_s,
     voice_commit_wait_s,
 )
@@ -227,6 +230,10 @@ def _schedule_background_observation(
     return task
 
 
+def _hosted_nowhere(_owner: str, _session_id: str) -> bool:
+    return False
+
+
 @dataclass(frozen=True)
 class TextTurnResult:
     """One completed text turn: the session it belongs to and the whole reply."""
@@ -255,11 +262,13 @@ class TextTurnService:
         model: UserModel | None = None,
         context: ContextAssembler | None = None,
         responder: TextResponder | None = None,
+        is_session_hosted: Callable[[str, str], bool] | None = None,
     ) -> None:
         self.model = model or UserModel()
         self.store = store or MemoryStore(self.model.data_dir)
         self.context = context or ContextAssembler(self.model, self.store)
         self.responder = responder
+        self._is_session_hosted = is_session_hosted or _hosted_nowhere
 
     async def turn(
         self,
@@ -352,9 +361,8 @@ class TextTurnService:
         # durable acceptance (before any await that can be cancelled), retrying past
         # transient SQLite write contention. Restrict unkeyed adoption strictly to
         # legacy pre-migration turns (observation_state IS NULL) so retrying a fresh
-        # turn can never steal an unrelated earlier unkeyed observation. Also drain
-        # any earlier turns left pending by an abrupt restart or exhausted lock.
-        obs_task: asyncio.Task[object] | None = None
+        # turn can never steal an unrelated earlier unkeyed observation. One writer:
+        # each write records earlier pending turns first, in the same transaction.
         if not accepted.observation_completed:
             obs_task = _schedule_background_observation(
                 lambda: self.model.add_observation(
@@ -369,13 +377,14 @@ class TextTurnService:
                 ),
                 session_id=active,
             )
-        prior_obs_task = _schedule_background_observation(
-            lambda: self.model.drain_pending_turn_observations(
-                before_turn_id=accepted.turn_id,
-                expected_generation=generation,
-            ),
-            session_id=active,
-        )
+        else:
+            obs_task = _schedule_background_observation(
+                lambda: self.model.drain_pending_turn_observations(
+                    before_turn_id=accepted.turn_id,
+                    expected_generation=generation,
+                ),
+                session_id=active,
+            )
 
         # Bound optional presentation-sequence lookup off the event loop so a slow
         # or persistently busy read never stalls peer routes (/health), never
@@ -520,20 +529,72 @@ class TextTurnService:
                 break
             unadmitted_polls += 1
             if unadmitted_polls >= 2:
-                # If an earlier HTTP turn in this conversation was orphaned by a
-                # process crash between turn commit and reply (zero active lease),
-                # recover and answer that older turn first so this request is not
-                # stranded behind oldest-first admission.
-                earlier_turn: tuple[int, str, str, int | None] | None = None
+                # This question used every attempt and its last worker died:
+                # settle it now so the caller reads its failure instead of 409.
+                own_retired = False
                 with suppress(OSError, sqlite3.Error):
-                    earlier_turn = await run_in_thread(
+                    if await run_in_thread(
                         WorkloadClass.REALTIME,
-                        self.store.next_unowned_earlier_http_turn,
+                        self.store.is_turn_exhausted,
+                        active,
+                        accepted.turn_id,
+                    ):
+                        own_retired = await run_in_thread(
+                            WorkloadClass.REALTIME,
+                            self._retire_exhausted,
+                            active,
+                            accepted.turn_id,
+                            generation,
+                            owner_for_release,
+                            True,
+                        )
+                if own_retired:
+                    continue
+                # Settle or answer the exact question oldest-first admission waits
+                # behind when nobody else can: a worker that died after commit, on
+                # either transport, or an exhausted head whose lease ran out. Its
+                # answer is read from history, so it queues no display event that
+                # would hold this reply back.
+                blocking: BlockingUserTurn | None = None
+                with suppress(OSError, sqlite3.Error):
+                    blocking = await run_in_thread(
+                        WorkloadClass.REALTIME,
+                        self.store.oldest_blocking_user_turn,
                         active,
                         before_turn_id=accepted.turn_id,
                     )
-                if earlier_turn is not None:
-                    e_id, e_text, e_lang, e_pseq = earlier_turn
+                now_wall = time.time()
+                if blocking is None:
+                    pass
+                elif blocking.reconnect_attempt_count >= VOICE_RECOVERY_ATTEMPTS and (
+                    blocking.reconnect_attempt_expires is None
+                    or blocking.reconnect_attempt_expires <= now_wall
+                ):
+                    blocker_retired = False
+                    with suppress(OSError, sqlite3.Error):
+                        blocker_retired = await run_in_thread(
+                            WorkloadClass.REALTIME,
+                            self._retire_exhausted,
+                            active,
+                            blocking.turn_id,
+                            generation,
+                            owner_for_release,
+                            False,
+                        )
+                    if blocker_retired:
+                        continue
+                elif (
+                    blocking.reconnect_attempt_token is not None
+                    and blocking.reconnect_attempt_expires is not None
+                    and blocking.reconnect_attempt_expires > now_wall
+                ):
+                    pass
+                elif blocking.modality == "text" and not (
+                    (blocking.client_turn_id or "").startswith("webrtc-text:")
+                    and self._is_session_hosted(owner_for_release, active)
+                ):
+                    e_id, e_text, e_lang = blocking.turn_id, blocking.text, blocking.language
+                    e_pseq = blocking.presentation_seq
                     e_rem = deadline - loop.time()
                     if e_rem > 0:
                         e_attempt = uuid.uuid4().hex
@@ -567,7 +628,7 @@ class TextTurnService:
                                 with suppress(BaseException):
                                     if not done.cancelled() and done.result():
                                         def _rel_e() -> tuple[int, str] | None:
-                                            with track_display_delivery():
+                                            with track_display_delivery(False):
                                                 return self.store.release_reconnect_answer(
                                                     active,
                                                     tid,
@@ -588,7 +649,9 @@ class TextTurnService:
                         except (OSError, sqlite3.Error):
                             e_admitted = False
                         if e_admitted:
-                            with suppress(_ProviderAttemptFailed):
+                            # A live writer may still commit the canonical answer
+                            # first; this request then reads it like any other.
+                            with suppress(_ProviderAttemptFailed, AnswerMembershipConflict):
                                 await self._answer(
                                     active,
                                     e_id,
@@ -599,22 +662,18 @@ class TextTurnService:
                                     loop.time() + e_budget,
                                     allow_pending_voice=allow_pending_voice,
                                     typed_pseq=e_pseq,
+                                    track_display=False,
                                 )
                             continue
             sleep_for = min(0.05, remaining)
             if not allow_pending_voice:
                 sleep_for = min(sleep_for, max(0.0, voice_hold_deadline - now_mono))
             await asyncio.sleep(sleep_for)
-        if not prior_obs_task.done():
-            with suppress(TimeoutError, Exception):
-                await asyncio.wait_for(asyncio.shield(prior_obs_task), timeout=1.0)
-        if obs_task is not None and not obs_task.done():
-            # Give a fast local observation write a brief grace without blocking
+        if not obs_task.done():
+            # Give the local observation write a bounded grace without blocking
             # delivery of a ready reply behind a stalled observation.
-            try:
-                await asyncio.wait_for(asyncio.shield(obs_task), timeout=0.05)
-            except (TimeoutError, Exception):
-                pass
+            with suppress(TimeoutError, Exception):
+                await asyncio.wait_for(asyncio.shield(obs_task), timeout=1.0)
         if not safety_action:
             account = current_account.get()
             owner = account.account_id if account else DEFAULT_ACCOUNT_ID
@@ -643,6 +702,7 @@ class TextTurnService:
         *,
         allow_pending_voice: bool = False,
         typed_pseq: int | None = None,
+        track_display: bool = True,
     ) -> tuple[VoiceReplyWriteResult, bool]:
         dispatched = False
         committed = False
@@ -774,7 +834,7 @@ class TextTurnService:
                 )
                 raise _ProviderAttemptFailed from error
             def _commit() -> VoiceReplyWriteResult:
-                with track_display_delivery():
+                with track_display_delivery(track_display):
                     return self.store.commit_answer(
                         session_id, turn_id, "text", language, reply,
                         reconnect_token=attempt, expected_generation=generation,
@@ -793,7 +853,7 @@ class TextTurnService:
                 never_dispatched = not dispatched
 
                 def _release() -> tuple[int, str] | None:
-                    with track_display_delivery():
+                    with track_display_delivery(track_display):
                         return self.store.release_reconnect_answer(
                             session_id,
                             turn_id,
@@ -810,6 +870,20 @@ class TextTurnService:
                 )
                 with suppress(BaseException):
                     await asyncio.wait_for(asyncio.shield(release_task), timeout=0.15)
+
+    def _retire_exhausted(
+        self, session_id: str, turn_id: int, generation: str, owner: str, track_display: bool,
+    ) -> bool:
+        failure = self.store.retire_exhausted_reconnect_answer(
+            session_id,
+            turn_id=turn_id,
+            expected_generation=generation,
+            track_display=track_display,
+        )
+        if failure is None:
+            return False
+        wake_assistant_commit(AssistantTurnCommit(owner, generation, session_id, failure[0]))
+        return True
 
     def _history_with_pending_voice(
         self, session_id: str, *, before_turn_id: int

@@ -228,6 +228,22 @@ class StoredClientTurn:
     session_id: str
     text: str
     language: str
+    turn_id: int | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True, slots=True)
+class BlockingUserTurn:
+    """The oldest earlier question that oldest-first admission waits behind."""
+
+    turn_id: int
+    modality: str
+    text: str
+    language: str
+    presentation_seq: int | None
+    client_turn_id: str | None
+    reconnect_attempt_count: int
+    reconnect_attempt_token: str | None
+    reconnect_attempt_expires: float | None
 
 
 type VoiceIntakeState = Literal[
@@ -1581,6 +1597,11 @@ class MemoryStore:
                         connection.execute(
                             "ALTER TABLE turns ADD COLUMN observation_state TEXT"
                         )
+                        if privacy_history_exists(connection):
+                            connection.execute(
+                                "UPDATE turns SET observation_state = 'recorded' "
+                                "WHERE role = 'user'"
+                            )
             intake_columns = {
                 row["name"]
                 for row in connection.execute("PRAGMA table_info(voice_intake)")
@@ -4415,13 +4436,21 @@ class MemoryStore:
                 presentation_seq = _turn_presentation_seq(
                     connection, session_id, client_turn_id
                 )
+                observation_state: str | None = None
+                if role == "user":
+                    if matches_never_store(connection, text):
+                        observation_state = "recorded"
+                    elif modality == "text" and (client_turn_id or "").startswith(
+                        "webrtc-text:"
+                    ):
+                        observation_state = "pending"
                 cursor = connection.execute(
                     """
                     INSERT INTO turns (
                         session_id, ts, role, modality, language, text,
-                        client_turn_id, presentation_seq
+                        client_turn_id, presentation_seq, observation_state
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(client_turn_id) WHERE client_turn_id IS NOT NULL
                     DO NOTHING
                     RETURNING id
@@ -4435,6 +4464,7 @@ class MemoryStore:
                         text,
                         client_turn_id,
                         presentation_seq,
+                        observation_state,
                     ),
                 )
                 inserted_row = cursor.fetchone()
@@ -4504,6 +4534,14 @@ class MemoryStore:
 
         if generation is not None:
             wake_user_commit(self.data_dir, session_id, turn_id, generation)
+        if observation_state == "recorded":
+            from therapy.observability import telemetry
+
+            telemetry.record_metric(
+                "therapy_never_store_suppressions_total",
+                1,
+                {"table_class": "turn"},
+            )
         if role == "user" and archive_path is not None:
             observe_archived_audio(self._quality_archive, wake_root=self._quality_wake_root)
         return TurnWriteResult(
@@ -4534,7 +4572,7 @@ class MemoryStore:
         with self._connect() as connection:
             row = connection.execute(
                 """
-                SELECT session_id, text, language
+                SELECT id, session_id, text, language
                 FROM turns
                 WHERE client_turn_id = ? AND role = 'user'
                 LIMIT 1
@@ -4547,6 +4585,7 @@ class MemoryStore:
             session_id=cast(str, row["session_id"]),
             text=cast(str, row["text"]),
             language=cast(str, row["language"]),
+            turn_id=cast(int, row["id"]),
         )
 
     def set_turn_audio(
@@ -5195,9 +5234,12 @@ class MemoryStore:
 
     def retire_exhausted_reconnect_answer(
         self, session_id: str, *, turn_id: int | None = None,
+        expected_generation: str | None = None, track_display: bool | None = None,
     ) -> tuple[int, str] | None:
         """Settle the exhausted head if its last admitted worker died."""
         with self._connect() as connection, _voice_write(connection):
+            if expected_generation is not None and owner_generation(connection) != expected_generation:
+                return None
             expired = connection.execute(
                 """
                 SELECT question.id, question.language FROM turns AS question
@@ -5214,9 +5256,30 @@ class MemoryStore:
             ).fetchone()
             if expired is None:
                 return None
-            return _record_reconnect_failure(
-                connection, session_id, cast(int, expired["id"]), cast(str, expired["language"]),
-            )
+            if track_display is None:
+                return _record_reconnect_failure(
+                    connection, session_id, cast(int, expired["id"]), cast(str, expired["language"]),
+                )
+            with track_display_delivery(track_display):
+                return _record_reconnect_failure(
+                    connection, session_id, cast(int, expired["id"]), cast(str, expired["language"]),
+                )
+
+    def is_turn_exhausted(self, session_id: str, turn_id: int) -> bool:
+        """Whether an unsettled question used every attempt and holds no live reservation."""
+        with self._connect() as connection:
+            return connection.execute(
+                """
+                SELECT 1 FROM turns AS question
+                WHERE question.id = ? AND question.session_id = ? AND question.role = 'user'
+                  AND question.reconnect_failure_turn IS NULL
+                  AND question.reconnect_attempt_count >= ?
+                  AND (question.reconnect_attempt_expires IS NULL OR question.reconnect_attempt_expires <= ?)
+                  AND question.reconnect_history_settled = 0 AND question.covered_by_reply IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = question.id)
+                """,
+                (turn_id, session_id, VOICE_RECOVERY_ATTEMPTS, time.time()),
+            ).fetchone() is not None
 
     def reconnect_answer(self, session_id: str, user_turn_id: int) -> VoiceReplyWriteResult | None:
         """Read the canonical answer to replay when a courtesy loses before admission."""
@@ -5471,40 +5534,42 @@ class MemoryStore:
             row = connection.execute(sql + " ORDER BY question.presentation_seq, question.id LIMIT 1", parameters).fetchone()
         return None if row is None else cast(int, row["id"])
 
-    def next_unowned_earlier_http_turn(
+    def oldest_blocking_user_turn(
         self, session_id: str, *, before_turn_id: int
-    ) -> tuple[int, str, str, int | None] | None:
-        """Return the oldest unanswered, unowned earlier HTTP text turn blocking admission."""
-        now = time.time()
+    ) -> BlockingUserTurn | None:
+        """The earlier question that `admit_reconnect_answer(oldest_first=True)` waits behind."""
         with self._connect() as connection:
             row = connection.execute(
                 """
-                SELECT question.id, question.text, question.language, question.presentation_seq
+                SELECT older.id, older.modality, older.text, older.language,
+                       older.presentation_seq, older.client_turn_id,
+                       older.reconnect_attempt_count, older.reconnect_attempt_token,
+                       older.reconnect_attempt_expires
                 FROM turns AS question
-                JOIN turns AS target ON target.id = ? AND target.session_id = ?
-                WHERE question.session_id = ?
-                  AND question.role = 'user'
-                  AND question.modality = 'text'
-                  AND (question.presentation_seq, question.id) < (target.presentation_seq, target.id)
-                  AND question.reconnect_history_settled = 0
-                  AND question.covered_by_reply IS NULL
-                  AND question.reconnect_failure_turn IS NULL
-                  AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = question.id)
-                  AND question.reconnect_attempt_count < ?
-                  AND (question.reconnect_attempt_token IS NULL OR question.reconnect_attempt_expires <= ?)
-                  AND (question.client_turn_id IS NULL OR question.client_turn_id NOT LIKE 'webrtc-text:%')
-                ORDER BY question.presentation_seq ASC, question.id ASC
+                JOIN turns AS older ON older.session_id = question.session_id
+                WHERE question.id = ? AND question.session_id = ?
+                  AND older.role = 'user'
+                  AND (older.presentation_seq, older.id) < (question.presentation_seq, question.id)
+                  AND older.reconnect_history_settled = 0 AND older.covered_by_reply IS NULL
+                  AND older.reconnect_failure_turn IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = older.id)
+                ORDER BY older.presentation_seq, older.id
                 LIMIT 1
                 """,
-                (before_turn_id, session_id, session_id, VOICE_RECOVERY_ATTEMPTS, now),
+                (before_turn_id, session_id),
             ).fetchone()
         if row is None:
             return None
-        return (
-            cast(int, row["id"]),
-            str(row["text"] or ""),
-            str(row["language"] or "en"),
-            cast(int | None, row["presentation_seq"]),
+        return BlockingUserTurn(
+            turn_id=cast(int, row["id"]),
+            modality=str(row["modality"]),
+            text=str(row["text"] or ""),
+            language=str(row["language"] or "en"),
+            presentation_seq=cast(int | None, row["presentation_seq"]),
+            client_turn_id=cast(str | None, row["client_turn_id"]),
+            reconnect_attempt_count=int(row["reconnect_attempt_count"] or 0),
+            reconnect_attempt_token=cast(str | None, row["reconnect_attempt_token"]),
+            reconnect_attempt_expires=cast(float | None, row["reconnect_attempt_expires"]),
         )
 
     def resolved_http_history(self, session_id: str, before_turn_id: int) -> list[RowDict]:
@@ -6027,6 +6092,35 @@ def _session_deleted(connection: sqlite3.Connection, session_id: str) -> bool:
         "SELECT 1 FROM session_deletions WHERE id = ?", (session_id,)
     ).fetchone()
     return row is not None
+
+
+def _table_present(connection: sqlite3.Connection, table: str) -> bool:
+    return connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone() is not None
+
+
+def matches_never_store(connection: sqlite3.Connection, text: str) -> bool:
+    """Whether an active never_store rule covers these words, read in the caller's transaction."""
+    lowered = text.strip().casefold()
+    if not lowered or not _table_present(connection, "boundaries"):
+        return False
+    return any(
+        str(row[0]).casefold() in lowered
+        for row in connection.execute("SELECT value FROM boundaries WHERE kind = 'never_store'")
+        if row[0]
+    )
+
+
+def privacy_history_exists(connection: sqlite3.Connection) -> bool:
+    """Whether a purge ran or a never_store rule exists, so an old turn may hide a suppression."""
+    if _table_present(connection, "privacy_purge_events") and connection.execute(
+        "SELECT 1 FROM privacy_purge_events LIMIT 1"
+    ).fetchone() is not None:
+        return True
+    return _table_present(connection, "boundaries") and connection.execute(
+        "SELECT 1 FROM boundaries WHERE kind = 'never_store' LIMIT 1"
+    ).fetchone() is not None
 
 
 def _emotion_intake_matches(

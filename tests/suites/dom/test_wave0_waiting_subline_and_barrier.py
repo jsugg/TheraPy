@@ -1163,3 +1163,31 @@ def test_waiting_subline_skips_voice_placeholder_and_keeps_fifo_across_rapid_sen
     assert [row[1] for row in burst_rendered] == burst_words
     assert burst_rendered[0][0] == "101"
     app.page.evaluate("() => { activeTranscriptGeneration = null; authoritativeTranscript = null; }")
+
+    # 23. R15 mutation guard: an unkeyed typed echo repeating an already rendered
+    #     durable row_id never draws a second bubble, while a new row_id with the
+    #     same words is a different question and does.
+    echo_sid = "row-echo-r15"
+    app.page.evaluate("() => { resetTranscript(true); historyLoaded = false; }")
+    app.receive({"type": "session", "session_id": echo_sid, "resumed": True, "turns": []})
+    app.type_message("One question.")
+    row_echo: dict[str, object] = {
+        "type": "transcript",
+        "role": "user",
+        "modality": "text",
+        "language": "en",
+        "text": "One question.",
+        "session_id": echo_sid,
+        "row_id": 11,
+    }
+    app.receive(row_echo)
+    app.receive(row_echo)
+    echo_rows = app.page.locator("#chat .msg.user[data-typed-turn]").evaluate_all(
+        "(els) => els.map((e) => [e.dataset.turnId || null, e.textContent])"
+    )
+    assert echo_rows == [["11", "One question."]]
+    app.receive({**row_echo, "row_id": 12})
+    echo_rows = app.page.locator("#chat .msg.user[data-typed-turn]").evaluate_all(
+        "(els) => els.map((e) => [e.dataset.turnId || null, e.textContent])"
+    )
+    assert echo_rows == [["11", "One question."], ["12", "One question."]]

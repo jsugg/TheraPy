@@ -2181,8 +2181,11 @@ def _text_turn_service(data_dir: Path | None) -> "TextTurnService":
             model=agent.model,
             context=agent.context,
             responder=None,
+            is_session_hosted=_account_hosts,
         )
-    return TextTurnService(store=_store(), model=_model())
+    return TextTurnService(
+        store=_store(), model=_model(), is_session_hosted=_account_hosts
+    )
 
 
 def _voice_publications(session_id: str) -> list[dict[str, object]]:

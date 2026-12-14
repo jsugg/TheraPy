@@ -51,6 +51,7 @@ from therapy.memory.store import (
     PENDING_SER_DELETES,
     emotion_parent_words,
     emotion_readings_exist,
+    privacy_history_exists,
 )
 from therapy.perception.ser_switch import emotion_enabled
 from therapy.server.data_marker import (
@@ -572,17 +573,15 @@ class DataSovereignty:
                 )
                 if synthesized_obs:
                     tables.setdefault("observation_inbox", []).extend(synthesized_obs)
-                # Record which user text turns already completed delivery or
+                # Record which user turns already completed delivery or
                 # suppression (including pending turns materialized/suppressed in
-                # this snapshot) so restoring an older backup without this field
-                # still repairs unresolved legacy observations while restoring a
-                # completed suppression stays terminal on replay.
+                # this snapshot). The key is always written, so its absence marks
+                # an archive from a build that could not say.
                 recorded_turn_ids = sorted(
                     {
                         tid
                         for turn in raw_turns
                         if turn.get("role") == "user"
-                        and turn.get("modality") == "text"
                         and isinstance((tid := turn.get("id")), int)
                         and not isinstance(tid, bool)
                         and turn.get("observation_state") in {"recorded", "pending"}
@@ -615,8 +614,7 @@ class DataSovereignty:
         }
         if preferences:
             snapshot["preferences"] = preferences
-        if recorded_turn_ids:
-            snapshot["recorded_turn_ids"] = recorded_turn_ids
+        snapshot["recorded_turn_ids"] = recorded_turn_ids
         from therapy.accounts.scope import auth_required
 
         if auth_required():
@@ -868,6 +866,7 @@ class DataSovereignty:
             preferences=preferences,
             target_restore_token=target_restore_token,
             recorded_turn_ids=recorded_turn_ids,
+            has_explicit_recorded_ids="recorded_turn_ids" in snapshot,
         )
 
     def restore_snapshot(
@@ -886,6 +885,7 @@ class DataSovereignty:
         preferences: Mapping[str, str | float] | None = None,
         target_restore_token: str | None = None,
         recorded_turn_ids: tuple[int, ...] = (),
+        has_explicit_recorded_ids: bool = False,
     ) -> dict[str, int | str]:
         self._check_restore_private_paths()
         token = uuid4().hex if target_restore_token is None else target_restore_token
@@ -919,15 +919,44 @@ class DataSovereignty:
                     for table in reversed(TABLES):
                         connection.execute(f"DELETE FROM {table}")
                 self._insert_snapshot_rows(connection, tables)
-                if recorded_turn_ids and any(
+                if any(
                     str(col["name"]) == "observation_state"
                     for col in connection.execute("PRAGMA table_info(turns)")
                 ):
-                    placeholders = ",".join("?" for _ in recorded_turn_ids)
-                    connection.execute(
-                        f"UPDATE turns SET observation_state = 'recorded' WHERE id IN ({placeholders})",
-                        recorded_turn_ids,
-                    )
+                    if recorded_turn_ids:
+                        placeholders = ",".join("?" for _ in recorded_turn_ids)
+                        connection.execute(
+                            f"UPDATE turns SET observation_state = 'recorded' WHERE id IN ({placeholders})",
+                            recorded_turn_ids,
+                        )
+                    rules = [
+                        str(row["value"]).casefold()
+                        for row in connection.execute(
+                            "SELECT value FROM boundaries WHERE kind = 'never_store'"
+                        )
+                        if row["value"]
+                    ]
+                    sealed = [
+                        cast(int, row["id"])
+                        for row in connection.execute(
+                            "SELECT id, text FROM turns "
+                            "WHERE role = 'user' AND observation_state IS NULL"
+                        ).fetchall()
+                        if any(rule in str(row["text"] or "").casefold() for rule in rules)
+                    ]
+                    if sealed:
+                        placeholders = ",".join("?" for _ in sealed)
+                        connection.execute(
+                            f"UPDATE turns SET observation_state = 'recorded' WHERE id IN ({placeholders})",
+                            sealed,
+                        )
+                    # An archive without the key cannot tell a missed write from a
+                    # completed suppression; once a purge ran, treat each as done.
+                    if not has_explicit_recorded_ids and privacy_history_exists(connection):
+                        connection.execute(
+                            "UPDATE turns SET observation_state = 'recorded' "
+                            "WHERE role = 'user' AND observation_state IS NULL"
+                        )
                 connection.execute(
                     "CREATE TABLE IF NOT EXISTS owner_restore_generation "
                     "(id INTEGER PRIMARY KEY CHECK(id = 1), token TEXT NOT NULL)"
