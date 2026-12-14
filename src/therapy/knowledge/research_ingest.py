@@ -356,7 +356,7 @@ class TesseractOCR:
 
 # Versions the cached erasure text (`research_original_text`). Raising it re-reads originals
 # for privacy rules and never rebuilds paragraphs.
-ERASURE_TEXT_VERSION = 13
+ERASURE_TEXT_VERSION = 14
 # Versions the generated HTML paragraphs (`research_documents.blocks_extractor_version`).
 HTML_BLOCK_PRODUCER_VERSION = 13
 _NON_HTML_MIN_ORIGINAL_TEXT_VERSION = 5
@@ -498,10 +498,32 @@ _TEXT_UNIT_TAGS: frozenset[str] = frozenset(
 )
 _READABLE_ATTRIBUTES = (
     "alt", "title", "placeholder", "value", "label", "aria-label",
-    "aria-description", "aria-valuetext", "abbr",
+    "aria-description", "aria-valuetext", "aria-placeholder", "aria-roledescription",
+    "aria-braillelabel", "aria-brailleroledescription", "abbr",
 )
 _META_TEXT_NAMES = frozenset({"description", "keywords"})
+# Social properties whose content is a link, not prose.
+_META_LINK_NAMES = frozenset({
+    "og:url", "og:image", "og:audio", "og:video", "og:see_also", "og:logo",
+    "twitter:url", "twitter:image", "twitter:player",
+})
+_META_LINK_PARTS = frozenset({"url", "secure_url", "src", "stream"})
 _JSON_LD_SKIPPED_KEYS = frozenset({"@context", "@type", "@id"})
+_JSON_LD_LINK_KEYS = frozenset({
+    "@vocab", "@base", "id", "sameas", "image", "logo", "photo", "screenshot", "target",
+    "email", "mainentityofpage", "ispartof", "license", "coderepository", "additionaltype",
+    "hasmap", "acquirelicensepage", "archivedat", "publishingprinciples", "relatedlink",
+    "significantlink", "termsofservice", "usageinfo",
+})
+_JSON_LD_TEXT_KEYS = frozenset({
+    "name", "alternatename", "headline", "alternativeheadline", "description", "disambiguatingdescription",
+    "text", "articlebody", "abstract", "caption", "keywords", "comment", "reviewbody", "about",
+})
+_URI_SCHEMES = (
+    "http:", "https:", "mailto:", "tel:", "urn:", "data:", "javascript:", "ftp:", "ftps:",
+    "file:", "sms:", "geo:", "blob:", "ws:", "wss:",
+)
+_RELATIVE_URI_PREFIXES = ("/", "./", "../", "?", "#")
 _NON_TEXT_INPUT_TYPES = frozenset({"hidden", "checkbox", "radio", "file", "range", "color"})
 _CSS_CONTENT_PROPERTY_RE = re.compile(r"content\s*:", re.IGNORECASE)
 _CSS_LINE_CONTINUATION_RE = re.compile(r"\\(?:\r\n|[\n\r\f])")
@@ -813,20 +835,42 @@ def _json_ld_strings(source: str) -> list[str]:
     except (ValueError, RecursionError):
         return []
     found: list[str] = []
-    pending: list[object] = [data]
+    pending: list[tuple[str, object]] = [("", data)]
     while pending:
-        item = pending.pop()
+        key, item = pending.pop()
         if isinstance(item, str):
-            if not item.strip().casefold().startswith(("http://", "https://")):
+            if not _json_ld_link(key, item):
                 found.append(item)
         elif isinstance(item, list):
-            pending.extend(reversed(cast(list[object], item)))
+            pending.extend((key, value) for value in reversed(cast(list[object], item)))
         elif isinstance(item, dict):
             mapping = cast(dict[str, object], item)
             pending.extend(
-                reversed([value for key, value in mapping.items() if key not in _JSON_LD_SKIPPED_KEYS])
+                (name.casefold(), value)
+                for name, value in reversed(mapping.items())
+                if name not in _JSON_LD_SKIPPED_KEYS
             )
     return found
+
+
+def _is_uri(value: str, *, relative: bool) -> bool:
+    text = value.strip().casefold()
+    if text.startswith(("http://", "https://")):
+        return True
+    if not text or any(character.isspace() for character in text):
+        return False
+    return text.startswith((*_URI_SCHEMES, "//")) or (relative and text.startswith(_RELATIVE_URI_PREFIXES))
+
+
+def _json_ld_link(key: str, value: str) -> bool:
+    """Whether a JSON-LD string is a link: by its key, or by its form unless the key holds prose."""
+    if key in _JSON_LD_LINK_KEYS or key.endswith("url") or key.startswith("url"):
+        return True
+    return _is_uri(value, relative=key not in _JSON_LD_TEXT_KEYS)
+
+
+def _social_meta_link(name: str) -> bool:
+    return name in _META_LINK_NAMES or not _META_LINK_PARTS.isdisjoint(name.split(":")[1:])
 
 
 def _attribute_text(node: _HTMLElement) -> list[str]:
@@ -834,7 +878,11 @@ def _attribute_text(node: _HTMLElement) -> list[str]:
     found = [attrs[name] for name in _READABLE_ATTRIBUTES if attrs.get(name)]
     if node.tag == "meta":
         names = {attrs.get(key, "").strip().casefold() for key in ("name", "property")}
-        if any(name in _META_TEXT_NAMES or name.startswith(("og:", "twitter:")) for name in names):
+        if any(
+            name in _META_TEXT_NAMES
+            or (name.startswith(("og:", "twitter:")) and not _social_meta_link(name))
+            for name in names
+        ):
             found.append(attrs.get("content", ""))
     if attrs.get("style"):
         found.extend(_css_content_strings(attrs["style"]))

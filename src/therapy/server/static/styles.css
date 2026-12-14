@@ -511,7 +511,7 @@ button.confirm:hover { border-color: var(--positive); }
 #model-detail dl { display: grid; grid-template-columns: max-content 1fr; gap: .3rem .8rem; }
 #model-detail dt { font-weight: 700; }
 #model-detail dd { margin: 0; overflow-wrap: anywhere; }
-#model-detail-body p, #research-documents .model-item strong { overflow-wrap: anywhere; }
+#model-detail-title, #model-detail-body p, #model-detail-body strong, #research-documents .model-item strong { overflow-wrap: anywhere; }
 .dialog-close { float: right; }
 #crisis-resources { width: min(28rem, calc(100% - 2rem)); padding: 1rem; }
 #crisis-resources label { display: block; }

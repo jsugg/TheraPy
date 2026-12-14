@@ -11,7 +11,7 @@ import sqlite3
 import time
 import wave
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from functools import partial
 from io import BytesIO
@@ -1678,6 +1678,7 @@ class DataSovereignty:
             # re-read the authoritative active generation's key inside BEGIN IMMEDIATE.
             self._effective_tombstone_key(files)
             dropped_artifact_paths: set[str] = set()
+            superseded_artifact_paths: set[str] = set()
             rows_filtered = 0
             preserved_live_rows = 0
             generated_rows = 0
@@ -1743,6 +1744,8 @@ class DataSovereignty:
                         os.fsync(key_dir_fd)
                     finally:
                         os.close(key_dir_fd)
+                artifacts_query = "SELECT artifact_path FROM research_documents WHERE artifact_path IS NOT NULL"
+                superseded_artifact_paths = {str(row[0]) for row in connection.execute(artifacts_query)}
                 with _sovereignty_stage("restore", "database_clear"):
                     had_reading_table = emotion_readings_exist(connection)
                     if had_reading_table:
@@ -1752,6 +1755,9 @@ class DataSovereignty:
                     for table in reversed(TABLES):
                         connection.execute(f"DELETE FROM {table}")
                 self._insert_snapshot_rows(connection, retained_tables)
+                # The replaced generation's originals: erasing or deleting the restored copy must
+                # leave none of them behind.
+                superseded_artifact_paths -= {str(row[0]) for row in connection.execute(artifacts_query)}
                 if _table_exists(connection, "research_original_text"):
                     connection.execute("DELETE FROM research_original_text")
                 producer_versions: dict[int, int] = {}
@@ -1910,13 +1916,13 @@ class DataSovereignty:
                             connection, sid, artifact_col, "suppressed"
                         )
                         generated_artifact_state_rows += 1
-                if dropped_artifact_paths:
+                if dropped_artifact_paths or superseded_artifact_paths:
                     connection.execute(
                         "CREATE TABLE IF NOT EXISTS pending_research_unlinks ("
                         "path TEXT PRIMARY KEY, created_at TEXT NOT NULL)"
                     )
                     now_unlink = _utc_now()
-                    for rel_path in sorted(dropped_artifact_paths):
+                    for rel_path in sorted(dropped_artifact_paths | superseded_artifact_paths):
                         connection.execute(
                             "INSERT OR IGNORE INTO pending_research_unlinks (path, created_at) "
                             "VALUES (?, ?)",
@@ -1964,15 +1970,19 @@ class DataSovereignty:
                     connection.commit()
                     committed = True
             files_filtered = 0
-            if dropped_artifact_paths:
+            if dropped_artifact_paths or superseded_artifact_paths:
                 research_root = (self.data_dir / "research" / "sources").resolve()
                 completed_unlinks: list[str] = []
                 try:
-                    for rel_path in sorted(dropped_artifact_paths):
+                    for rel_path in sorted(dropped_artifact_paths | superseded_artifact_paths):
                         target = (self.data_dir / rel_path).resolve()
                         if target.is_relative_to(research_root) and target.exists():
                             target.unlink(missing_ok=True)
-                            files_filtered += 1
+                            if rel_path in dropped_artifact_paths:
+                                files_filtered += 1
+                            if target.parent != research_root and target.parent.name.startswith(".restore-"):
+                                with suppress(OSError):
+                                    target.parent.rmdir()
                         completed_unlinks.append(rel_path)
                 finally:
                     if completed_unlinks:

@@ -1110,21 +1110,26 @@ def test_research_editor_and_delete_refuse_a_document_replaced_by_restore(
         assert not any(b"August notes." in base64.b64decode(str(item["content_base64"])) for item in files)
 
 
-@pytest.mark.parametrize("width", [320, 414, 1024])
+@pytest.mark.parametrize("width", [320, 375, 414, 1024])
 def test_a_draft_named_for_a_long_filename_stays_inside_its_button(app: AppHarness, width: int) -> None:
-    """R24 P2 #5: a 64-character hexadecimal PDF name wraps inside the recovery button, and the draft opens."""
+    """R24 P2 #5, R25 P2 #5: a 64-character hexadecimal PDF name wraps inside the detail heading and the
+    recovery button, and the draft opens.
+
+    An upload's title is its filename stem, so the heading carries the same unbroken name.
+    """
     from playwright.sync_api import expect
 
     page = app.page
     page.set_viewport_size({"width": width, "height": 780})
-    name = "4936d1bed83f469ea48ce891fd9eb085b39a345aaddf4c05b18631ac67d88a2e.pdf"
+    stem = "4936d1bed83f469ea48ce891fd9eb085b39a345aaddf4c05b18631ac67d88a2e"
+    name = f"{stem}.pdf"
     text = "Please move the appointment to Thursday."
     _stub_workspace(app)
     row: dict[str, object] = {
-        "id": 1, "title": "Intake worksheet", "format": "pdf", "status": "indexed", "edit_token": "first",
+        "id": 1, "title": stem, "format": "pdf", "status": "indexed", "edit_token": "first",
     }
     doc: dict[str, object] = {
-        "id": 1, "filename": name, "source_title": "Intake worksheet", "source_ref": "ref",
+        "id": 1, "filename": name, "source_title": stem, "source_ref": "ref",
         "edit_token": "first", "blocks": [{"anchor": "p1", "text": "Original."}],
     }
     app.api["/api/research"] = {"documents": [row]}
@@ -1138,6 +1143,27 @@ def test_a_draft_named_for_a_long_filename_stays_inside_its_button(app: AppHarne
     page.route("**/api/research/1/blocks/p1", replace)
     _open_data_panel(app)
     page.locator("#research-documents article button").first.click()
+    heading = page.locator("#model-detail-title")
+    expect(heading).to_have_text(stem)
+    fit = heading.evaluate("""(el) => {
+        const dialog = el.closest('#model-detail');
+        const box = dialog.getBoundingClientRect();
+        const own = el.getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const fragments = [...range.getClientRects()].filter((rect) => rect.width > 0);
+        return {
+            fragments: fragments.length,
+            textInHeading: fragments.every((rect) => rect.left >= own.left - 0.5 && rect.right <= own.right + 0.5),
+            textInDialog: fragments.every((rect) => rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5),
+            headingInDialog: own.left >= box.left - 0.5 && own.right <= box.right + 0.5,
+            dialogScrolls: dialog.scrollWidth > dialog.clientWidth + 1,
+        };
+    }""")
+    assert fit["fragments"] > 0, fit
+    assert (fit["textInHeading"], fit["textInDialog"], fit["headingInDialog"], fit["dialogScrolls"]) == (
+        True, True, True, False
+    ), fit
     page.locator("#model-detail-body article button").first.click()
     sheet = page.locator(".sheet[role=dialog]")
     field = sheet.locator("[data-sheet-input]")
@@ -1220,3 +1246,92 @@ def test_never_store_preview_says_html_files_are_checked_against_all_their_text(
             sheet.locator("button").last.click()
             sheet.wait_for(state="hidden", timeout=3_000)
     app.page.evaluate("() => I18n.setLocale('en')")
+
+
+def test_a_utf8_bom_html_upload_shows_one_editable_paragraph(
+    app: AppHarness, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R25 P2 #7: a byte order mark before the markup adds no card and does not move the paragraph's anchor."""
+    from typing import cast
+    from urllib.parse import urlsplit
+
+    from fastapi.testclient import TestClient
+    from playwright.sync_api import expect
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.suites.integration.test_research import SemanticEmbedder
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.knowledge.research import ResearchKB
+    from therapy.server import app as server_app
+
+    page = app.page
+    page.set_viewport_size({"width": 320, "height": 740})
+    _reset_app_singletons()
+    _stub_workspace(app)
+    kb = ResearchKB(data_dir, embedder=SemanticEmbedder())
+    monkeypatch.setattr(server_app, "_research", lambda: kb)
+    client = cast(HttpTestClient, TestClient(server_app.app))
+    upload = client.post(
+        "/api/research/ingest",
+        files={"file": ("notes.html", b"\xef\xbb\xbf<!doctype html><p>Garden worksheet.</p>", "text/html")},
+    )
+    assert upload.status_code == 200, upload.text
+
+    def read(route: Route) -> None:
+        response = client.get(urlsplit(route.request.url).path)
+        route.fulfill(status=response.status_code, content_type="application/json", body=response.content)
+
+    page.route("**/api/research**", read)
+    _open_data_panel(app)
+    page.locator("#research-documents article button").first.click()
+    cards = page.locator("#model-detail-body article")
+    expect(cards.first).to_be_visible()
+    assert cards.count() == 1
+    assert cards.locator("strong").all_text_contents() == ["section-document-block-1"]
+    assert cards.locator("p").all_text_contents() == ["Garden worksheet."]
+
+
+@pytest.mark.parametrize("token", [None, "", "tok-1"])
+def test_research_delete_sends_a_token_only_when_the_list_row_has_one(app: AppHarness, token: str | None) -> None:
+    """R25: a list row without an edit token deletes with no token parameter, which the server answers
+    with 409 or 404; an empty parameter would be refused as invalid instead."""
+    from urllib.parse import parse_qs, urlsplit
+
+    from playwright.sync_api import expect
+
+    page = app.page
+    page.set_viewport_size({"width": 320, "height": 740})
+    page.evaluate("""() => {
+        window.__researchRejections = [];
+        addEventListener('unhandledrejection', ev => window.__researchRejections.push(String(ev.reason)));
+    }""")
+    _stub_workspace(app)
+    row: dict[str, object] = {"id": 1, "title": "Garden worksheet", "format": "html", "status": "indexed"}
+    if token is not None:
+        row["edit_token"] = token
+    app.api["/api/research"] = {"documents": [row]}
+    deletes: list[str] = []
+
+    def delete(route: Route) -> None:
+        if route.request.method != "DELETE":
+            route.fallback()
+            return
+        deletes.append(route.request.url)
+        route.fulfill(status=409, json={"detail": "Research document changed or was replaced"})
+
+    page.route("**/api/research/1**", delete)
+    _open_data_panel(app)
+    page.locator("#research-documents article button").nth(2).click()
+    page.locator(".sheet[role=dialog] [data-id='confirm']").click()
+    toast = page.locator(".toast.show")
+    expect(toast).to_contain_text("Change pending")
+    expect(toast).to_contain_text("Nothing was deleted", timeout=10_000)
+    assert len(deletes) == 1, deletes
+    sent = urlsplit(deletes[0])
+    assert sent.path == "/api/research/1"
+    assert parse_qs(sent.query, keep_blank_values=True) == (
+        {"expected_document_token": ["tok-1"]} if token else {}
+    ), deletes
+    assert page.evaluate("() => window.__researchRejections") == []

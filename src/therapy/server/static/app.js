@@ -8268,7 +8268,7 @@ async function loadResearchDocuments() {
       await loadResearchDocuments();
     }));
     actions.append(actionButton(I18n.t("delete"), async () => {
-      const deletePath = `/api/research/${source.id}?expected_document_token=${encodeURIComponent(source.edit_token || "")}`;
+      const deletePath = `/api/research/${source.id}` + (source.edit_token ? `?expected_document_token=${encodeURIComponent(source.edit_token)}` : "");
       if (!await confirmSheet(
         I18n.t("deleteSourceQuestion"),
         I18n.t("deleteSourceDesc"),

@@ -1903,9 +1903,10 @@ def _merge_refreshed_html_blocks(
 ) -> list[_HTMLBlockRow]:
     """Merge fresh paragraphs with stored rows; `generated` is the text each correction replaced.
 
-    A correction takes a fresh paragraph's place only when that text is known or when its run of
-    unmatched rows is as long as the run of fresh paragraphs. Otherwise every fresh paragraph is
-    kept and the correction follows them under a new anchor, so nothing is overwritten or lost.
+    A correction takes a fresh paragraph's place only when that paragraph is the text it replaced,
+    or when that text is unknown and its run of unmatched rows is as long as the run of fresh
+    paragraphs. Otherwise every fresh paragraph is kept and the correction follows under a new
+    anchor, so nothing is overwritten or lost.
     """
     sources = (
         list(generated) if generated is not None else [_generated_text(row) for row in existing_blocks]
@@ -1963,12 +1964,18 @@ def _merge_refreshed_html_blocks(
     def emit_gap(old_start: int, old_end: int, start: int, end: int) -> None:
         window = slots[start:end]
         if old_end - old_start == end - start:
-            for offset, (block, _) in enumerate(window):
+            for offset, (block, text) in enumerate(window):
                 index = old_start + offset
-                if _is_edited_block(existing_blocks[index]):
+                if not _is_edited_block(existing_blocks[index]):
+                    if block is not None:
+                        append(block)
+                elif old[index] is None or old[index] == text:
                     append(block, index, retire=block is None)
-                elif block is not None:
-                    append(block)
+                else:
+                    # The replaced text is known and is not this paragraph: keep both.
+                    if block is not None:
+                        append(block)
+                    append(None, index, retire=True)
             return
         for block, _ in window:
             if block is not None:

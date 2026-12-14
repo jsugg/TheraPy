@@ -45,6 +45,39 @@ Defects that reached the owner, the test added for each one, and the review chec
 - **Tests added:** `test_a_draft_named_for_a_long_filename_stays_inside_its_button` (320, 414 and 1024 px; every text fragment inside the button, the button inside its row, no page overflow, the draft opens and selects).
 - **Missing review check:** measure the text's own rectangles, not only the control's box.
 
-## Open: a restore leaves the previous generation's research files on disk
+## 2026-12-14: an erased or deleted original stayed on disk after a restore (R25 P1 #4)
 
-Found while adding the successful-Delete check; present on the R24 candidate too. Each restore writes its files to a new `research/sources/.restore-*` directory and never removes the files the replaced database referenced, so deleted or replaced originals stay on disk after a later Delete. Exports and the library do not show them. Needs its own fix and test.
+- **Cause:** each restore writes its files to a new `research/sources/.restore-*` directory and never removed the files the replaced database referenced, so after restoring a backup the original upload survived a confirmed `never_store` rule or a Delete. Exports and the library did not show it. Present since the release base.
+- **Fix:** the restore transaction records every original the replaced database referenced and the new one does not, queues it in `pending_research_unlinks`, and removes it once the restore commits, along with an emptied `.restore-*` directory.
+- **Tests added:** `test_r26_restored_originals_leave_no_copy_after_erasure_or_delete` (upload, export, one or two restores of the same backup, then erasure or Delete, with no file under the data root and neither export holding the bytes; a restore that puts another original under the same ID).
+- **Missing review check:** after every destructive action, search the whole data root for the original bytes, not only the path the database names.
+
+## 2026-12-14: a release-base correction replaced an unrelated new paragraph (R25 P1 #1)
+
+- **Cause:** when as many paragraphs left a gap as entered it, a correction took the new paragraph at its position even when the text it replaced was known and different.
+- **Fix:** a correction takes a paragraph's place in such a gap only when the text it replaced is unknown or is that paragraph. Otherwise both stay, and the correction moves to a new anchor.
+- **Tests added:** the `release-base-substitution` case of `test_r25_document_tokens_provenance_ambiguity_and_linear_placement` (a hidden paragraph drops out and a new one enters the same gap, for upgrade and restore).
+- **Missing review check:** for every alignment change, pair a removal and an insertion in the same gap.
+
+## 2026-12-14: link metadata decided erasure and readable ARIA text did not (R25 P1 #2 and #3)
+
+- **Cause:** every social `meta` property counted as text, JSON-LD dropped only `http(s)` values and ignored the key, and `aria-roledescription`, `aria-braillelabel` and `aria-brailleroledescription` were not read.
+- **Fix:** social `meta` link properties (`og:url`, `og:image`, `twitter:image`, any `url`, `secure_url`, `src` or `stream` part) are links. JSON-LD skips link keys (`url`, `*Url`, `sameAs`, `image`, `email`, and others) and URI values (schemes, `//`, and relative paths except under prose keys). The three ARIA text attributes and `aria-placeholder` are read. `ERASURE_TEXT_VERSION` is 14; paragraphs are unchanged.
+- **Tests added:** `test_r26_link_metadata_is_never_text_and_readable_aria_text_always_is` (each case in the body and in `<head>`, with preview, removal, disk and both exports).
+- **Missing review check:** for each readable-text rule, test the attribute or property family as a whole, links and ID references included.
+
+## 2026-12-14: a long PDF name ran past the detail heading (R25 P2 #5)
+
+- **Fix:** the detail heading and the detail's anchor labels wrap unbroken names.
+- **Tests added:** `test_a_draft_named_for_a_long_filename_stays_inside_its_button` now titles the source with the 64-character stem, as a real upload does, and checks the heading's text rectangles inside the heading and the dialog at 320, 375, 414 and 1024 px.
+- **Missing review check:** fixtures use the title a real upload produces, not a short stand-in.
+
+## 2026-12-14: the permanent tests accepted a BOM-only paragraph (R25 P2 #7)
+
+- **Fix:** none needed in the product; the tests now catch it.
+- **Tests added:** the BOM erasure case and a one-paragraph BOM file check their paragraphs and anchors exactly; `test_a_utf8_bom_html_upload_shows_one_editable_paragraph` checks the rendered card. `test_research_delete_sends_a_token_only_when_the_list_row_has_one` covers the related edge where a list row without a token sent an empty one, which the server refused as invalid.
+- **Missing review check:** run every historical mutation against the full manifest, not only the tests written for it.
+
+## Open: copies left by restores before the R26 fix
+
+Restores made by earlier builds, the release base included, may have left originals on disk that no row references. The R26 fix removes only what a new restore replaces.

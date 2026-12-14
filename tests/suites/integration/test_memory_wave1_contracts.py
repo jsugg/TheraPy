@@ -15,6 +15,7 @@ import pytest
 
 from tests.suites.integration.test_context import SemanticTestEmbedder
 from tests.suites.integration.test_research import SemanticEmbedder
+from tests.utils.type_contracts import HttpTestClient
 from therapy.data import DataSovereignty
 from therapy.dialogue.text_turn import TextTurnService
 from therapy.knowledge import distill
@@ -27,7 +28,7 @@ from therapy.voice import floor
 
 
 @pytest.fixture(autouse=True)
-def _close_released_owner_connections() -> Generator[None, None, None]:
+def close_released_owner_connections() -> Generator[None, None, None]:
     """Each owner caches a SQLite connection per thread that only cyclic GC closes.
 
     These tests create dozens of owners each; collecting between tests keeps the file
@@ -7444,6 +7445,10 @@ def test_r25_source_text_erasure_version_split_and_preview_binding(
         removed = int(cast(dict[str, int], response.json()["removed"])["research_documents_removed"])
         return int(cast(int, preview["research_documents"])), removed, on_disk(root, raw), exported(client, raw)
 
+    def paragraphs(client: HttpTestClient, doc_id: int) -> list[tuple[str, str]]:
+        blocks = cast(list[dict[str, object]], client.get(f"/api/research/{doc_id}").json()["document"]["blocks"])
+        return [(str(block["anchor"]), str(block["text"])) for block in blocks]
+
     # 1. Every R24 worksheet holds the word as source text, so every one is erased.
     worksheets = (
         '<style>@supports (color: not-a-color){.note{display:none}}</style><p class=note>Cobalt</p>',
@@ -7501,9 +7506,20 @@ def test_r25_source_text_erasure_version_split_and_preview_binding(
             root = tmp_path / f"erase-{label}"
             _data, kb, client = owner(root, mp)
             raw = fragment if isinstance(fragment, bytes) else (prefix + fragment).encode()
-            kb.ingest_bytes(raw, "notes.html", "text/html")
+            doc_id = int(kb.ingest_bytes(raw, "notes.html", "text/html")["document_id"])
+            if label == "utf8-bom":
+                assert paragraphs(client, doc_id) == [
+                    ("section-document-block-1", "Garden worksheet."), ("section-document-block-2", "Cobalt")
+                ]
             want = (1, 1, False, False) if matches else (0, 0, True, True)
             assert erase(client, root, raw, pattern) == want, label
+
+    # A byte order mark is not a paragraph: one card, at the first anchor, with no U+FEFF.
+    with monkeypatch.context() as mp:
+        _data, kb, client = owner(tmp_path / "bom-one-paragraph", mp)
+        raw = b"\xef\xbb\xbf<!doctype html><p>Garden worksheet.</p>"
+        doc_id = int(kb.ingest_bytes(raw, "notes.html", "text/html")["document_id"])
+        assert paragraphs(client, doc_id) == [("section-document-block-1", "Garden worksheet.")]
 
     # 2. Paragraphs come from structure alone, and each paragraph and heading is itself an erasure unit.
     for fragment in (
@@ -7780,17 +7796,23 @@ def test_r25_document_tokens_provenance_ambiguity_and_linear_placement(
         ("after", b"<p>Monday plan.</p><p>Evening routine.</p><p>Breakfast.</p><p>Weekend plan.</p>",
          ["Monday plan.", "Evening routine.", "Breakfast.", call, "Weekend plan."]),
     )
-    scenarios: tuple[tuple[str, bytes, list[tuple[str, bool]], int | None, list[str], bool], ...] = (
+    # R25 P1 #1: the release-base paragraph is now hidden and an unrelated new paragraph fills the same gap.
+    substitution_raw = b"<p>Monday plan.</p><p hidden>Evening routine.</p><div>Breakfast at eight.</div><p>Weekend plan.</p>"
+    scenarios: tuple[tuple[str, bytes, list[tuple[str, bool]], int | None, list[str], bool, bool], ...] = (
         ("release-base", release_raw, [("Monday plan.", False), (call, True), ("Weekend plan.", False)], None,
-         ["Monday plan.", "Breakfast.", call, "Weekend plan."], True),
+         ["Monday plan.", "Breakfast.", call, "Weekend plan."], True, False),
         ("release-base-mismatch", release_raw, [("Monday old plan.", False), (call, True), ("Weekend plan.", False)],
-         None, ["Monday plan.", "Breakfast.", "Evening routine.", call, "Weekend plan."], False),
+         None, ["Monday plan.", "Breakfast.", "Evening routine.", call, "Weekend plan."], False, True),
+        ("release-base-substitution", substitution_raw,
+         [("Monday plan.", False), (call, True), ("Weekend plan.", False)], None,
+         ["Monday plan.", "Breakfast at eight.", call, "Weekend plan."], True, True),
         *(
-            (f"r23-{label}", source, [("Monday plan.", False), (call, True), ("Weekend plan.", False)], 10, want, False)
+            (f"r23-{label}", source, [("Monday plan.", False), (call, True), ("Weekend plan.", False)], 10, want,
+             False, True)
             for label, source, want in inserted
         ),
     )
-    for name, raw, rows, made_by, want, recovered in scenarios:
+    for name, raw, rows, made_by, want, recovered, retired in scenarios:
         for mode in ("upgrade", "restore"):
             with monkeypatch.context() as mp:
                 root = tmp_path / f"placement-{name}-{mode}"
@@ -7808,7 +7830,7 @@ def test_r25_document_tokens_provenance_ambiguity_and_linear_placement(
                         "SELECT generated_text FROM research_blocks WHERE doc_id = ? AND text = ?", (doc_id, call)
                     ).fetchone()[0]
                 assert generated == ("Evening routine." if recovered else None), (name, mode)
-                if not recovered:
+                if retired:
                     assert all(
                         anchor != "section-document-block-2" for anchor, text in result if text == call
                     ), (name, mode)
@@ -7998,3 +8020,208 @@ def test_r25_accent_distinguished_people_never_confirm_each_other(tmp_path: Path
             assert conversation(base / "receipt-aligned", claim, topic, aligned, language, yes, receipt=True) == (
                 "confirmed", "confirmed"
             ), (language, one)
+
+
+def _r26_owner(
+    root: Path, mp: pytest.MonkeyPatch
+) -> tuple[ResearchKB, HttpTestClient]:
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.server import app as server_app
+
+    root.mkdir(parents=True, exist_ok=True)
+    mp.setenv("THERAPY_DATA_DIR", str(root))
+    _reset_app_singletons()
+    data = DataSovereignty(root)
+    kb = ResearchKB(root, embedder=SemanticEmbedder())
+    mp.setattr(server_app, "_model", lambda: data.model)
+    mp.setattr(server_app, "_research", lambda: kb)
+    return kb, cast(HttpTestClient, TestClient(server_app.app))
+
+
+def _r26_exports(client: HttpTestClient, kb: ResearchKB, raw: bytes) -> tuple[bool, bool]:
+    """Whether the account export and the library export still carry these exact bytes."""
+    import base64
+
+    files = cast(list[dict[str, object]], client.get("/api/data/export").json()["files"])
+    documents = cast(list[dict[str, object]], kb.export_all()["documents"])
+    return (
+        any(base64.b64decode(str(item["content_base64"])) == raw for item in files),
+        any(
+            document["artifact_base64"] is not None and base64.b64decode(str(document["artifact_base64"])) == raw
+            for document in documents
+        ),
+    )
+
+
+def _r26_erase(client: HttpTestClient, pattern: str) -> tuple[int, int]:
+    rule = {"kind": "never_store", "value": pattern}
+    preview = cast(dict[str, object], client.post("/api/graph/boundaries/preview", json=rule).json()["preview"])
+    response = client.post(
+        "/api/graph/boundaries",
+        json={
+            **rule,
+            "expected_total": preview["total"],
+            "expected_research_documents": preview["research_documents"],
+            "expected_approval_token": preview["approval_token"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    removed = int(cast(dict[str, int], response.json()["removed"])["research_documents_removed"])
+    return int(cast(int, preview["research_documents"])), removed
+
+
+def test_r26_link_metadata_is_never_text_and_readable_aria_text_always_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R25 P1 #2 and #3: a rule erases an HTML original for words a reader can meet, never for a link."""
+    from therapy.knowledge import research_ingest
+
+    links = (
+        ("og-url", '<meta property="og:url" content="https://example.org/topics/Cobalt/">'),
+        ("og-image", '<meta property="og:image" content="https://example.org/Cobalt.png">'),
+        ("twitter-image", '<meta name="twitter:image" content="https://example.org/Cobalt.png">'),
+        ("json-ld-relative-url", '<script type="application/ld+json">'
+         '{"@context":"https://schema.org","@type":"WebPage","url":"/Cobalt/"}</script>'),
+        ("json-ld-mailto-url", '<script type="application/ld+json">'
+         '{"@context":"https://schema.org","@type":"WebPage","url":"mailto:Cobalt@example.org"}</script>'),
+    )
+    readable = (
+        ("og-title", '<meta property="og:title" content="Cobalt">'),
+        ("og-image-alt", '<meta property="og:image:alt" content="Cobalt">'),
+        ("twitter-image-alt", '<meta name="twitter:image:alt" content="Cobalt">'),
+        ("json-ld-description", '<script type="application/ld+json">{"@type":"WebPage","description":"Cobalt"}</script>'),
+        ("json-ld-headline", '<script type="application/ld+json">{"@type":"Article","headline":"Cobalt"}</script>'),
+    )
+    body_only = (
+        ("og-image-secure-url", '<meta property="og:image:secure_url" content="https://example.org/Cobalt.png">', False),
+        ("twitter-image-src", '<meta name="twitter:image:src" content="https://example.org/Cobalt.png">', False),
+        ("json-ld-email", '<script type="application/ld+json">{"@type":"Person","email":"Cobalt@example.org"}</script>',
+         False),
+        ("json-ld-relative-same-as", '<script type="application/ld+json">{"sameAs":["../Cobalt"]}</script>', False),
+        ("json-ld-mailto-any-key", '<script type="application/ld+json">{"contact":"mailto:Cobalt@example.org"}</script>',
+         False),
+        ("json-ld-image-caption", '<script type="application/ld+json">'
+         '{"image":{"@type":"ImageObject","url":"/garden.png","caption":"Cobalt"}}</script>', True),
+        ("json-ld-hashtag-keyword", '<script type="application/ld+json">{"keywords":"#Cobalt"}</script>', True),
+        ("aria-roledescription", '<article aria-roledescription="Cobalt">Garden</article>', True),
+        ("aria-braillelabel", '<button aria-label="Next" aria-braillelabel="Cobalt">Next</button>', True),
+        ("aria-brailleroledescription",
+         '<article aria-roledescription="Card" aria-brailleroledescription="Cobalt">Garden</article>', True),
+        ("aria-id-references",
+         '<button aria-labelledby="Cobalt" aria-describedby="Cobalt" aria-controls="Cobalt" aria-owns="Cobalt"'
+         ' aria-details="Cobalt" aria-errormessage="Cobalt" aria-flowto="Cobalt" aria-activedescendant="Cobalt">'
+         'Details</button><p id="Cobalt">Garden.</p>', False),
+    )
+    cases: list[tuple[str, bytes, bool]] = [
+        (label, ("<!doctype html><main>Garden worksheet.</main>" + fragment).encode(), erased)
+        for label, fragment, erased in body_only
+    ]
+    for erased, fragments in ((False, links), (True, readable)):
+        for label, fragment in fragments:
+            cases.append((f"body-{label}", ("<!doctype html><main>Garden worksheet.</main>" + fragment).encode(), erased))
+            cases.append((
+                f"head-{label}",
+                ('<!doctype html><html lang="en"><head><title>Garden</title>' + fragment
+                 + "</head><body><p>Garden worksheet.</p></body></html>").encode(),
+                erased,
+            ))
+    for label, raw, erased in cases:
+        with monkeypatch.context() as mp:
+            root = tmp_path / label
+            kb, client = _r26_owner(root, mp)
+            upload = client.post("/api/research/ingest", files={"file": ("notes.html", raw, "text/html")})
+            assert upload.status_code == 200, (label, upload.text)
+            assert _r26_exports(client, kb, raw) == (True, True), label
+            counts = _r26_erase(client, "Cobalt")
+            on_disk = any(path.is_file() and path.read_bytes() == raw for path in root.rglob("*"))
+            want = (1, 1, False, False, False) if erased else (0, 0, True, True, True)
+            assert (*counts, on_disk, *_r26_exports(client, kb, raw)) == want, label
+
+    # Erasure text cached by R25 (version 13) still holds the link, so it is read again.
+    with monkeypatch.context() as mp:
+        root = tmp_path / "r25-cache"
+        kb, client = _r26_owner(root, mp)
+        raw = b'<!doctype html><main>Garden worksheet.</main><meta property="og:url" content="https://example.org/Cobalt/">'
+        doc_id = int(kb.ingest_bytes(raw, "notes.html", "text/html")["document_id"])
+        r25_text = research_ingest.SEARCHABLE_PROFILE_SEPARATOR.join(
+            ["Garden worksheet.", "https://example.org/Cobalt/"]
+        )
+        with kb._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+            conn.execute(
+                "UPDATE research_original_text SET text = ?, extractor_version = 13 WHERE doc_id = ?",
+                (r25_text, doc_id),
+            )
+        assert _r26_erase(client, "Cobalt") == (0, 0)
+        assert _r26_exports(client, kb, raw) == (True, True)
+
+
+def test_r26_restored_originals_leave_no_copy_after_erasure_or_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R25 P1 #4: a restore removes the originals it replaces, so erasure and Delete leave no copy on disk."""
+    import json
+
+    raw = b"<p>Garden worksheet.</p><p hidden>Cobalt.</p>"
+
+    def holders(root: Path, content: bytes) -> list[str]:
+        return sorted(
+            str(path.relative_to(root)) for path in root.rglob("*") if path.is_file() and content in path.read_bytes()
+        )
+
+    def restore(client: HttpTestClient, snapshot: object) -> None:
+        response = client.post(
+            "/api/data/restore",
+            files={"file": ("backup.json", json.dumps(snapshot).encode(), "application/json")},
+        )
+        assert response.status_code == 200, response.text
+
+    def restore_dirs(root: Path) -> list[str]:
+        return [path.name for path in (root / "research" / "sources").iterdir() if path.name.startswith(".restore-")]
+
+    for ending in ("erase", "delete"):
+        for restores in (1, 2):
+            with monkeypatch.context() as mp:
+                root = tmp_path / f"{ending}-{restores}"
+                kb, client = _r26_owner(root, mp)
+                upload = client.post("/api/research/ingest", files={"file": ("notes.html", raw, "text/html")})
+                assert upload.status_code == 200, upload.text
+                doc_id = int(upload.json()["document"]["id"])
+                snapshot = client.get("/api/data/export").json()
+                for _ in range(restores):
+                    restore(client, snapshot)
+                assert len(holders(root, raw)) == 1, (ending, restores, holders(root, raw))
+                assert len(restore_dirs(root)) == 1, (ending, restores, restore_dirs(root))
+                assert _r26_exports(client, kb, raw) == (True, True)
+                if ending == "erase":
+                    assert _r26_erase(client, "Cobalt") == (1, 1), (ending, restores)
+                else:
+                    token = client.get(f"/api/research/{doc_id}").json()["document"]["edit_token"]
+                    deleted = client.delete(f"/api/research/{doc_id}", params={"expected_document_token": token})
+                    assert deleted.status_code == 200, deleted.text
+                assert client.get(f"/api/research/{doc_id}").status_code == 404
+                assert holders(root, raw) == [], (ending, restores)
+                assert _r26_exports(client, kb, raw) == (False, False), (ending, restores)
+
+    # A restore that puts another original under the same ID removes the one it replaced.
+    with monkeypatch.context() as mp:
+        other = tmp_path / "december-installation"
+        december = b"<p>December notes.</p>"
+        _other_kb, other_client = _r26_owner(other, mp)
+        assert other_client.post(
+            "/api/research/ingest", files={"file": ("december.html", december, "text/html")}
+        ).status_code == 200
+        replacement = other_client.get("/api/data/export").json()
+    with monkeypatch.context() as mp:
+        root = tmp_path / "replaced"
+        kb, client = _r26_owner(root, mp)
+        upload = client.post("/api/research/ingest", files={"file": ("notes.html", raw, "text/html")})
+        assert upload.status_code == 200, upload.text
+        restore(client, replacement)
+        assert [str(row["filename"]) for row in kb.documents()] == ["december.html"]
+        assert holders(root, raw) == []
+        assert len(holders(root, december)) == 1
+        assert _r26_exports(client, kb, raw) == (False, False)
