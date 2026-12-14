@@ -30,7 +30,7 @@ early software, built and maintained by one person.
 </p>
 
 <p align="center">
-  <img src="docs/images/hero.webp" width="560" alt="TheraPy on two phones. Left: a conversation with Luna, who reflects back that an unanswered email takes energy all day and asks what happens when you think about opening it. Right: Alder, warm and grounded, ready to talk">
+  <img src="docs/images/hero.webp" width="560" alt="TheraPy on two phones. Left: a conversation with Luna, who reflects back that an unanswered email takes energy all day and asks what happens when you think about opening it. Right: Nico, warm and grounded, ready to talk">
 </p>
 
 ## How it talks with you
@@ -41,7 +41,7 @@ early software, built and maintained by one person.
   you first.
 - **It keeps things plain.** It aims for short replies, one question at a
   time, no hidden meanings and no pressure to make small talk.
-- **You pick who you talk to.** Luna is calm and reflective; Alder is warm
+- **You pick who you talk to.** Luna is calm and reflective; Nico is warm
   and grounded. Each has its own voice, and both share one memory of you.
 - **It doesn't chase you.** No streaks, no guilt nudges. It only reaches out
   if you ask it to.

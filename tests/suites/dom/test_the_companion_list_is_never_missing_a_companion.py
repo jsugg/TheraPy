@@ -25,20 +25,20 @@ from tests.suites.dom.harness import AppHarness
 
 pytestmark = [pytest.mark.dom]
 
-ALDER_MANIFEST = (
+NICO_MANIFEST = (
     Path(__file__).parents[3]
     / "src"
     / "therapy"
     / "server"
     / "static"
     / "avatars"
-    / "alder"
+    / "nico"
     / "manifest.json"
 )
 
 
 class _SlowCompanion:
-    """Alder's manifest, held back until the test lets it through.
+    """Nico's manifest, held back until the test lets it through.
 
     A held request rather than a broken one: a companion who fails to load is a
     different story with a different answer, and it is not the one that bit.
@@ -48,7 +48,7 @@ class _SlowCompanion:
         self._held: Route | None = None
 
     def hold(self, app: AppHarness) -> None:
-        app.page.route("**/avatars/alder/manifest.json", self._catch)
+        app.page.route("**/avatars/nico/manifest.json", self._catch)
 
     def _catch(self, route: Route) -> None:
         self._held = route
@@ -57,11 +57,11 @@ class _SlowCompanion:
         return self._held is not None
 
     def arrives(self) -> None:
-        assert self._held is not None, "alder's manifest was never asked for"
+        assert self._held is not None, "nico's manifest was never asked for"
         self._held.fulfill(
             status=200,
             content_type="application/json",
-            body=ALDER_MANIFEST.read_bytes(),
+            body=NICO_MANIFEST.read_bytes(),
         )
         self._held = None
 
@@ -76,6 +76,48 @@ def _companions_on_offer(app: AppHarness) -> int:
     return app.page.locator(".sheet .opt.persona").count()
 
 
+@pytest.mark.parametrize("legacy_id", ["alder", "rowan"])
+@pytest.mark.parametrize("width", [320, 360, 390, 414, 1280])
+def test_a_saved_companion_uses_nicos_pack_and_fits_in_the_picker(
+    app: AppHarness, legacy_id: str, width: int
+) -> None:
+    page = app.page
+    page.set_viewport_size({"width": width, "height": 844})
+    page.evaluate("(id) => localStorage.setItem('avatar', id)", legacy_id)
+    with page.expect_request("**/avatars/nico/manifest.json", timeout=10_000):
+        page.reload()
+
+    expect(page.locator("html")).to_have_attribute("data-persona", "nico")
+    expect(page.locator("#avatar-name")).to_have_text("Nico")
+    expect(page.locator("#avatar-chip")).to_have_attribute(
+        "src", "/avatars/nico/portrait-sm.webp"
+    )
+    assert page.evaluate("() => localStorage.getItem('avatar')") == "nico"
+
+    page.locator("#avatar-pick").click()
+    sheet = page.locator(".sheet")
+    expect(sheet).to_be_visible()
+    rows = sheet.locator(".opt.persona")
+    expect(rows.locator(".ot")).to_have_text(["Luna", "Nico"])
+    expect(sheet.locator('.opt.persona[data-id="nico"]')).to_have_attribute(
+        "aria-checked", "true"
+    )
+    assert rows.evaluate_all(
+        """rows => rows.every(row => {
+            const bounds = row.getBoundingClientRect();
+            const sheet = row.closest(".sheet").getBoundingClientRect();
+            return bounds.left >= sheet.left && bounds.right <= sheet.right &&
+                sheet.left >= 0 && sheet.right <= document.documentElement.clientWidth &&
+                [...row.children].every(child => {
+                    const box = child.getBoundingClientRect();
+                    return box.left >= bounds.left && box.right <= bounds.right &&
+                        box.top >= bounds.top && box.bottom <= bounds.bottom &&
+                        child.scrollWidth <= child.clientWidth + 1;
+                });
+        })"""
+    ), f"companion picker overflow at {width}px"
+
+
 def test_the_picker_does_not_offer_me_half_the_companions(
     app: AppHarness,
 ) -> None:
@@ -86,13 +128,13 @@ def test_the_picker_does_not_offer_me_half_the_companions(
     The one who was still loading is not late from where I am standing; they do
     not exist.
     """
-    alder = _SlowCompanion()
-    alder.hold(app)
+    nico = _SlowCompanion()
+    nico.hold(app)
     app.reopen()
 
     _open_the_companion_picker(app)
 
-    assert alder.is_still_loading(), (
+    assert nico.is_still_loading(), (
         "the manifest this test holds back arrived anyway, so nothing was raced"
     )
     assert _companions_on_offer(app) != 1, (
@@ -111,8 +153,8 @@ def test_the_picker_still_opens_when_a_companion_never_loads(
     companion who has not answered in time is still on the list — under their
     own name, because their name is in the list I already have.
     """
-    alder = _SlowCompanion()
-    alder.hold(app)
+    nico = _SlowCompanion()
+    nico.hold(app)
     app.reopen()
 
     _open_the_companion_picker(app)
@@ -129,11 +171,11 @@ def test_the_companion_who_was_loading_is_there_once_they_have_loaded(
     was waiting for, would pass the test above and cost me the companion just
     as completely.
     """
-    alder = _SlowCompanion()
-    alder.hold(app)
+    nico = _SlowCompanion()
+    nico.hold(app)
     app.reopen()
     _open_the_companion_picker(app)
 
-    alder.arrives()
+    nico.arrives()
 
     expect(app.page.locator(".sheet .opt.persona")).to_have_count(2, timeout=5_000)

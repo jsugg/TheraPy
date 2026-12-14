@@ -181,35 +181,36 @@ def test_a_session_keeps_the_persona_it_started_with(tmp_path: Path) -> None:
     The persona is the conversation's identity, not a live setting. Every turn
     re-enters the same session by ensuring its id, and a client that has since
     moved the picker must not carry a different character back into a
-    conversation that already has one. The session that opened as Alder is
-    answered as Alder to its last turn.
+    conversation that already has one. The session that opened as Nico is
+    answered as Nico to its last turn.
     """
     store = MemoryStore(tmp_path)
-    session_id = store.create_session(persona="alder")
+    session_id = store.create_session(persona="nico")
 
     # A later turn re-ensures the same id with the picker now on Luna. INSERT
     # OR IGNORE is what makes re-entry a no-op; the first persona stands.
     store.ensure_session(session_id, persona="luna")
 
-    assert store.session_persona(session_id) == "alder"
+    assert store.session_persona(session_id) == "nico"
     row = next(session for session in store.sessions() if session["id"] == session_id)
-    assert row["persona"] == "alder"
+    assert row["persona"] == "nico"
 
 
 def test_a_session_without_a_persona_reads_as_the_default(tmp_path: Path) -> None:
-    """No persona is Luna, and the retired portrait name still resolves.
-
-    A session from before personas existed carries none at all, and a stored
-    `rowan` predates the rename to `alder` — both have to read as a real
-    persona, because the prompt and the voice are built from whatever this
-    returns and neither can be handed a null or a dead id.
-    """
     store = MemoryStore(tmp_path)
-    plain = store.create_session()
-    aliased = store.create_session(persona="rowan")
+    assert store.session_persona(store.create_session()) == "luna"
 
-    assert store.session_persona(plain) == "luna"
-    assert store.session_persona(aliased) == "alder"
+
+@pytest.mark.parametrize("legacy_id", ["alder", "rowan"])
+def test_a_session_with_a_retired_persona_reads_as_nico(
+    tmp_path: Path, legacy_id: str,
+) -> None:
+    store = MemoryStore(tmp_path)
+    session_id = store.create_session(persona="nico")
+    with closing(sqlite3.connect(store.db_path)) as writer, writer:
+        writer.execute("UPDATE sessions SET persona = ? WHERE id = ?", (legacy_id, session_id))
+
+    assert store.session_persona(session_id) == "nico"
 
 
 def test_resume_candidate_excludes_finalized_session(tmp_path: Path) -> None:

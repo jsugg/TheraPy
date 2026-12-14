@@ -294,7 +294,7 @@ def test_default_runner_carries_the_resolved_session_capability(
     target = SessionTarget(
         session_id="0123456789abcdef0123456789abcdef",
         new_session=False,
-        persona="alder",
+        persona="nico",
         materialization_capability=materialization_capability,
         session_personas={"fedcba9876543210fedcba9876543210": "oak"},
     )
@@ -310,7 +310,7 @@ def test_default_runner_carries_the_resolved_session_capability(
         "resume_session_id": target.session_id,
         "resume_session_resolved": True,
         "resume_session_materialization": materialization_capability,
-        "persona": "alder",
+        "persona": "nico",
     }
     assert personas == [target.session_personas], "R19's reader gets nothing"
 

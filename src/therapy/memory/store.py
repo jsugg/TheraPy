@@ -3707,11 +3707,8 @@ class MemoryStore:
     def session_persona(self, session_id: str) -> str:
         """The persona this session was opened under, resolved to a real id.
 
-        Defaults to Luna for a session that predates personas and honours the
-        `rowan` → `alder` rename, so the pipeline that reads this to build the
-        prompt and pick the voice is never handed a null or a retired id. An
-        unknown session id degrades to the default rather than raising, for the
-        same reason the prompt path must never fail on a bad stored value.
+        Reads retired persona ids through their aliases. Sessions with no
+        recognized persona and unknown session ids fall back to Luna.
         """
         with self._connect() as connection:
             row = connection.execute(

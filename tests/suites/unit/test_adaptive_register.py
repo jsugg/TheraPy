@@ -229,9 +229,9 @@ def test_prompt_and_avatar_share_register_without_changing_persona(
         assert "do not challenge or confront" in profile.instruction
     elif challenge == "moderate":
         assert "moderate challenge tied to the user's own goals" in profile.instruction
-    prompt = build_system_prompt("alder", register=register)
+    prompt = build_system_prompt("nico", register=register)
     assert profile.instruction in prompt
-    assert "You are Alder." in prompt
+    assert "You are Nico." in prompt
     assert "Luna" not in prompt
     assert "never diagnose" in prompt
     assert "stop all coaching immediately" in prompt

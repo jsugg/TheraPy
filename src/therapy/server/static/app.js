@@ -8741,7 +8741,7 @@ $("model-graph").addEventListener("click", (event) => {
 })();
 
 // Shown until acknowledged: the shared brain is a one-time explanation, not
-// permanent chrome. (The copy itself fixes the old "anything Rowan learned".)
+// permanent chrome.
 (() => {
   const note = $("memory-note");
   const seen = (() => {

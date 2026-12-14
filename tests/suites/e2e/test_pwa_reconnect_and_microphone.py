@@ -439,7 +439,7 @@ def test_a_reconnect_while_backgrounded_waits_and_does_not_blame_the_mic(
               ok: true, status: 200,
               json: async () => ({
                 type: "answer", sdp: "v=0\\r\\n", pc_id: "p1",
-                session_id: "resume", turns: [], resumed: true, persona: "alder",
+                session_id: "resume", turns: [], resumed: true, persona: "nico",
               }),
             });
           };
