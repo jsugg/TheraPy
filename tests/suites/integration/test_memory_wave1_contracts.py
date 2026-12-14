@@ -6990,7 +6990,7 @@ def test_r24_layered_responsive_erasure_document_tokens_alignment_and_accented_n
         assert response.status_code == 200, response.text
         removed = int(cast(dict[str, int], response.json()["removed"])["research_documents_removed"])
         on_disk = any(
-            path.is_file() and path.read_bytes() == raw for path in (root / "research" / "sources").glob("*")
+            path.is_file() and path.read_bytes() == raw for path in (root / "research" / "sources").rglob("*")
         )
         files = cast(list[dict[str, object]], client.get("/api/data/export").json()["files"])
         exported = any(base64.b64decode(str(item["content_base64"])) == raw for item in files)
@@ -7103,6 +7103,12 @@ def test_r24_layered_responsive_erasure_document_tokens_alignment_and_accented_n
             [daily] * 250 + [call] + [daily] * 250,
         ),
         (
+            "501-unmatched",
+            b"".join(f"<p>Fresh entry {i}.</p>".encode() for i in range(501)),
+            [(call, True) if i == 250 else (f"Prior entry {i}.", False) for i in range(501)],
+            [call if i == 250 else f"Fresh entry {i}." for i in range(501)],
+        ),
+        (
             "multi-edit",
             b"".join(b"<p>Entry %d.</p>" % i if i in (50, 300, 550) else b"<p>Daily routine.</p>" for i in range(600)),
             [(f"Fix {i}.", True) if i in (50, 300, 550) else (daily, False) for i in range(600)],
@@ -7169,6 +7175,14 @@ def test_r24_layered_responsive_erasure_document_tokens_alignment_and_accented_n
         snapshot = data.export_snapshot()
         assert cast(dict[str, str], snapshot["research_original_texts"])[str(hidden)] == ""
         assert cast(dict[str, int], snapshot["research_original_text_versions"])[str(hidden)] == version
+        # Offline/fileless export must still preserve the cached authoritative empty string.
+        with data.store._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+            conn.execute("UPDATE research_documents SET artifact_path = NULL WHERE id = ?", (hidden,))
+        fileless_snapshot = data.export_snapshot()
+        assert cast(dict[str, str], fileless_snapshot["research_original_texts"])[str(hidden)] == ""
+        assert cast(dict[str, int], fileless_snapshot["research_original_text_versions"])[str(hidden)] == version
+        with data.store._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+            conn.execute("UPDATE research_documents SET artifact_path = ? WHERE id = ?", (artifact, hidden))
         dst, _dst_kb, dst_client = owner(tmp_path / "empty-cache-dst", mp)
         restore(dst_client, snapshot)
         with dst.store._connect() as conn:  # pyright: ignore[reportPrivateUsage]
@@ -7307,7 +7321,7 @@ def test_r24_layered_responsive_erasure_document_tokens_alignment_and_accented_n
     def conversation(
         root: Path, claim: str, topic: str, reply_text: str, language: str, yes: str, *, receipt: bool
     ) -> tuple[str, str]:
-        root.mkdir()
+        root.mkdir(parents=True, exist_ok=True)
         person = DataSovereignty(root)
         session = person.store.create_session()
         node_id: int | None = None

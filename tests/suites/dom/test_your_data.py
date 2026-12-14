@@ -1061,6 +1061,7 @@ def test_research_editor_and_delete_refuse_a_document_replaced_by_restore(
         expect(toast).to_contain_text("Source updated")
         saved = writes[-1]
         assert (saved[0], saved[3]) == ("PATCH", 200)
+        toast.get_by_role("button").focus()
         restore(august)
         toast.get_by_role("button").click()
         expect(page.locator(".toast.show")).to_contain_text("latest text was kept")
@@ -1071,6 +1072,7 @@ def test_research_editor_and_delete_refuse_a_document_replaced_by_restore(
         )["expected_document_token"]
         assert stored() == ["Daily routine.", "August notes."]
 
+        page.evaluate("() => Toast.dismiss()")
         page.evaluate("() => loadResearchDocuments()")
         page.locator("#research-documents article button").nth(2).click()
         sheet.locator('[data-id="confirm"]').click()
