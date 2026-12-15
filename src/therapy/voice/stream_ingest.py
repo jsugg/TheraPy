@@ -100,6 +100,7 @@ class LiveTurnStream:
         self._slots: list[list[StreamEvent]] = []
         self._signal = asyncio.Event()
         self._ended: TurnEnded | None = None
+        self._continuous = True
         self._final: tuple[int, int] | None = None
         self._done = asyncio.Event()
 
@@ -111,10 +112,13 @@ class LiveTurnStream:
             if isinstance(event, PcmFrame):
                 yield event
 
-    async def events(self) -> AsyncIterator[StreamEvent]:
+    async def events(self, *, require_continuity: bool = False) -> AsyncIterator[StreamEvent]:
         index = 0
         seen: set[SpanMark] = set()
         while True:
+            if require_continuity and not self._continuous:
+                yield TurnEnded("rejected", "discontinuity", None, None, 0, None)
+                return
             signal = self._signal
             while index < len(self._slots):
                 for event in tuple(self._slots[index]):
@@ -174,6 +178,10 @@ class LiveTurnStream:
                     kept.append(PcmFrame(mark.end_sample, event.pcm[2 * (mark.end_sample - start) :]))
             slot[:] = kept
         self.publish(mark)
+
+    def invalidate_continuity(self) -> None:
+        self._continuous = False
+        self._wake()
 
     def _wake(self) -> None:
         self._signal.set()
@@ -658,6 +666,8 @@ class _Connection:
                 await self._progress(turn)
 
     async def _after(self, turn: _Turn, result: str) -> None:
+        if result in ("gap", "overlap", "refused"):
+            turn.stream.invalidate_continuity()
         if result in ("gap", "overlap"):
             await self._progress(turn, result)
         elif result == "refused" and not turn.told_refusal:
@@ -781,6 +791,8 @@ class _Connection:
                     except Exception as exc:
                         logger.warning("Voice capture onset unavailable (%s)", type(exc).__name__)
                         spool.refuse("warming")
+        if spool.refused is not None:
+            turn.stream.invalidate_continuity()
         turn.stream.publish(CaptureChange(0, capture))
         self.hub.opened(turn)
         turn.told_refusal = spool.refused is not None

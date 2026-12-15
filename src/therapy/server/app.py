@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from therapy.knowledge.user_model import UserModel
     from therapy.memory.store import RecoveryPlacement, VoiceIntakeRecord
     from therapy.observability.gc_pauses import HeapFreeze
+    from therapy.perception.ser_supervisor import SerSupervisor
     from therapy.voice.protocol import SessionStateMessage
     from therapy.voice.push import Landing
     from therapy.voice.workers.boot_record import DataDirOwnership
@@ -282,6 +283,7 @@ _WORKER_RELOAD_RETRY_S = 1.0
 _WORKER_RELOAD_MAX_PAUSE_S = 30.0
 
 _inference_supervisor: "InferenceSupervisor | None" = None
+_ser_supervisor: "SerSupervisor | None" = None
 _inference_warm = False
 _inference_readiness_active = False
 _local_models_warm = False
@@ -407,6 +409,8 @@ def _begin_child_shutdown() -> None:
     supervisor = _inference_supervisor
     if supervisor is not None:
         supervisor.begin_stopping()
+    if _ser_supervisor is not None:
+        _ser_supervisor.begin_stopping()
 
 
 def _nothing_to_restore() -> None:
@@ -1224,7 +1228,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 async def _serving(app: FastAPI) -> AsyncGenerator[None]:
     """Everything a main runs over the data directory it holds, start to shutdown."""
     global _inference_readiness_active, _inference_supervisor, _local_models_warm
-    global _children_stopping, _worker_health, _worker_pool
+    global _children_stopping, _worker_health, _worker_pool, _ser_supervisor
     global _voice_gateway, _model_warmth, _prewarm_task_failed, _voice_recycle_failed, _voice_reload_reason
     from therapy.dialogue.outreach import ProactivityScheduler
     from therapy.observability.audio_quality import ArchiveQualityService
@@ -1287,6 +1291,9 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
     capture_runtime: CaptureRuntime | None = None
     archive_quality: ArchiveQualityService | None = None
     prewarm_task: asyncio.Task[None] | None = None
+    ser_task: asyncio.Task[None] | None = None
+    detach_live_ser: Callable[[], Awaitable[None]] | None = None
+    previous_ser_socket = os.environ.pop("THERAPY_SER_SOCKET", None)
     inference_task: asyncio.Task[None] | None = None
     worker_task: asyncio.Task[None] | None = None
     scheduler: ProactivityScheduler | None = None
@@ -1355,6 +1362,25 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
         # "still starting" (AC-13), and every start-up paid four or five of them.
         collection_suspended = _suspend_startup_collection()
         report_e2e_warm_budgets()
+        from therapy.perception.ser_switch import emotion_enabled
+
+        if emotion_enabled(os.environ):
+            from therapy.observability.health import ComponentState
+            from therapy.perception.ser_supervisor import (
+                SOCKET_ENV,
+                SerSupervisor,
+                report_state,
+            )
+            from therapy.voice import live_ser
+
+            try:
+                _ser_supervisor = SerSupervisor.from_environment(os.environ)
+            except (OSError, ValueError):
+                report_state(ComponentState.DEGRADED)
+            else:
+                os.environ[SOCKET_ENV] = str(_ser_supervisor.socket_path)
+                ser_task = asyncio.create_task(_ser_supervisor.run(), name="therapy-ser-supervisor")
+                detach_live_ser = live_ser.attach(voice_stream_hub, _ser_generation)
         if os.getenv("THERAPY_TEST_MODE") != "1":
             from therapy.inference.supervisor import (
                 InferenceSupervisor,
@@ -1464,6 +1490,8 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
         # Before anything that can take time: a child that dies from here on,
         # by this shutdown or by a signal sent to the whole tree, stays dead.
         _begin_child_shutdown()
+        if _ser_supervisor is not None:
+            _ser_supervisor.draining()
         # Nothing a test seam holds may outlive this loop or delay the teardown.
         lifecycle_fault.uninstall(app)
         stall_fault.uninstall(app)
@@ -1545,6 +1573,17 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
             detach_streaming_stt()
         if detach_live_scribe is not None:
             detach_live_scribe()
+        if detach_live_ser is not None:
+            await detach_live_ser()
+        if _ser_supervisor is not None:
+            await _ser_supervisor.stop()
+            _ser_supervisor = None
+        if ser_task is not None:
+            await ser_task
+        if previous_ser_socket is None:
+            os.environ.pop("THERAPY_SER_SOCKET", None)
+        else:
+            os.environ["THERAPY_SER_SOCKET"] = previous_ser_socket
         supervisor, _inference_supervisor = _inference_supervisor, None
         if supervisor is not None:
             await supervisor.stop()
@@ -2501,8 +2540,10 @@ def ready() -> dict[str, object]:
         ):
             inference = "degraded"  # Speech can serve while recall is missing.
         checks["inference"] = inference
-    for name, snapshot in registry().snapshot().items():
-        checks[f"component.{name}"] = str(snapshot["state"])
+    components = registry().snapshot()
+    for name, snapshot in components.items():
+        if name != "ser":
+            checks[f"component.{name}"] = str(snapshot["state"])
 
     states = frozenset(checks.values())
     status = (
@@ -2512,6 +2553,10 @@ def ready() -> dict[str, object]:
         if "degraded" in states
         else "ready"
     )
+    from therapy.perception.ser_switch import emotion_enabled
+
+    if emotion_enabled(os.environ):
+        checks["component.ser"] = str(components.get("ser", {}).get("state", "starting"))
     body: dict[str, object] = {
         "status": status,
         "checks": checks,
@@ -3686,6 +3731,11 @@ async def finalize_session(session_id: str, response: Response) -> dict[str, str
     if status == "finalized":
         response.status_code = 200
     return {"session_id": session_id, "status": status}
+
+
+def _ser_generation(account_id: str) -> str:
+    with _acting_for_voice(account_id):
+        return _store().transcript_generation()
 
 
 def _gateway_account() -> str:

@@ -5506,6 +5506,7 @@ class MemoryStore:
             turn_id, row["session_id"], row["ts"], row["client_turn_id"], generation, row["text"]
         )
 
+    @_traced_storage("memory", "add_emotion_reading")
     def add_emotion_reading(
         self,
         message: int | EmotionAnchor,
@@ -5554,6 +5555,12 @@ class MemoryStore:
                 for statement in EMOTION_READINGS_SCHEMA.split(";"):
                     if statement.strip():
                         connection.execute(statement)
+            if isinstance(message, EmotionAnchor) and message.recording is not None:
+                prior = connection.execute(
+                    f"SELECT id FROM {EMOTION_READINGS} WHERE turn_id = ? ORDER BY id LIMIT 1", (turn_id,)
+                ).fetchone()
+                if prior is not None:
+                    return cast(int, prior["id"])
             connection.execute(EMOTION_REDACTION_TRIGGER)
             cursor = connection.execute(
                 f"""

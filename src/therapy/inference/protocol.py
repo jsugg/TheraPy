@@ -725,6 +725,7 @@ async def read_frame(
     reader: asyncio.StreamReader,
     *,
     validator: MessageValidator = validate_message,
+    max_payload_bytes: int | Callable[[Mapping[str, object]], int] = MAX_PAYLOAD_BYTES,
 ) -> Frame:
     """Read one complete validated frame from a stream."""
     try:
@@ -736,8 +737,12 @@ async def read_frame(
     except asyncio.IncompleteReadError as exc:
         raise ProtocolError("truncated_frame", "header is incomplete") from exc
     header = _decode_header(encoded_header)
+    length = _payload_length(header)
+    limit = max_payload_bytes(header) if callable(max_payload_bytes) else max_payload_bytes
+    if length > limit:
+        raise ProtocolError("payload_too_large", "payload exceeds the service limit")
     try:
-        payload = await reader.readexactly(_payload_length(header))
+        payload = await reader.readexactly(length)
     except asyncio.IncompleteReadError as exc:
         raise ProtocolError("truncated_frame", "payload is incomplete") from exc
     validator(header, payload)

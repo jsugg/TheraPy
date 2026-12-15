@@ -17,7 +17,7 @@ from typing import Literal
 
 #: Version of the bounded-enum vocabulary below. Bump when a member is added
 #: so exported records/labels can be interpreted against the right set.
-ENUM_SCHEMA_VERSION = 1
+ENUM_SCHEMA_VERSION = 2
 
 #: Serialized canonical-record payload encoding (journal `payload_encoding`).
 PAYLOAD_ENCODING = "json-v1"
@@ -143,6 +143,7 @@ class Component(StrEnum):
     SERVER = "server"
     VOICE = "voice"
     STT = "stt"
+    SER = "ser"
     TTS = "tts"
     LLM = "llm"
     MEMORY = "memory"
@@ -162,6 +163,7 @@ class WorkloadClass(StrEnum):
     """Finite executor/thread workload classes, for observer health."""
 
     REALTIME = "realtime"
+    SER_HOP = "ser_hop"
     BACKGROUND = "background"
     BATCH = "batch"
     MAINTENANCE = "maintenance"
@@ -654,6 +656,14 @@ VOICE_STAGE_MANIFEST: tuple[VoiceStage, ...] = (
         module="therapy.integrations.pipecat.pipeline",
         entrypoint="TTFAMonitor.process_frame, TurnHoldLease._expire",
         symptom="The reply lands on top of the user, or arrives after a long silence.",
+    ),
+    VoiceStage(
+        name="voice.ser_boundary",
+        component="voice",
+        operation="ser_lookup",
+        module="therapy.perception.ser_adapter",
+        entrypoint="EmotionReadings.at_boundary",
+        symptom="A slow tone reading holds up the spoken reply.",
     ),
     VoiceStage(
         name="voice.data_channel",
