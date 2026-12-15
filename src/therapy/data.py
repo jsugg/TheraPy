@@ -1268,7 +1268,7 @@ class DataSovereignty:
             _reject_incomplete_observation_export(
                 tables, user_turns, observations, set(recorded_turn_ids), source_links, key,
             )
-        recorded = set(recorded_turn_ids) if observations_sealed else set()
+        recorded: set[int] = set(recorded_turn_ids) if observations_sealed else set()
         unresolved = set(unresolved_purges)
         repair_version = snapshot.get("observation_repair_version")
         needs_repair = (

@@ -2249,7 +2249,6 @@ def test_r10_cancellation_retry_observation_snapshot_and_absorb_contracts(
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
     from tests.suites.integration import test_voice_turn_pipeline as vp
-    from tests.utils.type_contracts import HttpTestClient
     from tests.utils.voice_pipeline_scenario import finalizing_runner
     from therapy.dialogue import responder, text_turn
     from therapy.integrations.pipecat import pipeline as p
@@ -2792,7 +2791,6 @@ def test_r12_durable_observation_recovery_single_post_retry_and_distinct_upgrade
     from tests.conftest import (
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.data import DataSovereignty
     from therapy.server import app as server_app
 
@@ -2965,7 +2963,6 @@ def test_r13_export_restore_generation_replay_suppression_legacy_pair_and_wire_k
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
     from tests.suites.integration import test_voice_turn_pipeline as vp
-    from tests.utils.type_contracts import HttpTestClient
     from tests.utils.voice_pipeline_scenario import finalizing_runner
     from therapy.integrations.pipecat import pipeline as pipe_mod
     from therapy.knowledge.user_model import UserModel
@@ -3425,7 +3422,6 @@ def test_r14_purge_pending_legacy_restore_same_session_crash_and_boundary_order(
     from tests.conftest import (
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.server import app as server_app
 
     def _restore(client: HttpTestClient, archive: dict[str, object]) -> None:
@@ -3774,7 +3770,6 @@ def test_r15_legacy_purge_r14_restore_orphan_delivery_rtc_exhausted_voice_window
     from tests.conftest import (
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.dialogue import responder
     from therapy.server import app as server_app
     from therapy.voice.recovery_policy import VOICE_RECOVERY_ATTEMPTS
@@ -4291,7 +4286,6 @@ def test_r16_intermediate_seal_version_live_mic_voice_durability_and_delayed_r10
     from tests.conftest import (
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.dialogue import text_turn
     from therapy.knowledge.user_model import UserModel
     from therapy.memory.store import AnswerMembershipConflict
@@ -4935,7 +4929,6 @@ def test_r17_archive_seal_authority_and_validation(
     from tests.conftest import (
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.server import app as server_app
 
     def _restore(client: HttpTestClient, archive: Mapping[str, object]) -> int:
@@ -5297,7 +5290,6 @@ def test_r17_a_stale_earlier_voice_commit_retries_the_followup(
     from tests.conftest import (
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.memory.store import StaleVoiceIntakeClaimError
     from therapy.server import app as server_app
 
@@ -5449,7 +5441,6 @@ def test_restore_refuses_a_contradictory_source_link(
     from tests.conftest import (
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.server import app as server_app
 
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
@@ -5669,7 +5660,6 @@ def test_http_export_retries_when_the_seal_goes_stale_after_the_repair_check(
     from tests.conftest import (
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.server import app as server_app
 
     _reset_app_singletons()
@@ -5795,7 +5785,6 @@ def test_http_restore_rejects_unsealed_archive_without_distinct_current_evidence
     from tests.conftest import (
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.server import app as server_app
 
     data = DataSovereignty(data_dir)
@@ -5920,7 +5909,6 @@ def test_first_http_export_reports_sqlite_contention(
     from tests.conftest import (
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.server import app as server_app
 
     _reset_app_singletons()
@@ -5956,7 +5944,6 @@ def test_cold_export_keeps_real_sqlite_error_distinct(
     from tests.conftest import (
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
-    from tests.utils.type_contracts import HttpTestClient
     from therapy import control_format
     from therapy.control_format import ControlFormatError
     from therapy.data import export_database_access
@@ -6188,7 +6175,6 @@ def test_r20_archive_restore_recovers_withheld_observation_warning(
 ) -> None:
     import json
 
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.knowledge.schema import TOMBSTONE_KEY_FILE
 
     http = cast(HttpTestClient, client)
@@ -6261,7 +6247,6 @@ def test_r20_archive_restore_recovers_withheld_observation_warning(
 def test_withdrawn_boundary_repair_respects_purge_chronology(
     data_dir: Path, client: object, monkeypatch: pytest.MonkeyPatch, entry: str,
 ) -> None:
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.knowledge import user_model
 
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
@@ -6382,7 +6367,6 @@ def test_legacy_purge_with_unknown_withdrawal(
     from tests.conftest import (
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.server import app as server_app
 
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
@@ -6448,7 +6432,6 @@ def test_version_two_seal_rechecks_unknown_withdrawal(
 ) -> None:
     from fastapi.testclient import TestClient
 
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.server import app as server_app
 
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
@@ -6552,7 +6535,6 @@ def test_unreadable_database_export_reports_error_without_write_retry(
 
     from fastapi.testclient import TestClient
 
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.server import app as server_app
 
     root = data_dir / "owner"
@@ -6601,7 +6583,6 @@ def test_unreadable_tombstone_key_leaves_pending_observation_for_recovery(
 
     from fastapi.testclient import TestClient
 
-    from tests.utils.type_contracts import HttpTestClient
     from therapy.knowledge.schema import TOMBSTONE_KEY_FILE
     from therapy.server import app as server_app
 
@@ -6678,7 +6659,6 @@ def test_cold_export_retries_exclusive_delete_journal_lock(
     import json
     import time
 
-    from tests.utils.type_contracts import HttpTestClient
 
     http = cast(HttpTestClient, client)
     root = data_dir / "exclusive"
