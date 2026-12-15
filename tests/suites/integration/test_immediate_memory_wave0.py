@@ -5950,8 +5950,9 @@ def test_cold_export_keeps_real_sqlite_error_distinct(
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
     from tests.utils.type_contracts import HttpTestClient
-    from therapy.database import database_path
-    from therapy.memory.__main__ import main
+    from therapy.control_format import ControlFormatError
+    from therapy.database import database_path, export_database_access
+    from therapy.memory import __main__ as memory_cli
     from therapy.server import app as server_app
 
     invalid = data_dir / "invalid"
@@ -5964,8 +5965,15 @@ def test_cold_export_keeps_real_sqlite_error_distinct(
             client = cast(HttpTestClient, raw)
             with monkeypatch.context() as patch:
                 patch.setenv("THERAPY_DATA_DIR", str(invalid))
+                with pytest.raises(ControlFormatError, match="Unreadable data control format"):
+                    memory_cli.main(["export", "--output", str(invalid / "backup.json")])
+                patch.setattr(memory_cli, "check_compatibility", lambda: 0)
                 with pytest.raises(sqlite3.DatabaseError, match="file is not a database"):
-                    main(["export", "--output", str(invalid / "backup.json")])
+                    memory_cli.main(["export", "--output", str(invalid / "backup.json")])
+            with export_database_access(), pytest.raises(
+                sqlite3.DatabaseError, match="file is not a database"
+            ):
+                DataSovereignty(invalid).export_json()
             monkeypatch.setattr(server_app, "_data", lambda: DataSovereignty(invalid))
             response = client.get("/api/data/export")
             assert response.status_code == 500
