@@ -12,7 +12,7 @@ import time
 import wave
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import partial
 from io import BytesIO
@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Final, Literal, cast
 from uuid import uuid4
 
-from therapy.control_format import check_compatibility
+from therapy.control_format import ControlFormatUnavailable, check_compatibility
 from therapy.database import (
     LEGACY_DATABASE_NAME,
     open_database_path,
@@ -60,12 +60,14 @@ from therapy.memory.store import (
     OBSERVATION_SEAL_VERSION,
     PENDING_SER_DELETES,
     PURGE_UNRESOLVED,
+    applicable_purge_digests,
     emotion_parent_words,
     emotion_readings_exist,
     ensure_observation_sources,
     matches_purge_digest,
     observation_seal_current,
     observation_write,
+    parse_purge_timestamp,
     privacy_history_exists,
     stamp_observation_seal,
 )
@@ -107,6 +109,8 @@ def export_database_access() -> Generator[None, None, None]:
     with sqlite_time_limit(_EXPORT_BUSY_MS):
         try:
             yield
+        except ControlFormatUnavailable as error:
+            raise DataExportRetry() from error
         except sqlite3.Error as error:
             if sqlite_contention(error):
                 raise DataExportRetry() from error
@@ -528,13 +532,37 @@ def _archived_preferences(value: object) -> dict[str, str | float]:
     }
 
 
-def _archive_timestamp(value: object) -> datetime | None:
-    if isinstance(value, str):
-        with suppress(ValueError):
-            stamp = datetime.fromisoformat(value)
-            if stamp.tzinfo is not None:
-                return stamp
-    return None
+def _recover_legacy_purge_states(
+    events: Sequence[dict[str, object]],
+    turns: Mapping[int, dict[str, object]],
+    covered: set[int],
+    key: bytes | None,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    legacy_events = [
+        (parse_purge_timestamp(event.get("created_at")), digest)
+        for event in events
+        if isinstance((digest := event.get("boundary_digest")), str) and len(digest) == 64
+    ]
+    if not legacy_events:
+        return (), ()
+
+    recorded: list[int] = []
+    unresolved: list[int] = []
+    for turn_id, turn in turns.items():
+        text = str(turn.get("text") or "").strip()
+        if turn_id in covered or not text or len(text) > MAX_QUOTE_CHARS:
+            continue
+        digests = applicable_purge_digests(legacy_events, parse_purge_timestamp(turn.get("ts")))
+        if not digests:
+            continue
+        if key is None:
+            raise _SnapshotRejection("format", "Archive lacks the key needed to check old privacy rules.")
+        match = matches_purge_digest(text, key, digests)
+        if match == "ambiguous":
+            unresolved.append(turn_id)
+        elif match == "exact":
+            recorded.append(turn_id)
+    return tuple(recorded), tuple(unresolved)
 
 
 def _reject_incomplete_observation_export(
@@ -590,7 +618,7 @@ def _reject_incomplete_observation_export(
     dated_events = [
         (stamp, str(event.get("boundary_digest")))
         for event in events
-        if (stamp := _archive_timestamp(event.get("created_at"))) is not None
+        if (stamp := parse_purge_timestamp(event.get("created_at"))) is not None
     ]
     for group, owed in outstanding.items():
         missing = len(owed) - unkeyed[group]
@@ -600,7 +628,7 @@ def _reject_incomplete_observation_export(
             words = group[1]
             matches: dict[frozenset[str], bool] = {}
             for turn in owed:
-                recorded_at = _archive_timestamp(turn.get("ts"))
+                recorded_at = parse_purge_timestamp(turn.get("ts"))
                 if recorded_at is None:
                     continue
                 digests = frozenset(
@@ -1121,6 +1149,13 @@ class DataSovereignty:
             raw_seal == OBSERVATION_SEAL_VERSION
             or (raw_seal == _UNRESOLVED_PURGE_SEAL and bool(unresolved_purges))
         )
+        if listed and raw_seal == OBSERVATION_SEAL_VERSION:
+            # A version 2 export dropped withheld states it did not recognize.
+            recovered, unresolved_purges = _recover_legacy_purge_states(
+                tables["privacy_purge_events"], user_turns,
+                set(recorded_turn_ids).union(source_links.values()), files.get(TOMBSTONE_KEY_FILE),
+            )
+            recorded_turn_ids += recovered
         if not observations_sealed and listed and "observation_source_turns" in snapshot:
             _reject_incomplete_observation_export(
                 tables, user_turns, observations, set(recorded_turn_ids), source_links,

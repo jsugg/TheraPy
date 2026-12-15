@@ -106,9 +106,13 @@ def _destructive_maintenance() -> Generator[None]:
 
 def main(argv: list[str] | None = None) -> int:
     """Run one owner maintenance command and return a process exit code."""
-    check_compatibility()
     args = _parser().parse_args(argv)
+    if args.command != "export":
+        check_compatibility()
     try:
+        if args.command == "export":
+            with export_database_access():
+                check_compatibility()
         data_dir = Path(os.environ.get("THERAPY_DATA_DIR", "data"))
         volume = require_data_marker(data_dir)
         if args.command == "export":

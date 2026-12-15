@@ -1,5 +1,13 @@
 # QA ledger
 
+## Wave 0 R22
+
+| Defect | Regression check | Review check |
+| --- | --- | --- |
+| R20 export dropped the state of an observation withheld under a legacy rule. | Restore the R20 archive into a fresh root and retry the source turn. Check the transcript, whitespace warning, and empty inbox. | Export an R21 volume through R20 before restoring it. Inspect the inbox after retry. |
+| A withdrawn rule suppressed a later pending observation. | Interrupt acceptance with pending turns on both sides of a purge. Direct export and HTTP retry each recover only the later turn. | Compare timestamps with offsets and microseconds. Verify that each recovery path runs first in its own history. |
+| A cold export waited 30 seconds on an exclusive rollback-journal lock. | Require a CLI retry and HTTP 503 within 5 seconds, then export the original observation after unlock. A corrupt database still reports its own error. | Use a DELETE-journal database and its first export. The WAL path leaves the format reader unblocked. |
+
 ## Wave 0 R21
 
 | Defect | Regression check | Review check |

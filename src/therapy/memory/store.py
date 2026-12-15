@@ -6343,7 +6343,29 @@ def matches_purge_digest(text: str, key: bytes, digests: Collection[str]) -> Pur
     return "ambiguous" if ambiguous else None
 
 
-type _PendingPurgeTurn = tuple[int, str]
+def parse_purge_timestamp(value: object) -> datetime | None:
+    if isinstance(value, str):
+        with suppress(ValueError):
+            stamp = datetime.fromisoformat(value)
+            if stamp.tzinfo is not None:
+                return stamp
+    return None
+
+
+def applicable_purge_digests(
+    events: Collection[tuple[datetime | None, str]], turn_at: datetime | None,
+) -> set[str]:
+    # An unknown date cannot establish that a purge predates a turn.
+    return {
+        digest for event_at, digest in events
+        if event_at is None or turn_at is None or event_at >= turn_at
+    }
+
+
+class _PendingPurgeTurn(NamedTuple):
+    turn_id: int
+    words: str
+    created_at: datetime | None
 
 
 class _ObservationStamp(NamedTuple):
@@ -6374,9 +6396,9 @@ def _pending_purge_turns(
     if stamp.seal[0] < 1 or stamp.purge_id <= stamp.sealed_purge_id():
         return []
     return [
-        (int(row[0]), str(row[1] or "").strip())
+        _PendingPurgeTurn(int(row[0]), str(row[1] or "").strip(), parse_purge_timestamp(row[2]))
         for row in connection.execute(
-            "SELECT id, text FROM turns WHERE role = 'user' "
+            "SELECT id, text, ts FROM turns WHERE role = 'user' "
             "AND observation_state IN ('pending', ?) ORDER BY id",
             (PURGE_UNRESOLVED,),
         )
@@ -6390,26 +6412,27 @@ def _plan_observation_repair(
     try:
         stamp = _observation_stamp(connection)
         pending = _pending_purge_turns(connection, stamp)
-        digests = (
-            {
-                str(row[0])
-                for row in connection.execute(
-                    "SELECT boundary_digest FROM privacy_purge_events WHERE id > ?", (stamp.sealed_purge_id(),),
-                )
-            }
-            if pending else set[str]()
-        )
+        events = [
+            (parse_purge_timestamp(row[0]), str(row[1]))
+            for row in connection.execute(
+                "SELECT created_at, boundary_digest FROM privacy_purge_events WHERE id > ?",
+                (stamp.sealed_purge_id(),),
+            )
+        ] if pending else []
         key_path = owner_key_directory(data_dir, connection) / TOMBSTONE_KEY_FILE
     finally:
         connection.rollback()
 
-    if not digests:
+    if not events:
         return _ObservationRepair(stamp, pending, [])
     key = b""
     with suppress(OSError):
         key = confined_data_path(key_path).read_bytes()
     changes: list[tuple[str, int]] = []
-    for turn, text in pending:
+    for turn, text, turn_at in pending:
+        digests = applicable_purge_digests(events, turn_at)
+        if not digests:
+            continue
         if len(text) > MAX_QUOTE_CHARS or len(key) != 32:
             changes.append(("recorded", turn))
         elif (match := matches_purge_digest(text, key, digests)) is not None:

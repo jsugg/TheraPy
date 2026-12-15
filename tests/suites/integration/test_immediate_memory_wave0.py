@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
+import subprocess
+import sys
 from collections.abc import Mapping
 from contextlib import closing
 from pathlib import Path
@@ -5339,14 +5342,16 @@ def test_r17_a_stale_earlier_voice_commit_retries_the_followup(
     assert answers[-1]["id"] == reply.json()["answer_id"]
 
 
-def _r14_purge_event(data: DataSovereignty, rule: str) -> None:
+def _r14_purge_event(
+    data: DataSovereignty, rule: str, *, created_at: str = "2099-01-01T00:00:00+00:00",
+) -> None:
     # R14 left only the event after rule removal, without updating the seal.
     with closing(_owner_db(data.data_dir)) as connection, connection:
         connection.execute(
             "INSERT INTO privacy_purge_events (boundary_digest, graph_claims_removed, "
             "inbox_rows_removed, summaries_removed, research_documents_removed, created_at) "
-            "VALUES (?, 0, 0, 0, 0, '2099-01-01T00:00:00+00:00')",
-            (data.model.digest(f"boundary:{rule.strip()}"),),
+            "VALUES (?, 0, 0, 0, 0, ?)",
+            (data.model.digest(f"boundary:{rule.strip()}"), created_at),
         )
 
 
@@ -5967,19 +5972,31 @@ def test_cold_export_keeps_real_sqlite_error_distinct(
             client = cast(HttpTestClient, raw)
             with monkeypatch.context() as patch:
                 patch.setenv("THERAPY_DATA_DIR", str(invalid))
-                with pytest.raises(ControlFormatError, match="Unreadable data control format"):
-                    memory_cli.main(["export", "--output", str(invalid / "backup.json")])
+                output = invalid / "backup.json"
+                cli = _run_memory_export(output)
+                assert cli.returncode == 1
+                assert "ControlFormatError" in cli.stderr
+                assert "retry" not in cli.stderr.casefold()
+                assert not output.exists()
+
+                response = client.get("/api/data/export")
+                assert response.status_code == 500
+                assert "retry" not in response.text.casefold()
+                with export_database_access(), pytest.raises(
+                    ControlFormatError, match="Unreadable data control format"
+                ):
+                    DataSovereignty(invalid).export_json()
+
                 def _zero_format(_directory: Path) -> int:
                     return 0
 
                 patch.setattr(control_format, "_database_format", _zero_format)
                 with pytest.raises(sqlite3.DatabaseError, match="file is not a database"):
-                    memory_cli.main(["export", "--output", str(invalid / "backup.json")])
+                    memory_cli.main(["export", "--output", str(output)])
                 with export_database_access(), pytest.raises(
                     sqlite3.DatabaseError, match="file is not a database"
                 ):
                     DataSovereignty(invalid).export_json()
-                patch.setattr(server_app, "_data", lambda: DataSovereignty(invalid))
                 response = client.get("/api/data/export")
                 assert response.status_code == 500
                 assert "retry" not in response.text.casefold()
@@ -6160,3 +6177,172 @@ def test_purge_repair_rechecks_generation_with_reused_event_id(
         archive = export.result(timeout=15)
     assert data.store.transcript_generation() == token
     assert _exported_notes(archive, sid) == []
+
+
+@pytest.mark.parametrize("include_key", [True, False], ids=["with-key", "missing-key"])
+def test_r20_archive_restore_recovers_withheld_observation_warning(
+    data_dir: Path, client: object, include_key: bool,
+) -> None:
+    import json
+
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.knowledge.schema import TOMBSTONE_KEY_FILE
+
+    http = cast(HttpTestClient, client)
+    source = DataSovereignty(data_dir / "source")
+    sid = source.store.create_session()
+    words = "We saw a blue bird today."
+    turn = _pending_recording(source, sid, words)
+    _r14_purge_event(source, "blue  bird")
+    snapshot = source.export_snapshot()
+    assert snapshot["unresolved_purge_turn_ids"] == [turn]
+    assert snapshot["recorded_turn_ids"] == []
+    assert _exported_notes(snapshot, sid) == []
+
+    # R20 exported the transcripts and purge events but omitted the new state.
+    snapshot.pop("unresolved_purge_turn_ids")
+    snapshot.pop("observation_warning")
+    snapshot["observation_seal_version"] = 2
+    target = MemoryStore(data_dir)
+    generation = target.transcript_generation()
+    if not include_key:
+        files = cast(list[dict[str, object]], snapshot["files"])
+        snapshot["files"] = [file for file in files if file["path"] != TOMBSTONE_KEY_FILE]
+    restored = http.post(
+        "/api/data/restore",
+        files={"file": ("r20.json", json.dumps(snapshot).encode(), "application/json")},
+    )
+    if not include_key:
+        assert restored.status_code == 422, restored.text
+        assert "key needed to check old privacy rules" in restored.text
+        assert target.transcript_generation() == generation
+        return
+    assert restored.status_code == 200, restored.text
+
+    model = UserModel(data_dir)
+    assert model.add_observation(words, session_id=sid, language="en", source_turn_id=turn) is None
+    response = http.get("/api/data/export")
+    assert response.status_code == 200, response.text
+    result = cast(dict[str, object], response.json())
+    assert result["unresolved_purge_turn_ids"] == [turn]
+    assert "whitespace" in str(result["observation_warning"]).casefold()
+    assert _exported_notes(result, sid) == []
+    tables = cast(dict[str, list[dict[str, object]]], result["tables"])
+    assert [(row["id"], row["text"]) for row in tables["turns"] if row["role"] == "user"] == [
+        (turn, words),
+    ]
+
+
+@pytest.mark.parametrize("entry", ["export", "http-retry"])
+def test_r14_interrupted_turn_repair_respects_purge_chronology(
+    data_dir: Path, client: object, monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    import json
+    from hashlib import sha256
+
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.server.app import OWNER_PRINCIPAL
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    http = cast(HttpTestClient, client)
+    data = DataSovereignty(data_dir)
+    sid = data.store.create_session()
+    words = "I started playing the violin today."
+    earlier = _pending_recording(data, sid, words)
+    _r14_purge_event(data, "violin", created_at="2026-12-15T01:00:00.123456+01:00")
+    identity = json.dumps((OWNER_PRINCIPAL, "violin"), separators=(",", ":"))
+    _, accepted, _, _ = data.store.accept_http_turn(
+        sid, words, "en",
+        submission_id="http/" + sha256(identity.encode()).hexdigest(),
+        expected_generation=data.store.transcript_generation(),
+    )
+    # Both writes stopped after acceptance. Different offsets still leave the
+    # purge one microsecond after the earlier turn and before the later one.
+    with closing(_owner_db(data_dir)) as connection, connection:
+        connection.executemany(
+            "UPDATE turns SET ts = ? WHERE id = ?",
+            [
+                ("2026-12-15T00:00:00.123455Z", earlier),
+                ("2026-12-14T19:00:00.123457-05:00", accepted.turn_id),
+            ],
+        )
+    assert _user_states(data_dir, sid) == {earlier: "pending", accepted.turn_id: "pending"}
+    assert _notes(data_dir, sid) == []
+    assert data.model.never_store_topics() == []
+
+    if entry == "http-retry":
+        reply = http.post(
+            "/api/turn", json={
+                "session_id": sid, "text": words, "language": "en", "client_turn_id": "violin",
+            },
+        )
+        assert reply.status_code == 200, reply.text
+        assert _notes(data_dir, sid)
+        response = http.get("/api/data/export")
+        assert response.status_code == 200, response.text
+        snapshot = cast(dict[str, object], response.json())
+    else:
+        snapshot = DataSovereignty(data_dir).export_snapshot()
+    assert _exported_notes(snapshot, sid) == [(words, f"http-turn:{sid}:{accepted.turn_id}")]
+    links = cast(dict[str, int], snapshot["observation_source_turns"])
+    assert list(links.values()) == [accepted.turn_id]
+    assert _user_states(data_dir, sid) == {earlier: "recorded", accepted.turn_id: "recorded"}
+
+
+def _run_memory_export(output: Path) -> subprocess.CompletedProcess[str]:
+    source = str(Path(__file__).resolve().parents[3] / "src")
+    inherited = os.environ.get("PYTHONPATH")
+    python_path = os.pathsep.join((source, inherited)) if inherited else source
+    return subprocess.run(
+        [sys.executable, "-B", "-m", "therapy.memory", "export", "--output", str(output)],
+        env={**os.environ, "PYTHONPATH": python_path},
+        capture_output=True, text=True, timeout=8, check=False,
+    )
+
+
+@pytest.mark.parametrize("entry", ["cli", "http"])
+def test_cold_export_retries_exclusive_delete_journal_lock(
+    data_dir: Path, client: object, monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    import json
+    import time
+
+    from tests.utils.type_contracts import HttpTestClient
+
+    http = cast(HttpTestClient, client)
+    root = data_dir / "exclusive"
+    data = DataSovereignty(root)
+    sid = data.store.create_session()
+    words = "The river is quiet."
+    _pending_recording(data, sid, words)
+    assert _exported_notes(data.export_snapshot(), sid) == [(words, None)]
+    data.store.invalidate_connections()
+    data.model.invalidate_connections()
+
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(root))
+    output = root / "archive.json"
+    with closing(_owner_db(root)) as writer:
+        assert tuple(writer.execute("PRAGMA journal_mode=DELETE").fetchone()) == ("delete",)
+        writer.execute("BEGIN EXCLUSIVE")
+        started = time.monotonic()
+        if entry == "cli":
+            busy_cli = _run_memory_export(output)
+            assert busy_cli.returncode == 1
+            assert "retry" in busy_cli.stderr.casefold()
+            assert "Traceback" not in busy_cli.stderr
+            assert not output.exists()
+        else:
+            busy_http = http.get("/api/data/export")
+            assert busy_http.status_code == 503
+            assert "retry" in busy_http.text.casefold()
+        assert time.monotonic() - started < 5
+
+    if entry == "cli":
+        cli = _run_memory_export(output)
+        assert cli.returncode == 0, cli.stderr
+        snapshot = cast(dict[str, object], json.loads(output.read_bytes()))
+    else:
+        response = http.get("/api/data/export")
+        assert response.status_code == 200, response.text
+        snapshot = cast(dict[str, object], response.json())
+    assert _exported_notes(snapshot, sid) == [(words, None)]
