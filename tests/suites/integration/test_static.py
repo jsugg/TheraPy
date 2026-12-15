@@ -69,7 +69,7 @@ def test_redesign_foundation_assets_are_wired(static_dir: Path) -> None:
     for token in (
         "--ink-000: #0B0F0E",
         ':root[data-persona="luna"]',
-        ':root[data-persona="alder"]',
+        ':root[data-persona="nico"]',
         "prefers-reduced-motion: reduce",
     ):
         assert token in tokens
@@ -98,16 +98,27 @@ def test_shipped_static_has_no_emoji(static_dir: Path) -> None:
     assert not {path: found for path, found in matches.items() if found}
 
 
-def test_alder_pack_replaces_rowan_with_read_alias(static_dir: Path) -> None:
+def test_nico_pack_replaces_retired_packs_with_read_aliases(static_dir: Path) -> None:
     avatar_index = json.loads(
         (static_dir / "avatars/index.json").read_text(encoding="utf-8")
     )
     companion = (static_dir / "companion.js").read_text(encoding="utf-8")
+    manifest_path = static_dir / "avatars/nico/manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    assert avatar_index == {"default": "luna", "avatars": ["luna", "alder"]}
-    assert (static_dir / "avatars/alder/manifest.json").is_file()
-    assert not (static_dir / "avatars/rowan").exists()
-    assert 'rowan: "alder"' in companion
+    assert avatar_index == {"default": "luna", "avatars": ["luna", "nico"]}
+    assert (manifest["id"], manifest["name"]) == ("nico", "Nico")
+    for legacy_id in ("rowan", "alder"):
+        assert not (static_dir / "avatars" / legacy_id).exists()
+    assert 'AVATAR_ALIASES = Object.freeze({ rowan: "nico", alder: "nico" })' in companion
+
+    shell = _shell_urls(static_dir)
+    for filename in ("manifest.json", "portrait.webp", "portrait-sm.webp"):
+        assert (manifest_path.parent / filename).is_file()
+        assert f"/avatars/nico/{filename}" in shell
+
+    for path in ("index.html", "ui/i18n.js", "capture-v62/i18n.js", "avatars/nico/manifest.json"):
+        assert "Alder" not in (static_dir / path).read_text(encoding="utf-8")
 
 
 def test_voice_dock_replaces_legacy_mode_controls(static_dir: Path) -> None:

@@ -801,7 +801,7 @@ function bindSpokenAudio(message, audioUrl, turn, text) {
 // The transcript follows its end while the owner is there: a bubble that grows
 // after it lands (the waveform, the assistant chip, a language divider) or a
 // dock that grows under it would otherwise leave the newest words behind the
-// bar. Only a scroll up away from the end lets go, so a reply never pulls an
+// bar. Any scroll up that leaves the end lets go, so a reply never pulls an
 // owner who went back to read.
 let chatFollowsEnd = true;
 let chatScrollTop = 0;
@@ -813,17 +813,20 @@ function chatAtEnd() {
 function scrollChatToEnd() {
   chatFollowsEnd = true;
   chat.scrollTop = chat.scrollHeight;
+  chatScrollTop = chat.scrollTop;
 }
 
 chat.addEventListener("scroll", () => {
-  if (chat.scrollTop < chatScrollTop) chatFollowsEnd = chatAtEnd();
-  else if (chatAtEnd()) chatFollowsEnd = true;
+  // A move up that ends at the end is content shrinking under an owner still there.
+  if (chat.scrollTop < chatScrollTop) {
+    chatFollowsEnd = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 2;
+  } else if (chat.scrollTop > chatScrollTop && chatAtEnd()) chatFollowsEnd = true;
   chatScrollTop = chat.scrollTop;
 }, { passive: true });
 
 if (typeof ResizeObserver === "function") {
   const followEnd = new ResizeObserver(() => {
-    if (chatFollowsEnd) chat.scrollTop = chat.scrollHeight;
+    if (chatFollowsEnd) scrollChatToEnd();
   });
   followEnd.observe(chat);
   new MutationObserver((mutations) => {
@@ -864,7 +867,7 @@ function upgradePersistedMessage(role, text, turn) {
   return true;
 }
 
-function addMessage(role, text, language, turn = null, persona = null) {
+function addMessage(role, text, language, turn = null, persona = null, { scroll = false } = {}) {
   appendLanguageDivider(language);
   const div = document.createElement("div");
   div.className = `msg ${role}`;
@@ -906,7 +909,10 @@ function addMessage(role, text, language, turn = null, persona = null) {
   else if (role === "user" && div.dataset.clientTurnId) {
     drawDurableVoiceNotice(div.dataset.clientTurnId, div);
   }
-  if (role === "user" || chatFollowsEnd) scrollChatToEnd();
+  // Only explicit owner submissions (scroll: true) pull a scrolled-up reader
+  // back to the end; server turns and page-drawn error notices follow only when
+  // already at the end.
+  if (scroll || chatFollowsEnd) scrollChatToEnd();
   return div;
 }
 
@@ -917,6 +923,42 @@ function addMessage(role, text, language, turn = null, persona = null) {
 // and stops short of the conversation the owner came back for.
 function scrollTranscriptToLatest() {
   requestAnimationFrame(scrollChatToEnd);
+}
+
+// Where an owner who left the end is reading: the first stored message still in
+// view, and how far below the transcript's top it sits.
+function readingPlace() {
+  if (chatFollowsEnd) return null;
+  const top = chat.getBoundingClientRect().top;
+  const message = [...chat.querySelectorAll(".msg[data-turn-id]")]
+    .find((candidate) => candidate.getBoundingClientRect().bottom > top);
+  return {
+    sessionId: message?.dataset.sessionId,
+    turnId: message?.dataset.turnId,
+    offset: message ? message.getBoundingClientRect().top - top : 0,
+    scrollTop: chat.scrollTop,
+  };
+}
+
+// A transcript drawn again puts that message back where it was, now and after the
+// frame that lays out what was drawn; with no place, it goes to the end.
+function returnToReadingPlace(place) {
+  if (!place) {
+    scrollTranscriptToLatest();
+    return;
+  }
+  const restore = () => {
+    const message = place.turnId === undefined ? null : chat.querySelector(
+      `.msg[data-session-id="${CSS.escape(place.sessionId)}"][data-turn-id="${CSS.escape(place.turnId)}"]`,
+    );
+    chat.scrollTop = message
+      ? chat.scrollTop + message.getBoundingClientRect().top - chat.getBoundingClientRect().top - place.offset
+      : place.scrollTop;
+    chatFollowsEnd = false;
+    chatScrollTop = chat.scrollTop;
+  };
+  restore();
+  requestAnimationFrame(() => { if (!chatFollowsEnd) restore(); });
 }
 
 function placeSettledTranscript(added, sentAt, presentationSeq) {
@@ -1128,6 +1170,7 @@ function renderHistoryOnce(
       + ` settled=${settledCount} rebuild=${turns.length > settledCount}`,
     );
     if (turns.length > settledCount) {
+      const place = readingPlace();
       const priorLegacyTextCounts = new Map();
       for (const el of chat.querySelectorAll(
         ".msg.user[data-typed-turn]:not([data-awaiting-echo]):not([data-echo-timed-out]):not([data-queued])",
@@ -1188,7 +1231,7 @@ function renderHistoryOnce(
       }
       ensureUnsentAudioTurnDraftBubbles();
       ensureAudioTurnAdmissionNotice();
-      scrollTranscriptToLatest();
+      returnToReadingPlace(place);
     } else if (turns.length) {
       const unresolved = [...chat.querySelectorAll(".msg.user[data-typed-turn]:not([data-turn-id])")];
       if (unresolved.length) {
@@ -1243,6 +1286,7 @@ function renderHistoryOnce(
 async function readConversation(sessionId) {
   if (typeof sessionId !== "string" || !sessionId) return;
   const sequence = ++conversationReadSequence;
+  const place = sessionId === openSessionId ? readingPlace() : null;
   resetTranscript();
   showTranscriptSkeleton();
   try {
@@ -1270,7 +1314,7 @@ async function readConversation(sessionId) {
     }
     drawQueuedMessagesForOpenSession();
     reconcileDurableVoiceIntakeHistory(detail.voice_intakes || []);
-    scrollTranscriptToLatest();
+    returnToReadingPlace(place);
   } catch (error) {
     if (sequence !== conversationReadSequence || error?.name === "AbortError") return;
     console.error("[conversation read failed]", error);
@@ -7488,7 +7532,7 @@ function sendText(value = $("text").value, waiting = null) {
   Turn.send(); // typed turns skip capture: the text exists, then it is away
   // A message that waited already has its place in the transcript; drawing a
   // second one would show the owner their sentence twice for being patient.
-  const element = waiting || addMessage("user", text, null);
+  const element = waiting || addMessage("user", text, null, null, null, { scroll: true });
   element.removeAttribute("data-queued");
   element.dataset.typedTurn = "true";
   element.dataset.awaitingEcho = "true";
@@ -7521,7 +7565,7 @@ function sendText(value = $("text").value, waiting = null) {
 }
 
 function drawQueuedMessage(text) {
-  const element = addMessage("user", text, null);
+  const element = addMessage("user", text, null, null, null, { scroll: true });
   element.dataset.queued = "true";
   return element;
 }
@@ -7929,6 +7973,7 @@ async function api(path, options = {}) {
   if (!response.ok) {
     const error = new Error(payload.detail || `Request failed (${response.status})`);
     error.status = response.status;
+    error.code = typeof payload.code === "string" ? payload.code : null;
     throw error;
   }
   return payload;
@@ -8192,11 +8237,16 @@ document.addEventListener("therapy:session-new", () => {
 document.addEventListener("therapy:session-end-live", () => { void endConversation(); });
 
 async function afterVoiceStops(path, options) {
+  try {
+    await api("/api/data/destructive-readiness");
+  } catch (error) {
+    if (error.status === 409 && error.code === "drain_in_progress") throw error;
+  }
   await hangUpTheLivePeer();
   for (let attempt = 0; attempt < 40; attempt += 1) {
     try { return await api(path, options); }
     catch (error) {
-      if (error.status !== 409 || attempt === 39) throw error;
+      if (error.status !== 409 || error.code === "drain_in_progress" || attempt === 39) throw error;
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
   }
@@ -9210,7 +9260,7 @@ $("model-graph").addEventListener("click", (event) => {
 })();
 
 // Shown until acknowledged: the shared brain is a one-time explanation, not
-// permanent chrome. (The copy itself fixes the old "anything Rowan learned".)
+// permanent chrome.
 (() => {
   const note = $("memory-note");
   const seen = (() => {
@@ -9288,6 +9338,27 @@ function syncRestoreButton() {
 }
 $("data-restore-file").addEventListener("change", syncRestoreButton);
 syncRestoreButton();
+function reportDestructiveError(anchorId, error) {
+  const message = error?.code === "drain_in_progress"
+    ? I18n.t("destructiveDrainBusy")
+    : (error?.message || I18n.t("requestFailed"));
+  setStatus(`error: ${message}`);
+  Toast.show({ message, duration: 6000, noticeKey: "destructive-blocked" });
+  const anchor = $(anchorId);
+  if (anchor?.parentElement) {
+    let note = anchor.parentElement.querySelector(".destructive-error-note");
+    if (!note) {
+      note = document.createElement("p");
+      note.className = "destructive-error-note";
+      note.setAttribute("role", "alert");
+      anchor.insertAdjacentElement("afterend", note);
+    }
+    note.textContent = message;
+  }
+}
+function clearDestructiveError(anchorId) {
+  $(anchorId)?.parentElement?.querySelector(".destructive-error-note")?.remove();
+}
 $("data-restore").addEventListener("click", async () => {
   const file = $("data-restore-file").files[0];
   if (!file) return;
@@ -9299,11 +9370,12 @@ $("data-restore").addEventListener("click", async () => {
     cancelLabel: I18n.t("cancel"),
   });
   if (confirmation !== "RESTORE") return;
+  clearDestructiveError("data-restore");
   const body = new FormData(); body.append("file", file);
   try {
     await afterVoiceStops("/api/data/restore", { method: "POST", body });
   } catch (error) {
-    setStatus(`error: ${error.message}`);
+    reportDestructiveError("data-restore", error);
     return;
   }
   $("data-restore-file").value = "";
@@ -9320,6 +9392,7 @@ function confirmDeletion(buttonId, title, subtitle, path, phrase, onDeleted) {
       cancelLabel: I18n.t("cancel"),
     });
     if (confirmation !== phrase) return;
+    clearDestructiveError(buttonId);
     try {
       await afterVoiceStops(path, {
         method: "DELETE",
@@ -9327,7 +9400,7 @@ function confirmDeletion(buttonId, title, subtitle, path, phrase, onDeleted) {
         body: JSON.stringify({ confirmation }),
       });
     } catch (error) {
-      setStatus(`error: ${error.message}`);
+      reportDestructiveError(buttonId, error);
       return;
     }
     await onDeleted();

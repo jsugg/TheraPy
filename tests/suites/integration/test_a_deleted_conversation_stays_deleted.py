@@ -67,7 +67,7 @@ def _a_deleted_conversation(
 
 def _offer(client: HttpTestClient, session_id: str) -> dict[str, object]:
     response = client.post(
-        f"/api/offer?session={session_id}&persona=alder",
+        f"/api/offer?session={session_id}&persona=nico",
         json={"sdp": "offer-sdp", "type": "offer"},
     )
     assert response.status_code == 200
@@ -135,7 +135,7 @@ def test_a_deleted_conversation_is_not_materialized_again(
     session_id = _a_deleted_conversation(client, store)
 
     with pytest.raises(memory_store.SessionDeletedError):
-        store.ensure_session(session_id, persona="alder")
+        store.ensure_session(session_id, persona="nico")
 
     assert not store.has_session(session_id)
 

@@ -283,6 +283,7 @@ function isIdentityFreeTypedRow(row) {
 
 function replaceAuthoritativeTranscript(sessionId, rows, generation, persona, intakes, watermark = 0) {
   const sameSession = sessionId === openSessionId;
+  const place = sameSession ? readingPlace() : null;
   const unacknowledgedEchoes = sameSession
     ? [...chat.querySelectorAll(".msg[data-awaiting-echo], .msg[data-echo-timed-out]")]
     : [];
@@ -356,7 +357,7 @@ function replaceAuthoritativeTranscript(sessionId, rows, generation, persona, in
   ensureUnsentAudioTurnDraftBubbles();
   ensureAudioTurnAdmissionNotice();
   reconcileDurableVoiceIntakeHistory(intakes);
-  scrollTranscriptToLatest();
+  returnToReadingPlace(place);
 }
 
 async function transcriptForOffer(answer) {

@@ -17,6 +17,12 @@ from therapy.dialogue.persona import DEFAULT_PERSONA, persona_for
 from therapy.speech.tts import VOICE_BY_LANGUAGE, voice_for
 
 
+@pytest.mark.parametrize("legacy_id", ["alder", "rowan"])
+def test_retired_persona_ids_resolve_to_nico(legacy_id: str) -> None:
+    persona = persona_for(legacy_id)
+    assert (persona.id, persona.name) == ("nico", "Nico")
+
+
 def test_each_persona_owns_a_voice_in_every_language() -> None:
     """Two personas do not share a voice, and the default keeps the shipped one.
 
@@ -25,10 +31,10 @@ def test_each_persona_owns_a_voice_in_every_language() -> None:
     decorative — it is the reason a second persona cannot reuse the first's.
     """
     luna = persona_for("luna")
-    alder = persona_for("alder")
+    nico = persona_for("nico")
 
     for language in VOICE_BY_LANGUAGE:
-        assert luna.voices[language] != alder.voices[language], (
+        assert luna.voices[language] != nico.voices[language], (
             f"both personas speak {language} in the same voice"
         )
 
@@ -45,9 +51,9 @@ def test_the_chosen_voice_follows_the_persona() -> None:
     every existing caller still uses.
     """
     for language in VOICE_BY_LANGUAGE:
-        assert voice_for(language, "alder") == persona_for("alder").voices[language]
+        assert voice_for(language, "nico") == persona_for("nico").voices[language]
         assert voice_for(language, "luna") == persona_for("luna").voices[language]
-        assert voice_for(language, "alder") != voice_for(language, "luna"), (
+        assert voice_for(language, "nico") != voice_for(language, "luna"), (
             f"{language} sounds the same for both personas"
         )
 
@@ -66,13 +72,13 @@ def test_an_operator_override_outranks_the_persona(
     """
     monkeypatch.setenv("THERAPY_VOICE_EN", "af_bella")
 
-    assert voice_for("en", "alder") == "af_bella"
+    assert voice_for("en", "nico") == "af_bella"
     assert voice_for("en", "luna") == "af_bella"
 
 
-@pytest.mark.parametrize("persona_id", ["alder", "rowan", " ALDER "])
+@pytest.mark.parametrize("persona_id", ["nico", " NICO ", "alder", "rowan", " ALDER "])
 def test_persona_lookup_resolves_current_and_legacy_ids(persona_id: str) -> None:
-    assert persona_for(persona_id).id == "alder"
+    assert persona_for(persona_id).id == "nico"
 
 
 @pytest.mark.parametrize("persona_id", [None, "", "unknown"])

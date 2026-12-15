@@ -180,22 +180,21 @@ def test_avatar_picker_swaps_and_persists_selected_skin(
     expect(sheet).to_be_visible()
     expect(sheet.locator(".opt.persona")).to_have_count(2)
 
-    sheet.locator('.opt.persona[data-id="alder"]').click()
+    sheet.locator('.opt.persona[data-id="nico"]').click()
     page.wait_for_function(
         """() => {
             const img = document.getElementById('avatar');
-            return (img.currentSrc || img.src).includes('/avatars/alder/');
+            return (img.currentSrc || img.src).includes('/avatars/nico/');
         }""",
         timeout=10_000,
     )
-    assert page.evaluate("() => localStorage.getItem('avatar')") == "alder"
+    assert page.evaluate("() => localStorage.getItem('avatar')") == "nico"
 
-    page.evaluate("() => localStorage.setItem('avatar', 'rowan')")
     page.reload()
     page.wait_for_function(
         """() => {
             const img = document.getElementById('avatar');
-            return (img.currentSrc || img.src).includes('/avatars/alder/');
+            return (img.currentSrc || img.src).includes('/avatars/nico/');
         }""",
         timeout=10_000,
     )

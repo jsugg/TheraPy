@@ -351,6 +351,17 @@ class PushLedger:
         #: The wire id of each repeat that landed nothing, by the landing covering it.
         self._covered_by: OrderedDict[str, str] = OrderedDict()
 
+    @property
+    def pending_count(self) -> int:
+        """Count active push timers, in-flight sends, and non-quiet departure slots."""
+        records = sum(
+            1
+            for record in self._records.values()
+            if record.awaited or record.send_ack is not None
+        )
+        slots = sum(1 for state in self._slots.values() if not state.quiet)
+        return records + slots
+
     # What a conversation reports (`LandingSink`).
 
     def landed(self, landing: Landing) -> None:

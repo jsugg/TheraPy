@@ -7179,6 +7179,7 @@ def test_shipped_graph_tombstones_block_writes_until_original_key_returns(
 
     for _ in range(2):
         _reset_app_singletons()
+        server_app._recover_voice_intakes()  # pyright: ignore[reportPrivateUsage]
         with closing(TestClient(server_app.app)) as raw:
             http = cast(HttpTestClient, raw)
             graph = http.get("/api/graph")

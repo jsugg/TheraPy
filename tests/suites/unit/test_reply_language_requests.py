@@ -76,7 +76,7 @@ def test_each_text_request_carries_only_its_selected_reply_language(
         before = [dict(message) for message in history]
         reply = asyncio.run(responder.respond(
             text, cast(TurnContext, {"note": memory}), history=history,
-            language=language, persona="alder",
+            language=language, persona="nico",
         ))
         assert reply == "Reply."
         request = requests[-1]
@@ -94,7 +94,7 @@ def test_each_text_request_carries_only_its_selected_reply_language(
         )
         for other in {"es", "en", "pt"} - {language}:
             assert reply_language_reminder(other) not in system
-        assert "Alder" in system
+        assert "Nico" in system
         assert memory in system
         assert messages == [*before, {"role": "user", "content": text}]
         assert history == before

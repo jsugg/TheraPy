@@ -30,13 +30,16 @@ import logging
 import math
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Final, cast
+from typing import TYPE_CHECKING, Final, cast
+
+if TYPE_CHECKING:
+    from therapy.server.supervision import ResidencySnapshot
 
 from therapy.inference.protocol import MAX_HEADER_BYTES, Frame
 from therapy.memory.finalizer import FINALIZE_FAILED
@@ -312,6 +315,8 @@ class WorkerDispatcher:
         member_release_claims: MemberReleaseClaims | None = None,
         member_owes_work: MemberOwesWork | None = None,
         member_finalizer: MemberFinalizer | None = None,
+        standby: bool = False,
+        on_foreground_change: Callable[[bool], None] | None = None,
     ) -> None:
         """`attach_within_s` bounds R24's retries; past the pool's supervisor if None.
         `sweep_every_s` is the recovery sweep's cadence; `SWEEP_EVERY_S` if None, and
@@ -345,7 +350,12 @@ class WorkerDispatcher:
             else arbitration,
             workers=self,
             clock=clock,
+            on_foreground_change=on_foreground_change,
         )
+        self._standby = standby
+        self._external_resident_sessions: frozenset[tuple[str, str]] = frozenset()
+        self._register_route_sync: Callable[[ResidencySnapshot], Awaitable[bool]] | None = None
+        self._on_residency_change: Callable[[ResidencySnapshot], None] | None = None
         self._recoveries = SessionRecoveries(
             release_claims=release_claims,
             owes_work=owes_work,
@@ -478,13 +488,127 @@ class WorkerDispatcher:
     def _start_the_sweeps(self) -> None:
         """Main's own reads of the store start with its first worker, on its loop:
         owed work (C3 R2 follow-through) and published answers (C3 R4 §1)."""
+        if self._standby:
+            return
         self.start_recovery_sweep()
         if self._publications is not None:
             self._publications.start()
 
     def start_recovery_sweep(self) -> None:
         """Reconcile durable work even before the first worker can take an assignment."""
+        if self._standby:
+            return
         self._sweep.start()
+
+    def activate_supervision(
+        self,
+        *,
+        leases: LeaseClock | None = None,
+        external_sessions: frozenset[tuple[str, str]] = frozenset(),
+        page_high_water: Mapping[tuple[str, str], int] | None = None,
+        publication_cursor: tuple[str, int] | None = None,
+    ) -> None:
+        """Transition from read-only standby into active sweep/dispatch ownership."""
+        if leases is not None:
+            self._leases = leases
+        if page_high_water:
+            self._state.seed_page_high_water(dict(page_high_water))
+        if publication_cursor is not None and self._publications is not None:
+            self._publications.set_cursor(publication_cursor)
+        self.set_external_resident_sessions(external_sessions)
+        self._standby = False
+        self._sweep.resume()
+        if self._publications is not None:
+            self._publications.resume()
+
+    def pause_sweeps(self) -> None:
+        """Pause background sweeps during drain preparation without closing slots."""
+        self._sweep.pause()
+        if self._publications is not None:
+            self._publications.pause()
+
+    def resume_sweeps(self) -> None:
+        """Resume background sweeps on rollback (`RESUME_ACTIVE`)."""
+        self._standby = False
+        self._sweep.resume()
+        if self._publications is not None:
+            self._publications.resume()
+
+    def set_leases(self, leases: LeaseClock) -> None:
+        """Install a fresh main `LeaseClock` epoch (e.g., on `RESUME_ACTIVE`)."""
+        self._leases = leases
+
+    def set_external_resident_sessions(
+        self, sessions: frozenset[tuple[str, str]]
+    ) -> None:
+        """Update the live set of `(account_id, session_id)` owned by a draining boot."""
+        self._external_resident_sessions = sessions
+        if self._publications is not None:
+            self._publications.set_defer_predicate(
+                None
+                if not sessions
+                else lambda pub: (DEFAULT_ACCOUNT_ID, pub.session_id)
+                in self._external_resident_sessions
+            )
+
+    def set_route_register_sync(
+        self, callback: Callable[[ResidencySnapshot], Awaitable[bool]] | None
+    ) -> None:
+        """Register synchronous T2 route publication callback before SDP answers."""
+        self._register_route_sync = callback
+
+    def set_on_residency_change(
+        self, callback: Callable[[ResidencySnapshot], None] | None
+    ) -> None:
+        self._on_residency_change = callback
+
+    def export_page_high_water(self) -> dict[tuple[str, str], int]:
+        return self._state.page_high_water()
+
+    def seed_page_high_water(self, marks: Mapping[tuple[str, str], int]) -> None:
+        self._state.seed_page_high_water(dict(marks))
+
+    def publication_cursor(self) -> tuple[str, int] | None:
+        return None if self._publications is None else self._publications.cursor
+
+    def residency_snapshot(
+        self,
+        *,
+        extra_turns: frozenset[tuple[str, str, str]] = frozenset(),
+    ) -> ResidencySnapshot:
+        """Build an authoritative snapshot of live peers, pages, sessions, and debt."""
+        from therapy.server.supervision import ResidencySnapshot as _ResidencySnapshot
+
+        accounts, peers, pages, sessions = self._state.residency_parts()
+        rec_sessions = self._recoveries.pending_sessions
+        close_sessions = self._closings.pending_sessions
+        all_sessions = sessions | rec_sessions | close_sessions | frozenset(
+            (acc, sid) for acc, sid, _ in extra_turns
+        )
+        all_accounts = accounts | frozenset(acc for acc, _ in all_sessions)
+        return _ResidencySnapshot(
+            accounts=all_accounts,
+            peers=peers,
+            pages=pages,
+            sessions=all_sessions,
+            turns=extra_turns,
+            page_high_water=self._state.page_high_water(),
+        )
+
+    def strictly_idle_workers(self) -> tuple[int, ...]:
+        """Warm worker indices holding zero peers, attempts, departures, or jobs."""
+        return self._state.strictly_idle_workers()
+
+    def quiescence_counts(self) -> dict[str, int]:
+        """Exact dispatcher-side quiescence counters for drain exit."""
+        accounts, peers, _, _ = self._state.residency_parts()
+        del accounts
+        return {
+            "active_peers": len(peers) + len(self._offers),
+            "pending_recoveries": self._recoveries.pending_count,
+            "pending_closings": self._closings.pending_count,
+            "pending_pushes": self._ledger.pending_count,
+        }
 
     def _to_attach(self, index: WorkerIndex, incarnation: Incarnation) -> bool:
         """Still the incarnation to attach: alive, not replaced, and main still open."""
@@ -686,6 +810,12 @@ class WorkerDispatcher:
             raise VoiceUnavailable("No worker answered the offer in time") from None
         finally:
             self._offers.pop(reserved.slot, None)
+        if self._register_route_sync is not None:
+            registered = await self._register_route_sync(self.residency_snapshot())
+            if not registered:
+                self._perform(self._state.cancel_attempt(reserved.slot))
+                self._publish()
+                raise VoiceWarming("Route registration temporarily unavailable")
         return _answer_from(frame)
 
     def _refuse_offer(self, slot: SlotId, failure: Exception) -> None:
@@ -1004,6 +1134,8 @@ class WorkerDispatcher:
         # and a session it stopped holding gets the closing it was owed (R26).
         self._arbiter.slots_lost(lambda slot: self._state.slot(slot) is not None)
         self._closings.serve_owed()
+        if self._on_residency_change is not None:
+            self._on_residency_change(self.residency_snapshot())
 
     # ArbitrationWorkers: what main's arbiter asks of this.
 
@@ -2195,6 +2327,8 @@ class WorkerDispatcher:
     def _swept(self, session: SessionId, work: RecoveryPlacement | None) -> None:
         """Place discoverable work; only a fenced phase may bypass an incumbent."""
         account = AccountId(DEFAULT_ACCOUNT_ID)
+        if (str(account), str(session)) in self._external_resident_sessions:
+            return
         if any(
             slot.state in _ATTEMPTS
             for slot in self._state.session_slots(account, session)

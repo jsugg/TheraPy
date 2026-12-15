@@ -11,17 +11,20 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from typing import cast
 
 import httpx
 
 from therapy.extensions import (
     InferencePurpose,
     LLMRoute,
+    LLMUsageReport,
     ProviderQuotaOrAuthError,
 )
 from therapy.inference_routing import (
     default_credential_ref,
     origin,
+    report_llm_usage,
     report_provider_status,
     require_credential,
     require_route_current,
@@ -141,6 +144,64 @@ def denial_from_response(response: httpx.Response) -> ProviderQuotaOrAuthError |
     return None
 
 
+def _json_fields(value: object) -> dict[str, object]:
+    return cast(dict[str, object], value) if isinstance(value, dict) else {}
+
+
+def _token_count(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _completion_provider(url: httpx.URL, *, ollama: bool) -> str:
+    if ollama:
+        return "ollama"
+    if url.path.rstrip("/").endswith("/v1/messages"):
+        return "anthropic"
+    host = url.host.rstrip(".")
+    if host == "openrouter.ai" or host.endswith(".openrouter.ai"):
+        return "openrouter"
+    return "ollama" if url.port == 11434 else "openai_compatible"
+
+
+def _completion_usage(
+    response: httpx.Response,
+    endpoint: str,
+    payload: dict[str, object],
+    *,
+    route: LLMRoute | None,
+    scope: RequestScope | None,
+    ref: str | None,
+    ollama_compat: bool,
+) -> LLMUsageReport | None:
+    body = _json_fields(response.json())
+    usage = _json_fields(body.get("usage"))
+    native_ollama = "prompt_eval_count" in body or "eval_count" in body
+    if not usage and not native_ollama:
+        return None
+    prompt_details = _json_fields(usage.get("prompt_tokens_details"))
+    input_tokens = usage.get("input_tokens", usage.get("prompt_tokens", body.get("prompt_eval_count")))
+    output_tokens = usage.get("output_tokens", usage.get("completion_tokens", body.get("eval_count")))
+    cost = usage.get("cost")
+    model = route.model if route else payload.get("model")
+    return LLMUsageReport(
+        account_id=scope.account_id if scope else "default",
+        purpose=scope.purpose if scope else "background",
+        provider=route.provider if route else _completion_provider(
+            httpx.URL(endpoint), ollama=ollama_compat or native_ollama,
+        ),
+        model=model if isinstance(model, str) else "",
+        credential_ref=ref,
+        route_id=route.route_id if route else "",
+        input_tokens=_token_count(input_tokens),
+        output_tokens=_token_count(output_tokens),
+        cache_creation_tokens=_token_count(usage.get("cache_creation_input_tokens")),
+        cache_read_tokens=_token_count(usage.get("cache_read_input_tokens", prompt_details.get("cached_tokens"))),
+        reported_cost_usd=(
+            float(cost) if isinstance(cost, int | float) and not isinstance(cost, bool) and math.isfinite(cost) else None
+        ),
+    )
+
+
 async def post_completion(
     endpoint: str,
     payload: dict[str, object],
@@ -172,6 +233,14 @@ async def post_completion(
             denial = denial_from_response(response)
             if denial is None:
                 response.raise_for_status()
+                try:
+                    report = _completion_usage(
+                        response, endpoint, payload, route=route, scope=scope, ref=ref, ollama_compat=ollama_compat,
+                    )
+                    if report is not None:
+                        await asyncio.to_thread(report_llm_usage, report)
+                except Exception:
+                    pass
                 return response
             delay = denial.retry_after_s
             remaining = scope.deadline - asyncio.get_running_loop().time() if scope and scope.deadline else 0.0

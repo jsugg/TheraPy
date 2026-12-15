@@ -173,7 +173,7 @@ def test_a_hold_that_was_never_released_is_not_sent(app: AppHarness) -> None:
     _no_card(app, "after an unreleased hold")
 
 
-def test_a_kept_alder_message_returns_only_to_the_account_that_recorded_it(
+def test_a_kept_nico_message_returns_only_to_the_account_that_recorded_it(
     app: AppHarness, repo_root: Path,
 ) -> None:
     shell = (repo_root / "src/therapy/server/static/index.html").read_text()
@@ -200,7 +200,7 @@ def test_a_kept_alder_message_returns_only_to_the_account_that_recorded_it(
     with app.page.expect_response(lambda response: "/voice-turns/" in response.url) as retry:
         app.page.evaluate("""async ({id, session}) => {
           await captureRecoveryStore.ready;
-          await Companion.selectAvatar('alder', {persist: true});
+          await Companion.selectAvatar('nico', {persist: true});
           captureRecoveryStore.retain({...captureRoute(), id, session, type: 'draft',
             disposition: 'unsent-complete', rate: 16000, pcm: new Int16Array([200, 0, -200])});
           await captureRecoveryStore.flush();
@@ -220,7 +220,7 @@ def test_a_kept_alder_message_returns_only_to_the_account_that_recorded_it(
     account = "acct_a"
     deliveries = _Deliveries(app, [202])
     app.reopen()
-    assert app.page.evaluate("() => Companion.pickedPersona()") == "alder"
+    assert app.page.evaluate("() => Companion.pickedPersona()") == "nico"
     app.page.wait_for_function("() => captureRecoveryStore.items().length === 0")
-    assert deliveries.bodies == [(f"{ORIGIN}api/sessions/{SESSION}/voice-turns/{TURN}?persona=alder",
+    assert deliveries.bodies == [(f"{ORIGIN}api/sessions/{SESSION}/voice-turns/{TURN}?persona=nico",
                                   b"\xc8\x00\x00\x00\x38\xff")]

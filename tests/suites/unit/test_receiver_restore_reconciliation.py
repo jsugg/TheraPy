@@ -77,6 +77,7 @@ function client(opened, initial) {
     setOpenSession: id => { env.openSessionId = id; },
     addMessage: (_role, text) => visible.push(text),
     clearTranscriptSkeleton: () => {}, scrollTranscriptToLatest: () => {},
+    readingPlace: () => null, returnToReadingPlace: () => {},
     drawQueuedMessagesForOpenSession: () => {},
     reconcileDurableVoiceIntakeHistory: () => {}, ensureUnsentAudioTurnDraftBubbles: () => {},
     ensureAudioTurnAdmissionNotice: () => {}, audioTurnOutbox: new Map(),

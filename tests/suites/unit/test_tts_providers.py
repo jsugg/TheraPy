@@ -43,15 +43,18 @@ from therapy.speech.tts import voice_for
 
 _KEY = "sk-test-secret-0123456789"
 _LUNA = "EXAVITQu4vr4xnSDxMaL"
-_ALDER = "pNInz6obpgDQGcFmaJgB"
+_NICO = "pNInz6obpgDQGcFmaJgB"
 
 _ENVIRONMENT = (
     "THERAPY_TTS",
     "THERAPY_ELEVENLABS_API_KEY_FILE",
     "ELEVENLABS_API_KEY",
     "THERAPY_ELEVENLABS_MODEL",
-    "THERAPY_ELEVENLABS_VOICE_LUNA",
-    "THERAPY_ELEVENLABS_VOICE_ALDER",
+    *(
+        f"THERAPY_ELEVENLABS_VOICE_{persona}{suffix}"
+        for persona in ("LUNA", "NICO", "ALDER", "ROWAN")
+        for suffix in ("", "_EN", "_ES", "_PT")
+    ),
 )
 
 
@@ -129,11 +132,11 @@ def test_the_default_provider_is_local_kokoro(
     assert provider.name == "kokoro"
     assert provider.sample_rate == 24_000
     assert provider.available
-    for persona in (None, "luna", "alder"):
+    for persona in (None, "luna", "nico"):
         for language in ("en", "es", "pt"):
             assert provider.voice_for(language, persona) == voice_for(language, persona)
     assert provider.voice_for("en-us", None) == "af_heart"
-    assert provider.voice_for("pt-br", "alder") == "pm_alex"
+    assert provider.voice_for("pt-br", "nico") == "pm_alex"
 
 
 def test_an_unknown_provider_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -215,9 +218,39 @@ def test_each_persona_has_its_own_elevenlabs_voice(
     for language in ("en", "es", "pt", "en-us", "pt-br"):
         assert provider.voice_for(language, None) == _LUNA
         assert provider.voice_for(language, "luna") == _LUNA
-        assert provider.voice_for(language, "alder") == _ALDER
-    assert provider.voice_for("en", "rowan") == _ALDER
+        assert provider.voice_for(language, "nico") == _NICO
     assert provider.voice_for("en", "nobody") == _LUNA
+
+
+@pytest.mark.parametrize("persona", ["nico", "alder", "rowan"])
+@pytest.mark.parametrize(
+    ("language", "kokoro_voice"),
+    [("en", "am_michael"), ("es", "em_alex"), ("pt", "pm_alex")],
+)
+def test_current_and_retired_ids_select_nicos_voice(
+    monkeypatch: pytest.MonkeyPatch, persona: str, language: str, kokoro_voice: str
+) -> None:
+    monkeypatch.delenv(f"THERAPY_VOICE_{language.upper()}", raising=False)
+    assert KokoroProvider().voice_for(language, persona) == kokoro_voice
+    assert ElevenLabsProvider(_KEY).voice_for(language, persona) == _NICO
+
+
+@pytest.mark.parametrize("legacy_id", ["alder", "rowan"])
+def test_legacy_elevenlabs_voice_settings_apply_to_nico(legacy_id: str) -> None:
+    prefix = "THERAPY_ELEVENLABS_VOICE_"
+    legacy = legacy_id.upper()
+    environ = {
+        "THERAPY_TTS": "elevenlabs",
+        "ELEVENLABS_API_KEY": _KEY,
+        f"{prefix}{legacy}": "legacy-voice",
+        f"{prefix}{legacy}_ES": "legacy-es",
+        f"{prefix}{legacy}_PT": "legacy-pt",
+        f"{prefix}NICO_PT": "nico-pt",
+    }
+    provider = provider_from_environment(environ)
+    assert provider.voice_for("en", "nico") == "legacy-voice"
+    assert provider.voice_for("es", "nico") == "legacy-es"
+    assert provider.voice_for("pt", legacy_id) == "nico-pt"
 
 
 def test_persona_voices_follow_the_environment(
@@ -225,11 +258,11 @@ def test_persona_voices_follow_the_environment(
 ) -> None:
     _elevenlabs(monkeypatch)
     monkeypatch.setenv("THERAPY_ELEVENLABS_VOICE_LUNA", "luna-voice")
-    monkeypatch.setenv("THERAPY_ELEVENLABS_VOICE_ALDER", "alder-voice")
+    monkeypatch.setenv("THERAPY_ELEVENLABS_VOICE_NICO", "nico-voice")
     provider = provider_from_environment()
 
     assert provider.voice_for("es", "luna") == "luna-voice"
-    assert provider.voice_for("es", "alder") == "alder-voice"
+    assert provider.voice_for("es", "nico") == "nico-voice"
 
 
 def test_a_persona_can_have_its_own_brazilian_portuguese_voice(
@@ -237,14 +270,14 @@ def test_a_persona_can_have_its_own_brazilian_portuguese_voice(
 ) -> None:
     _elevenlabs(monkeypatch)
     monkeypatch.setenv("THERAPY_ELEVENLABS_VOICE_LUNA_PT", "luna-pt-br")
-    monkeypatch.setenv("THERAPY_ELEVENLABS_VOICE_ALDER", "alder-voice")
+    monkeypatch.setenv("THERAPY_ELEVENLABS_VOICE_NICO", "nico-voice")
     provider = provider_from_environment()
 
     assert provider.voice_for("pt-br", "luna") == "luna-pt-br"
     assert provider.voice_for("pt", None) == "luna-pt-br"
     assert provider.voice_for("es", "luna") == _LUNA
     assert provider.voice_for("en-us", "luna") == _LUNA
-    assert provider.voice_for("pt-br", "alder") == "alder-voice"
+    assert provider.voice_for("pt-br", "nico") == "nico-voice"
 
 
 # --- request ---------------------------------------------------------------
@@ -270,7 +303,7 @@ def test_the_stream_request_carries_key_model_and_language(
         _collect(
             provider,
             "Hello there.",
-            voice=provider.voice_for(language, "alder"),
+            voice=provider.voice_for(language, "nico"),
             language=language,
         )
     )
@@ -280,7 +313,7 @@ def test_the_stream_request_carries_key_model_and_language(
     assert request.method == "POST"
     assert request.url.scheme == "https"
     assert request.url.host == "api.elevenlabs.io"
-    assert request.url.path == f"/v1/text-to-speech/{_ALDER}/stream"
+    assert request.url.path == f"/v1/text-to-speech/{_NICO}/stream"
     assert request.url.params["output_format"] == "pcm_24000"
     assert request.headers["xi-api-key"] == _KEY
     body = json.loads(request.content)
@@ -460,14 +493,14 @@ def test_the_live_voice_speaks_through_elevenlabs_in_the_persona_voice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     recorder = _Recorder(_pcm(b"\x10\x00", b"\x20\x00\x30"))
-    voice, synthesis = _live_voice(monkeypatch, recorder, persona="alder")
+    voice, synthesis = _live_voice(monkeypatch, recorder, persona="nico")
 
     [frames] = _speak(voice, "Hello there.")
 
     assert _audio(frames) == [b"resampled:\x10\x00", b"resampled:\x20\x00"]
     assert synthesis.requests == []
     [request] = recorder.requests
-    assert request.url.path == f"/v1/text-to-speech/{_ALDER}/stream"
+    assert request.url.path == f"/v1/text-to-speech/{_NICO}/stream"
     assert json.loads(request.content)["language_code"] == "en"
 
 
@@ -482,7 +515,7 @@ def test_a_failing_provider_falls_back_to_local_kokoro(
     answer: Callable[[httpx.Request], httpx.Response],
 ) -> None:
     recorder = _Recorder(answer)
-    voice, synthesis = _live_voice(monkeypatch, recorder, persona="alder")
+    voice, synthesis = _live_voice(monkeypatch, recorder, persona="nico")
 
     with caplog.at_level(logging.DEBUG):
         first, second = _speak(voice, "Hello there.", "Still here.")

@@ -4031,15 +4031,16 @@ def test_a_recovery_job_answers_its_sessions_accepted_turns_in_order_and_ends_it
     assert claims == [None, None], f"the job left claims behind: {claims}"
 
 
+@pytest.mark.parametrize("persona", ["nico", "alder", "rowan"])
 def test_first_outbox_upload_recovers_as_the_selected_companion(
-    monkeypatch: pytest.MonkeyPatch, data_dir: Path, client: object,
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, client: object, persona: str,
 ) -> None:
     from tests.utils.type_contracts import HttpTestClient
     from therapy.server import app as app_module
 
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(app_module, "_voice_gateway", None)
-    words = "E aí, Alder? Beleza?"
+    words = "E aí, Nico? Beleza?"
     _simulate_stt_on_release(monkeypatch, words)
     peers = _HandOffPeers()
     peers.install(monkeypatch)
@@ -4049,15 +4050,15 @@ def test_first_outbox_upload_recovers_as_the_selected_companion(
     store = MemoryStore(data_dir)
     api = cast(HttpTestClient, client)
     url = f"/api/sessions/{session}/voice-turns"
-    assert api.post(f"{url}/first?persona=alder", content=pcm).status_code == 202
-    assert store.session_persona(session) == "alder"
+    assert api.post(f"{url}/first?persona={persona}", content=pcm).status_code == 202
+    assert store.session_persona(session) == "nico"
     intake = store.voice_intake("first")
     assert intake is not None
     assert intake.pcm == pcm
 
     async def recover() -> None:
         gateway = peers.gateway()
-        job = "recover-outbox-alder"
+        job = "recover-outbox-nico"
         try:
             await gateway.recover(job, session)
             await _until(lambda: _answered(session), "first turn answered", 10.0)
@@ -4070,9 +4071,9 @@ def test_first_outbox_upload_recovers_as_the_selected_companion(
 
     first = next(dispatch for dispatch in dispatched if dispatch.boundary == ("first",))
     assert first.said("user")[-1] == words
-    assert any("You are Alder." in prompt for prompt in first.said("system"))
+    assert any("You are Nico." in prompt for prompt in first.said("system"))
     assert api.post(f"{url}/second?persona=luna", content=pcm).status_code == 202
-    assert store.session_persona(session) == "alder"
+    assert store.session_persona(session) == "nico"
 
 
 def test_a_peer_close_while_a_claimed_recognition_is_read_departs_and_answers_it(
@@ -12367,7 +12368,7 @@ def test_replay_materializes_the_same_live_ephemeral_session(
     session_id = uuid.uuid4().hex
     turn_id = "turn-replayed-after-immediate-flap"
     stale_owner = pipeline.live.claim(
-        session_id, persona="alder", allow_materialization=True
+        session_id, persona="nico", allow_materialization=True
     )
     lease = pipeline.live.snapshot(session_id)
     assert lease is not None
@@ -12389,7 +12390,7 @@ def test_replay_materializes_the_same_live_ephemeral_session(
             resume_session_id=session_id,
             resume_session_resolved=True,
             resume_session_materialization=capability,
-            persona="alder",
+            persona="nico",
             runner=scenario_runner,
         )
 
@@ -12402,7 +12403,7 @@ def test_replay_materializes_the_same_live_ephemeral_session(
     assert user_turns[0]["text"] == "The same conversation survives."
     assert store.client_turn_delivered(turn_id)
     assert _stored_user_turn_count() == 1
-    assert store.session_persona(session_id) == "alder"
+    assert store.session_persona(session_id) == "nico"
 
 
 def test_a_conversation_id_no_process_holds_materializes_as_itself(
@@ -12431,7 +12432,7 @@ def test_a_conversation_id_no_process_holds_materializes_as_itself(
         resume_session_id=session_id,
         resume_session_resolved=True,
         resume_session_materialization=capability,
-        persona="alder",
+        persona="nico",
     )
     asyncio.run(pipeline.drain_session_finalizers(5.0))
 
@@ -12443,7 +12444,7 @@ def test_a_conversation_id_no_process_holds_materializes_as_itself(
         "Kept for a conversation never stored."
     ]
     assert store.client_turn_delivered(turn_id)
-    assert store.session_persona(session_id) == "alder"
+    assert store.session_persona(session_id) == "nico"
 
 
 def test_a_turn_for_a_conversation_deleted_under_its_worker_is_refused_retryable(
@@ -12475,7 +12476,7 @@ def test_a_turn_for_a_conversation_deleted_under_its_worker_is_refused_retryable
         resume_session_id=session_id,
         resume_session_resolved=True,
         resume_session_materialization=capability,
-        persona="alder",
+        persona="nico",
     )
     asyncio.run(pipeline.drain_session_finalizers(5.0))
 
@@ -12520,7 +12521,7 @@ def test_a_replay_already_stored_elsewhere_is_refused_for_a_deleted_conversation
         resume_session_id=session_id,
         resume_session_resolved=True,
         resume_session_materialization=capability,
-        persona="alder",
+        persona="nico",
     )
     asyncio.run(pipeline.drain_session_finalizers(5.0))
 
@@ -12542,7 +12543,7 @@ def test_a_deleted_durable_target_is_not_resurrected_before_pipeline_startup(
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
     store = MemoryStore()
-    session_id = store.create_session(persona="alder")
+    session_id = store.create_session(persona="nico")
     assert store.delete_session(session_id)
 
     async def unexpected_delivery(
@@ -12560,7 +12561,7 @@ def test_a_deleted_durable_target_is_not_resurrected_before_pipeline_startup(
             new_session=False,
             resume_session_id=session_id,
             resume_session_resolved=True,
-            persona="alder",
+            persona="nico",
         )
 
     assert not store.has_session(session_id)

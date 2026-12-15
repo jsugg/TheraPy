@@ -301,7 +301,7 @@ def test_a_persona_picked_in_another_tab_mid_conversation_does_not_repaint_it(
     _history(backend)
     open_conversation(app, backend)
     persona = backend.client.get(f"/api/sessions/{SESSION}").json()["session"]["persona"]
-    other = "alder" if persona == "luna" else "luna"
+    other = "nico" if persona == "luna" else "luna"
     assert app.page.evaluate(
         "() => document.documentElement.classList.contains('conversation-settled')"
     ), "the picker is still offered in a conversation that holds turns"

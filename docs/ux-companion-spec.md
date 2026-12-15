@@ -22,8 +22,8 @@ untouched by this spec.
 - An avatar is a static asset pack under `server/static/avatars/<id>/`:
 
   ```
-  avatars/rowan/
-  ├── manifest.json    # {"id": "rowan", "name": "Rowan", "palette": {...}}
+  avatars/nico/
+  ├── manifest.json    # {"id": "nico", "name": "Nico", "palette": {...}}
   ├── portrait.webp    # 512×512, the concept art
   └── portrait-sm.webp # 96×96 header chip / message avatar
   ```

@@ -26,7 +26,7 @@ import sqlite3
 import stat
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import wraps
@@ -154,7 +154,8 @@ CREATE TABLE IF NOT EXISTS interactions(
   next_sequence INTEGER NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  incarnation TEXT NULL
+  incarnation TEXT NULL,
+  writer_boot_id TEXT NULL
 );
 
 CREATE TABLE IF NOT EXISTS interaction_events(
@@ -244,6 +245,8 @@ class JournalStore:
         *,
         busy_timeout_ms: int = 5000,
         incarnation: str | None = None,
+        writer_boot_id: str | None = None,
+        read_only: bool = False,
     ) -> None:
         path = confined_sqlite_path(path)
         check_compatibility()
@@ -252,12 +255,30 @@ class JournalStore:
         self._busy_timeout_ms = busy_timeout_ms
         #: The worker these attempts are a process's, for main to close at T14.
         self._incarnation = incarnation
+        self._writer_boot_id = writer_boot_id
+        self._read_only = read_only
         self._last_checkpoint_at: str | None = None
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self._restrict_permissions(path.parent, directory=True)
         # The writer, the maintenance loop and the exporter each reach this one
         # connection from their own worker threads; every method holds the lock.
         self._lock = threading.RLock()
+        if read_only:
+            self._conn = sqlite3.connect(
+                f"file:{path}?mode=ro",
+                uri=True,
+                isolation_level=None,
+                timeout=busy_timeout_ms / 1000,
+                check_same_thread=False,
+            )
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms}")
+            cols = {
+                r[1]
+                for r in self._conn.execute("PRAGMA table_info(interactions)").fetchall()
+            }
+            self._has_account_column = "account_id" in cols
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._restrict_permissions(path.parent, directory=True)
         self._conn = sqlite3.connect(
             path,
             isolation_level=None,
@@ -300,6 +321,10 @@ class JournalStore:
             if "incarnation" not in columns:
                 self._conn.execute(
                     "ALTER TABLE interactions ADD COLUMN incarnation TEXT NULL"
+                )
+            if "writer_boot_id" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE interactions ADD COLUMN writer_boot_id TEXT NULL"
                 )
             # The invited account whose words a row holds; NULL is the owner's.
             # Added only with accounts on: off, the journal stays as it was.
@@ -374,8 +399,8 @@ class JournalStore:
                       canonical_request_json, canonical_record_json,
                       provider_request_json,
                       terminal_json, checksum, next_sequence,
-                      created_at, updated_at, incarnation
-                    ) VALUES (?,?,?,NULL,NULL,?,?,?,?,?,?,NULL,?,?,?,NULL,?,0,?,?,?)
+                      created_at, updated_at, incarnation, writer_boot_id
+                    ) VALUES (?,?,?,NULL,NULL,?,?,?,?,?,?,NULL,?,?,?,NULL,?,0,?,?,?,?)
                     """,
                     (
                         record.interaction_id,
@@ -394,6 +419,7 @@ class JournalStore:
                         now,
                         now,
                         self._incarnation,
+                        self._writer_boot_id,
                     ),
                 )
                 if account_id is not None:
@@ -590,17 +616,61 @@ class JournalStore:
     # -- recovery / maintenance --------------------------------------------
 
     @_serialized
-    def recover(self) -> int:
-        """Mark nonterminal rows from a previous process `incomplete`.
+    def recover(
+        self,
+        *,
+        live_boot_ids: Collection[str] | None = None,
+        include_legacy_null: bool = True,
+    ) -> int:
+        """Mark nonterminal rows from dead processes `incomplete`.
 
         Checks persisted events first so the terminal record reflects how
-        far the stream truly got; never invents success.
+        far the stream truly got; never invents success. When `live_boot_ids`
+        is given, rows authored by any live boot are left untouched.
         """
-        rows = self._conn.execute(
-            "SELECT interaction_id FROM interactions WHERE status IN (?, ?)",
-            (InteractionStatus.STARTED.value, InteractionStatus.STREAMING.value),
-        ).fetchall()
+        open_statuses = (InteractionStatus.STARTED.value, InteractionStatus.STREAMING.value)
+        if live_boot_ids is None:
+            rows = self._conn.execute(
+                "SELECT interaction_id FROM interactions WHERE status IN (?, ?)",
+                open_statuses,
+            ).fetchall()
+        else:
+            live = tuple(dict.fromkeys(live_boot_ids))
+            if live:
+                placeholders = ", ".join("?" for _ in live)
+                null_clause = "writer_boot_id IS NULL OR " if include_legacy_null else ""
+                rows = self._conn.execute(
+                    f"SELECT interaction_id FROM interactions "
+                    f"WHERE status IN (?, ?) "
+                    f"AND ({null_clause}(writer_boot_id IS NOT NULL AND writer_boot_id NOT IN ({placeholders})))",
+                    (*open_statuses, *live),
+                ).fetchall()
+            elif include_legacy_null:
+                rows = self._conn.execute(
+                    "SELECT interaction_id FROM interactions WHERE status IN (?, ?)",
+                    open_statuses,
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT interaction_id FROM interactions "
+                    "WHERE status IN (?, ?) AND writer_boot_id IS NOT NULL",
+                    open_statuses,
+                ).fetchall()
         return self._mark_open_incomplete(rows, "recovered_after_restart")
+
+    @_serialized
+    def close_attempts_of_boot(self, boot_id: str) -> int:
+        """Recover every open row authored by one verified-dead boot."""
+        rows = self._conn.execute(
+            "SELECT interaction_id FROM interactions "
+            "WHERE status IN (?, ?) AND writer_boot_id=?",
+            (
+                InteractionStatus.STARTED.value,
+                InteractionStatus.STREAMING.value,
+                boot_id,
+            ),
+        ).fetchall()
+        return self._mark_open_incomplete(rows, "boot_died")
 
     @_serialized
     def close_attempts_of(self, incarnation: str) -> int:

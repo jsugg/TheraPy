@@ -214,6 +214,21 @@ class SessionRecoveries:
         """The session's accepted work may be owed a claimer: its closing waits (LD20)."""
         return (account, session) in self._recoveries
 
+    @property
+    def pending_count(self) -> int:
+        """Active recoveries, claim releases, running jobs, and store reads."""
+        return (
+            len(self._recoveries)
+            + len(self._releases)
+            + len(self._jobs)
+            + len(self._tasks)
+        )
+
+    @property
+    def pending_sessions(self) -> frozenset[tuple[str, str]]:
+        """`(account_id, session_id)` for every active or queued recovery."""
+        return frozenset((str(acc), str(sid)) for acc, sid in self._recoveries)
+
     def is_job(self, slot: SlotId) -> bool:
         return slot in self._jobs
 
@@ -615,6 +630,16 @@ class OwedWorkSweep:
         if self._task is None and not self._closed:
             self._task = asyncio.create_task(self._sweep(), name="voice-recovery-sweep")
 
+    def pause(self) -> None:
+        """Stop polling without closing permanently so `resume()` can restart."""
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+
+    def resume(self) -> None:
+        if not self._closed and self._task is None:
+            self.start()
+
     def close(self) -> None:
         self._closed = True
         if self._task is not None:
@@ -683,10 +708,25 @@ class PublicationSweep:
         self._page_size = page_size
         self._after = after
         self._retries: dict[tuple[str, int], _PublicationRetry] = {}
+        self._deferred: dict[tuple[str, int], PushEligibleReply] = {}
+        self._defer_predicate: Callable[[PushEligibleReply], bool] | None = None
         self._retry_cap_report_at = 0.0
         self._retry_cap_pause_s = _RETRY_FIRST_S
         self._task: asyncio.Task[None] | None = None
         self._closed = False
+
+    @property
+    def cursor(self) -> tuple[str, int] | None:
+        return self._after
+
+    def set_cursor(self, after: tuple[str, int] | None) -> None:
+        self._after = after
+
+    def set_defer_predicate(
+        self, predicate: Callable[[PushEligibleReply], bool] | None
+    ) -> None:
+        """Park matching publications in `_deferred` instead of dropping them."""
+        self._defer_predicate = predicate
 
     def start(self) -> None:
         """Start on main's loop once; repeats are harmless."""
@@ -694,6 +734,16 @@ class PublicationSweep:
             self._task = asyncio.create_task(
                 self._sweep(), name="voice-publication-sweep"
             )
+
+    def pause(self) -> None:
+        """Pause discovery without closing permanently so `resume()` can restart."""
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+
+    def resume(self) -> None:
+        if not self._closed and self._task is None:
+            self.start()
 
     def close(self) -> None:
         """Stop discovery; what the ledger holds already is the ledger's."""
@@ -708,10 +758,29 @@ class PublicationSweep:
                 await asyncio.sleep(self._every_s)
             full = False
             now = asyncio.get_running_loop().time()
+            defer = self._defer_predicate
+            for cursor, pending in tuple(self._deferred.items()):
+                if defer is not None and defer(pending):
+                    continue
+                del self._deferred[cursor]
+                try:
+                    self._found(pending)
+                except Exception as exc:
+                    self._report("found", exc)
+                    self._retries.setdefault(
+                        cursor,
+                        _PublicationRetry(
+                            publication=pending,
+                            due_at=now + _RETRY_FIRST_S,
+                            pause_s=_RETRY_FIRST_S,
+                        ),
+                    )
             for cursor, retry in tuple(
                 islice(self._retries.items(), _PUBLICATION_RETRY_CAP)
             ):
                 if retry.due_at > now:
+                    continue
+                if defer is not None and defer(retry.publication):
                     continue
                 try:
                     self._found(retry.publication)
@@ -737,6 +806,13 @@ class PublicationSweep:
             if page:
                 full = len(page) >= self._page_size
             for publication in page:
+                if defer is not None and defer(publication):
+                    if len(self._deferred) < _PUBLICATION_RETRY_CAP:
+                        self._deferred[publication.cursor] = publication
+                        self._after = publication.cursor
+                        continue
+                    full = False
+                    break
                 try:
                     self._found(publication)
                 except Exception as exc:

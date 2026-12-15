@@ -323,14 +323,14 @@ def test_offer_carries_the_chosen_persona_into_a_new_conversation(
     client, gateway = gateway_client
 
     response = client.post(
-        "/api/offer?new_session=1&persona=alder",
+        "/api/offer?new_session=1&persona=nico",
         json={"sdp": "offer-sdp", "type": "offer"},
     )
 
     assert response.status_code == 200
-    assert response.json()["persona"] == "alder"
+    assert response.json()["persona"] == "nico"
     assert gateway.calls[0][1] == SessionTarget(
-        session_id=None, new_session=True, persona="alder"
+        session_id=None, new_session=True, persona="nico"
     )
 
 
@@ -339,17 +339,17 @@ def test_a_resumed_conversation_keeps_its_original_persona(
 ) -> None:
     """Reopening a conversation answers as the character it began with.
 
-    The picker is a new-conversation choice. A session that opened as Alder is
-    resumed as Alder even if the picker now reads Luna: the stored persona wins
+    The picker is a new-conversation choice. A session that opened as Nico is
+    resumed as Nico even if the picker now reads Luna: the stored persona wins
     over whatever the client sends, because the conversation's identity is fixed
     at its first turn, not renegotiated on reconnect.
     """
     client, gateway = gateway_client
     store = MemoryStore(data_dir)
-    session_id = store.create_session(persona="alder")
+    session_id = store.create_session(persona="nico")
     store.add_turn(session_id, "user", "text", "es", "Primero")
 
-    # The client reopens it with the picker since moved to Luna; stored Alder
+    # The client reopens it with the picker since moved to Luna; stored Nico
     # has to win over the request.
     response = client.post(
         "/api/offer?persona=luna", json={"sdp": "offer-sdp", "type": "offer"}
@@ -359,9 +359,9 @@ def test_a_resumed_conversation_keeps_its_original_persona(
     assert response.json()["session_id"] == session_id
     # The answer carries the stored persona so the client renders the resumed
     # transcript as the character that spoke it, not the picker's current read.
-    assert response.json()["persona"] == "alder"
+    assert response.json()["persona"] == "nico"
     assert gateway.calls[0][1] == SessionTarget(
-        session_id=session_id, new_session=False, persona="alder"
+        session_id=session_id, new_session=False, persona="nico"
     )
 
 
@@ -372,7 +372,7 @@ def test_a_live_ephemeral_session_survives_an_immediate_reconnect(
     client, gateway = gateway_client
     store = MemoryStore(data_dir)
     session_id = uuid.uuid4().hex
-    gateway.ephemeral[session_id] = EphemeralSession(persona="alder")
+    gateway.ephemeral[session_id] = EphemeralSession(persona="nico")
 
     assert not store.has_session(session_id)
     response = client.post(
@@ -385,12 +385,12 @@ def test_a_live_ephemeral_session_survives_an_immediate_reconnect(
     assert payload["session_id"] == session_id
     assert payload["resumed"] is False
     assert payload["turns"] == []
-    assert payload["persona"] == "alder"
+    assert payload["persona"] == "nico"
     assert not store.has_session(session_id)
     target = gateway.calls[0][1]
     assert target.session_id == session_id
     assert target.new_session is False
-    assert target.persona == "alder"
+    assert target.persona == "nico"
     assert target.materialization_capability is not None
 
 
@@ -432,7 +432,7 @@ def test_an_unused_conversation_id_is_opened_as_itself(
     session_id = uuid.uuid4().hex
 
     response = client.post(
-        f"/api/offer?session={session_id}&persona=alder",
+        f"/api/offer?session={session_id}&persona=nico",
         json={"sdp": "offer-sdp", "type": "offer"},
     )
 
@@ -441,12 +441,12 @@ def test_an_unused_conversation_id_is_opened_as_itself(
     assert payload["session_id"] == session_id
     assert payload["resumed"] is False
     assert payload["turns"] == []
-    assert payload["persona"] == "alder"
+    assert payload["persona"] == "nico"
     assert not store.has_session(session_id)
     target = gateway.calls[0][1]
     assert target.session_id == session_id
     assert target.new_session is False
-    assert target.persona == "alder"
+    assert target.persona == "nico"
     assert target.materialization_capability is not None
 
 

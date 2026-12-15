@@ -7,15 +7,15 @@ import {VoiceOutbox} from "../../../src/therapy/server/static/capture-v62/voice-
 
 const pcm = new Int16Array([200, 0, -200]);
 const onset = {client_session_epoch_id: "epoch-a", onset_mono_ms: 125};
-const draft = ({id = "turn-a", accountId = "acct_a", persona = "alder"} = {}) => ({
+const draft = ({id = "turn-a", accountId = "acct_a", persona = "nico"} = {}) => ({
   id, owner: "page-a", session: "conversation-a", accountId, persona, onset,
   type: "draft", disposition: "unsent-complete", rate: 16_000, pcm,
 });
 
-test("a kept Alder recording retries with its original persona and onset after the picker switches to Luna", async () => {
+test("a kept Nico recording retries with its original persona and onset after the picker switches to Luna", async () => {
   const store = new RecoveryStore({open: async () => { throw new Error("offline"); }});
   await store.ready;
-  let picked = "alder";
+  let picked = "nico";
   const uploads = [];
   const first = Promise.withResolvers();
   const second = Promise.withResolvers();
@@ -36,7 +36,7 @@ test("a kept Alder recording retries with its original persona and onset after t
     outbox.retryNow();
     await second.promise;
     await tick();
-    const recorded = {persona: "alder", accountId: "acct_a", onset, samples: [...pcm]};
+    const recorded = {persona: "nico", accountId: "acct_a", onset, samples: [...pcm]};
     assert.deepEqual(uploads, [recorded, recorded]);
   } finally {
     outbox.close();
@@ -84,8 +84,8 @@ test("only the recording's account can deliver a kept recording or publication",
   try {
     await tick();
     assert.deepEqual(uploaded.sort((a, b) => a.id.localeCompare(b.id)), [
-      {id: "published-a", persona: "alder", accountId: "acct_a"},
-      {id: "turn-a", persona: "alder", accountId: "acct_a"},
+      {id: "published-a", persona: "nico", accountId: "acct_a"},
+      {id: "turn-a", persona: "nico", accountId: "acct_a"},
     ]);
     assert.deepEqual(discarded, ["turn-a"]);
   } finally {

@@ -81,11 +81,11 @@ def _personas(rig: Rig) -> dict[str, str | None]:
 
 
 def test_an_id_opened_again_after_its_grace_starts_clean(data_dir: Path) -> None:
-    """X opened as alder ends, its grace runs out, X opens again as luna and ends;
+    """X opened as nico ends, its grace runs out, X opens again as luna and ends;
     the next reconnect inside the grace must find luna."""
 
     async def scenario(rig: Rig, clock: _Clock) -> None:
-        first = await rig.live("first", page="page-first", persona="alder")
+        first = await rig.live("first", page="page-first", persona="nico")
         session_id = first.session_id
         await rig.caught_up()
         await _ended(rig, first.connection.pc_id)
@@ -107,7 +107,7 @@ def test_an_id_opened_again_after_its_grace_starts_clean(data_dir: Path) -> None
 
 def test_an_expired_binding_hands_no_persona_to_the_workers(data_dir: Path) -> None:
     async def scenario(rig: Rig, clock: _Clock) -> None:
-        first = await rig.live("first", page="page-first", persona="alder")
+        first = await rig.live("first", page="page-first", persona="nico")
         session_id = first.session_id
         await rig.caught_up()
         await _ended(rig, first.connection.pc_id)
@@ -146,12 +146,12 @@ def test_a_forgotten_stored_id_is_unstored_when_bound_again(data_dir: Path) -> N
 def test_an_offer_cancelled_before_it_binds_does_not_revive_an_expired_binding(
     data_dir: Path,
 ) -> None:
-    """X opened as alder ends and its grace runs out; an offer naming X as luna is
+    """X opened as nico ends and its grace runs out; an offer naming X as luna is
     cancelled before its worker binds. The reservation carried X, and its end must
-    not re-arm alder's binding."""
+    not re-arm nico's binding."""
 
     async def scenario(rig: Rig, clock: _Clock) -> None:
-        first = await rig.live("first", page="page-first", persona="alder")
+        first = await rig.live("first", page="page-first", persona="nico")
         session_id = first.session_id
         await rig.caught_up()
         await _ended(rig, first.connection.pc_id)
@@ -178,8 +178,8 @@ def test_an_empty_stored_id_discarded_and_bound_again_is_unstored(
 
     async def scenario(rig: Rig, clock: _Clock) -> None:
         del clock
-        session_id = rig.store.create_session(persona="alder")
-        stored = await _bound(rig, "stored", session_id, "alder")
+        session_id = rig.store.create_session(persona="nico")
+        stored = await _bound(rig, "stored", session_id, "nico")
         await _ended(rig, stored)
         assert rig.store.delete_session_if_empty(session_id)
         assert not rig.store.session_deleted(session_id)

@@ -74,10 +74,10 @@ def test_first_upload_stores_the_selected_persona_once(
     session = uuid4().hex
     pcm = b"\x15\x00\xeb\xff" * 8000
 
-    assert _post(api, session, "first?persona=alder", pcm) == 202
-    assert store.session_persona(session) == "alder"
+    assert _post(api, session, "first?persona=nico", pcm) == 202
+    assert store.session_persona(session) == "nico"
     assert _post(api, session, "second?persona=luna", pcm) == 202
-    assert store.session_persona(session) == "alder"
+    assert store.session_persona(session) == "nico"
     intake = store.voice_intake("first")
     assert intake is not None
     assert intake.pcm == pcm

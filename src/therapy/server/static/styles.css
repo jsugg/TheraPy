@@ -3412,3 +3412,12 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
   line-height: 1.65;
   letter-spacing: 0.02em;
 }
+
+.destructive-error-note {
+  margin: 0.5rem 0 0;
+  color: var(--warn);
+  font-size: var(--t-meta);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}

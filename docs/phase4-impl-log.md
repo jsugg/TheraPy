@@ -179,7 +179,7 @@ pre-migration SQLite backup.
 ## Sole outstanding stopping condition — owner dogfood
 
 Use TheraPy normally for several weeks without acceptance seeds or manual graph
-promotion. The north-star gate passes only when Rowan organically raises a
+promotion. The north-star gate passes only when Nico organically raises a
 text-derived cognitive, routine/energy, or relational insight that is:
 
 1. supported by real evidence across the graduation floor;
