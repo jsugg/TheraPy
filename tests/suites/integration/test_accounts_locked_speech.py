@@ -200,13 +200,17 @@ def _spoken_call(
             runner.run(pipeline.run_bot(cast(SmallWebRTCConnection, _FakeConnection()), new_session=True))
     finally:
         restore()
-    store = pipeline.MemoryStore()
-    with closing(sqlite3.connect(store.db_path)) as connection:
-        persisted = [
-            str(value) for (value,) in connection.execute(
-                "SELECT role || ':' || modality FROM turns"
-            )
-        ]
+    from therapy.database import database_path
+
+    db_path = database_path()
+    persisted: list[str] = []
+    if db_path.exists():
+        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as connection:
+            persisted = [
+                str(value) for (value,) in connection.execute(
+                    "SELECT role || ':' || modality FROM turns"
+                )
+            ]
     shown = [
         cast("Mapping[str, object]", message).get("text")
         for message in messages
