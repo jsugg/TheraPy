@@ -855,6 +855,7 @@ class _JSONLDTerm:
     link: bool
     containers: frozenset[str] = frozenset()
     scope: object = _NO_JSON_LD_CONTEXT
+    index_property: str | None = None
 
 
 def _empty_json_ld_terms() -> dict[str, _JSONLDTerm]:
@@ -910,11 +911,13 @@ def _json_ld_context(active: _JSONLDContext, local: object, *, propagate: bool =
                 container = spec.get("@container")
                 items = cast(list[object], container) if isinstance(container, list) else [container]
                 containers = frozenset(item for item in items if isinstance(item, str))
+                index_spec = spec.get("@index")
                 terms[term] = _JSONLDTerm(
                     iri if isinstance(iri, str) else term,
                     link=spec.get("@type") in ("@id", "@vocab") or "@type" in containers,
                     containers=containers,
                     scope=spec.get("@context", _NO_JSON_LD_CONTEXT),
+                    index_property=index_spec if isinstance(index_spec, str) else None,
                 )
             else:
                 terms.pop(term, None)
@@ -995,9 +998,28 @@ def _json_ld_strings(source: str) -> list[str]:
                         and not term.containers.isdisjoint(_JSON_LD_MAP_CONTAINERS)
                     ):
                         type_map = "@type" in term.containers
+                        index_map = "@index" in term.containers and term.index_property is not None
+                        index_prop_iri = (
+                            _json_ld_expand(context, term.index_property)
+                            if index_map and term.index_property is not None
+                            else None
+                        )
+                        index_prop_term = (
+                            context.terms.get(term.index_property)
+                            if index_map and term.index_property is not None
+                            else None
+                        )
+                        index_prop_key = (
+                            _JSON_LD_PREFIX_RE.sub("", index_prop_iri.casefold())
+                            if index_prop_iri is not None and _JSON_LD_KEYWORD_RE.fullmatch(index_prop_iri) is None
+                            else None
+                        )
+                        index_prop_link = index_prop_term is not None and index_prop_term.link
                         # Resolve type map keys outside the enclosing node's type scopes.
                         map_context = (context.previous or context) if type_map else context
                         for index, entry in cast(dict[str, object], value).items():
+                            if index_prop_key is not None and _json_ld_expand(context, index) != "@none":
+                                children.append(_JSONLDValue(index_prop_key, index_prop_link, context, index))
                             implicit_type = index if type_map and _json_ld_expand(map_context, index) != "@none" else None
                             children.append(_JSONLDValue(
                                 prop, link, map_context, entry, child_scope, from_map=True, implicit_type=implicit_type

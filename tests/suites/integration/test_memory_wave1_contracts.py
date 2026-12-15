@@ -9283,3 +9283,42 @@ def test_r30_v17_cache_is_reextracted_before_erasure(
         assert dict[int, int](conn.execute(
             "SELECT doc_id, extractor_version FROM research_original_text"
         ).fetchall()) == {docs[0]: 18}
+
+
+def test_r30_property_valued_index_map_classifies_keys_by_property(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """W3C JSON-LD 1.1 property-valued `@index` maps turn keys into property values."""
+    context: dict[str, object] = {
+        "@vocab": "https://schema.org/",
+        "unindexed": "@none",
+        "byImage": {
+            "@id": "https://schema.org/hasPart",
+            "@container": "@index",
+            "@index": "image",
+        },
+        "byCaption": {
+            "@id": "https://schema.org/hasPart",
+            "@container": "@index",
+            "@index": "caption",
+        },
+    }
+    pair = (
+        _r29_sheet({
+            "@context": context,
+            "byImage": {
+                "photos/Cobalt.jpg": {"name": "Fern"},
+                "@none": {"name": "Fern"},
+                "unindexed": {"name": "Fern"},
+            },
+        }),
+        _r29_sheet({
+            "@context": context,
+            "byCaption": {
+                "#Cobalt": {"name": "Fern"},
+                "unindexed": {"name": "Fern"},
+            },
+        }),
+    )
+    kb, client = _r26_owner(tmp_path, monkeypatch)
+    _r30_erase_pair(client, kb, _r30_upload_pair(client, pair), pair)
