@@ -6372,13 +6372,18 @@ def _accept_interrupted_text(data: DataSovereignty, sid: str, words: str, client
     ids=["exact", "whitespace", "unrelated"],
 )
 def test_legacy_purge_with_unknown_withdrawal(
-    data_dir: Path, client: object, monkeypatch: pytest.MonkeyPatch, entry: str, preseal: bool,
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch, entry: str, preseal: bool,
     rule: str, words: str, withheld: bool,
 ) -> None:
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
     from tests.utils.type_contracts import HttpTestClient
+    from therapy.server import app as server_app
 
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
-    http = cast(HttpTestClient, client)
     root = data_dir / "legacy"
     data = DataSovereignty(root)
     sid = data.store.create_session()
@@ -6400,29 +6405,34 @@ def test_legacy_purge_with_unknown_withdrawal(
                 connection.execute("ALTER TABLE privacy_purge_events DROP COLUMN withdrawn_at")
 
     body = {"session_id": sid, "text": words, "language": "en", "client_turn_id": "legacy-rule"}
-    with monkeypatch.context() as env:
-        env.setenv("THERAPY_DATA_DIR", str(root))
-        if entry == "http-retry":
-            reply = http.post("/api/turn", json=body)
-            assert reply.status_code == 200, reply.text
-            assert bool(_notes(root, sid)) is not withheld
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(root))
+    _reset_app_singletons()
+    try:
+        with TestClient(server_app.app) as raw:
+            http = cast(HttpTestClient, raw)
+            if entry == "http-retry":
+                reply = http.post("/api/turn", json=body)
+                assert reply.status_code == 200, reply.text
+                assert bool(_notes(root, sid)) is not withheld
 
-        response = http.get("/api/data/export")
-        assert response.status_code == 200, response.text
-        snapshot = cast(dict[str, object], response.json())
-        expected = [] if withheld else [(words, f"http-turn:{sid}:{turn}")]
-        assert _exported_notes(snapshot, sid) == expected
-        assert snapshot.get("unresolved_purge_turn_ids") == ([turn] if withheld else None)
-        if withheld:
-            assert "withdrawal time" in str(snapshot["observation_warning"]).casefold()
-            reply = http.post("/api/turn", json=body)
-            assert reply.status_code == 200, reply.text
-            assert UserModel(root).add_observation(words, session_id=sid, language="en", source_turn_id=turn) is None
-            assert _notes(root, sid) == []
-        visible = http.get(f"/api/sessions/{sid}")
-        assert visible.status_code == 200, visible.text
-        turns = cast(list[dict[str, object]], visible.json()["turns"])
-        assert any(row["id"] == turn and row["text"] == words for row in turns)
+            response = http.get("/api/data/export")
+            assert response.status_code == 200, response.text
+            snapshot = cast(dict[str, object], response.json())
+            expected = [] if withheld else [(words, f"http-turn:{sid}:{turn}")]
+            assert _exported_notes(snapshot, sid) == expected
+            assert snapshot.get("unresolved_purge_turn_ids") == ([turn] if withheld else None)
+            if withheld:
+                assert "withdrawal time" in str(snapshot["observation_warning"]).casefold()
+                reply = http.post("/api/turn", json=body)
+                assert reply.status_code == 200, reply.text
+                assert UserModel(root).add_observation(words, session_id=sid, language="en", source_turn_id=turn) is None
+                assert _notes(root, sid) == []
+            visible = http.get(f"/api/sessions/{sid}")
+            assert visible.status_code == 200, visible.text
+            turns = cast(list[dict[str, object]], visible.json()["turns"])
+            assert any(row["id"] == turn and row["text"] == words for row in turns)
+    finally:
+        _reset_app_singletons()
     expected_states = {turn: "purge_unresolved" if withheld else "recorded"}
     if legacy_turn is not None:
         expected_states[legacy_turn] = "recorded"
