@@ -356,7 +356,7 @@ class TesseractOCR:
 
 # Versions the cached erasure text (`research_original_text`). Raising it re-reads originals
 # for privacy rules and never rebuilds paragraphs.
-ERASURE_TEXT_VERSION = 16
+ERASURE_TEXT_VERSION = 17
 # Versions the generated HTML paragraphs (`research_documents.blocks_extractor_version`).
 HTML_BLOCK_PRODUCER_VERSION = 13
 _NON_HTML_MIN_ORIGINAL_TEXT_VERSION = 5
@@ -846,41 +846,60 @@ def _css_content_strings(css: str) -> list[str]:
     return found
 
 
+_NO_JSON_LD_CONTEXT = object()
+
+
 @dataclass(frozen=True, slots=True)
 class _JSONLDTerm:
     iri: str
     link: bool
     mapped: bool
+    scope: object = _NO_JSON_LD_CONTEXT
 
 
-_JSONLDContext = dict[str, _JSONLDTerm]
+@dataclass(frozen=True, slots=True)
+class _JSONLDContext:
+    terms: dict[str, _JSONLDTerm] = field(default_factory=dict)
+    previous: _JSONLDContext | None = None
 
 
-def _json_ld_context(active: _JSONLDContext, local: object) -> _JSONLDContext:
+def _json_ld_context(active: _JSONLDContext, local: object, *, propagate: bool = True) -> _JSONLDContext:
     """Apply an embedded `@context`. Remote contexts are not fetched; `null` clears the terms."""
-    context: _JSONLDContext = dict(active)
+    if local is not None and not isinstance(local, (dict, list)):
+        return active
+    if isinstance(local, dict):
+        setting = cast(dict[str, object], local).get("@propagate")
+        if isinstance(setting, bool):
+            propagate = setting
+    previous = active.previous
+    if not propagate and previous is None:
+        previous = active
+    terms = dict(active.terms)
     for entry in cast(list[object], local) if isinstance(local, list) else [local]:
         if entry is None:
-            context = {}
+            terms.clear()
+            if propagate:
+                previous = None
         elif isinstance(entry, dict):
             for term, definition in cast(dict[str, object], entry).items():
                 if term.startswith("@"):
                     continue
                 if isinstance(definition, str):
-                    context[term] = _JSONLDTerm(definition, link=False, mapped=False)
+                    terms[term] = _JSONLDTerm(definition, link=False, mapped=False)
                 elif isinstance(definition, dict):
                     spec = cast(dict[str, object], definition)
                     iri = spec.get("@id", spec.get("@reverse", term))
                     container = spec.get("@container")
                     containers = cast(list[object], container) if isinstance(container, list) else [container]
-                    context[term] = _JSONLDTerm(
+                    terms[term] = _JSONLDTerm(
                         iri if isinstance(iri, str) else term,
                         link=spec.get("@type") in ("@id", "@vocab"),
-                        mapped=not _JSON_LD_MAP_CONTAINERS.isdisjoint(containers),
+                        mapped=any(isinstance(entry, str) and entry in _JSON_LD_MAP_CONTAINERS for entry in containers),
+                        scope=spec.get("@context", _NO_JSON_LD_CONTEXT),
                     )
                 else:
-                    context.pop(term, None)
-    return context
+                    terms.pop(term, None)
+    return _JSONLDContext(terms, previous)
 
 
 def _json_ld_expand(context: _JSONLDContext, name: str) -> str:
@@ -890,51 +909,73 @@ def _json_ld_expand(context: _JSONLDContext, name: str) -> str:
     """
     iri = name
     for _ in range(8):
-        term = context.get(iri)
+        term = context.terms.get(iri)
         if term is None or term.iri == iri:
             break
         iri = term.iri
     return iri
 
 
-def _json_ld_strings(source: str) -> list[str]:
-    """Return the string values of a JSON-LD block, leaving out links and JSON-LD keywords.
+def _json_ld_node_context(
+    context: _JSONLDContext, mapping: dict[str, object], scope: object, *, same_node: bool
+) -> _JSONLDContext:
+    if context.previous is not None and not same_node:
+        keys = {_json_ld_expand(context, name) for name in mapping}
+        if "@value" not in keys and not (len(mapping) == 1 and "@id" in keys):
+            context = context.previous
+    if scope is not _NO_JSON_LD_CONTEXT:
+        context = _json_ld_context(context, scope)
+    if "@context" in mapping:
+        context = _json_ld_context(context, mapping["@context"])
 
-    A key is read through the `@context` of its object and every object around it.
-    """
+    before_types = context
+    for name in sorted(name for name in mapping if _json_ld_expand(before_types, name) == "@type"):
+        value = mapping[name]
+        types = cast(list[object], value) if isinstance(value, list) else [value]
+        for type_name in sorted(item for item in types if isinstance(item, str)):
+            term = before_types.terms.get(type_name)
+            if term is not None and term.scope is not _NO_JSON_LD_CONTEXT:
+                context = _json_ld_context(context, term.scope, propagate=False)
+    return context
+
+
+def _json_ld_strings(source: str) -> list[str]:
+    """Return the string values of a JSON-LD block, leaving out links and JSON-LD keywords."""
     try:
         data: object = json.loads(source)
     except (ValueError, RecursionError):
         return []
     found: list[str] = []
-    pending: list[tuple[str, bool, _JSONLDContext, object]] = [("", False, {}, data)]
+    pending: list[tuple[str, bool, _JSONLDContext, object, object]] = [
+        ("", False, _JSONLDContext(), data, _NO_JSON_LD_CONTEXT)
+    ]
     while pending:
-        key, typed, context, item = pending.pop()
+        key, typed, context, item, scope = pending.pop()
         if isinstance(item, str):
             if not _json_ld_link(key, item, typed=typed):
                 found.append(item)
         elif isinstance(item, list):
-            pending.extend((key, typed, context, value) for value in reversed(cast(list[object], item)))
+            pending.extend((key, typed, context, value, scope) for value in reversed(cast(list[object], item)))
         elif isinstance(item, dict):
             mapping = cast(dict[str, object], item)
-            if "@context" in mapping:
-                context = _json_ld_context(context, mapping["@context"])
-            children: list[tuple[str, bool, _JSONLDContext, object]] = []
+            context = _json_ld_node_context(context, mapping, scope, same_node=key == "@nest")
+            children: list[tuple[str, bool, _JSONLDContext, object, object]] = []
             for name, value in mapping.items():
                 iri = _json_ld_expand(context, name)
                 if iri in _JSON_LD_VALUE_KEYS:
-                    children.append((key, typed and iri != "@value", context, value))
+                    children.append((key, typed and iri != "@value", context, value, _NO_JSON_LD_CONTEXT))
                 elif iri in _JSON_LD_NODE_KEYS:
-                    children.append(("", False, context, value))
+                    children.append((iri, False, context, value, _NO_JSON_LD_CONTEXT))
                 elif _JSON_LD_KEYWORD_RE.fullmatch(iri) is None:
-                    term = context.get(name)
+                    term = context.terms.get(name)
                     prop = _JSON_LD_PREFIX_RE.sub("", iri.casefold())
                     link = term is not None and term.link
+                    child_scope = term.scope if term is not None else _NO_JSON_LD_CONTEXT
                     if term is not None and term.mapped and isinstance(value, dict):
                         entries = cast(dict[str, object], value).values()
-                        children.extend((prop, link, context, entry) for entry in entries)
+                        children.extend((prop, link, context, entry, child_scope) for entry in entries)
                     else:
-                        children.append((prop, link, context, value))
+                        children.append((prop, link, context, value, child_scope))
             pending.extend(reversed(children))
     return found
 
@@ -973,14 +1014,29 @@ def _social_meta_link(name: str) -> bool:
 
 def _meta_text(name: str, content: str) -> bool:
     """Whether `<meta>` content is text under this name, by the whole-value rule JSON-LD follows."""
-    social = name.startswith(("og:", "twitter:"))
+    app_link = name.startswith("al:")
+    social = app_link or name.startswith(("og:", "twitter:"))
     if not social and name not in _META_TEXT_NAMES:
         return False
     if any(character.isspace() for character in content):
         return True
-    if social and (_social_meta_link(name) or not _META_TOKEN_PARTS.isdisjoint(name.split(":")[1:])):
+    if social and (
+        _social_meta_link(name)
+        or not _META_TOKEN_PARTS.isdisjoint(name.split(":")[1:])
+        or name.startswith("twitter:app:id:")
+        or (app_link and name.endswith((":app_store_id", ":app_id", ":package", ":class")))
+    ):
         return False
     return not _is_uri(content, relative=False)
+
+
+def _microdata_meta_text(itemprop: str, content: str) -> bool:
+    for name in itemprop.casefold().split():
+        if name.startswith(("http://schema.org/", "https://schema.org/")):
+            name = name.split("/", 3)[-1]
+        if _JSON_LD_PREFIX_RE.search(name) is None and not _json_ld_link(name, content):
+            return True
+    return False
 
 
 def _attribute_text(node: _HTMLElement) -> list[str]:
@@ -989,7 +1045,7 @@ def _attribute_text(node: _HTMLElement) -> list[str]:
     if node.tag == "meta":
         content = attrs.get("content", "")
         names = {attrs.get(key, "").strip().casefold() for key in ("name", "property")}
-        if any(_meta_text(name, content) for name in names):
+        if any(_meta_text(name, content) for name in names) or _microdata_meta_text(attrs.get("itemprop", ""), content):
             found.append(content)
     if attrs.get("style"):
         found.extend(_css_content_strings(attrs["style"]))

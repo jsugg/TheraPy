@@ -118,3 +118,15 @@ Defects that reached the owner, the test added for each one, and the review chec
 - **Fix:** an object's `@context`, with those of the objects around it, resolves terms, terms naming other terms, keyword aliases, `"@type": "@id"` and language or index maps. Only `@value`, `@list`, `@set`, `@none`, `@graph`, `@included`, `@nest` and `@reverse` are read; every other keyword is skipped. One-token `inLanguage` and `encodingFormat` values are codes, not text. `meta` content follows the JSON-LD rule: any whitespace, even at its ends, makes it prose; otherwise a link property, a code property (`og:locale`, `og:type`, `og:determiner`, `twitter:card`, any `type`, `width` or `height` part) or a URI is not text. `ERASURE_TEXT_VERSION` is 16; paragraphs are unchanged (13).
 - **Tests added:** `test_r28_local_terms_keywords_and_whitespace_decide_erasure_by_meaning` (48 cases; each kept worksheet has an erased control; preview, removal, disk and both exports; erasure text cached at version 15 is read again).
 - **Missing review check:** for each JSON-LD keyword and `@context` feature, check whether the value it governs is text by what it means, and repeat each `meta` and JSON-LD link case with whitespace at the ends of the value.
+
+## 2026-12-15: scoped metadata gave the wrong erasure decision (R28 P1 #1 to #3)
+
+- **Cause:** JSON-LD term definitions dropped their scoped contexts. Unhashable `@container` entries could abort extraction. The parser skipped Microdata descriptions and read Twitter app IDs as prose.
+- **Fix:** apply property and type scopes with their respective `@propagate` defaults and apply type scopes in lexical order. Check container entries before comparing them. Read Schema.org `itemprop`, keep app names, and skip one-token app identifiers. Version 17 re-reads v16 HTML erasure text.
+- **Tests added:** `test_r29_metadata_erasure_follows_scoped_and_schema_properties` and `test_r29_v16_cache_is_reextracted_before_erasure` check preview, confirmation, disk and both exports. The cache test pairs a stale match with a stale miss.
+- **Missing review check:** exercise non-propagating scopes, aliased and multiple types, malformed containers and whitespace-delimited Microdata properties through the owner endpoints.
+
+## 2026-12-15: upload cleanup and metadata faults passed the permanent tests (R28 P2 #5)
+
+- **Tests strengthened:** Delete sweeps an abandoned full temporary while a second process holds an empty temporary before locking it. The live upload must keep its file and return HTTP 200. The R27 in-process test checks the temporary immediately after Delete. The R28 metadata test covers leading-only and trailing-only padding separately in both formats, plus an isolated Schema.org `fileFormat` value.
+- **Missing review check:** run each boundary mutation separately and require the failure at the owner-output assertion.

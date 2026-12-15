@@ -8013,7 +8013,7 @@ def test_r25_accent_distinguished_people_never_confirm_each_other(tmp_path: Path
 
 
 def _r26_owner(
-    root: Path, mp: pytest.MonkeyPatch
+    root: Path, mp: pytest.MonkeyPatch, *, raise_server_exceptions: bool = True
 ) -> tuple[ResearchKB, HttpTestClient]:
     from fastapi.testclient import TestClient
 
@@ -8029,7 +8029,7 @@ def _r26_owner(
     kb = ResearchKB(root, embedder=SemanticEmbedder())
     mp.setattr(server_app, "_model", lambda: data.model)
     mp.setattr(server_app, "_research", lambda: kb)
-    return kb, cast(HttpTestClient, TestClient(server_app.app))
+    return kb, cast(HttpTestClient, TestClient(server_app.app, raise_server_exceptions=raise_server_exceptions))
 
 
 def _r26_exports(client: HttpTestClient, kb: ResearchKB, raw: bytes) -> tuple[bool, bool]:
@@ -8507,7 +8507,9 @@ def test_r27_an_upload_in_flight_keeps_its_original_through_a_delete(
 
                 @contextmanager
                 def deletes_first() -> Generator[None]:
+                    [temporary] = kb.artifact_dir.glob("*.tmp")
                     delete_old()
+                    assert temporary.is_file(), point
                     with durable():
                         yield
 
@@ -8547,13 +8549,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, sys.argv[2])
+sys.path.insert(0, str(Path(sys.argv[2]) / "src"))
 from tests.suites.integration.test_research import SemanticEmbedder
 from therapy import write_fence
 from therapy.knowledge import research
 
 mode = sys.argv[3]
 kb = research.ResearchKB(Path(sys.argv[1]), embedder=SemanticEmbedder())
-if mode in ("before-lock", "ends-empty"):
+if mode in ("before-lock", "ends-empty", "simultaneous"):
     original_flock = fcntl.flock
 
     def lock_boundary(fd: int, operation: int) -> None:
@@ -8585,7 +8588,17 @@ else:
 
     research.write_fence = SimpleNamespace(durable=before_rename)
 
-kb.ingest_bytes(Path(sys.argv[4]).read_bytes(), "garden.html", "text/html")
+raw = Path(sys.argv[4]).read_bytes()
+if mode == "simultaneous":
+    import pytest
+    from tests.suites.integration.test_memory_wave1_contracts import _r26_owner
+
+    with pytest.MonkeyPatch.context() as mp:
+        _, client = _r26_owner(kb.data_dir, mp)
+        result = client.post("/api/research/ingest", files={"file": ("garden.html", raw, "text/html")})
+        print(result.status_code, flush=True)
+else:
+    kb.ingest_bytes(raw, "garden.html", "text/html")
 """
 
 
@@ -8596,23 +8609,25 @@ def test_r28_an_upload_whose_process_ended_leaves_no_copy_and_a_live_one_keeps_i
     a full copy. Delete, confirmed erasure and restore remove it; an upload still running in another
     process keeps its temporary through a Delete and completes.
     """
+    import select
     import subprocess
     import sys
 
     repository = Path(__file__).resolve().parents[3]
     raw = b"<p>Garden worksheet.</p><p>Cobalt.</p>"
+    lost = b"<p>Interrupted original.</p>"
 
-    def holders(root: Path) -> list[str]:
+    def holders(root: Path, payload: bytes = raw) -> list[str]:
         return sorted(
-            path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file() and raw in path.read_bytes()
+            path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file() and payload in path.read_bytes()
         )
 
     def temporaries(root: Path) -> list[str]:
         return sorted(path.name for path in (root / "research" / "sources").glob("*.tmp"))
 
-    def upload_in_child(root: Path, mode: str) -> subprocess.Popen[bytes]:
+    def upload_in_child(root: Path, mode: str, payload: bytes = raw) -> subprocess.Popen[bytes]:
         source = root.parent / f"{root.name}-upload.html"
-        source.write_bytes(raw)
+        source.write_bytes(payload)
         return subprocess.Popen(
             [sys.executable, "-c", _R28_UPLOAD, str(root), str(repository), mode, str(source)],
             stdin=subprocess.PIPE,
@@ -8660,28 +8675,47 @@ def test_r28_an_upload_whose_process_ended_leaves_no_copy_and_a_live_one_keeps_i
         assert deleted.status_code == 200, deleted.text
         assert temporaries(root) == []
 
-    for mode, ready_line in (("pauses", b"written\n"), ("before-lock", b"created\n")):
+    for mode, ready_line in (("pauses", b"written\n"), ("before-lock", b"created\n"), ("simultaneous", b"created\n")):
         with monkeypatch.context() as mp:
             root = tmp_path / f"live-{mode}"
             kb, client = _r26_owner(root, mp)
             old_id = int(kb.ingest_bytes(b"<p>Old worksheet.</p>", "old.html", "text/html")["document_id"])
+            abandoned: set[Path] = set()
+            if mode == "simultaneous":
+                with upload_in_child(root, "ends", lost) as ended:
+                    assert ended.wait(timeout=120) == 77
+                abandoned = set(kb.artifact_dir.glob("*.tmp"))
+                [full_temporary] = abandoned
+                assert full_temporary.read_bytes() == lost
             with upload_in_child(root, mode) as child:
-                assert child.stdin is not None
-                assert child.stdout is not None
-                assert child.stdout.readline() == ready_line, mode
-                [temporary] = (root / "research" / "sources").glob("*.tmp")
-                token = client.get(f"/api/research/{old_id}").json()["document"]["edit_token"]
-                deleted = client.delete(f"/api/research/{old_id}", params={"expected_document_token": token})
-                assert deleted.status_code == 200, (mode, deleted.text)
-                assert temporary.is_file(), (mode, temporary)
-                if mode == "pauses":
-                    assert temporary.read_bytes() == raw
-                child.stdin.write(b"go\n")
-                child.stdin.flush()
-                assert child.wait(timeout=120) == 0, mode
+                try:
+                    assert child.stdin is not None
+                    assert child.stdout is not None
+                    assert select.select([child.stdout], [], [], 120)[0], mode
+                    assert child.stdout.readline() == ready_line, mode
+                    [temporary] = set(kb.artifact_dir.glob("*.tmp")) - abandoned
+                    expected_bytes = raw if mode == "pauses" else b""
+                    assert temporary.read_bytes() == expected_bytes, mode
+                    token = client.get(f"/api/research/{old_id}").json()["document"]["edit_token"]
+                    deleted = client.delete(f"/api/research/{old_id}", params={"expected_document_token": token})
+                    assert deleted.status_code == 200, (mode, deleted.text)
+                    assert temporary.is_file(), (mode, temporary)
+                    assert temporary.read_bytes() == expected_bytes, mode
+                    assert not any(path.exists() for path in abandoned), (mode, abandoned)
+                    child.stdin.write(b"go\n")
+                    child.stdin.flush()
+                    assert child.wait(timeout=120) == 0, mode
+                    if mode == "simultaneous":
+                        assert child.stdout.readline() == b"200\n"
+                finally:
+                    if child.poll() is None:
+                        child.kill()
             assert [str(row["filename"]) for row in kb.documents()] == ["garden.html"], mode
             assert (len(holders(root)), temporaries(root)) == (1, []), mode
             assert _r26_exports(client, kb, raw) == (True, True), mode
+            if mode == "simultaneous":
+                assert holders(root, lost) == []
+                assert _r26_exports(client, kb, lost) == (False, False)
 
 
 def test_r28_local_terms_keywords_and_whitespace_decide_erasure_by_meaning(
@@ -8766,7 +8800,12 @@ def test_r28_local_terms_keywords_and_whitespace_decide_erasure_by_meaning(
         ("nested-description", graph({"@nest": {"description": "Cobalt worksheet."}}), "Cobalt", True),
         ("schema-language-code", graph({"inLanguage": "en-US"}), "en-US", False),
         ("schema-media-type", graph({"encodingFormat": "application/x-cobalt"}), "Cobalt", False),
+        ("schema-file-format", graph({"fileFormat": "application/x-cobalt"}), "Cobalt", False),
+        ("schema-file-format-with-leading-space", graph({"fileFormat": " Cobalt"}), "Cobalt", True),
+        ("schema-file-format-with-trailing-space", graph({"fileFormat": "Cobalt "}), "Cobalt", True),
         ("image-with-spaces-at-its-ends", graph({"image": " Cobalt "}), "Cobalt", True),
+        ("image-with-leading-space", graph({"image": " Cobalt"}), "Cobalt", True),
+        ("image-with-trailing-space", graph({"image": "Cobalt "}), "Cobalt", True),
         ("image-without-spaces", graph({"image": "Cobalt"}), "Cobalt", False),
         ("og-image-sentence-starting-with-link",
          meta("og:image", "https://example.org is the reference for the Cobalt worksheet."), "Cobalt", True),
@@ -8777,9 +8816,14 @@ def test_r28_local_terms_keywords_and_whitespace_decide_erasure_by_meaning(
         ("twitter-description-sentence-starting-with-link",
          meta("twitter:description", "https://example.org mentions Cobalt."), "Cobalt", True),
         ("og-image-with-spaces-at-its-ends", meta("og:image", " Cobalt "), "Cobalt", True),
+        ("og-image-with-leading-space", meta("og:image", " Cobalt"), "Cobalt", True),
+        ("og-image-with-trailing-space", meta("og:image", "Cobalt "), "Cobalt", True),
+        ("og-image-without-spaces", meta("og:image", "Cobalt"), "Cobalt", False),
         ("meta-description-link", '<meta name="description" content="https://example.org/Cobalt">', "Cobalt", False),
         ("meta-description-hashtag", '<meta name="description" content="#Cobalt">', "Cobalt", True),
         ("og-locale", meta("og:locale", "en_US"), "en_US", False),
+        ("og-locale-with-leading-space", meta("og:locale", " Cobalt"), "Cobalt", True),
+        ("og-locale-with-trailing-space", meta("og:locale", "Cobalt "), "Cobalt", True),
         ("og-locale-alternate", meta("og:locale:alternate", "en_US"), "en_US", False),
         ("og-description-naming-a-locale", meta("og:description", "Written in en_US spelling."), "en_US", True),
         ("og-type", meta("og:type", "cobalt.worksheet"), "Cobalt", False),
@@ -8822,3 +8866,153 @@ def test_r28_local_terms_keywords_and_whitespace_decide_erasure_by_meaning(
                 )
             assert _r26_erase(client, term) == ((1, 1) if erased else (0, 0)), label
             assert _r26_exports(client, kb, raw) == (not erased, not erased), label
+
+
+def _r29_sheet(metadata: dict[str, object] | str) -> bytes:
+    import json
+
+    if isinstance(metadata, dict):
+        metadata = '<script type="application/ld+json">' + json.dumps(metadata) + "</script>"
+    return ("<!doctype html><html><body><p>Garden worksheet.</p>" + metadata + "</body></html>").encode()
+
+
+def _r29_metadata_cases() -> tuple[tuple[str, dict[str, object] | str, bool], ...]:
+    image = "photos/Cobalt.jpg"
+    cover = {"cover": "https://schema.org/image"}
+    property_scope = {"part": {"@id": "https://schema.org/hasPart", "@context": cover}}
+    type_scope = {"Picture": {"@id": "https://schema.org/ImageObject", "@context": cover}}
+    return (
+        ("property-scoped-image", {
+            "@context": property_scope, "part": [{"cover": image}],
+        }, False),
+        ("property-scoped-caption", {
+            "@context": property_scope, "part": {"cover": image, "caption": "Cobalt worksheet."},
+        }, True),
+        ("property-scope-propagates", {
+            "@context": property_scope, "part": {"about": {"cover": image}},
+        }, False),
+        ("property-scope-propagate-false", {
+            "@context": {"part": {"@id": "https://schema.org/hasPart", "@context": {"@propagate": False, **cover}}},
+            "part": {"about": {"cover": image}},
+        }, True),
+        ("property-scope-does-not-reach-sibling", {
+            "@context": property_scope, "part": {"cover": image}, "about": {"cover": image},
+        }, True),
+        ("property-scope-null-clears-terms", {
+            "@context": {**cover, "part": {"@id": "https://schema.org/hasPart", "@context": None}},
+            "part": {"cover": image},
+        }, True),
+        ("type-scoped-image", {
+            "@context": {**type_scope, "kind": "@type"}, "cover": image, "kind": ["Picture"],
+        }, False),
+        ("type-scoped-caption", {
+            "@context": type_scope, "@type": "Picture", "cover": image, "caption": "Cobalt worksheet.",
+        }, True),
+        ("type-scope-does-not-propagate", {
+            "@context": type_scope, "@type": "Picture", "about": {"cover": image},
+        }, True),
+        ("type-scope-restores-outer-terms", {
+            "@context": {
+                **cover,
+                "Picture": {"@id": "https://schema.org/ImageObject", "@context": {"cover": "https://schema.org/caption"}},
+            },
+            "@type": "Picture", "about": {"cover": image},
+        }, False),
+        ("type-scope-propagate-true", {
+            "@context": {"Picture": {"@id": "https://schema.org/ImageObject", "@context": {"@propagate": True, **cover}}},
+            "@type": "Picture", "about": {"cover": image},
+        }, False),
+        ("type-scopes-use-lexical-order", {
+            "@context": {
+                "ZPicture": {"@id": "https://schema.org/ImageObject", "@context": cover},
+                "APicture": {"@id": "https://schema.org/CreativeWork", "@context": {"cover": "https://schema.org/caption"}},
+            },
+            "@type": ["ZPicture", "APicture"], "cover": image,
+        }, False),
+        ("type-scope-applies-through-nest", {
+            "@context": type_scope, "@type": "Picture", "@nest": {"cover": image},
+        }, False),
+        ("malformed-container-scalar", {
+            "@context": {"cover": {"@id": "https://schema.org/image", "@container": {"bad": True}}},
+            "cover": image,
+        }, False),
+        ("malformed-container-array-with-language-map", {
+            "@context": {"note": {"@id": "https://schema.org/description", "@container": [{}, [], "@language"]}},
+            "note": {"en": "#Cobalt"},
+        }, True),
+        ("microdata-description",
+         '<span itemscope itemtype="https://schema.org/CreativeWork">'
+         '<meta itemprop="description" content="Cobalt worksheet."></span>', True),
+        ("microdata-image",
+         '<span itemscope itemtype="https://schema.org/CreativeWork">'
+         '<meta itemprop="image" content="photos/Cobalt.jpg"></span>', False),
+        ("microdata-multiple-properties",
+         '<meta itemprop="image https://schema.org/description" content="#Cobalt">', True),
+        ("microdata-expanded-image",
+         '<meta itemprop="http://schema.org/image" content="photos/Cobalt.jpg">', False),
+        ("microdata-file-format",
+         '<meta itemprop="https://schema.org/fileFormat" content="application/x-cobalt">', False),
+        ("microdata-image-with-whitespace", '<meta itemprop="image" content="Cobalt ">', True),
+        ("microdata-description-uri", '<meta itemprop="description" content="https://example.org/Cobalt">', False),
+        ("twitter-googleplay-id", '<meta name="twitter:app:id:googleplay" content="org.Cobalt.garden">', False),
+        ("twitter-iphone-id", '<meta name="twitter:app:id:iphone" content="Cobalt">', False),
+        ("twitter-ipad-id", '<meta name="twitter:app:id:ipad" content="Cobalt">', False),
+        ("twitter-app-id-with-whitespace", '<meta name="twitter:app:id:googleplay" content=" Cobalt">', True),
+        ("twitter-app-name", '<meta name="twitter:app:name:googleplay" content="Cobalt">', True),
+        ("app-links-android-package", '<meta property="al:android:package" content="org.Cobalt.garden">', False),
+        ("app-links-ios-store-id", '<meta property="al:ios:app_store_id" content="Cobalt">', False),
+        ("app-links-windows-app-id", '<meta property="al:windows_phone:app_id" content="Cobalt">', False),
+        ("app-links-app-name", '<meta property="al:android:app_name" content="Cobalt">', True),
+    )
+
+
+@pytest.mark.parametrize(
+    ("metadata", "erased"),
+    [pytest.param(metadata, erased, id=label) for label, metadata, erased in _r29_metadata_cases()],
+)
+def test_r29_metadata_erasure_follows_scoped_and_schema_properties(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metadata: dict[str, object] | str, erased: bool
+) -> None:
+    kb, client = _r26_owner(tmp_path, monkeypatch, raise_server_exceptions=False)
+    raw = _r29_sheet(metadata)
+    uploaded = client.post("/api/research/ingest", files={"file": ("garden.html", raw, "text/html")})
+    assert uploaded.status_code == 200, uploaded.text
+    assert _r26_exports(client, kb, raw) == (True, True)
+    counts = _r26_erase(client, "Cobalt")
+    on_disk = any(path.is_file() and path.read_bytes() == raw for path in tmp_path.rglob("*"))
+    expected = (1, 1, False, False, False) if erased else (0, 0, True, True, True)
+    assert (*counts, on_disk, *_r26_exports(client, kb, raw)) == expected
+
+
+def test_r29_v16_cache_is_reextracted_before_erasure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from therapy.knowledge.research_ingest import SEARCHABLE_PROFILE_SEPARATOR
+
+    kb, client = _r26_owner(tmp_path, monkeypatch)
+    kept = _r29_sheet({
+        "@context": {"part": {"@id": "https://schema.org/hasPart", "@context": {"cover": "https://schema.org/image"}}},
+        "part": {"cover": "photos/Cobalt.jpg"},
+    })
+    erased = _r29_sheet('<meta itemprop="description" content="Cobalt worksheet.">')
+    ids: list[int] = []
+    for name, raw in (("spring.html", kept), ("summer.html", erased)):
+        uploaded = client.post("/api/research/ingest", files={"file": (name, raw, "text/html")})
+        assert uploaded.status_code == 200, uploaded.text
+        ids.append(int(uploaded.json()["document"]["id"]))
+        assert _r26_exports(client, kb, raw) == (True, True)
+    with kb._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+        conn.executemany(
+            "UPDATE research_original_text SET text = ?, extractor_version = 16 WHERE doc_id = ?",
+            (
+                (SEARCHABLE_PROFILE_SEPARATOR.join(("Garden worksheet.", "photos/Cobalt.jpg")), ids[0]),
+                ("Garden worksheet.", ids[1]),
+            ),
+        )
+
+    assert _r26_erase(client, "Cobalt") == (1, 1)
+    assert [row["id"] for row in kb.documents()] == [ids[0]]
+    assert sorted(path.read_bytes() for path in kb.artifact_dir.iterdir() if path.is_file()) == [kept]
+    assert _r26_exports(client, kb, kept) == (True, True)
+    assert _r26_exports(client, kb, erased) == (False, False)
+    assert client.get("/api/data/export").json()["research_original_text_versions"] == {str(ids[0]): 17}
