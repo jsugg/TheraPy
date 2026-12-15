@@ -93,7 +93,7 @@ def _named_and_delivered(app: AppHarness, deliveries: _Deliveries, kept: dict[st
     app.page.wait_for_timeout(500)
     assert len(deliveries.posts) == 1, [url for url, _ in deliveries.posts]
     url, body = deliveries.posts[0]
-    assert url.endswith(f"/api/sessions/{_NAMED}/voice-turns/{kept['id']}"), url
+    assert url.split("?", 1)[0].endswith(f"/api/sessions/{_NAMED}/voice-turns/{kept['id']}"), url
     pcm = cast("list[int]", kept["pcm"])
     assert body == struct.pack(f"<{len(pcm)}h", *pcm), "what was sent is not what was recorded"
     sent = cast("list[str]", app.page.evaluate("() => window.__rtc.channel()?.sent || []"))
@@ -166,7 +166,27 @@ def test_a_waiting_turn_draws_the_pending_bubble_until_the_server_takes_it(
     assert max(cast("int", s["peers"]) for s in waiting) == 2, "the wait never crossed a replacement"
     assert all(s["pending"] == [sending] for s in waiting), waiting
     assert app.page.evaluate(_PENDING) == [sending], "the kept turn stopped reading sending"
+    transcribing = app.page.evaluate("() => I18n.t('voiceMessageTranscribing')")
+    still_processing = app.page.evaluate("() => I18n.t('voiceMessageStillProcessing')")
     _named_and_delivered(app, deliveries, kept)
+    app.page.wait_for_function(
+        "(allowed) => { const els = [...document.querySelectorAll('[data-voice-pending]')]; return els.length === 1 && allowed.includes(els[0].textContent); }",
+        arg=[transcribing, still_processing],
+        timeout=5000,
+    )
+    app.receive(
+        {
+            "type": "transcript",
+            "role": "user",
+            "modality": "voice",
+            "text": "Delivered spoken words.",
+            "language": "en",
+            "row_id": 1,
+            "session_id": _NAMED,
+            "turn_id": kept["id"],
+            "has_audio": True,
+        }
+    )
     app.page.wait_for_function(
         "() => document.querySelectorAll('[data-voice-pending]').length === 0", timeout=5000
     )
@@ -197,3 +217,93 @@ def test_a_waiting_turn_keeps_one_pending_bubble_when_it_goes_out(
     )
     assert waiting == [sending]
     assert app.page.evaluate(_PENDING) == [sending]
+
+
+@n2._V62  # pyright: ignore[reportPrivateUsage]
+def test_an_open_conversation_keeps_the_pending_bubble_from_release_through_transcription(
+    client: AppHarness,  # noqa: F811
+) -> None:
+    """An open conversation shows a continuous 3-dot progress bubble from release until transcript."""
+    app = client
+    sending = app.page.evaluate("() => I18n.t('voiceMessageSending')")
+    transcribing = app.page.evaluate("() => I18n.t('voiceMessageTranscribing')")
+    held_posts: list[tuple[Route, str]] = []
+
+    def hold_post(route: Route, request: Request) -> None:
+        held_posts.append((route, request.url))
+
+    app.page.route("**/api/sessions/*/voice-turns/*", hold_post)
+    session_id = "existing-open-conversation"
+    prior_turns = [
+        {"id": 1, "role": "user", "modality": "text", "text": "Earlier question.", "language": "en"},
+        {"id": 2, "role": "assistant", "modality": "text", "text": "Earlier reply.", "language": "en"},
+    ]
+    n2._a_fresh_conversation(app)  # pyright: ignore[reportPrivateUsage]
+    app.drive("connected")
+    app.open_channel()
+    app.receive({"type": "session", "session_id": session_id, "turns": prior_turns, "resumed": True})
+    app.page.wait_for_function("() => openSessionId === 'existing-open-conversation'", timeout=5000)
+
+    # Close the data channel while keeping the existing conversation open so the released turn
+    # is kept as an unsent-incomplete draft and uploaded via VoiceOutbox (HTTP 202).
+    app.page.evaluate("() => { window.__rtc.channel()?.close(); }")
+    app.drive("connecting")
+    n2._pointer(app, "pointerdown")  # pyright: ignore[reportPrivateUsage]
+    app.page.wait_for_function(n2._QUEUED, arg="begin", timeout=8000)  # pyright: ignore[reportPrivateUsage]
+    app.page.wait_for_timeout(300)
+    n2._pointer(app, "pointerup")  # pyright: ignore[reportPrivateUsage]
+    app.page.wait_for_function("() => hasNativeReleasedTurn()", timeout=8000)
+
+    # Gap 1 check: pending bubble must be visible immediately on release even in an open conversation.
+    assert app.page.evaluate(_PENDING) == [sending], "missing pending bubble right after release"
+
+    samples, kept = _kept_after_the_wait(app)
+    waiting = [s for s in samples if not s["kept"]]
+    assert all(s["pending"] == [sending] for s in waiting), waiting
+
+    # Wait for VoiceOutbox to POST the kept recording, then fulfill with 202 Accepted (still transcribing).
+    for _ in range(80):
+        if held_posts:
+            break
+        app.page.wait_for_timeout(100)
+    assert held_posts, "VoiceOutbox did not POST the released recording"
+    for route, url in held_posts:
+        assert url.split("?", 1)[0].endswith(f"/api/sessions/{session_id}/voice-turns/{kept['id']}"), url
+        route.fulfill(status=202, content_type="application/json", body="{}")
+
+    # Gap 2 check: after 202 Accepted (before transcript arrives), the 3-dot bubble must STAY visible
+    # and transition smoothly to transcribing/processing (never vanishing into a blank gap).
+    still_processing = app.page.evaluate("() => I18n.t('voiceMessageStillProcessing')")
+    app.page.wait_for_function("() => captureRecoveryStore.items().length === 0", timeout=5000)
+    app.page.wait_for_timeout(300)
+    post_202 = app.page.evaluate(_PENDING)
+    assert len(post_202) == 1, f"pending bubble disappeared after 202 acceptance: {post_202}"
+    assert post_202[0] in (transcribing, still_processing), post_202
+    assert app.page.locator('[data-voice-pending][data-voice-transcribing="true"]').count() == 1
+
+    # Reopen the channel: a history rebuild while still transcribing must keep the 3-dot bubble on screen.
+    app.open_channel()
+    app.receive({"type": "session", "session_id": session_id, "turns": prior_turns, "resumed": True})
+    app.page.wait_for_timeout(150)
+    post_rebuild = app.page.evaluate(_PENDING)
+    assert len(post_rebuild) == 1, f"history rebuild dropped transcribing bubble: {post_rebuild}"
+    assert post_rebuild[0] in (transcribing, still_processing), post_rebuild
+
+    # Once the server delivers the transcribed user voice turn, the placeholder clears cleanly.
+    app.receive(
+        {
+            "type": "transcript",
+            "role": "user",
+            "modality": "voice",
+            "text": "Spoken message.",
+            "language": "en",
+            "row_id": 3,
+            "session_id": session_id,
+            "turn_id": kept["id"],
+            "has_audio": True,
+        }
+    )
+    app.page.wait_for_function(
+        "() => document.querySelectorAll('[data-voice-pending]').length === 0", timeout=5000
+    )
+    assert app.page.locator(f'.msg.user[data-client-turn-id="{kept["id"]}"]').count() == 1

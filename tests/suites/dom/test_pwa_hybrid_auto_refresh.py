@@ -629,3 +629,84 @@ def test_extension_can_defer_refresh_for_its_own_pending_view(update_app: Update
     assert update_app.calls == []
     page.evaluate("location.hash = ''")
     expect(page.locator(UPDATE)).to_be_visible()
+
+
+def test_legacy_controller_behind_manifest_hashed_page_does_not_offer_false_update(
+    app: AppHarness,
+) -> None:
+    """A pre-manifest legacy SW serving a manifest-hashed page must not show a broken Refresh prompt."""
+    page = app.page
+    hashed_shell = "therapy-shell-" + ("a" * 64)
+    newer_hashed_shell = "therapy-shell-" + ("b" * 64)
+    legacy_controller = "therapy-shell-v106"
+    server_shell = [hashed_shell]
+    version_calls: list[str] = []
+
+    toast = (STATIC / "ui/toast.js").read_text()
+    worker = (
+        f"({WORKER})({{current: {legacy_controller!r}, cold: false, startsHidden: false}});"
+    )
+    page.route(
+        "**/ui/toast.js",
+        lambda route: route.fulfill(content_type="text/javascript", body=worker + toast),
+    )
+
+    def serve_hashed_index(route: Route) -> None:
+        html = (STATIC / "index.html").read_text()
+        body = re.sub(
+            r'(<meta\s+name="therapy-shell-version"\s+content=")[^"]+(")',
+            rf"\g<1>{hashed_shell}\g<2>",
+            html,
+        )
+        route.fulfill(status=200, content_type="text/html; charset=utf-8", body=body)
+
+    page.route(ORIGIN, serve_hashed_index)
+    page.route(
+        "**/api/version",
+        lambda route: (
+            version_calls.append(route.request.url),
+            route.fulfill(status=200, json={"shell": server_shell[0]}),
+        ),
+    )
+    page.reload()
+    wait_for_client(page)
+    page.wait_for_timeout(300)
+
+    # No false-positive "Update ready" toast, no failed refresh error, and SW update check triggered.
+    expect(page.locator(UPDATE)).to_have_count(0)
+    expect(page.locator('.toast.show[data-notice="request-failed-update"]')).to_have_count(0)
+    assert page.evaluate("() => AppUpdate.isAvailable()") is False
+    assert page.evaluate("() => updateFixture.checks") >= 1
+    assert version_calls == []
+
+    # When a genuinely newer manifest-hashed worker later activates, update still works normally.
+    server_shell[0] = newer_hashed_shell
+    page.evaluate("(next) => updateFixture.setVersion(next)", newer_hashed_shell)
+    expect(page.locator(UPDATE)).to_be_visible(timeout=1500)
+    with page.expect_navigation(timeout=2500):
+        page.locator(".toast .undo").click()
+
+
+def test_manual_refresh_succeeds_with_idle_standby_peer_in_open_conversation(
+    update_app: UpdateApp,
+) -> None:
+    """Manual Refresh must work in an idle open conversation with a standby PTT peer, but still block during hands-free calls."""
+    page = update_app.page
+    update_app.state("openSessionId = 'open-conv'; peerConnectionId = 'standby-pc'; pushToTalk = true;")
+    page.evaluate("(next) => updateFixture.setVersion(next)", NEXT)
+    expect(page.locator(UPDATE)).to_be_visible(timeout=1500)
+
+    # Hands-free call active must still block manual refresh.
+    update_app.state("pushToTalk = false;")
+    page.locator(".toast .undo").click()
+    expect(page.locator('.toast.show[data-notice="app-update-busy"]')).to_have_text(
+        "Finish your current message or call before refreshing."
+    )
+    assert update_app.navigations == []
+
+    # Back to idle push-to-talk with standby peer: manual refresh from More menu must reload cleanly.
+    update_app.state("pushToTalk = true;")
+    page.locator("#more").click()
+    with page.expect_navigation(timeout=2500):
+        page.locator(ROW).click()
+    assert len(update_app.navigations) == 1

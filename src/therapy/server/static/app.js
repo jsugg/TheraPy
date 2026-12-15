@@ -10297,7 +10297,8 @@ function isSafeToRefresh() {
   return !root.contains("therapy-covered")
     && (!window.TherapyAccountGate || window.TherapyAccountGate.settled === true)
     && !document.querySelector("[data-therapy-gate]")
-    && !peerConnectionId && !connectionAttempt && !disconnectAttempt && !hiddenPageDisconnect
+    && pushToTalk === true && !voiceInputRequested
+    && !window.Companion?.isPlaying?.() && (botAudio.paused || botAudio.ended)
     && ![CAPTURING, CAPTURED, SENDING, RECEIVED, TRANSCRIBING, ANSWERING].includes(Turn.state)
     && !captureActive && !bufferedTurnMode && !captureArmRequested
     && !captureRequested && stoppingTurns.length === 0
@@ -10315,9 +10316,9 @@ function isSafeToRefresh() {
 function isSafeToAutoRefresh() {
   const root = document.documentElement.classList;
   return hasRefreshNetwork() && isSafeToRefresh()
+    && !peerConnectionId && !connectionAttempt && !disconnectAttempt && !hiddenPageDisconnect
     && !window.Reconnect?.recovering
-    && pushToTalk === true && micTrack === null && !voiceInputRequested
-    && !window.Companion?.isPlaying?.() && (botAudio.paused || botAudio.ended)
+    && micTrack === null
     && !window.Sheet?.isOpen?.() && !root.contains("sheet-open")
     && !document.querySelector("dialog[open], dialog:modal")
     && !root.contains("focus-active") && !root.contains("sessions-open") && !root.contains("memory-open")
