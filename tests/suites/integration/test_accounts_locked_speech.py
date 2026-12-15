@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from pathlib import Path
 from typing import cast
 
@@ -193,19 +195,24 @@ def _spoken_call(
         await real_process(llm, frame, direction)
 
     monkeypatch.setattr(pipeline.DeterministicTestLLM, "process_frame", model_spy)
-    persisted: list[str] = []
-    real_add_turn = pipeline.MemoryStore.add_turn
-
-    def add_turn(store: pipeline.MemoryStore, session_id: str, role: str, modality: str, *args: object, **kwargs: object) -> int:
-        persisted.append(f"{role}:{modality}")
-        return cast(Callable[..., int], real_add_turn)(store, session_id, role, modality, *args, **kwargs)
-
-    monkeypatch.setattr(pipeline.MemoryStore, "add_turn", add_turn)
     try:
         with finalizing_runner(5.0) as runner:
             runner.run(pipeline.run_bot(cast(SmallWebRTCConnection, _FakeConnection()), new_session=True))
     finally:
         restore()
+    import os
+
+    from therapy.database import database_path
+
+    db_path = database_path(Path(os.environ.get("THERAPY_DATA_DIR", "./data")))
+    persisted: list[str] = []
+    if db_path.exists():
+        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as connection:
+            persisted = [
+                str(value) for (value,) in connection.execute(
+                    "SELECT role || ':' || modality FROM turns"
+                )
+            ]
     shown = [
         cast("Mapping[str, object]", message).get("text")
         for message in messages

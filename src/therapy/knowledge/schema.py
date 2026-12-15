@@ -25,13 +25,15 @@ from uuid import uuid4
 
 from therapy import write_fence
 from therapy.control_format import check_compatibility
-from therapy.database import owner_key_directory
+from therapy.database import open_database_path, owner_key_directory, sqlite_timeout
 from therapy.server.data_marker import confined_data_path, confined_sqlite_path
 from therapy.write_fence import FencedConnection
 
 SCHEMA_COMPONENT = "knowledge"
 SCHEMA_VERSION = 7
 TOMBSTONE_KEY_FILE = "tombstone.key"
+MAX_BOUNDARY_CHARS = 1_000
+MAX_QUOTE_CHARS = 8_000
 
 NODE_TYPES: tuple[str, ...] = (
     "identity_fact",
@@ -85,6 +87,13 @@ CLAIM_STATUSES: tuple[str, ...] = (
 )
 
 
+class TombstoneKeyUnavailable(RuntimeError):
+    """Graph writes require the key used for existing deletion digests."""
+
+    def __init__(self) -> None:
+        super().__init__("Restore this owner's original tombstone key.")
+
+
 @dataclass(frozen=True, slots=True)
 class Migration:
     """One ordered component migration."""
@@ -102,27 +111,115 @@ def normalize_statement(value: str) -> str:
     return " ".join(value.casefold().split())
 
 
-def load_or_create_tombstone_key(data_dir: Path) -> bytes:
-    """Load the local tombstone HMAC key, creating it with owner-only mode."""
-    check_compatibility(data_dir)
-    path = confined_data_path(owner_key_directory(data_dir) / TOMBSTONE_KEY_FILE)
-    if path.exists():
+def _read_tombstone_key(path: Path) -> bytes | None:
+    try:
         key = path.read_bytes()
-        if len(key) != 32:
-            raise RuntimeError(f"Invalid tombstone key length in {path}") from None
+    except FileNotFoundError:
+        return None
+    if len(key) != 32:
+        raise TombstoneKeyUnavailable()
+    return key
+
+
+def read_existing_tombstone_key(
+    data_dir: Path, *, connection: sqlite3.Connection | None = None,
+) -> bytes | None:
+    """Return None only when the key is absent."""
+    return _read_tombstone_key(confined_data_path(
+        owner_key_directory(data_dir, connection) / TOMBSTONE_KEY_FILE,
+    ))
+
+
+def read_verified_tombstone_key(data_dir: Path, connection: sqlite3.Connection) -> bytes | None:
+    """Resolve the current generation's key inside the caller's write transaction."""
+    from therapy.memory.store import verify_tombstone_key
+
+    key = read_existing_tombstone_key(data_dir, connection=connection)
+    if key is not None:
+        verify_tombstone_key(connection, key)
+    elif _table_exists(connection, "tombstones") and connection.execute(
+        "SELECT 1 FROM tombstones LIMIT 1"
+    ).fetchone() is not None:
+        raise TombstoneKeyUnavailable()
+    return key
+
+
+def _create_tombstone_key(data_dir: Path, connection: sqlite3.Connection | None) -> bytes:
+    from therapy.memory.store import (
+        record_tombstone_key_identity,
+        repair_before_tombstone_key_creation,
+        tombstone_key_fingerprint,
+        verify_tombstone_key,
+    )
+
+    key = (
+        read_existing_tombstone_key(data_dir) if connection is None
+        else read_verified_tombstone_key(data_dir, connection)
+    )
+    if key is not None:
         return key
+    path = confined_data_path(owner_key_directory(data_dir, connection) / TOMBSTONE_KEY_FILE)
+
+    repaired = connection is not None and repair_before_tombstone_key_creation(connection, data_dir)
     key = secrets.token_bytes(32)
     with write_fence.durable():
         try:
             descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
-            key = path.read_bytes()
-            if len(key) != 32:
-                raise RuntimeError(f"Invalid tombstone key length in {path}") from None
-            return key
+            existing = _read_tombstone_key(path)
+            if existing is None:
+                raise
+            if connection is not None:
+                verify_tombstone_key(connection, existing)
+            return existing
         with os.fdopen(descriptor, "wb") as output:
             output.write(key)
+    if connection is not None:
+        record_tombstone_key_identity(connection, key)
+        if repaired:
+            connection.execute(
+                "UPDATE observation_seal SET key_fingerprint = ? WHERE id = 1",
+                (tombstone_key_fingerprint(key),),
+            )
     return key
+
+
+def _require_tombstone_key(data_dir: Path, connection: sqlite3.Connection) -> bytes:
+    from therapy.memory.store import observation_write, privacy_history_exists
+
+    if connection.in_transaction:
+        return _create_tombstone_key(data_dir, connection)
+    connection.execute("BEGIN")
+    try:
+        key = read_verified_tombstone_key(data_dir, connection)
+    finally:
+        connection.rollback()
+    if key is not None:
+        return key
+    has_state = any(row[1] == "observation_state" for row in connection.execute("PRAGMA table_info(turns)"))
+    if has_state and privacy_history_exists(connection):
+        with observation_write(connection, data_dir):
+            pass
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        return _create_tombstone_key(data_dir, connection)
+
+
+def load_or_create_tombstone_key(
+    data_dir: Path, *, connection: sqlite3.Connection | None = None,
+) -> bytes:
+    """Load the key or create it after settling work that depends on its absence."""
+    check_compatibility(data_dir)
+    if connection is not None:
+        return _require_tombstone_key(data_dir, connection)
+    db = confined_sqlite_path(open_database_path(data_dir))
+    try:
+        db.stat()
+    except FileNotFoundError:
+        return _create_tombstone_key(data_dir, None)
+    with closing(sqlite3.connect(db, timeout=sqlite_timeout(30.0), factory=FencedConnection)) as reader:
+        reader.execute("PRAGMA foreign_keys=ON")
+        return _require_tombstone_key(data_dir, reader)
 
 
 def tombstone_digest(key: bytes, signature: str) -> str:
@@ -349,7 +446,8 @@ def _create_support_tables(connection: sqlite3.Connection) -> None:
             inbox_rows_removed INTEGER NOT NULL,
             summaries_removed INTEGER NOT NULL,
             research_documents_removed INTEGER NOT NULL,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            withdrawn_at TEXT
         )
         """
     )
@@ -480,14 +578,20 @@ def _database_dir(connection: sqlite3.Connection) -> Path:
 def _migrate_legacy_tombstones(connection: sqlite3.Connection) -> None:
     if not _table_exists(connection, "legacy_tombstones"):
         return
-    key = load_or_create_tombstone_key(_database_dir(connection))
+    rows = connection.execute(
+        "SELECT signature, created_at FROM legacy_tombstones ORDER BY created_at"
+    ).fetchall()
+    if not rows:
+        return
+    from therapy.memory.store import record_tombstone_key_identity
+
+    key = load_or_create_tombstone_key(_database_dir(connection), connection=connection)
+    record_tombstone_key_identity(connection, key)
     legacy_nodes = {
         int(row["id"]): row
         for row in connection.execute("SELECT id, type, statement FROM legacy_nodes")
     }
-    for row in connection.execute(
-        "SELECT signature, created_at FROM legacy_tombstones ORDER BY created_at"
-    ):
+    for row in rows:
         signature = str(row["signature"])
         kind, separator, remainder = signature.partition(":")
         if not separator or kind not in {"node", "edge"}:
@@ -1130,7 +1234,7 @@ def migrate_database(db_path: Path, *, create_backup: bool = True) -> Path | Non
     backup_failed = False
     try:
         db_path = confined_sqlite_path(db_path)
-        connection = sqlite3.connect(db_path, timeout=30.0, factory=FencedConnection)
+        connection = sqlite3.connect(db_path, timeout=sqlite_timeout(30.0), factory=FencedConnection)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         # `journal_mode=WAL` is persisted in the DB header, not per connection,
@@ -1245,6 +1349,14 @@ def migrate_database(db_path: Path, *, create_backup: bool = True) -> Path | Non
                     {"outcome": "success"},
                 )
                 current = migration.version
+            if (
+                _table_exists(connection, "privacy_purge_events")
+                and "withdrawn_at" not in _columns(connection, "privacy_purge_events")
+            ):
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    if "withdrawn_at" not in _columns(connection, "privacy_purge_events"):
+                        connection.execute("ALTER TABLE privacy_purge_events ADD COLUMN withdrawn_at TEXT")
             record_metric("therapy_schema_version", current, {"component": "knowledge"})
             return backup
     except Exception as exc:

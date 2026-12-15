@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import math
 import os
+import secrets
 import shutil
 import sqlite3
 import stat
@@ -24,10 +26,11 @@ import time
 import uuid
 import wave
 from array import array
+from bisect import bisect_right
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import lru_cache
 from io import BufferedReader, BytesIO
@@ -38,7 +41,12 @@ from typing import Final, Literal, NamedTuple, ParamSpec, TypeVar, cast
 from therapy import write_fence
 from therapy.accounts.catalog import deployment_root
 from therapy.control_format import check_compatibility
-from therapy.database import open_database_path, owner_generation
+from therapy.database import (
+    open_database_path,
+    owner_generation,
+    sqlite_busy_timeout,
+    sqlite_timeout,
+)
 from therapy.dialogue.persona import persona_for
 from therapy.dialogue.styles import (
     CONVERSATION_STYLES,
@@ -50,6 +58,13 @@ from therapy.extensions import (
     ReadingComfort,
     VoiceTiming,
     worker_policies,
+)
+from therapy.knowledge.schema import (
+    MAX_BOUNDARY_CHARS,
+    MAX_QUOTE_CHARS,
+    TombstoneKeyUnavailable,
+    normalize_statement,
+    read_existing_tombstone_key,
 )
 from therapy.lifecycle import (
     account_for_root,
@@ -87,6 +102,7 @@ from therapy.voice.recovery_policy import (
 from therapy.write_fence import FencedConnection
 
 _track_display_delivery: ContextVar[bool] = ContextVar("track_display_delivery", default=False)
+_include_causal_fields: ContextVar[bool] = ContextVar("include_causal_fields", default=False)
 type DisplayReservation = Literal["legacy", "wait", "reserved", "delivered", "deferred"]
 
 
@@ -191,6 +207,9 @@ class TurnWriteResult:
     turn_id: int
     inserted: bool
     emotion_anchor: EmotionAnchor | None = None
+    presentation_seq: int | None = field(default=None, compare=False)
+    legacy_observation: bool = field(default=False, compare=False)
+    observation_completed: bool = field(default=False, compare=False)
 
 
 #: A write that answers a user turn either holds the stored answer or lost to it.
@@ -224,6 +243,23 @@ class StoredClientTurn:
     session_id: str
     text: str
     language: str
+    turn_id: int | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True, slots=True)
+class BlockingUserTurn:
+    """The oldest earlier question that oldest-first admission waits behind."""
+
+    turn_id: int
+    modality: str
+    text: str
+    language: str
+    presentation_seq: int | None
+    client_turn_id: str | None
+    reconnect_attempt_count: int
+    reconnect_attempt_token: str | None
+    reconnect_attempt_expires: float | None
+    intake_owned: bool
 
 
 type VoiceIntakeState = Literal[
@@ -499,6 +535,14 @@ _SESSION_TURNS_PROJECTION = """
            audio_path, peaks, client_turn_id
     FROM turns
     WHERE session_id = ?
+"""
+_SESSION_TURNS_CAUSAL_PROJECTION = """
+    SELECT id, session_id, ts, role, modality, language, text,
+           audio_path, peaks, client_turn_id,
+           presentation_seq, answers_turn_id, covered_by_reply
+    FROM turns
+    WHERE session_id = ?
+    ORDER BY id ASC
 """
 _SESSION_TURNS_BY_INSERTION = _SESSION_TURNS_PROJECTION + "ORDER BY id ASC"
 _SESSION_PRESENTATION_WITH_RETRY = """
@@ -1171,6 +1215,8 @@ class MemoryStore:
         if self._voice_intake_max_bytes <= 0 or self._voice_intake_max_turns <= 0:
             raise ValueError("voice intake admission limits must be positive")
         self._thread_local = threading.local()
+        self._admitted_pending_voice_lock = threading.Lock()
+        self._admitted_pending_voice: dict[str, bool] = {}
         self._init_schema()
         self._quality_archive = (self._db_path.absolute(), self.data_dir.absolute())
         self._quality_wake_root = deployment_root(self.data_dir)
@@ -1192,7 +1238,7 @@ class MemoryStore:
         if connection is None:
             connection = sqlite3.connect(
                 confined_sqlite_path(self._db_path),
-                timeout=CONNECT_TIMEOUT_S,
+                timeout=sqlite_timeout(CONNECT_TIMEOUT_S),
                 factory=FencedConnection,
             )
             connection.row_factory = sqlite3.Row
@@ -1203,9 +1249,12 @@ class MemoryStore:
             connection.execute("PRAGMA synchronous=FULL")
             # Disable auto-checkpoint; maintenance truncates the WAL explicitly.
             connection.execute("PRAGMA wal_autocheckpoint=0")
+            if sqlite_timeout(CONNECT_TIMEOUT_S) != CONNECT_TIMEOUT_S:
+                connection.execute(f"PRAGMA busy_timeout={int(CONNECT_TIMEOUT_S * 1000)}")
             self._thread_local.conn = connection
         try:
-            yield connection
+            with sqlite_busy_timeout(connection):
+                yield connection
         except Exception:
             self._invalidate_connection()
             raise
@@ -1572,6 +1621,33 @@ class MemoryStore:
             self._install_answers_turn_id_index(connection)
             if "reconnect_history_settled" not in turns_columns:
                 self._settle_legacy_reconnect_history(connection)
+            if "observation_state" not in turns_columns:
+                with _voice_write(connection):
+                    if not any(
+                        row["name"] == "observation_state"
+                        for row in connection.execute("PRAGMA table_info(turns)")
+                    ):
+                        connection.execute(
+                            "ALTER TABLE turns ADD COLUMN observation_state TEXT"
+                        )
+                        if privacy_history_exists(connection):
+                            connection.execute(
+                                "UPDATE turns SET observation_state = 'recorded' "
+                                "WHERE role = 'user'"
+                            )
+            # A damaged key leaves observation repair pending while the database opens.
+            with suppress(TombstoneKeyUnavailable):
+                if not observation_seal_current(connection, self.data_dir):
+                    with observation_write(connection, self.data_dir, enforce_process=True):
+                        pass
+            if _table_present(connection, "observation_inbox") and any(
+                not _table_present(connection, table)
+                for table in (
+                    "observation_sources", "ambiguous_observation_turns", "ambiguous_observations"
+                )
+            ):
+                with _voice_write(connection):
+                    ensure_observation_sources(connection)
             intake_columns = {
                 row["name"]
                 for row in connection.execute("PRAGMA table_info(voice_intake)")
@@ -2718,6 +2794,15 @@ class MemoryStore:
                 )
                 if claimed.rowcount != 1:
                     return []
+                # A transcript an earlier build stored before it owed observations
+                # owes one now, durably, whatever becomes of this claim.
+                if observation_seal_current(connection, self.data_dir):
+                    connection.execute(
+                        "UPDATE turns SET observation_state = 'pending' "
+                        "WHERE role = 'user' AND modality = 'voice' AND client_turn_id = ? "
+                        "AND session_id = ? AND observation_state IS NULL",
+                        (turn_id, session_id),
+                    )
                 claimed_row = connection.execute(
                     """
                     SELECT client_turn_id, session_id, session_ordinal, NULL AS pcm,
@@ -3925,11 +4010,13 @@ class MemoryStore:
                             " (SELECT id FROM turns WHERE session_id = ?)",
                             (session_id,),
                         )
+                    max_turn_id = current_max_user_turn_id(connection)
                     cursor = connection.execute(
                         "DELETE FROM sessions WHERE id = ?", (session_id,)
                     )
                     if cursor.rowcount:
                         _detach_insight_deliveries(connection, session_id)
+                        _lower_observation_turn_watermark(connection, max_turn_id)
                     connection.execute(
                         "INSERT OR IGNORE INTO session_deletions (id) VALUES (?)",
                         (session_id,),
@@ -4163,6 +4250,7 @@ class MemoryStore:
         audio: bytes | None = None,
         sample_rate: int = 16000,
         client_turn_id: str | None = None,
+        pending_observation: bool = False,
     ) -> int:
         """Insert or resolve a turn while preserving the integer return contract.
 
@@ -4175,6 +4263,8 @@ class MemoryStore:
             audio: Raw little-endian int16 PCM bytes to archive as a mono WAV.
             sample_rate: WAV framerate used when `audio` is provided.
             client_turn_id: Client id used to recognize a replayed voice turn.
+            pending_observation: Store a user turn's observation as owed, so a
+                crash before it is written leaves the obligation durable.
 
         Returns:
             The persisted turn id.
@@ -4193,6 +4283,7 @@ class MemoryStore:
             audio=audio,
             sample_rate=sample_rate,
             client_turn_id=client_turn_id,
+            pending_observation=pending_observation,
         ).turn_id
 
     def accept_http_turn(
@@ -4203,14 +4294,28 @@ class MemoryStore:
         with self._connect() as connection, _voice_write(connection, enforce_process=False):
             if owner_generation(connection) != expected_generation:
                 raise StaleTranscriptGenerationError("Transcript changed before acceptance")
+            seal_current = observation_seal_current(connection, self.data_dir)
             if submission_id is not None:
                 row = connection.execute(
-                    "SELECT id, session_id, text, language FROM turns "
+                    "SELECT id, session_id, text, language, presentation_seq, observation_state "
+                    "FROM turns "
                     "WHERE client_turn_id = ? AND role = 'user' AND modality = 'text'",
                     (submission_id,),
                 ).fetchone()
                 if row is not None:
-                    return row["session_id"], TurnWriteResult(row["id"], False), row["text"], row["language"]
+                    return (
+                        row["session_id"],
+                        TurnWriteResult(
+                            row["id"],
+                            False,
+                            presentation_seq=cast(int | None, row["presentation_seq"]),
+                            legacy_observation=row["observation_state"] is None,
+                            observation_completed=str(row["observation_state"] or "")
+                            == "recorded",
+                        ),
+                        row["text"],
+                        row["language"],
+                    )
             now = _utc_now()
             if session_id is None:
                 session_id = uuid.uuid4().hex
@@ -4222,20 +4327,77 @@ class MemoryStore:
                 )
             elif connection.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is None:
                 raise KeyError(session_id)
-            row = connection.execute(
-                """
-                INSERT INTO turns (session_id, ts, role, modality, language, text, client_turn_id, presentation_seq)
-                VALUES (?, ?, 'user', 'text', ?, ?, ?, ?) RETURNING id
-                """,
-                (session_id, now, language, text, submission_id, _next_presentation_seq(connection, session_id)),
-            ).fetchone()
+            stored_client_turn_id = (
+                submission_id
+                if submission_id is not None
+                else f"http-text:{secrets.token_hex(16)}"
+            )
+            presentation_seq = _next_presentation_seq(connection, session_id)
+            suppressed_at_accept = matches_never_store(connection, text)
+            if suppressed_at_accept:
+                row = connection.execute(
+                    """
+                    INSERT INTO turns (
+                        session_id, ts, role, modality, language, text,
+                        client_turn_id, presentation_seq, observation_state
+                    )
+                    VALUES (?, ?, 'user', 'text', ?, ?, ?, ?, 'recorded') RETURNING id
+                    """,
+                    (
+                        session_id,
+                        now,
+                        language,
+                        text,
+                        stored_client_turn_id,
+                        presentation_seq,
+                    ),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    """
+                    INSERT INTO turns (
+                        session_id, ts, role, modality, language, text,
+                        client_turn_id, presentation_seq, observation_state
+                    )
+                    VALUES (?, ?, 'user', 'text', ?, ?, ?, ?, 'pending') RETURNING id
+                    """,
+                    (
+                        session_id,
+                        now,
+                        language,
+                        text,
+                        stored_client_turn_id,
+                        presentation_seq,
+                    ),
+                ).fetchone()
             assert row is not None
             title = provisional_title(text)
             if title:
                 connection.execute("UPDATE sessions SET title = ? WHERE id = ? AND title IS NULL", (title, session_id))
             turn_id = cast(int, row["id"])
+            if seal_current:
+                _advance_observation_turn_watermark(connection, turn_id)
+        if suppressed_at_accept:
+            from therapy.observability import telemetry
+
+            telemetry.record_metric(
+                "therapy_never_store_suppressions_total",
+                1,
+                {"table_class": "turn"},
+            )
         wake_user_commit(self.data_dir, session_id, turn_id, expected_generation)
-        return session_id, TurnWriteResult(turn_id, True), text, language
+        return (
+            session_id,
+            TurnWriteResult(
+                turn_id,
+                True,
+                presentation_seq=presentation_seq,
+                legacy_observation=False,
+                observation_completed=suppressed_at_accept,
+            ),
+            text,
+            language,
+        )
 
     @_traced_storage("memory", "add_turn")
     def add_turn_once(
@@ -4252,6 +4414,7 @@ class MemoryStore:
         voice_intake_claim: str | None = None,
         expected_generation: str | None = None,
         emotion_recording: EmotionRecording | None = None,
+        pending_observation: bool = False,
     ) -> TurnWriteResult:
         """Atomically insert a turn or resolve its existing client identity.
 
@@ -4265,6 +4428,8 @@ class MemoryStore:
             sample_rate: WAV framerate used when `audio` is provided.
             client_turn_id: Client id used to recognize a replayed voice turn.
             voice_intake_claim: Fencing token for accepted raw-audio work.
+            pending_observation: Store a user turn's observation as owed, so a
+                crash before it is written leaves the obligation durable.
 
         Returns:
             The durable turn id and whether this call inserted the row.
@@ -4331,13 +4496,26 @@ class MemoryStore:
                             "voice intake claim is no longer current"
                         )
                 ts = _utc_now()
+                presentation_seq = _turn_presentation_seq(
+                    connection, session_id, client_turn_id
+                )
+                observation_state: str | None = None
+                seal_current = role == "user" and observation_seal_current(connection, self.data_dir)
+                if role == "user":
+                    if matches_never_store(connection, text):
+                        observation_state = "recorded"
+                    elif pending_observation or (
+                        modality == "text"
+                        and (client_turn_id or "").startswith("webrtc-text:")
+                    ):
+                        observation_state = "pending"
                 cursor = connection.execute(
                     """
                     INSERT INTO turns (
                         session_id, ts, role, modality, language, text,
-                        client_turn_id, presentation_seq
+                        client_turn_id, presentation_seq, observation_state
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(client_turn_id) WHERE client_turn_id IS NOT NULL
                     DO NOTHING
                     RETURNING id
@@ -4350,7 +4528,8 @@ class MemoryStore:
                         language,
                         text,
                         client_turn_id,
-                        _turn_presentation_seq(connection, session_id, client_turn_id),
+                        presentation_seq,
+                        observation_state,
                     ),
                 )
                 inserted_row = cursor.fetchone()
@@ -4358,7 +4537,7 @@ class MemoryStore:
                     if client_turn_id is None:
                         raise RuntimeError("SQLite did not return a turn id")
                     existing_row = connection.execute(
-                        "SELECT id FROM turns WHERE client_turn_id = ?",
+                        "SELECT id, presentation_seq FROM turns WHERE client_turn_id = ?",
                         (client_turn_id,),
                     ).fetchone()
                     if existing_row is None:
@@ -4366,9 +4545,13 @@ class MemoryStore:
                             "SQLite did not resolve the existing turn id"
                         )
                     return TurnWriteResult(
-                        turn_id=cast(int, existing_row["id"]), inserted=False
+                        turn_id=cast(int, existing_row["id"]),
+                        inserted=False,
+                        presentation_seq=cast(int | None, existing_row["presentation_seq"]),
                     )
                 turn_id = cast(int, inserted_row["id"])
+                if seal_current:
+                    _advance_observation_turn_watermark(connection, turn_id)
                 if notify:
                     generation = owner_generation(connection)
                 if can_anchor and recording is not None and _emotion_intake_matches(connection, recording):
@@ -4418,9 +4601,22 @@ class MemoryStore:
 
         if generation is not None:
             wake_user_commit(self.data_dir, session_id, turn_id, generation)
+        if observation_state == "recorded":
+            from therapy.observability import telemetry
+
+            telemetry.record_metric(
+                "therapy_never_store_suppressions_total",
+                1,
+                {"table_class": "turn"},
+            )
         if role == "user" and archive_path is not None:
             observe_archived_audio(self._quality_archive, wake_root=self._quality_wake_root)
-        return TurnWriteResult(turn_id=turn_id, inserted=True, emotion_anchor=anchor)
+        return TurnWriteResult(
+            turn_id=turn_id,
+            inserted=True,
+            emotion_anchor=anchor,
+            presentation_seq=presentation_seq,
+        )
 
     def client_turn_delivered(self, client_turn_id: str | None) -> bool:
         """Whether a non-null client turn id was durably stored."""
@@ -4443,7 +4639,7 @@ class MemoryStore:
         with self._connect() as connection:
             row = connection.execute(
                 """
-                SELECT session_id, text, language
+                SELECT id, session_id, text, language
                 FROM turns
                 WHERE client_turn_id = ? AND role = 'user'
                 LIMIT 1
@@ -4456,6 +4652,7 @@ class MemoryStore:
             session_id=cast(str, row["session_id"]),
             text=cast(str, row["text"]),
             language=cast(str, row["language"]),
+            turn_id=cast(int, row["id"]),
         )
 
     def set_turn_audio(
@@ -4614,6 +4811,38 @@ class MemoryStore:
                 (session_id, turn_id),
             ).fetchone()
         return cast(int | None, row["presentation_seq"]) if row is not None else None
+
+    def turn_id_for_client_turn(
+        self, session_id: str, client_turn_id: str
+    ) -> int | None:
+        """Return the durable user turn id for `(session_id, client_turn_id)`, if stored."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT id FROM turns
+                WHERE session_id = ? AND client_turn_id = ? AND role = 'user'
+                LIMIT 1
+                """,
+                (session_id, client_turn_id),
+            ).fetchone()
+        return int(row["id"]) if row is not None else None
+
+    def has_earlier_pending_voice_intakes(
+        self, session_id: str, before_presentation_seq: int
+    ) -> bool:
+        """Whether an earlier voice intake is still queued or transcribing."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM voice_intake
+                WHERE session_id = ?
+                  AND presentation_seq < ?
+                  AND state IN ('pending_transcription', 'transcribing')
+                LIMIT 1
+                """,
+                (session_id, before_presentation_seq),
+            ).fetchone()
+        return row is not None
 
     def turn_audio_duration_ms(self, session_id: str, turn_id: int) -> int | None:
         """Duration of the committed archive for a live or late publication."""
@@ -5072,9 +5301,12 @@ class MemoryStore:
 
     def retire_exhausted_reconnect_answer(
         self, session_id: str, *, turn_id: int | None = None,
+        expected_generation: str | None = None, track_display: bool | None = None,
     ) -> tuple[int, str] | None:
         """Settle the exhausted head if its last admitted worker died."""
         with self._connect() as connection, _voice_write(connection):
+            if expected_generation is not None and owner_generation(connection) != expected_generation:
+                return None
             expired = connection.execute(
                 """
                 SELECT question.id, question.language FROM turns AS question
@@ -5091,9 +5323,30 @@ class MemoryStore:
             ).fetchone()
             if expired is None:
                 return None
-            return _record_reconnect_failure(
-                connection, session_id, cast(int, expired["id"]), cast(str, expired["language"]),
-            )
+            if track_display is None:
+                return _record_reconnect_failure(
+                    connection, session_id, cast(int, expired["id"]), cast(str, expired["language"]),
+                )
+            with track_display_delivery(track_display):
+                return _record_reconnect_failure(
+                    connection, session_id, cast(int, expired["id"]), cast(str, expired["language"]),
+                )
+
+    def is_turn_exhausted(self, session_id: str, turn_id: int) -> bool:
+        """Whether an unsettled question used every attempt and holds no live reservation."""
+        with self._connect() as connection:
+            return connection.execute(
+                """
+                SELECT 1 FROM turns AS question
+                WHERE question.id = ? AND question.session_id = ? AND question.role = 'user'
+                  AND question.reconnect_failure_turn IS NULL
+                  AND question.reconnect_attempt_count >= ?
+                  AND (question.reconnect_attempt_expires IS NULL OR question.reconnect_attempt_expires <= ?)
+                  AND question.reconnect_history_settled = 0 AND question.covered_by_reply IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = question.id)
+                """,
+                (turn_id, session_id, VOICE_RECOVERY_ATTEMPTS, time.time()),
+            ).fetchone() is not None
 
     def reconnect_answer(self, session_id: str, user_turn_id: int) -> VoiceReplyWriteResult | None:
         """Read the canonical answer to replay when a courtesy loses before admission."""
@@ -5136,14 +5389,14 @@ class MemoryStore:
     def admit_reconnect_answer(
         self, session_id: str, user_turn_id: int, token: str, *,
         hold_seconds: float, refund_window_seconds: float = 0.0, expected_generation: str | None = None,
-        oldest_first: bool = False,
+        oldest_first: bool = False, allow_earlier_pending_voice: bool = False,
     ) -> bool:
         """Reserve a reply attempt and retain the first verified-refund horizon."""
         with self._connect() as connection, _voice_write(connection):
             if expected_generation is not None and owner_generation(connection) != expected_generation:
                 raise StaleTranscriptGenerationError("Transcript changed before admission")
             now = time.time()
-            return connection.execute(
+            admitted = connection.execute(
                 """
                 UPDATE turns AS question SET reconnect_attempt_count = reconnect_attempt_count + 1,
                     reconnect_attempt_token = ?, reconnect_attempt_expires = ?,
@@ -5163,19 +5416,48 @@ class MemoryStore:
                             AND older.reconnect_failure_turn IS NULL
                             AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = older.id)
                       )
-                      AND NOT EXISTS (
+                      AND (? OR NOT EXISTS (
                           SELECT 1 FROM voice_intake AS intake
                           WHERE intake.session_id = question.session_id
                             AND intake.presentation_seq < question.presentation_seq
                             AND intake.state IN ('pending_transcription', 'transcribing')
-                      )
+                      ))
                   ))
                 """,
                 (
                     token, now + hold_seconds, now + refund_window_seconds,
-                    user_turn_id, session_id, VOICE_RECOVERY_ATTEMPTS, now, oldest_first,
+                    user_turn_id, session_id, VOICE_RECOVERY_ATTEMPTS, now,
+                    oldest_first, allow_earlier_pending_voice,
                 ),
             ).rowcount == 1
+            if admitted:
+                has_pending_voice = bool(
+                    allow_earlier_pending_voice
+                    and connection.execute(
+                        """
+                        SELECT 1 FROM voice_intake AS intake
+                        JOIN turns AS question
+                          ON question.id = ? AND question.session_id = intake.session_id
+                        WHERE intake.session_id = ?
+                          AND intake.presentation_seq < question.presentation_seq
+                          AND intake.state IN ('pending_transcription', 'transcribing')
+                        LIMIT 1
+                        """,
+                        (user_turn_id, session_id),
+                    ).fetchone()
+                    is not None
+                )
+                with self._admitted_pending_voice_lock:
+                    self._admitted_pending_voice[token] = has_pending_voice
+                    if len(self._admitted_pending_voice) > 512:
+                        oldest_key = next(iter(self._admitted_pending_voice))
+                        self._admitted_pending_voice.pop(oldest_key, None)
+            return admitted
+
+    def consume_admitted_pending_voice(self, token: str) -> bool | None:
+        """Consume whether an earlier pending voice intake existed inside the admission transaction."""
+        with self._admitted_pending_voice_lock:
+            return self._admitted_pending_voice.pop(token, None)
 
     def reconnect_lease_expiry(self, session_id: str, turn_id: int) -> float | None:
         """Read the current reservation, including a reservation on the last attempt."""
@@ -5319,9 +5601,60 @@ class MemoryStore:
             row = connection.execute(sql + " ORDER BY question.presentation_seq, question.id LIMIT 1", parameters).fetchone()
         return None if row is None else cast(int, row["id"])
 
+    def oldest_blocking_user_turn(
+        self, session_id: str, *, before_turn_id: int
+    ) -> BlockingUserTurn | None:
+        """The earlier question that `admit_reconnect_answer(oldest_first=True)` waits behind."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT older.id, older.modality, older.text, older.language,
+                       older.presentation_seq, older.client_turn_id,
+                       older.reconnect_attempt_count, older.reconnect_attempt_token,
+                       older.reconnect_attempt_expires,
+                       EXISTS (
+                           SELECT 1 FROM voice_intake
+                           WHERE session_id = older.session_id
+                             AND client_turn_id = older.client_turn_id
+                       ) AS intake_owned
+                FROM turns AS question
+                JOIN turns AS older ON older.session_id = question.session_id
+                WHERE question.id = ? AND question.session_id = ?
+                  AND older.role = 'user'
+                  AND (older.presentation_seq, older.id) < (question.presentation_seq, question.id)
+                  AND older.reconnect_history_settled = 0 AND older.covered_by_reply IS NULL
+                  AND older.reconnect_failure_turn IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM turns WHERE answers_turn_id = older.id)
+                ORDER BY older.presentation_seq, older.id
+                LIMIT 1
+                """,
+                (before_turn_id, session_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return BlockingUserTurn(
+            turn_id=cast(int, row["id"]),
+            modality=str(row["modality"]),
+            text=str(row["text"] or ""),
+            language=str(row["language"] or "en"),
+            presentation_seq=cast(int | None, row["presentation_seq"]),
+            client_turn_id=cast(str | None, row["client_turn_id"]),
+            reconnect_attempt_count=int(row["reconnect_attempt_count"] or 0),
+            reconnect_attempt_token=cast(str | None, row["reconnect_attempt_token"]),
+            reconnect_attempt_expires=cast(float | None, row["reconnect_attempt_expires"]),
+            intake_owned=bool(row["intake_owned"]),
+        )
+
     def resolved_http_history(self, session_id: str, before_turn_id: int) -> list[RowDict]:
         """Read prior resolved questions and their replies without other owed work."""
-        with self._connect() as connection:
+        history, _ = self.resolved_http_history_with_pending_voice(session_id, before_turn_id)
+        return history
+
+    def resolved_http_history_with_pending_voice(
+        self, session_id: str, before_turn_id: int
+    ) -> tuple[list[RowDict], bool]:
+        """Read prior resolved history and whether an earlier pending voice intake exists in the same snapshot."""
+        with self.read_snapshot(), self._connect() as connection:
             rows = connection.execute(
                 """
                 WITH earlier AS (
@@ -5335,7 +5668,9 @@ class MemoryStore:
                            COALESCE(earlier.covered_by_reply, earlier.reconnect_failure_turn, answer.id) AS reply_id
                     FROM earlier LEFT JOIN turns AS answer ON answer.answers_turn_id = earlier.id
                 )
-                SELECT turn.role, turn.text FROM turns AS turn
+                SELECT turn.id, turn.role, turn.text, turn.presentation_seq,
+                       turn.answers_turn_id, turn.covered_by_reply
+                FROM turns AS turn
                 WHERE turn.session_id = ? AND (
                     turn.id IN (SELECT id FROM resolved WHERE reconnect_history_settled = 1 OR reply_id IS NOT NULL)
                     OR turn.id IN (SELECT reply_id FROM resolved)
@@ -5344,8 +5679,176 @@ class MemoryStore:
                 ORDER BY turn.id
                 """,
                 (before_turn_id, session_id, session_id, before_turn_id),
+            ).fetchall()
+            has_pending_voice = (
+                connection.execute(
+                    """
+                    SELECT 1 FROM voice_intake AS intake
+                    JOIN turns AS target
+                      ON target.id = ? AND target.session_id = intake.session_id
+                    WHERE intake.session_id = ?
+                      AND intake.presentation_seq < target.presentation_seq
+                      AND intake.state IN ('pending_transcription', 'transcribing')
+                    LIMIT 1
+                    """,
+                    (before_turn_id, session_id),
+                ).fetchone()
+                is not None
             )
-            return [dict(row) for row in rows]
+            raw = [dict(row) for row in rows]
+        # Order turns in O(N log N) preserving causal reply order, co-covered
+        # presentation_seq groups, and late-arriving voice turns answered separately.
+        from bisect import bisect_right
+
+        reply_for_user: dict[int, int] = {}
+        min_user_by_reply: dict[int, int] = {}
+        user_pseq: dict[int, int] = {}
+        user_ids: list[int] = []
+        legacy_assistants: list[int] = []
+        max_asst_id = 0
+        for item in raw:
+            tid = item.get("id")
+            if not isinstance(tid, int):
+                continue
+            raw_pseq = item.get("presentation_seq")
+            pseq = raw_pseq if isinstance(raw_pseq, int) else tid
+            if item.get("role") == "assistant":
+                if tid > max_asst_id:
+                    max_asst_id = tid
+                answered = item.get("answers_turn_id")
+                if isinstance(answered, int):
+                    reply_for_user[answered] = tid
+                else:
+                    legacy_assistants.append(tid)
+            elif item.get("role") == "user":
+                user_ids.append(tid)
+                user_pseq[tid] = pseq
+                covered = item.get("covered_by_reply")
+                if isinstance(covered, int):
+                    reply_for_user[tid] = covered
+        legacy_assistants.sort()
+        user_ids.sort()
+        for uid, rid in reply_for_user.items():
+            if uid < rid:
+                prev_min = min_user_by_reply.get(rid)
+                if prev_min is None or uid < prev_min:
+                    min_user_by_reply[rid] = uid
+        # O(N) inversion detection: track the two highest presentation_seq values
+        # seen so far from distinct reply groups.
+        late_replies: set[int] = set()
+        max1_pseq, max1_reply = -1, None
+        max2_pseq, max2_reply = -1, None
+        for uid in user_ids:
+            my_pseq = user_pseq[uid]
+            my_reply = reply_for_user.get(uid)
+            if my_reply is not None and uid < my_reply:
+                earlier_max = (
+                    max1_pseq
+                    if max1_reply is not None and max1_reply != my_reply
+                    else (
+                        max2_pseq
+                        if max2_reply is not None and max2_reply != my_reply
+                        else -1
+                    )
+                )
+                if earlier_max > my_pseq:
+                    late_replies.add(my_reply)
+                if my_pseq > max1_pseq:
+                    if my_reply != max1_reply:
+                        max2_pseq, max2_reply = max1_pseq, max1_reply
+                    max1_pseq, max1_reply = my_pseq, my_reply
+                elif my_reply != max1_reply and my_pseq > max2_pseq:
+                    max2_pseq, max2_reply = my_pseq, my_reply
+        unanswered_ids = [
+            uid
+            for uid in user_ids
+            if uid not in reply_for_user
+            and bisect_right(legacy_assistants, uid) == len(legacy_assistants)
+        ]
+        unanswered_anchor = (
+            max(max_asst_id + 1, min(unanswered_ids))
+            if unanswered_ids
+            else max_asst_id + 1
+        )
+
+        def _order_key(item: dict[str, object]) -> tuple[int, int, int, int]:
+            tid = cast(int, item["id"])
+            raw_pseq = item.get("presentation_seq")
+            pseq = raw_pseq if isinstance(raw_pseq, int) else tid
+            if item.get("role") == "assistant":
+                return (tid, 1, pseq, tid)
+            rid = reply_for_user.get(tid)
+            if rid is not None:
+                if tid > rid:
+                    return (rid, 2, pseq, tid)
+                if rid in late_replies:
+                    return (rid, 0, pseq, tid)
+                anchor = min_user_by_reply.get(rid, tid)
+                return (anchor, 0, pseq, tid)
+            leg_idx = bisect_right(legacy_assistants, tid)
+            if leg_idx < len(legacy_assistants):
+                return (legacy_assistants[leg_idx], 0, pseq, tid)
+            return (unanswered_anchor, 0, pseq, tid)
+
+        raw.sort(key=_order_key)
+        return [{"role": item["role"], "text": item["text"]} for item in raw], has_pending_voice
+
+    def active_later_reconnect_turn_ids(
+        self, session_id: str, after_pseq: int
+    ) -> tuple[int, ...]:
+        """Return unanswered user turns accepted after `after_pseq` with an active HTTP/reconnect reservation."""
+        now = time.time()
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id FROM turns AS question
+                WHERE question.session_id = ?
+                  AND question.role = 'user'
+                  AND question.presentation_seq > ?
+                  AND question.reconnect_history_settled = 0
+                  AND question.covered_by_reply IS NULL
+                  AND question.reconnect_failure_turn IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM turns AS ans WHERE ans.answers_turn_id = question.id
+                  )
+                  AND question.reconnect_attempt_token IS NOT NULL
+                  AND question.reconnect_attempt_expires > ?
+                ORDER BY question.presentation_seq ASC, question.id ASC
+                """,
+                (session_id, after_pseq, now),
+            ).fetchall()
+        return tuple(int(row["id"]) for row in rows)
+
+    def unanswered_later_text_turns(
+        self, session_id: str, after_pseq: int
+    ) -> list[RowDict]:
+        """Return unanswered, unreserved typed user turns accepted after `after_pseq`."""
+        now = time.time()
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, session_id, ts, role, modality, language, text,
+                       presentation_seq
+                FROM turns AS question
+                WHERE question.session_id = ?
+                  AND question.role = 'user'
+                  AND question.modality = 'text'
+                  AND question.presentation_seq > ?
+                  AND question.reconnect_history_settled = 0
+                  AND question.covered_by_reply IS NULL
+                  AND question.reconnect_failure_turn IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM turns AS ans WHERE ans.answers_turn_id = question.id
+                  )
+                  AND (
+                      question.reconnect_attempt_token IS NULL
+                      OR question.reconnect_attempt_expires <= ?
+                  )
+                ORDER BY question.presentation_seq ASC, question.id ASC
+                """,
+                (session_id, after_pseq, now),
+            ).fetchall()
+        return [_row_dict(row) for row in rows]
 
     def session_turns(self, session_id: str) -> list[RowDict]:
         """Return a session's turns in durable insertion order.
@@ -5353,7 +5856,20 @@ class MemoryStore:
         This is causal order -- a reply follows exactly what had been stored
         when it was archived -- which is what model context must rebuild.
         """
-        return self._session_turn_rows(_SESSION_TURNS_BY_INSERTION, session_id)
+        query = (
+            _SESSION_TURNS_CAUSAL_PROJECTION
+            if _include_causal_fields.get()
+            else _SESSION_TURNS_BY_INSERTION
+        )
+        return self._session_turn_rows(query, session_id)
+
+    def session_turns_with_causal_fields(self, session_id: str) -> list[RowDict]:
+        """Return durable turns with presentation_seq and reply linkage in one snapshot."""
+        token = _include_causal_fields.set(True)
+        try:
+            return self.session_turns(session_id)
+        finally:
+            _include_causal_fields.reset(token)
 
     def session_turns_with_emotion_anchors(
         self, session_id: str, anchors: tuple[EmotionAnchor, ...],
@@ -5361,7 +5877,7 @@ class MemoryStore:
         """Read the normal context and confirm its note anchors in one snapshot."""
         with self._connect() as connection, connection:
             connection.execute("BEGIN")
-            rows = connection.execute(_SESSION_TURNS_BY_INSERTION, (session_id,)).fetchall()
+            rows = connection.execute(_SESSION_TURNS_CAUSAL_PROJECTION, (session_id,)).fetchall()
             generation = owner_generation(connection)
         by_id = {row["id"]: row for row in rows}
         confirmed: set[int] = set()
@@ -5656,6 +6172,588 @@ def _session_deleted(connection: sqlite3.Connection, session_id: str) -> bool:
         "SELECT 1 FROM session_deletions WHERE id = ?", (session_id,)
     ).fetchone()
     return row is not None
+
+
+def _table_present(connection: sqlite3.Connection, table: str) -> bool:
+    return connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone() is not None
+
+
+def matches_never_store(connection: sqlite3.Connection, text: str) -> bool:
+    """Whether an active never_store rule covers these words, read in the caller's transaction."""
+    lowered = text.strip().casefold()
+    if not lowered or not _table_present(connection, "boundaries"):
+        return False
+    return any(
+        str(row[0]).casefold() in lowered
+        for row in connection.execute("SELECT value FROM boundaries WHERE kind = 'never_store'")
+        if row[0]
+    )
+
+
+def privacy_history_exists(connection: sqlite3.Connection) -> bool:
+    """Whether a purge ran or a never_store rule exists, so an old turn may hide a suppression."""
+    if _table_present(connection, "privacy_purge_events") and connection.execute(
+        "SELECT 1 FROM privacy_purge_events LIMIT 1"
+    ).fetchone() is not None:
+        return True
+    if not any(row[1] == "kind" for row in connection.execute("PRAGMA table_info(boundaries)")):
+        return False
+    return connection.execute(
+        "SELECT 1 FROM boundaries WHERE kind = 'never_store' LIMIT 1"
+    ).fetchone() is not None
+
+
+OBSERVATION_SEAL_VERSION: Final = 4
+
+
+def ensure_observation_seal_schema(connection: sqlite3.Connection) -> None:
+    """Add the seal fields without breaking readers of an older seal."""
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS observation_seal "
+        "(id INTEGER PRIMARY KEY CHECK(id = 1), version INTEGER NOT NULL)"
+    )
+    columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(observation_seal)")}
+    for name, definition in (
+        ("generation", "TEXT NOT NULL DEFAULT ''"),
+        ("max_purge_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("max_turn_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("key_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if name not in columns:
+            connection.execute(f"ALTER TABLE observation_seal ADD COLUMN {name} {definition}")
+
+
+def current_max_purge_id(connection: sqlite3.Connection) -> int:
+    """The newest purge event's id in the caller's view, 0 when none ran."""
+    if not _table_present(connection, "privacy_purge_events"):
+        return 0
+    row = connection.execute("SELECT COALESCE(MAX(id), 0) FROM privacy_purge_events").fetchone()
+    return int(row[0])
+
+
+def current_max_user_turn_id(connection: sqlite3.Connection) -> int:
+    """The newest user turn in the caller's view, 0 when none exists."""
+    columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(turns)")}
+    if not {"id", "role"} <= columns:
+        return 0
+    row = connection.execute("SELECT COALESCE(MAX(id), 0) FROM turns WHERE role = 'user'").fetchone()
+    return int(row[0])
+
+
+def tombstone_key_fingerprint(key: bytes) -> str:
+    return hmac.new(key, b"tombstone-key-check", "sha256").hexdigest()
+
+
+def authoritative_tombstone_key_fingerprint(connection: sqlite3.Connection) -> str | None:
+    if not _table_present(connection, "tombstone_key_identity"):
+        return None
+    row = connection.execute(
+        "SELECT fingerprint FROM tombstone_key_identity WHERE generation = ? AND authoritative = 1",
+        (owner_generation(connection),),
+    ).fetchone()
+    return str(row[0]) if row is not None else None
+
+
+def verify_tombstone_key(connection: sqlite3.Connection, key: bytes) -> str:
+    """Reject a key that conflicts with a known digest writer for this generation."""
+    fingerprint = tombstone_key_fingerprint(key)
+    expected = authoritative_tombstone_key_fingerprint(connection)
+    if expected is not None and not hmac.compare_digest(expected, fingerprint):
+        raise TombstoneKeyUnavailable()
+    return fingerprint
+
+
+def record_tombstone_key_identity(connection: sqlite3.Connection, key: bytes) -> None:
+    """Record the key used to create or verify digests in this generation."""
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS tombstone_key_identity ("
+        "generation TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, "
+        "authoritative INTEGER NOT NULL DEFAULT 0)"
+    )
+    connection.execute(
+        "INSERT INTO tombstone_key_identity (generation, fingerprint, authoritative) VALUES (?, ?, 1) "
+        "ON CONFLICT(generation) DO UPDATE SET fingerprint = excluded.fingerprint, authoritative = 1 "
+        "WHERE fingerprint != excluded.fingerprint OR authoritative != 1",
+        (owner_generation(connection), tombstone_key_fingerprint(key)),
+    )
+
+
+class _ObservationSeal(NamedTuple):
+    version: int
+    generation: str
+    purge_id: int
+    turn_id: int
+    key_fingerprint: str
+
+
+def _observation_seal_row(connection: sqlite3.Connection) -> _ObservationSeal:
+    columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(observation_seal)")}
+    if not columns:
+        return _ObservationSeal(0, "", 0, 0, "")
+    generation = "generation" if "generation" in columns else "''"
+    purge = "max_purge_id" if "max_purge_id" in columns else "0"
+    turn = "max_turn_id" if "max_turn_id" in columns else "0"
+    key = "key_fingerprint" if "key_fingerprint" in columns else "''"
+    row = connection.execute(
+        f"SELECT version, {generation}, {purge}, {turn}, {key} FROM observation_seal WHERE id = 1"  # noqa: S608
+    ).fetchone()
+    if row is None:
+        return _ObservationSeal(0, "", 0, 0, "")
+    version, generation, purge, turn, key = row
+    if type(version) is not int or type(purge) is not int or type(turn) is not int:
+        raise ValueError("Observation seal version and watermarks must be integers")
+    return _ObservationSeal(version, str(generation), purge, turn, str(key))
+
+
+def observation_seal_version(connection: sqlite3.Connection) -> int:
+    """The observation seal this database completed, 0 before any."""
+    return _observation_seal_row(connection).version
+
+
+def observation_seal_current(connection: sqlite3.Connection, data_dir: Path | None = None) -> bool:
+    """Whether the seal still covers this generation, purge history, turns and key."""
+    stamp, _ = _observation_stamp(connection, data_dir)
+    return stamp.current
+
+
+def stamp_observation_seal(connection: sqlite3.Connection, *, key_fingerprint: str = "") -> None:
+    """Record the current seal in the caller's write transaction."""
+    ensure_observation_seal_schema(connection)
+    connection.execute(
+        "INSERT INTO observation_seal (id, version, generation, max_purge_id, max_turn_id, key_fingerprint) "
+        "VALUES (1, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version, "
+        "generation = excluded.generation, max_purge_id = excluded.max_purge_id, "
+        "max_turn_id = excluded.max_turn_id, key_fingerprint = excluded.key_fingerprint",
+        (
+            OBSERVATION_SEAL_VERSION, owner_generation(connection), current_max_purge_id(connection),
+            current_max_user_turn_id(connection), key_fingerprint,
+        ),
+    )
+
+
+def _advance_observation_turn_watermark(connection: sqlite3.Connection, turn_id: int) -> None:
+    connection.execute(
+        "UPDATE observation_seal SET max_turn_id = MAX(max_turn_id, ?) WHERE id = 1", (turn_id,),
+    )
+
+
+def _lower_observation_turn_watermark(connection: sqlite3.Connection, previous_max: int) -> None:
+    if _observation_seal_row(connection).version == OBSERVATION_SEAL_VERSION:
+        current_max = current_max_user_turn_id(connection)
+        if current_max < previous_max:
+            connection.execute(
+                "UPDATE observation_seal SET max_turn_id = ? WHERE id = 1 AND max_turn_id = ?",
+                (current_max, previous_max),
+            )
+
+
+PURGE_UNRESOLVED: Final = "purge_unresolved"
+type PurgeDigestMatch = Literal["exact", "ambiguous"]
+
+
+def literal_purge_digest(key: bytes, rule: str) -> str:
+    """Identify the same folded substring as the live rule, including its whitespace."""
+    folded = rule.strip().casefold()
+    digest = hmac.new(key, b"literal-boundary:" + folded.encode("utf-8"), "sha256")
+    return f"literal:{len(folded)}:{digest.hexdigest()}"
+
+
+def _utf8_offsets(text: str) -> list[int]:
+    offsets = [0]
+    for char in text:
+        offsets.append(offsets[-1] + len(char.encode("utf-8")))
+    return offsets
+
+
+def matches_purge_digest(text: str, key: bytes, digests: Collection[str]) -> PurgeDigestMatch | None:
+    """Distinguish exact historical matches from ones that lost whitespace identity."""
+    if not digests:
+        return None
+    literal: dict[int, set[bytes]] = {}
+    legacy: set[bytes] = set()
+    # Full case folding can expand one character to three.
+    max_length = MAX_BOUNDARY_CHARS * 3
+    for digest in digests:
+        try:
+            if len(digest) == 64:
+                legacy.add(bytes.fromhex(digest))
+            elif digest.startswith("literal:"):
+                _, length, value = digest.split(":")
+                if 0 < (size := int(length)) <= max_length and len(value) == 64:
+                    literal.setdefault(size, set()).add(bytes.fromhex(value))
+        except ValueError:
+            continue
+
+    if literal:
+        folded = text.strip().casefold()
+        encoded = folded.encode("utf-8")
+        offsets = _utf8_offsets(folded)
+        prefix = hmac.new(key, b"literal-boundary:", "sha256")
+        for length, targets in literal.items():
+            for start in range(len(folded) - length + 1):
+                end = start + length
+                if folded[start].isspace() or folded[end - 1].isspace():
+                    continue
+                candidate = prefix.copy()
+                candidate.update(encoded[offsets[start]:offsets[end]])
+                if candidate.digest() in targets:
+                    return "exact"
+    if not legacy:
+        return None
+
+    normalized = normalize_statement(text)
+    encoded = normalized.encode("utf-8")
+    offsets = _utf8_offsets(normalized)
+    non_space = [index for index, char in enumerate(normalized) if char != " "]
+    byte_ends = [offsets[index + 1] for index in non_space]
+    next_space = len(normalized)
+    word_ends = [next_space] * len(normalized)
+    for index in range(len(normalized) - 1, -1, -1):
+        if normalized[index] == " ":
+            next_space = index
+        word_ends[index] = next_space
+
+    # Reuse the inner SHA-256 state as each candidate grows, so long
+    # candidates hash each byte once per starting point. The key is 32 bytes.
+    block = key.ljust(hashlib.sha256().block_size, b"\0")
+    inner_prefix = hashlib.sha256(bytes(byte ^ 0x36 for byte in block) + b"boundary:")
+    outer_prefix = hashlib.sha256(bytes(byte ^ 0x5C for byte in block))
+    ambiguous = False
+    for first, start in enumerate(non_space):
+        stop = bisect_right(non_space, start + max_length - 1, lo=first)
+        byte_start = offsets[start]
+        byte_stop = byte_ends[stop - 1]
+        # An earlier occurrence has already covered every shorter prefix.
+        if encoded.find(encoded[byte_start:byte_stop], 0, byte_stop - 1) >= 0:
+            continue
+        inner = inner_prefix.copy()
+        for last in range(first, stop):
+            end = byte_ends[last]
+            inner.update(encoded[byte_start:end])
+            byte_start = end
+            outer = outer_prefix.copy()
+            outer.update(inner.digest())
+            if (found := outer.digest()) in legacy:
+                # The old normalization can only change internal whitespace.
+                if non_space[last] < word_ends[start]:
+                    return "exact"
+                legacy.remove(found)
+                ambiguous = True
+                if not legacy:
+                    return "ambiguous"
+    return "ambiguous" if ambiguous else None
+
+
+def parse_purge_timestamp(value: object) -> datetime | None:
+    if isinstance(value, str):
+        with suppress(ValueError):
+            stamp = datetime.fromisoformat(value)
+            if stamp.tzinfo is not None:
+                return stamp
+    return None
+
+
+class PurgeEvent(NamedTuple):
+    created_at: datetime | None
+    withdrawn_at: datetime | None
+    digest: str
+
+
+def applicable_purge_digests(
+    events: Collection[PurgeEvent], turn_at: datetime | None,
+) -> tuple[set[str], set[str]]:
+    """Return digests for confirmed and unknown purge intervals, respectively."""
+    confirmed: set[str] = set()
+    unknown: set[str] = set()
+    for created_at, withdrawn_at, digest in events:
+        if turn_at is not None and withdrawn_at is not None and turn_at > withdrawn_at:
+            continue
+        if turn_at is None:
+            unknown.add(digest)
+        elif created_at is not None and turn_at <= created_at:
+            confirmed.add(digest)
+        elif withdrawn_at is None:
+            unknown.add(digest)
+        elif turn_at <= withdrawn_at:
+            confirmed.add(digest)
+    return confirmed, unknown
+
+
+def purge_observation_state(
+    text: str, key: bytes, confirmed: Collection[str], unknown: Collection[str],
+) -> str | None:
+    match = matches_purge_digest(text, key, confirmed)
+    if match == "exact":
+        return "recorded"
+    if match == "ambiguous" or matches_purge_digest(text, key, unknown) is not None:
+        return PURGE_UNRESOLVED
+    return None
+
+
+class _ObservationStamp(NamedTuple):
+    generation: str
+    purge_id: int
+    turn_id: int
+    key_fingerprint: str | None
+    seal: _ObservationSeal
+
+    @property
+    def valid(self) -> bool:
+        return (
+            self.seal.version == OBSERVATION_SEAL_VERSION
+            and self.seal.generation == self.generation
+            and 0 <= self.seal.purge_id <= self.purge_id
+            and 0 <= self.seal.turn_id <= self.turn_id
+            and (self.key_fingerprint is None or self.seal.key_fingerprint == self.key_fingerprint)
+        )
+
+    @property
+    def current(self) -> bool:
+        return self.valid and self.seal.purge_id == self.purge_id and self.seal.turn_id == self.turn_id
+
+    @property
+    def watermarks(self) -> tuple[int, int]:
+        return (self.seal.purge_id, self.seal.turn_id) if self.valid else (0, 0)
+
+
+def _observation_stamp(
+    connection: sqlite3.Connection, data_dir: Path | None,
+) -> tuple[_ObservationStamp, bytes | None]:
+    seal = _observation_seal_row(connection)
+    key = None
+    fingerprint = None
+    if data_dir is not None:
+        has_history = privacy_history_exists(connection)
+        if has_history or _table_present(connection, "tombstone_key_identity"):
+            key = read_existing_tombstone_key(data_dir, connection=connection)
+            disk_fingerprint = "" if key is None else verify_tombstone_key(connection, key)
+            if has_history:
+                fingerprint = disk_fingerprint
+    return _ObservationStamp(
+        owner_generation(connection), current_max_purge_id(connection),
+        current_max_user_turn_id(connection), fingerprint, seal,
+    ), key
+
+
+class _PurgeCandidate(NamedTuple):
+    turn_id: int | None
+    observation_id: int | None
+    words: str
+    created_at: datetime | None
+
+
+class _ObservationRepairInputs(NamedTuple):
+    stamp: _ObservationStamp
+    candidates: list[_PurgeCandidate]
+    events: list[tuple[int, PurgeEvent]]
+    rules: tuple[str, ...]
+
+
+class _ObservationRepair(NamedTuple):
+    inputs: _ObservationRepairInputs
+    changes: list[tuple[str, _PurgeCandidate]]
+    verified_key: bool
+
+
+def _read_purge_events(connection: sqlite3.Connection) -> list[tuple[int, PurgeEvent]]:
+    # MemoryStore can open a database before the knowledge migration runs.
+    withdrawn_at = "withdrawn_at" if any(
+        row[1] == "withdrawn_at" for row in connection.execute("PRAGMA table_info(privacy_purge_events)")
+    ) else "NULL"
+    return [
+        (int(row[0]), PurgeEvent(
+            parse_purge_timestamp(row[1]), parse_purge_timestamp(row[2]), str(row[3]),
+        ))
+        for row in connection.execute(
+            f"SELECT id, created_at, {withdrawn_at}, boundary_digest FROM privacy_purge_events ORDER BY id",  # noqa: S608
+        )
+    ]
+
+
+def _read_purge_candidates(
+    connection: sqlite3.Connection, stamp: _ObservationStamp,
+) -> list[_PurgeCandidate]:
+    sealed_purge, sealed_turn = stamp.watermarks
+    linked: dict[int, int] = {}
+    unlinked: dict[tuple[object, str], list[tuple[int, datetime | None]]] = {}
+    if _table_present(connection, "observation_inbox"):
+        source_column, join = "NULL", ""
+        if _table_present(connection, "observation_sources"):
+            source_column = "source.turn_id"
+            join = "LEFT JOIN observation_sources AS source ON source.observation_id = inbox.id"
+        for row in connection.execute(
+            f"SELECT inbox.id, inbox.session_id, inbox.text, inbox.created_at, {source_column} "  # noqa: S608
+            f"FROM observation_inbox AS inbox {join} ORDER BY inbox.id"
+        ):
+            observation_id = int(row[0])
+            if row[4] is None:
+                identity = row[1], str(row[2] or "").strip()
+                unlinked.setdefault(identity, []).append((observation_id, parse_purge_timestamp(row[3])))
+            else:
+                linked[int(row[4])] = observation_id
+
+    candidates: list[_PurgeCandidate] = []
+    matched: set[tuple[object, str]] = set()
+    if _table_present(connection, "turns") and any(
+        row[1] == "observation_state" for row in connection.execute("PRAGMA table_info(turns)")
+    ):
+        minimum = 0 if stamp.purge_id > sealed_purge else sealed_turn
+        for row in connection.execute(
+            "SELECT id, session_id, text, ts, observation_state FROM turns "
+            "WHERE role = 'user' AND id > ? ORDER BY id", (minimum,),
+        ):
+            turn_id, words, created_at = int(row[0]), str(row[2] or "").strip(), parse_purge_timestamp(row[3])
+            identity = row[1], words
+            if identity in unlinked:
+                matched.add(identity)
+                candidates.extend(
+                    _PurgeCandidate(turn_id, obs_id, words, created_at) for obs_id, _ in unlinked[identity]
+                )
+            if turn_id in linked or row[4] in ("pending", PURGE_UNRESOLVED):
+                candidates.append(_PurgeCandidate(turn_id, linked.get(turn_id), words, created_at))
+    if not stamp.valid:
+        candidates.extend(
+            _PurgeCandidate(None, obs_id, identity[1], created_at)
+            for identity, observations in unlinked.items() if identity not in matched
+            for obs_id, created_at in observations
+        )
+    return candidates
+
+
+def _observation_repair_inputs(
+    connection: sqlite3.Connection, stamp: _ObservationStamp,
+) -> _ObservationRepairInputs:
+    if stamp.purge_id == 0:
+        return _ObservationRepairInputs(stamp, [], [], ())
+    rules = (
+        tuple(str(row[0]).casefold() for row in connection.execute(
+            "SELECT value FROM boundaries WHERE kind = 'never_store' ORDER BY id"
+        ) if row[0])
+        if _table_present(connection, "boundaries") else ()
+    )
+    return _ObservationRepairInputs(
+        stamp, _read_purge_candidates(connection, stamp), _read_purge_events(connection), rules,
+    )
+
+
+def _evaluate_observation_repair(
+    inputs: _ObservationRepairInputs, key: bytes | None,
+) -> _ObservationRepair:
+    sealed_purge, sealed_turn = inputs.stamp.watermarks
+    new_events = [event for event_id, event in inputs.events if event_id > sealed_purge]
+    all_events = [event for _, event in inputs.events]
+    changes: list[tuple[str, _PurgeCandidate]] = []
+    verified_key = False
+    for candidate in inputs.candidates:
+        events = all_events if candidate.turn_id is not None and candidate.turn_id > sealed_turn else new_events
+        confirmed, unknown = applicable_purge_digests(events, candidate.created_at)
+        if not confirmed and not unknown:
+            continue
+        if key is None or len(candidate.words) > MAX_QUOTE_CHARS:
+            state = "recorded"
+        else:
+            state = purge_observation_state(candidate.words, key, confirmed, unknown)
+            verified_key |= state is not None
+            if any(rule in candidate.words.casefold() for rule in inputs.rules):
+                state = "recorded"
+        if state is not None:
+            changes.append((state, candidate))
+    return _ObservationRepair(inputs, changes, verified_key)
+
+
+def _plan_observation_repair(
+    connection: sqlite3.Connection, data_dir: Path,
+) -> _ObservationRepair:
+    connection.execute("BEGIN")
+    try:
+        stamp, key = _observation_stamp(connection, data_dir)
+        inputs = _observation_repair_inputs(connection, stamp)
+    finally:
+        connection.rollback()
+    return _evaluate_observation_repair(inputs, key)
+
+
+def _apply_observation_repair(
+    connection: sqlite3.Connection, plan: _ObservationRepair, key: bytes | None,
+) -> None:
+    if privacy_history_exists(connection):
+        removals = {
+            (candidate.observation_id,) for _, candidate in plan.changes if candidate.observation_id is not None
+        }
+        if removals:
+            connection.executemany("DELETE FROM observation_inbox WHERE id = ?", removals)
+        if _table_present(connection, "turns"):
+            connection.execute(
+                "UPDATE turns SET observation_state = 'recorded' WHERE role = 'user' "
+                "AND observation_state IS NULL"
+            )
+            connection.executemany(
+                "UPDATE turns SET observation_state = ? WHERE id = ?",
+                [(state, candidate.turn_id) for state, candidate in plan.changes if candidate.turn_id is not None],
+            )
+    if plan.verified_key and key is not None:
+        record_tombstone_key_identity(connection, key)
+    stamp_observation_seal(connection, key_fingerprint=plan.inputs.stamp.key_fingerprint or "")
+
+
+def repair_before_tombstone_key_creation(connection: sqlite3.Connection, data_dir: Path) -> bool:
+    """Settle historical turns under the write lock while the key is still missing."""
+    if not privacy_history_exists(connection):
+        return False
+    if _table_present(connection, "turns") and not any(
+        row[1] == "observation_state" for row in connection.execute("PRAGMA table_info(turns)")
+    ):
+        connection.execute("ALTER TABLE turns ADD COLUMN observation_state TEXT")
+    stamp, key = _observation_stamp(connection, data_dir)
+    if not stamp.current:
+        plan = _evaluate_observation_repair(_observation_repair_inputs(connection, stamp), key)
+        _apply_observation_repair(connection, plan, key)
+    return True
+
+
+@contextmanager
+def observation_write(
+    connection: sqlite3.Connection, data_dir: Path, *, enforce_process: bool = False,
+) -> Generator[None, None, None]:
+    """Apply a current purge decision before writing or publishing observations."""
+    while True:
+        plan = (
+            None if observation_seal_current(connection, data_dir)
+            else _plan_observation_repair(connection, data_dir)
+        )
+        with _voice_write(connection, enforce_process=enforce_process):
+            stamp, key = _observation_stamp(connection, data_dir)
+            if not stamp.current:
+                if (
+                    plan is None or plan.inputs.stamp != stamp
+                    or plan.inputs != _observation_repair_inputs(connection, stamp)
+                ):
+                    continue
+                _apply_observation_repair(connection, plan, key)
+            yield
+            return
+
+
+def ensure_observation_sources(connection: sqlite3.Connection) -> bool:
+    """Install the internal tables for reconciling observations with their turns."""
+    if not (_table_present(connection, "observation_inbox") and _table_present(connection, "turns")):
+        return False
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS observation_sources ("
+        "observation_id INTEGER PRIMARY KEY REFERENCES observation_inbox(id) ON DELETE CASCADE, "
+        "turn_id INTEGER NOT NULL UNIQUE REFERENCES turns(id) ON DELETE CASCADE)"
+    )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS ambiguous_observation_turns ("
+        "turn_id INTEGER PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE)"
+    )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS ambiguous_observations ("
+        "observation_id INTEGER PRIMARY KEY REFERENCES observation_inbox(id) ON DELETE CASCADE)"
+    )
+    return True
 
 
 def _emotion_intake_matches(
@@ -6316,6 +7414,7 @@ def _answer_user_turn(
             answers_turn_id=answers_turn_id,
             claim_tokens=claim_tokens,
             unbound_of_the_turn=unbound_of_the_turn,
+            member_turn_ids=(*covered_turn_ids, *claimed_members.values()),
         )
         if previous_head is not None:
             _resume_ordinal_head(connection, session_id, previous_head)
@@ -6381,6 +7480,7 @@ def _answer_with_stored_reply(
     answers_turn_id: int | None,
     claim_tokens: Mapping[str, str],
     unbound_of_the_turn: Sequence[str],
+    member_turn_ids: Sequence[int] = (),
 ) -> VoiceReplyWriteResult:
     """Key a reply stored before its turn was recognized (the intake deadline's note)
     to that turn and bind the turn's intakes to it, in the caller's write transaction.
@@ -6403,6 +7503,10 @@ def _answer_with_stored_reply(
         connection.execute(
             "UPDATE turns SET answers_turn_id = ? WHERE id = ?",
             (answers_turn_id, reply_turn_id),
+        )
+    if member_turn_ids:
+        _settle_answer_members(
+            connection, session_id, reply_turn_id, answers_turn_id, member_turn_ids
         )
     for turn, claim in claim_tokens.items():
         update = connection.execute(

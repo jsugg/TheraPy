@@ -1,6 +1,8 @@
 # ruff: noqa: F403, F405
 from __future__ import annotations
 
+from contextlib import closing
+
 import pytest
 
 pytest.importorskip("pipecat")
@@ -11,7 +13,6 @@ from tests.utils.pipecat_frames_harness import *
 def test_run_bot_drives_typed_turn_without_raw_audio_reaching_llm(
     monkeypatch: pytest.MonkeyPatch, data_dir: Path
 ) -> None:
-    del data_dir
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _FakeTransport)
 
@@ -64,55 +65,6 @@ def test_run_bot_drives_typed_turn_without_raw_audio_reaching_llm(
 
     monkeypatch.setattr(pipeline, "WorkerRunner", _DrivingRunner)
 
-    add_turn_calls: list[tuple[str, str, str]] = []
-    real_add_turn = pipeline.MemoryStore.add_turn
-
-    def add_turn_spy(
-        store: pipeline.MemoryStore,
-        session_id: str,
-        role: str,
-        modality: str,
-        language: str,
-        text: str,
-        *,
-        audio: bytes | None = None,
-        sample_rate: int = 16_000,
-    ) -> int:
-        add_turn_calls.append((role, modality, language))
-        return real_add_turn(
-            store,
-            session_id,
-            role,
-            modality,
-            language,
-            text,
-            audio=audio,
-            sample_rate=sample_rate,
-        )
-
-    monkeypatch.setattr(pipeline.MemoryStore, "add_turn", add_turn_spy)
-    real_commit_answer = pipeline.MemoryStore.commit_answer
-
-    def commit_answer_spy(
-        store: pipeline.MemoryStore,
-        session_id: str,
-        answers_turn_id: int,
-        modality: str,
-        language: str,
-        text: str,
-        *,
-        claims: Mapping[str, str] | None = None,
-        covered_turn_ids: tuple[int, ...] = (),
-        reconnect_token: str | None = None,
-    ) -> VoiceReplyWriteResult:
-        add_turn_calls.append(("assistant", modality, language))
-        return real_commit_answer(
-            store, session_id, answers_turn_id, modality, language, text, claims=claims,
-            covered_turn_ids=covered_turn_ids, reconnect_token=reconnect_token,
-        )
-
-    monkeypatch.setattr(pipeline.MemoryStore, "commit_answer", commit_answer_spy)
-
     llm_frames: list[type[Frame]] = []
     real_process = pipeline.DeterministicTestLLM.process_frame
 
@@ -130,10 +82,15 @@ def test_run_bot_drives_typed_turn_without_raw_audio_reaching_llm(
     with finalizing_runner(5.0) as scenario_runner:
         scenario_runner.run(pipeline.run_bot(connection, new_session=True))
 
-    assert ("user", "text", "es") in add_turn_calls
-    assert ("assistant", "text", "es") in add_turn_calls
+    store = pipeline.MemoryStore(data_dir)
+    with closing(sqlite3.connect(store.db_path)) as connection:
+        stored_turns = connection.execute("SELECT role, modality, language FROM turns").fetchall()
+    assert ("user", "text", "es") in stored_turns
+    assert ("assistant", "text", "es") in stored_turns
     assert llm_frames
     assert InputAudioRawFrame not in llm_frames
+
+
 def test_run_bot_does_not_persist_session_until_user_turn(
     monkeypatch: pytest.MonkeyPatch, data_dir: Path
 ) -> None:
@@ -331,34 +288,6 @@ def test_run_bot_delivers_a_long_many_fragment_spoken_turn_whole_and_replies(
         monkeypatch, len(fragments)
     )
 
-    add_turn_calls: list[tuple[str, str, str]] = []
-    real_add_turn = pipeline.MemoryStore.add_turn
-
-    def add_turn_spy(
-        store: pipeline.MemoryStore,
-        session_id: str,
-        role: str,
-        modality: str,
-        language: str,
-        text: str,
-        *,
-        audio: bytes | None = None,
-        sample_rate: int = 16_000,
-    ) -> int:
-        add_turn_calls.append((role, modality, language))
-        return real_add_turn(
-            store,
-            session_id,
-            role,
-            modality,
-            language,
-            text,
-            audio=audio,
-            sample_rate=sample_rate,
-        )
-
-    monkeypatch.setattr(pipeline.MemoryStore, "add_turn", add_turn_spy)
-
     real_runner = WorkerRunner
     messages: list[object] = []
 
@@ -445,16 +374,16 @@ def test_run_bot_delivers_a_long_many_fragment_spoken_turn_whole_and_replies(
     for fragment in fragments:
         assert fragment in whole, f"the whole message dropped a fragment: {fragment!r}"
 
-    user_voice_turns = [
-        call for call in add_turn_calls if call[:2] == ("user", "voice")
-    ]
-    assert user_voice_turns == [("user", "voice", "en")], (
-        "a long spoken turn must persist once, as one voice turn, not per fragment: "
-        f"{add_turn_calls}"
-    )
     [user] = user_transcripts
     store = pipeline.MemoryStore()
-    with sqlite3.connect(store.db_path) as connection:
+    with closing(sqlite3.connect(store.db_path)) as connection:
+        user_voice_turns = connection.execute(
+            "SELECT language, text FROM turns WHERE role = 'user' AND modality = 'voice'"
+        ).fetchall()
+        assert user_voice_turns == [("en", whole)], (
+            "a long spoken turn must persist once with the full transcript, "
+            f"got {user_voice_turns!r}"
+        )
         [(answer_id,)] = connection.execute(
             "SELECT id FROM turns WHERE session_id = ? AND answers_turn_id = ?",
             (user["session_id"], user["id"]),

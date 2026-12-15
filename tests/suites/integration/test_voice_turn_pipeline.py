@@ -2961,7 +2961,12 @@ def _record_dispatches(monkeypatch: pytest.MonkeyPatch) -> list[_Dispatch]:
 
 
 def _leave_a_recognized_turn(
-    session_id: str, turn_id: str, words: str, *, release: bool = True,
+    session_id: str,
+    turn_id: str,
+    words: str,
+    *,
+    release: bool = True,
+    pending_observation: bool = False,
 ) -> None:
     """U recognized and stored by an earlier peer that let go of it unanswered: the
     recognition a reconnect's scheduler claims, with no hand-off anywhere."""
@@ -2978,6 +2983,7 @@ def _leave_a_recognized_turn(
         words,
         client_turn_id=turn_id,
         voice_intake_claim=claim.claim_token,
+        pending_observation=pending_observation,
     )
     if release:
         assert store.release_voice_intake_claims("earlier-peer") == 1
@@ -5589,6 +5595,7 @@ def test_a_resend_while_the_first_copy_is_still_in_the_pipeline_is_injected_once
         sample_rate: int = 16_000,
         client_turn_id: str | None = None,
         voice_intake_claim: str | None = None,
+        pending_observation: bool = False,
     ) -> TurnWriteResult:
         if role == "user" and modality == "voice" and client_turn_id == turn_id:
             first_persist_started.set()
@@ -5606,6 +5613,7 @@ def test_a_resend_while_the_first_copy_is_still_in_the_pipeline_is_injected_once
             sample_rate=sample_rate,
             client_turn_id=client_turn_id,
             voice_intake_claim=voice_intake_claim,
+            pending_observation=pending_observation,
         )
 
     monkeypatch.setattr(
@@ -7341,6 +7349,7 @@ def test_back_to_back_audio_turns_are_each_confirmed_as_themselves(
         sample_rate: int = 16_000,
         client_turn_id: str | None = None,
         voice_intake_claim: str | None = None,
+        pending_observation: bool = False,
     ) -> TurnWriteResult:
         if role == "user" and modality == "voice" and text == "First queued turn.":
             first_persist_started.set()
@@ -7359,6 +7368,7 @@ def test_back_to_back_audio_turns_are_each_confirmed_as_themselves(
             sample_rate=sample_rate,
             client_turn_id=client_turn_id,
             voice_intake_claim=voice_intake_claim,
+            pending_observation=pending_observation,
         )
 
     monkeypatch.setattr(
@@ -12568,6 +12578,7 @@ def test_replay_repairs_an_observation_that_failed_after_turn_persistence(
     _simulate_stt_on_release(monkeypatch, "A replay repairs my observation.")
     first_observation_failed = threading.Event()
     observation_calls = 0
+    source_turn_ids: list[int | None] = []
     real_add_observation = pipeline.UserModel.add_observation
 
     def fail_first_observation(
@@ -12577,9 +12588,11 @@ def test_replay_repairs_an_observation_that_failed_after_turn_persistence(
         session_id: str | None = None,
         language: str | None = None,
         client_turn_id: str | None = None,
+        source_turn_id: int | None = None,
     ) -> int | None:
         nonlocal observation_calls
         observation_calls += 1
+        source_turn_ids.append(source_turn_id)
         if observation_calls == 1:
             first_observation_failed.set()
             raise RuntimeError("forced observation failure")
@@ -12589,6 +12602,7 @@ def test_replay_repairs_an_observation_that_failed_after_turn_persistence(
             session_id=session_id,
             language=language,
             client_turn_id=client_turn_id,
+            source_turn_id=source_turn_id,
         )
 
     monkeypatch.setattr(
@@ -12611,6 +12625,10 @@ def test_replay_repairs_an_observation_that_failed_after_turn_persistence(
         assert len(observations) == 1
 
     assert observation_calls == 2
+    stored = MemoryStore().stored_client_turn(turn_id)
+    assert stored is not None
+    assert stored.turn_id is not None
+    assert source_turn_ids == [stored.turn_id, stored.turn_id]
     assert observations[0]["text"] == "A replay repairs my observation."
     assert _stored_user_turn_count() == 1
     acks = [cast("Mapping[object, object]", ack) for ack in _recorded_acks()]
@@ -12668,6 +12686,7 @@ def test_atomic_turn_loser_repairs_observation_from_the_stored_winner(
         sample_rate: int = 16_000,
         client_turn_id: str | None = None,
         voice_intake_claim: str | None = None,
+        pending_observation: bool = False,
     ) -> TurnWriteResult:
         nonlocal winner_inserted, winner_session_id
         if client_turn_id == turn_id and not winner_inserted:
@@ -12683,6 +12702,7 @@ def test_atomic_turn_loser_repairs_observation_from_the_stored_winner(
                 audio=audio,
                 sample_rate=sample_rate,
                 client_turn_id=client_turn_id,
+                pending_observation=pending_observation,
             )
             assert winner.inserted
         return real_add_turn_once(
@@ -12696,6 +12716,7 @@ def test_atomic_turn_loser_repairs_observation_from_the_stored_winner(
             sample_rate=sample_rate,
             client_turn_id=client_turn_id,
             voice_intake_claim=voice_intake_claim,
+            pending_observation=pending_observation,
         )
 
     monkeypatch.setattr(MemoryStore, "add_turn_once", insert_winner_then_lose)
@@ -14730,7 +14751,7 @@ def test_an_interrupted_return_reply_finished_at_its_deadline_answers_once(
     real_admit = MemoryStore.admit_reconnect_answer
 
     def admit_in_order(self: MemoryStore, *args: Any, **kwargs: Any) -> bool:
-        if threading.current_thread().name == "api-turn":
+        if self is store:
             api_admitting.set()
             if b_admits_first:
                 assert b_admitted.wait(_API_TURN_SETUP_S), "B never admitted its reply"
@@ -16227,19 +16248,10 @@ def test_a_reply_cut_off_while_its_voice_is_counted_is_voiced_from_the_store(
 def test_a_boundary_cut_off_while_it_persists_keeps_its_turns_past_the_next_boundary(
     monkeypatch: pytest.MonkeyPatch, data_dir: Path, broad_log: io.StringIO
 ) -> None:
-    """Sol #2 (review-8fed85f): a boundary's turns are that boundary's alone, and the
-    boundaries an interruption leaves running take their turns one after the other. B's
-    model is still writing its reply to a typed T0 when B takes up a recording U; U's
-    boundary is storing U (its observation held here) when an interruption comes down
-    the pipeline, which cuts the boundary's frame off while its shielded work runs on. The owner then types T2, whose request reaches the assembler as a second, empty
-    boundary while U's still persists. U's boundary still registers U and U is answered,
-    once.
-
-    Observation window: from B's start until U's intake reads `completed`, each wait
-    bounded `within_s`; then the store is read once. Reddening value: U never answered,
-    as at `8fed85f`, where T2's drain resets the instance-wide boundary list, so U's
-    boundary resumes empty and its turn is never registered. Mutation: boundaries share
-    the instance's turn list and run side by side again -> RED."""
+    """Interrupt a recording's persistence, then type again while the write is held.
+    The provider sees all three user turns in order and the displayed reply
+    settles all three in the database.
+    """
     del data_dir
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
@@ -16256,28 +16268,16 @@ def test_a_boundary_cut_off_while_it_persists_keeps_its_turns_past_the_next_boun
     )
     written = _words_at_the_relay(monkeypatch)
     storing, stored_on = threading.Event(), threading.Event()
-    second_boundary: list[str] = []
     real_observe = UserModel.add_observation
 
     def observation_held(self: UserModel, text: str, **kwargs: Any) -> int | None:
         if text == words and not storing.is_set():
             storing.set()
-            stored_on.wait(30.0)
+            assert stored_on.wait(30.0), "recording observation never released"
         return real_observe(self, text, **kwargs)
 
     monkeypatch.setattr(UserModel, "add_observation", observation_held)
 
-    class _SecondBoundaryLetsTheFirstOn(pipeline.UserTurnAssembler):
-        async def _request_at_the_boundary(
-            self, frame: LLMContextFrame, direction: FrameDirection
-        ) -> None:
-            if storing.is_set() and not stored_on.is_set():
-                # Let U's store go on once this boundary has taken its first step.
-                second_boundary.append("entered")
-                asyncio.get_running_loop().call_soon(stored_on.set)
-            await super()._request_at_the_boundary(frame, direction)
-
-    monkeypatch.setattr(pipeline, "UserTurnAssembler", _SecondBoundaryLetsTheFirstOn)
     session_id = MemoryStore().create_session()
     turn_u = str(uuid.uuid4())
     within_s = 10.0
@@ -16302,13 +16302,14 @@ def test_a_boundary_cut_off_while_it_persists_keeps_its_turns_past_the_next_boun
             )
             await handler(transport, {"type": "user_text", "text": later}, "c")
             await _until(
-                lambda: bool(second_boundary),
-                "T2's boundary at the assembler",
+                lambda: any(prompt[-1:] == [later] for prompt in asked),
+                "T2 reached the provider while U persists",
                 within_s,
             )
         finally:
             stored_on.set()
         await _until(lambda: _completed(turn_u), "U answered", within_s)
+        await _until(lambda: bool(_recorded_assistant_transcripts()), "reply displayed", within_s)
 
     with finalizing_runner(5.0) as scenario_runner:
         try:
@@ -16325,11 +16326,24 @@ def test_a_boundary_cut_off_while_it_persists_keeps_its_turns_past_the_next_boun
 
     intake_u = _intake(turn_u)
     assert intake_u is not None
-    stored = _stored_assistant_turn_texts(session_id)
-    bound = _stored_text_of(session_id, intake_u.assistant_turn_id)
-    print(f"[two boundaries] asked={asked} stored={stored} bound={bound!r}")
-    assert bound in {_you_said(words), _you_said(later)}, f"U's answer: {bound!r}"
-    assert stored.count(_you_said(words)) <= 1, f"stored replies: {stored}"
+    assert asked == [[typed], [typed, words, later]]
+    with closing(sqlite3.connect(_owner_database())) as connection:
+        [(reply_id, answers, reply_text)] = connection.execute(
+            "SELECT id, answers_turn_id, text FROM turns WHERE session_id = ? AND role = 'assistant'",
+            (session_id,),
+        ).fetchall()
+        users = connection.execute(
+            "SELECT id, text, covered_by_reply FROM turns "
+            "WHERE session_id = ? AND role = 'user' ORDER BY id",
+            (session_id,),
+        ).fetchall()
+    assert [user_text for _, user_text, _ in users] == [typed, words, later]
+    assert [reply_id if tid == answers else covered for tid, _, covered in users] == [reply_id] * 3
+    assert answers == users[-1][0]
+    assert intake_u.assistant_turn_id == reply_id
+    assert reply_text == _you_said(later)
+    [wire] = [cast(Mapping[str, object], item) for item in _recorded_assistant_transcripts()]
+    assert (wire.get("id"), wire.get("text")) == (reply_id, reply_text)
 
 
 def _writes_to_a_typed_turn_for_ever(
@@ -23228,7 +23242,6 @@ def test_a_voice_waiting_behind_a_started_attempt_is_not_one_that_never_started(
     calls: list[str] = []
     queued: list[int] = []
     publications: list[tuple[str, int]] = []
-    origin = time.monotonic()
     offset = 0.0
 
     class VoiceClock:
@@ -23236,7 +23249,7 @@ def test_a_voice_waiting_behind_a_started_attempt_is_not_one_that_never_started(
             return getattr(time, name)
 
         def monotonic(self) -> float:
-            return origin + offset
+            return time.monotonic() + offset
 
     real_publish = MemoryStore.set_turn_audio
 
@@ -23811,17 +23824,20 @@ def exercise_context_identity_ingress(monkeypatch: pytest.MonkeyPatch, case: str
         writer: MemoryStore, owner: str, role: str, modality: str, language: str, words: str,
         *, audio: bytes | None = None, sample_rate: int = 16_000,
         client_turn_id: str | None = None, voice_intake_claim: str | None = None,
+        pending_observation: bool = False,
     ) -> TurnWriteResult:
         if client_turn_id == turn and not winning_rows:
             winner = add_turn_once(
                 other, owner, role, modality, "es", canonical, audio=audio,
                 sample_rate=sample_rate, client_turn_id=client_turn_id,
+                pending_observation=pending_observation,
             )
             assert winner.inserted
             winning_rows.append(winner.turn_id)
         result = add_turn_once(
             writer, owner, role, modality, language, words, audio=audio,
             sample_rate=sample_rate, client_turn_id=client_turn_id, voice_intake_claim=voice_intake_claim,
+            pending_observation=pending_observation,
         )
         if client_turn_id == turn:
             assert not result.inserted
@@ -26346,9 +26362,7 @@ def exercise_typed_takeover_retires_courtesy_attempt(
     assert key == fresh_id, "the unkeyed successor answered the cancelled courtesy target"
     if unnamed:
         pending_inputs = [[words for words in prompt if words not in history] for prompt in user_inputs]
-        assert pending_inputs == [[older_words], [fresh_words]], (
-            "the unkeyed successor exposed the cancelled courtesy as pending dialogue"
-        )
+        assert pending_inputs == [[older_words], [older_words, fresh_words]]
     assert answer_text == _you_said(fresh_words)
     [wire] = [cast(Mapping[str, object], item) for item in _recorded_assistant_transcripts()]
     assert (wire.get("session_id"), wire.get("id"), wire.get("text")) == (
@@ -27411,3 +27425,460 @@ def test_a_posted_turn_is_answered_once_and_its_empty_close_mid_answer_changes_n
         {"type": "audio_turn_ack", "turn_id": turn, "status": "rejected", "reason": "empty"}
     ], acks
     assert not [c for c in metric_calls if c[0] == "therapy_turn_unanswered_total"]
+
+
+def test_recognized_recovery_writes_owed_observation_without_followup_or_export(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, broad_log: io.StringIO
+) -> None:
+    """R16 P2 #3: headless recognized-intake recovery writes the spoken turn's
+    owed observation directly to memory without an HTTP follow-up or export."""
+    del data_dir
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    words = "My violin is named Lyra."
+    peers = _HandOffPeers()
+    peers.install(monkeypatch)
+    store = MemoryStore()
+    session_id = store.create_session()
+    turn_id = str(uuid.uuid4())
+    job = "recovery-observation-job"
+    within_s = 10.0
+
+    async def until(condition: Callable[[], bool], what: str) -> None:
+        await _until(condition, what, within_s)
+
+    async def scenario() -> None:
+        gateway = peers.gateway()
+        try:
+            _leave_a_recognized_turn(
+                session_id, turn_id, words, pending_observation=True
+            )
+            await gateway.recover(job, session_id)
+            await until(
+                lambda: _roles(session_id).count("assistant") == 1,
+                "recognized turn answered",
+            )
+            await until(lambda: not gateway.holds_departure(job), "recovery job ended")
+        finally:
+            await gateway.close()
+
+    with finalizing_runner(5.0) as scenario_runner:
+        try:
+            scenario_runner.run(scenario())
+        except AssertionError as exc:
+            raise AssertionError(f"{exc}; trail={_event_trail(broad_log)}") from exc
+
+    with closing(sqlite3.connect(store.db_path)) as connection:
+        inbox_rows = connection.execute(
+            "SELECT text, client_turn_id FROM observation_inbox WHERE session_id = ? ORDER BY id",
+            (session_id,),
+        ).fetchall()
+        user_states = connection.execute(
+            "SELECT observation_state FROM turns WHERE session_id = ? AND role = 'user'",
+            (session_id,),
+        ).fetchall()
+    assert inbox_rows == [(words, turn_id)], inbox_rows
+    assert user_states == [("recorded",)], user_states
+
+
+_VOICE_CRASH_CHILD = """
+import asyncio
+import os
+import sys
+
+import pytest
+
+from tests.suites.integration import test_voice_turn_pipeline as vp
+from tests.utils.voice_pipeline_scenario import finalizing_runner
+from therapy.integrations.pipecat import pipeline
+from therapy.memory import MemoryStore
+
+mode, words, turn_id = sys.argv[1:4]
+mp = pytest.MonkeyPatch()
+mp.setenv("THERAPY_TEST_MODE", "1")
+mp.setattr(pipeline, "SmallWebRTCTransport", vp._RecordingTransport)
+if mode == "named":
+    vp._simulate_stt_on_release(mp, words)
+real = MemoryStore.add_turn_once
+
+
+def crash_after_commit(self, session_id, role, modality, *args, **kwargs):
+    write = real(self, session_id, role, modality, *args, **kwargs)
+    if role == "user" and modality == "voice":
+        print("VOICE_CRASH", session_id, write.turn_id, flush=True)
+        os._exit(73)
+    return write
+
+
+mp.setattr(MemoryStore, "add_turn_once", crash_after_commit)
+
+
+async def deliver(handler, transport):
+    if mode == "named":
+        await vp._deliver_audio_turn(handler, transport, turn_id)
+    else:
+        source = transport.input_processor
+        for frame in (
+            vp.UserStartedSpeakingFrame(),
+            vp.TranscriptionFrame(words, "owner", "2026-07-25T00:00:00Z"),
+            pipeline.HeldTurnFinishedFrame(),
+            vp.UserStoppedSpeakingFrame(),
+        ):
+            await source.queue_frame(frame)
+    await asyncio.sleep(60)
+
+
+with finalizing_runner(5.0) as runner:
+    vp._run_bot_with_delivery(mp, deliver, runner=runner)
+os._exit(1)
+"""
+
+
+def _owner_database() -> Path:
+    from therapy.database import database_path
+
+    return database_path(Path(os.environ["THERAPY_DATA_DIR"]))
+
+
+def _observation_rows(session_id: str) -> tuple[list[tuple[object, ...]], list[tuple[object, ...]]]:
+    """The session's inbox (text, key) and user observation states, read raw."""
+    path = _owner_database()
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as connection:
+        inbox = connection.execute(
+            "SELECT text, client_turn_id FROM observation_inbox WHERE session_id = ? ORDER BY id",
+            (session_id,),
+        ).fetchall()
+        states = connection.execute(
+            "SELECT observation_state FROM turns WHERE session_id = ? AND role = 'user' ORDER BY id",
+            (session_id,),
+        ).fetchall()
+    return inbox, states
+
+
+def _run_recognized_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    broad_log: io.StringIO,
+    session_id: str,
+    job: str,
+    prepare: Callable[[], None],
+    *,
+    finalization_s: float = 5.0,
+) -> None:
+    """One headless recovery job for the session's recognized turn, run until it ends."""
+    peers = _HandOffPeers()
+    peers.install(monkeypatch)
+
+    async def scenario() -> None:
+        gateway = peers.gateway()
+        try:
+            prepare()
+            await gateway.recover(job, session_id)
+            await _until(
+                lambda: _roles(session_id).count("assistant") == 1,
+                "recognized turn answered",
+                10.0,
+            )
+            await _until(lambda: not gateway.holds_departure(job), "recovery job ended", 10.0)
+        finally:
+            await gateway.close()
+
+    with finalizing_runner(finalization_s) as scenario_runner:
+        try:
+            scenario_runner.run(scenario())
+        except AssertionError as exc:
+            raise AssertionError(f"{exc}; trail={_event_trail(broad_log)}") from exc
+
+
+def _as_written_by_r16(db_path: Path) -> None:
+    """Leave the seal an R16 build stamped: version 1, naming no generation or purge."""
+    with closing(sqlite3.connect(db_path)) as connection, connection:
+        connection.execute("DROP TABLE IF EXISTS observation_seal")
+        connection.execute(
+            "CREATE TABLE observation_seal (id INTEGER PRIMARY KEY CHECK(id = 1), version INTEGER NOT NULL)"
+        )
+        connection.execute("INSERT INTO observation_seal (id, version) VALUES (1, 1)")
+
+
+@pytest.mark.parametrize("mode", ["unnamed", "named"])
+def test_a_voice_writer_killed_after_the_transcript_commit_still_owes_its_observation(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, broad_log: io.StringIO, mode: str
+) -> None:
+    """R17 P2: a real process exit right after the transcript commit leaves a durable
+    pending observation, and recovery stores both the answer and the words."""
+    import subprocess
+    import sys
+
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.server import app as server_app
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    words = "My violin is named Lyra."
+    turn_id = str(uuid.uuid4())
+    child = subprocess.run(
+        [sys.executable, "-c", _VOICE_CRASH_CHILD, mode, words, turn_id],
+        cwd=Path(__file__).resolve().parents[3],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert child.returncode == 73, (child.stdout[-800:], child.stderr[-2000:])
+    session_id, row = next(
+        line.split()[1:3] for line in child.stdout.splitlines() if line.startswith("VOICE_CRASH ")
+    )
+    inbox, states = _observation_rows(session_id)
+    assert (inbox, states) == ([], [("pending",)])
+    with closing(sqlite3.connect(_owner_database())) as connection:
+        assert connection.execute(
+            "SELECT role, modality FROM turns WHERE id = ?", (int(row),)
+        ).fetchone() == ("user", "voice")
+
+    if mode == "named":
+        with closing(sqlite3.connect(_owner_database())) as connection, connection:
+            connection.execute(
+                "UPDATE voice_intake SET claim_expires_at = 0 WHERE client_turn_id = ?", (turn_id,)
+            )
+
+        def release_the_dead_claim() -> None:
+            MemoryStore().recover_voice_intakes()
+
+        _run_recognized_recovery(
+            monkeypatch, broad_log, session_id, "crash-recovery", release_the_dead_claim
+        )
+        assert _observation_rows(session_id) == ([(words, turn_id)], [("recorded",)])
+        return
+
+    _reset_app_singletons()
+    with TestClient(server_app.app) as raw_client:
+        client = cast(HttpTestClient, raw_client)
+        follow = client.post(
+            "/api/turn",
+            json={
+                "session_id": session_id,
+                "text": "Did you hear me?",
+                "language": "en",
+                "client_turn_id": "after-crash",
+            },
+        )
+        assert follow.status_code == 200, follow.text
+    _reset_app_singletons()
+    inbox, states = _observation_rows(session_id)
+    assert inbox[0] == (words, None)
+    assert [text for text, _ in inbox] == [words, "Did you hear me?"]
+    assert states == [("recorded",), ("recorded",)]
+    assert _roles(session_id).count("assistant") == 2
+
+
+@pytest.mark.parametrize("purged", [False, True], ids=["clean", "purged"])
+def test_recognized_recovery_of_a_transcript_stored_before_the_seal(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, broad_log: io.StringIO, purged: bool
+) -> None:
+    """R17 P2 #3: an R16 recognized transcript (no observation state) is remembered by
+    headless recovery on a clean database and stays out of memory after a purge."""
+    del data_dir
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    words = "My violin is named Lyra."
+    store = MemoryStore()
+    session_id = store.create_session()
+    turn_id = str(uuid.uuid4())
+
+    def upgrade_from_r16() -> None:
+        model = UserModel()
+        if purged:
+            model.add_boundary("never_store", "Zebra")
+            assert model.remove_boundary("never_store", "Zebra")
+        _leave_a_recognized_turn(session_id, turn_id, words)
+        _as_written_by_r16(store.db_path)
+        MemoryStore()
+        assert _observation_rows(session_id) == ([], [("recorded",) if purged else (None,)])
+
+    _run_recognized_recovery(monkeypatch, broad_log, session_id, "r16-recovery", upgrade_from_r16)
+    expected = [] if purged else [(words, turn_id)]
+    assert _observation_rows(session_id) == (expected, [("recorded",)])
+
+
+def _recovery_write(kwargs: Mapping[str, object]) -> bool:
+    """The recognized recovery's own write, not a drain's."""
+    return kwargs.get("busy_timeout_ms") is not None and not kwargs.get(
+        "require_pending_source_turn"
+    )
+
+
+def test_recognized_recovery_retries_a_busy_observation_write(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, broad_log: io.StringIO
+) -> None:
+    """R17 P2 #6: one transient lock on the recovered turn's observation write is
+    retried, and the words are stored before the job ends and before the answer."""
+    del data_dir
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    words = "My violin is named Lyra."
+    session_id = MemoryStore().create_session()
+    turn_id = str(uuid.uuid4())
+    attempts: list[bool] = []
+    real = UserModel.add_observation
+
+    def busy_once(self: UserModel, text: str, **kwargs: Any) -> int | None:
+        if _recovery_write(kwargs):
+            attempts.append(not attempts)
+            if len(attempts) == 1:
+                raise sqlite3.OperationalError("database is locked")
+        return real(self, text, **kwargs)
+
+    monkeypatch.setattr(UserModel, "add_observation", busy_once)
+    _run_recognized_recovery(
+        monkeypatch,
+        broad_log,
+        session_id,
+        "busy-recovery",
+        lambda: _leave_a_recognized_turn(session_id, turn_id, words, pending_observation=True),
+    )
+    assert attempts == [True, False]
+    assert _observation_rows(session_id) == ([(words, turn_id)], [("recorded",)])
+    with closing(sqlite3.connect(_owner_database())) as connection:
+        stored, answered = connection.execute(
+            "SELECT (SELECT created_at FROM observation_inbox WHERE client_turn_id = ?), "
+            "(SELECT ts FROM turns WHERE session_id = ? AND role = 'assistant')",
+            (turn_id, session_id),
+        ).fetchone()
+    assert stored <= answered
+
+
+def test_recognized_recovery_answers_through_a_held_lock_and_a_restart_drains_it(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, broad_log: io.StringIO
+) -> None:
+    """R17 P2 #6: a lock that outlasts the bounded retries still lets the answer
+    through; the turn stays owed and the next start writes it without any traffic."""
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.server import app as server_app
+
+    del data_dir
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    words = "My violin is named Lyra."
+    session_id = MemoryStore().create_session()
+    turn_id = str(uuid.uuid4())
+    recovery_attempts: list[str] = []
+    real = UserModel.add_observation
+
+    def always_busy(self: UserModel, text: str, **kwargs: Any) -> int | None:
+        if kwargs.get("busy_timeout_ms") is not None and kwargs.get("client_turn_id") == turn_id:
+            if _recovery_write(kwargs):
+                recovery_attempts.append(text)
+            raise sqlite3.OperationalError("database is locked")
+        return real(self, text, **kwargs)
+
+    with monkeypatch.context() as held:
+        held.setattr(UserModel, "add_observation", always_busy)
+        _run_recognized_recovery(
+            monkeypatch,
+            broad_log,
+            session_id,
+            "held-recovery",
+            lambda: _leave_a_recognized_turn(session_id, turn_id, words, pending_observation=True),
+        )
+    assert recovery_attempts == [words] * 4
+    assert _roles(session_id).count("assistant") == 1
+    assert _observation_rows(session_id) == ([], [("pending",)])
+
+    _reset_app_singletons()
+    with TestClient(server_app.app):
+        pass
+    _reset_app_singletons()
+    assert _observation_rows(session_id) == ([(words, turn_id)], [("recorded",)])
+
+
+def test_r16_busy_recovery_persists_debt_at_claim(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, broad_log: io.StringIO
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.server import app as server_app
+
+    del data_dir
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    words = "My cello is named Flora."
+    key = str(uuid.uuid4())
+    store = MemoryStore()
+    sid = store.create_session()
+    real_observe = UserModel.add_observation
+    claim_states: list[list[tuple[object, ...]]] = []
+
+    def busy(self: UserModel, text: str, **kwargs: Any) -> int | None:
+        if kwargs.get("client_turn_id") == key and kwargs.get("busy_timeout_ms") is not None:
+            if _recovery_write(kwargs):
+                _, states = _observation_rows(sid)
+                claim_states.append(states)
+            raise sqlite3.OperationalError("database is locked")
+        return real_observe(self, text, **kwargs)
+
+    def upgrade() -> None:
+        UserModel()
+        _leave_a_recognized_turn(sid, key, words)
+        _as_written_by_r16(store.db_path)
+        MemoryStore()
+        assert _observation_rows(sid) == ([], [(None,)])
+
+    with monkeypatch.context() as held:
+        held.setattr(UserModel, "add_observation", busy)
+        _run_recognized_recovery(
+            held, broad_log, sid, "upgrade-busy", upgrade, finalization_s=20.0,
+        )
+    assert claim_states == [[("pending",)]] * 4
+    assert _observation_rows(sid) == ([], [("pending",)])
+    assert _roles(sid).count("assistant") == 1
+
+    _reset_app_singletons()
+    with TestClient(server_app.app):
+        assert _observation_rows(sid) == ([(words, key)], [("recorded",)])
+    _reset_app_singletons()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        sqlite3.DatabaseError("database disk image is malformed"),
+        sqlite3.OperationalError("disk I/O error"),
+    ],
+    ids=["corrupt", "io"],
+)
+def test_recognized_recovery_does_not_retry_a_write_that_did_not_lose_a_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    data_dir: Path,
+    broad_log: io.StringIO,
+    failure: sqlite3.Error,
+) -> None:
+    """Only SQLITE_BUSY or SQLITE_LOCKED is retried; the answer still goes out."""
+    del data_dir
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    words = "My violin is named Lyra."
+    session_id = MemoryStore().create_session()
+    turn_id = str(uuid.uuid4())
+    attempts: list[str] = []
+    real = UserModel.add_observation
+
+    def broken(self: UserModel, text: str, **kwargs: Any) -> int | None:
+        if _recovery_write(kwargs):
+            attempts.append(text)
+            raise failure
+        return real(self, text, **kwargs)
+
+    monkeypatch.setattr(UserModel, "add_observation", broken)
+    _run_recognized_recovery(
+        monkeypatch,
+        broad_log,
+        session_id,
+        "broken-recovery",
+        lambda: _leave_a_recognized_turn(session_id, turn_id, words, pending_observation=True),
+    )
+    assert attempts == [words]
+    assert _roles(session_id).count("assistant") == 1

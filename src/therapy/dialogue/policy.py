@@ -460,9 +460,70 @@ def rehydrated_turns[T: Mapping[str, object]](
     """The stored turns `rehydrate_messages` rebuilds, in order.
 
     Capped to the most recent turns so a marathon session cannot blow up the
-    context on reconnect; a turn with no words has nothing to rebuild.
+    context on reconnect without splitting a coalesced `covered_by_reply`
+    exchange or orphaning an assistant reply from its answered user turns;
+    a turn with no words has nothing to rebuild.
     """
-    return [turn for turn in turns[-limit:] if turn.get("text")]
+    if limit <= 0 or not turns:
+        return []
+    start = max(0, len(turns) - limit)
+    extra_indices: set[int] = set()
+    if start > 0:
+        kept_reply_ids: set[int] = set()
+        kept_answered_user_ids: set[int] = set()
+        kept_user_ids: set[int] = set()
+        for item in turns[start:]:
+            item_id = item.get("id")
+            if item.get("role") == "assistant" and isinstance(item_id, int):
+                kept_reply_ids.add(item_id)
+            elif item.get("role") == "user" and isinstance(item_id, int):
+                kept_user_ids.add(item_id)
+            covered = item.get("covered_by_reply")
+            if isinstance(covered, int):
+                kept_reply_ids.add(covered)
+            answered = item.get("answers_turn_id")
+            if isinstance(answered, int):
+                kept_answered_user_ids.add(answered)
+        changed = True
+        while changed:
+            changed = False
+            for idx in range(start):
+                if idx in extra_indices:
+                    continue
+                prev = turns[idx]
+                prev_id = prev.get("id")
+                prev_covered = prev.get("covered_by_reply")
+                prev_answered = prev.get("answers_turn_id")
+                belongs = (
+                    (isinstance(prev_covered, int) and prev_covered in kept_reply_ids)
+                    or (isinstance(prev_id, int) and prev_id in kept_answered_user_ids)
+                    or (
+                        prev.get("role") == "assistant"
+                        and isinstance(prev_id, int)
+                        and prev_id in kept_reply_ids
+                    )
+                    or (
+                        prev.get("role") == "assistant"
+                        and isinstance(prev_answered, int)
+                        and prev_answered in kept_user_ids
+                    )
+                )
+                if belongs:
+                    extra_indices.add(idx)
+                    changed = True
+                    if prev.get("role") == "assistant" and isinstance(prev_id, int):
+                        kept_reply_ids.add(prev_id)
+                    elif prev.get("role") == "user" and isinstance(prev_id, int):
+                        kept_user_ids.add(prev_id)
+                    if isinstance(prev_covered, int):
+                        kept_reply_ids.add(prev_covered)
+                    if isinstance(prev_answered, int):
+                        kept_answered_user_ids.add(prev_answered)
+    selected = [
+        *[turns[idx] for idx in sorted(extra_indices)],
+        *turns[start:],
+    ]
+    return [turn for turn in selected if turn.get("text")]
 
 
 def rehydrate_messages(

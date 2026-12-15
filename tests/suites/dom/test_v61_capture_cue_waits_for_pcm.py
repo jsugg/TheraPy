@@ -180,7 +180,10 @@ def test_an_attached_hold_without_pcm_times_out_and_can_retry(app: AppHarness) -
     assert app.turn == {"state": "failed", "reason": "not_recorded"}
 
     app.type_message("Still here")
-    assert app.sent()[-1] == {"type": "user_text", "text": "Still here"}
+    sent = app.sent()[-1]
+    assert sent["type"] == "user_text"
+    assert sent["text"] == "Still here"
+    assert str(sent.get("client_turn_id", "")).startswith("webrtc-text:")
     app.receive({"type": "transcript", "role": "assistant", "text": "I can reply"})
     expect(page.locator("#chat .msg.assistant").last).to_contain_text("I can reply")
 

@@ -13,8 +13,17 @@ from tempfile import mkstemp
 from typing import cast
 
 from therapy import extensions
-from therapy.control_format import check_compatibility
-from therapy.data import DataPartialErase, DataSovereignty
+from therapy.control_format import (
+    ControlFormatError,
+    ControlFormatUnavailable,
+    check_compatibility,
+)
+from therapy.data import (
+    DataExportRetry,
+    DataPartialErase,
+    DataSovereignty,
+    export_database_access,
+)
 from therapy.database import database_path
 from therapy.knowledge.research import ResearchKB
 from therapy.server.data_marker import (
@@ -101,9 +110,15 @@ def _destructive_maintenance() -> Generator[None]:
 
 def main(argv: list[str] | None = None) -> int:
     """Run one owner maintenance command and return a process exit code."""
-    check_compatibility()
-    args = _parser().parse_args(argv)
+    arguments = sys.argv[1:] if argv is None else argv
+    exporting = arguments[:1] == ["export"]
+    if not exporting:
+        check_compatibility()
     try:
+        if exporting:
+            with export_database_access():
+                check_compatibility()
+        args = _parser().parse_args(arguments)
         data_dir = Path(os.environ.get("THERAPY_DATA_DIR", "data"))
         volume = require_data_marker(data_dir)
         if args.command == "export":
@@ -115,11 +130,13 @@ def main(argv: list[str] | None = None) -> int:
                     raise DataVolumeRefused("Guarded export requires --output inside exports/")
                 volume.sqlite_path(database_path(volume.root))
                 volume.export_parent(output)
-                payload = DataSovereignty(volume.root).export_json()
+                with export_database_access():
+                    payload = DataSovereignty(volume.root).export_json()
                 refuse_live_export_path(data_dir, output)
                 volume.write_export(output, payload)
             else:
-                payload = DataSovereignty(data_dir).export_json()
+                with export_database_access():
+                    payload = DataSovereignty(data_dir).export_json()
                 if output is None:
                     sys.stdout.buffer.write(payload)
                 else:
@@ -201,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("research document not found")
             _print_json({"deleted": args.document_id})
             return 0
-    except DataVolumeRefused as exc:
+    except (ControlFormatError, ControlFormatUnavailable, DataExportRetry, DataVolumeRefused) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
@@ -211,4 +228,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (ControlFormatError, ControlFormatUnavailable) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None

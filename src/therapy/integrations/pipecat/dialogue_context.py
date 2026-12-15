@@ -1,6 +1,6 @@
 """Stored dialogue identity alongside Pipecat's provider-compatible messages."""
 
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -14,11 +14,19 @@ def _is_dialogue(message: LLMContextMessage) -> bool:
     return isinstance(message, dict) and message.get("role") in ("user", "assistant")
 
 
+type OrderKey = tuple[int, ...]
+
+
+def _default_order(row: int, role: object = None) -> OrderKey:
+    return (row, 1 if role == "assistant" else 0, row, row)
+
+
 @dataclass(frozen=True, slots=True)
 class DialogueRow:
     id: int
     role: str
     words: str
+    order_key: OrderKey | None = None
 
 
 class DialogueContext(LLMContext):
@@ -30,6 +38,7 @@ class DialogueContext(LLMContext):
         super().__init__(messages=messages)
         by_object = dict(zip(map(id, original), messages, strict=True))
         self._rows: dict[int, LLMContextMessage] = {}
+        self._orders: dict[int, OrderKey] = {}
         #: Notes placed by `note_before`, each with the row it belongs to.
         self._notes: list[tuple[int, LLMContextMessage]] = []
         if isinstance(source, DialogueContext):
@@ -38,12 +47,46 @@ class DialogueContext(LLMContext):
                 for row, message in source._rows.items()
                 if id(message) in by_object
             )
+            self._orders.update(
+                (row, order)
+                for row, order in source._orders.items()
+                if row in self._rows
+            )
             self._notes = [
                 (row, by_object[id(note)])
                 for row, note in source._notes
                 if id(note) in by_object
             ]
         self._next_row: ContextVar[int | None] = ContextVar("assistant_context_row", default=None)
+
+    def _order_for(self, row: int) -> OrderKey:
+        stored = self._orders.get(row)
+        if stored is not None:
+            return stored
+        msg = self._rows.get(row)
+        role = msg.get("role") if isinstance(msg, dict) else None
+        return _default_order(row, role)
+
+    def max_assistant_row(self) -> int:
+        return max(
+            (
+                row
+                for row, msg in self._rows.items()
+                if isinstance(msg, dict) and msg.get("role") == "assistant"
+            ),
+            default=0,
+        )
+
+    def refresh_orders(self, orders: Mapping[int, OrderKey]) -> None:
+        """Update order keys on all currently held rows (including startup rows) and reorder if changed."""
+        changed = False
+        for row in self._rows:
+            new_order = orders.get(row)
+            if new_order is not None and self._orders.get(row) != new_order:
+                self._orders[row] = new_order
+                changed = True
+        if changed:
+            self.reorder_by_orders()
 
     def set_messages(self, messages: list[LLMContextMessage]) -> None:
         """Keep identity through transforms that preserve a dialogue message.
@@ -52,6 +95,7 @@ class DialogueContext(LLMContext):
         """
         alive = {id(message) for message in messages}
         self._rows = {row: message for row, message in self._rows.items() if id(message) in alive}
+        self._orders = {row: order for row, order in self._orders.items() if row in self._rows}
         orphaned = {id(note) for row, note in self._notes if row not in self._rows}
         self._notes = [
             (row, note) for row, note in self._notes
@@ -72,7 +116,59 @@ class DialogueContext(LLMContext):
         if omitted:
             self.set_messages([item for item in self.get_messages() if id(item) not in omitted])
 
-    def identify_tail(self, rows: Sequence[int | None]) -> None:
+    def reorder_by_orders(self, *, force: bool = False) -> None:
+        """Physically order tracked dialogue rows (with their anchored and preceding notes) by OrderKey."""
+        if len(self._rows) < 2 or (not force and not self._orders):
+            return
+        messages = self.get_messages()
+        owned = {id(msg): row for row, msg in self._rows.items()}
+        note_owner = {id(note): row for row, note in self._notes}
+        leading_prefix: list[LLMContextMessage] = []
+        notes_for_row: dict[int, list[LLMContextMessage]] = {}
+        blocks: list[tuple[int, list[LLMContextMessage]]] = []
+        pending_notes: list[LLMContextMessage] = []
+        seen_dialogue = False
+        for item in messages:
+            if (anchored_row := note_owner.get(id(item))) is not None and anchored_row in self._rows:
+                notes_for_row.setdefault(anchored_row, []).append(item)
+                continue
+            row_id = owned.get(id(item))
+            if row_id is not None:
+                seen_dialogue = True
+                blocks.append((row_id, [*pending_notes, item]))
+                pending_notes = []
+            elif not seen_dialogue:
+                # Preserve leading system instructions AND any untracked
+                # opening dialogue ahead of the first tracked row while still
+                # allowing tracked rows behind them to reorder cleanly.
+                leading_prefix.append(item)
+            elif _is_dialogue(item):
+                # Untracked dialogue between tracked rows stays attached behind
+                # its preceding tracked block rather than aborting reordering.
+                blocks[-1][1].extend(pending_notes)
+                blocks[-1][1].append(item)
+                pending_notes = []
+            else:
+                pending_notes.append(item)
+        if len(blocks) < 2:
+            return
+        order_keys = [self._order_for(row_id) for row_id, _ in blocks]
+        if all(order_keys[i] <= order_keys[i + 1] for i in range(len(order_keys) - 1)):
+            return
+        blocks.sort(key=lambda pair: self._order_for(pair[0]))
+        rebuilt: list[LLMContextMessage] = list(leading_prefix)
+        for row_id, chunk in blocks:
+            rebuilt.extend(notes_for_row.get(row_id, ()))
+            rebuilt.extend(chunk)
+        rebuilt.extend(pending_notes)
+        self.set_messages(rebuilt)
+
+    def identify_tail(
+        self,
+        rows: Sequence[int | None],
+        *,
+        orders: Mapping[int, OrderKey] | None = None,
+    ) -> None:
         """Bind freshly rehydrated dialogue to the corresponding durable rows."""
         if rows:
             dialogue = [message for message in self.get_messages() if _is_dialogue(message)]
@@ -80,12 +176,30 @@ class DialogueContext(LLMContext):
                 (row, message) for row, message in zip(rows, dialogue[-len(rows):], strict=True)
                 if row is not None
             )
+            if orders is not None:
+                for row in rows:
+                    if row is not None and row in orders and row in self._rows:
+                        self._orders[row] = orders[row]
+                self.reorder_by_orders()
 
-    def restrict(self, through: int) -> None:
+    def restrict(
+        self, through: int, *, through_order: OrderKey | None = None
+    ) -> None:
         """Keep a detached request from including a later committed dialogue row."""
-        later = {id(message) for row, message in self._rows.items() if row > through}
+        if through_order is not None:
+            later = {
+                id(message)
+                for row, message in self._rows.items()
+                if self._order_for(row) > through_order
+            }
+        else:
+            later = {
+                id(message) for row, message in self._rows.items() if row > through
+            }
         if later:
-            self.set_messages([message for message in self.get_messages() if id(message) not in later])
+            self.set_messages(
+                [message for message in self.get_messages() if id(message) not in later]
+            )
 
     def omit_rows(self, rows: frozenset[int]) -> None:
         """Remove selected identities from this private request."""
@@ -129,17 +243,117 @@ class DialogueContext(LLMContext):
     def matches_words(self, row: int, role: str, words: str) -> bool:
         return self.words_for(row, role) == words
 
-    def merge(self, rows: Sequence[DialogueRow], *, through: int | None = None) -> tuple[DialogueRow, ...]:
-        """Install the eligible rows of this history, by its own membership."""
-        return tuple(
-            row for row in rows
-            if (through is None or row.id <= through)
-            and self.install_words(row.id, row.role, row.words)
-        )
+    def merge(
+        self,
+        rows: Sequence[DialogueRow],
+        *,
+        through: int | None = None,
+        through_order: OrderKey | None = None,
+    ) -> tuple[DialogueRow, ...]:
+        """Install the eligible rows of this history in O(M + N log N), preserving note placement."""
+        merged: list[DialogueRow] = []
+        unseen: list[DialogueRow] = []
+        orders_updated = False
+        seen_unseen_ids: set[int] = set()
+        for row in rows:
+            row_order = row.order_key
+            if through_order is not None:
+                effective = row_order if row_order is not None else _default_order(row.id)
+                if effective > through_order:
+                    continue
+            elif through is not None and row.id > through:
+                continue
+            if row.id in self._rows:
+                if row_order is not None and self._orders.get(row.id) != row_order:
+                    self._orders[row.id] = row_order
+                    orders_updated = True
+                continue
+            if row.id in seen_unseen_ids:
+                continue
+            seen_unseen_ids.add(row.id)
+            unseen.append(row)
+        if orders_updated:
+            self.reorder_by_orders()
+        if not unseen:
+            return ()
+        if len(unseen) == 1:
+            row = unseen[0]
+            if self.install_words(row.id, row.role, row.words, order_key=row.order_key):
+                return (row,)
+            return ()
+        # Sort incoming unseen rows once (O(N log N)), then perform one linear
+        # merge pass over existing messages (O(M + N)) matching `install()`
+        # placement semantics for both leading/trailing notes and untracked
+        # dialogue rows.
+        unseen_prepared = [
+            (
+                row,
+                row.order_key
+                if row.order_key is not None
+                else _default_order(row.id, row.role),
+                cast(LLMContextMessage, {"role": row.role, "content": row.words}),
+            )
+            for row in unseen
+        ]
+        unseen_prepared.sort(key=lambda item: item[1])
+        messages = self.get_messages()
+        owned = {id(msg): stored for stored, msg in self._rows.items()}
+        anchored_note_ids = {id(note) for _r, note in self._notes}
+        rebuilt: list[LLMContextMessage] = []
+        pending_notes: list[LLMContextMessage] = []
+        seen_dialogue = False
+        u_idx = 0
+        u_total = len(unseen_prepared)
+        for item in messages:
+            stored = owned.get(id(item))
+            if stored is not None:
+                stored_order = self._order_for(stored)
+                while u_idx < u_total:
+                    u_row, u_order, u_msg = unseen_prepared[u_idx]
+                    is_later = (
+                        stored_order > u_order
+                        if (u_row.order_key is not None or stored in self._orders)
+                        else stored > u_row.id
+                    )
+                    if not is_later:
+                        break
+                    rebuilt.append(u_msg)
+                    u_idx += 1
+                rebuilt.extend(pending_notes)
+                pending_notes.clear()
+                rebuilt.append(item)
+                seen_dialogue = True
+            elif _is_dialogue(item):
+                rebuilt.extend(pending_notes)
+                pending_notes.clear()
+                rebuilt.append(item)
+                seen_dialogue = True
+            elif not seen_dialogue and id(item) not in anchored_note_ids:
+                rebuilt.append(item)
+            else:
+                pending_notes.append(item)
+        rebuilt.extend(pending_notes)
+        while u_idx < u_total:
+            rebuilt.append(unseen_prepared[u_idx][2])
+            u_idx += 1
+        for u_row, _u_order, u_msg in unseen_prepared:
+            self._rows[u_row.id] = u_msg
+            if u_row.order_key is not None:
+                self._orders[u_row.id] = u_row.order_key
+            merged.append(u_row)
+        super().set_messages(rebuilt)
+        return tuple(merged)
 
-    def install_words(self, row: int, role: str, words: str) -> bool:
+    def install_words(
+        self,
+        row: int,
+        role: str,
+        words: str,
+        *,
+        order_key: OrderKey | None = None,
+    ) -> bool:
         message = cast(LLMContextMessage, {"role": role, "content": words})
-        return self.install(row, message)
+        return self.install(row, message, order_key=order_key)
 
     def note_before(self, row: int, note: LLMContextMessage) -> bool:
         """Put a note immediately before a dialogue row, in this request only."""
@@ -151,6 +365,49 @@ class DialogueContext(LLMContext):
                 self._notes.append((row, note))
                 return True
         return False
+
+    def reposition_before(
+        self,
+        anchor: int,
+        predicate: Callable[[LLMContextMessage], bool],
+    ) -> bool:
+        """Move matching standalone system notes immediately ahead of `anchor` and its notes."""
+        target = self._rows.get(anchor)
+        if target is None:
+            return False
+        messages = self.get_messages()
+        matching = [item for item in messages if predicate(item)]
+        if not matching:
+            return False
+        matching_ids = {id(item) for item in matching}
+        kept = [item for item in messages if id(item) not in matching_ids]
+        anchor_note_ids = {id(note) for row, note in self._notes if row == anchor}
+        insert_at = next(
+            (
+                index
+                for index, item in enumerate(kept)
+                if item is target or id(item) in anchor_note_ids
+            ),
+            len(kept),
+        )
+        kept[insert_at:insert_at] = matching
+        self._notes = [
+            (row, note) for row, note in self._notes if id(note) not in matching_ids
+        ]
+        super().set_messages(kept)
+        return True
+
+    def discard_matching_notes(
+        self, predicate: Callable[[LLMContextMessage], bool]
+    ) -> None:
+        """Remove request-only notes matching `predicate` without touching dialogue rows."""
+        omitted = {
+            id(note) for _row, note in self._notes if predicate(note)
+        }
+        if omitted:
+            self.set_messages(
+                [item for item in self.get_messages() if id(item) not in omitted]
+            )
 
     def install_words_before(
         self, anchor: int, row: int, role: str, words: str
@@ -178,25 +435,55 @@ class DialogueContext(LLMContext):
         self._rows[row] = message
         return True
 
-    def install(self, row: int, message: LLMContextMessage) -> bool:
-        """Insert a durable message in session order, leaving existing notes in place."""
+    def install(
+        self,
+        row: int,
+        message: LLMContextMessage,
+        *,
+        order_key: OrderKey | None = None,
+    ) -> bool:
+        """Insert a durable message in session/epoch order, leaving existing notes in place."""
         if row in self._rows:
             return False
+        role = message.get("role") if isinstance(message, dict) else None
+        my_order = order_key if order_key is not None else _default_order(row, role)
         owned = {id(item): stored for stored, item in self._rows.items()}
         messages = self.get_messages()
         previous_dialogue: int | None = None
         for index, item in enumerate(messages):
-            if (stored := owned.get(id(item))) is not None and stored > row:
-                # The notes between these two speakers stay with the following
-                # speaker. A leading system prompt remains at the front.
-                at = index if previous_dialogue is None else previous_dialogue + 1
-                messages.insert(at, message)
-                break
+            if (stored := owned.get(id(item))) is not None:
+                is_later = (
+                    self._order_for(stored) > my_order
+                    if (order_key is not None or stored in self._orders)
+                    else stored > row
+                )
+                if is_later:
+                    # The notes between these two speakers stay with the following
+                    # speaker. A leading system prompt remains at the front, while
+                    # notes anchored to `stored` stay directly ahead of `stored`.
+                    if previous_dialogue is None:
+                        anchored_ids = {
+                            id(note) for r, note in self._notes if r == stored
+                        }
+                        at = next(
+                            (
+                                i
+                                for i, cand in enumerate(messages[:index])
+                                if id(cand) in anchored_ids
+                            ),
+                            index,
+                        )
+                    else:
+                        at = previous_dialogue + 1
+                    messages.insert(at, message)
+                    break
             if _is_dialogue(item):
                 previous_dialogue = index
         else:
             messages.append(message)
         self._rows[row] = message
+        if order_key is not None:
+            self._orders[row] = order_key
         return True
 
     @contextmanager

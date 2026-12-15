@@ -33,6 +33,7 @@ from types import FrameType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Never, cast
 
 from therapy.control_format import check_compatibility
+from therapy.knowledge.schema import TombstoneKeyUnavailable
 
 if TYPE_CHECKING:
     from starlette.types import ASGIApp, ExceptionHandler, Message, Receive, Scope, Send
@@ -1746,6 +1747,15 @@ async def _report_unhandled_request_failure(
     )
 
 
+async def _tombstone_key_unavailable(
+    _request: Request, exc: TombstoneKeyUnavailable,
+) -> JSONResponse:
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
+app.add_exception_handler(TombstoneKeyUnavailable, cast("ExceptionHandler", _tombstone_key_unavailable))
+
+
 app.add_exception_handler(
     Exception, cast("ExceptionHandler", _report_unhandled_request_failure)
 )
@@ -2185,22 +2195,39 @@ def _recover_voice_intakes(
     *,
     exclude_residency: ResidencySnapshot | None = None,
 ) -> None:
-    """Return the turns a stopped run left claimed across owner and member stores."""
+    """Recover voice work and finish writing durable observations across owner stores."""
+    from therapy.database import LEGACY_DATABASE_NAME, database_path
+
     owner_excluded = (
         ()
         if exclude_residency is None
         else exclude_residency.sessions_for_account(DEFAULT_ACCOUNT_ID)
     )
-    _store().recover_voice_intakes(exclude_sessions=owner_excluded)
-    for account_id, root in member_accounts():
+    owner = _store()
+    owner.recover_voice_intakes(exclude_sessions=owner_excluded)
+    with suppress(OSError, RuntimeError, sqlite3.Error):
+        _model().drain_pending_turn_observations(busy_timeout_ms=1500)
+    try:
+        members = member_accounts(owner.data_dir)
+    except (OSError, RuntimeError, sqlite3.Error):
+        return
+    for account_id, _ in members:
         member_excluded = (
             ()
             if exclude_residency is None
             else exclude_residency.sessions_for_account(account_id)
         )
         try:
+            root = catalog_for(owner.data_dir).active_account_root(account_id)
+            if root is None or not (
+                database_path(root).is_file() or (root / LEGACY_DATABASE_NAME).is_file()
+            ):
+                continue
             with acting_for(account_id, root):
-                _store().recover_voice_intakes(exclude_sessions=member_excluded)
+                store = _store()
+                with suppress(OSError, RuntimeError, sqlite3.Error):
+                    store.recover_voice_intakes(exclude_sessions=member_excluded)
+                _model().drain_pending_turn_observations(busy_timeout_ms=1500)
         except Exception:
             continue
 
@@ -2315,8 +2342,11 @@ def _text_turn_service(data_dir: Path | None) -> "TextTurnService":
             model=agent.model,
             context=agent.context,
             responder=None,
+            is_session_hosted=_account_hosts,
         )
-    return TextTurnService(store=_store(), model=_model())
+    return TextTurnService(
+        store=_store(), model=_model(), is_session_hosted=_account_hosts
+    )
 
 
 def _voice_publications(session_id: str) -> list[dict[str, object]]:
@@ -4964,6 +4994,8 @@ def _prepare_restore(
     payload: bytes, received_digest: bytes
 ) -> Callable[[], dict[str, int | str]]:
     """Bind the spool readback to the received bytes, then validate the archive."""
+    from therapy.data import validate_snapshot_tombstone_key
+
     if sha256(payload).digest() != received_digest:
         raise HTTPException(
             status_code=422, detail="Restore archive changed while reading the upload"
@@ -4975,7 +5007,9 @@ def _prepare_restore(
         raw_snapshot = cast(dict[object, object], decoded)
         if not all(isinstance(key, str) for key in raw_snapshot):
             raise ValueError("restore snapshot field names must be strings")
-        apply = _data().prepare_restore(cast(dict[str, object], raw_snapshot))
+        snapshot = cast(dict[str, object], raw_snapshot)
+        validate_snapshot_tombstone_key(snapshot)
+        apply = _data().prepare_restore(snapshot)
     except (DataVolumeRefused, ValueError, sqlite3.IntegrityError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -5019,8 +5053,14 @@ def destructive_readiness() -> dict[str, bool] | JSONResponse:
 @app.get("/api/data/export")
 def export_owner_data() -> Response:
     """Download one complete inspectable owner-data JSON snapshot."""
+    from therapy.data import DataExportRetry, export_database_access
+
     with _audit("export_owner_data", "data"):
-        payload = _data().export_json()
+        try:
+            with export_database_access():
+                payload = _data().export_json()
+        except DataExportRetry as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         return Response(
             payload,
             media_type="application/json",
