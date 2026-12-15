@@ -114,7 +114,10 @@ _OWNER_COLUMNS = {
     'voice_reply_publication': frozenset('assistant_turn_id session_id client_turn_ids published_at published_by'.split()),
 }
 _OWNER_IDENTITY_SCHEMAS = {'answer_display_outbox': 'cd3e4bacece44d0ec7a3fd2572acc2693ed8f4c6d345c45ba3bb3362c0dfcd23', 'lease_clock': '03b83cba7dcd4da8624fc041c148c94b9fb7a769d7058a0fe2b13affbfcecd83', 'observation_inbox': '53da9d90fa94e71259a34f682876820a9a42df1e0290017dc1597b0acfea4d2d', 'schema_migrations': 'a792fb9666619f7af415f037640580998678bf0ee3a38ef4cf9f9699ace5d057', 'sessions': '1f15ac95375ad268cb243dc584b8446989ba56858cea3834ce0efb074ef0ced2', 'turns': '66e9407e5ca8227a8ce18db05fedb10709a33eb31fb13aeb7ef2188d134b1e1f', 'voice_intake': '1f6283f800ea0f5fa26fbf9fa14fffc3a72aaf2b3adddd4dcce55d18b88fd1aa', 'voice_reply_publication': 'd3889d5a526a6af6743c0a298bdd2ee848d930decf092a2b6629229acef56be3', 'owner_restore_generation': 'a19bc2d67cb71a520da2ebe221e0738c57b2178b3880a92d2e5c00289a84e6dd'}
-_OPTIONAL_OWNER_COLUMNS = {"owner_restore_generation": frozenset({"id", "token"})}
+_OPTIONAL_OWNER_COLUMNS = {
+    "owner_restore_generation": frozenset({"id", "token"}),
+    "owner_memory_revision": frozenset({"id", "rev"}),
+}
 #: turns before observation_state, which a database keeps until the store first opens it.
 _EARLIER_OWNER_IDENTITY_SCHEMAS = {"turns": frozenset({"880937929f2679a840fc6ee654efb07d017de00ce17393e4c3b1fbd5cd1695eb"})}
 _SCHEMA = (
@@ -2402,6 +2405,50 @@ class DataOperations:
             self._verify_owner_integrity(reader)
             return state, generation
 
+    def _read_source_privacy_state(
+        self, source_db: Path
+    ) -> tuple[tuple[str, ...], tuple[dict[str, object], ...], bytes | None]:
+        """Read verified source account `never_store` rules and tombstones from a backup image."""
+        from therapy.database import owner_key_directory
+        from therapy.knowledge.schema import TOMBSTONE_KEY_FILE
+
+        if not source_db.is_file():
+            return (), (), None
+        with closing(
+            sqlite3.connect(f"{source_db.resolve().as_uri()}?mode=ro", uri=True, timeout=30.0)
+        ) as reader:
+            reader.row_factory = sqlite3.Row
+            key_path = owner_key_directory(self.root, reader) / TOMBSTONE_KEY_FILE
+            source_key = key_path.read_bytes() if key_path.is_file() else None
+            tables = {
+                str(row[0])
+                for row in reader.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            never_store = (
+                tuple(
+                    str(row["value"])
+                    for row in reader.execute(
+                        "SELECT value FROM boundaries WHERE kind = 'never_store' ORDER BY id"
+                    )
+                )
+                if "boundaries" in tables
+                else ()
+            )
+            tombstones = (
+                tuple(
+                    dict(row)
+                    for row in reader.execute(
+                        "SELECT digest, claim_kind, created_at FROM tombstones "
+                        "ORDER BY created_at, digest"
+                    )
+                )
+                if "tombstones" in tables
+                else ()
+            )
+        return never_store, tombstones, source_key
+
     def _publish_chosen(self, request: RestoreChosenFile, ownership: DataDirOwnership, lease: _RecoveryLease,
                         identity: str) -> publication.RootPair:
         from therapy.data import DataSovereignty
@@ -2423,15 +2470,42 @@ class DataOperations:
                     snapshot = json.loads(data)
                     if not _is_object(snapshot):
                         raise ValueError("The archive must contain an object")
-                    DataSovereignty(stage).restore_snapshot(snapshot)
                 except (ValueError, RecursionError) as exc:
                     raise StateConflict("The chosen file is not a valid owner archive") from exc
 
+                # Validate the candidate archive in the disposable stage BEFORE
+                # backing up or touching the source database so an invalid choice
+                # never checkpoints or replaces the original before_settlement WAL.
+                sovereignty = DataSovereignty(stage)
+                try:
+                    sovereignty.validate_snapshot(snapshot, verify_constraints=True)
+                except (ValueError, RecursionError) as exc:
+                    raise StateConflict("The chosen file is not a valid owner archive") from exc
+
+                # Capture the original auxiliary/WAL files and consistent backup image
+                # BEFORE opening any SQLite reader on the source data so therapy-v2.db-wal
+                # is preserved untouched in the recovery evidence.
                 backup = stage / ".source-backup.sqlite3"
                 auxiliary = stage / ".source-auxiliary"
-                self._backup_database(backup, auxiliary)
+                backed_up = self._backup_database(backup, auxiliary)
                 publication.save_backup(self.root, backup, auxiliary)
-                backup.unlink()
+                source_never_store, source_tombstones, source_key = (
+                    self._read_source_privacy_state(backup)
+                    if backed_up
+                    else ((), (), None)
+                )
+                if backup.exists():
+                    backup.unlink()
+
+                try:
+                    sovereignty.restore_snapshot(
+                        snapshot,
+                        extra_never_store=source_never_store,
+                        extra_tombstones=source_tombstones,
+                        source_tombstone_key=source_key,
+                    )
+                except (ValueError, RecursionError) as exc:
+                    raise StateConflict("The chosen file is not a valid owner archive") from exc
 
                 incomplete = self._settle_for_publication(state, lease)
                 verified = self._publication_state()

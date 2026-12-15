@@ -16,6 +16,7 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
+    StartFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import LLMService
@@ -126,6 +127,88 @@ def test_typed_reply_presence_follows_its_recorded_speech_flag(
                 lambda: presence()[-1] == presence_message("listening"), "playout stop presence", 8,
             )
         assert (presence()[-1], floor.owner_is_waiting()) == (presence_message("listening"), False)
+
+    with finalizing_runner(5) as runner:
+        scenario._run_bot_with_delivery(
+            monkeypatch, deliver, new_session=False, resume_session_id=session,
+            resume_session_resolved=True, durable_voice=False, runner=runner,
+        )
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_typed_turn_before_start_frame_reaches_presence_relay_is_not_dropped(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    """A typed turn arriving while StartFrame is still upstream must not drop presence or echo."""
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setattr(pipeline, "SmallWebRTCTransport", scenario._RecordingTransport)
+    monkeypatch.setattr(floor, "_waiting", {})
+    store = MemoryStore()
+    session = store.create_session()
+    start_held = asyncio.Event()
+    release_start = asyncio.Event()
+    end_at_page = asyncio.Event()
+
+    turn_relay_process = pipeline.TurnRelay.process_frame
+
+    async def hold_start_upstream(
+        relay: pipeline.TurnRelay, frame: Frame, direction: FrameDirection,
+    ) -> None:
+        if isinstance(frame, StartFrame):
+            start_held.set()
+            await release_start.wait()
+        await turn_relay_process(relay, frame, direction)
+
+    monkeypatch.setattr(pipeline.TurnRelay, "process_frame", hold_start_upstream)
+
+    process_output = scenario._RecordingOutput.process_frame
+
+    async def observe_end(
+        output: scenario._RecordingOutput, frame: Frame, direction: FrameDirection,
+    ) -> None:
+        await process_output(output, frame, direction)
+        if isinstance(frame, LLMFullResponseEndFrame):
+            end_at_page.set()
+
+    monkeypatch.setattr(scenario._RecordingOutput, "process_frame", observe_end)
+
+    async def deliver(handler: scenario._AppMessageHandler, transport: object) -> None:
+        assert isinstance(transport, scenario._RecordingTransport)
+        output = transport.output_processor
+
+        def page_messages(message_type: str) -> list[dict[str, object]]:
+            return [
+                cast(dict[str, object], message)
+                for message in output.messages
+                if isinstance(message, dict)
+                and cast(Mapping[str, object], message).get("type") == message_type
+            ]
+
+        await asyncio.wait_for(start_held.wait(), 8)
+        send_task = asyncio.create_task(
+            handler(transport, {"type": "user_text", "text": "Early typed turn."}, "c")
+        )
+        await scenario._until(
+            lambda: any(
+                row["role"] == "user" and row["text"] == "Early typed turn."
+                for row in store.session_turns(session)
+            ),
+            "early typed turn recorded",
+            8,
+        )
+        await asyncio.sleep(0.05)
+        release_start.set()
+        await asyncio.wait_for(send_task, 8)
+        await asyncio.wait_for(end_at_page.wait(), 8)
+
+        presence = page_messages("presence")
+        assert presence_message("thinking") in presence, f"dropped thinking presence: {presence}"
+        user_echoes = [
+            msg
+            for msg in page_messages("transcript")
+            if msg.get("role") == "user" and msg.get("text") == "Early typed turn."
+        ]
+        assert len(user_echoes) == 1, f"dropped user transcript echo: {user_echoes}"
 
     with finalizing_runner(5) as runner:
         scenario._run_bot_with_delivery(

@@ -283,7 +283,12 @@ async def _dispatch(
     if provider == "ollama":
         if route is None or route.thinking_mode in {"off", "default"}:
             ollama_options["reasoning_effort"] = "none"
-        if operation is InteractionOperation.SUMMARY:
+        if operation in {
+            InteractionOperation.SUMMARY,
+            InteractionOperation.JUDGE,
+            InteractionOperation.RECAP,
+            InteractionOperation.TITLE,
+        }:
             ollama_options["max_tokens"] = max_tokens
 
     from therapy.dialogue.dispatch import (

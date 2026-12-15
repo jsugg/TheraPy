@@ -1171,3 +1171,23 @@ def test_legacy_lexical_tables_migrate_without_source_loss(tmp_path: Path) -> No
 
     assert kb.documents()[0]["source_title"] == "Legacy paper"
     assert kb.query("task initiation", threshold=0.1)[0]["source_ref"] == "Doe 2020"
+
+
+def test_research_ingest_rejects_active_never_store_without_leaving_artifact(
+    tmp_path: Path,
+) -> None:
+    """Finding #5: research ingestion enforces never_store and leaves no file or index row."""
+    from therapy.knowledge.user_model import UserModel
+
+    model = UserModel(tmp_path)
+    kb = _kb(tmp_path)
+    model.add_boundary("never_store", "salary")
+
+    with pytest.raises(ValueError, match="never_store"):
+        kb.ingest("Compensation notes", "Ref 2026", "Negotiating salary increases.")
+
+    assert kb.documents() == []
+    assert kb.query("salary", threshold=0.0) == []
+    research_dir = tmp_path / "research"
+    leftover = list(research_dir.rglob("*")) if research_dir.exists() else []
+    assert [p for p in leftover if p.is_file()] == []

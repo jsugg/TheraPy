@@ -375,6 +375,14 @@ body {
 .model-item > .meta:has(+ .claim-detail[hidden]) { margin-bottom: 0; }
 .item-actions { justify-content: flex-start; flex-wrap: wrap; }
 .item-actions button { min-height: 2.75rem; }
+/* A draft names its file; a long unbroken filename wraps inside the button. */
+.research-edit-drafts button {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
 
 /* Statement and overflow share the first row. As a full-width block button
    below the meta line, `More` made one proposed claim ~380px tall and three of
@@ -516,6 +524,7 @@ button.confirm:hover { border-color: var(--positive); }
 #model-detail dl { display: grid; grid-template-columns: max-content 1fr; gap: .3rem .8rem; }
 #model-detail dt { font-weight: 700; }
 #model-detail dd { margin: 0; overflow-wrap: anywhere; }
+#model-detail-title, #model-detail-body p, #model-detail-body strong, #research-documents .model-item strong { overflow-wrap: anywhere; }
 .dialog-close { float: right; }
 #crisis-resources { width: min(28rem, calc(100% - 2rem)); padding: 1rem; }
 #crisis-resources label { display: block; }
@@ -2383,6 +2392,9 @@ html.sheet-open { overflow: hidden; }
 .sheet h3 {
   margin: 0 0 0.1875rem;
   font: 500 var(--t-title)/1.2 var(--font-display);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 100%;
 }
 .sheet h3:has(+ .sub[hidden]) { margin-bottom: 0.875rem; }
 .sheet .sub {
@@ -2390,6 +2402,9 @@ html.sheet-open { overflow: hidden; }
   color: var(--text-mid);
   font-size: var(--t-meta);
   overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 100%;
+  white-space: pre-line;
 }
 .sheet .opt {
   display: grid;

@@ -1149,6 +1149,30 @@ def _observation_client_turn_id(connection: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_research_block_columns(connection: sqlite3.Connection) -> None:
+    fields = (
+        ("blocks_extractor_version", "INTEGER"),
+        ("retired_anchors_json", "TEXT"),
+        ("document_incarnation", "TEXT"),
+    )
+    columns = _columns(connection, "research_documents")
+    blocks_ready = not _table_exists(connection, "research_blocks") or "generated_text" in _columns(
+        connection, "research_blocks"
+    )
+    if all(name in columns for name, _ in fields) and blocks_ready:
+        return
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        columns = _columns(connection, "research_documents")
+        for name, declaration in fields:
+            if name not in columns:
+                connection.execute(f"ALTER TABLE research_documents ADD COLUMN {name} {declaration}")
+        if _table_exists(connection, "research_blocks") and "generated_text" not in _columns(
+            connection, "research_blocks"
+        ):
+            connection.execute("ALTER TABLE research_blocks ADD COLUMN generated_text TEXT")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, _phase4_graph),
     Migration(2, _phase4_proactivity),
@@ -1357,6 +1381,7 @@ def migrate_database(db_path: Path, *, create_backup: bool = True) -> Path | Non
                     connection.execute("BEGIN IMMEDIATE")
                     if "withdrawn_at" not in _columns(connection, "privacy_purge_events"):
                         connection.execute("ALTER TABLE privacy_purge_events ADD COLUMN withdrawn_at TEXT")
+            _migrate_research_block_columns(connection)
             record_metric("therapy_schema_version", current, {"component": "knowledge"})
             return backup
     except Exception as exc:

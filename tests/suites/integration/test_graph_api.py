@@ -272,9 +272,10 @@ def test_research_upload_query_preview_reindex_and_delete(
     detail = client.get(f"/api/research/{document_id}").json()["document"]
     assert detail["blocks"][0]["heading"] == "Starting"
     assert client.post(f"/api/research/{document_id}/reindex").status_code == 200
-    assert client.delete(f"/api/research/{document_id}").json() == {
-        "deleted": document_id
-    }
+    token = client.get(f"/api/research/{document_id}").json()["document"]["edit_token"]
+    assert client.delete(
+        f"/api/research/{document_id}", params={"expected_document_token": token}
+    ).json() == {"deleted": document_id}
 
 
 def test_research_api_accepts_full_source_matrix_with_ocr_review_and_citations(
@@ -420,3 +421,74 @@ def test_owner_audit_emits_terminal_bounded_outcomes(
     by_operation = {event["operation"]: event["outcome"] for event in audits}
     assert by_operation["delete_node"] == "rejected"
     assert by_operation["remove_boundary"] == "success"
+
+
+def test_boundary_preview_api_stale_count_409_and_needs_revalidation_confirm_api(
+    client: HttpTestClient, data_dir: Path
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    model = UserModel(data_dir)
+    node_id = model.add_user_statement("person", "My ex lives nearby.")
+    safe_id = model.add_user_statement("person", "Alex lives nearby.")
+    thread_id = model.add_user_statement("thread", "Moving apartments soon.")
+    assert node_id is not None
+    assert safe_id is not None
+    assert thread_id is not None
+
+    preview = client.post(
+        "/api/graph/boundaries/preview",
+        json={"kind": "never_store", "value": "ex"},
+    )
+    assert preview.status_code == 200, preview.text
+    body = preview.json()
+    assert body["preview"]["graph_claims"] == 1
+    assert body["preview"]["total"] == 1
+    assert "My ex lives nearby." in body["preview"]["sample_statements"]
+
+    # Stale expected_total must fail 409 with a fresh preview without deleting anything.
+    stale = client.post(
+        "/api/graph/boundaries",
+        json={"kind": "never_store", "value": "ex", "expected_total": 0},
+    )
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["detail"]["preview"]["total"] == 1
+    assert model.get_node(node_id) is not None
+
+    # Missing approval_token on a destructive match must also fail 409 without deleting.
+    missing_token = client.post(
+        "/api/graph/boundaries",
+        json={"kind": "never_store", "value": "ex", "expected_total": 1},
+    )
+    assert missing_token.status_code == 409, missing_token.text
+    assert model.get_node(node_id) is not None
+
+    # Exact approval_token succeeds and spares "Alex"; first add sets created=True.
+    ok = client.post(
+        "/api/graph/boundaries",
+        json={
+            "kind": "never_store",
+            "value": "ex",
+            "expected_total": 1,
+            "expected_research_documents": 0,
+            "expected_approval_token": body["preview"]["approval_token"],
+        },
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["created"] is True
+    assert model.get_node(node_id) is None
+    assert model.get_node(safe_id) is not None
+
+    # Duplicate add reports created=False so the UI never offers Undo to delete an existing rule.
+    dup = client.post(
+        "/api/graph/boundaries",
+        json={"kind": "never_store", "value": "ex", "expected_total": 0},
+    )
+    assert dup.status_code == 200, dup.text
+    assert dup.json()["created"] is False
+
+    # Expire thread_id -> needs_revalidation -> confirm via API restores confirmed!
+    assert model.revalidate_stale(datetime.now(UTC) + timedelta(days=30)) >= 1
+    reconfirmed = client.post(f"/api/graph/nodes/{thread_id}/confirm")
+    assert reconfirmed.status_code == 200, reconfirmed.text
+    assert reconfirmed.json()["node"]["status"] == "confirmed"

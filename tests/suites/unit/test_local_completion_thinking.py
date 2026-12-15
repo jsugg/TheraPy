@@ -99,3 +99,19 @@ def test_memory_extraction_is_not_held_to_the_reply_cap(
         )
     )
     _assert_options(completion_requests, {"reasoning_effort": "none"})
+
+
+def test_longitudinal_judge_is_capped_without_thinking_on_ollama(
+    monkeypatch: pytest.MonkeyPatch, completion_requests: list[httpx.Request]
+) -> None:
+    monkeypatch.setenv("THERAPY_LLM", "ollama")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama.test/v1")
+    asyncio.run(
+        summarizer.complete(
+            "Judge.",
+            '{"statement":"Skips lunch."}',
+            max_tokens=8,
+            operation=InteractionOperation.JUDGE,
+        )
+    )
+    _assert_options(completion_requests, {"reasoning_effort": "none", "max_tokens": 8})

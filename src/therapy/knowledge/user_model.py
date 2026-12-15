@@ -12,6 +12,7 @@ import os
 import re
 import sqlite3
 import threading
+import unicodedata
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ from therapy.database import (
     sqlite_busy_timeout,
     sqlite_timeout,
 )
+from therapy.knowledge.research_ingest import SEARCHABLE_PROFILE_SEPARATOR
 from therapy.knowledge.schema import (
     CLAIM_STATUSES,
     EDGE_TYPES,
@@ -53,6 +55,82 @@ STATUSES = CLAIM_STATUSES
 SOURCES: tuple[str, ...] = ("conversation", "user-stated", "ser")
 GRADUATION_MIN_OCCURRENCES = 3
 GRADUATION_MIN_SESSIONS = 2
+MIN_BOUNDARY_ALNUM_CHARS = 2
+
+
+_BOUNDARY_APOSTROPHES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u02bc": "'"})
+_BOUNDARY_DASHES = re.compile(r"[\-\u2010-\u2015]")
+
+
+def fold_boundary_text(value: str) -> str:
+    """Fold case, NFKD diacritics, apostrophes, hyphens, and whitespace for privacy matching."""
+    decomposed = unicodedata.normalize("NFKD", value)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    normalized = _BOUNDARY_DASHES.sub(" ", stripped.translate(_BOUNDARY_APOSTROPHES))
+    return " ".join(normalized.casefold().split())
+
+
+def boundary_matches(pattern: str, text: str) -> bool:
+    """Return True iff folded `pattern` occurs on whole-word boundaries in `text`."""
+    folded_pattern = fold_boundary_text(pattern)
+    if not folded_pattern or not text:
+        return False
+    if SEARCHABLE_PROFILE_SEPARATOR in text:
+        # Each unit of HTML source text is matched alone, so words from two units never join.
+        return any(
+            boundary_matches(pattern, profile)
+            for profile in text.split(SEARCHABLE_PROFILE_SEPARATOR)
+        )
+    folded_text = fold_boundary_text(text)
+    if folded_pattern not in folded_text:
+        return False
+    regex = re.compile(rf"(?<!\w){re.escape(folded_pattern)}(?!\w)", re.UNICODE)
+    return regex.search(folded_text) is not None
+
+
+class BoundaryPreview(TypedDict):
+    """Read-only dry-run impact report for adding a privacy boundary."""
+
+    kind: Literal["never_store", "never_initiate"]
+    value: str
+    graph_claims: int
+    inbox_rows: int
+    summaries: int
+    research_documents: int
+    research_document_ids: list[int]
+    unverified_research_documents: int
+    unverified_research_document_ids: list[int]
+    unverified_research_filenames: list[str]
+    html_documents: int
+    approval_token: str
+    matching_sessions_kept: int
+    total: int
+    sample_statements: list[str]
+
+
+class UnverifiedResearchDocument(TypedDict):
+    id: int
+    filename: str
+
+
+type _UnverifiedFingerprint = tuple[int, str, str, str]
+
+
+class BoundaryPreviewMismatch(RuntimeError):
+    """Raised when live boundary matches changed or lacked original-file approval."""
+
+    def __init__(
+        self, preview: BoundaryPreview, message: str | None = None
+    ) -> None:
+        super().__init__(
+            message
+            or f"boundary match count changed since preview (now {preview['total']})"
+        )
+        self.preview = preview
+
+
+class BoundaryEvaluationUnavailableError(RuntimeError):
+    """Raised when a preserved research original cannot be evaluated (e.g. OCR offline)."""
 
 _STATUS_WEIGHT = {
     "confirmed": 4.0,
@@ -238,8 +316,430 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
+_TOPIC_STOPWORDS: frozenset[str] = frozenset(
+    {
+        # English function words and generic conversational verbs/nouns
+        "the", "and", "for", "that", "this", "with", "from", "have", "has", "had",
+        "are", "was", "were", "been", "being", "will", "would", "could", "should",
+        "can", "may", "might", "must", "not", "but", "what", "when", "where", "which",
+        "who", "whom", "whose", "why", "how", "about", "into", "over", "after",
+        "before", "under", "again", "then", "once", "here", "there", "all", "any",
+        "both", "each", "few", "more", "most", "other", "some", "such", "only",
+        "own", "same", "than", "too", "very", "just", "now", "your", "yours", "our",
+        "ours", "their", "theirs", "his", "her", "hers", "its", "they", "them",
+        "you", "she", "him", "did", "does", "doing", "done", "get", "got", "also",
+        "talk", "talking", "talked", "speak", "speaking", "spoke", "say", "saying",
+        "said", "tell", "telling", "told", "ask", "asking", "asked", "discuss",
+        "discussing", "mention", "mentioned", "chat", "want", "wants", "wanted",
+        "need", "needs", "needed", "like", "likes", "liked", "think", "thinking",
+        "thought", "feel", "feeling", "felt", "know", "knowing", "knew", "make",
+        "making", "made", "take", "taking", "took", "come", "coming", "came",
+        "going", "goes", "went", "let", "lets", "give", "gave", "keep", "kept",
+        "thing", "things", "something", "anything", "nothing", "everything",
+        "someone", "anyone", "really", "maybe", "please", "today", "yesterday",
+        "tomorrow", "time", "day", "days", "week", "weeks", "well", "still", "even",
+        "much", "many", "lot", "way", "back", "new", "good", "bad", "right",
+        "always", "never", "often", "sometimes", "usually", "try", "trying", "tried",
+        "start", "started", "starting", "help", "helping", "helped", "use", "using", "used",
+        "remind", "reminds", "reminded", "reminding", "remember", "remembers",
+        "remembered", "remembering", "forget", "forgets", "forgot", "schedule",
+        "check", "checking", "bring", "bringing", "hear", "heard", "listen",
+        "listening", "share", "sharing", "update", "plan", "planning",
+        "question", "questions", "matter", "topic", "subject",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "january", "february", "march", "april", "june", "july", "august",
+        "september", "october", "november", "december",
+        "morning", "afternoon", "evening", "night", "tonight", "weekend",
+        "month", "months", "year", "years", "next", "last", "soon",
+        "later", "hour", "hours", "minute", "minutes",
+        # Spanish function words and generic conversational verbs/nouns
+        "los", "las", "una", "uno", "unos", "unas", "del", "con", "por", "para",
+        "que", "como", "cuando", "donde", "quien", "cual", "pero", "mas", "muy",
+        "sin", "sobre", "entre", "hasta", "desde", "todo", "toda", "todos", "todas",
+        "esto", "esta", "este", "esos", "esas", "ese", "esa", "son", "fue", "era",
+        "ser", "estar", "hay", "tiene", "tengo", "mis", "tus", "sus", "nos",
+        "hablar", "hablo", "hablas", "habla", "hablamos", "hablan", "hablando",
+        "decir", "digo", "dices", "dice", "decimos", "dicen", "contar", "cuento",
+        "cuentas", "cuenta", "preguntar", "comentar", "conversar", "platicar",
+        "charlar", "poder", "puedo", "puedes", "puede", "podemos", "pueden",
+        "podria", "podrias", "querer", "quiero", "quieres", "quiere", "queremos",
+        "quieren", "quisiera", "necesitar", "necesito", "necesitas", "necesita",
+        "pensar", "pienso", "saber", "sentir", "siento", "hacer", "hago", "haces",
+        "hace", "hacemos", "tener", "tienes", "tenemos", "tienen", "deber", "debo",
+        "debes", "debe", "debemos", "voy", "vas", "vamos", "van", "cosa", "cosas",
+        "algo", "nada", "alguien", "nadie", "hoy", "ayer", "manana", "siempre",
+        "nunca", "aqui", "ahi", "alli", "bien", "mal", "mejor", "peor", "vez",
+        "veces", "dia", "dias", "semana", "tiempo", "solo", "ahora", "despues",
+        "antes", "tambien", "tampoco", "porque", "mio", "mia", "tuyo", "tuya",
+        "suyo", "suya", "nuestro", "nuestra", "nosotros", "ustedes", "ellos",
+        "ellas", "usted", "recordar", "recuerdo", "recuerda", "recuerdas",
+        "recordarme", "recordarte", "acordar", "acordarme", "olvidar", "olvidarme",
+        "revisar", "escuchar", "compartir", "tema", "asunto", "pregunta", "preguntas",
+        "lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo",
+        "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+        "septiembre", "octubre", "noviembre", "diciembre",
+        "tarde", "noche", "anoche", "mes", "meses", "ano", "anos", "proximo",
+        "proxima", "ultimo", "ultima", "pronto", "luego", "hora", "horas",
+        "minuto", "minutos",
+        # Portuguese function words and generic conversational verbs/nouns
+        "uma", "uns", "umas", "dos", "das", "nas", "pelo", "pela", "pelos",
+        "pelas", "com", "sem", "sob", "quando", "onde",
+        "quem", "qual", "quais", "mais", "muito", "muita", "muitos", "muitas",
+        "isso", "isto", "esse", "essa", "eles", "elas", "voce",
+        "voces", "meu", "minha", "meus", "minhas", "seu", "sua", "seus", "suas",
+        "nosso", "nossa", "sao", "foi", "tem", "tenho", "ter", "estou",
+        "falar", "falo", "falas", "fala", "falamos", "falam", "falando", "dizer",
+        "diz", "dizemos", "dizem", "conta", "posso", "poderia", "quero", "quer",
+        "querem", "queria", "precisar", "preciso", "precisa", "sei",
+        "fazer", "faco", "faz", "fazemos", "fazem", "temos", "devo", "deve",
+        "devemos", "vou", "vai", "vao", "coisa", "coisas", "tudo", "alguem",
+        "ninguem", "hoje", "ontem", "amanha", "sempre", "ali", "bem", "melhor",
+        "pior", "tempo", "agora", "depois", "tambem", "dele", "dela", "deles",
+        "delas", "estes", "estas", "esses", "essas", "aquele", "aquela", "aquilo",
+        "pouco", "menos", "ainda", "entao", "lembrar", "lembro", "lembra",
+        "lembras", "lembrarme", "esquecer", "esqueci", "ouvir", "escutar",
+        "compartilhar", "pergunta", "perguntas",
+        "segunda", "terca", "quarta", "quinta", "sexta", "feira",
+        "janeiro", "fevereiro", "marco", "maio", "junho", "julho", "setembro",
+        "outubro", "novembro", "dezembro", "manha", "noite",
+        "fim", "logo", "cedo",
+    }
+)
+
+
 def tokens(text: str) -> set[str]:
     return {token.casefold() for token in _TOKEN_RE.findall(text)}
+
+
+def meaningful_tokens(text: str) -> set[str]:
+    """Folded content tokens excluding short words and EN/ES/PT stopwords."""
+    folded = fold_boundary_text(text)
+    return {
+        tok
+        for tok in _TOKEN_RE.findall(folded)
+        if len(tok) >= 3 and tok not in _TOPIC_STOPWORDS
+    }
+
+
+_ADJUNCT_PREPS: frozenset[str] = frozenset(
+    {
+        "in", "at", "on", "near", "with",
+        "en", "em", "no", "na", "nos", "nas", "con", "com",
+    }
+)
+_COMITATIVE_PREPS: frozenset[str] = frozenset({"with", "con", "com"})
+_TOPIC_INTRO_WORDS: frozenset[str] = frozenset(
+    {
+        "think", "thinking", "thought", "focus", "focused", "focusing",
+        "interested", "interest", "interests",
+        "cope", "coping", "deal", "dealing", "struggle", "struggling",
+        "help", "helping",
+        "pensar", "pensando", "penso", "pienso", "concentrar", "enfocar",
+        "focar", "focando", "hablar", "hablando", "falar", "falando",
+        "interes", "interesado", "interesada", "interesse", "interessado", "interessada",
+        "lidar", "lidando", "lidiar", "lidiando", "manejar",
+    }
+)
+_POSSESSIVE_WORDS: frozenset[str] = frozenset(
+    {
+        "my", "your", "our", "his", "her", "their",
+        "mi", "mis", "tu", "tus", "su", "sus", "nuestro", "nuestra",
+        "meu", "meus", "minha", "minhas", "seu", "seus", "sua", "suas",
+        "nosso", "nossa",
+    }
+)
+_ARTICLE_WORDS: frozenset[str] = frozenset(
+    {
+        "the", "a", "an",
+        "el", "la", "los", "las", "un", "una", "unos", "unas",
+        "o", "os", "as", "um", "uma", "uns", "umas",
+    }
+)
+_RAW_TOPIC_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9]+")
+
+
+_PRIVATE_TOPIC_GENERIC_WORDS: frozenset[str] = frozenset(
+    {
+        # Activity/aspectual/relational words too generic to surface a private
+        # memory on their own when the actual subject differs.
+        "learn", "learning", "learned", "learnt",
+        "manage", "managing", "managed",
+        "handle", "handling", "deal", "dealing", "cope", "coping",
+        "work", "working", "worked",
+        "practice", "practicing", "practiced",
+        "play", "plays", "playing", "played",
+        "drive", "drives", "driving", "drove",
+        "enjoy", "enjoys", "enjoying", "enjoyed",
+        "love", "loves", "loving", "loved",
+        "hate", "hates", "hating", "hated",
+        "prefer", "prefers", "preferring", "preferred",
+        "get", "gets", "getting", "got",
+        "buy", "buys", "buying", "bought",
+        "friend", "friends", "coworker", "coworkers",
+        "colleague", "colleagues", "neighbor", "neighbors",
+        "neighbour", "neighbours", "boss", "roommate", "roommates",
+        "person", "people", "hobby", "hobbies",
+        "gift", "gifts", "present", "presents", "birthday",
+        "relax", "relaxes", "relaxing", "relaxed", "unwind", "unwinding",
+        "class", "classes", "lesson", "lessons",
+        "study", "studies", "studying", "studied",
+        # Spanish
+        "aprender", "aprendiendo", "aprendo",
+        "manejar", "manejando", "manejo",
+        "intentar", "intentando", "intento",
+        "lidiar", "lidiando", "trabajar", "trabajando",
+        "practicar", "practicando",
+        "jugar", "juego", "juega", "juegas", "jugando",
+        "conducir", "conduce", "lleva", "llevar", "llevando", "llevas", "llevan",
+        "tomar", "tomo", "tomas", "toma", "tomamos", "tomando",
+        "disfrutar", "disfruto", "disfruta",
+        "gusta", "gustan", "encanta", "encantan",
+        "amo", "ama", "odio", "odia", "prefiero", "prefiere",
+        "comprar", "compro", "compra", "amigo", "amiga", "amigos", "amigas",
+        "companero", "companera", "vecino", "vecina",
+        "jefe", "jefa", "persona", "personas",
+        "pasatiempo", "regalo", "cumpleanos",
+        "relajar", "relajarme", "relajarse", "relajando", "descansar",
+        "clase", "clases", "estudiar", "estudio", "estudia",
+        # Portuguese
+        "aprendendo", "lidar", "lidando",
+        "tentar", "tentando", "tento",
+        "trabalhar", "trabalhando", "praticar", "praticando",
+        "jogar", "joga", "jogando", "jogo",
+        "dirigir", "dirige", "leva", "levar", "levando", "levas", "levam",
+        "curtir", "curto", "gosto", "gosta", "gostam",
+        "adoro", "adora", "odeio", "odeia", "prefiro",
+        "colega", "colegas", "vizinho", "vizinha",
+        "chefe", "pessoa", "pessoas",
+        "passatempo", "presente", "aniversario",
+        "relaxar", "relaxando", "aula", "aulas",
+        "estudar", "estudo", "estuda",
+    }
+)
+_PERSON_ROLE_NOUNS: frozenset[str] = frozenset(
+    {
+        "friend", "friends", "sister", "brother", "mother", "father", "mom", "dad",
+        "partner", "spouse", "wife", "husband", "coworker", "colleague", "neighbor",
+        "neighbour", "boss", "roommate", "doctor", "therapist",
+        "amigo", "amiga", "hermano", "hermana", "madre", "padre", "pareja",
+        "companero", "companera", "vecino", "vecina", "jefe", "jefa",
+        "irmao", "irma", "mae", "pai", "colega", "vizinho", "vizinha", "chefe",
+    }
+)
+_AGENT_FOLLOW_WORDS: frozenset[str] = frozenset(
+    {
+        "me", "us", "him", "her", "them", "te", "nos", "le", "les", "lhe",
+        "drives", "drove", "takes", "took", "brings", "brought", "helps", "helped",
+        "gives", "gave", "tells", "told", "asks", "asked", "calls", "called",
+        "invited", "sent", "sends", "picks", "picked", "teaches", "taught",
+        "coaches", "coached", "meets", "met", "joins", "joined", "shows", "showed",
+        "lleva", "leva", "ayuda", "ajuda", "trae", "traz", "dio", "deu", "dijo",
+        "disse", "ensena", "ensina", "acompana", "acompanha", "recoge", "busca",
+        "llama", "chama", "invita", "convida", "manda", "envia", "encontra",
+        "lives", "works", "visited", "came", "went",
+        "plays", "reads", "watches", "is", "was", "has", "had", "es", "esta",
+        "tem", "tiene",
+    }
+)
+
+
+_COMITATIVE_BOUNDARY_WORDS: frozenset[str] = frozenset(
+    {
+        "and", "or", "but", "for", "to", "in", "at", "on", "near", "from",
+        "about", "after", "before", "when", "while", "because", "since",
+        "y", "o", "pero", "para", "por", "de", "en", "cuando", "mientras", "porque",
+        "e", "ou", "mas", "em", "quando", "enquanto",
+    }
+)
+
+
+_EXPLICIT_TOPIC_PHRASES: tuple[str, ...] = (
+    "talk about", "talking about", "discuss", "discussing", "about my",
+    "tell me about", "ask about", "mention", "focus on", "think about",
+    "hablar de", "hablar sobre", "hablando de", "hablando sobre",
+    "conversar sobre", "conversar de", "cuentame sobre", "cuentame de",
+    "falar de", "falar do", "falar da", "falar dos", "falar das",
+    "falar sobre", "falando de", "falando sobre", "fale sobre", "fale de",
+)
+_INCIDENTAL_GIFT_WORDS: frozenset[str] = frozenset(
+    {
+        "gift", "gifts", "birthday", "present", "presents",
+        "regalo", "regalos", "cumpleanos", "presente", "presentes", "aniversario",
+    }
+)
+_STIMULUS_VERBS: frozenset[str] = frozenset(
+    {
+        "calm", "calms", "calma", "acalma",
+        "relax", "relaxes", "relaja", "relaxa",
+        "soothe", "soothes", "ground", "grounds",
+        "comfort", "comforts", "reconforta",
+        "relieve", "relieves", "alivia",
+        "ease", "eases", "quiet", "quiets", "steady", "steadies",
+        "distract", "distracts", "distrae", "distrai",
+        "inspire", "inspires", "inspira",
+        "energize", "energizes", "absorb", "absorbs", "engage", "engages",
+    }
+)
+_HELP_STIMULUS_VERBS: frozenset[str] = frozenset(
+    {"help", "helps", "ayuda", "ajuda", "makes", "make", "hace", "faz"}
+)
+_WELLBEING_STATE_WORDS: frozenset[str] = frozenset(
+    {
+        "unwind", "unwinding", "relax", "relaxing", "calm", "calming",
+        "decompress", "destress", "focus", "focusing", "sleep", "sleeping",
+        "breathe", "breathing", "cope", "coping", "rest", "resting",
+        "relajar", "relajarme", "relajarse", "calmar", "calmarme", "descansar",
+        "despejar", "despejarme", "desconectar", "desconectarme",
+        "concentrar", "concentrarme", "dormir", "respirar", "lidiar",
+        "relaxar", "acalmar", "focar", "lidar",
+    }
+)
+
+
+def _is_stimulus_subject_statement(raw_words: list[str]) -> bool:
+    """Return True when word 0 is an experiential/wellbeing stimulus rather than an incidental person."""
+    if len(raw_words) < 2:
+        return False
+    folded_tail = [fold_boundary_text(w) for w in raw_words[1:]]
+    if folded_tail[0] in _STIMULUS_VERBS:
+        return True
+    # Handle pronoun-fronted and periphrastic forms such as:
+    # "Minecraft helps me unwind", "Minecraft me ayuda a relajarme",
+    # "Minecraft me ajuda a relaxar", "Minecraft me calma".
+    tail_head = folded_tail[:3]
+    if any(w in _STIMULUS_VERBS for w in tail_head[:2]):
+        return True
+    return bool(
+        any(w in _HELP_STIMULUS_VERBS for w in tail_head)
+        and any(w in _WELLBEING_STATE_WORDS for w in folded_tail)
+    )
+
+
+def _explicit_topic_heads(topic: str) -> set[str]:
+    """Return subject tokens explicitly named as the direct head of a topic opener."""
+    folded = fold_boundary_text(topic)
+    words = _TOKEN_RE.findall(folded)
+    if set(words) & _INCIDENTAL_GIFT_WORDS:
+        return set()
+    mtoks = meaningful_tokens(topic)
+    if len(mtoks) == 1:
+        return set(mtoks)
+    heads: set[str] = set()
+    for phrase in _EXPLICIT_TOPIC_PHRASES:
+        pwords = phrase.split()
+        plen = len(pwords)
+        for idx in range(len(words) - plen + 1):
+            if words[idx : idx + plen] == pwords:
+                j = idx + plen
+                while j < len(words) and (
+                    words[j] in _ARTICLE_WORDS or words[j] in _POSSESSIVE_WORDS
+                ):
+                    j += 1
+                if j < len(words) and len(words[j]) >= 3:
+                    heads.add(words[j])
+    return heads
+
+
+def _core_meaningful_tokens(
+    text: str,
+    *,
+    drop_incidental_proper: bool = False,
+    allow_initial_subjects: frozenset[str] | set[str] = frozenset(),
+) -> set[str]:
+    """Substantive topic tokens excluding adjuncts, generic light verbs, and incidental people."""
+    raw_words = _RAW_TOPIC_WORD_RE.findall(text)
+    if not raw_words:
+        return set()
+    core: set[str] = set()
+    incidental_persons: set[str] = set()
+    i = 0
+    n = len(raw_words)
+    while i < n:
+        raw = raw_words[i]
+        low = fold_boundary_text(raw)
+        prev_low = fold_boundary_text(raw_words[i - 1]) if i > 0 else ""
+        if low in _ADJUNCT_PREPS and prev_low not in _TOPIC_INTRO_WORDS:
+            j = i + 1
+            if j < n:
+                next_folded = fold_boundary_text(raw_words[j])
+                if low in _COMITATIVE_PREPS or next_folded not in _POSSESSIVE_WORDS:
+                    has_comitative_det = low in _COMITATIVE_PREPS and (
+                        next_folded in _POSSESSIVE_WORDS
+                        or next_folded in _ARTICLE_WORDS
+                    )
+                    if next_folded in _ARTICLE_WORDS or has_comitative_det:
+                        j += 1
+                    if j < n:
+                        j += 1
+                        if has_comitative_det:
+                            # Consume short modified companion NPs such as
+                            # "with my/an older aunt", "con mi/una querida tía",
+                            # "com minha/uma querida tia".
+                            extra = 0
+                            while (
+                                j < n
+                                and extra < 2
+                                and fold_boundary_text(raw_words[j])
+                                not in _COMITATIVE_BOUNDARY_WORDS
+                            ):
+                                j += 1
+                                extra += 1
+                        else:
+                            while j < n and raw_words[j][0].isupper():
+                                j += 1
+                        i = j
+                        continue
+        if (
+            len(low) >= 3
+            and low not in _TOPIC_STOPWORDS
+            and low not in _PRIVATE_TOPIC_GENERIC_WORDS
+        ):
+            core.add(low)
+            prev2_low = fold_boundary_text(raw_words[i - 2]) if i >= 2 else ""
+            is_stimulus_subject = i == 0 and _is_stimulus_subject_statement(raw_words)
+            if (
+                (i > 0 and raw[0].isupper() and prev_low in _PERSON_ROLE_NOUNS)
+                or (i >= 2 and raw[0].isupper() and prev2_low in _POSSESSIVE_WORDS)
+                or (
+                    i == 0
+                    and not is_stimulus_subject
+                    and low not in allow_initial_subjects
+                )
+            ):
+                incidental_persons.add(low)
+        i += 1
+    if drop_incidental_proper:
+        non_person = core - incidental_persons
+        if non_person:
+            return non_person
+    if core:
+        return core
+    return meaningful_tokens(text) - _PRIVATE_TOPIC_GENERIC_WORDS
+
+
+def meaningful_topic_overlap(topic: str, statement: str) -> bool:
+    """Whether `topic` explicitly raises substantive content of `statement`."""
+    if not topic.strip() or not statement.strip():
+        return False
+    if boundary_matches(statement, topic):
+        return True
+    explicit_heads = _explicit_topic_heads(topic)
+    topic_core = _core_meaningful_tokens(topic, drop_incidental_proper=False)
+    stmt_core = _core_meaningful_tokens(
+        statement,
+        drop_incidental_proper=True,
+        allow_initial_subjects=explicit_heads,
+    )
+    if not topic_core or not stmt_core:
+        return False
+    return bool(topic_core & stmt_core)
+
+
+def owner_memory_revision(connection: sqlite3.Connection) -> tuple[str, int, int]:
+    """O(1) snapshot of owner-controlled memory and privacy state."""
+    from therapy.database import owner_memory_revision as db_owner_memory_revision
+
+    return db_owner_memory_revision(connection)
 
 
 def _parse_timestamp(value: str) -> datetime:
@@ -474,28 +974,404 @@ class UserModel:
 
     def is_never_store(self, text: str) -> bool:
         """Return whether text matches an owner `never_store` boundary."""
-        lowered = text.casefold()
-        return any(pattern in lowered for pattern in self._never_store_patterns())
+        return any(
+            boundary_matches(pattern, text) for pattern in self.never_store_topics()
+        )
 
     def never_initiate_topics(self) -> list[str]:
         """Return topics assistant must not raise unsolicited."""
         return [str(item["value"]) for item in self.boundaries("never_initiate")]
 
-    def add_boundary(self, kind: str, value: str) -> dict[str, int]:
-        """Add boundary and synchronously purge matching data for `never_store`."""
+    @staticmethod
+    def _validate_boundary_inputs(
+        kind: str, value: str
+    ) -> tuple[Literal["never_store", "never_initiate"], str]:
         if kind not in {"never_store", "never_initiate"}:
             raise ValueError(f"Unknown boundary kind: {kind!r}")
-        value = value.strip()
-        if not value or len(value) > MAX_BOUNDARY_CHARS:
+        cleaned = value.strip()
+        if not cleaned or len(cleaned) > MAX_BOUNDARY_CHARS:
+            raise ValueError(f"Boundary value must contain 1..{MAX_BOUNDARY_CHARS} characters")
+        folded = fold_boundary_text(cleaned)
+        if sum(ch.isalnum() for ch in folded) < MIN_BOUNDARY_ALNUM_CHARS:
+            raise ValueError(
+                f"Boundary value must contain at least {MIN_BOUNDARY_ALNUM_CHARS} letters or digits"
+            )
+        return cast(Literal["never_store", "never_initiate"], kind), cleaned
+
+    def _scan_boundary_matches(
+        self, connection: sqlite3.Connection, value: str, *, include_research: bool = True,
+    ) -> tuple[
+        set[int],
+        set[int],
+        list[int],
+        dict[str, set[str]],
+        Sequence[object],
+        list[_UnverifiedFingerprint],
+        int,
+        list[str],
+    ]:
+        """Compute exact derived-memory targets matched by `value` using whole-word folding."""
+        node_statements: dict[int, str] = {}
+        node_ids: set[int] = set()
+        for row in connection.execute("SELECT id, statement FROM nodes ORDER BY id"):
+            nid = int(row["id"])
+            stmt = str(row["statement"])
+            node_statements[nid] = stmt
+            if boundary_matches(value, stmt):
+                node_ids.add(nid)
+        for row in connection.execute("SELECT node_id, alias FROM node_aliases"):
+            if boundary_matches(value, str(row["alias"])):
+                node_ids.add(int(row["node_id"]))
+        edge_statements: dict[int, str] = {}
+        edge_ids: set[int] = set()
+        for row in connection.execute("SELECT id, statement FROM edges ORDER BY id"):
+            eid = int(row["id"])
+            stmt = str(row["statement"])
+            edge_statements[eid] = stmt
+            if boundary_matches(value, stmt):
+                edge_ids.add(eid)
+        for evidence in connection.execute(
+            """
+            SELECT claim_kind, claim_id, quote_text FROM claim_evidence
+            WHERE quote_text IS NOT NULL
+            """
+        ):
+            if not boundary_matches(value, str(evidence["quote_text"])):
+                continue
+            if evidence["claim_kind"] == "node":
+                node_ids.add(int(evidence["claim_id"]))
+            else:
+                edge_ids.add(int(evidence["claim_id"]))
+        if node_ids:
+            placeholders = ",".join("?" for _ in node_ids)
+            edge_ids.update(
+                int(row["id"])
+                for row in connection.execute(
+                    f"SELECT id FROM edges WHERE src IN ({placeholders}) "
+                    f"OR dst IN ({placeholders})",
+                    (*node_ids, *node_ids),
+                )
+            )
+        inbox_ids = [
+            int(row["id"])
+            for row in connection.execute("SELECT id, text FROM observation_inbox")
+            if boundary_matches(value, str(row["text"]))
+        ]
+        session_field_matches: dict[str, set[str]] = {}
+        matching_sessions_kept = 0
+        if self._table_exists(connection, "sessions"):
+            session_cols = {
+                str(row["name"])
+                for row in connection.execute("PRAGMA table_info(sessions)")
+            }
+            recap_expr = "recap" if "recap" in session_cols else "NULL AS recap"
+            for row in connection.execute(
+                f"SELECT id, summary, title, {recap_expr} FROM sessions"
+            ):
+                matched_cols: set[str] = set()
+                for col in ("summary", "title", "recap"):
+                    text = str(row[col] or "")
+                    if text and boundary_matches(value, text):
+                        matched_cols.add(col)
+                if matched_cols:
+                    session_field_matches[str(row["id"])] = matched_cols
+        if self._table_exists(connection, "turns"):
+            kept_sessions: set[str] = set()
+            for row in connection.execute("SELECT session_id, text FROM turns"):
+                if boundary_matches(value, str(row["text"] or "")):
+                    kept_sessions.add(str(row["session_id"]))
+            matching_sessions_kept = len(kept_sessions)
+        research_ids, unverified_docs = (
+            self._matching_research_ids(connection, value) if include_research else ([], [])
+        )
+        samples: list[str] = []
+        for nid in sorted(node_ids):
+            stmt = node_statements.get(nid)
+            if stmt and stmt not in samples:
+                samples.append(stmt)
+            if len(samples) >= 5:
+                break
+        if len(samples) < 5:
+            for eid in sorted(edge_ids):
+                stmt = edge_statements.get(eid)
+                if stmt and stmt not in samples:
+                    samples.append(stmt)
+                if len(samples) >= 5:
+                    break
+        return (
+            node_ids,
+            edge_ids,
+            inbox_ids,
+            session_field_matches,
+            research_ids,
+            unverified_docs,
+            matching_sessions_kept,
+            samples,
+        )
+
+    def _build_preview(
+        self,
+        connection: sqlite3.Connection,
+        kind: Literal["never_store", "never_initiate"],
+        value: str,
+    ) -> BoundaryPreview:
+        (
+            node_ids,
+            edge_ids,
+            inbox_ids,
+            session_field_matches,
+            research_ids,
+            unverified_docs,
+            matching_sessions_kept,
+            samples,
+        ) = self._scan_boundary_matches(connection, value)
+        if kind != "never_store":
+            unverified_docs = []
+        graph_claims = len(node_ids) + len(edge_ids)
+        summaries = len(session_field_matches)
+        research_documents = len(research_ids)
+        inbox_rows = len(inbox_ids)
+        total = (
+            graph_claims + inbox_rows + summaries + research_documents
+            if kind == "never_store"
+            else 0
+        )
+        research_doc_ids = sorted(
+            int(doc_id) for doc_id in research_ids if isinstance(doc_id, int)
+        )
+        doc_fingerprints: list[tuple[object, ...]] = []
+        html_documents = 0
+        if research_doc_ids and self._table_exists(connection, "research_documents"):
+            doc_cols = {
+                str(r["name"])
+                for r in connection.execute("PRAGMA table_info(research_documents)")
+            }
+            select_cols = [
+                col
+                for col in ("id", "content_hash", "filename", "original_size")
+                if col in doc_cols
+            ]
+            kind_cols = [col for col in ("format", "filename", "media_type") if col in doc_cols]
+            read_cols = [*select_cols, *(col for col in kind_cols if col not in select_cols)]
+            # Read in chunks to avoid SQLite's SQLITE_MAX_VARIABLE_NUMBER limit
+            # when thousands of documents match.
+            for start in range(0, len(research_doc_ids), 500):
+                chunk = research_doc_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for drow in connection.execute(
+                    f"SELECT {', '.join(read_cols)} FROM research_documents "
+                    f"WHERE id IN ({placeholders}) ORDER BY id",
+                    tuple(chunk),
+                ):
+                    doc_fingerprints.append(
+                        tuple(drow[c] for c in select_cols)
+                    )
+                    kinds = {c: str(drow[c] or "").casefold() for c in kind_cols}
+                    if (
+                        kinds.get("format") == "html"
+                        or kinds.get("filename", "").endswith((".html", ".htm"))
+                        or kinds.get("media_type") == "text/html"
+                    ):
+                        html_documents += 1
+            doc_fingerprints.sort()
+        from hashlib import sha256
+
+        from therapy.database import owner_generation
+
+        def _hash_text(raw: object) -> str:
+            return sha256(str(raw or "").encode("utf-8")).hexdigest()[:16]
+
+        node_fingerprints: list[tuple[int, str]] = []
+        sorted_node_ids = sorted(int(nid) for nid in node_ids)
+        for start in range(0, len(sorted_node_ids), 500):
+            chunk = sorted_node_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for nrow in connection.execute(
+                f"SELECT id, statement FROM nodes WHERE id IN ({placeholders}) ORDER BY id",
+                tuple(chunk),
+            ):
+                node_fingerprints.append((int(nrow["id"]), _hash_text(nrow["statement"])))
+
+        edge_fingerprints: list[tuple[int, str]] = []
+        sorted_edge_ids = sorted(int(eid) for eid in edge_ids)
+        for start in range(0, len(sorted_edge_ids), 500):
+            chunk = sorted_edge_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for erow in connection.execute(
+                f"SELECT id, statement FROM edges WHERE id IN ({placeholders}) ORDER BY id",
+                tuple(chunk),
+            ):
+                edge_fingerprints.append((int(erow["id"]), _hash_text(erow["statement"])))
+
+        inbox_fingerprints: list[tuple[int, str]] = []
+        sorted_inbox_ids = sorted(int(iid) for iid in inbox_ids)
+        for start in range(0, len(sorted_inbox_ids), 500):
+            chunk = sorted_inbox_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for irow in connection.execute(
+                f"SELECT id, text FROM observation_inbox WHERE id IN ({placeholders}) ORDER BY id",
+                tuple(chunk),
+            ):
+                inbox_fingerprints.append((int(irow["id"]), _hash_text(irow["text"])))
+
+        summary_fingerprints: list[tuple[str, list[tuple[str, str]]]] = []
+        if session_field_matches and self._table_exists(connection, "sessions"):
+            session_cols = {
+                str(r["name"])
+                for r in connection.execute("PRAGMA table_info(sessions)")
+            }
+            recap_expr = "recap" if "recap" in session_cols else "NULL AS recap"
+            sorted_sids = sorted(session_field_matches)
+            for start in range(0, len(sorted_sids), 500):
+                chunk = sorted_sids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for srow in connection.execute(
+                    f"SELECT id, summary, title, {recap_expr} FROM sessions "
+                    f"WHERE id IN ({placeholders}) ORDER BY id",
+                    tuple(chunk),
+                ):
+                    sid = str(srow["id"])
+                    cols = sorted(session_field_matches.get(sid, set()))
+                    summary_fingerprints.append(
+                        (sid, [(col, _hash_text(srow[col])) for col in cols])
+                    )
+
+        # Include matched uploaded filenames in sample_statements so confirmation
+        # and post-409 re-confirmation dialogs identify which files will be erased
+        # (e.g. notes.txt vs draft.txt). When both derived memories and uploaded
+        # documents match, reserve a slot inside the first 3 displayed samples for
+        # at least one uploaded filename so 3+ claims never hide the sole file.
+        if research_doc_ids and self._table_exists(connection, "research_documents"):
+            doc_cols_sample = {
+                str(r["name"])
+                for r in connection.execute("PRAGMA table_info(research_documents)")
+            }
+            if "filename" in doc_cols_sample:
+                sample_ids = research_doc_ids[:5]
+                placeholders = ",".join("?" for _ in sample_ids)
+                doc_samples: list[str] = []
+                for sdoc in connection.execute(
+                    f"SELECT filename FROM research_documents WHERE id IN ({placeholders}) ORDER BY id",
+                    tuple(sample_ids),
+                ):
+                    fname = str(sdoc["filename"] or "").strip()
+                    if fname and fname not in doc_samples:
+                        doc_samples.append(fname)
+                if doc_samples:
+                    lead_doc = doc_samples[0]
+                    other_derived = [s for s in samples if s != lead_doc]
+                    if other_derived:
+                        merged_samples = [
+                            *other_derived[:2],
+                            lead_doc,
+                            *other_derived[2:],
+                            *(d for d in doc_samples[1:] if d not in other_derived),
+                        ]
+                        samples = merged_samples[:5]
+                    else:
+                        samples = doc_samples[:5]
+
+        derived_count = graph_claims + inbox_rows + summaries
+        from therapy.knowledge.research_ingest import ERASURE_TEXT_VERSION
+
+        token_payload = json.dumps(
+            {
+                "generation": owner_generation(connection),
+                "erasure_text_version": ERASURE_TEXT_VERSION,
+                "kind": kind,
+                "value": value,
+                "derived": derived_count,
+                "nodes": node_fingerprints,
+                "edges": edge_fingerprints,
+                "inbox": inbox_fingerprints,
+                "summaries": summary_fingerprints,
+                "research_documents": research_documents,
+                "docs": doc_fingerprints,
+                "unverified_docs": unverified_docs,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        approval_token = sha256(token_payload.encode("utf-8")).hexdigest()
+        return {
+            "kind": kind,
+            "value": value,
+            "graph_claims": graph_claims,
+            "inbox_rows": inbox_rows,
+            "summaries": summaries,
+            "research_documents": research_documents,
+            "research_document_ids": research_doc_ids,
+            "unverified_research_documents": len(unverified_docs),
+            "unverified_research_document_ids": [doc[0] for doc in unverified_docs],
+            "unverified_research_filenames": [doc[1] for doc in unverified_docs],
+            "html_documents": html_documents,
+            "approval_token": approval_token,
+            "matching_sessions_kept": matching_sessions_kept,
+            "total": total,
+            "sample_statements": samples,
+        }
+
+    def preview_boundary(self, kind: str, value: str) -> BoundaryPreview:
+        """Read-only preview of what adding a boundary would match/purge."""
+        valid_kind, cleaned = self._validate_boundary_inputs(kind, value)
+        with self._connect() as connection:
+            return self._build_preview(connection, valid_kind, cleaned)
+
+    def add_boundary(
+        self,
+        kind: str,
+        value: str,
+        *,
+        expected_total: int | None = None,
+        expected_research_documents: int | None = None,
+        expected_research_document_ids: Sequence[int] | None = None,
+        expected_unverified_research_documents: int | None = None,
+        expected_approval_token: str | None = None,
+        require_original_approval: bool = False,
+    ) -> dict[str, int]:
+        """Add boundary and synchronously purge matching data for `never_store`."""
+        counts, _created, _unverified = self.add_boundary_with_status(
+            kind,
+            value,
+            expected_total=expected_total,
+            expected_research_documents=expected_research_documents,
+            expected_research_document_ids=expected_research_document_ids,
+            expected_unverified_research_documents=expected_unverified_research_documents,
+            expected_approval_token=expected_approval_token,
+            require_original_approval=require_original_approval,
+        )
+        return counts
+
+    def add_boundary_with_status(
+        self,
+        kind: str,
+        value: str,
+        *,
+        expected_total: int | None = None,
+        expected_research_documents: int | None = None,
+        expected_research_document_ids: Sequence[int] | None = None,
+        expected_unverified_research_documents: int | None = None,
+        expected_approval_token: str | None = None,
+        require_original_approval: bool = False,
+    ) -> tuple[dict[str, int], bool, list[UnverifiedResearchDocument]]:
+        """Add the rule and report purged rows and originals that require manual review."""
+        try:
+            valid_kind, cleaned = self._validate_boundary_inputs(kind, value)
+        except ValueError:
             if kind == "never_store":
                 _record_graph_mutation("purge", "rejected")
-            raise ValueError(f"Boundary value must contain 1..{MAX_BOUNDARY_CHARS} characters")
+            raise
+        value = cleaned
         suppression_counts: dict[SuppressionTableClass, int] = {
             "node": 0,
             "edge": 0,
             "file": 0,
             "turn": 0,
         }
+        paths_to_unlink: list[Path] = []
+        created = False
+        unverified: list[UnverifiedResearchDocument] = []
+        approved_research_ids: list[int] = []
         from therapy.memory.store import (
             literal_purge_digest,
             observation_write,
@@ -507,38 +1383,118 @@ class UserModel:
 
         try:
             with self._connect() as connection:
-                sealed = kind == "never_store" and self._has_observation_state(connection)
+                sealed = valid_kind == "never_store" and self._has_observation_state(connection)
+                if valid_kind == "never_store":
+                    connection.execute("PRAGMA secure_delete=ON")
                 if (
                     sealed and privacy_history_exists(connection)
                     and read_existing_tombstone_key(self.data_dir, connection=connection) is None
                 ):
-                    # Commit missing-key repair before a later boundary failure can roll it back.
                     self._require_tombstone_key(connection)
                 with connection, (
                     observation_write(connection, self.data_dir) if sealed else nullcontext()
                 ):
-                    if kind == "never_store" and not sealed:
+                    if not sealed:
                         connection.execute("BEGIN IMMEDIATE")
-                    key = self._require_tombstone_key(connection) if kind == "never_store" else None
-                    connection.execute(
+                    read_verified_tombstone_key(self.data_dir, connection)
+                    if valid_kind == "never_store":
+                        if self._table_exists(connection, "research_original_text"):
+                            from therapy.knowledge.research import (
+                                ensure_research_original_text_columns,
+                            )
+
+                            ensure_research_original_text_columns(connection)
+                        live_preview = self._build_preview(connection, valid_kind, value)
+                        live_derived = (
+                            live_preview["graph_claims"]
+                            + live_preview["inbox_rows"]
+                            + live_preview["summaries"]
+                        )
+                        missing_unverified_approval = (
+                            live_preview["unverified_research_documents"] > 0
+                            and (
+                                expected_approval_token is None
+                                or (
+                                    expected_total is not None
+                                    and expected_unverified_research_documents is None
+                                )
+                            )
+                        )
+                        unverified_mismatch = (
+                            expected_unverified_research_documents is not None
+                            and live_preview["unverified_research_documents"]
+                            != expected_unverified_research_documents
+                        )
+                        missing_orig_approval = (
+                            require_original_approval
+                            and live_preview["total"] > 0
+                            and expected_approval_token is None
+                        )
+                        token_mismatch = (
+                            expected_approval_token is not None
+                            and expected_approval_token != live_preview["approval_token"]
+                        )
+                        total_grew = expected_total is not None and live_preview["total"] > expected_total
+                        docs_grew = (
+                            expected_research_documents is not None
+                            and live_preview["research_documents"] > expected_research_documents
+                        )
+                        derived_grew = (
+                            expected_total is not None
+                            and expected_research_documents is not None
+                            and live_derived > max(0, expected_total - expected_research_documents)
+                        )
+                        new_doc_ids = (
+                            expected_research_document_ids is not None
+                            and not set(live_preview["research_document_ids"]).issubset(
+                                set(expected_research_document_ids)
+                            )
+                        )
+                        if missing_unverified_approval:
+                            raise BoundaryPreviewMismatch(
+                                live_preview, "Review uploaded originals with unreadable metadata before saving this rule",
+                            )
+                        if missing_orig_approval:
+                            raise BoundaryPreviewMismatch(
+                                live_preview, "refresh and review matching uploaded originals before erasing",
+                            )
+                        if token_mismatch or total_grew or docs_grew or derived_grew or new_doc_ids or unverified_mismatch:
+                            raise BoundaryPreviewMismatch(live_preview)
+                        approved_research_ids = live_preview["research_document_ids"]
+                        unverified = [
+                            {"id": doc_id, "filename": filename}
+                            for doc_id, filename in zip(
+                                live_preview["unverified_research_document_ids"],
+                                live_preview["unverified_research_filenames"],
+                                strict=True,
+                            )
+                        ]
+                    cursor = connection.execute(
                         """
                         INSERT INTO boundaries (kind, value, created_at)
                         VALUES (?, ?, ?)
                         ON CONFLICT(kind, value) DO NOTHING
                         """,
-                        (kind, value, _utc_now()),
+                        (valid_kind, value, _utc_now()),
                     )
+                    created = cursor.rowcount > 0
                     counts = {
                         "graph_claims_removed": 0,
                         "inbox_rows_removed": 0,
                         "summaries_removed": 0,
                         "research_documents_removed": 0,
                     }
-                    if key is not None:
+                    if valid_kind == "never_store":
+                        key = self._require_tombstone_key(connection)
                         record_tombstone_key_identity(connection, key)
-                        counts = self._purge_boundary(
-                            connection, value, suppression_counts
+                        counts, paths_to_unlink = self._purge_boundary(
+                            connection, value, suppression_counts,
+                            approved_research_ids=approved_research_ids,
                         )
+                        if paths_to_unlink:
+                            self._queue_pending_research_unlinks_tx(
+                                connection, paths_to_unlink
+                            )
                         connection.execute(
                             """
                             INSERT INTO privacy_purge_events (
@@ -560,60 +1516,89 @@ class UserModel:
                             stamp_observation_seal(
                                 connection, key_fingerprint=tombstone_key_fingerprint(key),
                             )
+                    from therapy.database import bump_owner_memory_revision
+
+                    bump_owner_memory_revision(connection)
         except Exception as error:
-            if kind == "never_store":
-                _record_graph_mutation("purge", _graph_error_outcome(error))
+            if valid_kind == "never_store":
+                _record_graph_mutation(
+                    "purge",
+                    "rejected"
+                    if isinstance(error, BoundaryPreviewMismatch)
+                    else _graph_error_outcome(error),
+                )
             raise
-        if kind == "never_store":
+        if valid_kind == "never_store":
+            from therapy.knowledge.research import reconcile_research_sources
+
+            reconcile_research_sources(self._connect, self.data_dir)
             for table_class, count in suppression_counts.items():
                 _record_suppression(table_class, count)
             _record_graph_mutation("purge", "success")
-        return counts
+        return counts, created, unverified
+
+    def _queue_pending_research_unlinks_tx(
+        self, connection: sqlite3.Connection, paths: Sequence[Path]
+    ) -> None:
+        """Persist purged research artifact paths inside the purge writer transaction."""
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_research_unlinks (
+                path TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        now = _utc_now()
+        data_root = self.data_dir.resolve()
+        for artifact in paths:
+            try:
+                rel = str(artifact.resolve().relative_to(data_root))
+            except ValueError:
+                continue
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO pending_research_unlinks (path, created_at)
+                VALUES (?, ?)
+                """,
+                (rel, now),
+            )
+
+    def enforce_never_store_boundaries(
+        self, extra_values: Sequence[str] = ()
+    ) -> dict[str, int]:
+        """Re-apply active (plus optional preserved) `never_store` rules after restore."""
+        totals = {
+            "graph_claims_removed": 0,
+            "inbox_rows_removed": 0,
+            "summaries_removed": 0,
+            "research_documents_removed": 0,
+        }
+        values = list(dict.fromkeys([*self.never_store_topics(), *extra_values]))
+        for value in values:
+            counts = self.add_boundary("never_store", value)
+            for key, amount in counts.items():
+                totals[key] += amount
+        return totals
 
     def _purge_boundary(
         self,
         connection: sqlite3.Connection,
         value: str,
         suppression_counts: dict[SuppressionTableClass, int],
-    ) -> dict[str, int]:
-        pattern = value.casefold()
-        node_ids = {
-            int(row["id"])
-            for row in connection.execute("SELECT id, statement FROM nodes")
-            if pattern in str(row["statement"]).casefold()
-        }
-        node_ids.update(
-            int(row["node_id"])
-            for row in connection.execute("SELECT node_id, alias FROM node_aliases")
-            if pattern in str(row["alias"]).casefold()
-        )
-        edge_ids = {
-            int(row["id"])
-            for row in connection.execute("SELECT id, statement FROM edges")
-            if pattern in str(row["statement"]).casefold()
-        }
-        for evidence in connection.execute(
-            """
-            SELECT claim_kind, claim_id, quote_text FROM claim_evidence
-            WHERE quote_text IS NOT NULL
-            """
-        ):
-            if pattern not in str(evidence["quote_text"]).casefold():
-                continue
-            if evidence["claim_kind"] == "node":
-                node_ids.add(int(evidence["claim_id"]))
-            else:
-                edge_ids.add(int(evidence["claim_id"]))
-        if node_ids:
-            placeholders = ",".join("?" for _ in node_ids)
-            edge_ids.update(
-                int(row["id"])
-                for row in connection.execute(
-                    f"SELECT id FROM edges WHERE src IN ({placeholders}) "
-                    f"OR dst IN ({placeholders})",
-                    (*node_ids, *node_ids),
-                )
-            )
+        *,
+        approved_research_ids: Sequence[int],
+    ) -> tuple[dict[str, int], list[Path]]:
+        (
+            node_ids,
+            edge_ids,
+            inbox_ids,
+            session_field_matches,
+            _research_ids,
+            _unverified_docs,
+            _matching_sessions_kept,
+            _samples,
+        ) = self._scan_boundary_matches(connection, value, include_research=False)
         for node_id in node_ids:
             row = connection.execute(
                 "SELECT type, statement FROM nodes WHERE id = ?", (node_id,)
@@ -689,29 +1674,56 @@ class UserModel:
             connection.execute(
                 f"DELETE FROM edges WHERE id IN ({placeholders})", tuple(edge_ids)
             )
-        inbox_ids = [
-            int(row["id"])
-            for row in connection.execute("SELECT id, text FROM observation_inbox")
-            if pattern in str(row["text"]).casefold()
-        ]
         if inbox_ids:
             placeholders = ",".join("?" for _ in inbox_ids)
             connection.execute(
                 f"DELETE FROM observation_inbox WHERE id IN ({placeholders})",
                 tuple(inbox_ids),
             )
-        self._seal_matching_user_turns(connection, pattern)
+        self._seal_matching_user_turns(connection, value)
         summaries_removed = 0
-        if self._table_exists(connection, "sessions"):
-            for row in connection.execute("SELECT id, summary, title FROM sessions"):
-                content = f"{row['summary'] or ''}\n{row['title'] or ''}".casefold()
-                if pattern in content:
-                    connection.execute(
-                        "UPDATE sessions SET summary = NULL, title = NULL WHERE id = ?",
-                        (row["id"],),
+        if session_field_matches and self._table_exists(connection, "sessions"):
+            from therapy.memory.store import record_session_artifact_state_tx
+
+            session_cols = {
+                str(row["name"])
+                for row in connection.execute("PRAGMA table_info(sessions)")
+            }
+            episode_summary_ids: list[str] = []
+            for sid, matched_cols in session_field_matches.items():
+                cols_to_clear = [
+                    col for col in ("summary", "title", "recap")
+                    if col in matched_cols and col in session_cols
+                ]
+                if not cols_to_clear:
+                    continue
+                set_clause = ", ".join(f"{col} = NULL" for col in cols_to_clear)
+                connection.execute(
+                    f"UPDATE sessions SET {set_clause} WHERE id = ?",
+                    (sid,),
+                )
+                for col in cols_to_clear:
+                    artifact_name = cast(
+                        Literal["summary", "recap", "title"], col
                     )
-                    summaries_removed += 1
-        research_removed = self._purge_research(connection, pattern)
+                    record_session_artifact_state_tx(
+                        connection, sid, artifact_name, "suppressed"
+                    )
+                if "summary" in cols_to_clear:
+                    episode_summary_ids.append(sid)
+                summaries_removed += 1
+            if episode_summary_ids and self._table_exists(
+                connection, "semantic_embeddings"
+            ):
+                placeholders = ",".join("?" for _ in episode_summary_ids)
+                connection.execute(
+                    f"DELETE FROM semantic_embeddings WHERE entity_kind = 'episode' "
+                    f"AND entity_id IN ({placeholders})",
+                    tuple(episode_summary_ids),
+                )
+        research_removed, paths_to_unlink = self._delete_research_ids(
+            connection, approved_research_ids
+        )
         suppression_counts.update(
             {
                 "node": len(node_ids),
@@ -720,12 +1732,15 @@ class UserModel:
                 "turn": len(inbox_ids) + summaries_removed,
             }
         )
-        return {
-            "graph_claims_removed": len(node_ids) + len(edge_ids),
-            "inbox_rows_removed": len(inbox_ids),
-            "summaries_removed": summaries_removed,
-            "research_documents_removed": research_removed,
-        }
+        return (
+            {
+                "graph_claims_removed": len(node_ids) + len(edge_ids),
+                "inbox_rows_removed": len(inbox_ids),
+                "summaries_removed": summaries_removed,
+                "research_documents_removed": research_removed,
+            },
+            paths_to_unlink,
+        )
 
     @staticmethod
     def _table_exists(connection: sqlite3.Connection, table: str) -> bool:
@@ -736,6 +1751,44 @@ class UserModel:
             ).fetchone()
             is not None
         )
+
+    def _artifact_boundary_match(
+        self,
+        artifact_root: Path,
+        artifact_path: str,
+        filename: str,
+        media_type: str,
+        value: str,
+        *,
+        raise_on_error: bool = False,
+    ) -> tuple[bool, str]:
+        artifact = (self.data_dir / artifact_path).resolve()
+        if not artifact.is_relative_to(artifact_root) or not artifact.is_file():
+            return False, ""
+        try:
+            raw = artifact.read_bytes()
+        except OSError:
+            if raise_on_error:
+                raise BoundaryEvaluationUnavailableError(
+                    f"Cannot read preserved research document {filename or artifact.name!r} to evaluate privacy boundary"
+                ) from None
+            return False, ""
+        from therapy.knowledge.research_ingest import extract_source_erasure_profile
+
+        try:
+            searchable, unreadable = extract_source_erasure_profile(
+                raw,
+                filename or artifact.name,
+                media_type or None,
+                raise_on_error=raise_on_error,
+            )
+        except Exception as exc:
+            if raise_on_error:
+                raise BoundaryEvaluationUnavailableError(
+                    f"Cannot evaluate preserved research document {filename or artifact.name!r}: {exc}"
+                ) from exc
+            return False, ""
+        return bool(searchable and boundary_matches(value, searchable)), unreadable
 
     def _has_observation_state(self, connection: sqlite3.Connection) -> bool:
         return self._table_exists(connection, "turns") and any(
@@ -758,7 +1811,8 @@ class UserModel:
                   AND (observation_state IS NULL OR observation_state IN ('pending', 'purge_unresolved'))
                 """
             )
-            if pattern in str(row["text"] or "").casefold()
+            if pattern.casefold() in str(row["text"] or "").casefold()
+            or boundary_matches(pattern, str(row["text"] or ""))
         ]
         if turn_ids:
             placeholders = ",".join("?" for _ in turn_ids)
@@ -768,9 +1822,11 @@ class UserModel:
             )
         return len(turn_ids)
 
-    def _purge_research(self, connection: sqlite3.Connection, pattern: str) -> int:
+    def _matching_research_ids(
+        self, connection: sqlite3.Connection, value: str,
+    ) -> tuple[list[int], list[_UnverifiedFingerprint]]:
         if not self._table_exists(connection, "research_documents"):
-            return 0
+            return [], []
         columns = {
             str(row["name"])
             for row in connection.execute("PRAGMA table_info(research_documents)")
@@ -789,41 +1845,202 @@ class UserModel:
             )
             if name in columns
         ]
-        if not text_columns:
-            return 0
-        matched: list[object] = []
-        for row in connection.execute("SELECT * FROM research_documents"):
-            block_match = False
-            if self._table_exists(connection, "research_blocks"):
-                block_match = any(
-                    pattern in str(block["text"]).casefold()
-                    for block in connection.execute(
-                        "SELECT text FROM research_blocks WHERE doc_id = ?",
-                        (row["id"],),
-                    )
-                )
-            if block_match or any(
-                pattern in str(row[name] or "").casefold() for name in text_columns
-            ):
-                matched.append(row["id"])
-        if matched:
-            if "artifact_path" in columns:
-                artifact_root = (self.data_dir / "research" / "sources").resolve()
-                for document_id in matched:
-                    row = connection.execute(
-                        "SELECT artifact_path FROM research_documents WHERE id = ?",
-                        (document_id,),
-                    ).fetchone()
-                    if row is not None and row["artifact_path"]:
-                        artifact = (self.data_dir / str(row["artifact_path"])).resolve()
-                        if artifact.is_relative_to(artifact_root):
-                            artifact.unlink(missing_ok=True)
-            placeholders = ",".join("?" for _ in matched)
-            connection.execute(
-                f"DELETE FROM research_documents WHERE id IN ({placeholders})",
-                tuple(matched),
+        if not text_columns and "artifact_path" not in columns:
+            return [], []
+        from therapy.knowledge.research_ingest import (
+            min_trusted_original_text_version,
+            strip_generated_markdown_markup,
+        )
+
+        artifact_root = (self.data_dir / "research" / "sources").resolve()
+        has_artifact_path = "artifact_path" in columns
+        has_blocks_table = self._table_exists(connection, "research_blocks")
+        block_cols: set[str] = (
+            {
+                str(r["name"])
+                for r in connection.execute("PRAGMA table_info(research_blocks)")
+            }
+            if has_blocks_table
+            else set()
+        )
+        has_block_heading = "heading" in block_cols
+        has_block_method = "extraction_method" in block_cols
+        has_block_edited = "edited_at" in block_cols
+        from hashlib import sha256
+
+        orig_cols = {
+            str(row["name"])
+            for row in connection.execute("PRAGMA table_info(research_original_text)")
+        }
+        version_col = "extractor_version" if "extractor_version" in orig_cols else "1"
+        unreadable_col = "unreadable_text" if "unreadable_text" in orig_cols else "''"
+        matched: list[int] = []
+        unverified: list[_UnverifiedFingerprint] = []
+        for row in connection.execute("SELECT * FROM research_documents ORDER BY id"):
+            orig_row = (
+                connection.execute(
+                    f"SELECT text, {version_col} AS extractor_version, {unreadable_col} AS unreadable_text "
+                    "FROM research_original_text WHERE doc_id = ?",
+                    (row["id"],),
+                ).fetchone()
+                if orig_cols
+                else None
             )
-        return len(matched)
+            orig_ver = int(orig_row["extractor_version"]) if orig_row is not None else 1
+            doc_fmt = str(row["format"] or "").casefold() if "format" in columns else ""
+            doc_fname = str(row["filename"] or "").casefold() if "filename" in columns else ""
+            doc_mtype = str(row["media_type"] or "").casefold() if "media_type" in columns else ""
+            min_ver = min_trusted_original_text_version(
+                fmt=doc_fmt, filename=doc_fname, media_type=doc_mtype
+            )
+            is_html_doc = (
+                doc_fmt == "html"
+                or doc_fname.endswith((".html", ".htm"))
+                or doc_mtype == "text/html"
+            )
+            has_disk_artifact = False
+            if has_artifact_path and row["artifact_path"]:
+                art_check_path = (self.data_dir / str(row["artifact_path"])).resolve()
+                has_disk_artifact = (
+                    art_check_path.is_relative_to(artifact_root)
+                    and art_check_path.is_file()
+                )
+            cache_is_current = orig_row is not None and orig_ver >= min_ver
+            # For HTML documents with either a current original-text cache or
+            # artifact bytes on disk, ignore unedited generated blocks (which may
+            # predate an HTML extractor upgrade and survive export/restore) and
+            # keep only owner-edited blocks plus authoritative visible HTML text.
+            html_authoritative_orig = is_html_doc and (
+                cache_is_current or has_disk_artifact
+            )
+            block_match = False
+            doc_has_blocks = False
+            if has_blocks_table:
+                block_select = ["text"]
+                if has_block_heading:
+                    block_select.append("heading")
+                if has_block_method:
+                    block_select.append("extraction_method")
+                if has_block_edited:
+                    block_select.append("edited_at")
+                block_rows = connection.execute(
+                    f"SELECT {', '.join(block_select)} FROM research_blocks WHERE doc_id = ?",
+                    (row["id"],),
+                ).fetchall()
+                doc_has_blocks = bool(block_rows)
+                for block in block_rows:
+                    if html_authoritative_orig:
+                        is_owner_edit = (
+                            has_block_method
+                            and str(block["extraction_method"] or "") == "owner_edit"
+                        ) or (has_block_edited and bool(block["edited_at"]))
+                        if not is_owner_edit:
+                            continue
+                        # Owner corrections edit only block text, never the inherited
+                        # generated heading (which could come from a hidden <template>).
+                        # Visible HTML headings are already covered by visible original text.
+                        if boundary_matches(value, str(block["text"] or "")):
+                            block_match = True
+                            break
+                        continue
+                    if boundary_matches(value, str(block["text"] or "")):
+                        block_match = True
+                        break
+                    if (
+                        has_block_heading
+                        and block["heading"]
+                        and boundary_matches(value, str(block["heading"]))
+                    ):
+                        block_match = True
+                        break
+            doc_text_match = False
+            if not block_match:
+                # Evaluate conclusive metadata and available text matches BEFORE
+                # invoking OCR/re-extraction on stale artifacts (e.g. a file named
+                # "cobalt.pdf" already matches "cobalt" even when OCR is offline).
+                for name in text_columns:
+                    if name == "extracted_markdown" and (
+                        doc_has_blocks or html_authoritative_orig
+                    ):
+                        continue
+                    raw_val = str(row[name] or "")
+                    if not raw_val:
+                        continue
+                    candidate = (
+                        strip_generated_markdown_markup(raw_val)
+                        if name == "extracted_markdown"
+                        else raw_val
+                    )
+                    if boundary_matches(value, candidate):
+                        doc_text_match = True
+                        break
+            artifact_match = False
+            unreadable = ""
+            if not block_match and not doc_text_match:
+                if cache_is_current and orig_row is not None:
+                    artifact_match = boundary_matches(value, str(orig_row["text"]))
+                    unreadable = str(orig_row["unreadable_text"])
+                else:
+                    # Stale pre-current cache or missing cache: re-extract the
+                    # preserved artifact via the current format-aware extractor
+                    # rather than trusting stale positives (e.g. v3 HTML joining
+                    # "Car"+"pet" -> "Carpet") or stale negatives, and fail closed
+                    # if extraction/OCR is unavailable on disk.
+                    artifact_checked = False
+                    if has_disk_artifact:
+                        artifact_checked = True
+                        artifact_match, unreadable = self._artifact_boundary_match(
+                            artifact_root,
+                            str(row["artifact_path"]),
+                            str(row["filename"] or "") if "filename" in columns else "",
+                            str(row["media_type"] or "") if "media_type" in columns else "",
+                            value,
+                            raise_on_error=True,
+                        )
+                    if not artifact_checked and orig_row is not None:
+                        artifact_match = boundary_matches(value, str(orig_row["text"]))
+                        unreadable = str(orig_row["unreadable_text"])
+            if block_match or artifact_match or doc_text_match:
+                matched.append(int(row["id"]))
+            elif is_html_doc and unreadable and boundary_matches(value, unreadable):
+                unverified.append((
+                    int(row["id"]),
+                    str(row["filename"] or "") if "filename" in columns else "",
+                    str(row["content_hash"] or "") if "content_hash" in columns else "",
+                    sha256(unreadable.encode("utf-8")).hexdigest(),
+                ))
+        return matched, unverified
+
+    def _delete_research_ids(
+        self, connection: sqlite3.Connection, matched: Sequence[object]
+    ) -> tuple[int, list[Path]]:
+        if not matched or not self._table_exists(connection, "research_documents"):
+            return 0, []
+        columns = {
+            str(row["name"])
+            for row in connection.execute("PRAGMA table_info(research_documents)")
+        }
+        paths_to_unlink: list[Path] = []
+        if "artifact_path" in columns:
+            artifact_root = (self.data_dir / "research" / "sources").resolve()
+            for document_id in matched:
+                row = connection.execute(
+                    "SELECT artifact_path FROM research_documents WHERE id = ?",
+                    (document_id,),
+                ).fetchone()
+                if row is not None and row["artifact_path"]:
+                    artifact = (self.data_dir / str(row["artifact_path"])).resolve()
+                    if artifact.is_relative_to(artifact_root):
+                        paths_to_unlink.append(artifact)
+        placeholders = ",".join("?" for _ in matched)
+        connection.execute(
+            f"DELETE FROM research_documents WHERE id IN ({placeholders})",
+            tuple(matched),
+        )
+        from therapy.database import bump_owner_research_revision
+
+        bump_owner_research_revision(connection)
+        return len(matched), paths_to_unlink
 
     def remove_boundary(self, kind: str, value: str) -> bool:
         """Remove one boundary."""
@@ -831,14 +2048,13 @@ class UserModel:
 
         with self._connect() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
+            key = read_verified_tombstone_key(self.data_dir, connection)
             removed = connection.execute(
                 "DELETE FROM boundaries WHERE kind = ? AND value = ?", (kind, value)
             ).rowcount > 0
             if removed and kind == "never_store":
-                self._seal_matching_user_turns(connection, value.casefold())
-                key = read_verified_tombstone_key(self.data_dir, connection)
-                if key is None:
-                    return True
+                self._seal_matching_user_turns(connection, value)
+            if removed and kind == "never_store" and key is not None:
                 digests = {
                     literal_purge_digest(key, value),
                     tombstone_digest(key, f"boundary:{value}"),
@@ -854,11 +2070,38 @@ class UserModel:
                     "WHERE boundary_digest = ? AND withdrawn_at IS NULL",
                     [(withdrawn_at, digest) for digest in digests],
                 )
+            if removed:
+                from therapy.database import bump_owner_memory_revision
+
+                bump_owner_memory_revision(connection)
         return removed
 
     # ------------------------------------------------------------------
     # Inbox and distillation runs
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_never_store_tx(
+        connection: sqlite3.Connection,
+        text: str,
+        quotes: Sequence[GraphQuote] = (),
+    ) -> bool:
+        """Check live `never_store` boundaries inside an active write transaction."""
+        patterns = [
+            str(row["value"])
+            for row in connection.execute(
+                "SELECT value FROM boundaries WHERE kind = 'never_store'"
+            )
+        ]
+        if not patterns:
+            return False
+        if any(boundary_matches(pattern, text) for pattern in patterns):
+            return True
+        return any(
+            boundary_matches(pattern, str(quote.get("text", "")))
+            for quote in quotes
+            for pattern in patterns
+        )
 
     def add_observation(
         self,
@@ -979,7 +2222,11 @@ class UserModel:
                     "SELECT value FROM boundaries WHERE kind = 'never_store'"
                 ).fetchall()
                 lowered = text.casefold()
-                if any(str(r["value"]).casefold() in lowered for r in boundary_rows):
+                if any(
+                    str(row["value"]).casefold() in lowered
+                    or boundary_matches(str(row["value"]), text)
+                    for row in boundary_rows
+                ):
                     _record_suppression("turn")
                     _mark_turn_recorded(connection, source, has_obs_state)
                     return None
@@ -1721,6 +2968,21 @@ class UserModel:
         observed_at = (
             quote.get("observed_at", _utc_now()) if quote is not None else _utc_now()
         )
+        if quote_text:
+            duplicate = connection.execute(
+                """
+                SELECT 1 FROM claim_evidence
+                WHERE claim_kind = ? AND claim_id = ?
+                  AND source_session_id IS ?
+                  AND source_turn_id IS ?
+                  AND LOWER(TRIM(quote_text)) = LOWER(TRIM(?))
+                  AND source_state = 'active'
+                LIMIT 1
+                """,
+                (claim_kind, claim_id, session_id, turn_id, quote_text),
+            ).fetchone()
+            if duplicate is not None:
+                return False
         cursor = connection.execute(
             """
             INSERT OR IGNORE INTO claim_evidence (
@@ -1905,6 +3167,9 @@ class UserModel:
         evidence_key: str | None,
         direct: bool,
     ) -> int | None:
+        if self._is_never_store_tx(connection, statement, quotes):
+            _record_suppression("node")
+            return None
         signature = self._node_signature(node_type, statement)
         if self._is_tombstoned(connection, "node", signature):
             return None
@@ -1951,6 +3216,8 @@ class UserModel:
             node_id = int(row["id"])
             status = "confirmed" if direct else str(row["status"])
             source_value = "user-stated" if direct else str(row["source"])
+            prev_never_initiate = int(bool(row["never_initiate"]))
+            next_never_initiate = int(never_initiate or bool(row["never_initiate"]))
             connection.execute(
                 """
                 UPDATE nodes SET last_seen = ?, never_initiate = ?,
@@ -1959,13 +3226,19 @@ class UserModel:
                 """,
                 (
                     now,
-                    int(never_initiate or bool(row["never_initiate"])),
+                    next_never_initiate,
                     status,
                     source_value,
                     self._revalidation_due(node_type, now),
                     node_id,
                 ),
             )
+            if next_never_initiate != prev_never_initiate or (
+                direct and str(row["status"]) != "confirmed"
+            ):
+                from therapy.database import bump_owner_memory_revision
+
+                bump_owner_memory_revision(connection)
             if direct and row["status"] != "confirmed":
                 self._record_event(
                     connection,
@@ -2129,6 +3402,9 @@ class UserModel:
         evidence_key: str | None,
         direct: bool,
     ) -> int | None:
+        if self._is_never_store_tx(connection, statement, quotes):
+            _record_suppression("edge")
+            return None
         signature = self._edge_signature(connection, src, dst, edge_type, statement)
         base_signature = self._edge_base_signature(connection, src, dst, edge_type)
         if self._is_tombstoned(connection, "edge", signature) or self._is_tombstoned(
@@ -2314,7 +3590,22 @@ class UserModel:
                     for index, candidate in enumerate(candidates):
                         if candidate["kind"] != "node":
                             continue
-                        quotes = cast(list[GraphQuote], candidate.get("quotes", []))
+                        raw_quotes = candidate.get("quotes", [])
+                        quotes = [
+                            cast(GraphQuote, q)
+                            for q in (
+                                cast(Sequence[object], raw_quotes)
+                                if isinstance(raw_quotes, Sequence)
+                                and not isinstance(raw_quotes, str)
+                                else ()
+                            )
+                            if isinstance(q, Mapping)
+                            and str(cast(Mapping[str, object], q).get("text", "")).strip()
+                        ]
+                        if not quotes:
+                            raise ValueError(
+                                "inferred node candidate requires at least one verbatim quote"
+                            )
                         try:
                             statement = self._validate_content(
                                 str(candidate["statement"]), quotes
@@ -2342,7 +3633,9 @@ class UserModel:
                             Sequence[Mapping[str, object]], candidate.get("aliases", [])
                         ):
                             alias_text = str(alias["text"]).strip()
-                            if not alias_text or self.is_never_store(alias_text):
+                            if not alias_text or self._is_never_store_tx(
+                                connection, alias_text
+                            ):
                                 if alias_text:
                                     _record_suppression("node")
                                 continue
@@ -2384,7 +3677,22 @@ class UserModel:
                             endpoint_errors.append(error)
                             on_dropped_edge("self_loop")
                             continue
-                        quotes = cast(list[GraphQuote], candidate.get("quotes", []))
+                        raw_quotes = candidate.get("quotes", [])
+                        quotes = [
+                            cast(GraphQuote, q)
+                            for q in (
+                                cast(Sequence[object], raw_quotes)
+                                if isinstance(raw_quotes, Sequence)
+                                and not isinstance(raw_quotes, str)
+                                else ()
+                            )
+                            if isinstance(q, Mapping)
+                            and str(cast(Mapping[str, object], q).get("text", "")).strip()
+                        ]
+                        if not quotes:
+                            raise ValueError(
+                                "inferred edge candidate requires at least one verbatim quote"
+                            )
                         try:
                             edge_statement = self._validate_content(
                                 str(candidate["statement"]), quotes
@@ -2442,6 +3750,15 @@ class UserModel:
                         WHERE id = ?
                         """,
                         (_utc_now(), result, run_id),
+                    )
+                    from therapy.memory.store import record_session_artifact_state_tx
+
+                    record_session_artifact_state_tx(
+                        connection,
+                        session_id,
+                        "distill",
+                        "pending_graduation",
+                        extractor_version=extractor_version,
                     )
             return run_id, node_ids, edge_ids
         except SessionLeaseRevokedError:
@@ -2571,9 +3888,18 @@ class UserModel:
             ).fetchall()
         return [cast(ClaimEvidence, dict(row)) for row in rows]
 
-    def _shape_node(self, row: sqlite3.Row) -> GraphNode:
+    def _shape_node(
+        self,
+        row: sqlite3.Row,
+        *,
+        evidence_items: list[ClaimEvidence] | None = None,
+    ) -> GraphNode:
         node = dict(row)
-        evidence = self.evidence("node", int(row["id"]))
+        evidence = (
+            self.evidence("node", int(row["id"]))
+            if evidence_items is None
+            else evidence_items
+        )
         node["quotes"] = [
             cast(
                 GraphQuote,
@@ -2607,9 +3933,18 @@ class UserModel:
         node["user_edited"] = bool(node["user_edited"])
         return cast(GraphNode, node)
 
-    def _shape_edge(self, row: sqlite3.Row) -> GraphEdge:
+    def _shape_edge(
+        self,
+        row: sqlite3.Row,
+        *,
+        evidence_items: list[ClaimEvidence] | None = None,
+    ) -> GraphEdge:
         edge = dict(row)
-        evidence = self.evidence("edge", int(row["id"]))
+        evidence = (
+            self.evidence("edge", int(row["id"]))
+            if evidence_items is None
+            else evidence_items
+        )
         edge["quotes"] = [
             cast(
                 GraphQuote,
@@ -2642,6 +3977,31 @@ class UserModel:
         edge["user_edited"] = bool(edge["user_edited"])
         return cast(GraphEdge, edge)
 
+    def _bulk_evidence(
+        self,
+        connection: sqlite3.Connection,
+        claim_kind: ClaimKind,
+        claim_ids: Sequence[int],
+    ) -> dict[int, list[ClaimEvidence]]:
+        grouped: dict[int, list[ClaimEvidence]] = {cid: [] for cid in claim_ids}
+        if not claim_ids:
+            return grouped
+        chunk_size = 500
+        for start in range(0, len(claim_ids), chunk_size):
+            chunk = claim_ids[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = connection.execute(
+                f"""
+                SELECT * FROM claim_evidence
+                WHERE claim_kind = ? AND claim_id IN ({placeholders})
+                ORDER BY observed_at, id
+                """,
+                (claim_kind, *chunk),
+            ).fetchall()
+            for row in rows:
+                grouped[int(row["claim_id"])].append(cast(ClaimEvidence, dict(row)))
+        return grouped
+
     def get_node(self, node_id: int) -> GraphNode | None:
         with self._connect() as connection:
             row = connection.execute(
@@ -2657,7 +4017,11 @@ class UserModel:
         return self._shape_edge(row) if row is not None else None
 
     def nodes(
-        self, *, type_: str | None = None, status: str | None = None
+        self,
+        *,
+        type_: str | None = None,
+        status: str | None = None,
+        include_evidence: bool = True,
     ) -> list[GraphNode]:
         """Return graph nodes with canonical registry/status filters."""
         self.revalidate_stale()
@@ -2678,10 +4042,28 @@ class UserModel:
         query += " ORDER BY id"
         with self._connect() as connection:
             rows = connection.execute(query, tuple(params)).fetchall()
-        return [self._shape_node(row) for row in rows]
+            if include_evidence:
+                evidence_by_id = self._bulk_evidence(
+                    connection, "node", [int(row["id"]) for row in rows]
+                )
+            else:
+                evidence_by_id = {}
+        return [
+            self._shape_node(
+                row,
+                evidence_items=(
+                    evidence_by_id.get(int(row["id"]), []) if include_evidence else []
+                ),
+            )
+            for row in rows
+        ]
 
     def edges(
-        self, *, type_: str | None = None, status: str | None = None
+        self,
+        *,
+        type_: str | None = None,
+        status: str | None = None,
+        include_evidence: bool = True,
     ) -> list[GraphEdge]:
         """Return graph edges with canonical registry/status filters."""
         self.revalidate_stale()
@@ -2702,7 +4084,21 @@ class UserModel:
         query += " ORDER BY id"
         with self._connect() as connection:
             rows = connection.execute(query, tuple(params)).fetchall()
-        return [self._shape_edge(row) for row in rows]
+            if include_evidence:
+                evidence_by_id = self._bulk_evidence(
+                    connection, "edge", [int(row["id"]) for row in rows]
+                )
+            else:
+                evidence_by_id = {}
+        return [
+            self._shape_edge(
+                row,
+                evidence_items=(
+                    evidence_by_id.get(int(row["id"]), []) if include_evidence else []
+                ),
+            )
+            for row in rows
+        ]
 
     def edit_node(
         self,
@@ -2750,6 +4146,9 @@ class UserModel:
                     except PermissionError:
                         _record_suppression("node")
                         return False
+                    if self._is_never_store_tx(connection, new_statement):
+                        _record_suppression("node")
+                        return False
                     new_key = normalize_statement(new_statement)
                     conflict = connection.execute(
                         "SELECT id FROM nodes WHERE type = ? AND statement_key = ? AND id != ?",
@@ -2765,21 +4164,45 @@ class UserModel:
                         self._node_signature(str(row["type"]), str(row["statement"])),
                     )
                 now = _utc_now()
+                next_never_initiate = int(
+                    bool(row["never_initiate"])
+                    if never_initiate is None
+                    else never_initiate
+                )
+                if statement is None:
+                    # Privacy-only toggle: preserve existing claim status/source/user_edited
+                    # so toggling never_initiate never promotes an unconfirmed observation.
+                    connection.execute(
+                        "UPDATE nodes SET never_initiate = ? WHERE id = ?",
+                        (next_never_initiate, node_id),
+                    )
+                    self._record_event(
+                        connection,
+                        "node",
+                        node_id,
+                        str(row["status"]),
+                        str(row["status"]),
+                        "owner_edit",
+                        details={"never_initiate": bool(next_never_initiate)},
+                    )
+                    from therapy.database import bump_owner_memory_revision
+
+                    bump_owner_memory_revision(connection)
+                    return True
                 connection.execute(
                     """
                     UPDATE nodes SET statement = ?, statement_key = ?,
                         never_initiate = ?, user_edited = 1, status = 'confirmed',
-                        source = 'user-stated', last_seen = ? WHERE id = ?
+                        source = 'user-stated', last_seen = ?,
+                        revalidation_due_at = ?
+                    WHERE id = ?
                     """,
                     (
                         new_statement,
                         normalize_statement(new_statement),
-                        int(
-                            bool(row["never_initiate"])
-                            if never_initiate is None
-                            else never_initiate
-                        ),
+                        next_never_initiate,
                         now,
+                        self._revalidation_due(str(row["type"]), now),
                         node_id,
                     ),
                 )
@@ -2802,6 +4225,9 @@ class UserModel:
                     "confirmed",
                     "owner_edit",
                 )
+                from therapy.database import bump_owner_memory_revision
+
+                bump_owner_memory_revision(connection)
         return True
 
     def edit_edge(self, edge_id: int, *, statement: str) -> bool:
@@ -2819,14 +4245,17 @@ class UserModel:
 
     def _edit_edge(self, edge_id: int, *, statement: str) -> bool:
         """Apply authoritative owner edit to an edge claim."""
-        try:
-            new_statement = self._validate_content(statement, [])
-        except PermissionError:
-            _record_suppression("edge")
-            return False
         with self._connect() as connection:
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
+                try:
+                    new_statement = self._validate_content(statement, [])
+                except PermissionError:
+                    _record_suppression("edge")
+                    return False
+                if self._is_never_store_tx(connection, new_statement):
+                    _record_suppression("edge")
+                    return False
                 row = connection.execute(
                     "SELECT * FROM edges WHERE id = ?", (edge_id,)
                 ).fetchone()
@@ -2871,6 +4300,9 @@ class UserModel:
                     "confirmed",
                     "owner_edit",
                 )
+                from therapy.database import bump_owner_memory_revision
+
+                bump_owner_memory_revision(connection)
         return True
 
     def delete_edge(self, edge_id: int) -> bool:
@@ -2933,6 +4365,9 @@ class UserModel:
                     (edge_id,),
                 )
                 connection.execute("DELETE FROM edges WHERE id = ?", (edge_id,))
+                from therapy.database import bump_owner_memory_revision
+
+                bump_owner_memory_revision(connection)
         return True
 
     def delete_node(self, node_id: int) -> bool:
@@ -3020,6 +4455,9 @@ class UserModel:
                     (str(node_id),),
                 )
                 connection.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
+                from therapy.database import bump_owner_memory_revision
+
+                bump_owner_memory_revision(connection)
         return True
 
     # ------------------------------------------------------------------
@@ -3098,8 +4536,60 @@ class UserModel:
         ):
             raise SessionLeaseRevokedError("lease revoked")
 
+    def observation_claims_with_evidence(
+        self,
+    ) -> list[tuple[ClaimKind, GraphNode | GraphEdge, list[str]]]:
+        """Read observation claims and their active evidence IDs from one snapshot."""
+        self.revalidate_stale()
+        results: list[tuple[ClaimKind, GraphNode | GraphEdge, list[str]]] = []
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            try:
+                node_rows = connection.execute(
+                    "SELECT * FROM nodes WHERE status = 'observation' ORDER BY id"
+                ).fetchall()
+                node_evidence = self._bulk_evidence(
+                    connection, "node", [int(row["id"]) for row in node_rows]
+                )
+                for row in node_rows:
+                    nid = int(row["id"])
+                    items = node_evidence.get(nid, [])
+                    active_ids = sorted(
+                        str(item["id"])
+                        for item in items
+                        if item.get("source_state") == "active"
+                    )
+                    results.append(
+                        ("node", self._shape_node(row, evidence_items=items), active_ids)
+                    )
+                edge_rows = connection.execute(
+                    "SELECT * FROM edges WHERE status = 'observation' ORDER BY id"
+                ).fetchall()
+                edge_evidence = self._bulk_evidence(
+                    connection, "edge", [int(row["id"]) for row in edge_rows]
+                )
+                for row in edge_rows:
+                    eid = int(row["id"])
+                    items = edge_evidence.get(eid, [])
+                    active_ids = sorted(
+                        str(item["id"])
+                        for item in items
+                        if item.get("source_state") == "active"
+                    )
+                    results.append(
+                        ("edge", self._shape_edge(row, evidence_items=items), active_ids)
+                    )
+            finally:
+                connection.rollback()
+        return results
+
     def _propose(
-        self, claim_kind: ClaimKind, claim_id: int, lease: SessionLease | None
+        self,
+        claim_kind: ClaimKind,
+        claim_id: int,
+        lease: SessionLease | None,
+        *,
+        expected_evidence_ids: Sequence[str] | None = None,
     ) -> bool:
         table = "nodes" if claim_kind == "node" else "edges"
         with self._connect() as connection:
@@ -3115,6 +4605,12 @@ class UserModel:
                     "needs_revalidation",
                 }:
                     return False
+                if expected_evidence_ids is not None:
+                    current_ids = self._active_evidence_ids_tx(
+                        connection, claim_kind, claim_id
+                    )
+                    if current_ids != sorted(str(item) for item in expected_evidence_ids):
+                        return False
                 claim = dict(row)
                 if not self.is_eligible(claim):
                     return False
@@ -3151,6 +4647,27 @@ class UserModel:
                 )
         return True
 
+    def active_evidence_ids(
+        self, claim_kind: ClaimKind, claim_id: int
+    ) -> list[str]:
+        """Return sorted active auditable evidence IDs for one claim."""
+        with self._connect() as connection:
+            return self._active_evidence_ids_tx(connection, claim_kind, claim_id)
+
+    @staticmethod
+    def _active_evidence_ids_tx(
+        connection: sqlite3.Connection, claim_kind: ClaimKind, claim_id: int
+    ) -> list[str]:
+        rows = connection.execute(
+            """
+            SELECT id FROM claim_evidence
+            WHERE claim_kind = ? AND claim_id = ? AND source_state = 'active'
+            ORDER BY id
+            """,
+            (claim_kind, claim_id),
+        ).fetchall()
+        return [str(row["id"]) for row in rows]
+
     def judgment_needed(self, claim_kind: ClaimKind, claim_id: int) -> bool:
         """Return false when unchanged evidence already failed proposal judgment."""
         table = "nodes" if claim_kind == "node" else "edges"
@@ -3161,6 +4678,7 @@ class UserModel:
             ).fetchone()
             if claim is None:
                 return False
+            current_ids = self._active_evidence_ids_tx(connection, claim_kind, claim_id)
             event = connection.execute(
                 """
                 SELECT details_json FROM lifecycle_events
@@ -3173,9 +4691,36 @@ class UserModel:
         if event is None:
             return True
         details = json.loads(str(event["details_json"]))
-        return int(details.get("evidence_count", -1)) != int(
+        if int(details.get("evidence_count", -1)) != int(
             claim["n_auditable_occurrences"]
-        )
+        ):
+            return True
+        if "evidence_ids" in details:
+            recorded_ids = [str(item) for item in details["evidence_ids"]]
+            return recorded_ids != current_ids
+        return False
+
+    def mark_distillation_graduated(
+        self,
+        session_id: str,
+        *,
+        extractor_version: str = "",
+        lease: SessionLease | None = None,
+    ) -> None:
+        """Record that longitudinal graduation completed for this session's distillation."""
+        from therapy.memory.store import record_session_artifact_state_tx
+
+        with self._connect() as connection:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                self._require_lease(connection, lease)
+                record_session_artifact_state_tx(
+                    connection,
+                    session_id,
+                    "distill",
+                    "succeeded",
+                    extractor_version=extractor_version,
+                )
 
     def defer_proposal(
         self,
@@ -3183,8 +4728,12 @@ class UserModel:
         claim_id: int,
         *,
         lease: SessionLease | None = None,
+        evidence_count: int | None = None,
+        session_count: int | None = None,
+        evidence_ids: Sequence[str] | None = None,
+        expected_evidence_ids: Sequence[str] | None = None,
     ) -> bool:
-        """Durably record negative longitudinal judgment for evidence snapshot."""
+        """Durably record negative longitudinal judgment for the observed evidence snapshot."""
         table = "nodes" if claim_kind == "node" else "edges"
         with self._connect() as connection:
             with connection:
@@ -3195,6 +4744,28 @@ class UserModel:
                 ).fetchone()
                 if row is None or row["status"] != "observation":
                     return False
+                current_ids = self._active_evidence_ids_tx(
+                    connection, claim_kind, claim_id
+                )
+                if expected_evidence_ids is not None and current_ids != sorted(
+                    str(item) for item in expected_evidence_ids
+                ):
+                    return False
+                recorded_evidence = (
+                    int(row["n_auditable_occurrences"])
+                    if evidence_count is None
+                    else int(evidence_count)
+                )
+                recorded_sessions = (
+                    int(row["n_auditable_sessions"])
+                    if session_count is None
+                    else int(session_count)
+                )
+                recorded_ids = (
+                    current_ids
+                    if evidence_ids is None
+                    else sorted(str(item) for item in evidence_ids)
+                )
                 self._record_event(
                     connection,
                     claim_kind,
@@ -3203,19 +4774,139 @@ class UserModel:
                     "observation",
                     "judgment_deferred",
                     details={
-                        "evidence_count": int(row["n_auditable_occurrences"]),
-                        "session_count": int(row["n_auditable_sessions"]),
+                        "evidence_count": recorded_evidence,
+                        "session_count": recorded_sessions,
+                        "evidence_ids": recorded_ids,
                     },
                 )
         return True
 
-    def propose(self, node_id: int, *, lease: SessionLease | None = None) -> bool:
+    def propose(
+        self,
+        node_id: int,
+        *,
+        lease: SessionLease | None = None,
+        expected_evidence_ids: Sequence[str] | None = None,
+    ) -> bool:
         """Compatibility alias for evidence-gated node proposal."""
-        return self._propose("node", node_id, lease)
+        return self._propose(
+            "node", node_id, lease, expected_evidence_ids=expected_evidence_ids
+        )
 
-    def propose_edge(self, edge_id: int, *, lease: SessionLease | None = None) -> bool:
+    def propose_edge(
+        self,
+        edge_id: int,
+        *,
+        lease: SessionLease | None = None,
+        expected_evidence_ids: Sequence[str] | None = None,
+    ) -> bool:
         """Propose eligible edge after explicit longitudinal judgment."""
-        return self._propose("edge", edge_id, lease)
+        return self._propose(
+            "edge", edge_id, lease, expected_evidence_ids=expected_evidence_ids
+        )
+
+    def resolve_claim_tx(
+        self,
+        connection: sqlite3.Connection,
+        claim_kind: ClaimKind,
+        claim_id: int,
+        target: Literal["confirmed", "rejected"],
+        *,
+        session_id: str | None,
+        delivery_id: str | None,
+        require_proposed: bool = False,
+    ) -> bool:
+        """Resolve one claim + validation evidence inside a caller-owned transaction."""
+        table = "nodes" if claim_kind == "node" else "edges"
+        row = connection.execute(
+            f"SELECT * FROM {table} WHERE id = ?", (claim_id,)
+        ).fetchone()
+        allowed_from = (
+            {"proposed"}
+            if require_proposed
+            else (
+                {"proposed", "needs_revalidation"}
+                if target == "confirmed"
+                else {"proposed"}
+            )
+        )
+        if row is None or str(row["status"]) not in allowed_from:
+            return False
+        if claim_kind == "edge" and target == "confirmed":
+            src = connection.execute(
+                "SELECT status FROM nodes WHERE id = ?", (int(row["src"]),)
+            ).fetchone()
+            dst = connection.execute(
+                "SELECT status FROM nodes WHERE id = ?", (int(row["dst"]),)
+            ).fetchone()
+            disallowed = (
+                {"rejected", "superseded", "needs_revalidation"}
+                if require_proposed or str(row["status"]) == "proposed"
+                else {"rejected", "superseded"}
+            )
+            if (
+                src is None
+                or dst is None
+                or str(src["status"]) in disallowed
+                or str(dst["status"]) in disallowed
+            ):
+                return False
+        previous_status = str(row["status"])
+        now = _utc_now()
+        if target == "confirmed":
+            due = (
+                self._revalidation_due(str(row["type"]), now)
+                if claim_kind == "node"
+                else (_parse_timestamp(now) + timedelta(days=56)).isoformat()
+            )
+            connection.execute(
+                f"UPDATE {table} SET status = ?, last_seen = ?, revalidation_due_at = ? WHERE id = ?",
+                (target, now, due, claim_id),
+            )
+        else:
+            connection.execute(
+                f"UPDATE {table} SET status = ?, last_seen = ? WHERE id = ?",
+                (target, now, claim_id),
+            )
+        event_id = self._record_event(
+            connection,
+            claim_kind,
+            claim_id,
+            previous_status,
+            target,
+            "user_confirmed" if target == "confirmed" else "user_rejected",
+            session_id=session_id,
+            delivery_id=delivery_id,
+            details={
+                "evidence_count": int(row["n_auditable_occurrences"]),
+                "session_count": int(row["n_auditable_sessions"]),
+            },
+        )
+        if target == "confirmed":
+            connection.execute(
+                """
+                INSERT INTO claim_evidence (
+                    id, claim_kind, claim_id, source_type,
+                    source_session_id, observed_at, source_state,
+                    extractor_version, validation_event_id, evidence_key
+                ) VALUES (?, ?, ?, 'user-stated', ?, ?, 'active',
+                          'conversational-validation-v1', ?, ?)
+                """,
+                (
+                    uuid4().hex,
+                    claim_kind,
+                    claim_id,
+                    session_id,
+                    _utc_now(),
+                    event_id,
+                    f"validation:{event_id}",
+                ),
+            )
+            self._refresh_counts(connection, claim_kind, claim_id)
+        from therapy.database import bump_owner_memory_revision
+
+        bump_owner_memory_revision(connection)
+        return True
 
     def _resolve(
         self,
@@ -3226,54 +4917,17 @@ class UserModel:
         session_id: str | None,
         delivery_id: str | None,
     ) -> bool:
-        table = "nodes" if claim_kind == "node" else "edges"
         with self._connect() as connection:
             with connection:
-                row = connection.execute(
-                    f"SELECT * FROM {table} WHERE id = ?", (claim_id,)
-                ).fetchone()
-                if row is None or row["status"] != "proposed":
-                    return False
-                connection.execute(
-                    f"UPDATE {table} SET status = ?, last_seen = ? WHERE id = ?",
-                    (target, _utc_now(), claim_id),
-                )
-                event_id = self._record_event(
+                connection.execute("BEGIN IMMEDIATE")
+                return self.resolve_claim_tx(
                     connection,
                     claim_kind,
                     claim_id,
-                    "proposed",
                     target,
-                    "user_confirmed" if target == "confirmed" else "user_rejected",
                     session_id=session_id,
                     delivery_id=delivery_id,
-                    details={
-                        "evidence_count": int(row["n_auditable_occurrences"]),
-                        "session_count": int(row["n_auditable_sessions"]),
-                    },
                 )
-                if target == "confirmed":
-                    connection.execute(
-                        """
-                        INSERT INTO claim_evidence (
-                            id, claim_kind, claim_id, source_type,
-                            source_session_id, observed_at, source_state,
-                            extractor_version, validation_event_id, evidence_key
-                        ) VALUES (?, ?, ?, 'user-stated', ?, ?, 'active',
-                                  'conversational-validation-v1', ?, ?)
-                        """,
-                        (
-                            uuid4().hex,
-                            claim_kind,
-                            claim_id,
-                            session_id,
-                            _utc_now(),
-                            event_id,
-                            f"validation:{event_id}",
-                        ),
-                    )
-                    self._refresh_counts(connection, claim_kind, claim_id)
-        return True
 
     def confirm_node(
         self,
@@ -3332,7 +4986,12 @@ class UserModel:
         return self.edges(status="proposed")
 
     def lifecycle_events(
-        self, claim_kind: ClaimKind | None = None, claim_id: int | None = None
+        self,
+        claim_kind: ClaimKind | None = None,
+        claim_id: int | None = None,
+        *,
+        event_type: str | None = None,
+        unsynced_proposals: bool = False,
     ) -> list[dict[str, object]]:
         """Return auditable claim transition history."""
         query = "SELECT * FROM lifecycle_events"
@@ -3344,6 +5003,14 @@ class UserModel:
         if claim_id is not None:
             clauses.append("claim_id = ?")
             params.append(claim_id)
+        if event_type is not None:
+            clauses.append("event_type = ?")
+            params.append(event_type)
+        if unsynced_proposals:
+            clauses.append(
+                "NOT EXISTS (SELECT 1 FROM pending_insights AS pi "
+                "WHERE pi.proposal_event_id = lifecycle_events.id)"
+            )
         if clauses:
             query += " WHERE " + " AND ".join(clauses)
         query += " ORDER BY id"
@@ -3397,6 +5064,10 @@ class UserModel:
                             "decay",
                         )
                         changed += 1
+                if changed > 0:
+                    from therapy.database import bump_owner_memory_revision
+
+                    bump_owner_memory_revision(connection)
         return changed
 
     # ------------------------------------------------------------------
@@ -3521,6 +5192,9 @@ class UserModel:
                     "DELETE FROM lifecycle_events WHERE claim_kind = 'edge' "
                     "AND NOT EXISTS (SELECT 1 FROM edges WHERE edges.id = claim_id)"
                 )
+                from therapy.database import bump_owner_memory_revision
+
+                bump_owner_memory_revision(connection)
         return {
             "evidence_affected": len(rows),
             "claims_removed": removed_claims,
@@ -3532,9 +5206,8 @@ class UserModel:
     # ------------------------------------------------------------------
 
     def _topic_explicitly_raises_boundary(self, topic: str) -> bool:
-        lowered = topic.casefold()
         return any(
-            value.casefold() in lowered for value in self.never_initiate_topics()
+            boundary_matches(value, topic) for value in self.never_initiate_topics()
         )
 
     def graph_walk(
@@ -3550,20 +5223,39 @@ class UserModel:
             raise ValueError("k must be between 1 and 50")
         self.revalidate_stale(now)
         topic_tokens = tokens(topic)
+        never_initiate = self.never_initiate_topics()
+        never_store = self.never_store_topics()
+        unraised_private = (
+            []
+            if allow_never_initiate is True
+            else [
+                pattern
+                for pattern in never_initiate
+                if allow_never_initiate is False or not boundary_matches(pattern, topic)
+            ]
+        )
         allow_private = (
-            self._topic_explicitly_raises_boundary(topic)
+            any(boundary_matches(pattern, topic) for pattern in never_initiate)
             if allow_never_initiate is None
             else allow_never_initiate
         )
+
+        def statement_allowed(statement: str, *, node_private: bool = False) -> bool:
+            if any(boundary_matches(pattern, statement) for pattern in never_store):
+                return False
+            if any(boundary_matches(pattern, statement) for pattern in unraised_private):
+                return False
+            if node_private and not allow_private:
+                return False
+            return True
+
         scored: list[tuple[float, GraphNode]] = []
-        for node in self.nodes():
-            if node["status"] in {"rejected", "superseded"}:
+        for node in self.nodes(include_evidence=False):
+            if node["status"] in {"rejected", "superseded", "needs_revalidation"}:
                 continue
-            boundary_match = any(
-                value.casefold() in node["statement"].casefold()
-                for value in self.never_initiate_topics()
-            )
-            if (node["never_initiate"] or boundary_match) and not allow_private:
+            if not statement_allowed(
+                node["statement"], node_private=bool(node["never_initiate"])
+            ):
                 continue
             overlap = len(topic_tokens & tokens(node["statement"]))
             if overlap == 0:
@@ -3575,16 +5267,23 @@ class UserModel:
         selected_ids = {node["id"] for node in selected}
         candidate_edges = [
             edge
-            for edge in self.edges(status="confirmed")
-            if edge["src"] in selected_ids or edge["dst"] in selected_ids
+            for edge in self.edges(status="confirmed", include_evidence=False)
+            if (edge["src"] in selected_ids or edge["dst"] in selected_ids)
+            and statement_allowed(edge["statement"])
         ]
-        by_id = {node["id"]: node for node in self.nodes(status="confirmed")}
+        by_id = {
+            node["id"]: node
+            for node in self.nodes(status="confirmed", include_evidence=False)
+            if statement_allowed(
+                node["statement"], node_private=bool(node["never_initiate"])
+            )
+        }
         for edge in candidate_edges:
             for endpoint in (edge["src"], edge["dst"]):
                 if len(selected) >= k or endpoint in selected_ids:
                     continue
                 node = by_id.get(endpoint)
-                if node is not None and (allow_private or not node["never_initiate"]):
+                if node is not None:
                     selected.append(node)
                     selected_ids.add(endpoint)
         edges = [
@@ -3595,58 +5294,85 @@ class UserModel:
         return {
             "nodes": selected,
             "edges": edges,
-            "never_initiate": self.never_initiate_topics(),
+            "never_initiate": never_initiate,
         }
 
     def assemble_context(
-        self, topic: str = "", *, k: int = 8, now: datetime | None = None
+        self,
+        topic: str = "",
+        *,
+        k: int = 8,
+        now: datetime | None = None,
+        max_nodes: int | None = None,
+        max_edges: int | None = None,
     ) -> GraphContext:
         """Build bounded per-turn graph context with standing goals/threads."""
         allowed = {"confirmed", "proposed"}
-        allow_private = self._topic_explicitly_raises_boundary(topic)
-        private_patterns = [value.casefold() for value in self.never_initiate_topics()]
+        never_initiate = self.never_initiate_topics()
+        never_store = self.never_store_topics()
+        raised = [
+            pattern for pattern in never_initiate if boundary_matches(pattern, topic)
+        ]
+        unraised = [
+            pattern
+            for pattern in never_initiate
+            if not boundary_matches(pattern, topic)
+        ]
 
         def visible(node: GraphNode) -> bool:
-            return allow_private or (
-                not node["never_initiate"]
-                and not any(
-                    pattern in node["statement"].casefold()
-                    for pattern in private_patterns
-                )
-            )
+            stmt = node["statement"]
+            if any(boundary_matches(pattern, stmt) for pattern in never_store):
+                return False
+            if any(boundary_matches(pattern, stmt) for pattern in unraised):
+                return False
+            if node["never_initiate"]:
+                return any(
+                    boundary_matches(pattern, stmt) for pattern in raised
+                ) or meaningful_topic_overlap(topic, stmt)
+            return True
 
-        identity = [
+        all_standing = [
             node
-            for node in self.nodes(type_="identity_fact")
+            for node in self.nodes(include_evidence=False)
             if node["status"] in allowed and visible(node)
-        ][:4]
-        preferences = [
-            node
-            for node in self.nodes(type_="preference")
-            if node["status"] in allowed and visible(node)
-        ][:4]
-        goals = [
-            node
-            for node in self.nodes(type_="goal")
-            if node["status"] in allowed and visible(node)
-        ][:4]
-        threads = [
-            node
-            for node in self.nodes(type_="thread")
-            if node["status"] in allowed and visible(node)
-        ][:4]
+        ]
+        buckets: dict[str, list[GraphNode]] = {
+            "identity_fact": [n for n in all_standing if n["type"] == "identity_fact"][:4],
+            "preference": [n for n in all_standing if n["type"] == "preference"][:4],
+            "goal": [n for n in all_standing if n["type"] == "goal"][:4],
+            "thread": [n for n in all_standing if n["type"] == "thread"][:4],
+        }
+        if max_nodes is not None:
+            kept: dict[str, list[GraphNode]] = {key: [] for key in buckets}
+            used = 0
+            for idx in range(4):
+                for key in ("identity_fact", "preference", "goal", "thread"):
+                    if used >= max_nodes:
+                        break
+                    items = buckets[key]
+                    if idx < len(items):
+                        kept[key].append(items[idx])
+                        used += 1
+            buckets = kept
+        identity = buckets["identity_fact"]
+        preferences = buckets["preference"]
+        goals = buckets["goal"]
+        threads = buckets["thread"]
+        standing_count = len(identity) + len(preferences) + len(goals) + len(threads)
+        walk_k = k if max_nodes is None else max(0, max_nodes - standing_count)
         walk = (
-            self.graph_walk(topic, k=k, now=now)
-            if topic.strip()
+            self.graph_walk(topic, k=walk_k, now=now)
+            if topic.strip() and walk_k > 0
             else cast(
                 GraphWalk,
                 {
                     "nodes": [],
                     "edges": [],
-                    "never_initiate": self.never_initiate_topics(),
+                    "never_initiate": never_initiate,
                 },
             )
         )
+        walk_edges = walk["edges"][:max_edges] if max_edges is not None else walk["edges"]
         return {
             "identity": identity,
             "preferences": preferences,
@@ -3654,7 +5380,7 @@ class UserModel:
             "threads": threads,
             "never_initiate": walk["never_initiate"],
             "walk_nodes": walk["nodes"],
-            "walk_edges": walk["edges"],
+            "walk_edges": walk_edges,
         }
 
     # ------------------------------------------------------------------
@@ -3779,17 +5505,24 @@ def render_context(assembled: GraphContext) -> str | None:
             + "\n".join(f"- ({node['status']}) {node['statement']}" for node in nodes)
         )
         seen.update(node["id"] for node in nodes)
+    by_id: dict[int, GraphNode] = {}
+    for _, nodes in sections:
+        for node in nodes:
+            by_id[node["id"]] = node
+    for node in assembled["walk_nodes"]:
+        by_id[node["id"]] = node
     walk_nodes = [node for node in assembled["walk_nodes"] if node["id"] not in seen]
-    if walk_nodes:
-        by_id = {node["id"]: node for node in assembled["walk_nodes"]}
+    edge_lines: list[str] = []
+    for edge in assembled["walk_edges"]:
+        src = by_id.get(edge["src"])
+        dst = by_id.get(edge["dst"])
+        if src is not None and dst is not None:
+            edge_lines.append(
+                f"- {src['statement']} - {edge['statement']} -> {dst['statement']}"
+            )
+    if walk_nodes or edge_lines:
         lines = [f"- ({node['status']}) {node['statement']}" for node in walk_nodes]
-        for edge in assembled["walk_edges"]:
-            src = by_id.get(edge["src"])
-            dst = by_id.get(edge["dst"])
-            if src is not None and dst is not None:
-                lines.append(
-                    f"- {src['statement']} — {edge['statement']} → {dst['statement']}"
-                )
+        lines.extend(edge_lines)
         parts.append("Relevant now:\n" + "\n".join(lines))
     if assembled["never_initiate"]:
         parts.append(
@@ -3811,6 +5544,8 @@ __all__ = [
     "LEGACY_NODE_TYPE_MAP",
     "NODE_TYPES",
     "STATUSES",
+    "BoundaryPreview",
+    "BoundaryPreviewMismatch",
     "ClaimEvidence",
     "GraphContext",
     "GraphContextProvider",
@@ -3819,5 +5554,7 @@ __all__ = [
     "GraphQuote",
     "GraphWalk",
     "UserModel",
+    "boundary_matches",
+    "fold_boundary_text",
     "render_context",
 ]

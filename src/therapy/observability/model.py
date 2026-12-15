@@ -304,6 +304,7 @@ HTTP_ROUTE_MANIFEST: list[RoutePolicy] = [
         "DELETE", "/api/graph/edges/{edge_id}", "delete_edge", mutation_audit=True
     ),
     RoutePolicy("GET", "/api/graph/boundaries", "boundaries"),
+    RoutePolicy("POST", "/api/graph/boundaries/preview", "preview_boundary"),
     RoutePolicy("POST", "/api/graph/boundaries", "add_boundary"),
     RoutePolicy(
         "DELETE", "/api/graph/boundaries", "remove_boundary", mutation_audit=True

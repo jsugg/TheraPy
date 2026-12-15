@@ -12,7 +12,7 @@ import time
 import wave
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from functools import partial
 from io import BytesIO
@@ -36,14 +36,24 @@ from therapy.dialogue.styles import (
     resolve_conversation_style,
 )
 from therapy.extensions import LifecycleOperation
-from therapy.knowledge.research import ResearchKB
+from therapy.knowledge.research import (
+    ResearchKB,
+    drain_research_unlinks,
+    research_sources_lock,
+)
 from therapy.knowledge.schema import (
     MAX_QUOTE_CHARS,
     SCHEMA_VERSION,
     TOMBSTONE_KEY_FILE,
+    TombstoneKeyUnavailable,
+    canonical_node_type,
+    edge_base_tombstone_signature,
     migrate_database,
+    normalize_statement,
+    read_verified_tombstone_key,
+    tombstone_digest,
 )
-from therapy.knowledge.user_model import UserModel
+from therapy.knowledge.user_model import UserModel, boundary_matches
 from therapy.lifecycle import (
     account_for_root,
     begin_operation,
@@ -442,6 +452,11 @@ def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
     ).fetchone() is not None
 
 
+def _is_html_document(row: Mapping[str, object]) -> bool:
+    """An HTML extraction with no visible text is an authoritative empty original."""
+    return str(row.get("filename") or "").casefold().endswith((".html", ".htm"))
+
+
 def _is_json_object(value: object) -> bool:
     if not isinstance(value, str):
         return False
@@ -766,6 +781,104 @@ def _export_preferences(connection: sqlite3.Connection) -> dict[str, str | float
     return choices
 
 
+_VALID_ARTIFACT_NAMES: Final[frozenset[str]] = frozenset(
+    {"summary", "recap", "title", "distill"}
+)
+_VALID_ARTIFACT_STATUSES: Final[frozenset[str]] = frozenset(
+    {"succeeded", "failed", "suppressed", "pending_graduation"}
+)
+
+
+def _export_artifact_states(connection: sqlite3.Connection) -> list[dict[str, object]]:
+    if not _table_exists(connection, "session_artifact_state"):
+        return []
+    return [
+        {
+            "session_id": str(row["session_id"]),
+            "artifact": str(row["artifact"]),
+            "status": str(row["status"]),
+            "attempts": int(row["attempts"]),
+            "extractor_version": str(row["extractor_version"] or ""),
+            "updated_at": str(row["updated_at"]),
+        }
+        for row in connection.execute(
+            """
+            SELECT session_id, artifact, status, attempts, extractor_version, updated_at
+            FROM session_artifact_state
+            ORDER BY session_id, artifact
+            """
+        )
+    ]
+
+
+_ARTIFACT_STATE_KEYS: Final[frozenset[str]] = frozenset(
+    {"session_id", "artifact", "status", "attempts", "extractor_version", "updated_at"}
+)
+
+
+def _archived_artifact_states(
+    value: object, *, valid_session_ids: set[str] | None = None
+) -> list[dict[str, object]]:
+    """Strictly validate a present `artifact_states` ledger before replacing live state."""
+    if not isinstance(value, list):
+        raise _SnapshotRejection("table", "snapshot artifact_states must be a list")
+    items: list[dict[str, object]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for raw in cast(list[object], value):
+        if not isinstance(raw, dict):
+            raise _SnapshotRejection(
+                "table", "snapshot artifact_states entry must be an object"
+            )
+        entry = cast(dict[object, object], raw)
+        if not all(
+            isinstance(key, str) and key in _ARTIFACT_STATE_KEYS for key in entry
+        ):
+            raise _SnapshotRejection(
+                "table", "snapshot artifact_states entry has invalid fields"
+            )
+        sid = entry.get("session_id")
+        artifact = entry.get("artifact")
+        status = entry.get("status")
+        attempts = entry.get("attempts", 0)
+        extractor_version = entry.get("extractor_version", "")
+        updated_at = entry.get("updated_at")
+        if not (
+            isinstance(sid, str)
+            and sid
+            and (valid_session_ids is None or sid in valid_session_ids)
+            and isinstance(artifact, str)
+            and artifact in _VALID_ARTIFACT_NAMES
+            and isinstance(status, str)
+            and status in _VALID_ARTIFACT_STATUSES
+            and type(attempts) is int
+            and 0 <= attempts <= (1 << 63) - 1
+            and isinstance(extractor_version, str)
+            and isinstance(updated_at, str)
+            and updated_at
+        ):
+            raise _SnapshotRejection(
+                "table", "snapshot artifact_states contains an invalid entry"
+            )
+        logical_key = (sid, artifact)
+        if logical_key in seen_keys:
+            raise _SnapshotRejection(
+                "table",
+                "snapshot artifact_states contains duplicate session/artifact entries",
+            )
+        seen_keys.add(logical_key)
+        items.append(
+            {
+                "session_id": sid,
+                "artifact": artifact,
+                "status": status,
+                "attempts": attempts,
+                "extractor_version": extractor_version,
+                "updated_at": updated_at,
+            }
+        )
+    return items
+
+
 class DataSovereignty:
     """Coordinate every personal store without leaking framework concerns inward."""
 
@@ -811,6 +924,13 @@ class DataSovereignty:
     @export_database_access()
     def export_snapshot(self) -> dict[str, object]:
         """Return complete inspectable personal rows and owner-owned source/audio files."""
+        from therapy.knowledge.research import refresh_stale_html_documents
+
+        with self._connect() as prep_conn:
+            try:
+                refresh_stale_html_documents(prep_conn, self.data_dir)
+            except (OSError, sqlite3.Error):
+                pass
         model = cast(UserModel | None, getattr(self, "model", None))
         if model is not None:
             try:
@@ -914,6 +1034,78 @@ class DataSovereignty:
                 if readings:
                     tables[EMOTION_READINGS] = readings
                 preferences = _export_preferences(connection)
+                artifact_states = _export_artifact_states(connection)
+                from therapy.knowledge.research_ingest import (
+                    ERASURE_TEXT_VERSION,
+                    extract_source_erasure_profile,
+                    min_trusted_original_text_version,
+                )
+
+                research_original_texts: dict[str, str] = {}
+                research_unreadable_metadata: dict[str, str] = {}
+                cached_versions: dict[str, int] = {}
+                if _table_exists(connection, "research_original_text"):
+                    orig_cols = {
+                        str(r["name"])
+                        for r in connection.execute(
+                            "PRAGMA table_info(research_original_text)"
+                        )
+                    }
+                    version_col = "extractor_version" if "extractor_version" in orig_cols else "1"
+                    unreadable_col = "unreadable_text" if "unreadable_text" in orig_cols else "''"
+                    for row in connection.execute(
+                        f"SELECT doc_id, text, {version_col} AS extractor_version, "
+                        f"{unreadable_col} AS unreadable_text FROM research_original_text ORDER BY doc_id"
+                    ):
+                        if row["text"] is not None:
+                            key_id = str(row["doc_id"])
+                            research_original_texts[key_id] = str(row["text"])
+                            cached_versions[key_id] = int(row["extractor_version"])
+                            if row["unreadable_text"]:
+                                research_unreadable_metadata[key_id] = str(row["unreadable_text"])
+                # Refresh any missing or pre-current cached original text from the
+                # preserved artifact on disk so upgraded exports carry complete text.
+                # Record per-document extractor versions so an unavailable offline
+                # refresh never promotes an incomplete cache to the current version.
+                research_root = (self.data_dir / "research" / "sources").resolve()
+                for doc_row in tables.get("research_documents", ()):
+                    raw_doc_id = doc_row.get("id")
+                    if not isinstance(raw_doc_id, int):
+                        continue
+                    key_id = str(raw_doc_id)
+                    min_ver = min_trusted_original_text_version(
+                        fmt=str(doc_row.get("format") or ""),
+                        filename=str(doc_row.get("filename") or ""),
+                        media_type=str(doc_row.get("media_type") or ""),
+                    )
+                    if cached_versions.get(key_id, 0) >= min_ver:
+                        continue
+                    rel_art = doc_row.get("artifact_path")
+                    if not isinstance(rel_art, str) or not rel_art:
+                        continue
+                    art_file = (self.data_dir / rel_art).resolve()
+                    if not art_file.is_relative_to(research_root) or not art_file.is_file():
+                        continue
+                    try:
+                        raw_bytes = art_file.read_bytes()
+                    except OSError:
+                        continue
+                    try:
+                        refreshed, unreadable = extract_source_erasure_profile(
+                            raw_bytes,
+                            str(doc_row.get("filename") or art_file.name),
+                            str(doc_row.get("media_type") or "") or None,
+                            raise_on_error=True,
+                        )
+                    except Exception:
+                        continue
+                    if refreshed or _is_html_document(doc_row):
+                        research_original_texts[key_id] = refreshed
+                        cached_versions[key_id] = ERASURE_TEXT_VERSION
+                        if unreadable:
+                            research_unreadable_metadata[key_id] = unreadable
+                        else:
+                            research_unreadable_metadata.pop(key_id, None)
                 key_root = owner_key_directory(self.data_dir, connection)
                 files = self._export_files(tables, key_root)
                 key_fingerprint = (
@@ -933,6 +1125,19 @@ class DataSovereignty:
             snapshot["tombstone_key_fingerprint"] = key_fingerprint
         if preferences:
             snapshot["preferences"] = preferences
+        if artifact_states:
+            snapshot["artifact_states"] = artifact_states
+        if research_original_texts:
+            exported_versions = {
+                k: cached_versions.get(k, 1) for k in research_original_texts
+            }
+            snapshot["research_original_texts"] = research_original_texts
+            snapshot["research_original_text_versions"] = exported_versions
+            snapshot["research_original_texts_version"] = min(
+                exported_versions.values(), default=1
+            )
+        if research_unreadable_metadata:
+            snapshot["research_unreadable_metadata"] = research_unreadable_metadata
         snapshot["recorded_turn_ids"] = recorded_turn_ids
         unresolved_purges = sorted(
             tid for turn in raw_turns
@@ -1025,6 +1230,7 @@ class DataSovereignty:
         dict[str, bytes],
         list[tuple[str, dict[str, object]]],
         dict[str, str | float],
+        list[dict[str, object]],
     ]:
         from therapy.accounts.scope import auth_required
 
@@ -1191,14 +1397,121 @@ class DataSovereignty:
                 path for path, _ in references if path.startswith("audio/")
             }:
                 _validate_wav(files[relative])
-            return tables, files, references, _archived_preferences(snapshot.get("preferences"))
+            artifact_states: list[dict[str, object]] = []
+            if "artifact_states" in snapshot:
+                valid_session_ids = {
+                    str(row["id"])
+                    for row in tables["sessions"]
+                    if isinstance(row.get("id"), str) and row.get("id")
+                }
+                artifact_states = _archived_artifact_states(
+                    snapshot["artifact_states"],
+                    valid_session_ids=valid_session_ids,
+                )
+            return (
+                tables,
+                files,
+                references,
+                _archived_preferences(snapshot.get("preferences")),
+                artifact_states,
+            )
+
+    def validate_snapshot(
+        self, snapshot: Mapping[str, object], *, verify_constraints: bool = False
+    ) -> None:
+        """Validate archive structure, payloads, and optionally SQLite constraints."""
+        tables, _files, _refs, _prefs, artifact_states = self._validate_snapshot(
+            snapshot
+        )
+        if not verify_constraints:
+            return
+        try:
+            with self._connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    connection.execute("PRAGMA defer_foreign_keys=ON")
+                    if emotion_readings_exist(connection):
+                        connection.execute(f"DELETE FROM {EMOTION_READINGS}")
+                    if _table_exists(connection, "session_artifact_state"):
+                        connection.execute("DELETE FROM session_artifact_state")
+                    for table in reversed(TABLES):
+                        connection.execute(f"DELETE FROM {table}")
+                    self._insert_snapshot_rows(connection, tables)
+                    if artifact_states:
+                        from therapy.memory.store import (
+                            ensure_session_artifact_state_table,
+                        )
+
+                        ensure_session_artifact_state_table(connection)
+                        for item in artifact_states:
+                            connection.execute(
+                                """
+                                INSERT INTO session_artifact_state (
+                                    session_id, artifact, status, attempts,
+                                    extractor_version, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    str(item["session_id"]),
+                                    str(item["artifact"]),
+                                    str(item["status"]),
+                                    int(cast(int, item["attempts"])),
+                                    str(item["extractor_version"]),
+                                    str(item["updated_at"]),
+                                ),
+                            )
+                    fk_violations = connection.execute(
+                        "PRAGMA foreign_key_check"
+                    ).fetchall()
+                    if fk_violations:
+                        raise _SnapshotRejection(
+                            "table", "snapshot violates foreign key constraints"
+                        )
+                finally:
+                    connection.rollback()
+        except (sqlite3.Error, OverflowError) as exc:
+            raise _SnapshotRejection(
+                "table", "snapshot violates database constraints"
+            ) from exc
 
     def prepare_restore(
-        self, snapshot: Mapping[str, object], *, target_restore_token: str | None = None
+        self,
+        snapshot: Mapping[str, object],
+        *,
+        target_restore_token: str | None = None,
+        extra_never_store: Sequence[str] = (),
+        extra_tombstones: Sequence[Mapping[str, object]] = (),
+        source_tombstone_key: bytes | None = None,
     ) -> Callable[[], dict[str, int | str]]:
         """Validate an archive and return the operation that applies it."""
         validate_snapshot_tombstone_key(snapshot)
-        tables, files, references, preferences = self._validate_snapshot(snapshot)
+        tables, files, references, preferences, artifact_states = (
+            self._validate_snapshot(snapshot)
+        )
+
+        def research_texts(field: str) -> dict[str, str]:
+            raw = snapshot.get(field)
+            if not isinstance(raw, dict):
+                return {}
+            return {
+                key: text for key, text in cast(dict[object, object], raw).items()
+                if isinstance(key, str) and isinstance(text, str)
+            }
+
+        raw_orig_ver = snapshot.get("research_original_texts_version")
+        research_original_texts_version = (
+            raw_orig_ver if type(raw_orig_ver) is int else 1
+        )
+        raw_orig_vers = snapshot.get("research_original_text_versions")
+        research_original_text_versions: dict[str, int] = (
+            {
+                str(k): v
+                for k, v in cast(dict[object, object], raw_orig_vers).items()
+                if isinstance(k, str) and type(v) is int
+            }
+            if isinstance(raw_orig_vers, dict)
+            else {}
+        )
         user_turns = {
             cast(int, row["id"]): row
             for row in tables["turns"]
@@ -1300,7 +1613,15 @@ class DataSovereignty:
             references,
             legacy=snapshot["version"] == 1,
             preferences=preferences,
+            artifact_states=artifact_states,
+            research_original_texts=research_texts("research_original_texts"),
+            research_unreadable_metadata=research_texts("research_unreadable_metadata"),
+            research_original_texts_version=research_original_texts_version,
+            research_original_text_versions=research_original_text_versions,
             target_restore_token=target_restore_token,
+            extra_never_store=tuple(extra_never_store),
+            extra_tombstones=tuple(dict(row) for row in extra_tombstones),
+            source_tombstone_key=source_tombstone_key,
             recorded_turn_ids=tuple(sorted(recorded)),
             unresolved_purge_turn_ids=tuple(sorted(unresolved)),
             observations_sealed=observations_sealed,
@@ -1310,10 +1631,488 @@ class DataSovereignty:
         )
 
     def restore_snapshot(
-        self, snapshot: Mapping[str, object], *, target_restore_token: str | None = None
+        self,
+        snapshot: Mapping[str, object],
+        *,
+        target_restore_token: str | None = None,
+        extra_never_store: Sequence[str] = (),
+        extra_tombstones: Sequence[Mapping[str, object]] = (),
+        source_tombstone_key: bytes | None = None,
     ) -> dict[str, int | str]:
         """Validate the snapshot, then stage and activate its data."""
-        return self.prepare_restore(snapshot, target_restore_token=target_restore_token)()
+        return self.prepare_restore(
+            snapshot,
+            target_restore_token=target_restore_token,
+            extra_never_store=extra_never_store,
+            extra_tombstones=extra_tombstones,
+            source_tombstone_key=source_tombstone_key,
+        )()
+
+    @staticmethod
+    def _read_live_privacy_state(
+        connection: sqlite3.Connection,
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        """Read live `never_store` rules and tombstones inside the restore transaction."""
+        never_store_rows: list[dict[str, object]] = []
+        tombstone_rows: list[dict[str, object]] = []
+        if _table_exists(connection, "boundaries"):
+            never_store_rows = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT kind, value, created_at FROM boundaries "
+                    "WHERE kind = 'never_store' ORDER BY id"
+                )
+            ]
+        if _table_exists(connection, "tombstones"):
+            tombstone_rows = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT digest, claim_kind, created_at FROM tombstones "
+                    "ORDER BY created_at, digest"
+                )
+            ]
+        return never_store_rows, tombstone_rows
+
+    def _effective_tombstone_key(
+        self, files: Mapping[str, bytes]
+    ) -> tuple[bytes | None, bytes | None]:
+        """Return (live_key_bytes, restored_key_bytes) for tombstone key compatibility."""
+        key_path = owner_key_directory(self.data_dir) / TOMBSTONE_KEY_FILE
+        live_key = key_path.read_bytes() if key_path.is_file() else None
+        restored_key = files.get(TOMBSTONE_KEY_FILE) or live_key
+        return live_key, restored_key
+
+    def _read_live_tombstone_key(
+        self, connection: sqlite3.Connection
+    ) -> bytes | None:
+        """Read the active generation's tombstone key inside the restore writer transaction."""
+        return read_verified_tombstone_key(self.data_dir, connection)
+
+    @staticmethod
+    def _filter_tables_for_never_store(
+        tables: Mapping[str, list[dict[str, object]]],
+        *,
+        live_never_store_rows: Sequence[Mapping[str, object]],
+        extra_never_store: Sequence[str],
+        preserved_tombstones: Sequence[Mapping[str, object]],
+        effective_key: bytes | None,
+        files: Mapping[str, bytes] | None = None,
+        data_dir: Path | None = None,
+        research_original_texts: Mapping[str, str] | None = None,
+        research_unreadable_metadata: Mapping[str, str] | None = None,
+        research_original_texts_version: int = 1,
+        research_original_text_versions: Mapping[str, int] | None = None,
+    ) -> tuple[
+        dict[str, list[dict[str, object]]],
+        set[str],
+        int,
+        list[tuple[str, Literal["summary", "title", "recap"]]],
+        int,
+        int,
+        dict[str, tuple[str, str, int]],
+    ]:
+        """Filter derived snapshot rows matching active `never_store` rules before insert."""
+        filtered: dict[str, list[dict[str, object]]] = {
+            name: [dict(row) for row in rows] for name, rows in tables.items()
+        }
+        now = _utc_now()
+        preserved_live_rows = 0
+        generated_rows = 0
+        boundary_rows = filtered["boundaries"]
+        existing_pairs = {
+            (str(row.get("kind", "")), str(row.get("value", "")))
+            for row in boundary_rows
+        }
+        next_boundary_id = max(
+            (int(cast(int, row["id"])) for row in boundary_rows if isinstance(row.get("id"), int)),
+            default=0,
+        ) + 1
+        for src_row in live_never_store_rows:
+            val = str(src_row.get("value", "")).strip()
+            if val and ("never_store", val) not in existing_pairs:
+                boundary_rows.append(
+                    {
+                        "id": next_boundary_id,
+                        "kind": "never_store",
+                        "value": val,
+                        "created_at": str(src_row.get("created_at") or now),
+                    }
+                )
+                existing_pairs.add(("never_store", val))
+                next_boundary_id += 1
+                preserved_live_rows += 1
+        for raw_val in extra_never_store:
+            val = raw_val.strip()
+            if val and ("never_store", val) not in existing_pairs:
+                boundary_rows.append(
+                    {
+                        "id": next_boundary_id,
+                        "kind": "never_store",
+                        "value": val,
+                        "created_at": now,
+                    }
+                )
+                existing_pairs.add(("never_store", val))
+                next_boundary_id += 1
+                preserved_live_rows += 1
+
+        # Preserve deletion tombstones keyed by the same tombstone key.
+        tombstone_rows = filtered["tombstones"]
+        existing_tombstones = {
+            (str(row.get("claim_kind", "")), str(row.get("digest", "")))
+            for row in tombstone_rows
+        }
+        for tomb in preserved_tombstones:
+            kind = str(tomb.get("claim_kind", ""))
+            digest = str(tomb.get("digest", ""))
+            if kind and digest and (kind, digest) not in existing_tombstones:
+                tombstone_rows.append(
+                    {
+                        "digest": digest,
+                        "claim_kind": kind,
+                        "created_at": str(tomb.get("created_at") or now),
+                    }
+                )
+                existing_tombstones.add((kind, digest))
+                preserved_live_rows += 1
+
+        active_patterns = [
+            str(row.get("value", "")).strip()
+            for row in boundary_rows
+            if row.get("kind") == "never_store" and str(row.get("value", "")).strip()
+        ]
+        if not active_patterns:
+            return filtered, set(), 0, [], preserved_live_rows, generated_rows, {}
+
+        def matches_any(text: object) -> bool:
+            if not isinstance(text, str) or not text:
+                return False
+            return any(boundary_matches(pattern, text) for pattern in active_patterns)
+
+        rows_filtered = 0
+        nodes_by_id: dict[int, dict[str, object]] = {
+            int(cast(int, row["id"])): row
+            for row in filtered["nodes"]
+            if isinstance(row.get("id"), int)
+        }
+        matched_node_ids: set[int] = {
+            nid for nid, row in nodes_by_id.items() if matches_any(row.get("statement"))
+        }
+        for row in filtered["node_aliases"]:
+            if isinstance(row.get("node_id"), int) and matches_any(row.get("alias")):
+                matched_node_ids.add(int(cast(int, row["node_id"])))
+        edges_by_id: dict[int, dict[str, object]] = {
+            int(cast(int, row["id"])): row
+            for row in filtered["edges"]
+            if isinstance(row.get("id"), int)
+        }
+        matched_edge_ids: set[int] = {
+            eid for eid, row in edges_by_id.items() if matches_any(row.get("statement"))
+        }
+        for row in filtered["claim_evidence"]:
+            if not matches_any(row.get("quote_text")):
+                continue
+            cid = row.get("claim_id")
+            if isinstance(cid, int):
+                if row.get("claim_kind") == "node":
+                    matched_node_ids.add(cid)
+                elif row.get("claim_kind") == "edge":
+                    matched_edge_ids.add(cid)
+        for eid, row in edges_by_id.items():
+            if row.get("src") in matched_node_ids or row.get("dst") in matched_node_ids:
+                matched_edge_ids.add(eid)
+
+        if effective_key is not None:
+            for nid in sorted(matched_node_ids):
+                node = nodes_by_id.get(nid)
+                if node is None:
+                    continue
+                sig = f"node:{canonical_node_type(str(node.get('type', '')))}:{normalize_statement(str(node.get('statement', '')))}"
+                digest = tombstone_digest(effective_key, sig)
+                if ("node", digest) not in existing_tombstones:
+                    tombstone_rows.append(
+                        {
+                            "digest": digest,
+                            "claim_kind": "node",
+                            "created_at": now,
+                        }
+                    )
+                    existing_tombstones.add(("node", digest))
+                    generated_rows += 1
+            for eid in sorted(matched_edge_ids):
+                edge = edges_by_id.get(eid)
+                if edge is None:
+                    continue
+                src_node = (
+                    nodes_by_id.get(int(cast(int, edge["src"])))
+                    if isinstance(edge.get("src"), int)
+                    else None
+                )
+                dst_node = (
+                    nodes_by_id.get(int(cast(int, edge["dst"])))
+                    if isinstance(edge.get("dst"), int)
+                    else None
+                )
+                if src_node is None or dst_node is None:
+                    continue
+                base_sig = edge_base_tombstone_signature(
+                    str(edge.get("type", "")),
+                    str(src_node.get("type", "")),
+                    str(src_node.get("statement", "")),
+                    str(dst_node.get("type", "")),
+                    str(dst_node.get("statement", "")),
+                )
+                stmt_sig = f"{base_sig}:{normalize_statement(str(edge.get('statement', '')))}"
+                for sig in (stmt_sig, base_sig):
+                    digest = tombstone_digest(effective_key, sig)
+                    if ("edge", digest) not in existing_tombstones:
+                        tombstone_rows.append(
+                            {
+                                "digest": digest,
+                                "claim_kind": "edge",
+                                "created_at": now,
+                            }
+                        )
+                        existing_tombstones.add(("edge", digest))
+                        generated_rows += 1
+
+        # Filter graph & dependent tables.
+        def drop_where(table_name: str, predicate: Callable[[dict[str, object]], bool]) -> None:
+            nonlocal rows_filtered
+            before = filtered[table_name]
+            kept = [row for row in before if not predicate(row)]
+            rows_filtered += len(before) - len(kept)
+            filtered[table_name] = kept
+
+        if matched_node_ids:
+            drop_where("nodes", lambda r: r.get("id") in matched_node_ids)
+            drop_where("node_aliases", lambda r: r.get("node_id") in matched_node_ids)
+        if matched_edge_ids:
+            drop_where("edges", lambda r: r.get("id") in matched_edge_ids)
+        if matched_node_ids or matched_edge_ids:
+            def matched_claim(r: dict[str, object]) -> bool:
+                return (
+                    (r.get("claim_kind") == "node" and r.get("claim_id") in matched_node_ids)
+                    or (r.get("claim_kind") == "edge" and r.get("claim_id") in matched_edge_ids)
+                )
+
+            drop_where("claim_evidence", matched_claim)
+            drop_where("lifecycle_events", matched_claim)
+            drop_where("pending_insights", matched_claim)
+            dropped_insight_ids = {
+                str(row.get("id"))
+                for row in tables["pending_insights"]
+                if matched_claim(row)
+            }
+            if dropped_insight_ids:
+                drop_where(
+                    "insight_history",
+                    lambda r: str(r.get("insight_id")) in dropped_insight_ids,
+                )
+            matched_node_strs = {str(nid) for nid in matched_node_ids}
+            drop_where(
+                "semantic_embeddings",
+                lambda r: r.get("entity_kind") == "node"
+                and str(r.get("entity_id")) in matched_node_strs,
+            )
+
+        drop_where("observation_inbox", lambda r: matches_any(r.get("text")))
+
+        # Filter sessions fields independently (summary, title, recap).
+        cleared_summary_sids: set[str] = set()
+        suppressed_session_artifacts: list[
+            tuple[str, Literal["summary", "title", "recap"]]
+        ] = []
+        for row in filtered["sessions"]:
+            sid = str(row.get("id"))
+            if matches_any(row.get("summary")):
+                row["summary"] = None
+                cleared_summary_sids.add(sid)
+                suppressed_session_artifacts.append((sid, "summary"))
+            if matches_any(row.get("title")):
+                row["title"] = None
+                suppressed_session_artifacts.append((sid, "title"))
+            if "recap" in row and matches_any(row.get("recap")):
+                row["recap"] = None
+                suppressed_session_artifacts.append((sid, "recap"))
+        if cleared_summary_sids:
+            drop_where(
+                "semantic_embeddings",
+                lambda r: r.get("entity_kind") == "episode"
+                and str(r.get("entity_id")) in cleared_summary_sids,
+            )
+
+        # Filter research documents, blocks, index, and collect their staged artifact paths.
+        from therapy.knowledge.research_ingest import (
+            ERASURE_TEXT_VERSION,
+            UNREADABLE_METADATA_BOUNDARY_ERROR,
+            extract_source_erasure_profile,
+            min_trusted_original_text_version,
+            strip_generated_markdown_markup,
+        )
+
+        matched_doc_ids: set[int] = set()
+        docs_with_blocks: set[int] = {
+            int(cast(int, row["doc_id"]))
+            for row in filtered["research_blocks"]
+            if isinstance(row.get("doc_id"), int)
+        }
+        html_authoritative_orig: set[int] = set()
+        research_root = (
+            (data_dir / "research" / "sources").resolve()
+            if data_dir is not None
+            else None
+        )
+        for row in filtered["research_documents"]:
+            raw_id = row.get("id")
+            if not isinstance(raw_id, int):
+                continue
+            key_id = str(raw_id)
+            doc_ver = (
+                research_original_text_versions.get(
+                    key_id, research_original_texts_version
+                )
+                if research_original_text_versions
+                else research_original_texts_version
+            )
+            fmt = str(row.get("format") or "").casefold()
+            fname = str(row.get("filename") or "").casefold()
+            mtype = str(row.get("media_type") or "").casefold()
+            is_html = fmt == "html" or fname.endswith((".html", ".htm")) or mtype == "text/html"
+            if not is_html:
+                continue
+            min_ver = min_trusted_original_text_version(
+                fmt=fmt, filename=fname, media_type=mtype
+            )
+            has_current_cache = (
+                research_original_texts is not None
+                and key_id in research_original_texts
+                and doc_ver >= min_ver
+            )
+            artifact_path = row.get("artifact_path")
+            has_bytes = False
+            if isinstance(artifact_path, str):
+                if files and artifact_path in files:
+                    has_bytes = True
+                elif data_dir is not None and research_root is not None:
+                    staged_path = (data_dir / artifact_path).resolve()
+                    has_bytes = (
+                        staged_path.is_relative_to(research_root)
+                        and staged_path.is_file()
+                    )
+            # For HTML documents with a current original-text cache or artifact
+            # bytes, the HTML visible-text extractor is authoritative for all
+            # unedited content; generated blocks from earlier extractor versions
+            # (e.g. v3 joined summary/body or v5 <template>/<noscript>) are ignored
+            # even after an export/restore round trip, while owner-edited blocks
+            # always remain authoritative.
+            if has_current_cache or has_bytes:
+                html_authoritative_orig.add(raw_id)
+        doc_text_cols = (
+            "source_title",
+            "source_ref",
+            "filename",
+            "extracted_markdown",
+        )
+        for row in filtered["research_documents"]:
+            raw_id = row.get("id")
+            if not isinstance(raw_id, int):
+                continue
+            for col in doc_text_cols:
+                if col == "extracted_markdown" and (
+                    raw_id in docs_with_blocks or raw_id in html_authoritative_orig
+                ):
+                    continue
+                raw_col = row.get(col)
+                if not isinstance(raw_col, str) or not raw_col:
+                    continue
+                candidate = (
+                    strip_generated_markdown_markup(raw_col)
+                    if col == "extracted_markdown"
+                    else raw_col
+                )
+                if matches_any(candidate):
+                    matched_doc_ids.add(raw_id)
+                    break
+        for row in filtered["research_blocks"]:
+            blk_doc_id = row.get("doc_id")
+            if not isinstance(blk_doc_id, int):
+                continue
+            if blk_doc_id in html_authoritative_orig:
+                is_owner_edit = (
+                    row.get("extraction_method") == "owner_edit"
+                    or bool(row.get("edited_at"))
+                )
+                if not is_owner_edit:
+                    continue
+                # Owner corrections edit only block text, not inherited generated headings.
+                if matches_any(row.get("text")):
+                    matched_doc_ids.add(blk_doc_id)
+                continue
+            if matches_any(row.get("text")) or matches_any(row.get("heading")):
+                matched_doc_ids.add(blk_doc_id)
+        extracted_original_texts: dict[str, tuple[str, str, int]] = {}
+        if active_patterns:
+            for row in filtered["research_documents"]:
+                doc_id = row.get("id")
+                artifact_path = row.get("artifact_path")
+                if not isinstance(doc_id, int) or doc_id in matched_doc_ids:
+                    continue
+                key_id = str(doc_id)
+                cached_orig = (research_original_texts or {}).get(key_id)
+                unreadable = (research_unreadable_metadata or {}).get(key_id, "")
+                doc_ver = (research_original_text_versions or {}).get(key_id, research_original_texts_version)
+                is_html = _is_html_document(row)
+                min_ver = min_trusted_original_text_version(
+                    fmt=str(row.get("format") or ""),
+                    filename=str(row.get("filename") or ""),
+                    media_type=str(row.get("media_type") or ""),
+                )
+                searchable = cached_orig
+                raw_bytes: bytes | None = None
+                # Re-read HTML with active rules even when an archive omits the optional unreadable text.
+                if isinstance(artifact_path, str) and (is_html or cached_orig is None or doc_ver < min_ver):
+                    if files and artifact_path in files:
+                        raw_bytes = files[artifact_path]
+                    elif data_dir is not None and research_root is not None:
+                        staged_path = (data_dir / artifact_path).resolve()
+                        if staged_path.is_relative_to(research_root) and staged_path.is_file():
+                            try:
+                                raw_bytes = staged_path.read_bytes()
+                            except OSError:
+                                pass
+                if raw_bytes is not None:
+                    assert isinstance(artifact_path, str)
+                    searchable, unreadable = extract_source_erasure_profile(
+                        raw_bytes,
+                        str(row.get("filename") or artifact_path),
+                        str(row.get("media_type") or "") or None,
+                        raise_on_error=True,
+                    )
+                    if searchable or is_html:
+                        extracted_original_texts[key_id] = (searchable, unreadable, ERASURE_TEXT_VERSION)
+                if searchable and matches_any(searchable):
+                    matched_doc_ids.add(doc_id)
+                elif is_html and unreadable and matches_any(unreadable):
+                    raise ValueError(UNREADABLE_METADATA_BOUNDARY_ERROR)
+        dropped_artifact_paths: set[str] = set()
+        if matched_doc_ids:
+            for row in filtered["research_documents"]:
+                if row.get("id") in matched_doc_ids and isinstance(row.get("artifact_path"), str):
+                    dropped_artifact_paths.add(str(row["artifact_path"]))
+            drop_where("research_documents", lambda r: r.get("id") in matched_doc_ids)
+            drop_where("research_blocks", lambda r: r.get("doc_id") in matched_doc_ids)
+            drop_where("research_index", lambda r: r.get("doc_id") in matched_doc_ids)
+
+        return (
+            filtered,
+            dropped_artifact_paths,
+            rows_filtered,
+            suppressed_session_artifacts,
+            preserved_live_rows,
+            generated_rows,
+            extracted_original_texts,
+        )
 
     def _apply_restore(
         self,
@@ -1323,7 +2122,15 @@ class DataSovereignty:
         *,
         legacy: bool,
         preferences: Mapping[str, str | float] | None = None,
+        artifact_states: Sequence[Mapping[str, object]] = (),
+        research_original_texts: Mapping[str, str] | None = None,
+        research_unreadable_metadata: Mapping[str, str] | None = None,
+        research_original_texts_version: int = 1,
+        research_original_text_versions: Mapping[str, int] | None = None,
         target_restore_token: str | None = None,
+        extra_never_store: tuple[str, ...] = (),
+        extra_tombstones: tuple[dict[str, object], ...] = (),
+        source_tombstone_key: bytes | None = None,
         recorded_turn_ids: tuple[int, ...] = (),
         unresolved_purge_turn_ids: tuple[int, ...] = (),
         observations_sealed: bool = False,
@@ -1331,6 +2138,9 @@ class DataSovereignty:
         ambiguous_turn_ids: tuple[int, ...] = (),
         ambiguous_observation_ids: tuple[int, ...] = (),
     ) -> dict[str, int | str]:
+        from therapy.database import release_same_thread_handoff
+
+        release_same_thread_handoff()
         self._check_restore_private_paths()
         token = uuid4().hex if target_restore_token is None else target_restore_token
         if len(token) != 32 or any(character not in "0123456789abcdef" for character in token):
@@ -1344,26 +2154,267 @@ class DataSovereignty:
                 operation = self._restore_intent(tables, source, token)
                 begin_operation(operation)
         staged: list[Path] = []
+        copied_key_files: list[Path] = []
         staging_root = self.data_dir / ".owner-keys" / token
         activation_started = False
         committed = False
         primary_error: BaseException | None = None
+        staging_lock = ExitStack()
         try:
+            staging_lock.enter_context(research_sources_lock(self.data_dir, restore=True))
             with _sovereignty_stage("restore", "stage_files"):
                 self._stage_restore_files(files, references, staging_root, staged)
+            # Sample pre-lock key (also keeps interleaving hooks observable), then
+            # re-read the authoritative active generation's key inside BEGIN IMMEDIATE.
+            self._effective_tombstone_key(files)
+            dropped_artifact_paths: set[str] = set()
+            superseded_artifact_paths: set[str] = set()
+            rows_filtered = 0
+            preserved_live_rows = 0
+            generated_rows = 0
+            generated_artifact_state_rows = 0
+            artifact_states_restored = 0
+            retained_tables: dict[str, list[dict[str, object]]] = tables
             with self._connect() as connection, connection:
                 connection.execute("PRAGMA synchronous=FULL")
+                connection.execute("PRAGMA secure_delete=ON")
                 connection.execute("BEGIN IMMEDIATE")
                 connection.execute("PRAGMA defer_foreign_keys=ON")
                 observation_seal_current(connection, self.data_dir)
+                live_never_store, live_tombstones = self._read_live_privacy_state(
+                    connection
+                )
+                try:
+                    live_key = self._read_live_tombstone_key(connection)
+                except TombstoneKeyUnavailable:
+                    archived_key = files.get(TOMBSTONE_KEY_FILE)
+                    expected = authoritative_tombstone_key_fingerprint(connection)
+                    if archived_key is None or tombstone_key_fingerprint(archived_key) != expected:
+                        raise
+                    live_key = archived_key
+                if TOMBSTONE_KEY_FILE in files:
+                    effective_key: bytes | None = files[TOMBSTONE_KEY_FILE]
+                elif source_tombstone_key is not None:
+                    effective_key = source_tombstone_key
+                else:
+                    effective_key = live_key
+                preserved_tombstones: list[Mapping[str, object]] = []
+                if effective_key is not None and live_key == effective_key:
+                    preserved_tombstones.extend(live_tombstones)
+                if effective_key is not None and source_tombstone_key == effective_key:
+                    preserved_tombstones.extend(extra_tombstones)
+                (
+                    retained_tables,
+                    dropped_artifact_paths,
+                    rows_filtered,
+                    suppressed_session_artifacts,
+                    preserved_live_rows,
+                    generated_rows,
+                    extracted_original_texts,
+                ) = self._filter_tables_for_never_store(
+                    tables,
+                    live_never_store_rows=live_never_store,
+                    extra_never_store=extra_never_store,
+                    preserved_tombstones=preserved_tombstones,
+                    effective_key=effective_key,
+                    files=files,
+                    data_dir=self.data_dir,
+                    research_original_texts=research_original_texts,
+                    research_unreadable_metadata=research_unreadable_metadata,
+                    research_original_texts_version=research_original_texts_version,
+                    research_original_text_versions=research_original_text_versions,
+                )
+                # R2 #9 / R3 #8: if the archive omitted tombstone.key and we have an
+                # effective key (source key for chosen-file recovery or live key for
+                # ordinary restore), stage that exact key into staging_root BEFORE
+                # activating owner_restore_generation, without counting it as an archive file.
+                if (
+                    TOMBSTONE_KEY_FILE not in files
+                    and effective_key is not None
+                    and not (staging_root / TOMBSTONE_KEY_FILE).exists()
+                ):
+                    _write_restore_file(
+                        staging_root / TOMBSTONE_KEY_FILE,
+                        effective_key,
+                        copied_key_files,
+                    )
+                    key_dir_fd = os.open(staging_root, os.O_RDONLY)
+                    try:
+                        os.fsync(key_dir_fd)
+                    finally:
+                        os.close(key_dir_fd)
+                artifacts_query = "SELECT artifact_path FROM research_documents WHERE artifact_path IS NOT NULL"
+                superseded_artifact_paths = {str(row[0]) for row in connection.execute(artifacts_query)}
                 with _sovereignty_stage("restore", "database_clear"):
                     had_reading_table = emotion_readings_exist(connection)
                     if had_reading_table:
-                        connection.execute("PRAGMA secure_delete=ON")
                         connection.execute(f"DELETE FROM {EMOTION_READINGS}")
+                    if _table_exists(connection, "session_artifact_state"):
+                        connection.execute("DELETE FROM session_artifact_state")
                     for table in reversed(TABLES):
                         connection.execute(f"DELETE FROM {table}")
-                self._insert_snapshot_rows(connection, tables)
+                self._insert_snapshot_rows(connection, retained_tables)
+                # The replaced generation's originals: erasing or deleting the restored copy must
+                # leave none of them behind.
+                superseded_artifact_paths -= {str(row[0]) for row in connection.execute(artifacts_query)}
+                if _table_exists(connection, "research_original_text"):
+                    connection.execute("DELETE FROM research_original_text")
+                producer_versions: dict[int, int] = {}
+                if retained_tables.get("research_documents"):
+                    from therapy.knowledge.research_ingest import (
+                        ERASURE_TEXT_VERSION,
+                        extract_source_erasure_profile,
+                    )
+
+                    merged_orig: dict[str, tuple[str, str, int]] = {}
+                    if research_original_texts:
+                        for key_id, text_val in research_original_texts.items():
+                            ver_val = (
+                                research_original_text_versions.get(
+                                    key_id, research_original_texts_version
+                                )
+                                if research_original_text_versions
+                                else research_original_texts_version
+                            )
+                            merged_orig[key_id] = (text_val, (research_unreadable_metadata or {}).get(key_id, ""), ver_val)
+                    for doc_row in retained_tables["research_documents"]:
+                        raw_doc_id = doc_row.get("id")
+                        if not isinstance(raw_doc_id, int):
+                            continue
+                        if not (
+                            str(doc_row.get("format") or "").casefold() == "html"
+                            or str(doc_row.get("filename") or "").casefold().endswith((".html", ".htm"))
+                            or str(doc_row.get("media_type") or "").casefold() == "text/html"
+                        ):
+                            continue
+                        incoming = doc_row.get("blocks_extractor_version")
+                        if not isinstance(incoming, int):
+                            incoming = (research_original_text_versions or {}).get(
+                                str(raw_doc_id), research_original_texts_version
+                            )
+                            connection.execute(
+                                "UPDATE research_documents SET blocks_extractor_version = ? WHERE id = ?",
+                                (incoming, raw_doc_id),
+                            )
+                        producer_versions[raw_doc_id] = incoming
+                    merged_orig.update(extracted_original_texts)
+                    # For retained documents from legacy backups restored with
+                    # no active never_store rules, also populate current-version
+                    # original text when extraction is available so later offline
+                    # privacy rules can evaluate them without needing OCR again.
+                    research_root = (self.data_dir / "research" / "sources").resolve()
+                    for doc_row in retained_tables["research_documents"]:
+                        raw_doc_id = doc_row.get("id")
+                        if not isinstance(raw_doc_id, int):
+                            continue
+                        key_id = str(raw_doc_id)
+                        existing = merged_orig.get(key_id)
+                        if existing is not None and existing[2] >= ERASURE_TEXT_VERSION:
+                            continue
+                        rel_art = doc_row.get("artifact_path")
+                        if not isinstance(rel_art, str) or not rel_art:
+                            continue
+                        art_bytes: bytes | None = files.get(rel_art)
+                        if art_bytes is None:
+                            staged_art = (self.data_dir / rel_art).resolve()
+                            if staged_art.is_relative_to(research_root) and staged_art.is_file():
+                                try:
+                                    art_bytes = staged_art.read_bytes()
+                                except OSError:
+                                    art_bytes = None
+                        if art_bytes is None:
+                            continue
+                        try:
+                            refreshed, unreadable = extract_source_erasure_profile(
+                                art_bytes,
+                                str(doc_row.get("filename") or rel_art),
+                                str(doc_row.get("media_type") or "") or None,
+                                raise_on_error=True,
+                            )
+                        except Exception:
+                            continue
+                        if refreshed or _is_html_document(doc_row):
+                            merged_orig[key_id] = (
+                                refreshed,
+                                unreadable,
+                                ERASURE_TEXT_VERSION,
+                            )
+                    if merged_orig:
+                        from therapy.knowledge.research import (
+                            ensure_research_original_text_columns,
+                        )
+
+                        ensure_research_original_text_columns(connection)
+                        for doc_row in retained_tables["research_documents"]:
+                            raw_doc_id = doc_row.get("id")
+                            if not isinstance(raw_doc_id, int):
+                                continue
+                            entry = merged_orig.get(str(raw_doc_id))
+                            if entry is not None:
+                                connection.execute(
+                                    "INSERT OR REPLACE INTO research_original_text "
+                                    "(doc_id, text, unreadable_text, extractor_version) VALUES (?, ?, ?, ?)",
+                                    (raw_doc_id, *entry),
+                                )
+                if artifact_states or suppressed_session_artifacts:
+                    from therapy.memory.store import (
+                        ensure_session_artifact_state_table,
+                        record_session_artifact_state_tx,
+                    )
+
+                    retained_session_ids = {
+                        str(row["id"]) for row in retained_tables["sessions"]
+                    }
+                    suppressed_keys = set(suppressed_session_artifacts)
+                    if artifact_states:
+                        ensure_session_artifact_state_table(connection)
+                        for item in artifact_states:
+                            sid = str(item["session_id"])
+                            art_name = str(item["artifact"])
+                            if sid not in retained_session_ids:
+                                continue
+                            if (sid, art_name) in suppressed_keys:
+                                # Superseded by a generated suppression row below.
+                                continue
+                            connection.execute(
+                                """
+                                INSERT INTO session_artifact_state (
+                                    session_id, artifact, status, attempts,
+                                    extractor_version, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(session_id, artifact) DO UPDATE SET
+                                    status = excluded.status,
+                                    attempts = excluded.attempts,
+                                    extractor_version = excluded.extractor_version,
+                                    updated_at = excluded.updated_at
+                                """,
+                                (
+                                    sid,
+                                    art_name,
+                                    str(item["status"]),
+                                    int(cast(int, item["attempts"])),
+                                    str(item["extractor_version"]),
+                                    str(item["updated_at"]),
+                                ),
+                            )
+                            artifact_states_restored += 1
+                    for sid, artifact_col in sorted(suppressed_keys):
+                        record_session_artifact_state_tx(
+                            connection, sid, artifact_col, "suppressed"
+                        )
+                        generated_artifact_state_rows += 1
+                if dropped_artifact_paths or superseded_artifact_paths:
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS pending_research_unlinks ("
+                        "path TEXT PRIMARY KEY, created_at TEXT NOT NULL)"
+                    )
+                    now_unlink = _utc_now()
+                    for rel_path in sorted(dropped_artifact_paths | superseded_artifact_paths):
+                        connection.execute(
+                            "INSERT OR IGNORE INTO pending_research_unlinks (path, created_at) "
+                            "VALUES (?, ?)",
+                            (rel_path, now_unlink),
+                        )
                 observation_states = any(
                     str(col["name"]) == "observation_state"
                     for col in connection.execute("PRAGMA table_info(turns)")
@@ -1384,7 +2435,11 @@ class DataSovereignty:
                             "SELECT id, text FROM turns WHERE role = 'user' AND "
                             "(observation_state IS NULL OR observation_state = 'pending')"
                         ).fetchall()
-                        if any(rule in str(row["text"] or "").casefold() for rule in rules)
+                        if any(
+                            rule in str(row["text"] or "").casefold()
+                            or boundary_matches(rule, str(row["text"] or ""))
+                            for rule in rules
+                        )
                     ]
                     _record_turns(connection, sealed)
                     # Only a sealed archive's ID list tells a missed write from a
@@ -1395,9 +2450,13 @@ class DataSovereignty:
                             "(observation_state IS NULL OR observation_state = 'pending')"
                         )
                 if ensure_observation_sources(connection):
-                    links: list[tuple[int, int]] = (
-                        sorted(source_links.items()) if source_links is not None else []
-                    )
+                    retained_observations = {
+                        row["id"] for row in retained_tables["observation_inbox"]
+                    }
+                    links = [
+                        (obs, turn) for obs, turn in sorted((source_links or {}).items())
+                        if obs in retained_observations
+                    ]
                     connection.execute("DELETE FROM observation_sources")
                     connection.executemany(
                         "INSERT INTO observation_sources (observation_id, turn_id) VALUES (?, ?)",
@@ -1411,7 +2470,10 @@ class DataSovereignty:
                     connection.execute("DELETE FROM ambiguous_observations")
                     connection.executemany(
                         "INSERT INTO ambiguous_observations (observation_id) VALUES (?)",
-                        [(observation_id,) for observation_id in ambiguous_observation_ids],
+                        [
+                            (observation_id,) for observation_id in ambiguous_observation_ids
+                            if observation_id in retained_observations
+                        ],
                     )
                 connection.execute(
                     "CREATE TABLE IF NOT EXISTS owner_restore_generation "
@@ -1422,12 +2484,12 @@ class DataSovereignty:
                     "ON CONFLICT(id) DO UPDATE SET token = excluded.token",
                     (token,),
                 )
-                key = files.get(TOMBSTONE_KEY_FILE)
-                if key is not None:
-                    record_tombstone_key_identity(connection, key)
+                if effective_key is not None:
+                    record_tombstone_key_identity(connection, effective_key)
                 if observation_states:
                     stamp_observation_seal(
-                        connection, key_fingerprint=tombstone_key_fingerprint(key) if key is not None else "",
+                        connection,
+                        key_fingerprint=tombstone_key_fingerprint(effective_key) if effective_key is not None else "",
                     )
                 # On this connection, never through MemoryStore: a staged
                 # database may not have the table, and the restore is one commit.
@@ -1442,7 +2504,7 @@ class DataSovereignty:
                         "INSERT INTO account_preferences (key, value, updated_at) VALUES (?, ?, ?)",
                         [(key, str(value), now) for key, value in preferences.items()],
                     )
-                needs_checkpoint = had_reading_table or EMOTION_READINGS in tables
+                needs_checkpoint = had_reading_table or EMOTION_READINGS in retained_tables
                 if _table_exists(connection, PENDING_SER_DELETES):
                     connection.execute(f"DELETE FROM {PENDING_SER_DELETES}")
                 if _table_exists(connection, _PENDING_RESTORE):
@@ -1461,14 +2523,47 @@ class DataSovereignty:
                     activation_started = True
                     connection.commit()
                     committed = True
+            # Also removes what no restored row references: work an earlier restore committed and
+            # never finished, staging an interrupted one abandoned, copies earlier builds kept.
+            with self._connect() as connection, connection:
+                connection.execute("BEGIN IMMEDIATE")
+                removed = drain_research_unlinks(connection, self.data_dir, staging=True)
+            staging_lock.close()
+            files_filtered = len(removed & dropped_artifact_paths)
             with _sovereignty_stage("restore", "refresh_keys"):
                 self._refresh_keys()
+            from therapy.knowledge.research import refresh_stale_html_documents
+
+            with self._connect() as post_conn:
+                try:
+                    refresh_stale_html_documents(
+                        post_conn,
+                        self.data_dir,
+                        producer_versions=producer_versions,
+                    )
+                except (OSError, sqlite3.Error):
+                    pass
             if operation is not None:
                 complete_operation(operation)
+            retained_table_rows = max(
+                0,
+                sum(len(rows) for rows in retained_tables.values())
+                - preserved_live_rows
+                - generated_rows,
+            )
+            total_generated = generated_rows + generated_artifact_state_rows
             restored: dict[str, int | str] = {
-                "rows_restored": sum(len(rows) for rows in tables.values()),
-                "files_restored": len(staged),
+                "rows_restored": retained_table_rows + artifact_states_restored,
+                "files_restored": max(0, len(staged) - files_filtered),
             }
+            if preserved_live_rows:
+                restored["rows_preserved"] = preserved_live_rows
+            if total_generated:
+                restored["rows_generated"] = total_generated
+            if rows_filtered:
+                restored["rows_filtered"] = rows_filtered
+            if files_filtered:
+                restored["files_filtered"] = files_filtered
             if legacy:
                 restored["archive_notice"] = "Version 1 archives omit accepted recordings and their bindings."
             if needs_checkpoint:
@@ -1491,18 +2586,19 @@ class DataSovereignty:
                     record_metric("therapy_sovereignty_rollbacks_total", 1, {"outcome": outcome})
             raise
         finally:
-            if not activation_started:
-                try:
-                    with _sovereignty_stage("restore", "cleanup_staged_files"):
-                        for path in staged:
-                            path.unlink(missing_ok=True)
-                        if staging_root.exists():
-                            confined_data_path(staging_root)
-                            shutil.rmtree(staging_root)
-                except Exception as cleanup:
-                    if primary_error is None:
-                        raise
-                    primary_error.add_note(f"Restore staging cleanup failed: {type(cleanup).__name__}")
+            with staging_lock:
+                if not activation_started:
+                    try:
+                        with _sovereignty_stage("restore", "cleanup_staged_files"):
+                            for path in (*staged, *copied_key_files):
+                                path.unlink(missing_ok=True)
+                            if staging_root.exists():
+                                confined_data_path(staging_root)
+                                shutil.rmtree(staging_root)
+                    except Exception as cleanup:
+                        if primary_error is None:
+                            raise
+                        primary_error.add_note(f"Restore staging cleanup failed: {type(cleanup).__name__}")
 
     def _restore_intent(
         self,
@@ -1663,6 +2759,7 @@ class DataSovereignty:
         with self._connect() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("DROP TABLE IF EXISTS owner_restore_generation")
+            connection.execute("DROP TABLE IF EXISTS owner_memory_revision")
             connection.execute(f"DROP TABLE IF EXISTS {_PENDING_RESTORE}")
             connection.execute("DROP TABLE IF EXISTS tombstone_key_identity")
             if _table_exists(connection, "observation_sources"):

@@ -1922,7 +1922,7 @@ def _stored_user_turn_count() -> int:
 
 def _stored_user_turn_texts() -> list[str]:
     """The durable user-turn texts across sessions, in store order."""
-    store = MemoryStore()
+    store = pipeline._memory_store_for(None)  # pyright: ignore[reportPrivateUsage]
     return [
         str(turn["text"])
         for session in store.sessions()
@@ -1942,7 +1942,7 @@ def _stored_assistant_turn_texts(session_id: str) -> list[str]:
 
 def _all_stored_assistant_turn_texts() -> list[str]:
     """The durable assistant-turn texts across sessions, in store order."""
-    store = MemoryStore()
+    store = pipeline._memory_store_for(None)  # pyright: ignore[reportPrivateUsage]
     return [
         str(turn["text"])
         for session in store.sessions()
@@ -1968,10 +1968,10 @@ async def _await_assistant_turns(
     """Wait until the resumed session holds at least `minimum` assistant turns."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
-    turns = _stored_assistant_turn_texts(session_id)
+    turns = await asyncio.to_thread(_stored_assistant_turn_texts, session_id)
     while len(turns) < minimum and loop.time() < deadline:
         await asyncio.sleep(0.01)
-        turns = _stored_assistant_turn_texts(session_id)
+        turns = await asyncio.to_thread(_stored_assistant_turn_texts, session_id)
     return turns
 
 
@@ -8127,7 +8127,7 @@ def test_permanent_reply_audio_failure_is_reported_and_does_not_block_order(
 
         async def failed_and_told() -> bool:
             stuck = await asyncio.to_thread(
-                MemoryStore().voice_intake, stuck_turn_id, include_pcm=False
+                store.voice_intake, stuck_turn_id, include_pcm=False
             )
             seen[0] = stuck
             return (
@@ -14440,7 +14440,8 @@ def test_an_answer_published_before_its_completion_is_completed_online_once(
 
 
 def _intake(turn_id: str) -> VoiceIntakeRecord | None:
-    return MemoryStore().voice_intake(turn_id, include_pcm=False)
+    store = pipeline._memory_store_for(None)  # pyright: ignore[reportPrivateUsage]
+    return store.voice_intake(turn_id, include_pcm=False)
 
 
 def _answer_keyed_to(user_turn_id: object) -> list[str]:
@@ -24149,10 +24150,20 @@ def exercise_recognized_recovery_projection(monkeypatch: pytest.MonkeyPatch, tim
 
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
-    def opening_note(_assemble: Callable[[str, str], TurnContext], _topic: str, _session: str) -> str:
-        return memory_note
 
-    monkeypatch.setattr(pipeline, "_opening_note_of", opening_note)
+    def assemble(
+        _self: ContextAssembler, _topic: str, _session: str, *, require_stored_session: bool = False,
+    ) -> TurnContext:
+        return {
+            "note": None if require_stored_session else memory_note,
+            "graph": {
+                "identity": [], "preferences": [], "goals": [], "threads": [],
+                "never_initiate": [], "walk_nodes": [], "walk_edges": [],
+            },
+            "episodes": [], "insight": None, "resolution": None, "research": "",
+        }
+
+    monkeypatch.setattr(ContextAssembler, "assemble", assemble)
     dispatches = _answers_by_name(monkeypatch)
     naming_llm = pipeline.DeterministicTestLLM
     generations: list[int | None] = []

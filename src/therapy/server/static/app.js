@@ -7971,8 +7971,12 @@ async function api(path, options = {}) {
   const response = await send(path, options);
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const error = new Error(payload.detail || `Request failed (${response.status})`);
+    const detailMessage = typeof payload.detail === "string"
+      ? payload.detail
+      : payload.detail?.message || `Request failed (${response.status})`;
+    const error = new Error(detailMessage);
     error.status = response.status;
+    error.detail = payload.detail;
     error.code = typeof payload.code === "string" ? payload.code : null;
     throw error;
   }
@@ -8460,13 +8464,17 @@ function renderClaim(claim, kind, nodeNames) {
   // Confirm is filled in --positive rather than --accent: this page's one
   // accent-filled element is the active memory tab, and the queue's --warn
   // border already says "act here" without spending the budget again.
-  if (claim.status === "proposed") {
+  if (claim.status === "proposed" || claim.status === "needs_revalidation") {
     const actions = document.createElement("div");
     actions.className = "item-actions claim-decide";
     actions.append(
       actionButton(I18n.t("confirm"), () => deferClaimMutation(kind, claim.id, "confirm"), "confirm"),
-      actionButton(I18n.t("reject"), () => deferClaimMutation(kind, claim.id, "reject")),
     );
+    if (claim.status === "proposed") {
+      actions.append(
+        actionButton(I18n.t("reject"), () => deferClaimMutation(kind, claim.id, "reject")),
+      );
+    }
     item.append(actions);
   }
   item.append(detail);
@@ -8627,6 +8635,139 @@ function renderBoundaries(boundaries) {
   if (!boundaries.length) root.appendChild(textElement("p", I18n.t("noBoundaries")));
 }
 
+// Drafts belong to one stored copy of a document: a restore or re-upload gets a new token.
+const researchEditDrafts = new Map();
+const researchDraftKey = (path, token) => `${path}#${token || ""}`;
+
+function renderResearchDrafts() {
+  const root = $("research-documents");
+  root.querySelector(".research-edit-drafts")?.remove();
+  if (!researchEditDrafts.size) return;
+  const actions = document.createElement("div");
+  actions.className = "research-edit-drafts item-actions";
+  for (const draft of researchEditDrafts.values()) {
+    const label = draft.filename ? `${I18n.t("researchEditDraft")} · ${draft.filename}` : I18n.t("researchEditDraft");
+    actions.appendChild(actionButton(label, () => openResearchEditor(draft)));
+  }
+  root.append(actions);
+}
+
+function renderResearchDetail(detail) {
+  $("model-detail-title").textContent = detail.source_title;
+  const body = $("model-detail-body"); body.replaceChildren();
+  body.append(textElement("p", `${detail.source_ref} · ${detail.filename}`));
+  for (const block of detail.blocks || []) {
+    const article = document.createElement("article"); article.className = "model-item";
+    article.append(textElement("strong", `${block.anchor}${block.needs_review ? ` · ${I18n.t("reviewRequired")}` : ""}`));
+    article.append(textElement("p", block.text));
+    const path = `/api/research/${detail.id}/blocks/${encodeURIComponent(block.anchor)}`;
+    article.append(actionButton(I18n.t("correct"), () => {
+      $("model-detail").close();
+      const key = researchDraftKey(path, detail.edit_token);
+      const draft = researchEditDrafts.get(key);
+      if (draft && !draft.removed) {
+        draft.latest = draft.latest || draft.previous !== block.text;
+        draft.previous = block.text;
+      }
+      return openResearchEditor(draft || {
+        id: detail.id, path, key, anchor: block.anchor, previous: block.text, text: block.text,
+        edit_token: detail.edit_token, filename: detail.filename || detail.source_title || "",
+      });
+    }));
+    body.appendChild(article);
+  }
+}
+
+async function refreshResearchEditor(draft) {
+  try {
+    await loadResearchDocuments();
+  } catch {
+    // A failed list refresh does not undo a saved edit or discard the draft.
+  }
+  if (!draft) return;
+  try {
+    const detail = (await api(`/api/research/${draft.id}`)).document;
+    const block = detail.edit_token === draft.edit_token
+      ? detail.blocks?.find((entry) => entry.anchor === draft.anchor) : undefined;
+    draft.removed = draft.removed || !block;
+    if (block && !draft.removed) {
+      draft.latest = draft.latest || draft.previous !== block.text;
+      draft.previous = block.text;
+    }
+    if (!$("model-detail").open) renderResearchDetail(detail);
+  } catch (error) {
+    if (error.status === 404) draft.removed = true;
+  }
+}
+
+function reportResearchEditFailure(error, draft) {
+  const stale = error.status === 404 || error.status === 409;
+  if (draft) {
+    if (error.status === 404) draft.removed = true;
+    researchEditDrafts.set(draft.key, draft);
+    renderResearchDrafts();
+  }
+  Toast.show({
+    message: I18n.t(stale ? (draft ? "researchEditChanged" : "researchUndoChanged")
+      : error.status === 422 ? "researchEditBoundary" : "researchEditFailed"),
+    ...(draft ? {
+      undoLabel: I18n.t("researchEditDraft"), onUndo: () => openResearchEditor(draft),
+    } : {}),
+    onError: Toast.reportFailure,
+    duration: 12000,
+  });
+  return stale;
+}
+
+async function openResearchEditor(draft) {
+  const { previous, removed } = draft;
+  const correction = await Sheet.text({
+    title: I18n.t("correctExtracted"),
+    subtitle: removed ? I18n.t("researchEditRemoved")
+      : draft.latest ? `${I18n.t("researchEditLatest")} ${previous.slice(0, 140)}` : "",
+    label: I18n.t("extractedText"),
+    value: draft.text,
+    maxLength: 10000,
+    multiline: true,
+    saveLabel: I18n.t(removed ? "close" : "save"),
+    cancelLabel: I18n.t("cancel"),
+    readOnly: Boolean(removed),
+  }, { overCrisis: true });
+  if (!correction || removed) return;
+  const trimmed = correction.trim();
+  if (trimmed === previous) {
+    researchEditDrafts.delete(draft.key);
+    renderResearchDrafts();
+    return;
+  }
+  const patch = (text, expected_text) => api(draft.path, {
+    method: "PATCH", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text, expected_text, expected_document_token: draft.edit_token }),
+  });
+  try {
+    await patch(trimmed, previous);
+  } catch (error) {
+    draft.text = trimmed;
+    if (reportResearchEditFailure(error, draft)) await refreshResearchEditor(draft);
+    return;
+  }
+  researchEditDrafts.delete(draft.key);
+  renderResearchDrafts();
+  Toast.show({
+    message: I18n.t("sourceUpdated"), undoLabel: I18n.t("undo"), duration: 5000,
+    onUndo: async () => {
+      try {
+        await patch(previous, trimmed);
+      } catch (error) {
+        if (reportResearchEditFailure(error)) await refreshResearchEditor();
+        return;
+      }
+      await refreshResearchEditor();
+    },
+  });
+  await refreshResearchEditor();
+}
+
 async function loadResearchDocuments() {
   const payload = await api("/api/research");
   const root = $("research-documents"); root.replaceChildren();
@@ -8638,44 +8779,7 @@ async function loadResearchDocuments() {
     actions.append(actionButton(I18n.t("previewCorrect"), async () => {
       const detail = (await api(`/api/research/${source.id}`)).document;
       if (document.documentElement.classList.contains("therapy-covered")) return;
-      $("model-detail-title").textContent = detail.source_title;
-      const body = $("model-detail-body"); body.replaceChildren();
-      body.append(textElement("p", `${detail.source_ref} · ${detail.filename}`));
-      for (const block of detail.blocks || []) {
-        const article = document.createElement("article"); article.className = "model-item";
-        article.append(textElement("strong", `${block.anchor}${block.needs_review ? ` · ${I18n.t("reviewRequired")}` : ""}`));
-        article.append(textElement("p", block.text));
-        article.append(actionButton(I18n.t("correct"), async () => {
-          $("model-detail").close();
-          const correction = await Sheet.text({
-            title: I18n.t("correctExtracted"),
-            label: I18n.t("extractedText"),
-            value: block.text,
-            maxLength: 10000,
-            multiline: true,
-            saveLabel: I18n.t("save"),
-            cancelLabel: I18n.t("cancel"),
-          }, { overCrisis: true });
-          if (!correction || correction.trim() === block.text) return;
-          await api(`/api/research/${detail.id}/blocks/${encodeURIComponent(block.anchor)}`, {
-            method: "PATCH", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text: correction.trim() }),
-          });
-          await loadResearchDocuments();
-          Toast.show({
-            message: I18n.t("sourceUpdated"), undoLabel: I18n.t("undo"), duration: 5000,
-            onUndo: async () => {
-              await api(`/api/research/${detail.id}/blocks/${encodeURIComponent(block.anchor)}`, {
-                method: "PATCH", headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ text: block.text }),
-              });
-              await loadResearchDocuments();
-            },
-            onError: Toast.reportFailure,
-          });
-        }));
-        body.appendChild(article);
-      }
+      renderResearchDetail(detail);
       $("model-detail").showModal();
     }));
     actions.append(actionButton(I18n.t("reindex"), async () => {
@@ -8683,6 +8787,7 @@ async function loadResearchDocuments() {
       await loadResearchDocuments();
     }));
     actions.append(actionButton(I18n.t("delete"), async () => {
+      const deletePath = `/api/research/${source.id}` + (source.edit_token ? `?expected_document_token=${encodeURIComponent(source.edit_token)}` : "");
       if (!await confirmSheet(
         I18n.t("deleteSourceQuestion"),
         I18n.t("deleteSourceDesc"),
@@ -8691,7 +8796,14 @@ async function loadResearchDocuments() {
       Toast.show({
         message: I18n.t("changePending"), undoLabel: I18n.t("undo"), duration: 5000,
         onExpire: async () => {
-          await api(`/api/research/${source.id}`, { method: "DELETE" });
+          try {
+            await api(deletePath, { method: "DELETE" });
+          } catch (error) {
+            if (error.status !== 409) throw error;
+            await loadResearchDocuments();
+            Toast.show({ message: I18n.t("researchSourceReplaced"), duration: 8000, onError: Toast.reportFailure });
+            return;
+          }
           await loadResearchDocuments();
         },
         onError: Toast.reportFailure,
@@ -8701,6 +8813,7 @@ async function loadResearchDocuments() {
     root.appendChild(item);
   }
   if (!root.children.length) root.appendChild(textElement("p", I18n.t("noResearch")));
+  renderResearchDrafts();
 }
 
 function settingField(label, input) {
@@ -9307,23 +9420,151 @@ $("graph-filters").addEventListener("submit", (event) => {
 });
 $("boundary-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const boundary = { kind: $("boundary-kind").value, value: $("boundary-value").value };
-  await api("/api/graph/boundaries", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(boundary),
-  });
-  $("boundary-value").value = ""; await loadWorkspace();
-  Toast.show({
-    message: I18n.t("boundaryAdded"), undoLabel: I18n.t("undo"), duration: 5000,
-    onUndo: async () => {
-      await api("/api/graph/boundaries", {
-        method: "DELETE", headers: { "Content-Type": "application/json" },
+  const boundary = { kind: $("boundary-kind").value, value: $("boundary-value").value.trim() };
+  if (!boundary.value) return;
+  let destructiveTotal = 0;
+  let requestBody = { ...boundary };
+  let savedResponse = null;
+  try {
+    if (boundary.kind === "never_store") {
+      let preview = (await api("/api/graph/boundaries/preview", {
+        method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify(boundary),
+      })).preview || { total: 0, sample_statements: [] };
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        destructiveTotal = Number(preview.total || 0);
+        const docCount = Number(preview.research_documents || 0);
+        const unverifiedCount = Number(preview.unverified_research_documents || 0);
+        requestBody = {
+          ...boundary,
+          expected_total: destructiveTotal,
+          expected_research_documents: docCount,
+          expected_unverified_research_documents: unverifiedCount,
+          ...(typeof preview.approval_token === "string" && preview.approval_token
+            ? { expected_approval_token: preview.approval_token }
+            : {}),
+        };
+        if (destructiveTotal > 0 || unverifiedCount > 0) {
+          const sampleItems = (preview.sample_statements || []).slice(0, 3);
+          const samplesText = sampleItems.length ? `\n\n${sampleItems.map((s) => `• ${s}`).join("\n")}` : "";
+          const derivedCount = Math.max(0, destructiveTotal - docCount);
+          let titleText;
+          let descText;
+          if (destructiveTotal === 0) {
+            titleText = I18n.t("neverStoreUnverifiedTitle");
+            descText = "";
+          } else if (docCount > 0 && derivedCount === 0) {
+            titleText = I18n.t(
+              docCount === 1 ? "neverStorePreviewDocsTitle_one" : "neverStorePreviewDocsTitle",
+              { count: docCount, value: boundary.value },
+            );
+            descText = I18n.t(
+              docCount === 1 ? "neverStorePreviewDocsDesc_one" : "neverStorePreviewDocsDesc",
+              { count: docCount, value: boundary.value, samples: samplesText },
+            );
+          } else if (docCount > 0 && derivedCount > 0) {
+            const derivedLabel = I18n.t(
+              derivedCount === 1 ? "neverStoreDerivedCount_one" : "neverStoreDerivedCount_other",
+              { count: derivedCount },
+            );
+            const derivedKind = I18n.t(
+              derivedCount === 1 ? "neverStoreDerivedKind_one" : "neverStoreDerivedKind_other",
+            );
+            const docsLabel = I18n.t(
+              docCount === 1 ? "neverStoreDocCount_one" : "neverStoreDocCount_other",
+              { count: docCount },
+            );
+            const origKind = I18n.t(
+              docCount === 1 ? "neverStoreOrigKind_one" : "neverStoreOrigKind_other",
+            );
+            titleText = I18n.t("neverStorePreviewMixedTitle", {
+              derived: derivedLabel, docs: docsLabel, value: boundary.value,
+            });
+            descText = I18n.t("neverStorePreviewMixedDesc", {
+              derived: derivedLabel,
+              derivedKind: derivedKind,
+              docs: docsLabel,
+              origKind: origKind,
+              value: boundary.value,
+              samples: samplesText,
+            });
+          } else {
+            titleText = I18n.t(
+              derivedCount === 1 ? "neverStorePreviewTitle_one" : "neverStorePreviewTitle",
+              { count: derivedCount, value: boundary.value },
+            );
+            descText = I18n.t(
+              derivedCount === 1 ? "neverStorePreviewDesc_one" : "neverStorePreviewDesc",
+              { count: derivedCount, value: boundary.value, samples: samplesText },
+            );
+          }
+          if (Number(preview.html_documents || 0) > 0) {
+            descText = `${descText}\n\n${I18n.t("neverStoreHtmlNote")}`;
+          }
+          if (unverifiedCount > 0) {
+            const filenames = (preview.unverified_research_filenames || []).map((name) => `• ${name}`).join("\n");
+            const notice = I18n.t("neverStoreUnverifiedDesc", { filenames: filenames });
+            descText = descText ? `${descText}\n\n${notice}` : notice;
+          }
+          if (attempt > 0) {
+            descText = `${I18n.t("neverStorePreviewChanged")}\n\n${descText}`;
+          }
+          const confirmed = await confirmSheet(
+            titleText,
+            descText,
+            I18n.t(destructiveTotal > 0 ? "neverStoreConfirmButton" : "neverStoreUnverifiedButton"),
+          );
+          if (!confirmed) return;
+        }
+        try {
+          savedResponse = await api("/api/graph/boundaries", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(requestBody),
+          });
+          break;
+        } catch (err) {
+          if (err?.status === 409 && err?.detail?.preview && attempt === 0) {
+            preview = err.detail.preview;
+            continue;
+          }
+          throw err;
+        }
+      }
+    } else {
+      savedResponse = await api("/api/graph/boundaries", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(requestBody),
       });
-      await loadWorkspace();
-    },
-    onError: Toast.reportFailure,
-  });
+    }
+    $("boundary-value").value = ""; await loadWorkspace();
+    const created = savedResponse?.created !== false;
+    if (!created || (boundary.kind === "never_store" && destructiveTotal > 0)) {
+      Toast.show({
+        message: boundary.kind === "never_store" && destructiveTotal > 0
+          ? I18n.t("neverStoreAdded")
+          : I18n.t("boundaryAdded"),
+        duration: 4000,
+      });
+      return;
+    }
+    Toast.show({
+      message: I18n.t("boundaryAdded"), undoLabel: I18n.t("undo"), duration: 5000,
+      onUndo: async () => {
+        await api("/api/graph/boundaries", {
+          method: "DELETE", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(boundary),
+        });
+        await loadWorkspace();
+      },
+      onError: Toast.reportFailure,
+    });
+  } catch (err) {
+    Toast.show({
+      message: (typeof err?.message === "string" && err.message) ? err.message : I18n.t("requestFailed"),
+      duration: 6000,
+      noticeKey: "boundary-error",
+    });
+  }
 });
 $("research-upload").addEventListener("submit", async (event) => {
   event.preventDefault();

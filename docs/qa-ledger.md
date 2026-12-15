@@ -18,6 +18,153 @@ Defects that reached the owner, the test added for each one, and the review chec
 - **Tests added** (`tests/suites/unit/test_scribe_stt.py`): 49, 70 and 120 s recordings and a 49 s live turn, run against a stand-in that commits on its own at 35 s, sends the two messages of a segment in either order, and throttles a commit that has nothing left to commit. The tests check that every segment's text reaches the transcript once and in order, that no commit carries more than 25 s, and that each window ends at its quietest 100 ms. Two more tests cover Scribe committing on its own inside a window and a release right after it does.
 - **Missing review check:** for a streaming third-party API, test inputs longer than every server-side limit (segment, buffer, session). The stand-in must reproduce what the live service was seen to do at those limits, not only the documented happy path.
 
+## 2026-12-14: erasure kept matching HTML originals and deleted unrelated ones (Companion Memory R22 to R24)
+
+- **Seen:** for ten one-word HTML worksheets checked in Chromium, Firefox and WebKit at 320 to 1024 px, a `never_store` rule kept three originals that showed the word and deleted seven that hid it (R24 P1 #2). R22 and R23 failed the same way on other worksheets.
+- **Cause:** erasure decided from a Python emulation of browser CSS (cascade layers, `@supports`, media queries, selectors, custom properties). Each round fixed the examples found and the next review found new ones.
+- **Contract change (owner-approved 1A):** an HTML original matches a rule when the rule's words appear in any unit of its source text: every text node whatever its styles or `hidden` state, including `template`, `noscript`, closed `details`, `title` and `textarea`; readable attributes (`alt`, `title`, `placeholder`, `value`, `label`, `aria-*` text, `abbr`, description and social `meta`); CSS `content:` strings; JSON-LD string values. Script code, style rules, comments, tag and attribute names, `class`, `id`, links and `data-*` never match. Units never join, so `<p>Car</p><p>pet</p>` does not match "Carpet". Paragraphs come from document structure only. `ERASURE_TEXT_VERSION` and `HTML_BLOCK_PRODUCER_VERSION` are separate, the preview approval binds the erasure version, and the confirmation sheet says HTML files are checked against all of their text, including hidden text.
+- **Tests added:** `test_r25_source_text_erasure_version_split_and_preview_binding` (the R24 worksheets, match and survival controls checked on disk and in the export, paragraphs as erasure units, version split, preview count and binding) and `test_never_store_preview_says_html_files_are_checked_against_all_their_text` (EN/ES/PT at 320 px). Earlier rounds' CSS-visibility expectations now state the source-text contract.
+- **Missing review check:** when fixes to a heuristic keep producing new counterexamples, stop and question the approach before certifying another revision.
+
+## 2026-12-14: a deferred Delete from an older tab removed a different restored file (R24 P1 #1)
+
+- **Cause:** HTTP Delete treated the document token as optional, so an R23 tab's tokenless Delete removed whatever a restore had put at that ID. A same-byte re-upload under the same clock also kept its token.
+- **Contract change:** `DELETE /api/research/{id}` requires `expected_document_token`. A missing or stale token returns 409 and changes nothing; an unknown ID returns 404. Every upload and re-upload records a new `document_incarnation`, which the token includes. The CLI delete is unchanged.
+- **Tests added:** frozen-clock re-upload, stale and tokenless Delete, absent ID and a successful Delete in `test_r25_document_tokens_provenance_ambiguity_and_linear_placement`; a successful Delete in the browser, checked in the list, on disk and in the export (`test_research_editor_and_delete_refuse_a_document_replaced_by_restore`).
+- **Missing review check:** run a frozen older client against the new server for every destructive action, not only for Save.
+
+## 2026-12-14: a newly shown paragraph displaced an earlier correction (R24 P1 #3)
+
+- **Cause:** corrections saved before `generated_text` existed were placed proportionally inside unequal runs of changed paragraphs, overwriting an unrelated paragraph, and the placement rescanned the run for every correction.
+- **Fix:** a correction replaces a paragraph only when the text it replaced is known (recorded, or rebuilt by the frozen release-base extractor when it reproduces every other stored paragraph) or when both runs have the same length. Otherwise every new paragraph is kept and the correction follows as its own paragraph under a new anchor. Placement is a single pass.
+- **Tests added:** two real edits before export, then upgrade and restore with a paragraph revealed before and after the correction; release-base recovery and its rejection; R23-style corrections beside an inserted paragraph; 600 against 1,200 corrections within 2.5 times the traced work.
+- **Missing review check:** make a real correction through the API before export in every migration test, so provenance is not seeded by hand.
+
+## 2026-12-14: reversed names that differ only by accents confirmed the wrong person (R24 P1 #4)
+
+- **Cause:** the role check only recognized capitalized names and split `A. Peña` at the initial's period.
+- **Fix:** any word spelled two ways that fold to the same letters, outside a closed list of Spanish and Portuguese function words, must appear in the same order in the claim and the reply, for delivery and for receipts recorded by earlier builds. Sentences no longer split after titles or initials.
+- **Tests added:** `test_r25_accent_distinguished_people_never_confirm_each_other` (lower-case, initialed and titled names, NFC and NFD, EN/ES/PT, aligned, reversed, earlier receipts, single-name accent drift).
+- **Missing review check:** vary case, initials and normalization form for every name-matching fixture.
+
+## 2026-12-14: a long filename ran past its recovery button on phones (R24 P2 #5)
+
+- **Fix:** draft buttons, document titles and detail lines wrap unbroken names.
+- **Tests added:** `test_a_draft_named_for_a_long_filename_stays_inside_its_button` (320, 414 and 1024 px; every text fragment inside the button, the button inside its row, no page overflow, the draft opens and selects).
+- **Missing review check:** measure the text's own rectangles, not only the control's box.
+
+## 2026-12-14: an erased or deleted original stayed on disk after a restore (R25 P1 #4)
+
+- **Cause:** each restore writes its files to a new `research/sources/.restore-*` directory and never removed the files the replaced database referenced, so after restoring a backup the original upload survived a confirmed `never_store` rule or a Delete. Exports and the library did not show it. Present since the release base.
+- **Fix:** the restore transaction records every original the replaced database referenced and the new one does not, queues it in `pending_research_unlinks`, and removes it once the restore commits, along with an emptied `.restore-*` directory.
+- **Tests added:** `test_r26_restored_originals_leave_no_copy_after_erasure_or_delete` (upload, export, one or two restores of the same backup, then erasure or Delete, with no file under the data root and neither export holding the bytes; a restore that puts another original under the same ID).
+- **Missing review check:** after every destructive action, search the whole data root for the original bytes, not only the path the database names.
+
+## 2026-12-14: a release-base correction replaced an unrelated new paragraph (R25 P1 #1)
+
+- **Cause:** when as many paragraphs left a gap as entered it, a correction took the new paragraph at its position even when the text it replaced was known and different.
+- **Fix:** a correction takes a paragraph's place in such a gap only when the text it replaced is unknown or is that paragraph. Otherwise both stay, and the correction moves to a new anchor.
+- **Tests added:** the `release-base-substitution` case of `test_r25_document_tokens_provenance_ambiguity_and_linear_placement` (a hidden paragraph drops out and a new one enters the same gap, for upgrade and restore).
+- **Missing review check:** for every alignment change, pair a removal and an insertion in the same gap.
+
+## 2026-12-14: link metadata decided erasure and readable ARIA text did not (R25 P1 #2 and #3)
+
+- **Cause:** every social `meta` property counted as text, JSON-LD dropped only `http(s)` values and ignored the key, and `aria-roledescription`, `aria-braillelabel` and `aria-brailleroledescription` were not read.
+- **Fix:** social `meta` link properties (`og:url`, `og:image`, `twitter:image`, any `url`, `secure_url`, `src` or `stream` part) are links. JSON-LD skips link keys (`url`, `*Url`, `sameAs`, `image`, `email`, and others) and URI values (schemes, `//`, and relative paths except under prose keys). The three ARIA text attributes and `aria-placeholder` are read. `ERASURE_TEXT_VERSION` is 14; paragraphs are unchanged.
+- **Tests added:** `test_r26_link_metadata_is_never_text_and_readable_aria_text_always_is` (each case in the body and in `<head>`, with preview, removal, disk and both exports).
+- **Missing review check:** for each readable-text rule, test the attribute or property family as a whole, links and ID references included.
+
+## 2026-12-14: a long PDF name ran past the detail heading (R25 P2 #5)
+
+- **Fix:** the detail heading and the detail's anchor labels wrap unbroken names.
+- **Tests added:** `test_a_draft_named_for_a_long_filename_stays_inside_its_button` now titles the source with the 64-character stem, as a real upload does, and checks the heading's text rectangles inside the heading and the dialog at 320, 375, 414 and 1024 px.
+- **Missing review check:** fixtures use the title a real upload produces, not a short stand-in.
+
+## 2026-12-14: the permanent tests accepted a BOM-only paragraph (R25 P2 #7)
+
+- **Fix:** none needed in the product; the tests now catch it.
+- **Tests added:** the BOM erasure case and a one-paragraph BOM file check their paragraphs and anchors exactly; `test_a_utf8_bom_html_upload_shows_one_editable_paragraph` checks the rendered card. `test_research_delete_sends_a_token_only_when_the_list_row_has_one` covers the related edge where a list row without a token sent an empty one, which the server refused as invalid.
+- **Missing review check:** run every historical mutation against the full manifest, not only the tests written for it.
+
+## 2026-12-15: a link erased an unrelated worksheet and a sentence that began with a link was kept (R26 P1 #1 and #2)
+
+- **Cause:** link detection depended on how a property was spelled and how its value began. An expanded or compact property IRI (`https://schema.org/image`), a numbered gallery property (`twitter:image0`), and a citation path, DOI or IRC URI counted as text. A value beginning with `http` counted as a link before its spaces were checked, and a value wrapped in `@value` lost the property that held it.
+- **Fix:** JSON-LD properties are compared by their last IRI segment, and `@value`, `@list` and `@set` keep the enclosing property. A value with whitespace is never a link. Any `scheme://` token is a URI; without `//`, only known schemes such as `mailto`, `urn` and `doi` are, so `Cobalt:1` stays text. A `citation` token is a link when it is a URI or a path. A numbered social property reads as its unnumbered name. `ERASURE_TEXT_VERSION` is 15; paragraphs are unchanged.
+- **Tests added:** `test_r27_a_whole_link_is_never_text_and_a_sentence_that_starts_with_one_always_is` (each link beside a readable control on the same property family, with preview, removal, disk and both exports; erasure text cached at version 14 is read again).
+- **Missing review check:** for each link rule, vary the property's spelling (expanded, compact, numbered, wrapped in `@value`) and where the link sits in a sentence.
+
+## 2026-12-15: copies of an original survived Delete and erasure after interrupted or earlier restores (R26 P1 #3, #4, #5 and P3 #9)
+
+- **Cause:** a restore removed only the files its own transaction listed, after it committed. A restore that ended before its commit left its staged copies in a `.restore-*` directory; one that ended right after left the replaced original queued, and Delete never read the queue. Restores made by the release base and R25 kept originals no row references, so nothing found them. The last emptied `.restore-*` directory stayed.
+- **Fix:** restore, Delete and confirmed erasure each end by removing, inside one SQLite write transaction, every queued path and every file under `research/sources` that no row references, then every empty `.restore-*` directory. A restore holds an exclusive lock on `research/sources` from staging until that sweep. Delete and erasure sweep `.restore-*` directories only when they get the shared lock, so they never touch a restore in progress. An upload whose file is swept before its transaction writes it again under the same SQLite lock, and upload temporaries are skipped.
+- **Tests added:** `test_r27_no_original_survives_delete_or_erasure_after_an_interrupted_or_earlier_restore` (a child process ends the restore just before or just after its commit, or release-base and R25 copies are on disk; after a restart, with and without another restore, Delete and erasure leave no file holding the bytes, no `.restore-*` directory and an empty queue), `test_r27_an_upload_in_flight_keeps_its_original_through_a_delete`, and the directory check in `test_r26_restored_originals_leave_no_copy_after_erasure_or_delete`.
+- **Missing review check:** end each destructive operation with a real process exit at every commit boundary, then run the owner's next Delete and erasure on that data root.
+
+## 2026-12-15: the permanent tests accepted losing `aria-placeholder` (R26 P2 #6)
+
+- **Fix:** none needed in the product; the tests now catch it.
+- **Tests added:** an `aria-placeholder` case in `test_r26_link_metadata_is_never_text_and_readable_aria_text_always_is`.
+- **Missing review check:** mutate one attribute at a time, not a whole family.
+
+## 2026-12-15: an empty Delete token was refused as invalid (R26 supplemental)
+
+- **Cause:** the query parameter required one character, so `?expected_document_token=` returned 422 instead of the stale-token answer.
+- **Fix:** an empty token matches no document: 409 when the document exists, 404 when it does not.
+- **Tests added:** `test_r27_an_empty_delete_token_is_stale_not_invalid`.
+- **Missing review check:** send an empty value for every token a destructive endpoint takes.
+
+## 2026-12-15: an interrupted upload left a full copy after Delete and erasure (R27 P1 #1)
+
+- **Cause:** an upload writes its original to a hidden `.tmp` file and then renames it. A process that ended between the two left the file, and every sweep skipped upload temporaries, live or not.
+- **Fix:** an upload holds an exclusive lock on its temporary from creation through the rename, and its process also tracks it. A sweep removes a temporary that neither protects, so Delete, confirmed erasure and restore remove abandoned copies while an upload in progress keeps its file.
+- **Tests added:** `test_r28_an_upload_whose_process_ended_leaves_no_copy_and_a_live_one_keeps_its_own` (a child process ends after writing and syncing the temporary; after a retry, Delete, erasure and restore leave no copy and no `.tmp`; an upload paused in another process keeps its temporary through a Delete and then commits) and a case without file locks in `test_r27_an_upload_in_flight_keeps_its_original_through_a_delete`.
+- **Missing review check:** end the process at each step between writing a file and recording it, then run every owner action that should remove it.
+
+## 2026-12-15: JSON-LD aliases and keywords, and link-like `meta` values, decided erasure (R27 P1 #2 to #4 and P2 #5)
+
+- **Cause:** a property was judged by its spelling, so an embedded `@context` naming `cover` as `image` or `legend` as `caption` had no effect. Keywords other than `@context`, `@type` and `@id` counted as text, so `@language: en-US` and `@direction: rtl` matched. Social `meta` content was judged by property name alone, and JSON-LD values were trimmed before the whitespace check.
+- **Fix:** an object's `@context`, with those of the objects around it, resolves terms, terms naming other terms, keyword aliases, `"@type": "@id"` and language or index maps. Only `@value`, `@list`, `@set`, `@none`, `@graph`, `@included`, `@nest` and `@reverse` are read; every other keyword is skipped. One-token `inLanguage` and `encodingFormat` values are codes, not text. `meta` content follows the JSON-LD rule: any whitespace, even at its ends, makes it prose; otherwise a link property, a code property (`og:locale`, `og:type`, `og:determiner`, `twitter:card`, any `type`, `width` or `height` part) or a URI is not text. `ERASURE_TEXT_VERSION` is 16; paragraphs are unchanged (13).
+- **Tests added:** `test_r28_local_terms_keywords_and_whitespace_decide_erasure_by_meaning` (48 cases; each kept worksheet has an erased control; preview, removal, disk and both exports; erasure text cached at version 15 is read again).
+- **Missing review check:** for each JSON-LD keyword and `@context` feature, check whether the value it governs is text by what it means, and repeat each `meta` and JSON-LD link case with whitespace at the ends of the value.
+
+## 2026-12-15: scoped metadata gave the wrong erasure decision (R28 P1 #1 to #3)
+
+- **Cause:** JSON-LD term definitions dropped their scoped contexts. Unhashable `@container` entries could abort extraction. The parser skipped Microdata descriptions and read Twitter app IDs as prose.
+- **Fix:** apply property and type scopes with their respective `@propagate` defaults and apply type scopes in lexical order. Check container entries before comparing them. Read Schema.org `itemprop`, keep app names, and skip one-token app identifiers. Version 17 re-reads v16 HTML erasure text.
+- **Tests added:** `test_r29_metadata_erasure_follows_scoped_and_schema_properties` and `test_r29_v16_cache_is_reextracted_before_erasure` check preview, confirmation, disk and both exports. The cache test pairs a stale match with a stale miss.
+- **Missing review check:** exercise non-propagating scopes, aliased and multiple types, malformed containers and whitespace-delimited Microdata properties through the owner endpoints.
+
+## 2026-12-15: upload cleanup and metadata faults passed the permanent tests (R28 P2 #5)
+
+- **Tests strengthened:** Delete sweeps an abandoned full temporary while a second process holds an empty temporary before locking it. The live upload must keep its file and return HTTP 200. The R27 in-process test checks the temporary immediately after Delete. The R28 metadata test covers leading-only and trailing-only padding separately in both formats, plus an isolated Schema.org `fileFormat` value.
+- **Missing review check:** run each boundary mutation separately and require the failure at the owner-output assertion.
+
+## 2026-12-15 Scoped context arrays and type maps swapped erased originals (R29 P1 #1 and #2)
+
+- **Cause.** Array entries lost their `@propagate` override, and type-map keys took property scope.
+- **Fix.** Process context entries in order with their own propagation settings. Apply type-map scopes with explicit types in lexical order. Version 18 refreshes v17 erasure text on upgrade and restore.
+- **Tests.** The R30 cases check the named preview, exact document IDs, and original bytes on disk and in both exports after erasure.
+- **Missing review check.** Compare equivalent object and array contexts and equivalent explicit types and type maps, including nested values and restored backups.
+
+## 2026-12-15 JSON-LD expansion erased the wrong originals (R30 P1 #1 to #3)
+
+- **Cause.** Type-map scopes overrode entry contexts and explicit types. A scoped `@nest` alias lost its scope. An empty property-valued index created a caption with no item.
+- **Fix.** PyLD 3.3.0 expands bounded JSON-LD with local context replacements. Prose in malformed blocks remains searchable through a fallback. Erasure text version 19 refreshes v18 caches on upgrade and restore.
+- **Tests.** R31 compares four compact and expanded pairs and checks the preview filenames, removed IDs, and surviving bytes on disk and in both exports. It also checks offline context resolution, malformed blocks, expansion limits, and rejection of stale v18 approvals. The R30 type-map and scope-array expectations follow the expanded graphs.
+- **Missing review check.** Use independently expanded controls and replay saved approvals across cache versions. Include empty maps, nested scopes, and malformed input.
+
+## 2026-12-15 JSON-LD limits, aliases and syntax hid matches or erased the wrong file (R31 findings 1–5)
+
+- **Cause.** The value and depth limits handed raw fields to the text walker. The size limit and JSON syntax errors silently dropped the block. The offline Schema.org context had no keyword aliases, and the text walker skipped structured JSON literals.
+- **R32 change.** Raise structural bounds, remove the per-block character limit, repair common syntax errors before offline expansion, and read structured JSON literals. Version 20 refreshes the original-text cache from the preserved bytes. Preview names files with matching unreadable metadata separately. They require fresh approval to save the rule and stay available for manual review. Upload and restore reject those files under an active matching rule.
+- **Tests.** Metadata-only pairs cover upload, upgrade, backup restore and stale approval. Hard-limit cases check expansion is bypassed and compare filenames, document IDs and original bytes on disk and in both exports. The confirmation test measures the filename text inside the dialog at 320 and 1024 px.
+- **Missing review check.** Keep the HTML body neutral in metadata fixtures. Exercise equivalent JSON-LD just below and above each prior limit, pair a matching caption with a link containing the same term, and verify that unreadable text cannot authorize erasure. Mutate each path before signing off on netcup2.
+
+## 2026-12-15 Supported upgrade source contract and unknown remote JSON-LD contexts (Design Panel Decision)
+
+- **Supported upgrade source.** Supported upgrade and restore histories start from shipped `main` and its backups (plus landed Wave 0 once merged). Unreleased intermediate review-branch commits add no upgrade or downgrade lanes.
+- **Unknown remote JSON-LD contexts.** Non-Schema.org remote `@context`, `@import`, and scoped context URLs cannot be resolved offline without guessing publisher aliases. `_json_ld_offline_loader` now rejects unknown remote URLs cleanly with zero network access so they route to the owner-visible unreadable-metadata manual-review / HTTP 422 contract (`ERASURE_TEXT_VERSION = 21`). Bundled Schema.org contexts remain offline and automatic.
+- **Tests.** `test_r31_remote_contexts_keep_erasure_offline` checks bundled Schema.org erasure and independently verifies top-level, `@import`, and scoped unknown remote URLs across v20 upgrade and restore with zero socket calls, manual-review preview naming, byte preservation, and HTTP 422 rejection under an active matching rule.
 ## Wave 0 supported upgrade sources
 
 Wave 0 supports upgrades from shipped `main` and restores of its backups. Unreleased intermediate branch commits are outside this contract.

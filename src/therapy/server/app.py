@@ -4097,14 +4097,15 @@ def edit_node(node_id: int, body: GraphNodePatch) -> dict[str, object]:
 
 @app.post("/api/graph/nodes/{node_id}/confirm")
 def confirm_node(node_id: int) -> dict[str, object]:
-    """Explicitly validate a claim — the only path to `confirmed`."""
+    """Explicitly validate a proposed or revalidation-due node."""
     model = _model()
     node = model.get_node(node_id)
     if node is None:
         raise HTTPException(status_code=404, detail="Node not found")
-    if node["status"] != "proposed":
+    if node["status"] not in {"proposed", "needs_revalidation"}:
         raise HTTPException(
-            status_code=409, detail="Only proposed nodes can be confirmed"
+            status_code=409,
+            detail="Only proposed or revalidation-due nodes can be confirmed",
         )
     if not _insights().resolve_claim("node", node_id, "confirmed"):
         raise HTTPException(status_code=409, detail="Node state changed")
@@ -4149,14 +4150,15 @@ def edit_edge(edge_id: int, body: GraphEdgePatch) -> dict[str, object]:
 
 @app.post("/api/graph/edges/{edge_id}/confirm")
 def confirm_edge(edge_id: int) -> dict[str, object]:
-    """Explicitly validate one proposed edge."""
+    """Explicitly validate one proposed or revalidation-due edge."""
     model = _model()
     edge = model.get_edge(edge_id)
     if edge is None:
         raise HTTPException(status_code=404, detail="Edge not found")
-    if edge["status"] != "proposed":
+    if edge["status"] not in {"proposed", "needs_revalidation"}:
         raise HTTPException(
-            status_code=409, detail="Only proposed edges can be confirmed"
+            status_code=409,
+            detail="Only proposed or revalidation-due edges can be confirmed",
         )
     if not _insights().resolve_claim("edge", edge_id, "confirmed"):
         raise HTTPException(status_code=409, detail="Edge state changed")
@@ -4193,11 +4195,63 @@ def boundaries() -> dict[str, object]:
     return {"boundaries": _model().boundaries()}
 
 
+@app.post("/api/graph/boundaries/preview")
+def preview_boundary(body: BoundaryRequest) -> dict[str, object]:
+    """Dry-run preview of derived memories matching a privacy boundary."""
+    from therapy.knowledge.user_model import BoundaryEvaluationUnavailableError
+
+    try:
+        preview = _model().preview_boundary(body.kind, body.value)
+    except BoundaryEvaluationUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"preview": preview}
+
+
 @app.post("/api/graph/boundaries")
 def add_boundary(body: BoundaryRequest) -> dict[str, object]:
     """Add a `never_store` pattern or `never_initiate` topic."""
-    _model().add_boundary(body.kind, body.value)
-    return {"boundaries": _model().boundaries()}
+    from therapy.knowledge.user_model import (
+        BoundaryEvaluationUnavailableError,
+        BoundaryPreviewMismatch,
+    )
+
+    try:
+        counts, created, unverified = _model().add_boundary_with_status(
+            body.kind,
+            body.value,
+            expected_total=body.expected_total,
+            expected_research_documents=body.expected_research_documents,
+            expected_research_document_ids=body.expected_research_document_ids,
+            expected_unverified_research_documents=body.expected_unverified_research_documents,
+            expected_approval_token=body.expected_approval_token,
+            require_original_approval=True,
+        )
+    except BoundaryEvaluationUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except BoundaryPreviewMismatch as exc:
+        legacy_no_preview_client = (
+            body.expected_total is None
+            and body.expected_research_documents is None
+            and body.expected_research_document_ids is None
+            and body.expected_unverified_research_documents is None
+            and body.expected_approval_token is None
+        )
+        detail: str | dict[str, object] = (
+            "Refresh this page and review matching items before erasing."
+            if legacy_no_preview_client and not exc.preview["unverified_research_documents"]
+            else {"message": str(exc), "preview": exc.preview}
+        )
+        raise HTTPException(status_code=409, detail=detail) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {
+        "boundaries": _model().boundaries(),
+        "removed": counts,
+        "created": created,
+        "unverified_research_documents": unverified,
+    }
 
 
 @app.delete("/api/graph/boundaries")
@@ -4293,6 +4347,8 @@ async def research_ingest(
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except TombstoneKeyUnavailable:
+            raise
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         return {
@@ -4343,14 +4399,24 @@ def correct_research_block(
     document_id: int, anchor: str, body: ResearchBlockCorrection
 ) -> dict[str, object]:
     """Apply one owner OCR correction and rebuild the semantic index."""
+    from therapy.knowledge.research import StaleBlockConflictError
+
     with _audit("correct_research_block", "research"):
         try:
-            changed = _research().correct_block(document_id, anchor, body.text)
+            document = _research().correct_block(
+                document_id,
+                anchor,
+                body.text,
+                expected_text=body.expected_text,
+                expected_document_token=body.expected_document_token,
+            )
+        except StaleBlockConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        if not changed:
+        if not document:
             raise HTTPException(status_code=404, detail="Research block not found")
-        return {"document": _research().document(document_id)}
+        return {"document": document}
 
 
 @app.post("/api/research/{document_id}/reindex")
@@ -4363,10 +4429,23 @@ def reindex_research(document_id: int) -> dict[str, int]:
 
 
 @app.delete("/api/research/{document_id}")
-def delete_research(document_id: int) -> dict[str, int]:
+def delete_research(
+    document_id: int,
+    expected_document_token: Annotated[str | None, Query(max_length=128)] = None,
+) -> dict[str, int]:
     """Delete one source artifact, extraction, and semantic index."""
+    from therapy.knowledge.research import StaleBlockConflictError
+
     with _audit("delete_research", "research"):
-        if not _research().delete_document(document_id):
+        try:
+            deleted = _research().delete_document(
+                document_id,
+                expected_document_token=expected_document_token,
+                require_document_token=True,
+            )
+        except StaleBlockConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not deleted:
             raise HTTPException(status_code=404, detail="Research document not found")
         return {"deleted": document_id}
 

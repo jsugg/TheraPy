@@ -949,6 +949,24 @@ async def _health_monitor(
         record_metric("therapy_event_loop_tasks", len(_asyncio.all_tasks()))
         if tick == 1 or tick % storage_interval_ticks == 0:
             await run_in_thread(WorkloadClass.MAINTENANCE, inspect_product_storage)
+        checkpoint_tick = tick % max(1, int(600 / interval_s)) == 0
+        if checkpoint_tick:
+            # AC-1 P1-a: therapy-v2.db runs with `wal_autocheckpoint=0`, so
+            # checkpoint owner + member product stores independently of journal health.
+            try:
+                await run_in_thread(
+                    WorkloadClass.MAINTENANCE, _checkpoint_account_stores
+                )
+            except Exception as exc:
+                emit_event(
+                    "journal.product_checkpoint_failed",
+                    severity=logging.ERROR,
+                    component="journal",
+                    operation="maintenance",
+                    outcome="error",
+                    error_type=type(exc).__name__,
+                    rate_limited=True,
+                )
         if store is None:
             continue
         try:
@@ -1008,15 +1026,8 @@ async def _health_monitor(
         # periodic maintenance off the hot path: passive checkpoint
         # roughly every 10 minutes, retention + integrity check hourly.
         try:
-            if tick % max(1, int(600 / interval_s)) == 0:
+            if checkpoint_tick:
                 await run_in_thread(WorkloadClass.MAINTENANCE, store.checkpoint)
-                # AC-1 P1-a: therapy.db runs with `wal_autocheckpoint=0`, so this
-                # is the only thing that truncates its WAL; without it the file
-                # grows unbounded. Fresh connection, independent of any cached
-                # per-thread handle that may be mid-transaction.
-                from therapy.memory.store import MemoryStore
-
-                await run_in_thread(WorkloadClass.MAINTENANCE, MemoryStore().checkpoint)
                 record_metric(
                     "therapy_sqlite_checkpoint_last_success_unixtime",
                     time.time(),
@@ -1043,6 +1054,77 @@ async def _health_monitor(
                 severity=logging.ERROR,
                 component="journal",
                 operation="maintenance",
+                outcome="error",
+                error_type=type(exc).__name__,
+                rate_limited=True,
+            )
+
+
+async def _product_wal_maintenance(*, interval_s: float = 600.0) -> None:
+    """Checkpoint owner and member product WALs even when telemetry is disabled."""
+    import asyncio as _asyncio
+
+    from therapy.observability.model import WorkloadClass
+    from therapy.observability.telemetry import run_in_thread
+
+    while True:
+        try:
+            await _asyncio.sleep(interval_s)
+        except _asyncio.CancelledError:
+            return
+        try:
+            await run_in_thread(WorkloadClass.MAINTENANCE, _checkpoint_account_stores)
+        except Exception as exc:
+            emit_event(
+                "journal.product_checkpoint_failed",
+                severity=logging.ERROR,
+                component="journal",
+                operation="maintenance",
+                outcome="error",
+                error_type=type(exc).__name__,
+                rate_limited=True,
+            )
+
+
+def _checkpoint_account_stores() -> None:
+    """Checkpoint owner and every active member account's therapy-v2.db WAL."""
+    from therapy.accounts.catalog import member_accounts
+    from therapy.memory.store import MemoryStore
+
+    try:
+        MemoryStore().checkpoint()
+    except Exception as exc:
+        emit_event(
+            "journal.owner_checkpoint_failed",
+            severity=logging.WARNING,
+            component="journal",
+            operation="checkpoint",
+            outcome="error",
+            error_type=type(exc).__name__,
+            rate_limited=True,
+        )
+    try:
+        members = member_accounts()
+    except Exception as exc:
+        emit_event(
+            "journal.member_enumeration_failed",
+            severity=logging.WARNING,
+            component="journal",
+            operation="checkpoint",
+            outcome="error",
+            error_type=type(exc).__name__,
+            rate_limited=True,
+        )
+        return
+    for _account_id, root in members:
+        try:
+            MemoryStore(root).checkpoint()
+        except Exception as exc:
+            emit_event(
+                "journal.member_checkpoint_failed",
+                severity=logging.WARNING,
+                component="journal",
+                operation="checkpoint",
                 outcome="error",
                 error_type=type(exc).__name__,
                 rate_limited=True,
@@ -1239,14 +1321,19 @@ async def start_capture(
             ),
             name="observability-health",
         )
-    elif beacon is not None:
-        from therapy.observability.stalls import publish_loop_heartbeat
-
-        # The watch's own cadence, so a supervised server beats alike either way.
-        stall_watch = _asyncio.create_task(
-            publish_loop_heartbeat(beacon, poll_s / 2),
-            name="observability-loop-heartbeat",
+    else:
+        monitor = _asyncio.create_task(
+            _product_wal_maintenance(),
+            name="observability-product-wal",
         )
+        if beacon is not None:
+            from therapy.observability.stalls import publish_loop_heartbeat
+
+            # The watch's own cadence, so a supervised server beats alike either way.
+            stall_watch = _asyncio.create_task(
+                publish_loop_heartbeat(beacon, poll_s / 2),
+                name="observability-loop-heartbeat",
+            )
 
     return CaptureRuntime(
         store=store,

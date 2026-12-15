@@ -601,6 +601,7 @@ def test_graph_mutation_metrics_cover_success_rejection_and_cardinality(
                 "kind": "node",
                 "type": "strength",
                 "statement": "Keeps plans concise.",
+                "quotes": [{"text": "I keep my plans concise.", "language": "en"}],
             }
         ],
         inbox_ids=[],
@@ -852,6 +853,7 @@ def test_distillation_filters_private_candidates_and_replays_success(
                 "kind": "node",
                 "type": "thread",
                 "statement": "Plans the coming week.",
+                "quotes": [{"text": "I plan the coming week.", "language": "en"}],
                 "aliases": [
                     {"text": ""},
                     {"text": "restricted planning alias"},
@@ -862,16 +864,19 @@ def test_distillation_filters_private_candidates_and_replays_success(
                 "kind": "node",
                 "type": "strategy",
                 "statement": "Uses concise checklists.",
+                "quotes": [{"text": "I use concise checklists.", "language": "en"}],
             },
             {
                 "kind": "node",
                 "type": "thread",
                 "statement": "A restricted private topic.",
+                "quotes": [{"text": "This is a restricted private topic.", "language": "en"}],
             },
             {
                 "kind": "node",
                 "type": "strategy",
                 "statement": "Retire this draft.",
+                "quotes": [{"text": "Let us retire this draft.", "language": "en"}],
             },
             {
                 "kind": "edge",
@@ -879,6 +884,7 @@ def test_distillation_filters_private_candidates_and_replays_success(
                 "src": "Plans the coming week.",
                 "dst": "Uses concise checklists.",
                 "statement": "Weekly planning supports concise checklists.",
+                "quotes": [{"text": "Weekly planning supports concise checklists.", "language": "en"}],
             },
             {
                 "kind": "edge",
@@ -886,6 +892,7 @@ def test_distillation_filters_private_candidates_and_replays_success(
                 "src": "Plans the coming week.",
                 "dst": "Uses concise checklists.",
                 "statement": "A restricted relationship.",
+                "quotes": [{"text": "This is a restricted relationship.", "language": "en"}],
             },
         ],
         inbox_ids=[],
@@ -942,6 +949,7 @@ def test_distillation_rejects_invalid_scope_and_self_edges_atomically(
                     "kind": "node",
                     "type": "strength",
                     "statement": "This mutation must roll back.",
+                    "quotes": [{"text": "This mutation must roll back.", "language": "en"}],
                 }
             ],
             inbox_ids=[inbox_id],
@@ -1222,3 +1230,197 @@ def test_the_observation_replay_migration_tolerates_losing_its_own_race(
     assert repeated == columns, (
         f"the losing migration changed the table it was re-applying to: {repeated}"
     )
+
+
+def test_never_store_uses_whole_word_accent_folded_matching_purges_recap_and_previews(
+    tmp_path: Path,
+) -> None:
+    from therapy.knowledge.user_model import BoundaryPreviewMismatch
+    from therapy.memory import MemoryStore
+
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    keep_alex = model.add_user_statement("person", "Alex is a close colleague.")
+    keep_exercise = model.add_user_statement("strategy", "Daily exercise helps sleep.")
+    drop_ex = model.add_user_statement("person", "My ex called yesterday.")
+    drop_irmao = model.add_user_statement("person", "Conversei com meu irmão hoje.")
+    assert keep_alex is not None
+    assert keep_exercise is not None
+    assert drop_ex is not None
+    assert drop_irmao is not None
+
+    sid = store.create_session()
+    store.add_turn(sid, "user", "text", "en", "My ex called yesterday.")
+    store.ensure_recap(sid, "You reflected on a call from your ex.")
+    store.end_session(sid, "The user mentioned their ex calling.")
+
+    for too_short in ("a", "x", "!"):
+        with pytest.raises(ValueError, match="at least 2"):
+            model.add_boundary("never_store", too_short)
+
+    preview = model.preview_boundary("never_store", "ex")
+    assert preview["graph_claims"] == 1
+    assert preview["summaries"] == 1
+    assert preview["matching_sessions_kept"] == 1
+    assert preview["total"] >= 2
+    assert "My ex called yesterday." in preview["sample_statements"]
+    # Preview must be strictly read-only.
+    assert model.get_node(drop_ex) is not None
+
+    # Stale expected_total (smaller than live total) refuses purge without mutating.
+    with pytest.raises(BoundaryPreviewMismatch):
+        model.add_boundary("never_store", "ex", expected_total=0)
+    assert model.get_node(drop_ex) is not None
+
+    # Confirmed purge deletes only whole-word matches (keeps Alex and exercise) + clears recap!
+    model.add_boundary("never_store", "ex", expected_total=preview["total"])
+    assert model.get_node(drop_ex) is None
+    assert model.get_node(keep_alex) is not None
+    assert model.get_node(keep_exercise) is not None
+    saved_session = store.session(sid)
+    assert saved_session is not None
+    assert saved_session["summary"] is None
+    assert saved_session["recap"] is None
+
+    # Accent-folded matching: "irmao" purges "irmão".
+    model.add_boundary("never_store", "irmao")
+    assert model.get_node(drop_irmao) is None
+    assert model.is_never_store("Falei com meu irmão.") is True
+    assert model.is_never_store("Alex likes exercise.") is False
+
+
+def test_privacy_only_edit_preserves_observation_status_and_revalidation_can_be_reconfirmed(
+    tmp_path: Path,
+) -> None:
+    model = UserModel(tmp_path)
+    obs = model.upsert_node("pattern", "Skips lunch when busy.", session_id="s1")
+    assert obs is not None
+    assert model.edit_node(obs, never_initiate=True)
+    after_toggle = model.get_node(obs)
+    assert after_toggle is not None
+    assert after_toggle["never_initiate"] is True
+    assert after_toggle["status"] == "observation", (
+        "privacy-only toggle silently promoted unconfirmed observation to confirmed"
+    )
+    assert after_toggle["user_edited"] is False
+
+    confirmed_thread = model.add_user_statement("thread", "Job search in Porto.")
+    assert confirmed_thread is not None
+    # Expire the thread past its 14-day revalidation window.
+    future = datetime.now(UTC) + timedelta(days=30)
+    assert model.revalidate_stale(future) >= 1
+    expired = model.get_node(confirmed_thread)
+    assert expired is not None
+    assert expired["status"] == "needs_revalidation"
+
+    # Owner must be able to re-confirm an expired claim and refresh its due date.
+    assert model.confirm_node(confirmed_thread) is True
+    refreshed = model.get_node(confirmed_thread)
+    assert refreshed is not None
+    assert refreshed["status"] == "confirmed"
+    assert refreshed["revalidation_due_at"] is not None
+    assert refreshed["revalidation_due_at"] > str(expired["revalidation_due_at"])
+
+
+def test_periodic_maintenance_checkpoints_owner_and_member_account_wals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from therapy.accounts.catalog import catalog_for
+    from therapy.memory import MemoryStore
+    from therapy.observability import capture as capture_mod
+
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
+    owner_store = MemoryStore(tmp_path)
+    owner_sid = owner_store.create_session()
+    owner_store.add_turn(owner_sid, "user", "text", "en", "Owner turn")
+
+    catalog = catalog_for(tmp_path)
+    token, _ = catalog.create_invitation(ttl_seconds=3600)
+    member = catalog.sign_in_with_provider(
+        "https://issuer.test", "member", None, invitation=token
+    )
+    member_root = catalog.account_root(member)
+    assert member_root is not None
+    member_store = MemoryStore(member_root)
+    member_sid = member_store.create_session()
+    member_store.add_turn(member_sid, "user", "text", "en", "Member turn")
+
+    checkpointed: list[Path] = []
+    orig_checkpoint = MemoryStore.checkpoint
+
+    def spy_checkpoint(self: MemoryStore) -> object:
+        checkpointed.append(self.data_dir.resolve())
+        return orig_checkpoint(self)
+
+    monkeypatch.setattr(MemoryStore, "checkpoint", spy_checkpoint)
+    capture_mod._checkpoint_account_stores()  # pyright: ignore[reportPrivateUsage]
+    assert tmp_path.resolve() in checkpointed
+    assert member_root.resolve() in checkpointed
+
+    # Finding #19: an owner checkpoint failure must NOT starve member checkpoints.
+    checkpointed.clear()
+
+    def failing_owner_checkpoint(self: MemoryStore) -> object:
+        if self.data_dir.resolve() == tmp_path.resolve():
+            raise RuntimeError("owner sqlite locked")
+        checkpointed.append(self.data_dir.resolve())
+        return orig_checkpoint(self)
+
+    monkeypatch.setattr(MemoryStore, "checkpoint", failing_owner_checkpoint)
+    capture_mod._checkpoint_account_stores()  # pyright: ignore[reportPrivateUsage]
+    assert member_root.resolve() in checkpointed
+
+
+def test_boundary_purge_matches_session_fields_independently_and_unlinks_post_commit(
+    tmp_path: Path,
+) -> None:
+    """Finding #13: independent session field matching + rollback preserves research artifact files."""
+    from therapy.knowledge.research import ResearchKB
+    from therapy.memory import MemoryStore
+
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    s1 = store.create_session()
+    store.add_turn(s1, "user", "text", "en", "Chat about habits.")
+    store.set_auto_title(s1, "Media notes")
+    store.ensure_recap(s1, "Unrelated recap text.")
+    store.end_session(s1, "Focused on being social")
+
+    # Joining summary + title with '\n' used to falsely match "social media"!
+    preview = model.preview_boundary("never_store", "social media")
+    assert preview["summaries"] == 0
+    counts = model.add_boundary("never_store", "social media")
+    assert counts["summaries_removed"] == 0
+    saved = store.session(s1)
+    assert saved is not None
+    assert saved["summary"] == "Focused on being social"
+    assert saved["title"] == "Media notes"
+    assert saved["recap"] == "Unrelated recap text."
+
+    # Matching ONLY title clears ONLY title, leaving summary and recap intact!
+    model.add_boundary("never_store", "media")
+    saved_after = store.session(s1)
+    assert saved_after is not None
+    assert saved_after["title"] is None
+    assert saved_after["summary"] == "Focused on being social"
+    assert saved_after["recap"] == "Unrelated recap text."
+
+    # Rollback on privacy_purge_events insert failure must NOT unlink research artifact file.
+    kb = ResearchKB(tmp_path)
+    doc_id = kb.ingest("Salary handbook", "Ref 2026", "Salary benchmarking guide.")
+    doc = kb.document(doc_id)
+    assert doc is not None
+    artifact = tmp_path / str(doc["artifact_path"])
+    assert artifact.is_file()
+
+    with sqlite3.connect(tmp_path / "therapy-v2.db") as db:
+        db.execute(
+            """
+            CREATE TRIGGER fail_purge_event BEFORE INSERT ON privacy_purge_events
+            BEGIN SELECT RAISE(ABORT, 'injected purge event failure'); END
+            """
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="injected purge event failure"):
+        model.add_boundary("never_store", "salary")
+    assert artifact.is_file(), "rolled-back purge unlinked retained research file"
+    assert kb.document(doc_id) is not None

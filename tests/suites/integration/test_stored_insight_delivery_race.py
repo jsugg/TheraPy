@@ -17,7 +17,7 @@ from tests.utils.voice_pipeline_scenario import finalizing_runner
 from therapy.acceptance import AcceptanceEmbedding
 from therapy.dialogue.text_turn import TextTurnService
 from therapy.knowledge.context import ContextAssembler, TurnContext
-from therapy.knowledge.insight import DeliveredInsight, InsightRecord
+from therapy.knowledge.insight import DeliveredInsight
 
 
 class _RecallFinished(BaseException):
@@ -35,10 +35,9 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
     binding = threading.Event()
     deleted = threading.Event()
     target: list[str] = []
-    reflections: list[object] = []
+    reflections: list[DeliveredInsight | None] = []
     contracts: list[bool] = []
     original_connect = service._connect  # pyright: ignore[reportPrivateUsage]
-    original_queue = service._eligible_queue  # pyright: ignore[reportPrivateUsage]
     original_deliver = service.next_for_topic
     original_assemble = ContextAssembler.assemble
 
@@ -53,18 +52,11 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
             db.set_trace_callback(traced)
             yield db
 
-    def queue() -> list[InsightRecord]:
-        rows = original_queue()
-        if first_commit == "delete":
-            selected.set()
-            assert deleting.wait(3.0)
-        return rows
-
     def deliver(
         topic: str,
         session_id: str,
         *,
-        adjacent_claim_ids: set[int] | None = None,
+        adjacent_claim_ids: object = None,
         require_stored_session: bool = False,
     ) -> DeliveredInsight | None:
         target.append(session_id)
@@ -73,18 +65,44 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
             result = original_deliver(
                 topic,
                 session_id,
-                adjacent_claim_ids=adjacent_claim_ids,
+                adjacent_claim_ids=adjacent_claim_ids,  # type: ignore[arg-type]
                 require_stored_session=True,
             )
         else:
             result = original_deliver(
-                topic, session_id, adjacent_claim_ids=adjacent_claim_ids
+                topic, session_id, adjacent_claim_ids=adjacent_claim_ids  # type: ignore[arg-type]
             )
         reflections.append(result)
+        return result
+
+    original_commit_delivery = service.commit_delivery
+
+    def commit_deferred_delivery(
+        insight_id: str,
+        delivery_token: str,
+        session_id: str,
+        *,
+        require_stored_session: bool = False,
+        expected_generation: str | None = None,
+        delivery_turn_id: int | None = None,
+    ) -> bool:
+        if first_commit == "delete":
+            selected.set()
+            assert deleting.wait(3.0)
+        committed = original_commit_delivery(
+            insight_id,
+            delivery_token,
+            session_id,
+            require_stored_session=require_stored_session,
+            expected_generation=expected_generation,
+            delivery_turn_id=delivery_turn_id,
+        )
+        if not committed:
+            reflections[-1] = None
         if first_commit == "bind":
             selected.set()
             assert deleted.wait(3.0)
-        return result
+        return committed
 
     def assemble(
         self: ContextAssembler,
@@ -103,10 +121,10 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
         else:
             result = original_assemble(self, topic, session_id)
         assert result["insight"] == reflections[-1]
-        raise _RecallFinished()
+        return result
 
     monkeypatch.setattr(service, "_connect", connection)
-    monkeypatch.setattr(service, "_eligible_queue", queue)
+    monkeypatch.setattr(service, "commit_delivery", commit_deferred_delivery)
     monkeypatch.setattr(service, "next_for_topic", deliver)
     monkeypatch.setattr(ContextAssembler, "assemble", assemble)
 
@@ -127,26 +145,41 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
             assert store.delete_session(target[0])
         deleted.set()
 
-    with ThreadPoolExecutor(max_workers=1) as other:
-        erasing = other.submit(erase)
-        if caller == "http":
-            context = ContextAssembler(model, store, embedder=AcceptanceEmbedding())
-            text = TextTurnService(store=store, model=model, context=context)
-            with pytest.raises(_RecallFinished):
-                asyncio.run(text.turn("lunch", "en"))
-        else:
-            from tests.suites.integration.test_voice_turn_pipeline import (
-                _RecordingTransport,  # pyright: ignore[reportPrivateUsage]
-                _run_bot_with_delivery,  # pyright: ignore[reportPrivateUsage]
-            )
-            from therapy.integrations.pipecat import pipeline
+    if caller != "http":
+        from pipecat.frames.frames import (
+            Frame,
+            LLMContextFrame,
+            LLMFullResponseEndFrame,
+            LLMFullResponseStartFrame,
+            LLMTextFrame,
+        )
+        from pipecat.processors.frame_processor import FrameDirection
 
+        from tests.suites.integration.test_voice_turn_pipeline import (
+            _AppMessageHandler,  # pyright: ignore[reportPrivateUsage]
+            _RecordingTransport,  # pyright: ignore[reportPrivateUsage]
+            _run_bot_with_delivery,  # pyright: ignore[reportPrivateUsage]
+        )
+        from therapy.integrations.pipecat import pipeline
+
+        class _ReflectingTestLLM(pipeline.DeterministicTestLLM):
+            async def process_frame(
+                self, frame: Frame, direction: FrameDirection
+            ) -> None:
+                if isinstance(frame, LLMContextFrame):
+                    ins = reflections[-1] if reflections else None
+                    spoken = ins["reflection"] if ins is not None else "Acknowledged."
+                    await self.push_frame(LLMFullResponseStartFrame())
+                    await self.push_frame(LLMTextFrame(text=spoken))
+                    await self.push_frame(LLMFullResponseEndFrame())
+                    return
+                await super().process_frame(frame, direction)
+
+        with ThreadPoolExecutor(max_workers=1) as other:
+            erasing = other.submit(erase)
             monkeypatch.setenv("THERAPY_TEST_MODE", "1")
             monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
-
-            from tests.suites.integration.test_voice_turn_pipeline import (
-                _AppMessageHandler,  # pyright: ignore[reportPrivateUsage]
-            )
+            monkeypatch.setattr(pipeline, "make_llm_service", _ReflectingTestLLM)
 
             async def send(handler: _AppMessageHandler, transport: object) -> None:
                 await handler(
@@ -155,7 +188,25 @@ def test_stored_text_delivery_and_deletion_are_serialized_at_the_binding_write(
 
             with finalizing_runner(5.0) as runner, suppress(_RecallFinished):
                 _run_bot_with_delivery(monkeypatch, send, runner=runner)
-        erasing.result(timeout=4.0)
+            erasing.result(timeout=4.0)
+    else:
+        with ThreadPoolExecutor(max_workers=1) as other:
+            erasing = other.submit(erase)
+
+            class _StubResponder:
+                async def respond(
+                    self, text: str, context: TurnContext, **_kwargs: object
+                ) -> str:
+                    del text
+                    ins = context.get("insight")
+                    return ins["reflection"] if ins is not None else "Acknowledged."
+
+            context = ContextAssembler(model, store, embedder=AcceptanceEmbedding())
+            text = TextTurnService(
+                store=store, model=model, context=context, responder=_StubResponder()
+            )
+            asyncio.run(text.turn("lunch", "en"))
+            erasing.result(timeout=4.0)
 
     assert not store.has_session(target[0])
     [row] = service.list()

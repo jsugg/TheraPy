@@ -272,6 +272,13 @@ from therapy.knowledge.embeddings import (
     recall_deadline,
     recall_priority,
 )
+from therapy.knowledge.insight import (
+    DeliveredInsight,
+    InsightRecord,
+    deferred_insight_delivery,
+    expected_insight_generation,
+    reflection_surfaced_in_reply,
+)
 from therapy.knowledge.user_model import UserModel
 from therapy.lifecycle import user_turn_quality, wake_assistant_commit
 from therapy.memory import MemoryStore
@@ -1579,7 +1586,8 @@ def _opening_note_of(
     assemble: Callable[[str, str], TurnContext], topic: str, session_id: str
 ) -> str | None:
     """The opening recall's own thread entry, apart from a turn's refresh."""
-    return assemble(topic, session_id)["note"]
+    with deferred_insight_delivery():
+        return assemble(topic, session_id)["note"]
 
 
 class _OpeningMemoryNote:
@@ -8140,6 +8148,7 @@ class TurnRelay(FrameProcessor):
         clock: TurnClock | None = None,
         claim_is_current: Callable[[str, str], bool] | None = None,
         defer_voice_reply: bool = False,
+        memory_revision: Callable[[], Awaitable[object]] | None = None,
     ) -> None:
         _initialize_frame_processor(self)
         self._language: str | None = None
@@ -8151,6 +8160,7 @@ class TurnRelay(FrameProcessor):
         self._reply_language = reply_language
         self._defer_voice_reply = defer_voice_reply
         self._memory_refresher = memory_refresher
+        self._memory_revision = memory_revision
         self._turn_clock = clock or TurnClock()
         self._persona = persona
         self._turn_buffer = turn_buffer
@@ -8632,11 +8642,15 @@ class TurnRelay(FrameProcessor):
                                 turn_id=getattr(frame, "client_turn_id", None),
                             )
                             raise
+                    def _apply_voice_memory(
+                        messages: list[LLMContextMessage],
+                        note: str | None = memory_note,
+                    ) -> list[LLMContextMessage]:
+                        return _replace_pipecat_context(messages, note)
+
                     await self.push_frame(
                         LLMMessagesTransformFrame(
-                            transform=lambda messages: _replace_pipecat_context(
-                                messages, memory_note
-                            ),
+                            transform=_apply_voice_memory,
                             run_llm=False,
                         )
                     )
@@ -9677,6 +9691,12 @@ class _ForegroundReplyDeadline(FrameProcessor):
         barged_in: Callable[[Iterable[object]], tuple[_BargedInReply, ...]] = lambda _turns: (),
         prior_barged_in: Callable[[], tuple[_BargedInReply, ...]] = lambda: (),
         prepare_voice_reply: Callable[[_ReplyRequestFrame], tuple[Frame, ...]] | None = None,
+        validate_memory: Callable[[LLMContextFrame], Awaitable[None]] | None = None,
+        dispatch_with_memory_guard: Callable[
+            [LLMContextFrame, Callable[[], Coroutine[object, object, None]]],
+            Awaitable[None],
+        ]
+        | None = None,
         is_generation_open: Callable[[int], bool] = lambda _generation: False,
         has_pending_delivery: Callable[[], bool] = lambda: False,
         active_later_http_turns: Callable[[int], Awaitable[tuple[int, ...]]] | None = None,
@@ -9699,6 +9719,8 @@ class _ForegroundReplyDeadline(FrameProcessor):
         self._admit = admit
         self._prepare_shared = prepare_shared
         self._prepare_voice_reply = prepare_voice_reply
+        self._validate_memory = validate_memory
+        self._dispatch_with_memory_guard = dispatch_with_memory_guard
         self._dispatch_reconnect = dispatch_reconnect
         self._on_dropped = on_dropped
 
@@ -9967,6 +9989,8 @@ class _ForegroundReplyDeadline(FrameProcessor):
                 for settings in output:
                     await self.push_frame(settings, direction)
             frame = _provider_request(frame, prior_barged_in=self._prior_barged_in())
+            if self._validate_memory is not None:
+                await self._validate_memory(frame)
             if self._guarded_provider is not None:
                 guarded = await self._guarded_provider(frame)
                 if guarded is not None:
@@ -9974,9 +9998,18 @@ class _ForegroundReplyDeadline(FrameProcessor):
                         epoch, guarded.generate, fallback_reply=guarded.fallback_reply,
                     )
                     return
+                if self._validate_memory is not None:
+                    await self._validate_memory(frame)
             if not self._finalizer.dispatch_provider(epoch):
                 return
             frame.metadata[_PROVIDER_REQUEST_TOKEN] = token
+            if self._dispatch_with_memory_guard is not None:
+                guarded_frame = frame
+                await self._dispatch_with_memory_guard(
+                    guarded_frame,
+                    lambda: self.push_frame(guarded_frame, direction),
+                )
+                return
         await self.push_frame(frame, direction)
 
 
@@ -13901,6 +13934,12 @@ class PresenceRelay(FrameProcessor):
         #: background housekeeping keeps off the model while I wait. See
         #: `therapy.voice.floor`.
         self._floor: object | None = None
+        self._start_seen = False
+
+    @property
+    def started(self) -> bool:
+        """Whether a frame queued here now will be pushed rather than dropped."""
+        return self._start_seen
 
     @property
     def bot_speaking(self) -> bool:
@@ -14043,6 +14082,8 @@ class PresenceRelay(FrameProcessor):
                 # A typed turn has no VAD frames; its echoed transcript marks thinking.
                 await self._emit("thinking")
         await self.push_frame(frame, direction)
+        if isinstance(frame, StartFrame):
+            self._start_seen = True
 
 
 class TurnStateRelay(FrameProcessor):
@@ -15298,30 +15339,123 @@ async def run_bot(
     assembler_ref = ref(context_assembler)
 
     latest_memory_note: str | None = None
+    latest_memory_revision: tuple[object, ...] | None = None
+    latest_memory_has_private = False
+    opening_memory_revision: tuple[object, ...] | None = None
+    opening_memory_has_private = False
     memory_refreshed = False
+    pending_turn_insights: dict[
+        int, tuple[str, DeliveredInsight | None, InsightRecord | None]
+    ] = {}
+    pending_voice_insight: list[
+        tuple[str, DeliveredInsight | None, InsightRecord | None]
+    ] = []
+    pending_opening_insight: list[
+        tuple[str, DeliveredInsight | None, InsightRecord | None]
+    ] = []
+
+    def _memory_privacy_revision() -> tuple[object, ...]:
+        from therapy.knowledge.user_model import owner_memory_revision
+
+        with user_model._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+            return owner_memory_revision(conn)
+
+    async def _read_memory_privacy_revision() -> tuple[object, ...]:
+        return await run_in_thread(WorkloadClass.REALTIME, _memory_privacy_revision)
+
+    def _turn_context_has_private(turn_context: TurnContext) -> bool:
+        from therapy.knowledge.user_model import boundary_matches
+
+        raw_graph = cast(Mapping[str, object] | None, turn_context.get("graph"))
+        if raw_graph is not None:
+            for key in ("identity", "preferences", "goals", "threads", "walk_nodes"):
+                nodes = raw_graph.get(key)
+                if isinstance(nodes, Sequence) and not isinstance(nodes, (str, bytes)):
+                    for node in cast(Sequence[object], nodes):
+                        if isinstance(node, Mapping) and cast(Mapping[str, object], node).get("never_initiate"):
+                            return True
+        ins = turn_context.get("insight")
+        if ins is not None:
+            if ins["claim_kind"] == "node":
+                node = user_model.get_node(ins["claim_id"])
+                if node is not None and node.get("never_initiate"):
+                    return True
+            else:
+                edge = user_model.get_edge(ins["claim_id"])
+                if edge is not None:
+                    src = user_model.get_node(edge["src"])
+                    dst = user_model.get_node(edge["dst"])
+                    if (src is not None and src.get("never_initiate")) or (
+                        dst is not None and dst.get("never_initiate")
+                    ):
+                        return True
+        private_topics = user_model.never_initiate_topics()
+        note_text = turn_context.get("note") or ""
+        if private_topics and note_text:
+            return any(boundary_matches(p, note_text) for p in private_topics)
+        return False
+
+    def _assemble_opening_memory(topic: str, sid: str) -> TurnContext:
+        nonlocal opening_memory_revision, opening_memory_has_private
+        rev_before = _memory_privacy_revision()
+        recall_generation = str(rev_before[0])
+        with deferred_insight_delivery(expected_generation=recall_generation):
+            turn_context = context_assembler.assemble(topic, sid)
+        rev_after = _memory_privacy_revision()
+        opening_memory_revision = rev_after if rev_after == rev_before else None
+        opening_memory_has_private = _turn_context_has_private(turn_context)
+        pending_opening_insight[:] = [
+            (
+                recall_generation,
+                turn_context.get("insight"),
+                turn_context.get("resolution"),
+            )
+        ]
+        return turn_context
 
     async def refresh_memory(
-        text: str, *, require_stored_session: bool = False
+        text: str,
+        *,
+        require_stored_session: bool = False,
+        answered_turn_id: int | None = None,
     ) -> str | None:
-        nonlocal latest_memory_note, memory_refreshed
+        nonlocal latest_memory_note, latest_memory_revision, latest_memory_has_private, memory_refreshed
         assembler = assembler_ref()
         if assembler is None:
-            return latest_memory_note
+            return None
         opening_memory.supersede()
+        pending_opening_insight.clear()
+        rev_before = await _read_memory_privacy_revision()
+        recall_generation = str(rev_before[0])
+        recalled_has_private = False
 
         async def recall() -> str | None:
-            if require_stored_session:
-                turn_context = await run_in_thread(
-                    WorkloadClass.REALTIME,
-                    assembler.assemble,
-                    text,
-                    session_id,
-                    require_stored_session=True,
-                )
+            nonlocal recalled_has_private
+            with deferred_insight_delivery(expected_generation=recall_generation):
+                if require_stored_session:
+                    turn_context = await run_in_thread(
+                        WorkloadClass.REALTIME,
+                        assembler.assemble,
+                        text,
+                        session_id,
+                        require_stored_session=True,
+                    )
+                else:
+                    turn_context = await run_in_thread(
+                        WorkloadClass.REALTIME, assembler.assemble, text, session_id
+                    )
+            recalled_has_private = await run_in_thread(
+                WorkloadClass.REALTIME, _turn_context_has_private, turn_context
+            )
+            entry = (
+                recall_generation,
+                turn_context.get("insight"),
+                turn_context.get("resolution"),
+            )
+            if answered_turn_id is not None:
+                pending_turn_insights[answered_turn_id] = entry
             else:
-                turn_context = await run_in_thread(
-                    WorkloadClass.REALTIME, assembler.assemble, text, session_id
-                )
+                pending_voice_insight[:] = [entry]
             return turn_context["note"]
 
         answered, note = await _recall_note_within(
@@ -15332,11 +15466,28 @@ async def run_bot(
             priority="live_recall" if session_is_live() else "departing",
             session_id=session_id,
         )
+        current_rev = await _read_memory_privacy_revision()
         if answered:
-            latest_memory_note, memory_refreshed = note, True
-            return note
-        # Late or unavailable: the reply goes ahead with the note it already had.
-        return latest_memory_note if memory_refreshed else opening_memory.recalled()
+            if current_rev == rev_before:
+                latest_memory_note = note
+                latest_memory_revision = current_rev
+                latest_memory_has_private = recalled_has_private
+                memory_refreshed = True
+                return note
+            latest_memory_note = None
+            latest_memory_revision = None
+            latest_memory_has_private = False
+            memory_refreshed = True
+            return None
+        # Late or unavailable: reuse cached note ONLY if neither restore nor purge
+        # occurred AND the cached note did not contain a private never_initiate topic.
+        if memory_refreshed:
+            if latest_memory_has_private or latest_memory_revision != current_rev:
+                return None
+            return latest_memory_note
+        if opening_memory_has_private or opening_memory_revision != current_rev:
+            return None
+        return opening_memory.recalled()
 
     def _persisted(artifact: str, outcome: str, size: int | None = None) -> None:
         """Bounded persistence-boundary evidence: artifact class,
@@ -16720,6 +16871,8 @@ async def run_bot(
                     text=failure_text, language=language, retry_user_turn_id=failed_user,
                 )
             if write is not None and write.verdict == "lost":
+                if explicit is not None:
+                    pending_turn_insights.pop(explicit, None)
                 # Another answer to the turn is the stored one: the store bound what
                 # this reply held to it, so it is let go of here, its words unsaid.
                 if generation is not None:
@@ -16755,6 +16908,48 @@ async def run_bot(
                 canonical_text = write.text
                 canonical_language = write.language
                 resolved_modality = write.modality
+            if write is None or (write.inserted and write.verdict == "won"):
+                pending_insight_entry = (
+                    pending_turn_insights.pop(explicit, None)
+                    if explicit is not None
+                    else None
+                )
+                if pending_insight_entry is None and boundary_ids and pending_voice_insight:
+                    pending_insight_entry = pending_voice_insight.pop()
+                if pending_insight_entry is None and pending_opening_insight:
+                    pending_insight_entry = pending_opening_insight.pop()
+                active_assembler = assembler_ref()
+                if pending_insight_entry is not None and active_assembler is not None:
+                    recall_gen, pending_insight, pending_resolution = (
+                        pending_insight_entry
+                    )
+                    if pending_resolution is not None:
+                        res_state = pending_resolution["state"]
+                        if res_state in ("confirmed", "rejected", "snoozed"):
+                            active_assembler.insights.commit_resolution(
+                                pending_resolution["id"],
+                                res_state,
+                                session_id,
+                                expected_generation=recall_gen,
+                                reply_turn_id=turn_id,
+                            )
+                    if pending_insight is not None:
+                        if reflection_surfaced_in_reply(
+                            canonical_text,
+                            pending_insight,
+                            embedder=active_assembler.embedder,
+                        ):
+                            active_assembler.insights.commit_delivery(
+                                pending_insight["insight_id"],
+                                pending_insight["delivery_token"],
+                                session_id,
+                                require_stored_session=True,
+                                expected_generation=recall_gen,
+                                delivery_turn_id=turn_id,
+                            )
+                        elif pending_insight["insight_id"].startswith("__unsynced__:"):
+                            with expected_insight_generation(recall_gen):
+                                active_assembler.insights.sync_proposals()
             if revoicing and replies_in_context.holds(turn_id):
                 # Its words are already in the context: voiced again, they add none.
                 canonical_replies_in_context.add(turn_id)
@@ -17503,6 +17698,7 @@ async def run_bot(
         clock=turn_clock,
         claim_is_current=_claim_is_current,
         defer_voice_reply=True,
+        memory_revision=_read_memory_privacy_revision,
     )
     if test_mode:
         tts: FrameProcessor = _DeterministicTestTTS()
@@ -17655,7 +17851,7 @@ async def run_bot(
     # Recalled in the background: the connect path never waits on memory, and
     # the reply that needs this note waits for it at most its deadline.
     opening_memory = _OpeningMemoryNote(
-        context_assembler.assemble, opening_topic, session_id
+        _assemble_opening_memory, opening_topic, session_id
     )
     start.resources.push_async_callback(opening_memory.close)
     if resumed_turns:
@@ -18920,6 +19116,15 @@ async def run_bot(
             ]
             return [{"role": "system", "content": prompt}, *history[1:]] if prompt is not None else history
 
+        async def complete_guarded(
+            effective: ReplyDispatch | None, deadline: float,
+        ) -> str:
+            route = await resolve_chat_route(policy_account_id)
+            with llm_request_scope(policy_account_id, "chat", deadline):
+                return await _dispatch_with_voice_memory_guard(
+                    frame, lambda: complete_policy_reply(lambda: messages(effective), route)
+                )
+
         if dispatch is None:
             try:
                 resolved = await resolve_chat_route(policy_account_id)
@@ -18943,9 +19148,7 @@ async def run_bot(
 
             async def request(deadline: float) -> tuple[QualifiedReply, None]:
                 try:
-                    route = await resolve_chat_route(policy_account_id)
-                    with llm_request_scope(policy_account_id, "chat", deadline):
-                        reply = await complete_policy_reply(lambda: messages(None), route)
+                    reply = await complete_guarded(None, deadline)
                     return QualifiedReply(reply), None
                 except (InferenceRouteUnavailable, ProviderQuotaOrAuthError):
                     return unavailable()
@@ -18967,14 +19170,47 @@ async def run_bot(
             async def generate(effective: ReplyDispatch) -> str:
                 nonlocal current
                 current = effective
-                route = await resolve_chat_route(policy_account_id)
-                with llm_request_scope(policy_account_id, "chat", deadline):
-                    return await complete_policy_reply(lambda: messages(effective), route)
+                return await complete_guarded(effective, deadline)
 
             reply = await qualified_reply_outcome(dispatch, generate, refresh, deadline=deadline)
             return reply, _voice_dispatch_key(current)
 
         return _GuardedVoiceReply(guarded, policy_fallback)
+
+    def _strip_stale_frame_memory(frame: LLMContextFrame) -> None:
+        frame.context.set_messages(
+            _replace_pipecat_context(frame.context.get_messages(), None)
+        )
+        pending_opening_insight.clear()
+        pending_voice_insight.clear()
+        pending_turn_insights.clear()
+
+    async def _validate_request_memory(frame: LLMContextFrame) -> None:
+        expected_rev = (
+            latest_memory_revision if memory_refreshed else opening_memory_revision
+        )
+        if expected_rev is not None and await _read_memory_privacy_revision() != expected_rev:
+            _strip_stale_frame_memory(frame)
+
+    async def _dispatch_with_voice_memory_guard[R](
+        frame: LLMContextFrame,
+        invoke: Callable[[], Coroutine[object, object, R]],
+    ) -> R:
+        from therapy.dialogue.handoff import run_with_handoff_guard
+
+        if not any(_is_memory_note(message) for message in frame.context.get_messages()):
+            return await invoke()
+
+        expected_rev = latest_memory_revision if memory_refreshed else opening_memory_revision
+
+        def _invoke(live_rev: tuple[str, int, int] | None) -> Coroutine[object, object, R]:
+            if live_rev is None or live_rev != expected_rev:
+                _strip_stale_frame_memory(frame)
+            return invoke()
+
+        return await run_with_handoff_guard(
+            store.hold_memory_revision_guard, _invoke, run_worker=run_in_thread,
+        )
 
     pipeline = Pipeline(
         stages
@@ -18999,6 +19235,8 @@ async def run_bot(
                 admit=_admit_reply_off_loop,
                 prepare_shared=_prepare_shared_reply,
                 prepare_voice_reply=turn_relay.prepare_voice_reply,
+                validate_memory=_validate_request_memory,
+                dispatch_with_memory_guard=_dispatch_with_voice_memory_guard,
                 dispatch_reconnect=reply_ledger.dispatch_reconnect,
                 on_dropped=_let_go_of_a_dropped_request,
                 floor=floor_hold,
@@ -19237,6 +19475,11 @@ async def run_bot(
         """Before a reply no turn refreshed memory for: the opening note, if any."""
         note = await opening_memory.settle()
         if note:
+            current_rev = await _read_memory_privacy_revision()
+            if opening_memory_revision != current_rev:
+                pending_opening_insight.clear()
+                context.set_messages(_replace_pipecat_context(context.get_messages(), None))
+                return
             context.set_messages(_with_opening_note(context.get_messages(), note))
 
     async def _recognized_recovery_request(intake: VoiceIntakeRecord) -> _ReplyRequestFrame | None:
@@ -19292,6 +19535,10 @@ async def run_bot(
                 break
 
         await _settle_opening_memory()
+        expected_rev = latest_memory_revision if memory_refreshed else opening_memory_revision
+        if expected_rev is not None and expected_rev != await _read_memory_privacy_revision():
+            context.set_messages(_replace_pipecat_context(context.get_messages(), None))
+            pending_opening_insight.clear()
         messages = context.get_messages()
         first_dialogue = next(
             (index for index, message in enumerate(messages)
@@ -19373,6 +19620,10 @@ async def run_bot(
     async def _queue_reconnect_courtesy(
         turn_id: int, words: object, *, continuation: bool = False,
     ) -> None:
+        expected_rev = latest_memory_revision if memory_refreshed else opening_memory_revision
+        if expected_rev is not None and expected_rev != await _read_memory_privacy_revision():
+            context.set_messages(_replace_pipecat_context(context.get_messages(), None))
+            pending_opening_insight.clear()
         projected = DialogueContext(context)
         projected.restrict(turn_id)
         if isinstance(words, str):
@@ -21626,6 +21877,7 @@ async def run_bot(
         typed_dispatch_done = threading.Event()
         typed_row_stored = threading.Event()
         typed_request_queued = False
+        typed_turn_id: int | None = None
         typed_hold_owned = False
         typed_turns_coming.append(time.monotonic() + _RECOGNITION_HOLD_S)
 
@@ -21635,8 +21887,10 @@ async def run_bot(
             *,
             voice_still_transcribing: bool,
         ) -> None:
-            primary = batch[-1]
-            turn_memory = await refresh_memory(primary.text, require_stored_session=True)
+            recall_turn = batch[-1]
+            turn_memory = await refresh_memory(
+                recall_turn.text, require_stored_session=True, answered_turn_id=recall_turn.turn_id,
+            )
             # Re-verify after slow recall that a completing voice boundary did not
             # already absorb and answer/own these turns.
             async with user_turn_assembler._boundaries:  # pyright: ignore[reportPrivateUsage]
@@ -21702,6 +21956,9 @@ async def run_bot(
                                 )
                     if not owed_ok or owed is not None:
                         remaining_batch.append(item)
+                if not remaining_batch or remaining_batch[-1].turn_id != recall_turn.turn_id:
+                    pending_turn_insights.pop(recall_turn.turn_id, None)
+                    turn_memory = None
                 if not remaining_batch:
                     return
                 primary = remaining_batch[-1]
@@ -21938,7 +22195,12 @@ async def run_bot(
                     "text": text,
                 }
             )
-            await presence_relay.queue_frame(echo_frame)
+            if not presence_relay.started:
+                # Nothing is decoding before StartFrame reaches presence_relay, and
+                # the source orders this behind StartFrame so it is never dropped.
+                await worker.queue_frames([echo_frame])
+            else:
+                await presence_relay.queue_frame(echo_frame)
             hold_deadline = accepted_at + _TYPED_VOICE_HOLD_DEADLINE_S
             initial_read_deadline = min(
                 hold_deadline,
@@ -22043,6 +22305,8 @@ async def run_bot(
                 typed_request_queued = True
         finally:
             if not typed_hold_owned:
+                if not typed_request_queued and typed_turn_id is not None:
+                    pending_turn_insights.pop(typed_turn_id, None)
                 if not typed_request_queued and typed_turns_coming:
                     typed_turns_coming.pop()
                     _watch_the_floor()

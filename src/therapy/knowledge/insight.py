@@ -10,21 +10,33 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import unicodedata
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, TypedDict, cast
 from uuid import uuid4
 
-from therapy.database import open_database_path
+import regex
+
+from therapy.database import open_database_path, owner_generation
 from therapy.knowledge.user_model import (
     GRADUATION_MIN_SESSIONS,
     ClaimKind,
     UserModel,
+    boundary_matches,
+    fold_boundary_text,
+    meaningful_tokens,
+    meaningful_topic_overlap,
     tokens,
 )
-from therapy.memory.summarizer import complete, render_transcript
+from therapy.memory.summarizer import (
+    complete,
+    dominant_turn_language,
+    render_transcript,
+)
 from therapy.observability.model import InteractionOperation
 from therapy.server.data_marker import confined_sqlite_path
 from therapy.write_fence import FencedConnection
@@ -36,6 +48,1519 @@ type InsightState = Literal[
 type InsightMetricState = Literal[
     "proposed", "delivered", "snoozed", "dismissed", "confirmed", "rejected"
 ]
+
+_DISCLAIMER_CUES: tuple[str, ...] = (
+    "never say",
+    "wouldnt say",
+    "would not say",
+    "not saying",
+    "didnt say",
+    "did not say",
+    "never meant to say",
+    "nunca diria",
+    "no diria",
+    "no digo que",
+    "nao diria",
+    "nao estou dizendo",
+    "nunca disse",
+)
+
+_CONFIRMATION_CUES: tuple[str, ...] = (
+    # English
+    "does that feel accurate",
+    "does that sound accurate",
+    "does that fit",
+    "does that sound right",
+    "does that feel right",
+    "does that ring true",
+    "does that resonate",
+    "does that match",
+    "does that seem right",
+    "does that seem accurate",
+    "is that right",
+    "is that accurate",
+    "is that true",
+    "is that fair",
+    "is that how it",
+    "is that what happens",
+    "am i getting that right",
+    "did i get that right",
+    "did i understand",
+    "am i understanding",
+    "do i have that right",
+    "have i got that right",
+    "would you say that",
+    "does that happen",
+    "is that familiar",
+    # Spanish
+    "es correcto",
+    "es asi",
+    "es cierto",
+    "te pasa eso",
+    "te suena",
+    "encaja",
+    "te parece preciso",
+    "te parece correcto",
+    "dirias que",
+    "te sientes identificado",
+    "te resuena",
+    "tiene sentido",
+    "estoy en lo cierto",
+    "lo entendi bien",
+    "entendi bien",
+    "te entendi bien",
+    "lo comprendi bien",
+    "te ocurre eso",
+    "te sucede eso",
+    # Portuguese
+    "e isso mesmo",
+    "isso esta certo",
+    "esta certo",
+    "isso faz sentido",
+    "faz sentido",
+    "isso soa",
+    "isso encaixa",
+    "e verdade",
+    "e assim mesmo",
+    "acontece isso",
+    "voce diria",
+    "isso bate",
+    "estou certo",
+    "entendi direito",
+    "entendi bem",
+    "entendi certo",
+    "eu entendi",
+    "compreendi bem",
+    "acontece com voce",
+)
+
+_REFLECTIVE_FRAMING_CUES: tuple[str, ...] = (
+    # English
+    "it sounds like you",
+    "sounds like you",
+    "seems like you",
+    "feels like you",
+    "i notice",
+    "i have noticed",
+    "ive noticed",
+    "you often",
+    "you tend to",
+    "you usually",
+    "you sometimes",
+    "you frequently",
+    "you always",
+    "you rarely",
+    "you keep",
+    # Spanish
+    "parece que",
+    "he notado",
+    "noto que",
+    "a menudo te",
+    "sueles",
+    "frecuentemente",
+    "siempre te",
+    "tiendes a",
+    "te pasa que",
+    "has mencionado",
+    # Portuguese
+    "parece que voce",
+    "tenho notado",
+    "notei que",
+    "voce costuma",
+    "voce frequentemente",
+    "voce sempre",
+    "voce tende",
+    "muitas vezes voce",
+    "voce mencionou",
+)
+
+_AVOIDANCE_STANCE_WORDS: frozenset[str] = frozenset(
+    {
+        "avoid", "avoids", "avoiding", "avoided",
+        "evita", "evitar", "evito", "evitas", "evitando",
+        "skip", "skips", "skipping", "skipped",
+        "saltas", "salta", "saltar", "saltarte", "salto", "omite", "omites", "omitir",
+        "pular", "pula", "pulas", "pulo",
+        "hate", "hates", "odia", "odeia",
+        "dislike", "dislikes", "fear", "fears", "teme", "dread", "dreads",
+        "miss", "misses", "missing", "missed",
+        "cancel", "cancels", "cancelled", "canceled", "cancelling",
+        "stop", "stops", "stopped", "quit", "quits", "ended", "dropped",
+        "cancela", "cancelas", "cancelo", "cancelou", "cancelaste",
+        "dejaste", "deixou", "parou",
+    }
+)
+
+_POSITIVE_PREFERENCE_WORDS: frozenset[str] = frozenset(
+    {
+        "enjoy", "enjoys", "enjoying", "like", "likes", "love", "loves",
+        "gusta", "gustan", "encanta", "gosta", "gostam", "ama", "adora",
+        "eat", "eats", "eating", "come", "comes", "comer",
+    }
+)
+
+_NEGATION_WORDS: frozenset[str] = frozenset(
+    {
+        "never", "not", "dont", "doesnt", "didnt", "wont", "cannot", "cant",
+        "arent", "isnt", "wasnt", "werent", "havent", "hasnt", "hadnt",
+        "wouldnt", "couldnt", "shouldnt", "mustnt", "neednt", "aint",
+        "without", "sin", "sem",
+        "no", "nunca", "nao", "nem", "jamais", "jamas",
+    }
+)
+
+_THIRD_PERSON_SUBJECTS: tuple[tuple[str, str], ...] = (
+    ("your brother", "brother"),
+    ("your sister", "sister"),
+    ("your mother", "mother"),
+    ("your father", "father"),
+    ("your mom", "mom"),
+    ("your dad", "dad"),
+    ("your friend", "friend"),
+    ("your partner", "partner"),
+    ("your boss", "boss"),
+    ("your coworker", "coworker"),
+    ("your wife", "wife"),
+    ("your husband", "husband"),
+    ("your son", "son"),
+    ("your daughter", "daughter"),
+    ("tu hermano", "hermano"),
+    ("tu hermana", "hermana"),
+    ("tu madre", "madre"),
+    ("tu padre", "padre"),
+    ("tu amigo", "amigo"),
+    ("tu pareja", "pareja"),
+    ("seu irmao", "irmao"),
+    ("sua irma", "irma"),
+    ("sua mae", "mae"),
+    ("seu pai", "pai"),
+    ("seu amigo", "amigo"),
+    ("sua amiga", "amiga"),
+)
+
+_THIRD_PERSON_SUBJECT_PRONOUNS: frozenset[str] = frozenset(
+    {
+        "she", "they", "someone", "everyone", "anyone", "nobody",
+        "ella", "ellos", "ellas", "ele", "ela", "eles", "elas",
+    }
+)
+_ES_IRREGULAR_PARTICIPLES: frozenset[str] = frozenset(
+    {
+        "visto", "hecho", "dicho", "puesto", "escrito", "abierto", "roto",
+        "vuelto", "cubierto", "muerto", "resuelto", "descubierto",
+    }
+)
+_ACCENTED_ES_HE_RE = re.compile(r"\bél\b", re.IGNORECASE)
+_PUNCT_CLAUSE_SPLIT_RE = re.compile(r"[.!?;,]+")
+_CONTRAST_CONJ_RE = re.compile(
+    r"\b(?:but|while|whereas|pero|mientras|mas|enquanto)\b",
+    re.IGNORECASE,
+)
+_COORD_CONJ_RE = re.compile(r"\b(?:and|y|e)\b", re.IGNORECASE)
+_COORD_ITEM_SPLIT_RE = re.compile(r"\s*(?:,|\b(?:and|y|e)\b)\s*", re.IGNORECASE)
+_CLAUSE_SUBJECT_OPENERS: frozenset[str] = frozenset(
+    {
+        "you", "your", "i", "my", "we", "our", "he", "she", "they", "it",
+        "there", "that", "this", "tu", "tus", "mi", "mis", "su", "sus",
+        "usted", "voce", "seu", "sua", "meu", "minha", "ele", "ela",
+        "ella", "ellos", "ellas", "eles",
+    }
+)
+_CLAUSE_FINITE_VERBS: frozenset[str] = frozenset(
+    {
+        "is", "are", "was", "were", "am", "will", "would", "can", "could",
+        "should", "have", "has", "had", "do", "does", "did",
+        "es", "son", "esta", "estan", "fue", "era", "va", "vas", "vamos",
+        "tiene", "tienes", "hay", "sera",
+        "sao", "estao", "foi", "vai", "tem",
+    }
+)
+_CONFIRMATION_TAG_GLUE: frozenset[str] = frozenset(
+    {
+        "to", "for", "you", "me", "it", "that", "this", "right", "true",
+        "accurate", "accurately", "correctly", "fair", "fit", "sound", "feel",
+        "seem", "match", "sense", "is", "are", "was", "am", "do", "does",
+        "did", "would", "a", "an", "the", "or", "not", "so", "well",
+        "bien", "es", "asi", "eso", "cierto", "correcto", "preciso", "verdad",
+        "te", "lo", "tu", "usted", "parece", "sentido", "o", "no",
+        "direito", "certo", "correto", "mesmo", "isso", "verdade", "voce",
+        "acha", "ne", "nao", "sim", "e", "esta",
+    }
+)
+_PT_ARTICLE_PRECEDERS: frozenset[str] = frozenset(
+    {
+        "pular", "pula", "pulas", "pulo", "come", "comes", "comer", "evita",
+        "evitas", "evitar", "deixa", "deixar", "de", "para", "com", "sobre",
+        "sem", "em", "que", "todo", "todos", "mais", "menos",
+    }
+)
+
+
+def _has_disjunctive_alternative(
+    statement: str, clause_words: list[str], clause_set: set[str]
+) -> bool:
+    stmt_words = set(_normalize_reply(statement).split())
+    if ("or" in clause_set or "ou" in clause_set) and not ({"or", "ou"} & stmt_words):
+        return True
+    if "o" in clause_set and "o" not in stmt_words:
+        # Ignore Portuguese masculine article "o" (e.g. "pular o almoco").
+        pt_markers = {"voce", "almoco", "nao", "entendi", "costuma", "pular", "pula"}
+        if not (clause_set & pt_markers):
+            for idx, word in enumerate(clause_words):
+                if (
+                    word == "o"
+                    and 0 < idx < len(clause_words) - 1
+                    and clause_words[idx - 1] not in _PT_ARTICLE_PRECEDERS
+                ):
+                    return True
+    return False
+
+_SENTENCE_SPLIT_RE = re.compile(r"[.!?;]+")
+_NAME_TITLE_PERIOD_RE = re.compile(r"\b(dr|mr|mrs|ms|prof|sr|sra|dra)\.(?=\s+[^.!?;])", re.IGNORECASE)
+_INITIAL_PERIOD_RE: regex.Pattern[str] = regex.compile(r"(?<![\p{L}\p{M}\p{N}])(\p{Script=Latin}\p{M}*)\.(?=\s+\S)")
+
+
+def _split_sentences(text: str) -> list[str]:
+    """Split at sentence punctuation, keeping titles and initials such as `Dr. Peña` or `J. P. Peña` whole."""
+    return _SENTENCE_SPLIT_RE.split(_INITIAL_PERIOD_RE.sub(r"\1", _NAME_TITLE_PERIOD_RE.sub(r"\1", text)))
+
+
+# Canonical multilingual concept families (EN / ES / PT) for paraphrase & cross-lingual grounding.
+_CONCEPT_FAMILIES: tuple[tuple[str, frozenset[str]], ...] = (
+    ("skip_miss", frozenset({
+        "skip", "skips", "skipping", "skipped", "miss", "misses", "missing", "missed",
+        "salta", "saltas", "saltar", "saltarte", "salto", "omite", "omites", "omitir",
+        "pula", "pulas", "pular", "pulo", "deixa", "deixar",
+    })),
+    ("avoid", frozenset({
+        "avoid", "avoids", "avoiding", "avoided",
+        "evita", "evitas", "evitar", "evito", "evitando",
+    })),
+    ("lunch_meal", frozenset({
+        "lunch", "midday", "meal", "meals", "noon",
+        "almuerzo", "comida", "mediodia",
+        "almoco", "refeicao", "meiodia",
+    })),
+    ("breakfast", frozenset({"breakfast", "desayuno", "cafe", "manha"})),
+    ("dinner", frozenset({"dinner", "supper", "cena", "jantar"})),
+    ("train", frozenset({"train", "trains", "subway", "metro", "tren", "trenes", "trem", "trens"})),
+    ("crowded", frozenset({
+        "crowded", "packed", "busy", "full",
+        "lleno", "llenos", "llena", "llenas", "abarrotado", "abarrotados",
+        "lotado", "lotados", "lotada", "lotadas", "cheio", "cheios",
+    })),
+    ("sleep", frozenset({
+        "sleep", "sleeping", "slept", "insomnia", "rest", "bedtime", "awake",
+        "dormir", "duermo", "duermes", "sueno", "insomnio", "descanso",
+        "sono", "acordado", "insonia",
+    })),
+    ("work", frozenset({
+        "work", "working", "job", "office", "boss", "meeting", "meetings",
+        "trabajo", "trabajar", "oficina", "jefe", "reunion", "reuniones",
+        "trabalho", "trabalhar", "escritorio", "chefe", "reuniao", "reunioes",
+    })),
+    ("family", frozenset({
+        "family", "mother", "father", "mom", "dad", "parents", "brother", "sister",
+        "familia", "madre", "padre", "mama", "papa", "padres", "hermano", "hermana",
+        "mae", "pai", "pais", "irmao", "irma",
+    })),
+    ("stress_anxiety", frozenset({
+        "stress", "stressed", "anxiety", "anxious", "worried", "worry", "overwhelmed", "tense",
+        "estres", "estresado", "ansiedad", "ansioso", "preocupado", "abrumado",
+        "estresse", "estressado", "ansiedade", "sobrecarregado",
+    })),
+    ("walk_exercise", frozenset({
+        "walk", "walks", "walking", "exercise", "run", "running", "gym",
+        "caminar", "camina", "caminata", "ejercicio", "correr",
+        "caminhar", "caminhada", "exercicio", "academia",
+    })),
+    ("music", frozenset({
+        "music", "musical", "piano", "violin", "guitar", "recital", "concert",
+        "musica", "concierto", "concerto", "violao",
+    })),
+)
+
+_TOKEN_TO_CONCEPT: dict[str, str] = {
+    word: family
+    for family, words in _CONCEPT_FAMILIES
+    for word in words
+}
+
+
+def _contains_phrase(normalized_text: str, phrase: str) -> bool:
+    return f" {phrase} " in f" {normalized_text} "
+
+
+def _concept_tokens(text: str) -> set[str]:
+    terms = meaningful_tokens(text)
+    normalized = set(_normalize_reply(text).split())
+    result: set[str] = set()
+    for word in terms | normalized:
+        concept = _TOKEN_TO_CONCEPT.get(word)
+        if concept is not None:
+            result.add(concept)
+    return result
+
+
+def _stemmed_terms(text: str) -> set[str]:
+    result: set[str] = set()
+    for tok in meaningful_tokens(text):
+        result.add(tok)
+        if len(tok) >= 5 and tok.endswith("s"):
+            result.add(tok[:-1])
+        if len(tok) >= 6 and tok.endswith("es"):
+            result.add(tok[:-2])
+    return result
+
+
+_TEMPORAL_PROPER_NOUNS: frozenset[str] = frozenset(
+    {
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "mondays", "tuesdays", "wednesdays", "thursdays", "fridays", "saturdays", "sundays",
+        "january", "february", "march", "april", "may", "june",
+        "july", "august", "september", "october", "november", "december",
+        "lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo",
+        "enero", "febrero", "marzo", "abril", "mayo", "junio",
+        "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
+        "segunda", "terca", "quarta", "quinta", "sexta",
+        "janeiro", "fevereiro", "marco", "maio", "junho",
+        "julho", "setembro", "outubro", "novembro", "dezembro",
+    }
+)
+
+_SECOND_PERSON_MARKERS: frozenset[str] = frozenset(
+    {
+        "you", "your", "youre", "youve", "yourself",
+        "tu", "te", "ti", "tus", "usted", "ustedes", "sueles", "tiendes",
+        "voce", "voces", "seu", "sua", "seus", "suas", "costuma", "costumas",
+    }
+)
+
+_COMMON_OPENERS: frozenset[str] = frozenset(
+    {
+        "you", "your", "youre", "youve", "i", "ive", "im", "id", "it", "its",
+        "sounds", "seems", "feels", "looks", "often", "usually", "sometimes",
+        "always", "never", "rarely", "frequently", "lately", "recently", "when",
+        "whenever", "if", "that", "this", "there", "here", "do", "does", "did",
+        "are", "have", "has", "would", "could", "might", "may", "can", "will",
+        "so", "also", "still", "almost", "every", "most", "many", "some", "each",
+        "all", "on", "at", "in", "by", "for", "during", "after", "before",
+        "since", "until", "while", "although", "though", "even", "overall",
+        "somehow", "perhaps", "maybe", "generally", "typically",
+        # Spanish
+        "tu", "te", "ti", "usted", "parece", "he", "noto", "a", "menudo",
+        "sueles", "siempre", "nunca", "frecuentemente", "ultimamente", "cuando",
+        "que", "es", "estabas", "estas", "en", "con", "por", "para", "casi",
+        "cada", "muchos", "muchas", "algunos", "algunas", "durante", "despues",
+        "antes", "desde", "mientras", "aunque", "incluso", "quizas", "tal",
+        "si", "de", "tiendes", "sientes",
+        # Portuguese
+        "voce", "voces", "tenho", "notei", "costuma", "costumas", "sempre",
+        "frequentemente", "muitas", "vezes", "quando", "em", "com", "o", "os",
+        "as", "um", "uma", "quase", "muitos", "alguns", "algumas", "depois",
+        "embora", "talvez", "na", "no", "nos", "nas", "ao",
+        "aos", "pelo", "pela", "tende", "tendes", "sente", "tem",
+    }
+)
+
+_APOSTROPHE_RE = re.compile(r"[\u2018\u2019\u02bc\u2032]")
+_RAW_WORD_RE: regex.Pattern[str] = regex.compile(
+    r"\p{L}[\p{L}\p{M}]*(?:['\u2018\u2019\u02bc\u2032\u2010-]\p{L}[\p{L}\p{M}]*)*"
+)
+
+
+def _has_unexpected_named_subject(statement: str, raw_clause: str) -> bool:
+    """Return True when `raw_clause` attributes the claim to an unnamed/unexpected proper noun."""
+    raw_words = _RAW_WORD_RE.findall(raw_clause)
+    if not raw_words:
+        return False
+    stmt_words = set(_normalize_reply(statement).split())
+    stmt_stems = _stemmed_terms(statement)
+    stmt_concepts = _concept_tokens(statement)
+    clause_norm_words = [_normalize_reply(w) for w in raw_words]
+    has_second_person = any(w in _SECOND_PERSON_MARKERS for w in clause_norm_words)
+
+    def _matches_claim(low: str) -> bool:
+        return (
+            low in stmt_words
+            or low in stmt_stems
+            or (
+                len(low) >= 5
+                and low.endswith("s")
+                and (low[:-1] in stmt_words or low[:-1] in stmt_stems)
+            )
+            or (
+                len(low) >= 6
+                and low.endswith("es")
+                and (low[:-2] in stmt_words or low[:-2] in stmt_stems)
+            )
+            or (
+                _TOKEN_TO_CONCEPT.get(low) is not None
+                and _TOKEN_TO_CONCEPT.get(low) in stmt_concepts
+            )
+        )
+
+    for idx, word in enumerate(raw_words):
+        if not _is_capitalized_name_form(word):
+            continue
+        low = clause_norm_words[idx]
+        if not low or low in {"i", "ive", "im", "id"}:
+            continue
+        if low in _TEMPORAL_PROPER_NOUNS or _matches_claim(low):
+            continue
+        if idx > 0:
+            # Mid-clause capitalized word not in the claim or temporal nouns
+            # (e.g. "I notice Sam skips lunch") names a third-party entity.
+            return True
+        # Clause-initial capitalization is ordinary sentence case: allow standard
+        # openers, adverbs (-ly / -mente), and clauses with a clear 2nd-person
+        # owner subject where the lead word is not acting as a 3rd-person subject.
+        if low in _COMMON_OPENERS or low.endswith(("ly", "mente")):
+            continue
+        if not has_second_person:
+            return True
+        # Even if "you" appears later ("Sam skips lunch for you"), a capitalized
+        # lead word directly followed by a claim verb is a named subject.
+        if len(clause_norm_words) > 1 and _matches_claim(clause_norm_words[1]):
+            return True
+    return False
+
+
+_POSSESSIVE_SUBJECT_DETS: frozenset[str] = frozenset(
+    {"your", "tu", "tus", "seu", "sua", "seus", "suas"}
+)
+_POSSESSIVE_SUBJECT_PRECEDERS: frozenset[str] = frozenset(
+    {
+        "that", "que", "like", "notice", "noticed", "seems", "sounds", "feels",
+        "parece", "notado", "notei", "think", "hear", "heard", "when", "if",
+        "because", "whenever", "since", "cuando", "quando", "porque",
+        "and", "y", "e",
+    }
+)
+_NON_POSSESSIVE_AFTER_TU: frozenset[str] = frozenset(
+    {
+        "own", "self", "esta", "estas", "eres", "tienes", "sueles", "tiendes",
+        "vas", "puedes", "quieres", "sientes", "haces", "dices", "hablas",
+    }
+)
+
+
+_POSSESSIVE_OBJECT_PREPS: frozenset[str] = frozenset(
+    {
+        "to", "for", "of", "in", "at", "on", "with", "about", "from", "by",
+        "a", "de", "en", "em", "con", "com", "para", "por", "sobre",
+        "no", "na", "nos", "nas", "do", "da", "dos", "das", "del", "al",
+    }
+)
+_ARTICLE_A_CLAUSE_OPENERS: frozenset[str] = frozenset(
+    {
+        "que", "e", "y", "mas", "pero", "porque", "quando", "cuando",
+        "se", "si", "como", "onde", "donde", "entao", "tambem", "agora",
+        "hoje", "ontem", "sempre", "talvez", "realmente", "aparentemente",
+        "parece", "sinto", "notei", "notado", "acho", "penso", "disse",
+        "diz", "fala", "verdade", "claro", "certo", "pois", "ou", "nem",
+    }
+)
+_STATEMENT_NP_DETS: frozenset[str] = frozenset(
+    {
+        "your", "my", "our", "his", "her", "their", "its",
+        "tu", "tus", "mi", "mis", "su", "sus",
+        "seu", "seus", "sua", "suas", "meu", "meus", "minha", "minhas",
+        "teu", "teus", "tua", "tuas", "nosso", "nossa", "nossos", "nossas",
+        "the", "a", "an", "el", "la", "los", "las", "o", "os", "as",
+        "un", "una", "unos", "unas", "um", "uma", "uns", "umas",
+    }
+)
+
+
+def _term_is_subject_in_statement(head: str, statement: str) -> bool:
+    """Return True only when ``head`` occupies grammatical subject position in ``statement``.
+
+    Rejects both prepositional objects (``Learning French with your teacher``) and
+    direct/indirect verb objects (``Teaching your brother French``). Allows at
+    most one pre-nominal modifier between a leading determiner and ``head``
+    (e.g. ``Your older brother``).
+    """
+    clauses = _split_sentences(statement)
+    for clause in clauses:
+        for subclause in _COORD_CONJ_RE.split(clause):
+            s_toks = _normalize_reply(subclause).split()
+            if not s_toks:
+                continue
+            for idx, tok in enumerate(s_toks):
+                if not _term_matches_clause(
+                    head, {tok}, _stemmed_terms(tok), _concept_tokens(tok)
+                ):
+                    continue
+                prefix = s_toks[:idx]
+                if all(
+                    w in _STATEMENT_NP_DETS or w in _ARTICLE_A_CLAUSE_OPENERS
+                    for w in prefix
+                ):
+                    return True
+                # Allow one pre-nominal modifier directly after a leading
+                # determiner/possessive (e.g. "your older brother", "my younger sister").
+                if (
+                    len(prefix) >= 2
+                    and all(
+                        w in _STATEMENT_NP_DETS or w in _ARTICLE_A_CLAUSE_OPENERS
+                        for w in prefix[:-1]
+                    )
+                    and prefix[-2] in _STATEMENT_NP_DETS
+                    and prefix[-1] not in _POSSESSIVE_OBJECT_PREPS
+                ):
+                    return True
+    return False
+
+
+_SUBJECT_NP_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "is", "are", "was", "were", "has", "have", "had", "will", "would",
+        "can", "could", "should", "may", "might", "must", "does", "do", "did",
+        "te", "me", "se", "le", "lo", "la", "nos", "lhe", "lhes",
+        "esta", "estan", "estao", "estaba", "estava", "es", "son", "sao",
+        "era", "foi", "vai", "va", "tem", "tiene", "pode", "puede",
+        "and", "or", "but", "that", "who", "which", "y", "o", "pero", "que",
+        "e", "ou", "mas",
+    }
+)
+_SUBJECT_NP_PRE_MODIFIERS: frozenset[str] = frozenset(
+    {
+        "older", "younger", "elder", "big", "little", "best", "close",
+        "favorite", "favourite", "new", "old", "other", "first", "second",
+        "mayor", "menor", "mejor", "querido", "querida", "nuevo", "nueva",
+        "viejo", "vieja", "gran", "otro", "otra",
+        "melhor", "velho", "velha", "novo", "nova", "outro", "outra",
+    }
+)
+_SUBJECT_NP_POST_MODIFIERS: frozenset[str] = frozenset(
+    {
+        "mayor", "menor", "mejor", "querido", "querida", "nuevo", "nueva",
+        "viejo", "vieja", "mais", "mas", "velho", "velha", "novo", "nova",
+        "melhor", "junior", "senior", "older", "younger",
+    }
+)
+
+
+_LANGUAGE_PROPER_NOUNS: frozenset[str] = frozenset(
+    {
+        "english", "spanish", "portuguese", "french", "german", "italian",
+        "japanese", "chinese", "mandarin", "korean", "russian", "arabic",
+        "hindi", "dutch", "swedish", "polish", "greek", "turkish", "latin",
+        "ingles", "espanol", "portugues", "frances", "aleman", "alemao",
+        "italiano", "japones", "chino", "chines", "coreano", "ruso", "russo",
+        "arabe",
+    }
+)
+_NAME_PARTICLES: frozenset[str] = frozenset(
+    {
+        "da", "de", "do", "das", "dos", "del", "di", "du",
+        "la", "las", "los", "el", "van", "von", "mc", "mac",
+        "der", "den", "ter", "ten", "des", "le",
+    }
+)
+
+
+def _is_uncased_letter(letter: str) -> bool:
+    return letter.isalpha() and not letter.islower() and not letter.isupper() and letter not in {"ª", "º"}
+
+
+def _is_capitalized_name_form(raw: str) -> bool:
+    if not raw:
+        return False
+    if raw[0].isupper() or any(_is_uncased_letter(letter) for letter in raw):
+        return True
+    normalized = _APOSTROPHE_RE.sub("'", raw)
+    return (
+        len(normalized) >= 3
+        and normalized[:2].casefold() in {"d'", "l'", "o'"}
+        and normalized[2].isupper()
+    )
+
+
+def _is_name_token(raw: str, norm: str) -> bool:
+    return (
+        _is_capitalized_name_form(raw)
+        and norm not in _SUBJECT_NP_STOP_WORDS
+        and norm not in _POSSESSIVE_OBJECT_PREPS
+        and norm not in _STATEMENT_NP_DETS
+        and norm not in _TEMPORAL_PROPER_NOUNS
+        and norm not in _LANGUAGE_PROPER_NOUNS
+    )
+
+
+def _consume_participant_name(
+    raw_tokens: list[str], norm_tokens: list[str], start: int
+) -> tuple[tuple[str, ...], int]:
+    """Consume an ordered multi-word participant name (including surname particles)."""
+    parts: list[str] = []
+    k = start
+    while k < len(norm_tokens):
+        if _is_name_token(raw_tokens[k], norm_tokens[k]):
+            parts.append(norm_tokens[k])
+            k += 1
+            continue
+        if parts and norm_tokens[k] in _NAME_PARTICLES:
+            look = k + 1
+            while (
+                look < len(norm_tokens)
+                and look - k < 2
+                and norm_tokens[look] in _NAME_PARTICLES
+            ):
+                look += 1
+            if look < len(norm_tokens) and _is_name_token(
+                raw_tokens[look], norm_tokens[look]
+            ):
+                parts.extend(norm_tokens[k : look + 1])
+                k = look + 1
+                continue
+        break
+    return tuple(parts), k
+
+
+def _extract_possessive_subject_nps(
+    text: str, *, allow_framing: bool = False
+) -> list[tuple[set[str], tuple[str, ...]]]:
+    """Extract ``(role_tokens, ordered_name_tokens)`` pairs for possessive subject NPs in ``text``.
+
+    Captures pre-nominal modifiers (``your older brother`` -> ``({'older', 'brother'}, ())``),
+    post-nominal modifiers (``tu hermano mayor`` -> ``({'hermano', 'mayor'}, ())``,
+    ``seu irmão mais velho`` -> ``({'irmao', 'velho'}, ())``), and ordered multi-word
+    participant names separately (``your friend Alex da Silva`` ->
+    ``({'friend'}, ('alex', 'da', 'silva'))``) so names are matched by exact ordered
+    equality rather than singular/plural stemming or unordered token sets.
+    """
+    nps: list[tuple[set[str], tuple[str, ...]]] = []
+    for clause in _split_sentences(text):
+        for subclause in _COORD_CONJ_RE.split(clause):
+            raw_tokens = _RAW_WORD_RE.findall(subclause)
+            norm_tokens = [_normalize_reply(w) for w in raw_tokens]
+            if len(norm_tokens) < 2:
+                continue
+            for idx in range(len(norm_tokens) - 1):
+                det = norm_tokens[idx]
+                if det not in _POSSESSIVE_SUBJECT_DETS:
+                    continue
+                if det == "tu" and raw_tokens[idx].casefold() == "tú":
+                    continue
+                prefix = norm_tokens[:idx]
+                at_clause_start = all(
+                    w in _STATEMENT_NP_DETS or w in _ARTICLE_A_CLAUSE_OPENERS
+                    for w in prefix
+                )
+                after_framing = False
+                if allow_framing and not at_clause_start and idx > 0:
+                    prev = norm_tokens[idx - 1]
+                    if prev in _POSSESSIVE_SUBJECT_PRECEDERS:
+                        after_framing = True
+                    elif (
+                        prev in {"a", "o", "as", "os", "el", "la", "los", "las"}
+                        and raw_tokens[idx - 1].casefold() == prev
+                        and idx >= 2
+                        and norm_tokens[idx - 2]
+                        in (_POSSESSIVE_SUBJECT_PRECEDERS | _ARTICLE_A_CLAUSE_OPENERS)
+                    ):
+                        after_framing = True
+                if not (at_clause_start or after_framing):
+                    continue
+                head = norm_tokens[idx + 1]
+                if head in _NON_POSSESSIVE_AFTER_TU:
+                    continue
+                role_tokens: set[str] = {head}
+                name_parts: list[str] = []
+                j = idx + 2
+                # Pre-nominal modifier + noun (e.g. "older brother").
+                if (
+                    head in _SUBJECT_NP_PRE_MODIFIERS
+                    and j < len(norm_tokens)
+                    and norm_tokens[j] not in _SUBJECT_NP_STOP_WORDS
+                    and norm_tokens[j] not in _POSSESSIVE_OBJECT_PREPS
+                ):
+                    noun = norm_tokens[j]
+                    role_tokens.add(noun)
+                    j += 1
+                    head = noun
+                # Optional ordered participant name right after a role noun.
+                first_name, j = _consume_participant_name(raw_tokens, norm_tokens, j)
+                name_parts.extend(first_name)
+                # Optional post-nominal qualifiers (e.g. "mayor", "menor",
+                # "mais velho", "mais novo").
+                post_steps = 0
+                while (
+                    j < len(norm_tokens)
+                    and post_steps < 2
+                    and norm_tokens[j] in _SUBJECT_NP_POST_MODIFIERS
+                ):
+                    if norm_tokens[j] not in {"mais", "mas"}:
+                        role_tokens.add(norm_tokens[j])
+                    j += 1
+                    post_steps += 1
+                # Optional ordered participant name after post-nominal qualifiers.
+                post_name, j = _consume_participant_name(raw_tokens, norm_tokens, j)
+                name_parts.extend(post_name)
+                nps.append((role_tokens, tuple(name_parts)))
+                break
+    return nps
+
+
+def _mid_clause_proper_names(text: str) -> set[str]:
+    """Return accent-folded capitalized participant names appearing mid-clause."""
+    names: set[str] = set()
+    for clause in _split_sentences(text):
+        raw_tokens = _RAW_WORD_RE.findall(clause)
+        for idx, raw in enumerate(raw_tokens):
+            if idx == 0 or not _is_capitalized_name_form(raw):
+                continue
+            low = _normalize_reply(raw)
+            if (
+                not low
+                or low in {"i", "ive", "im", "id"}
+                or low in _TEMPORAL_PROPER_NOUNS
+                or low in _LANGUAGE_PROPER_NOUNS
+            ):
+                continue
+            names.add(low)
+    return names
+
+
+def _extract_plain_named_subjects(
+    text: str, known_names: set[str], *, allow_framing: bool = False
+) -> list[tuple[str, ...]]:
+    """Extract ordered plain proper-name subject tuples (e.g. ``('alex', 'da', 'silva')``)."""
+    if not known_names:
+        return []
+    subjects: list[tuple[str, ...]] = []
+    for clause in _split_sentences(text):
+        for subclause in _COORD_CONJ_RE.split(clause):
+            raw_tokens = _RAW_WORD_RE.findall(subclause)
+            norm_tokens = [_normalize_reply(w) for w in raw_tokens]
+            if len(norm_tokens) < 2:
+                continue
+            for idx, low in enumerate(norm_tokens):
+                if low not in known_names or not _is_capitalized_name_form(
+                    raw_tokens[idx]
+                ):
+                    continue
+                prefix = norm_tokens[:idx]
+                at_clause_start = all(
+                    w in _STATEMENT_NP_DETS or w in _ARTICLE_A_CLAUSE_OPENERS
+                    for w in prefix
+                )
+                after_framing = False
+                if allow_framing and not at_clause_start and idx > 0:
+                    prev = norm_tokens[idx - 1]
+                    if prev in _POSSESSIVE_SUBJECT_PRECEDERS:
+                        after_framing = True
+                    elif (
+                        prev in {"a", "o", "as", "os", "el", "la", "los", "las"}
+                        and raw_tokens[idx - 1].casefold() == prev
+                        and idx >= 2
+                        and norm_tokens[idx - 2]
+                        in (_POSSESSIVE_SUBJECT_PRECEDERS | _ARTICLE_A_CLAUSE_OPENERS)
+                    ):
+                        after_framing = True
+                if at_clause_start or after_framing:
+                    ordered_name, _end = _consume_participant_name(
+                        raw_tokens, norm_tokens, idx
+                    )
+                    subjects.append(ordered_name or (low,))
+                    break
+    return subjects
+
+
+def _canonical_identity_text(value: str) -> str:
+    """Case-fold for comparison while keeping every diacritic that tells two names apart."""
+    folded = unicodedata.normalize("NFC", _APOSTROPHE_RE.sub("'", value)).casefold()
+    return " ".join(unicodedata.normalize("NFC", folded).split())
+
+
+# Spanish and Portuguese function words whose accented and plain forms differ in meaning, not person.
+_ACCENT_FUNCTION_WORDS: frozenset[str] = frozenset(
+    {
+        "el", "tu", "si", "mas", "mi", "te", "se", "de", "que", "como", "cuando",
+        "donde", "quien", "cual", "cuanto", "solo", "aun", "esta", "este", "esa",
+        "ese", "e", "a", "por", "tem", "vem", "pelo", "pode", "para", "o", "as",
+        "nos", "da",
+    }
+)
+
+
+def _accent_words(text: str) -> list[tuple[str, str]]:
+    """Every word of `text` as (case- and accent-folded, case-folded) forms."""
+    words: list[tuple[str, str]] = []
+    for raw in _RAW_WORD_RE.findall(text):
+        identity = _canonical_identity_text(raw)
+        words.append((_fold_reply_marks(identity), identity))
+    return words
+
+
+def _accent_collisions(words: Sequence[tuple[str, str]]) -> set[str]:
+    spellings: dict[str, set[str]] = {}
+    for folded, identity in words:
+        if folded not in _ACCENT_FUNCTION_WORDS:
+            spellings.setdefault(folded, set()).add(identity)
+    return {folded for folded, forms in spellings.items() if len(forms) > 1}
+
+
+def _has_accent_colliding_role_mismatch(statement: str, reply: str) -> bool:
+    """Whether words told apart only by accents appear in another order than in the claim.
+
+    Applies when the claim or the reply alone spells one folded word two ways, as with two
+    people called Peña and Pena, in any case, with initials or titles, NFC or NFD. One
+    person's name written without its accent stays tolerated.
+    """
+    claim = _accent_words(statement)
+    answer = _accent_words(reply)
+    colliding = _accent_collisions(claim) | _accent_collisions(answer)
+    if not colliding:
+        return False
+    return [identity for folded, identity in claim if folded in colliding] != [
+        identity for folded, identity in answer if folded in colliding
+    ]
+
+
+def _np_matches(
+    left: tuple[set[str], tuple[str, ...]], right: tuple[set[str], tuple[str, ...]]
+) -> bool:
+    """Return True when ordered participant names match exactly and role tokens align in both directions."""
+    left_roles, left_names = left
+    right_roles, right_names = right
+    if left_names != right_names:
+        return False
+    right_text = " ".join(sorted(right_roles))
+    right_stems = _stemmed_terms(right_text)
+    right_concepts = _concept_tokens(right_text)
+    left_text = " ".join(sorted(left_roles))
+    left_stems = _stemmed_terms(left_text)
+    left_concepts = _concept_tokens(left_text)
+    return all(
+        _term_matches_clause(tok, right_roles, right_stems, right_concepts)
+        for tok in left_roles
+    ) and all(
+        _term_matches_clause(tok, left_roles, left_stems, left_concepts)
+        for tok in right_roles
+    )
+
+
+def _has_third_person_possessive_subject(
+    statement: str, clause_words: list[str], raw_clause: str
+) -> bool:
+    """Return True when third-person possessive subject roles or qualifiers disagree between claim and reply."""
+    stmt_words = set(_normalize_reply(statement).split())
+    stmt_stems = _stemmed_terms(statement)
+    stmt_concepts = _concept_tokens(statement)
+    # Use raw-word tokenization so each occurrence of Spanish "tú" vs "tu"
+    # is inspected at its own exact position (e.g. "Tú dices que tu profesor").
+    if raw_clause:
+        raw_tokens = _RAW_WORD_RE.findall(raw_clause)
+        norm_tokens = [_normalize_reply(w) for w in raw_tokens]
+    else:
+        raw_tokens = list(clause_words)
+        norm_tokens = list(clause_words)
+    if len(norm_tokens) < 2:
+        return False
+    reply_text = raw_clause or " ".join(clause_words)
+    stmt_nps = _extract_possessive_subject_nps(statement)
+    reply_nps = _extract_possessive_subject_nps(reply_text, allow_framing=True)
+    # Direction 1: reply puts 'your/tu/seu <role>' at subject position, but claim does not
+    # (or claim has a different name/age qualifier on its subject NP, e.g. Alex vs Sam or
+    # older/mayor/mais velho vs younger/menor/mais novo).
+    for idx in range(len(norm_tokens) - 1):
+        det = norm_tokens[idx]
+        if det not in _POSSESSIVE_SUBJECT_DETS:
+            continue
+        if det == "tu" and raw_tokens[idx].casefold() == "tú":
+            continue
+        prev = norm_tokens[idx - 1] if idx > 0 else ""
+        if prev in _POSSESSIVE_OBJECT_PREPS:
+            # In Portuguese, clause-initial "A sua professora..." or
+            # "que a sua professora..." uses feminine definite article "a",
+            # NOT the object preposition "a" (which contracts to "à" before "sua").
+            if not (
+                prev == "a"
+                and raw_tokens[idx - 1].casefold() == "a"
+                and (
+                    idx == 1
+                    or norm_tokens[idx - 2] in _ARTICLE_A_CLAUSE_OPENERS
+                )
+            ):
+                continue
+        if prev and _term_matches_clause(prev, stmt_words, stmt_stems, stmt_concepts):
+            continue
+        head = norm_tokens[idx + 1]
+        if head in _NON_POSSESSIVE_AFTER_TU:
+            continue
+        if not _term_is_subject_in_statement(head, statement):
+            return True
+    # Compare full distinguishing subject NPs in both directions whenever either side
+    # has a possessive subject NP.
+    if stmt_nps:
+        if not reply_nps:
+            return True
+        if not all(
+            any(_np_matches(s_np, r_np) for r_np in reply_nps) for s_np in stmt_nps
+        ):
+            return True
+    if reply_nps and stmt_nps:
+        if not all(
+            any(_np_matches(r_np, s_np) for s_np in stmt_nps) for r_np in reply_nps
+        ):
+            return True
+    # Also compare plain proper-name subjects (e.g. "Alex teaches Sam French" vs
+    # "Sam teaches Alex French") when neither side uses possessive role phrases.
+    if not stmt_nps and not reply_nps:
+        known_names = _mid_clause_proper_names(statement) | _mid_clause_proper_names(
+            reply_text
+        )
+        if known_names:
+            stmt_plain = _extract_plain_named_subjects(statement, known_names)
+            reply_plain = _extract_plain_named_subjects(
+                reply_text, known_names, allow_framing=True
+            )
+            if stmt_plain and (
+                not reply_plain
+                or not all(sp in reply_plain for sp in stmt_plain)
+                or not all(rp in stmt_plain for rp in reply_plain)
+            ):
+                return True
+            if reply_plain and not stmt_plain:
+                return True
+    return False
+
+
+def _clause_contradicts_claim(
+    statement: str, normalized_clause: str, *, raw_clause: str = ""
+) -> bool:
+    stmt_words = set(_normalize_reply(statement).split())
+    cleaned = normalized_clause
+    for idiom in ("sounds like", "feels like", "seems like", "looks like"):
+        cleaned = cleaned.replace(idiom, " ")
+    clause_words = cleaned.split()
+    clause_set = set(clause_words)
+    stmt_avoids = bool(stmt_words & _AVOIDANCE_STANCE_WORDS)
+    stmt_likes = bool(stmt_words & _POSITIVE_PREFERENCE_WORDS)
+    clause_avoids = bool(clause_set & _AVOIDANCE_STANCE_WORDS)
+    clause_likes = bool(clause_set & _POSITIVE_PREFERENCE_WORDS)
+    if stmt_avoids and (clause_likes or not clause_avoids):
+        return True
+    if stmt_likes and (clause_avoids or not clause_likes):
+        return True
+    # Reject polarity inversion across negation in either direction.
+    stmt_negated = bool(stmt_words & _NEGATION_WORDS)
+    clause_negated = bool(clause_set & _NEGATION_WORDS)
+    if stmt_negated != clause_negated:
+        return True
+    # Reject third-person subject attribution when the claim is about the owner.
+    for phrase, noun in _THIRD_PERSON_SUBJECTS:
+        if _contains_phrase(normalized_clause, phrase) and noun not in stmt_words:
+            return True
+    if _has_third_person_possessive_subject(statement, clause_words, raw_clause):
+        return True
+    if (
+        clause_words
+        and clause_words[0] == "el"
+        and "el" not in stmt_words
+    ):
+        return True
+    if any(
+        pron in clause_set and pron not in stmt_words
+        for pron in _THIRD_PERSON_SUBJECT_PRONOUNS
+    ):
+        return True
+    if "he" in clause_set and "he" not in stmt_words:
+        # Distinguish English 3rd-person "he" from Spanish 1st-person auxiliary "he"
+        # (e.g. "Hoy he notado que te saltas el almuerzo").
+        for idx, tok in enumerate(clause_words):
+            if tok != "he":
+                continue
+            next_tok = clause_words[idx + 1] if idx + 1 < len(clause_words) else ""
+            is_spanish_aux = bool(
+                next_tok
+                and (
+                    next_tok.endswith(("ado", "ido"))
+                    or next_tok in _ES_IRREGULAR_PARTICIPLES
+                )
+            )
+            if not is_spanish_aux:
+                return True
+    if (
+        raw_clause
+        and _ACCENTED_ES_HE_RE.search(raw_clause)
+        and not _ACCENTED_ES_HE_RE.search(statement)
+    ):
+        return True
+    if _has_disjunctive_alternative(statement, clause_words, clause_set):
+        return True
+    if raw_clause and _has_unexpected_named_subject(statement, raw_clause):
+        return True
+    return False
+
+
+def _semantic_reflection_match(
+    statement: str, text: str, embedder: object | None
+) -> bool:
+    if embedder is None:
+        return False
+    embed_query = getattr(embedder, "embed_query", None)
+    if not callable(embed_query):
+        return False
+    try:
+        import numpy as np
+
+        from therapy.knowledge.embeddings import cosine_similarity
+
+        v_stmt = np.asarray(embed_query(statement), dtype=np.float32)
+        v_reply = np.asarray(embed_query(text), dtype=np.float32)
+        if v_stmt.size < 2 or v_reply.size != v_stmt.size:
+            return False
+        # Ignore constant fallback vectors (e.g., uniform placeholder embeddings).
+        if bool(np.allclose(v_stmt, v_stmt[0])) or bool(
+            np.allclose(v_reply, v_reply[0])
+        ):
+            return False
+        return float(cosine_similarity(v_stmt, v_reply)) >= 0.65
+    except Exception:
+        return False
+
+
+def _required_coordinated_operands(statement: str) -> list[set[str]]:
+    """Return required substantive operand groups for coordinated claims (e.g. 'painting and pottery')."""
+    stmt_words = set(_normalize_reply(statement).split())
+    if not ({"and", "y", "e"} & stmt_words):
+        return []
+    parts = [p.strip() for p in _COORD_ITEM_SPLIT_RE.split(statement) if p.strip()]
+    if len(parts) < 2:
+        return []
+    from therapy.knowledge.user_model import (
+        _TOKEN_RE,  # pyright: ignore[reportPrivateUsage]
+        _TOPIC_STOPWORDS,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    groups: list[set[str]] = []
+    for part in parts:
+        toks = [
+            tok
+            for tok in _TOKEN_RE.findall(fold_boundary_text(part))
+            if len(tok) >= 3 and tok not in _TOPIC_STOPWORDS
+        ]
+        if not toks:
+            continue
+        # Require the head object noun of each coordinated clause, and when a
+        # clause carries its own non-preference predicate (e.g. "studying Japanese"
+        # or "teaches pottery"), require that predicate too.
+        groups.append({toks[-1]})
+        if len(toks) >= 2 and toks[0] not in _POSITIVE_PREFERENCE_WORDS:
+            groups.append({toks[0]})
+    return groups if len(groups) >= 2 else []
+
+
+def _term_matches_clause(
+    term: str,
+    clause_terms: set[str],
+    clause_stems: set[str],
+    clause_concepts: set[str],
+) -> bool:
+    if (
+        term in clause_terms
+        or term in clause_stems
+        or (len(term) >= 5 and term.endswith("s") and term[:-1] in clause_stems)
+        or (len(term) >= 6 and term.endswith("es") and term[:-2] in clause_stems)
+        or (
+            len(term) >= 5
+            and term.endswith("ies")
+            and (term[:-3] + "y") in clause_stems
+        )
+        or (
+            len(term) >= 4
+            and term.endswith("y")
+            and (term[:-1] + "ies") in clause_stems
+        )
+    ):
+        return True
+    term_concepts = _concept_tokens(term)
+    return bool(term_concepts and (term_concepts & clause_concepts))
+
+
+def _coordinated_clauses_align(clause: str, statement: str) -> bool:
+    """For multi-predicate coordinated claims, verify 1-to-1 predicate+object pairing per clause."""
+    stmt_parts = [p.strip() for p in _COORD_CONJ_RE.split(statement) if p.strip()]
+    if len(stmt_parts) < 2:
+        return True
+    reply_parts = [p.strip() for p in _COORD_CONJ_RE.split(clause) if p.strip()]
+    if len(reply_parts) < len(stmt_parts):
+        return True
+    from therapy.knowledge.user_model import (
+        _TOKEN_RE,  # pyright: ignore[reportPrivateUsage]
+        _TOPIC_STOPWORDS,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    # Each branch requires (obj_tokens, pred_term, pred_is_positive_pref).
+    stmt_branch_reqs: list[tuple[tuple[str, ...], str | None, bool]] = []
+    for part in stmt_parts:
+        part_norm_words = _normalize_reply(part).split()
+        toks = [
+            tok
+            for tok in _TOKEN_RE.findall(fold_boundary_text(part))
+            if len(tok) >= 3 and tok not in _TOPIC_STOPWORDS
+        ]
+        if not toks:
+            continue
+        has_pref = bool(set(part_norm_words) & _POSITIVE_PREFERENCE_WORDS)
+        pred: str | None = None
+        obj_slice = toks
+        if has_pref and len(toks) >= 2:
+            pref_idx = next(
+                (i for i, t in enumerate(toks[:-1]) if t in _POSITIVE_PREFERENCE_WORDS),
+                0,
+            )
+            pred = toks[pref_idx]
+            obj_slice = toks[pref_idx + 1 :]
+        elif len(toks) >= 2:
+            pred = toks[0]
+            obj_slice = toks[1:]
+        obj_tokens = tuple(
+            t for t in obj_slice if t not in _POSSESSIVE_OBJECT_PREPS
+        ) or (toks[-1],)
+        stmt_branch_reqs.append((obj_tokens, pred, has_pref))
+    # Enforce 1-to-1 branch alignment whenever >=2 coordinated claim branches
+    # each carry both a predicate (including preference predicates like
+    # "enjoys"/"disfrutas"/"te gusta"/"gosta") and an object.
+    if sum(1 for _o, pred, pref in stmt_branch_reqs if pred is not None or pref) < 2:
+        return True
+    reply_views = [
+        (
+            meaningful_tokens(rp),
+            _stemmed_terms(rp),
+            _concept_tokens(rp),
+            set(_normalize_reply(rp).split()),
+        )
+        for rp in reply_parts
+    ]
+    used_reply_indices: set[int] = set()
+
+    def _branch_matches(
+        req: tuple[tuple[str, ...], str | None, bool],
+        view: tuple[set[str], set[str], set[str], set[str]],
+    ) -> bool:
+        obj_tokens, pred, has_pref = req
+        r_terms, r_stems, r_concepts, r_words = view
+        if not all(
+            _term_matches_clause(obj, r_terms, r_stems, r_concepts)
+            for obj in obj_tokens
+        ):
+            return False
+        if has_pref:
+            return bool(r_words & _POSITIVE_PREFERENCE_WORDS) or (
+                pred is not None
+                and _term_matches_clause(pred, r_terms, r_stems, r_concepts)
+            )
+        if pred is not None:
+            return _term_matches_clause(pred, r_terms, r_stems, r_concepts)
+        return True
+
+    def _assign(s_idx: int) -> bool:
+        if s_idx == len(stmt_branch_reqs):
+            return True
+        req = stmt_branch_reqs[s_idx]
+        for r_idx, view in enumerate(reply_views):
+            if r_idx in used_reply_indices:
+                continue
+            if _branch_matches(req, view):
+                used_reply_indices.add(r_idx)
+                if _assign(s_idx + 1):
+                    return True
+                used_reply_indices.remove(r_idx)
+        return False
+
+    return _assign(0)
+
+
+def _is_trailing_proposition(
+    part: str,
+    statement: str,
+    *,
+    claim_has_coord: bool,
+    extra_coord: bool = False,
+) -> bool:
+    """Whether a trailing coordinated segment introduces a separate proposition."""
+    words = _normalize_reply(part).split()
+    if not words:
+        return False
+    if extra_coord:
+        # Reply introduces more coordinated clauses than the claim itself
+        # (e.g. "and sell pottery" or "and teach pottery"): treat as a separate
+        # trailing assertion so "Yes" never rubber-stamps an extended claim.
+        return True
+    part_terms = meaningful_tokens(part)
+    claim_terms = meaningful_tokens(statement)
+    part_stems = _stemmed_terms(part)
+    claim_stems = _stemmed_terms(statement)
+    stmt_concepts = _concept_tokens(statement)
+    part_concepts = _concept_tokens(part)
+    shares_claim = bool(
+        (part_terms & claim_terms)
+        or (part_stems & claim_stems)
+        or (part_concepts & stmt_concepts)
+    )
+    if claim_has_coord:
+        return not shares_claim
+    if len(words) <= 2:
+        return False
+    if words[0] in _CLAUSE_SUBJECT_OPENERS or bool(set(words) & _CLAUSE_FINITE_VERBS):
+        return True
+    return True
+
+
+def _clause_grounds_claim(
+    clause: str,
+    statement: str,
+    *,
+    has_reflective_framing: bool,
+    embedder: object | None,
+) -> bool:
+    normalized_clause = _normalize_reply(clause)
+    if not normalized_clause:
+        return False
+    if _clause_contradicts_claim(statement, normalized_clause, raw_clause=clause):
+        return False
+    claim_terms = meaningful_tokens(statement)
+    clause_terms = meaningful_tokens(clause)
+    clause_stems = _stemmed_terms(clause)
+    stmt_concepts = _concept_tokens(statement)
+    clause_concepts = _concept_tokens(clause)
+    coord_groups = _required_coordinated_operands(statement)
+    if coord_groups:
+        all_coord_matched = all(
+            any(
+                _term_matches_clause(term, clause_terms, clause_stems, clause_concepts)
+                for term in group
+            )
+            for group in coord_groups
+        )
+        if not all_coord_matched:
+            clause_has_coord = bool({"and", "y", "e"} & set(normalized_clause.split()))
+            has_same_lang_overlap = any(
+                _term_matches_clause(term, clause_terms, clause_stems, clause_concepts)
+                for term in claim_terms
+            )
+            if has_same_lang_overlap or not clause_has_coord:
+                return False
+        if not _coordinated_clauses_align(clause, statement):
+            return False
+    if len(claim_terms) >= 2:
+        if boundary_matches(statement, clause):
+            return True
+        overlap = sum(
+            1
+            for term in claim_terms
+            if _term_matches_clause(term, clause_terms, clause_stems, clause_concepts)
+        )
+        if overlap >= max(2, (len(claim_terms) * 2 + 2) // 3):
+            return True
+    elif len(claim_terms) == 1:
+        return bool(claim_terms <= clause_terms and has_reflective_framing)
+    if stmt_concepts:
+        concept_overlap = len(stmt_concepts & clause_concepts)
+        if len(stmt_concepts) >= 2 and concept_overlap >= max(
+            2, (len(stmt_concepts) * 2 + 2) // 3
+        ):
+            return True
+        if len(stmt_concepts) == 1 and concept_overlap == 1 and has_reflective_framing:
+            return True
+    if len(claim_terms) >= 2:
+        return _semantic_reflection_match(statement, clause, embedder)
+    return False
+
+
+def _is_standalone_confirmation_sentence(normalized_sentence: str) -> bool:
+    """Whether `normalized_sentence` is purely a confirmation check without a new substantive subject."""
+    remainder = f" {normalized_sentence} "
+    matched = False
+    for cue in sorted(_CONFIRMATION_CUES, key=len, reverse=True):
+        needle = f" {cue} "
+        if needle in remainder:
+            remainder = remainder.replace(needle, " ")
+            matched = True
+    if not matched:
+        return False
+    leftover = [tok for tok in remainder.split() if tok not in _CONFIRMATION_TAG_GLUE]
+    return len(leftover) == 0
+
+
+def _reflection_statement(reflection: str) -> str:
+    statement = reflection
+    if ":" in statement:
+        statement = statement.split(":", 1)[1]
+    suffix = "Does that feel accurate to you?"
+    if statement.rstrip().endswith(suffix):
+        statement = statement.rstrip()[: -len(suffix)]
+    return statement.strip()
+
+
+def _confirmation_target(sentences: Sequence[str]) -> str:
+    """The sentences an owner's "Yes" answers.
+
+    After a pure confirmation tag ("Is that right?") that is the preceding sentence too; a final
+    sentence with its own substantive question ("Is your appointment on Friday, is that right?")
+    stands alone.
+    """
+    if len(sentences) >= 2 and _is_standalone_confirmation_sentence(_normalize_reply(sentences[-1])):
+        return ". ".join([sentences[-2], sentences[-1]])
+    return sentences[-1]
+
+
+def _reply_sentences(reply: str) -> list[str]:
+    return [s.strip() for s in _split_sentences(reply) if s.strip()]
+
+
+def reflection_surfaced_in_reply(
+    reply: str,
+    insight: DeliveredInsight,
+    *,
+    embedder: object | None = None,
+) -> bool:
+    """Return True only when the committed reply actually raised `insight` for confirmation."""
+    cleaned_reply = _canonical_identity_text(reply)
+    if not cleaned_reply:
+        return False
+    normalized_reply = _normalize_reply(reply)
+    if any(_contains_phrase(normalized_reply, cue) for cue in _DISCLAIMER_CUES):
+        return False
+    if not reply.rstrip().endswith("?"):
+        return False
+    sentences = _reply_sentences(reply)
+    if not sentences:
+        return False
+    last_sentence_norm = _normalize_reply(sentences[-1])
+    if not any(_contains_phrase(last_sentence_norm, cue) for cue in _CONFIRMATION_CUES):
+        return False
+    reflection = str(insight.get("reflection") or "")
+    statement = _reflection_statement(reflection)
+    target_text = _confirmation_target(sentences)
+    if statement and _has_accent_colliding_role_mismatch(statement, target_text):
+        return False
+    cleaned_reflection = _canonical_identity_text(reflection)
+    if cleaned_reflection and cleaned_reply.rstrip().endswith(cleaned_reflection):
+        return True
+    if not statement:
+        return False
+    target_norm = _normalize_reply(target_text)
+    has_reflective_framing = any(
+        _contains_phrase(target_norm, cue) for cue in _REFLECTIVE_FRAMING_CUES
+    )
+    punct_clauses = [
+        c.strip() for c in _PUNCT_CLAUSE_SPLIT_RE.split(target_text) if c.strip()
+    ]
+    substantive = list(punct_clauses)
+    while len(substantive) > 1 and _is_standalone_confirmation_sentence(
+        _normalize_reply(substantive[-1])
+    ):
+        substantive.pop()
+    if not substantive:
+        return False
+    selected_punct = [substantive[-1]]
+    last_words = _normalize_reply(substantive[-1]).split()
+    if (
+        len(substantive) >= 2
+        and last_words
+        and last_words[0]
+        in {
+            "when",
+            "whenever",
+            "because",
+            "since",
+            "especially",
+            "cuando",
+            "porque",
+            "quando",
+        }
+    ):
+        selected_punct.append(substantive[-2])
+    stmt_coord_count = len(
+        [p.strip() for p in _COORD_CONJ_RE.split(statement) if p.strip()]
+    )
+    claim_has_coord = stmt_coord_count > 1
+    candidate_clauses: list[str] = []
+    for clause in selected_punct:
+        contrast_parts = [
+            p.strip() for p in _CONTRAST_CONJ_RE.split(clause) if p.strip()
+        ]
+        active_clause = contrast_parts[-1] if contrast_parts else clause
+        coord_parts = [
+            p.strip() for p in _COORD_CONJ_RE.split(active_clause) if p.strip()
+        ]
+        if len(coord_parts) <= 1:
+            candidate_clauses.append(active_clause)
+        elif any(
+            _is_trailing_proposition(
+                part,
+                statement,
+                claim_has_coord=claim_has_coord,
+                extra_coord=idx >= stmt_coord_count,
+            )
+            for idx, part in enumerate(coord_parts[1:], start=1)
+        ):
+            candidate_clauses.append(coord_parts[-1])
+        else:
+            # Preserve coordinated object phrases (e.g. "painting and pottery")
+            # when no separate trailing proposition was introduced.
+            candidate_clauses.append(active_clause)
+    return any(
+        _clause_grounds_claim(
+            clause,
+            statement,
+            has_reflective_framing=has_reflective_framing,
+            embedder=embedder,
+        )
+        for clause in candidate_clauses
+    )
+
+
+class _GenerationMismatch(Exception):
+    """Internal rollback signal when an archive restore replaced the DB generation."""
+
+
+class _DeliveryRejected(Exception):
+    """Internal rollback signal when an insight claim or endpoint became ineligible."""
+
+
+#: When True (set by HTTP/data-channel recall), `next_for_topic` and `resolve_conversational`
+#: stay read-only; the caller commits delivery/resolution only after the reply wins.
+_DEFER_INSIGHT_DELIVERY: ContextVar[bool] = ContextVar(
+    "_DEFER_INSIGHT_DELIVERY", default=False
+)
+_DEFER_INSIGHT_GENERATION: ContextVar[str | None] = ContextVar(
+    "_DEFER_INSIGHT_GENERATION", default=None
+)
+_EXPECTED_INSIGHT_GENERATION: ContextVar[str | None] = ContextVar(
+    "_EXPECTED_INSIGHT_GENERATION", default=None
+)
+
+
+@contextmanager
+def deferred_insight_delivery(
+    expected_generation: str | None = None,
+) -> Generator[None, None, None]:
+    """Keep insight delivery and resolution read-only until reply commit wins."""
+    token = _DEFER_INSIGHT_DELIVERY.set(True)
+    gen_token = _DEFER_INSIGHT_GENERATION.set(expected_generation)
+    try:
+        yield
+    finally:
+        _DEFER_INSIGHT_DELIVERY.reset(token)
+        _DEFER_INSIGHT_GENERATION.reset(gen_token)
+
+
+@contextmanager
+def expected_insight_generation(
+    expected_generation: str | None,
+) -> Generator[None, None, None]:
+    """Bind proposal materialization calls to a specific database generation."""
+    token = _EXPECTED_INSIGHT_GENERATION.set(expected_generation)
+    try:
+        yield
+    finally:
+        _EXPECTED_INSIGHT_GENERATION.reset(token)
 
 
 def _required_int(value: object, field: str) -> int:
@@ -81,10 +1606,12 @@ class DeliveredInsight(TypedDict):
     reflection: str
 
 
-RECAP_PROMPT = """Write a brief end-of-session reflection for the user: two or
+RECAP_PROMPT = """Write a brief end-of-session reflection for the user in {language}: two or
 three sentences naming what came up and any thread left open. Address the user
 as "you". Phrase observations as data, never as diagnosis. No advice unless the
 user asked. Plain prose, no lists."""
+
+_RECAP_LANGUAGES = {"en": "English", "es": "Spanish", "pt": "Portuguese"}
 
 _CONFIRM = {
     "yes",
@@ -109,30 +1636,44 @@ _REJECT = {
     "no encaja",
     "eso no es correcto",
     "nao",
-    "não",
     "isso nao faz sentido",
-    "isso não faz sentido",
 }
 _SNOOZE = {
     "later",
     "not now",
     "ask me later",
     "despues",
-    "después",
     "ahora no",
     "mais tarde",
     "agora nao",
-    "agora não",
 }
-_PUNCTUATION_RE = re.compile(r"[^\w\sáéíóúüñãõâêôç]", re.UNICODE)
+_PUNCTUATION_RE: regex.Pattern[str] = regex.compile(r"[^\w\s\p{M}]")
+_ACCENT_FOLDING_SCRIPT_RE: regex.Pattern[str] = regex.compile(
+    r"[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}]"
+)
 
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
+def _fold_reply_marks(value: str) -> str:
+    value = _APOSTROPHE_RE.sub("'", value)
+    output: list[str] = []
+    fold_marks = False
+    for char in unicodedata.normalize("NFKD", value):
+        category = unicodedata.category(char)
+        if category == "Mn" and fold_marks:
+            continue
+        if not category.startswith("M"):
+            fold_marks = bool(_ACCENT_FOLDING_SCRIPT_RE.fullmatch(char))
+        output.append(char)
+    return unicodedata.normalize("NFC", "".join(output))
+
+
 def _normalize_reply(value: str) -> str:
-    return " ".join(_PUNCTUATION_RE.sub("", value.casefold()).split())
+    folded = _fold_reply_marks(value).casefold()
+    return " ".join(_PUNCTUATION_RE.sub("", folded).split())
 
 
 def cross_session_patterns(model: UserModel) -> list[dict[str, object]]:
@@ -185,14 +1726,25 @@ class InsightService:
 
         telemetry.record_metric("therapy_insight_queue_depth", int(row["count"]), {})
 
-    def sync_proposals(self) -> int:
-        """Materialize graph proposal events into durable queue records."""
+    def sync_proposals(self, *, expected_generation: str | None = None) -> int:
+        """Materialize unsynced graph proposal events into durable queue records."""
+        effective_gen = (
+            expected_generation
+            if expected_generation is not None
+            else _EXPECTED_INSIGHT_GENERATION.get()
+        )
+        if effective_gen is None:
+            with self._connect() as connection:
+                effective_gen = owner_generation(connection)
         created = 0
-        for event in self.model.lifecycle_events():
+        for event in self.model.lifecycle_events(
+            event_type="longitudinal_judgment", unsynced_proposals=True
+        ):
             if event["event_type"] != "longitudinal_judgment":
                 continue
             kind = cast(ClaimKind, event["claim_kind"])
             claim_id = _required_int(event["claim_id"], "claim_id")
+            event_id = _required_int(event["id"], "event_id")
             claim = (
                 self.model.get_node(claim_id)
                 if kind == "node"
@@ -200,16 +1752,53 @@ class InsightService:
             )
             if claim is None or claim["status"] != "proposed":
                 continue
-            evidence = self.model.evidence(kind, claim_id)
-            snapshot = {
-                "evidence_ids": [item["id"] for item in evidence],
-                "auditable_occurrences": claim["n_auditable_occurrences"],
-                "auditable_sessions": claim["n_auditable_sessions"],
-                "source_states": [item["source_state"] for item in evidence],
-            }
+            # Keep pre-transaction evidence observation visible for readers/hooks,
+            # then re-read generation, event, claim, and evidence inside BEGIN IMMEDIATE.
+            self.model.evidence(kind, claim_id)
             now = _utc_now()
+            inserted = False
             with self._connect() as connection:
                 with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    if owner_generation(connection) != effective_gen:
+                        return created
+                    locked_event = connection.execute(
+                        """
+                        SELECT id, created_at FROM lifecycle_events
+                        WHERE id = ? AND claim_kind = ? AND claim_id = ?
+                          AND event_type = 'longitudinal_judgment'
+                          AND to_status = 'proposed'
+                        """,
+                        (event_id, kind, claim_id),
+                    ).fetchone()
+                    if locked_event is None:
+                        continue
+                    table = "nodes" if kind == "node" else "edges"
+                    locked_claim = connection.execute(
+                        f"SELECT statement, status, n_auditable_occurrences, n_auditable_sessions "
+                        f"FROM {table} WHERE id = ?",
+                        (claim_id,),
+                    ).fetchone()
+                    if locked_claim is None or locked_claim["status"] != "proposed":
+                        continue
+                    locked_evidence = connection.execute(
+                        """
+                        SELECT id, source_state FROM claim_evidence
+                        WHERE claim_kind = ? AND claim_id = ?
+                        ORDER BY observed_at, id
+                        """,
+                        (kind, claim_id),
+                    ).fetchall()
+                    snapshot = {
+                        "evidence_ids": [str(item["id"]) for item in locked_evidence],
+                        "auditable_occurrences": int(
+                            locked_claim["n_auditable_occurrences"]
+                        ),
+                        "auditable_sessions": int(locked_claim["n_auditable_sessions"]),
+                        "source_states": [
+                            str(item["source_state"]) for item in locked_evidence
+                        ],
+                    }
                     cursor = connection.execute(
                         """
                         INSERT OR IGNORE INTO pending_insights (
@@ -222,10 +1811,10 @@ class InsightService:
                             uuid4().hex,
                             kind,
                             claim_id,
-                            _required_int(event["id"], "event_id"),
-                            claim["statement"],
+                            event_id,
+                            str(locked_claim["statement"]),
                             json.dumps(snapshot, separators=(",", ":")),
-                            event["created_at"],
+                            str(locked_event["created_at"]),
                             now,
                             now,
                         ),
@@ -255,6 +1844,80 @@ class InsightService:
         item["evidence_snapshot"] = json.loads(str(item.pop("evidence_snapshot_json")))
         return cast(InsightRecord, item)
 
+    def _eligible_queue_readonly(self) -> list[InsightRecord]:
+        now = _utc_now()
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM pending_insights
+                WHERE state = 'queued'
+                   OR (state = 'snoozed' AND snoozed_until <= ?)
+                ORDER BY proposed_at, id
+                """,
+                (now,),
+            ).fetchall()
+            existing_events = {
+                (str(r["claim_kind"]), int(r["claim_id"]), int(r["proposal_event_id"]))
+                for r in connection.execute(
+                    "SELECT claim_kind, claim_id, proposal_event_id FROM pending_insights"
+                ).fetchall()
+            }
+            records = [self._shape(row) for row in rows]
+            for kind, claims in (
+                ("node", self.model.nodes(status="proposed")),
+                ("edge", self.model.edges(status="proposed")),
+            ):
+                for claim in claims:
+                    claim_id = int(claim["id"])
+                    if int(claim["n_auditable_sessions"]) < GRADUATION_MIN_SESSIONS:
+                        continue
+                    event = connection.execute(
+                        """
+                        SELECT id, created_at FROM lifecycle_events
+                        WHERE claim_kind = ? AND claim_id = ?
+                          AND event_type = 'longitudinal_judgment'
+                          AND to_status = 'proposed'
+                        ORDER BY id DESC LIMIT 1
+                        """,
+                        (kind, claim_id),
+                    ).fetchone()
+                    if event is None:
+                        continue
+                    event_id = int(event["id"])
+                    if (kind, claim_id, event_id) in existing_events:
+                        continue
+                    evidence = self.model.evidence(cast(ClaimKind, kind), claim_id)
+                    snapshot = {
+                        "evidence_ids": [item["id"] for item in evidence],
+                        "auditable_occurrences": claim["n_auditable_occurrences"],
+                        "auditable_sessions": claim["n_auditable_sessions"],
+                        "source_states": [item["source_state"] for item in evidence],
+                    }
+                    records.append(
+                        cast(
+                            InsightRecord,
+                            {
+                                "id": f"__unsynced__:{kind}:{claim_id}:{event_id}",
+                                "claim_kind": kind,
+                                "claim_id": claim_id,
+                                "proposal_event_id": event_id,
+                                "statement_snapshot": str(claim["statement"]),
+                                "evidence_snapshot": snapshot,
+                                "proposed_at": str(event["created_at"]),
+                                "state": "queued",
+                                "delivery_token": None,
+                                "delivery_session_id": None,
+                                "delivered_at": None,
+                                "snoozed_until": None,
+                                "resolved_at": None,
+                                "created_at": str(event["created_at"]),
+                                "updated_at": str(event["created_at"]),
+                            },
+                        )
+                    )
+        records.sort(key=lambda item: (item["proposed_at"], item["id"]))
+        return records
+
     def _eligible_queue(self) -> list[InsightRecord]:
         now = _utc_now()
         with self._connect() as connection:
@@ -275,14 +1938,28 @@ class InsightService:
         topic: str,
         session_id: str,
         *,
-        adjacent_claim_ids: set[int] | None = None,
+        adjacent_claim_ids: set[int] | set[tuple[ClaimKind, int]] | None = None,
         require_stored_session: bool = False,
+        commit_delivery: bool | None = None,
     ) -> DeliveredInsight | None:
-        """Deliver one adjacent queued proposal, never a second unresolved one."""
+        """Select or deliver one adjacent queued proposal, never a second unresolved one."""
         if not topic.strip() or not session_id:
             return None
-        self.sync_proposals()
+        should_commit = (
+            not _DEFER_INSIGHT_DELIVERY.get()
+            if commit_delivery is None
+            else commit_delivery
+        )
+        expected_gen = _DEFER_INSIGHT_GENERATION.get()
+        if expected_gen is not None:
+            with self._connect() as connection:
+                if owner_generation(connection) != expected_gen:
+                    return None
+        if should_commit:
+            self.sync_proposals()
         with self._connect() as connection:
+            if expected_gen is not None and owner_generation(connection) != expected_gen:
+                return None
             outstanding = connection.execute(
                 """
                 SELECT 1 FROM pending_insights
@@ -293,43 +1970,91 @@ class InsightService:
         if outstanding is not None:
             return None
         topic_tokens = tokens(topic)
+        never_initiate = self.model.never_initiate_topics()
+        never_store = self.model.never_store_topics()
+        raised_private = [
+            pattern for pattern in never_initiate if boundary_matches(pattern, topic)
+        ]
+        unraised_private = [
+            pattern for pattern in never_initiate if not boundary_matches(pattern, topic)
+        ]
+
+        def _text_allowed(stmt: str, *, node_private: bool = False) -> bool:
+            if any(boundary_matches(pattern, stmt) for pattern in never_store):
+                return False
+            if any(boundary_matches(pattern, stmt) for pattern in unraised_private):
+                return False
+            if node_private:
+                if any(boundary_matches(pattern, stmt) for pattern in raised_private):
+                    return True
+                return meaningful_topic_overlap(topic, stmt)
+            return True
+
+        def _insight_permitted(item: InsightRecord) -> bool:
+            stmt = item["statement_snapshot"]
+            if not _text_allowed(stmt):
+                return False
+            if item["claim_kind"] == "node":
+                node = self.model.get_node(item["claim_id"])
+                if node is None or node["status"] != "proposed":
+                    return False
+                return _text_allowed(
+                    node["statement"], node_private=bool(node["never_initiate"])
+                )
+            edge = self.model.get_edge(item["claim_id"])
+            if edge is None or edge["status"] != "proposed":
+                return False
+            if not _text_allowed(edge["statement"]):
+                return False
+            src = self.model.get_node(edge["src"])
+            dst = self.model.get_node(edge["dst"])
+            if src is None or dst is None:
+                return False
+            if src["status"] in {"rejected", "superseded", "needs_revalidation"}:
+                return False
+            if dst["status"] in {"rejected", "superseded", "needs_revalidation"}:
+                return False
+            return _text_allowed(
+                src["statement"], node_private=bool(src["never_initiate"])
+            ) and _text_allowed(
+                dst["statement"], node_private=bool(dst["never_initiate"])
+            )
+
+        def _is_adjacent(item: InsightRecord) -> bool:
+            if topic_tokens & tokens(item["statement_snapshot"]):
+                return True
+            if adjacent_claim_ids is None:
+                return False
+            typed_key: tuple[ClaimKind, int] = (item["claim_kind"], item["claim_id"])
+            if typed_key in adjacent_claim_ids:
+                return True
+            return (
+                item["claim_kind"] == "node"
+                and item["claim_id"] in adjacent_claim_ids
+            )
+
+        candidates = (
+            self._eligible_queue() if should_commit else self._eligible_queue_readonly()
+        )
         selected = next(
             (
                 insight
-                for insight in self._eligible_queue()
-                if topic_tokens & tokens(insight["statement_snapshot"])
-                or (
-                    adjacent_claim_ids is not None
-                    and insight["claim_id"] in adjacent_claim_ids
-                )
+                for insight in candidates
+                if _insight_permitted(insight) and _is_adjacent(insight)
             ),
             None,
         )
         if selected is None:
             return None
         token = uuid4().hex
-        now = _utc_now()
-        session_check = (
-            " AND EXISTS (SELECT 1 FROM sessions WHERE id = ?)"
-            if require_stored_session else ""
-        )
-        with self._connect() as connection:
-            with connection:
-                cursor = connection.execute(
-                    """
-                    UPDATE pending_insights SET state = 'delivered',
-                        delivery_token = ?, delivery_session_id = ?,
-                        delivered_at = ?, updated_at = ?
-                    WHERE id = ? AND state = 'queued'
-                    """ + session_check,
-                    (token, session_id, now, now, selected["id"],
-                     *((session_id,) if require_stored_session else ())),
-                )
-                if cursor.rowcount != 1:
-                    return None
-                self._history(connection, selected["id"], "delivered", session_id)
-        _record_transition("delivered")
-        self._record_queue_depth()
+        if should_commit:
+            if not self.commit_delivery(
+                selected["id"],
+                token,
+                session_id,
+                require_stored_session=require_stored_session,
+            ):
+                return None
         count = selected["evidence_snapshot"]["auditable_sessions"]
         reflection = (
             f"I have noticed this across {count} conversations: "
@@ -343,20 +2068,328 @@ class InsightService:
             "reflection": reflection,
         }
 
+    @staticmethod
+    def _claim_valid_for_insight_tx(
+        connection: sqlite3.Connection,
+        claim_kind: ClaimKind,
+        claim_id: int,
+    ) -> bool:
+        """Verify inside an active transaction that a claim and its edge endpoints stay eligible."""
+        never_store = [
+            str(row["value"])
+            for row in connection.execute(
+                "SELECT value FROM boundaries WHERE kind = 'never_store'"
+            )
+            if str(row["value"]).strip()
+        ]
+
+        def _blocked(text: str) -> bool:
+            return any(boundary_matches(pattern, text) for pattern in never_store)
+
+        if claim_kind == "node":
+            node = connection.execute(
+                "SELECT status, statement FROM nodes WHERE id = ?", (claim_id,)
+            ).fetchone()
+            return (
+                node is not None
+                and str(node["status"]) == "proposed"
+                and not _blocked(str(node["statement"]))
+            )
+        edge = connection.execute(
+            "SELECT src, dst, status, statement FROM edges WHERE id = ?", (claim_id,)
+        ).fetchone()
+        if (
+            edge is None
+            or str(edge["status"]) != "proposed"
+            or _blocked(str(edge["statement"]))
+        ):
+            return False
+        src = connection.execute(
+            "SELECT status, statement FROM nodes WHERE id = ?", (int(edge["src"]),)
+        ).fetchone()
+        dst = connection.execute(
+            "SELECT status, statement FROM nodes WHERE id = ?", (int(edge["dst"]),)
+        ).fetchone()
+        if src is None or dst is None:
+            return False
+        disallowed = {"rejected", "superseded", "needs_revalidation"}
+        if str(src["status"]) in disallowed or str(dst["status"]) in disallowed:
+            return False
+        return not _blocked(str(src["statement"])) and not _blocked(
+            str(dst["statement"])
+        )
+
+    @staticmethod
+    def _delivery_is_immediately_preceding_tx(
+        connection: sqlite3.Connection,
+        session_id: str,
+        insight: InsightRecord,
+        *,
+        exclude_reply_turn_id: int | None = None,
+        user_text: str | None = None,
+        require_stored_assistant: bool = False,
+    ) -> bool:
+        """Return False if another assistant or user turn intervened after the reflection."""
+        has_turns = (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns'"
+            ).fetchone()
+            is not None
+        )
+        if not has_turns:
+            return True
+        if exclude_reply_turn_id is not None:
+            latest_assistant = connection.execute(
+                """
+                SELECT id, ts, text FROM turns
+                WHERE session_id = ? AND role = 'assistant' AND id != ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (session_id, exclude_reply_turn_id),
+            ).fetchone()
+        else:
+            latest_assistant = connection.execute(
+                """
+                SELECT id, ts, text FROM turns
+                WHERE session_id = ? AND role = 'assistant'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (session_id,),
+            ).fetchone()
+        if latest_assistant is None:
+            if require_stored_assistant:
+                return False
+            delivered_at = insight.get("delivered_at")
+            if delivered_at:
+                user_turn_after_delivery = (
+                    connection.execute(
+                        "SELECT 1 FROM turns WHERE session_id = ? AND role = 'user' "
+                        "AND ts >= ? LIMIT 1",
+                        (session_id, str(delivered_at)),
+                    ).fetchone()
+                    is not None
+                )
+                return not user_turn_after_delivery
+            return False
+
+        def _no_intervening_user_turns(after_assistant_id: int) -> bool:
+            if exclude_reply_turn_id is not None:
+                users_after = connection.execute(
+                    """
+                    SELECT id, text FROM turns
+                    WHERE session_id = ? AND role = 'user' AND id > ? AND id < ?
+                    ORDER BY id ASC
+                    """,
+                    (session_id, after_assistant_id, exclude_reply_turn_id),
+                ).fetchall()
+            else:
+                users_after = connection.execute(
+                    """
+                    SELECT id, text FROM turns
+                    WHERE session_id = ? AND role = 'user' AND id > ?
+                    ORDER BY id ASC
+                    """,
+                    (session_id, after_assistant_id),
+                ).fetchall()
+            if len(users_after) > 1:
+                return False
+            if len(users_after) == 1 and user_text is not None:
+                stored_text = str(users_after[0]["text"] or "")
+                if fold_boundary_text(stored_text) != fold_boundary_text(user_text):
+                    return False
+            return True
+
+        hist = connection.execute(
+            """
+            SELECT details_json FROM insight_history
+            WHERE insight_id = ? AND event_type = 'delivered'
+            ORDER BY id DESC LIMIT 1
+            """,
+            (insight["id"],),
+        ).fetchone()
+        delivered_turn_id: int | None = None
+        if hist is not None:
+            try:
+                details = json.loads(str(hist["details_json"] or "{}"))
+                raw_tid = details.get("turn_id")
+                if isinstance(raw_tid, int) and not isinstance(raw_tid, bool):
+                    delivered_turn_id = raw_tid
+            except Exception:
+                delivered_turn_id = None
+        if delivered_turn_id is not None:
+            if int(latest_assistant["id"]) != delivered_turn_id:
+                return False
+            if not _no_intervening_user_turns(delivered_turn_id):
+                return False
+            # Receipts recorded before accent-distinguished names were compared are rechecked.
+            sentences = _reply_sentences(str(latest_assistant["text"] or ""))
+            return not sentences or not _has_accent_colliding_role_mismatch(
+                str(insight["statement_snapshot"]), _confirmation_target(sentences)
+            )
+        delivered_at = insight.get("delivered_at")
+        if delivered_at and str(latest_assistant["ts"]) > str(delivered_at):
+            return False
+        if not _no_intervening_user_turns(int(latest_assistant["id"])):
+            return False
+        # Legacy delivery receipt without turn_id: require the stored prior
+        # assistant reply to actually surface this reflection before confirming.
+        count = insight["evidence_snapshot"].get("auditable_sessions", 2)
+        legacy_payload: DeliveredInsight = {
+            "insight_id": insight["id"],
+            "delivery_token": str(insight.get("delivery_token") or ""),
+            "claim_kind": insight["claim_kind"],
+            "claim_id": insight["claim_id"],
+            "reflection": (
+                f"I have noticed this across {count} conversations: "
+                f"{insight['statement_snapshot']} Does that feel accurate to you?"
+            ),
+        }
+        return reflection_surfaced_in_reply(
+            str(latest_assistant["text"] or ""), legacy_payload
+        )
+
+    def commit_delivery(
+        self,
+        insight_id: str,
+        delivery_token: str,
+        session_id: str,
+        *,
+        require_stored_session: bool = False,
+        expected_generation: str | None = None,
+        delivery_turn_id: int | None = None,
+    ) -> bool:
+        """Atomically transition one queued insight to `delivered` once actually surfaced."""
+        if not insight_id or not delivery_token or not session_id:
+            return False
+        if insight_id.startswith("__unsynced__:"):
+            parts = insight_id.split(":")
+            if len(parts) != 4:
+                return False
+            _, raw_kind, raw_cid, raw_eid = parts
+            if raw_kind not in ("node", "edge"):
+                return False
+            if expected_generation is not None:
+                with self._connect() as connection:
+                    if owner_generation(connection) != expected_generation:
+                        return False
+            with expected_insight_generation(expected_generation):
+                self.sync_proposals()
+            with self._connect() as connection:
+                if (
+                    expected_generation is not None
+                    and owner_generation(connection) != expected_generation
+                ):
+                    return False
+                synced = connection.execute(
+                    """
+                    SELECT id FROM pending_insights
+                    WHERE claim_kind = ? AND claim_id = ? AND proposal_event_id = ?
+                    """,
+                    (raw_kind, int(raw_cid), int(raw_eid)),
+                ).fetchone()
+            if synced is None:
+                return False
+            insight_id = str(synced["id"])
+        now = _utc_now()
+        session_check = (
+            " AND EXISTS (SELECT 1 FROM sessions WHERE id = ?)"
+            if require_stored_session
+            else ""
+        )
+        try:
+            with self._connect() as connection:
+                with connection:
+                    cursor = connection.execute(
+                        """
+                        UPDATE pending_insights SET state = 'delivered',
+                            delivery_token = ?, delivery_session_id = ?,
+                            delivered_at = ?, snoozed_until = NULL, updated_at = ?
+                        WHERE id = ?
+                          AND (
+                              state = 'queued'
+                              OR (state = 'snoozed' AND snoozed_until <= ?)
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM pending_insights
+                              WHERE state = 'delivered' AND delivery_session_id = ?
+                          )
+                        """
+                        + session_check,
+                        (
+                            delivery_token,
+                            session_id,
+                            now,
+                            now,
+                            insight_id,
+                            now,
+                            session_id,
+                            *((session_id,) if require_stored_session else ()),
+                        ),
+                    )
+                    if cursor.rowcount != 1:
+                        return False
+                    if (
+                        expected_generation is not None
+                        and owner_generation(connection) != expected_generation
+                    ):
+                        raise _GenerationMismatch
+                    claim_row = connection.execute(
+                        "SELECT claim_kind, claim_id FROM pending_insights WHERE id = ?",
+                        (insight_id,),
+                    ).fetchone()
+                    if claim_row is None or not self._claim_valid_for_insight_tx(
+                        connection,
+                        cast(ClaimKind, claim_row["claim_kind"]),
+                        int(claim_row["claim_id"]),
+                    ):
+                        raise _DeliveryRejected
+                    details = (
+                        {"turn_id": delivery_turn_id}
+                        if delivery_turn_id is not None
+                        else None
+                    )
+                    self._history(
+                        connection, insight_id, "delivered", session_id, details=details
+                    )
+        except (_GenerationMismatch, _DeliveryRejected):
+            return False
+        _record_transition("delivered")
+        self._record_queue_depth()
+        return True
+
     def resolve_conversational(
-        self, session_id: str, user_text: str
+        self,
+        session_id: str,
+        user_text: str,
+        *,
+        commit: bool | None = None,
+        expected_generation: str | None = None,
+        require_stored_assistant: bool = False,
     ) -> InsightRecord | None:
         """Resolve only latest unresolved insight just raised in this session."""
         normalized = _normalize_reply(user_text)
         if normalized in _CONFIRM:
-            target: InsightState = "confirmed"
+            target: Literal["confirmed", "rejected", "snoozed"] = "confirmed"
         elif normalized in _REJECT:
             target = "rejected"
         elif normalized in _SNOOZE:
             target = "snoozed"
         else:
             return None
+        should_commit = (
+            not _DEFER_INSIGHT_DELIVERY.get() if commit is None else commit
+        )
+        effective_gen = (
+            _DEFER_INSIGHT_GENERATION.get()
+            if expected_generation is None
+            else expected_generation
+        )
         with self._connect() as connection:
+            if (
+                effective_gen is not None
+                and owner_generation(connection) != effective_gen
+            ):
+                return None
             row = connection.execute(
                 """
                 SELECT * FROM pending_insights
@@ -365,66 +2398,119 @@ class InsightService:
                 """,
                 (session_id,),
             ).fetchone()
-        if row is None:
-            return None
-        insight = self._shape(row)
-        if target == "confirmed":
-            resolved = (
-                self.model.confirm_node(
-                    insight["claim_id"],
-                    session_id=session_id,
-                    delivery_id=insight["delivery_token"],
-                )
-                if insight["claim_kind"] == "node"
-                else self.model.confirm_edge(
-                    insight["claim_id"],
-                    session_id=session_id,
-                    delivery_id=insight["delivery_token"],
-                )
-            )
-        elif target == "rejected":
-            resolved = (
-                self.model.reject_node(
-                    insight["claim_id"],
-                    session_id=session_id,
-                    delivery_id=insight["delivery_token"],
-                )
-                if insight["claim_kind"] == "node"
-                else self.model.reject_edge(
-                    insight["claim_id"],
-                    session_id=session_id,
-                    delivery_id=insight["delivery_token"],
-                )
-            )
-        else:
-            resolved = True
-        if not resolved:
-            return None
+            if row is None:
+                return None
+            insight = self._shape(row)
+            if not self._delivery_is_immediately_preceding_tx(
+                connection,
+                session_id,
+                insight,
+                user_text=user_text,
+                require_stored_assistant=require_stored_assistant,
+            ):
+                return None
+            if target in {"confirmed", "rejected"} and not self._claim_valid_for_insight_tx(
+                connection, insight["claim_kind"], insight["claim_id"]
+            ):
+                return None
+        if not should_commit:
+            preview = dict(insight)
+            preview["state"] = target
+            return cast(InsightRecord, preview)
+        return self.commit_resolution(
+            insight["id"],
+            target,
+            session_id,
+            expected_generation=effective_gen,
+            user_text=user_text,
+            require_stored_assistant=require_stored_assistant,
+        )
+
+    def commit_resolution(
+        self,
+        insight_id: str,
+        target: Literal["confirmed", "rejected", "snoozed"],
+        session_id: str,
+        *,
+        expected_generation: str | None = None,
+        reply_turn_id: int | None = None,
+        user_text: str | None = None,
+        require_stored_assistant: bool = False,
+    ) -> InsightRecord | None:
+        """Commit claim resolution and queue receipt in one generation-fenced transaction."""
         now = _utc_now()
         snoozed_until = (
             (datetime.now(UTC) + timedelta(days=7)).isoformat()
             if target == "snoozed"
             else None
         )
-        with self._connect() as connection:
-            with connection:
-                connection.execute(
-                    """
-                    UPDATE pending_insights SET state = ?, snoozed_until = ?,
-                        resolved_at = ?, updated_at = ? WHERE id = ?
-                    """,
-                    (
-                        target,
-                        snoozed_until,
-                        None if target == "snoozed" else now,
-                        now,
-                        insight["id"],
-                    ),
-                )
-                self._history(connection, insight["id"], target, session_id)
-                updated = connection.execute(
-                    "SELECT * FROM pending_insights WHERE id = ?", (insight["id"],)
-                ).fetchone()
+        try:
+            with self._connect() as connection:
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    if (
+                        expected_generation is not None
+                        and owner_generation(connection) != expected_generation
+                    ):
+                        raise _GenerationMismatch
+                    row = connection.execute(
+                        """
+                        SELECT * FROM pending_insights
+                        WHERE id = ? AND state = 'delivered' AND delivery_session_id = ?
+                        """,
+                        (insight_id, session_id),
+                    ).fetchone()
+                    if row is None:
+                        return None
+                    insight = self._shape(row)
+                    if not self._delivery_is_immediately_preceding_tx(
+                        connection,
+                        session_id,
+                        insight,
+                        exclude_reply_turn_id=reply_turn_id,
+                        user_text=user_text,
+                        require_stored_assistant=require_stored_assistant,
+                    ):
+                        return None
+                    if target in {"confirmed", "rejected"}:
+                        if not self._claim_valid_for_insight_tx(
+                            connection, insight["claim_kind"], insight["claim_id"]
+                        ):
+                            return None
+                        resolved = self.model.resolve_claim_tx(
+                            connection,
+                            insight["claim_kind"],
+                            insight["claim_id"],
+                            cast(Literal["confirmed", "rejected"], target),
+                            session_id=session_id,
+                            delivery_id=insight["delivery_token"],
+                            require_proposed=True,
+                        )
+                        if not resolved:
+                            return None
+                    cursor = connection.execute(
+                        """
+                        UPDATE pending_insights SET state = ?, snoozed_until = ?,
+                            resolved_at = ?, updated_at = ?
+                        WHERE id = ? AND state = 'delivered' AND delivery_session_id = ?
+                        """,
+                        (
+                            target,
+                            snoozed_until,
+                            None if target == "snoozed" else now,
+                            now,
+                            insight["id"],
+                            session_id,
+                        ),
+                    )
+                    if cursor.rowcount != 1:
+                        raise _GenerationMismatch
+                    self._history(connection, insight["id"], target, session_id)
+                    updated = connection.execute(
+                        "SELECT * FROM pending_insights WHERE id = ?", (insight["id"],)
+                    ).fetchone()
+        except _GenerationMismatch:
+            return None
         _record_transition(cast(InsightMetricState, target))
         self._record_queue_depth()
         return self._shape(updated)
@@ -464,9 +2550,13 @@ class InsightService:
             row = connection.execute(
                 "SELECT * FROM pending_insights WHERE id = ?", (insight_id,)
             ).fetchone()
-        if row is None or row["state"] not in {"queued", "delivered", "snoozed"}:
-            return None
-        insight = self._shape(row)
+            if row is None or row["state"] not in {"queued", "delivered", "snoozed"}:
+                return None
+            insight = self._shape(row)
+            if not self._claim_valid_for_insight_tx(
+                connection, insight["claim_kind"], insight["claim_id"]
+            ):
+                return None
         delivery_id = insight["delivery_token"]
         if insight["claim_kind"] == "node":
             changed = (
@@ -534,7 +2624,12 @@ class InsightService:
             ),
             None,
         )
-        if active is not None:
+        claim = (
+            self.model.get_node(claim_id)
+            if claim_kind == "node"
+            else self.model.get_edge(claim_id)
+        )
+        if active is not None and claim is not None and claim["status"] == "proposed":
             return self.resolve(active["id"], target) is not None
         if claim_kind == "node":
             callback = (
@@ -550,6 +2645,8 @@ class InsightService:
             )
         changed = callback(claim_id)
         if changed:
+            if active is not None:
+                self.dismiss(active["id"])
             _record_transition(target)
             self._record_queue_depth()
         return changed
@@ -606,14 +2703,21 @@ class InsightService:
         insight_id: str,
         event_type: str,
         session_id: str | None,
+        *,
+        details: Mapping[str, object] | None = None,
     ) -> None:
+        encoded = (
+            json.dumps(dict(details), separators=(",", ":"))
+            if details is not None
+            else "{}"
+        )
         connection.execute(
             """
             INSERT INTO insight_history (
                 insight_id, event_type, session_id, details_json, created_at
-            ) VALUES (?, ?, ?, '{}', ?)
+            ) VALUES (?, ?, ?, ?, ?)
             """,
-            (insight_id, event_type, session_id, _utc_now()),
+            (insight_id, event_type, session_id, encoded, _utc_now()),
         )
 
 
@@ -643,11 +2747,13 @@ async def session_recap(
     if not turns:
         return ""
     transcript = render_transcript(turns)
+    language_code = dominant_turn_language(turns)
+    language_name = _RECAP_LANGUAGES.get(language_code, "the user's language")
     return (
         await recapper(transcript)
         if recapper is not None
         else await complete(
-            RECAP_PROMPT,
+            RECAP_PROMPT.format(language=language_name),
             transcript,
             max_tokens=160,
             operation=InteractionOperation.RECAP,
@@ -660,8 +2766,11 @@ __all__ = [
     "InsightRecord",
     "InsightService",
     "cross_session_patterns",
+    "deferred_insight_delivery",
+    "expected_insight_generation",
     "next_insight_for_topic",
     "pending_insights",
+    "reflection_surfaced_in_reply",
     "session_recap",
     "should_raise_now",
 ]

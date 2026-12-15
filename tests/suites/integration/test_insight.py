@@ -242,3 +242,120 @@ def test_insight_unexpected_exception_does_not_emit_content_or_false_state(
         service.sync_proposals()
 
     assert metric_calls == []
+
+
+def test_spanish_si_confirms_insight_never_initiate_blocks_queue_and_recap_targets_language(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = UserModel(tmp_path)
+    service = insight.InsightService(model)
+
+    # 1. Spanish "Sí" (with accent) must confirm a delivered insight.
+    lunch_id: int | None = None
+    for sid in ("s1", "s1", "s2"):
+        lunch_id = model.upsert_node("pattern", "Skips lunch when busy.", session_id=sid)
+    assert lunch_id is not None
+    assert model.propose(lunch_id)
+    delivered = service.next_for_topic("lunch busy", "es-session")
+    assert delivered is not None
+    resolved = service.resolve_conversational("es-session", "¡Sí!")
+    assert resolved is not None
+    assert resolved["state"] == "confirmed"
+    node = model.get_node(lunch_id)
+    assert node is not None
+    assert node["status"] == "confirmed"
+
+    # 2. Queued insight matching an unraised never_initiate boundary (or node flag)
+    # must NOT be delivered via lexical overlap.
+    model.add_boundary("never_initiate", "salary")
+    priv_id: int | None = None
+    for sid in ("s3", "s3", "s4"):
+        priv_id = model.upsert_node(
+            "pattern", "Worries about salary negotiations at work.", session_id=sid
+        )
+    assert priv_id is not None
+    assert model.propose(priv_id)
+    blocked = service.next_for_topic("work negotiations stress", "priv-session")
+    assert blocked is None, "never_initiate topic leaked through queued insight lexical overlap"
+
+    # 3. session_recap targets the dominant user language (Spanish / Portuguese).
+    prompts: list[str] = []
+
+    async def fake_complete(system: str, _user: str, **_kwargs: object) -> str:
+        prompts.append(system)
+        return "Hablamos sobre el trabajo."
+
+    monkeypatch.setattr(insight, "complete", fake_complete)
+    recap = asyncio.run(
+        insight.session_recap(
+            [
+                {"role": "user", "language": "es", "text": "Hoy tuve mucho trabajo."},
+                {"role": "assistant", "language": "es", "text": "Te escucho."},
+            ]
+        )
+    )
+    assert recap == "Hablamos sobre el trabajo."
+    assert "Spanish" in prompts[0]
+
+
+def test_edge_insight_typed_identity_privacy_status_and_node_only_explicit_raise(
+    tmp_path: Path,
+) -> None:
+    """Finding #11: typed claim IDs, edge endpoint/status guards, and node-only explicit raise."""
+    from tests.suites.integration.test_context import SemanticTestEmbedder
+    from therapy.knowledge.context import ContextAssembler
+    from therapy.knowledge.insight import InsightService
+    from therapy.memory import MemoryStore
+
+    store = MemoryStore(tmp_path)
+    model = UserModel(tmp_path)
+    service = InsightService(model)
+
+    # Node 1 is confirmed and walked on "garden"; edge 1 is proposed between nodes 2 & 3 on unrelated "violin".
+    n1 = model.add_user_statement("pattern", "Enjoys tending the garden.")
+    n2 = model.add_user_statement("pattern", "Practices violin scales.")
+    n3 = model.add_user_statement("pattern", "Feels calm after recitals.")
+    assert n1 == 1
+    assert n2 is not None
+    assert n3 is not None
+    e1: int | None = None
+    for sid in ("s1", "s1", "s2"):
+        e1 = model.upsert_edge(
+            n2, n3, "supports", statement="Violin practice builds recital calm.", session_id=sid
+        )
+    assert e1 == 1
+    assert model.propose_edge(e1)
+    service.sync_proposals()
+
+    assembler = ContextAssembler(
+        model, store, embedder=SemanticTestEmbedder(), insight_service=service
+    )
+    walk = assembler.assemble("tending the garden", "garden-session")
+    assert any(n["id"] == 1 for n in walk["graph"]["walk_nodes"])
+    assert walk["insight"] is None, "node 1 in walk collided with unrelated edge 1"
+
+    # Edge with a private endpoint must not be delivered unless raised.
+    model.edit_node(n2, never_initiate=True)
+    assert service.next_for_topic("recital calm", "priv-edge-session") is None
+
+    # Degrade edge to needs_revalidation -> must not be delivered.
+    model.edit_node(n2, never_initiate=False)
+    model.delete_session_evidence("s2")
+    assert model.get_edge(e1)["status"] == "needs_revalidation"  # type: ignore[index]
+    assert service.next_for_topic("violin recital calm", "stale-edge-session") is None
+
+    # Node-only never_initiate (no global topic rule): ineligible on unrelated topic,
+    # eligible when user explicitly raises its words.
+    pnode: int | None = None
+    for sid in ("s3", "s3", "s4"):
+        pnode = model.upsert_node(
+            "pattern", "Gets anxious before dentist appointments.", session_id=sid
+        )
+    assert pnode is not None
+    assert model.propose(pnode)
+    model.edit_node(pnode, never_initiate=True)
+    service.sync_proposals()
+    assert service.next_for_topic("weekend plans", "node-only-1") is None
+    raised = service.next_for_topic("dentist appointments", "node-only-2")
+    assert raised is not None
+    assert raised["claim_id"] == pnode

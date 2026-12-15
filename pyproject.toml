@@ -30,6 +30,7 @@ dependencies = [
   # Installs everywhere, including Intel-mac dev hosts; overrides below pin
   # pipecat's unconditional dependencies to available macOS x86_64 wheels.
   "pipecat-ai[silero,webrtc,whisper]~=1.5.0",
+  "pyld>=3.3.0,<4",
   "pymupdf>=1.26,<2.0",
   "python-multipart>=0.0.20,<1.0",
   "pytesseract>=0.3.13,<1.0",

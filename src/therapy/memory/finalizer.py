@@ -9,11 +9,15 @@ import os
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 from therapy.knowledge import distill as knowledge_distill
 from therapy.knowledge.insight import session_recap
-from therapy.knowledge.user_model import SessionLeaseRevokedError, UserModel
+from therapy.knowledge.user_model import (
+    SessionLeaseRevokedError,
+    UserModel,
+    boundary_matches,
+)
 from therapy.memory.lease import SessionStanding
 from therapy.memory.store import MemoryStore
 from therapy.memory.summarizer import entitle, make_summarizer
@@ -71,12 +75,21 @@ def reconnect_grace_secs() -> float:
     return 5.0
 
 
+type ArtifactOutcome = Literal[
+    "succeeded", "failed", "suppressed", "skipped", "lease_revoked"
+]
+
+
 @dataclass(frozen=True, slots=True)
 class _SessionArtifacts:
     summary: str | None
     distillation: knowledge_distill.DistillResult
     recap: str | None
     title: str | None
+    summary_outcome: ArtifactOutcome = "succeeded"
+    distill_outcome: ArtifactOutcome = "succeeded"
+    recap_outcome: ArtifactOutcome = "succeeded"
+    title_outcome: ArtifactOutcome = "succeeded"
 
 
 async def _default_summary(turns: SessionTurns) -> str:
@@ -217,8 +230,12 @@ async def finish_what_the_last_run_left(
     waiting = await run_in_thread(
         WorkloadClass.BACKGROUND, store.sessions_awaiting_finalization
     )
+    retriable = await run_in_thread(
+        WorkloadClass.BACKGROUND, store.sessions_needing_artifact_retry
+    )
+    pending_sessions = list(dict.fromkeys([*waiting, *retriable]))
     finished: list[str] = []
-    for session_id in waiting:
+    for session_id in pending_sessions:
         if (
             is_hosted(session_id)
             or is_scheduled(session_id)
@@ -277,6 +294,7 @@ async def generate_session_artifacts(
     distill: DistillationGenerator = _default_distillation,
     recap: TextArtifactGenerator = session_recap,
     title: TextArtifactGenerator = entitle,
+    skip_artifacts: frozenset[str] = frozenset(),
 ) -> _SessionArtifacts:
     """Generate independent finalization artifacts without failure coupling."""
 
@@ -300,50 +318,200 @@ async def generate_session_artifacts(
             error_type=type(exc).__name__,
         )
 
+    has_user_turns = any(turn.get("role") == "user" for turn in turns)
+
+    def live_eligible_turns() -> list[Mapping[str, object]]:
+        patterns = model.never_store_topics()
+        if not patterns:
+            return list(turns)
+        return [
+            turn
+            for turn in turns
+            if not any(
+                boundary_matches(pattern, str(turn.get("text") or ""))
+                for pattern in patterns
+            )
+        ]
+
     summary_value: str | None = None
     distilled = knowledge_distill.DistillResult(run_id="not-run")
     recap_value: str | None = None
     title_value: str | None = None
-    # Every one of these is the reply model under another name, on the one
-    # server that answers one request at a time. They wait for the owner, and
-    # give way to them mid-sentence — see `_once_nobody_is_waiting`.
-    try:
-        with broad_span("voice.finalize", component="voice", operation="summary"):
-            summary_value = (
-                await _once_nobody_is_waiting(lambda: summarize(turns))
-            ).strip() or None
-        artifact_outcome("summary", "success")
-    except Exception as exc:
-        artifact_failed("summary", exc)
-    try:
-        with broad_span("voice.finalize", component="voice", operation="distill"):
-            distilled = await _once_nobody_is_waiting(
-                lambda: distill(model, turns, session_id)
-            )
-        artifact_outcome("distill", "success")
-    except SessionLeaseRevokedError:
-        artifact_outcome("distill", "lease_revoked")
-    except Exception as exc:
-        artifact_failed("distill", exc)
-    try:
-        with broad_span("voice.finalize", component="voice", operation="recap"):
-            recap_result = await _once_nobody_is_waiting(lambda: recap(turns))
-        recap_value = recap_result.strip() or None if recap_result else None
-        artifact_outcome("recap", "success")
-    except Exception as exc:
-        artifact_failed("recap", exc)
-    try:
-        with broad_span("voice.finalize", component="voice", operation="title"):
-            title_result = await _once_nobody_is_waiting(lambda: title(turns))
-        title_value = title_result.strip() or None if title_result else None
-        artifact_outcome("title", "success")
-    except Exception as exc:
-        artifact_failed("title", exc)
+    summary_outcome: ArtifactOutcome = "skipped"
+    distill_outcome: ArtifactOutcome = "skipped"
+    recap_outcome: ArtifactOutcome = "skipped"
+    title_outcome: ArtifactOutcome = "skipped"
+
+    # Re-filter turns against live never_store boundaries INSIDE each admitted
+    # `_once_nobody_is_waiting` invocation so a policy added while waiting for a
+    # foreground turn to release the floor still fences the model call.
+    stage_suppressed = object()
+
+    if "summary" not in skip_artifacts:
+        pre_summary_turns = live_eligible_turns()
+        if has_user_turns and not any(
+            turn.get("role") == "user" for turn in pre_summary_turns
+        ):
+            summary_outcome = "suppressed"
+        else:
+            async def _run_summary() -> object:
+                stage_turns = live_eligible_turns()
+                if has_user_turns and not any(
+                    turn.get("role") == "user" for turn in stage_turns
+                ):
+                    return stage_suppressed
+                return await summarize(stage_turns)
+
+            try:
+                with broad_span("voice.finalize", component="voice", operation="summary"):
+                    raw_summary = await _once_nobody_is_waiting(_run_summary)
+                if raw_summary is stage_suppressed:
+                    summary_outcome = "suppressed"
+                else:
+                    candidate_summary = str(raw_summary).strip() or None
+                    if candidate_summary and model.is_never_store(candidate_summary):
+                        summary_outcome = "suppressed"
+                    elif candidate_summary:
+                        summary_value = candidate_summary
+                        summary_outcome = "succeeded"
+                    else:
+                        summary_outcome = "skipped"
+                    artifact_outcome("summary", "success")
+            except Exception as exc:
+                summary_outcome = "failed"
+                artifact_failed("summary", exc)
+
+    if "distill" not in skip_artifacts:
+        pre_distill_turns = live_eligible_turns()
+        if has_user_turns and not any(
+            turn.get("role") == "user" for turn in pre_distill_turns
+        ):
+            distill_outcome = "suppressed"
+        else:
+            async def _run_distill() -> object:
+                stage_turns = live_eligible_turns()
+                if has_user_turns and not any(
+                    turn.get("role") == "user" for turn in stage_turns
+                ):
+                    return stage_suppressed
+                return await distill(model, stage_turns, session_id)
+
+            try:
+                with broad_span("voice.finalize", component="voice", operation="distill"):
+                    raw_distill = await _once_nobody_is_waiting(_run_distill)
+                if raw_distill is stage_suppressed:
+                    distill_outcome = "suppressed"
+                else:
+                    assert isinstance(raw_distill, knowledge_distill.DistillResult)
+                    distilled = raw_distill
+                    distill_outcome = "succeeded"
+                    artifact_outcome("distill", "success")
+            except SessionLeaseRevokedError:
+                distill_outcome = "lease_revoked"
+                artifact_outcome("distill", "lease_revoked")
+            except Exception as exc:
+                distill_outcome = "failed"
+                artifact_failed("distill", exc)
+
+    if "recap" not in skip_artifacts:
+        pre_recap_turns = live_eligible_turns()
+        if has_user_turns and not any(
+            turn.get("role") == "user" for turn in pre_recap_turns
+        ):
+            recap_outcome = "suppressed"
+        else:
+            async def _run_recap() -> object:
+                stage_turns = live_eligible_turns()
+                if has_user_turns and not any(
+                    turn.get("role") == "user" for turn in stage_turns
+                ):
+                    return stage_suppressed
+                return await recap(stage_turns)
+
+            try:
+                with broad_span("voice.finalize", component="voice", operation="recap"):
+                    raw_recap = await _once_nobody_is_waiting(_run_recap)
+                if raw_recap is stage_suppressed:
+                    recap_outcome = "suppressed"
+                else:
+                    candidate_recap = (
+                        str(raw_recap).strip() or None if raw_recap else None
+                    )
+                    if candidate_recap and model.is_never_store(candidate_recap):
+                        recap_outcome = "suppressed"
+                    elif candidate_recap:
+                        recap_value = candidate_recap
+                        recap_outcome = "succeeded"
+                    else:
+                        recap_outcome = "skipped"
+                    artifact_outcome("recap", "success")
+            except Exception as exc:
+                recap_outcome = "failed"
+                artifact_failed("recap", exc)
+
+    if "title" not in skip_artifacts:
+        pre_title_turns = live_eligible_turns()
+        if has_user_turns and not any(
+            turn.get("role") == "user" for turn in pre_title_turns
+        ):
+            title_outcome = "suppressed"
+        else:
+            async def _run_title() -> object:
+                stage_turns = live_eligible_turns()
+                if has_user_turns and not any(
+                    turn.get("role") == "user" for turn in stage_turns
+                ):
+                    return stage_suppressed
+                return await title(stage_turns)
+
+            try:
+                with broad_span("voice.finalize", component="voice", operation="title"):
+                    raw_title = await _once_nobody_is_waiting(_run_title)
+                if raw_title is stage_suppressed:
+                    title_outcome = "suppressed"
+                else:
+                    candidate_title = (
+                        str(raw_title).strip() or None if raw_title else None
+                    )
+                    if candidate_title and model.is_never_store(candidate_title):
+                        title_outcome = "suppressed"
+                    elif candidate_title:
+                        title_value = candidate_title
+                        title_outcome = "succeeded"
+                    else:
+                        title_outcome = "skipped"
+                    artifact_outcome("title", "success")
+            except Exception as exc:
+                title_outcome = "failed"
+                artifact_failed("title", exc)
+
+    # Final fence against boundaries added while later stages ran.
+    final_patterns = model.never_store_topics()
+    if final_patterns:
+        if summary_value and any(
+            boundary_matches(p, summary_value) for p in final_patterns
+        ):
+            summary_value = None
+            summary_outcome = "suppressed"
+        if recap_value and any(
+            boundary_matches(p, recap_value) for p in final_patterns
+        ):
+            recap_value = None
+            recap_outcome = "suppressed"
+        if title_value and any(
+            boundary_matches(p, title_value) for p in final_patterns
+        ):
+            title_value = None
+            title_outcome = "suppressed"
     return _SessionArtifacts(
         summary=summary_value,
         distillation=distilled,
         recap=recap_value,
         title=title_value,
+        summary_outcome=summary_outcome,
+        distill_outcome=distill_outcome,
+        recap_outcome=recap_outcome,
+        title_outcome=title_outcome,
     )
 
 
@@ -479,45 +647,120 @@ async def _finalize_under_one_lease(
     summary: str | None = None
     title: str | None = None
     recap: str | None = None
+    summary_outcome: ArtifactOutcome = "skipped"
+    distill_outcome: ArtifactOutcome = "skipped"
+    recap_outcome: ArtifactOutcome = "skipped"
+    title_outcome: ArtifactOutcome = "skipped"
+    existing_states = await run_in_thread(
+        WorkloadClass.BACKGROUND, store.artifact_states, session_id
+    )
+    existing_session = await run_in_thread(
+        WorkloadClass.BACKGROUND, store.session, session_id
+    )
+    skip_set: set[str] = {
+        art
+        for art, info in existing_states.items()
+        if info.get("status") == "suppressed"
+    }
+    if existing_session is not None and existing_session.get("ended_at") is not None:
+        if existing_session.get("summary") is not None:
+            skip_set.add("summary")
+        if existing_session.get("recap") is not None:
+            skip_set.add("recap")
+        if (
+            existing_session.get("title") is not None
+            and existing_states.get("title", {}).get("status") != "failed"
+        ):
+            skip_set.add("title")
+        if existing_states.get("distill", {}).get("status") == "succeeded":
+            skip_set.add("distill")
+        # Never spend extra attempts on sibling artifacts that have already exhausted retries.
+        for art, info in existing_states.items():
+            raw_attempts = info.get("attempts")
+            if (
+                info.get("status") in {"failed", "pending_graduation"}
+                and isinstance(raw_attempts, int)
+                and raw_attempts >= 3
+            ):
+                if art == "distill":
+                    ver = str(info.get("extractor_version") or "")
+                    if ver and ver != knowledge_distill.EXTRACTOR_VERSION:
+                        continue
+                skip_set.add(art)
+    skip_artifacts = frozenset(skip_set)
     if turns:
         if test_mode:
             from therapy.acceptance import ScriptedLLM
 
             scripted = ScriptedLLM()
-            last_user_text = next(
-                (
-                    str(turn["text"])
-                    for turn in reversed(turns)
-                    if turn["role"] == "user"
-                ),
-                "Conversation",
-            )
-            summary = f"The user said: {last_user_text}"
-            try:
-                await knowledge_distill.distill_session(
-                    user_model,
-                    turns,
-                    session_id,
-                    extractor=scripted.extract,
-                    judger=scripted.judge,
-                    extractor_version="pipecat-acceptance-v1",
-                    lease_g=lease_g,
+            patterns = user_model.never_store_topics()
+            eligible = [
+                turn
+                for turn in turns
+                if not any(
+                    boundary_matches(p, str(turn.get("text") or "")) for p in patterns
                 )
-            except SessionLeaseRevokedError:
-                _record_lease_revoked()
-                return True
-            recap = f"You reflected on: {last_user_text}"
-            title = "Acceptance conversation"
+            ]
+            eligible_user = [
+                turn for turn in eligible if turn.get("role") == "user"
+            ]
+            if not eligible_user:
+                summary_outcome = "suppressed"
+                distill_outcome = "suppressed"
+                recap_outcome = "suppressed"
+                title_outcome = "suppressed"
+            else:
+                last_user_text = str(eligible_user[-1]["text"])
+                if "summary" not in skip_artifacts:
+                    summary = f"The user said: {last_user_text}"
+                    summary_outcome = "succeeded"
+                if "distill" not in skip_artifacts:
+                    try:
+                        await knowledge_distill.distill_session(
+                            user_model,
+                            eligible,
+                            session_id,
+                            extractor=scripted.extract,
+                            judger=scripted.judge,
+                            extractor_version="pipecat-acceptance-v1",
+                            lease_g=lease_g,
+                        )
+                        distill_outcome = "succeeded"
+                    except SessionLeaseRevokedError:
+                        _record_lease_revoked()
+                        return True
+                if "recap" not in skip_artifacts:
+                    recap = f"You reflected on: {last_user_text}"
+                    recap_outcome = "succeeded"
+                if "title" not in skip_artifacts:
+                    title = "Acceptance conversation"
+                    title_outcome = "succeeded"
         else:
             from therapy.dialogue.dispatch import background_reply_source
 
             with background_reply_source(store.data_dir, session_id, account_id=account_id):
-                artifacts = await generate_session_artifacts(
-                    turns, user_model, session_id, distill=_distillation_under(lease_g)
-                )
+                if skip_artifacts:
+                    artifacts = await generate_session_artifacts(
+                        turns,
+                        user_model,
+                        session_id,
+                        distill=_distillation_under(lease_g),
+                        skip_artifacts=skip_artifacts,
+                    )
+                else:
+                    artifacts = await generate_session_artifacts(
+                        turns,
+                        user_model,
+                        session_id,
+                        distill=_distillation_under(lease_g),
+                    )
             summary = artifacts.summary
             recap = artifacts.recap
             title = artifacts.title
+            summary_outcome = artifacts.summary_outcome
+            distill_outcome = artifacts.distill_outcome
+            recap_outcome = artifacts.recap_outcome
+            title_outcome = artifacts.title_outcome
     # Guarded, not merely truthy: a failed or junk generation must leave the
     # provisional title from the opening line standing. Blanking a working
     # title is strictly worse than never upgrading it, and `entitle` returns
@@ -538,6 +781,57 @@ async def _finalize_under_one_lease(
             recap,
             lease_g=lease_g,
         )
+    # Persist failed/suppressed artifact states under the lease BEFORE closing the
+    # session so an interruption right after `end_session` never loses retry debt.
+    pre_close_states = await run_in_thread(
+        WorkloadClass.BACKGROUND, store.artifact_states, session_id
+    )
+    artifact_outcomes: tuple[
+        tuple[Literal["summary", "recap", "title", "distill"], ArtifactOutcome], ...
+    ] = (
+        ("summary", summary_outcome),
+        ("recap", recap_outcome),
+        ("title", title_outcome),
+        ("distill", distill_outcome),
+    )
+    for artifact_name, outcome in artifact_outcomes:
+        if outcome not in {"failed", "suppressed"}:
+            continue
+        current = pre_close_states.get(artifact_name, {}).get("status")
+        if current == "suppressed" and outcome != "suppressed":
+            continue
+        if outcome == "failed":
+            next_status: Literal[
+                "succeeded", "failed", "suppressed", "pending_graduation"
+            ] = (
+                "pending_graduation"
+                if artifact_name == "distill" and current == "pending_graduation"
+                else "failed"
+            )
+            await run_in_thread(
+                WorkloadClass.BACKGROUND,
+                store.record_artifact_state,
+                session_id,
+                artifact_name,
+                next_status,
+                increment_attempts=True,
+                extractor_version=knowledge_distill.EXTRACTOR_VERSION
+                if artifact_name == "distill"
+                else "",
+                lease_g=lease_g,
+            )
+        else:
+            await run_in_thread(
+                WorkloadClass.BACKGROUND,
+                store.record_artifact_state,
+                session_id,
+                artifact_name,
+                "suppressed",
+                extractor_version=knowledge_distill.EXTRACTOR_VERSION
+                if artifact_name == "distill"
+                else "",
+                lease_g=lease_g,
+            )
     closed = await run_in_thread(
         WorkloadClass.BACKGROUND,
         store.end_session,
@@ -548,6 +842,28 @@ async def _finalize_under_one_lease(
     if not closed:
         _record_lease_revoked()
         return True
+    # Record succeeded states after the lease-fenced close without clobbering any
+    # 'suppressed' recorded during write fencing.
+    latest_states = await run_in_thread(
+        WorkloadClass.BACKGROUND, store.artifact_states, session_id
+    )
+    for artifact_name, outcome in artifact_outcomes:
+        if outcome != "succeeded":
+            continue
+        current = latest_states.get(artifact_name, {}).get("status")
+        if current == "suppressed":
+            continue
+        await run_in_thread(
+            WorkloadClass.BACKGROUND,
+            store.record_artifact_state,
+            session_id,
+            artifact_name,
+            "succeeded",
+            extractor_version=knowledge_distill.EXTRACTOR_VERSION
+            if artifact_name == "distill"
+            else "",
+            lease_g=lease_g,
+        )
     elapsed = clock.measure(started)
     if elapsed is None:
         # The clock went backwards across the finalization, so how long it took

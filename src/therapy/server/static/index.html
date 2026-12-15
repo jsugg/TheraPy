@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0B0F0E">
-  <meta name="therapy-shell-version" content="therapy-shell-v104">
+  <meta name="therapy-shell-version" content="therapy-shell-v108">
   <title>TheraPy</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -350,11 +350,11 @@
 
           <section class="workspace-card" aria-labelledby="boundaries-heading">
             <h3 id="boundaries-heading" data-i18n="limitsTitle">Limits</h3>
-            <p data-i18n="limitsDesc">Rules the companion keeps. Add a topic to never store, or one to never raise first.</p>
+            <p data-i18n="limitsDesc">Rules the companion keeps. Exclude a topic from memories and summaries, or tell the companion never to raise it first. Past chats stay in History until you delete them.</p>
             <form id="boundary-form" class="filter-row">
               <label><span data-i18n="rule">Rule</span>
                 <select id="boundary-kind">
-                  <option value="never_store" data-i18n="boundaryKindNeverStore">Never store a topic</option>
+                  <option value="never_store" data-i18n="boundaryKindNeverStore">Never remember a topic</option>
                   <option value="never_initiate" data-i18n="boundaryKindNeverInitiate">Never raise a topic first</option>
                 </select></label>
               <label><span data-i18n="topicOrPhrase">Topic or phrase</span> <input id="boundary-value" maxlength="500" required data-i18n-placeholder="boundaryExample" placeholder="For example: work"></label>

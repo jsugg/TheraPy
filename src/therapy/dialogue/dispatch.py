@@ -198,7 +198,14 @@ async def qualified_reply_outcome(
                 safety_action |= dispatch.override.safety_action
     except (InferenceRouteUnavailable, ProviderQuotaOrAuthError):
         return QualifiedReply(unavailable_reply(dispatch.context.locale, dispatch), safety_action)
-    except Exception:
+    except Exception as exc:
+        from therapy.memory.store import (
+            AnswerMembershipConflict,
+            StaleTranscriptGenerationError,
+        )
+
+        if isinstance(exc, (AnswerMembershipConflict, StaleTranscriptGenerationError)):
+            raise
         # Provider and verifier failures can contain request data.
         pass
     return QualifiedReply(reply_fallback(dispatch.context.locale, dispatch), safety_action)
