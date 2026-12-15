@@ -224,7 +224,7 @@ def _refill_certificate_pool() -> None:
     dtls_certificates.fill()
 
 
-def _start_emotion_readings() -> None:
+def _prepare_emotion_client() -> None:
     from therapy.integrations.pipecat.pipeline import start_emotion_readings
 
     start_emotion_readings()
@@ -276,7 +276,7 @@ _WARMUP: Final[tuple[tuple[str, Callable[[], None]], ...]] = (
 def _warmup_steps() -> tuple[tuple[str, Callable[[], None]], ...]:
     from therapy.perception.ser_switch import emotion_enabled
 
-    return (*_WARMUP, ("emotion", _start_emotion_readings)) if emotion_enabled(os.environ) else _WARMUP
+    return (*_WARMUP, ("emotion", _prepare_emotion_client)) if emotion_enabled(os.environ) else _WARMUP
 
 
 def _rss_mb() -> float:

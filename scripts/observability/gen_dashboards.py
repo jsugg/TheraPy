@@ -132,6 +132,17 @@ DASHBOARDS: dict[str, JsonObject] = {
                 "histogram_quantile(0.95, sum(rate(therapy_tts_time_to_first_audio_seconds_bucket[5m])) by (le, language_group))",
                 grid=g(12, 16),
             ),
+            timeseries(
+                "SER lookups at reply dispatch by result",
+                "sum(rate(therapy_ser_boundary_seconds_count[5m])) by (result)",
+                unit="ops",
+                grid=g(0, 24),
+            ),
+            timeseries(
+                "SER lookup p95 at reply dispatch",
+                "histogram_quantile(0.95, sum(rate(therapy_ser_boundary_seconds_bucket[5m])) by (le, result))",
+                grid=g(12, 24),
+            ),
         ],
     ),
     "persistence-memory": dashboard(
@@ -300,7 +311,7 @@ DASHBOARDS: dict[str, JsonObject] = {
         [
             timeseries(
                 "Process CPU utilization",
-                'process_cpu_utilization{service_name="therapy"}',
+                'process_cpu_utilization{service_name=~"therapy|therapy-ser"}',
                 unit="percentunit",
                 grid=g(0, 0),
             ),
@@ -521,6 +532,53 @@ DASHBOARDS: dict[str, JsonObject] = {
                     "vectors yields nothing when either side is empty, which would silently "
                     "pin a release gate at no-data."
                 ),
+            ),
+            row("Speech emotion recognition", grid=g(0, 89, 24, 1)),
+            timeseries(
+                "Accepted SER turns by path and outcome",
+                "sum(rate(therapy_ser_turns_total[5m])) by (path, status)",
+                unit="ops",
+                grid=g(0, 90),
+            ),
+            timeseries(
+                "SER jobs discarded by reason",
+                "sum(rate(therapy_ser_shed_total[5m])) by (reason)",
+                unit="ops",
+                grid=g(12, 90),
+            ),
+            timeseries(
+                "SER hop queue wait p95",
+                'histogram_quantile(0.95, sum(rate(therapy_executor_queue_wait_seconds_bucket{workload_class="ser_hop"}[5m])) by (le, kind))',
+                grid=g(0, 98),
+            ),
+            timeseries(
+                "SER hop execution p95",
+                'histogram_quantile(0.95, sum(rate(therapy_executor_task_seconds_bucket{workload_class="ser_hop"}[5m])) by (le, kind))',
+                grid=g(12, 98),
+            ),
+            timeseries(
+                "SER stream slots used and configured",
+                "therapy_ser_stream_slots",
+                unit="short",
+                grid=g(0, 106),
+            ),
+            timeseries(
+                "SER jobs waiting for offline inference",
+                "therapy_ser_fallback_queue_depth",
+                unit="short",
+                grid=g(12, 106),
+            ),
+            timeseries(
+                "SER sidecar ready",
+                "therapy_ser_sidecar_ready",
+                unit="short",
+                grid=g(0, 114),
+            ),
+            timeseries(
+                "SER sidecar RSS",
+                'process_memory_usage{service_name="therapy-ser"}',
+                unit="bytes",
+                grid=g(12, 114),
             ),
         ],
     ),

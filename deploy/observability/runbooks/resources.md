@@ -14,8 +14,8 @@ supervision loop. Sustained RSS growth risks a protective container restart.
 ## Safe queries (content-free)
 
 - `histogram_quantile(0.95, sum(rate(therapy_event_loop_lag_seconds_bucket[5m])) by (le))`
-- `changes(process_start_time_seconds{service_name="therapy"}[15m])`
-- `predict_linear(process_memory_usage{service_name="therapy"}[30m], 3600)`
+- `changes(process_start_time_seconds{service_name=~"therapy|therapy-ser"}[15m])`
+- `predict_linear(process_memory_usage{service_name=~"therapy|therapy-ser"}[30m], 3600)`
 - Dashboard 5 (reliability).
 
 ## First three commands
@@ -31,6 +31,8 @@ docker compose logs --since 30m therapy | grep -E 'recovery\.|watchdog\.|resourc
 Bound or defer the classified workload causing lag. For memory growth, capture a
 content-free process profile and allocation totals before reducing concurrency.
 Confirm the restart reason before changing the memory limit.
+
+With SER enabled, `therapy_ser_sidecar_ready` stays at zero during startup or loss. Check `ser.sidecar_state` events and the SER sidecar RSS and hop latency panels. The server reports SER separately in `/ready` so voice replies continue during recovery.
 
 ## Restart and rollback boundary
 

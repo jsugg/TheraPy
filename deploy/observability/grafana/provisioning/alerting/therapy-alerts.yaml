@@ -304,6 +304,32 @@ groups:
               conditions:
                 - evaluator: {type: gt, params: [0.5]}
               refId: C
+      - uid: ser-sidecar-unready
+        title: Enabled SER sidecar has been unavailable for five minutes
+        condition: C
+        for: 5m
+        noDataState: OK
+        annotations:
+          runbook: deploy/observability/runbooks/resources.md
+          summary: Voice replies continue while the server cannot obtain tone readings.
+        labels: {severity: warning, group: resources}
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: prometheus
+            model:
+              expr: therapy_ser_sidecar_ready
+              instant: true
+              range: false
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: lt, params: [1]}
+              refId: C
       - uid: repeated-process-restarts
         title: Repeated therapy process restarts
         condition: C
@@ -317,7 +343,7 @@ groups:
             relativeTimeRange: {from: 1200, to: 0}
             datasourceUid: prometheus
             model:
-              expr: changes(process_start_time_seconds{service_name="therapy"}[15m])
+              expr: changes(process_start_time_seconds{service_name=~"therapy|therapy-ser"}[15m])
               instant: true
               range: false
               refId: A
@@ -342,7 +368,7 @@ groups:
             relativeTimeRange: {from: 2400, to: 0}
             datasourceUid: prometheus
             model:
-              expr: predict_linear(process_memory_usage{service_name="therapy"}[30m], 3600)
+              expr: predict_linear(process_memory_usage{service_name=~"therapy|therapy-ser"}[30m], 3600)
               instant: true
               range: false
               refId: A

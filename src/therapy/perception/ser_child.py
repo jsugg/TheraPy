@@ -26,11 +26,12 @@ import json
 import os
 import signal
 import sys
+from collections.abc import Callable
 
 _PR_SET_PDEATHSIG = 1
 
 
-def _end_with_owner(owner_pid: object) -> None:
+def arm_owner_death_signal(owner_pid: object, on_owner_loss: Callable[[], None] | None = None) -> None:
     """End this process group, SER's workers included, when TheraPy's process ends.
 
     The child leads its own process group so a timeout can end SER's workers
@@ -38,15 +39,24 @@ def _end_with_owner(owner_pid: object) -> None:
     """
 
     def end_group(signum: int, frame: object) -> None:
-        os.killpg(0, signal.SIGKILL)
+        try:
+            if on_owner_loss is not None and signum == death_signal:
+                on_owner_loss()
+        finally:
+            os.killpg(0, signal.SIGKILL)
 
-    signal.signal(signal.SIGTERM, end_group)
+    # Supervisor TERM also runs during a replacement. Only actual owner loss
+    # releases the shared directory the next incarnation needs.
+    death_signal = signal.SIGTERM if on_owner_loss is None else signal.SIGUSR1
+    signal.signal(death_signal, end_group)
+    if death_signal != signal.SIGTERM:
+        signal.signal(signal.SIGTERM, end_group)
     try:
-        ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_PDEATHSIG, signal.SIGTERM)
+        ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_PDEATHSIG, death_signal)
     except (AttributeError, OSError):
         pass
     if isinstance(owner_pid, int) and os.getppid() != owner_pid:
-        end_group(signal.SIGTERM, None)
+        end_group(death_signal, None)
 
 
 def _lower_the_workers() -> dict[str, int]:
@@ -77,7 +87,7 @@ def _lower_the_workers() -> dict[str, int]:
 
 def main() -> int:
     options = json.loads(sys.argv[1])
-    _end_with_owner(options.get("owner_pid"))
+    arm_owner_death_signal(options.get("owner_pid"))
     protocol = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8")
     os.dup2(2, 1)
 

@@ -6,8 +6,10 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 import time
-from collections.abc import Hashable, Sequence
+from collections.abc import AsyncGenerator, Callable, Hashable, Sequence
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -20,10 +22,11 @@ from pipecat.processors.frame_processor import FrameDirection
 
 from tests.suites.integration import test_voice_turn_pipeline as voice
 from tests.utils.fake_ser import FakeAnalyser, ser_record
+from tests.utils.type_contracts import MetricCall
 from therapy.integrations.pipecat import pipeline
 from therapy.memory import MemoryStore
 from therapy.memory.store import EmotionAnchor, RowDict
-from therapy.perception.ser_adapter import SWITCH, EmotionReadings, Reading
+from therapy.perception.ser_adapter import SWITCH, Analyser, EmotionReadings, Reading
 
 WORDS = "Voice path words."
 PCM = b"\x10\x27\xf0\xd8" * 800
@@ -38,6 +41,7 @@ def _stub_whisper(
     *,
     decoded_pcm: bytes = PCM,
     blocked_until: asyncio.Event | None = None,
+    ser_entered: threading.Event | None = None,
 ) -> None:
     # Drive the real language decision from the pinned STT service's decoded
     # result. The model and the transport speech bracket are the test doubles.
@@ -81,7 +85,10 @@ def _stub_whisper(
             )
             assert [decoded.text async for decoded in stt.run_stt(decoded_pcm)] == [words]
             readings = pipeline._emotion_readings[str(data_dir)]  # pyright: ignore[reportPrivateUsage]
-            assert await asyncio.to_thread(readings.wait_idle, 5)
+            if ser_entered is None:
+                assert await asyncio.to_thread(readings.wait_idle, 5)
+            else:
+                assert await asyncio.to_thread(ser_entered.wait, 5)
         await fake_release(processor, frame, direction)
 
     monkeypatch.setattr(pipeline, "UserTurnBuffer", buffer)
@@ -93,24 +100,27 @@ def _stub_whisper(
 
 
 def _voice_turn(
-    monkeypatch: pytest.MonkeyPatch, data_dir: Path, analyser: FakeAnalyser,
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, analyser: Analyser,
     *,
     utterances: Sequence[tuple[str, str | None, float]] = ((WORDS, "en", 0.99),),
     decoded_pcm: bytes = PCM,
     redact_before_reconcile: str | None = None,
     pin_writer: bool = False,
+    ser_entered: threading.Event | None = None,
+    on_dispatch: Callable[[], None] | None = None,
+    fault: Callable[[str], AbstractAsyncContextManager[None]] | None = None,
 ) -> tuple[list[list[dict[str, object]]], str]:
     """One named voice message, answered; the requests the model was given."""
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setenv(SWITCH, "1")
 
-    def from_environment(env: object) -> FakeAnalyser:
+    def from_environment(env: object) -> Analyser:
         return analyser
 
     monkeypatch.setattr(pipeline, "analyser_from_environment", from_environment)
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", voice._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
     stt = asyncio.Event()
-    _stub_whisper(monkeypatch, data_dir, utterances, decoded_pcm=decoded_pcm, blocked_until=stt)
+    _stub_whisper(monkeypatch, data_dir, utterances, decoded_pcm=decoded_pcm, blocked_until=stt, ser_entered=ser_entered)
     if redact_before_reconcile is not None:
         read = MemoryStore.session_turns_with_emotion_anchors
 
@@ -145,6 +155,8 @@ def _voice_turn(
     class Capture(pipeline.DeterministicTestLLM):
         async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
             if isinstance(frame, LLMContextFrame):
+                if on_dispatch is not None:
+                    on_dispatch()
                 seen.append(json.loads(json.dumps(frame.context.get_messages())))
                 if pin_writer:
                     connection = locked.pop()
@@ -157,20 +169,23 @@ def _voice_turn(
     session: list[str] = []
 
     async def deliver(handler: object, transport: object) -> None:
-        for number, _ in enumerate(utterances, 1):
-            await voice._deliver_audio_turn(handler, transport, f"emotion-voice-{number}")  # type: ignore[arg-type]
-            assert await voice._await_acks(number) == number  # pyright: ignore[reportPrivateUsage]
-            if not session:
-                ack = voice._recorded_acks()[0]  # pyright: ignore[reportPrivateUsage]
-                session.append(ack["session_id"])  # type: ignore[index]
-                stt.set()
-            async with asyncio.timeout(5):
-                if pin_writer:
-                    # The reply poll initializes a store, which starts a write transaction.
-                    await writer_released.wait()
-                assert await voice._await_assistant_turns(session[0], number)  # pyright: ignore[reportPrivateUsage]
-        readings = pipeline._emotion_readings[str(data_dir)]  # pyright: ignore[reportPrivateUsage]
-        assert await asyncio.to_thread(readings.wait_idle, 5)
+        async with AsyncExitStack() as resources:
+            for number, _ in enumerate(utterances, 1):
+                await voice._deliver_audio_turn(handler, transport, f"emotion-voice-{number}")  # type: ignore[arg-type]
+                assert await voice._await_acks(number) == number  # pyright: ignore[reportPrivateUsage]
+                if not session:
+                    ack = voice._recorded_acks()[0]  # pyright: ignore[reportPrivateUsage]
+                    session.append(ack["session_id"])  # type: ignore[index]
+                    if fault is not None:
+                        await resources.enter_async_context(fault(session[0]))
+                    stt.set()
+                async with asyncio.timeout(5):
+                    if pin_writer:
+                        # The reply poll initializes a store, which starts a write transaction.
+                        await writer_released.wait()
+                    assert await voice._await_assistant_turns(session[0], number)  # pyright: ignore[reportPrivateUsage]
+            readings = pipeline._emotion_readings[str(data_dir)]  # pyright: ignore[reportPrivateUsage]
+            assert await asyncio.to_thread(readings.wait_idle, 5)
 
     try:
         voice._run_bot_with_delivery(monkeypatch, deliver)  # type: ignore[arg-type]
@@ -490,3 +505,122 @@ def test_a_failed_anchor_read_preserves_the_reply_without_the_note(
     assert messages[-1] == {"role": "user", "content": WORDS}
     assert not _note_words_in(json.dumps(messages))
     assert MemoryStore(data_dir).emotion_readings(anchor.turn_id) == []
+
+
+def test_verified_recording_dispatches_while_stream_result_is_held(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    from therapy.memory.store import EmotionRecording
+
+    release = threading.Event()
+    claimed: list[tuple[str, EmotionRecording, str | None]] = []
+
+    class AcceptedStream(FakeAnalyser):
+        def analyze_recording(
+            self, account_id: str, recording: EmotionRecording, pcm: bytes, language: str | None,
+        ) -> tuple[str, dict[str, object]]:
+            assert recording.audio_from(pcm, recording.sample_rate) == PCM
+            claimed.append((account_id, recording, language))
+            self.entered.set()
+            assert release.wait(5)
+            return "stream", ser_record("language_unproven")
+
+    analyser = AcceptedStream()
+
+    def dispatched() -> None:
+        assert claimed
+        assert not release.is_set()
+        release.set()
+
+    requests, session = _voice_turn(
+        monkeypatch, data_dir, analyser, pin_writer=True,
+        ser_entered=analyser.entered, on_dispatch=dispatched,
+    )
+    assert len(requests) == 1
+    assert analyser.calls == []
+    (account_id, recording, language), = claimed
+    assert account_id == pipeline.DEFAULT_ACCOUNT_ID
+    assert language == "en"
+    assert recording.session_id == session
+    store = MemoryStore(data_dir)
+    (row,) = [row["id"] for row in store.session_turns(session) if row["role"] == "user"]
+    assert isinstance(row, int)
+    assert [r["status"] for r in store.emotion_readings(row)] == ["language_unproven"]
+
+@pytest.mark.parametrize("failure", ["held_socket", "held_hop", "fallback_full"])
+def test_llm_dispatches_while_sidecar_fault_is_held(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str, metric_calls: list[MetricCall],
+) -> None:
+    import hashlib
+
+    from tests.utils.fake_ser import StreamingModel
+    from therapy.perception.ser_client import SidecarAnalyser
+    from therapy.perception.ser_streaming import StreamingService
+    from therapy.perception.ser_wire import SerClient
+
+    socket_path = tmp_path / "fault.sock"
+    monkeypatch.setenv("THERAPY_SER_SOCKET", str(socket_path))
+    entered = threading.Event()
+    release = threading.Event()
+    model = StreamingModel()
+    saturated: list[asyncio.Task[dict[str, Any]]] = []
+
+    @asynccontextmanager
+    async def held(session: str) -> AsyncGenerator[None]:
+        async with AsyncExitStack() as stack:
+            if failure == "held_socket":
+                async def hang(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                    try:
+                        assert await reader.read(1)
+                        entered.set()
+                        await asyncio.to_thread(release.wait, 5)
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+
+                server = await asyncio.start_unix_server(hang, path=socket_path)
+                await stack.enter_async_context(server)
+            else:
+                await stack.enter_async_context(StreamingService(model).listen(socket_path))
+                if failure == "held_hop":
+                    client = await stack.enter_async_context(SerClient(socket_path))
+                    key = (pipeline.DEFAULT_ACCOUNT_ID, session, "emotion-voice-1", MemoryStore(data_dir).transcript_generation())
+                    assert (await client.request("open", key, rate=16_000))["state"] == "open"
+                    await client.request("push_pcm", key, seq=0, pcm=PCM)
+                    await client.request("accepted_end", key, rate=16_000, samples=len(PCM)//2, digest=hashlib.sha256(PCM).hexdigest())
+                else:
+                    for i in range(3):
+                        client = await stack.enter_async_context(SerClient(socket_path))
+                        key = ("other-account", "conversation", str(i), "gen")
+                        saturated.append(asyncio.create_task(client.request("fallback", key, pcm=PCM, rate=16_000, language="en")))
+                    async with asyncio.timeout(4):
+                        while not any(n == "therapy_ser_fallback_queue_depth" and v == 2 for n, v, _ in metric_calls):
+                            await asyncio.sleep(0.005)
+            try:
+                yield
+            finally:
+                release.set()
+                model.release.set()
+                await asyncio.gather(*saturated, return_exceptions=True)
+
+    def dispatched() -> None:
+        assert not release.is_set()
+        if failure == "fallback_full":
+            assert len(saturated) == 3
+            assert all(not task.done() for task in saturated)
+        release.set()
+        model.release.set()
+
+    analyser = SidecarAnalyser({"THERAPY_SER_SOCKET": str(socket_path)})
+    requests, _ = _voice_turn(
+        monkeypatch, data_dir, analyser, fault=held, on_dispatch=dispatched,
+        ser_entered=entered if failure == "held_socket" else model.entered,
+    )
+    assert len(requests) == 1
+    durations = [v for n, v, _ in metric_calls if n == "therapy_ser_boundary_seconds"]
+    assert len(durations) == 1
+    assert durations[0] < 0.1
+    if failure == "fallback_full":
+        assert any(n == "therapy_ser_shed_total" and a == {"reason": "queue_full"} for n, _, a in metric_calls)
+        outcomes = [a for n, _, a in metric_calls if n == "therapy_ser_turns_total"]
+        assert outcomes == [{"path": "offline", "status": "shed"}]

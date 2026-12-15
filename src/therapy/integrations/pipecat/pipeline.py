@@ -569,9 +569,9 @@ def _memory_store_for(data_dir: Path | None) -> MemoryStore:
 
 
 def analyser_from_environment(env: Mapping[str, str]) -> Analyser:
-    from therapy.perception import ser_adapter
+    from therapy.perception.ser_client import SidecarAnalyser
 
-    return ser_adapter.analyser_from_environment(env)
+    return SidecarAnalyser(env)
 
 
 def _emotion_readings_for(data_dir: Path | None) -> EmotionReadings | None:
@@ -580,7 +580,6 @@ def _emotion_readings_for(data_dir: Path | None) -> EmotionReadings | None:
     Same key as `_memory_store_for`, so a late reading lands in the store its
     message is in.
     """
-    global _owners_analyser
     if not emotion_enabled(os.environ):
         return None
     key = str(data_dir or os.environ.get("THERAPY_DATA_DIR", "./data"))
@@ -589,15 +588,7 @@ def _emotion_readings_for(data_dir: Path | None) -> EmotionReadings | None:
         from therapy.perception.ser_adapter import EmotionReadings
 
         directory = Path(key)
-        analyser: Analyser
-        if data_dir is None:
-            analyser = _owners_analyser = analyser_from_environment(os.environ)
-        else:
-            # One SER process for every account: an invited account's readings
-            # borrow the owner's analyser and write to their own store.
-            _emotion_readings_for(None)
-            assert _owners_analyser is not None
-            analyser = _BorrowedAnalyser(_owners_analyser)
+        analyser = analyser_from_environment(os.environ)
         readings = EmotionReadings(
             analyser,
             lambda anchor, record: _memory_store_for(directory).add_emotion_reading(
@@ -608,42 +599,15 @@ def _emotion_readings_for(data_dir: Path | None) -> EmotionReadings | None:
     return readings
 
 
-_owners_analyser: Analyser | None = None
-
-
-class _BorrowedAnalyser:
-    """The owner's analyser, read for another account's readings; only his closes it."""
-
-    def __init__(self, analyser: Analyser) -> None:
-        self._analyser = analyser
-        self.max_threads = analyser.max_threads
-
-    def analyze(
-        self, pcm16: bytes, sample_rate_hz: int, *, language: str | None = None
-    ) -> dict[str, object]:
-        if language is None:
-            return self._analyser.analyze(pcm16, sample_rate_hz)
-        return self._analyser.analyze(pcm16, sample_rate_hz, language=language)
-
-    def close(self) -> None:
-        return None
-
-
 def close_emotion_readings() -> None:
-    global _owners_analyser
     held = list(_emotion_readings.values())
     _emotion_readings.clear()
-    _owners_analyser = None
     for readings in held:
         readings.close()
 
 
 def start_emotion_readings() -> None:
-    """Start SER with the voice worker, in the background; never fails or waits.
-
-    The worker is ready without it: a voice message that comes before SER has
-    loaded gets the "starting" no-reading.
-    """
+    """Prepare the worker-local client for the server-owned sidecar."""
     try:
         _emotion_readings_for(None)
     except Exception:
@@ -3702,7 +3666,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
             and 0.5 < probability <= 1.0
             and label in ("", "en")
         ):
-            self._turn_buffer.on_english_recording(heard_turn, decoding_claim, pcm_int16, self.sample_rate)
+            self._turn_buffer.on_english_recording(heard_turn, decoding_claim, pcm_int16, self.sample_rate, language)
         if text:
             # The words exist now. From here the turn is between being understood
             # and being answered — the transcript stored, memory refreshed, the
@@ -7218,7 +7182,7 @@ class UserTurnBuffer:
     """
 
     def __init__(
-        self, *, on_english_recording: Callable[[str, str, bytes, int], None] | None = None,
+        self, *, on_english_recording: Callable[[str, str, bytes, int, str], None] | None = None,
     ) -> None:
         self.on_english_recording = on_english_recording
         self._texts: list[tuple[str, str, str | None, TranscriptQuality, str | None]] = []
@@ -15663,7 +15627,7 @@ async def run_bot(
         return intake_claims.get(client_turn_id) == claim
 
     def _analyse_english_recording(
-        client_turn_id: str, claim: str, decoded_pcm: bytes, sample_rate: int,
+        client_turn_id: str, claim: str, decoded_pcm: bytes, sample_rate: int, language: str,
     ) -> None:
         recording = emotion_recordings.get(claim)
         if (
@@ -15674,7 +15638,7 @@ async def run_bot(
             return
         pcm = recording.audio_from(decoded_pcm, sample_rate)
         if pcm is not None:
-            emotion_readings.start(recording, pcm, sample_rate_hz=sample_rate, language="en")
+            emotion_readings.start(recording, pcm, sample_rate_hz=sample_rate, language=language, account_id=account_id)
 
     capture_modes: OrderedDict[str, _VoiceCaptureMode] = OrderedDict()
 
