@@ -576,17 +576,25 @@ class WorkerPoolSupervisor:
             slot.observe(observer)
         return slot
 
+    def _deferred_indices(self) -> frozenset[int]:
+        if "_deferred" not in self.__dict__:
+            return frozenset()
+        return frozenset(self._deferred)
+
     def _active_slots(self) -> tuple[WorkerSupervisor, ...]:
-        return tuple(slot for slot in self._slots if slot.index not in self._deferred)
+        deferred = self._deferred_indices()
+        if not deferred:
+            return tuple(self._slots)
+        return tuple(slot for slot in self._slots if slot.index not in deferred)
 
     @property
     def deferred_slots(self) -> frozenset[int]:
         """Slot indices waiting for an external worker-budget grant."""
-        return frozenset(self._deferred)
+        return self._deferred_indices()
 
     @property
     def active_slot_count(self) -> int:
-        return len(self._slots) - len(self._deferred)
+        return len(self._slots) - len(self._deferred_indices())
 
     @property
     def health(self) -> WorkerPoolHealth:

@@ -1359,11 +1359,17 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
             # any LLM boundary can run; failure degrades visibly, never blocks start.
             config = ObservabilityConfig.from_env()
             confined_sqlite_path(config.journal_path)
-            handles.capture_runtime = await start_capture(
-                config,
-                build_version=__version__,
-                writer_boot_id=SUPERVISION.boot_id,
-            )
+            if SUPERVISION.boot_id is not None:
+                handles.capture_runtime = await start_capture(
+                    config,
+                    build_version=__version__,
+                    writer_boot_id=SUPERVISION.boot_id,
+                )
+            else:
+                handles.capture_runtime = await start_capture(
+                    config,
+                    build_version=__version__,
+                )
 
             # Before anything can claim a turn. Only main recovers, once: from a worker
             # this would reset what another process has in flight (C2 §6.1, G13).
