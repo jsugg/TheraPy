@@ -5950,20 +5950,16 @@ def test_cold_export_keeps_real_sqlite_error_distinct(
         _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
     )
     from tests.utils.type_contracts import HttpTestClient
-    from therapy import data as data_mod
+    from therapy import control_format
     from therapy.control_format import ControlFormatError
     from therapy.data import export_database_access
     from therapy.database import database_path
     from therapy.memory import __main__ as memory_cli
-    from therapy.memory import store as store_mod
     from therapy.server import app as server_app
 
     invalid = data_dir / "invalid"
     invalid.mkdir()
     database_path(invalid).write_bytes(b"not a SQLite database" * 32)
-
-    def allow_compatibility(*_args: object, **_kwargs: object) -> int:
-        return 0
 
     _reset_app_singletons()
     try:
@@ -5973,9 +5969,7 @@ def test_cold_export_keeps_real_sqlite_error_distinct(
                 patch.setenv("THERAPY_DATA_DIR", str(invalid))
                 with pytest.raises(ControlFormatError, match="Unreadable data control format"):
                     memory_cli.main(["export", "--output", str(invalid / "backup.json")])
-                patch.setattr(memory_cli, "check_compatibility", allow_compatibility)
-                patch.setattr(data_mod, "check_compatibility", allow_compatibility)
-                patch.setattr(store_mod, "check_compatibility", allow_compatibility)
+                patch.setattr(control_format, "_database_format", lambda _directory: 0)
                 with pytest.raises(sqlite3.DatabaseError, match="file is not a database"):
                     memory_cli.main(["export", "--output", str(invalid / "backup.json")])
                 with export_database_access(), pytest.raises(
