@@ -4213,7 +4213,7 @@ def reindex_research(document_id: int) -> dict[str, int]:
 @app.delete("/api/research/{document_id}")
 def delete_research(
     document_id: int,
-    expected_document_token: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+    expected_document_token: Annotated[str | None, Query(max_length=128)] = None,
 ) -> dict[str, int]:
     """Delete one source artifact, extraction, and semantic index."""
     from therapy.knowledge.research import StaleBlockConflictError

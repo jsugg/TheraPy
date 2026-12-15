@@ -356,7 +356,7 @@ class TesseractOCR:
 
 # Versions the cached erasure text (`research_original_text`). Raising it re-reads originals
 # for privacy rules and never rebuilds paragraphs.
-ERASURE_TEXT_VERSION = 14
+ERASURE_TEXT_VERSION = 15
 # Versions the generated HTML paragraphs (`research_documents.blocks_extractor_version`).
 HTML_BLOCK_PRODUCER_VERSION = 13
 _NON_HTML_MIN_ORIGINAL_TEXT_VERSION = 5
@@ -509,6 +509,10 @@ _META_LINK_NAMES = frozenset({
 })
 _META_LINK_PARTS = frozenset({"url", "secure_url", "src", "stream"})
 _JSON_LD_SKIPPED_KEYS = frozenset({"@context", "@type", "@id"})
+# Their strings belong to the enclosing property: `{"keywords": [{"@value": "#tag", "@language": "en"}]}`.
+_JSON_LD_VALUE_KEYS = frozenset({"@value", "@list", "@set"})
+# A property IRI or compact IRI names the same property as its last segment.
+_JSON_LD_PREFIX_RE = re.compile(r"^.*[/#:]")
 _JSON_LD_LINK_KEYS = frozenset({
     "@vocab", "@base", "id", "sameas", "image", "logo", "photo", "screenshot", "target",
     "email", "mainentityofpage", "ispartof", "license", "coderepository", "additionaltype",
@@ -519,10 +523,14 @@ _JSON_LD_TEXT_KEYS = frozenset({
     "name", "alternatename", "headline", "alternativeheadline", "description", "disambiguatingdescription",
     "text", "articlebody", "abstract", "caption", "keywords", "comment", "reviewbody", "about",
 })
-_URI_SCHEMES = (
-    "http:", "https:", "mailto:", "tel:", "urn:", "data:", "javascript:", "ftp:", "ftps:",
-    "file:", "sms:", "geo:", "blob:", "ws:", "wss:",
-)
+# Text or a reference: one token there is a link when it is a URI or a path.
+_JSON_LD_REFERENCE_KEYS = frozenset({"citation"})
+_URI_RE = re.compile(r"([a-z][a-z0-9+.-]*):(.+)")
+# Any `scheme://` token is a URI. Without `//`, only these schemes are, so `Cobalt:1` stays text.
+_URI_SCHEMES = frozenset({
+    "http", "https", "mailto", "tel", "urn", "data", "javascript", "ftp", "ftps",
+    "file", "sms", "geo", "blob", "ws", "wss", "doi",
+})
 _RELATIVE_URI_PREFIXES = ("/", "./", "../", "?", "#")
 _NON_TEXT_INPUT_TYPES = frozenset({"hidden", "checkbox", "radio", "file", "range", "color"})
 _CSS_CONTENT_PROPERTY_RE = re.compile(r"content\s*:", re.IGNORECASE)
@@ -846,31 +854,41 @@ def _json_ld_strings(source: str) -> list[str]:
         elif isinstance(item, dict):
             mapping = cast(dict[str, object], item)
             pending.extend(
-                (name.casefold(), value)
+                (key if name in _JSON_LD_VALUE_KEYS else _JSON_LD_PREFIX_RE.sub("", name.casefold()), value)
                 for name, value in reversed(mapping.items())
                 if name not in _JSON_LD_SKIPPED_KEYS
             )
     return found
 
 
-def _is_uri(value: str, *, relative: bool) -> bool:
-    text = value.strip().casefold()
-    if text.startswith(("http://", "https://")):
+def _is_uri(token: str, *, relative: bool) -> bool:
+    """Whether one token with no whitespace is a URI."""
+    text = token.casefold()
+    uri = _URI_RE.fullmatch(text)
+    if uri is not None and (uri[2].startswith("//") or uri[1] in _URI_SCHEMES):
         return True
-    if not text or any(character.isspace() for character in text):
-        return False
-    return text.startswith((*_URI_SCHEMES, "//")) or (relative and text.startswith(_RELATIVE_URI_PREFIXES))
+    return text.startswith("//") or (relative and text.startswith(_RELATIVE_URI_PREFIXES))
 
 
 def _json_ld_link(key: str, value: str) -> bool:
-    """Whether a JSON-LD string is a link: by its key, or by its form unless the key holds prose."""
+    """Whether a JSON-LD string is one link: by its key, or by its form unless the key holds prose.
+
+    A link never holds whitespace, so a sentence is prose even when it begins with a URL.
+    """
+    text = value.strip()
+    if not text or any(character.isspace() for character in text):
+        return False
     if key in _JSON_LD_LINK_KEYS or key.endswith("url") or key.startswith("url"):
         return True
-    return _is_uri(value, relative=key not in _JSON_LD_TEXT_KEYS)
+    if key in _JSON_LD_REFERENCE_KEYS and "/" in text:
+        return True
+    return _is_uri(text, relative=key not in _JSON_LD_TEXT_KEYS)
 
 
 def _social_meta_link(name: str) -> bool:
-    return name in _META_LINK_NAMES or not _META_LINK_PARTS.isdisjoint(name.split(":")[1:])
+    """Whether a social property holds a link; `twitter:image0` is a gallery's `twitter:image`."""
+    parts = [part.rstrip("0123456789") for part in name.split(":")]
+    return ":".join(parts) in _META_LINK_NAMES or not _META_LINK_PARTS.isdisjoint(parts[1:])
 
 
 def _attribute_text(node: _HTMLElement) -> list[str]:

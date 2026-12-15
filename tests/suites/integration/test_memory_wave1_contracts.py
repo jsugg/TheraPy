@@ -8097,6 +8097,7 @@ def test_r26_link_metadata_is_never_text_and_readable_aria_text_always_is(
         ("json-ld-image-caption", '<script type="application/ld+json">'
          '{"image":{"@type":"ImageObject","url":"/garden.png","caption":"Cobalt"}}</script>', True),
         ("json-ld-hashtag-keyword", '<script type="application/ld+json">{"keywords":"#Cobalt"}</script>', True),
+        ("aria-placeholder", '<div contenteditable="true" role="textbox" aria-placeholder="Cobalt">Garden.</div>', True),
         ("aria-roledescription", '<article aria-roledescription="Cobalt">Garden</article>', True),
         ("aria-braillelabel", '<button aria-label="Next" aria-braillelabel="Cobalt">Next</button>', True),
         ("aria-brailleroledescription",
@@ -8194,6 +8195,7 @@ def test_r26_restored_originals_leave_no_copy_after_erasure_or_delete(
                     assert deleted.status_code == 200, deleted.text
                 assert client.get(f"/api/research/{doc_id}").status_code == 404
                 assert holders(root, raw) == [], (ending, restores)
+                assert restore_dirs(root) == [], (ending, restores)
                 assert _r26_exports(client, kb, raw) == (False, False), (ending, restores)
 
     # A restore that puts another original under the same ID removes the one it replaced.
@@ -8215,3 +8217,309 @@ def test_r26_restored_originals_leave_no_copy_after_erasure_or_delete(
         assert holders(root, raw) == []
         assert len(holders(root, december)) == 1
         assert _r26_exports(client, kb, raw) == (False, False)
+
+
+def test_r27_a_whole_link_is_never_text_and_a_sentence_that_starts_with_one_always_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R26 P1 #1 and #2: what a property means, not how it is spelled, decides whether its value is a link."""
+    import json
+
+    def graph(fields: dict[str, object]) -> str:
+        document = {"@context": "https://schema.org", "@type": "Article", **fields}
+        return '<script type="application/ld+json">' + json.dumps(document) + "</script>"
+
+    def tagged(text: str) -> dict[str, str]:
+        return {"@value": text, "@language": "en"}
+
+    def page(fragment: str) -> bytes:
+        return ("<!doctype html><html><head>" + fragment + "</head><body><p>Garden worksheet.</p></body></html>").encode()
+
+    # Each link has a readable control on the same property family.
+    cases: tuple[tuple[str, str, bool], ...] = (
+        ("expanded-image", graph({"https://schema.org/image": "photos/Cobalt.jpg"}), False),
+        ("compact-iri-image", graph({"schema:image": "photos/Cobalt.jpg"}), False),
+        ("expanded-image-caption", graph({"https://schema.org/image": {"https://schema.org/caption": "Cobalt"}}), True),
+        ("gallery-image", '<meta name="twitter:image0" content="https://example.org/photos/Cobalt.jpg">', False),
+        ("gallery-third-image", '<meta name="twitter:image2" content="https://example.org/photos/Cobalt.jpg">', False),
+        ("gallery-image-alt", '<meta name="twitter:image0:alt" content="Cobalt">', True),
+        ("irc-citation", graph({"citation": "irc://irc.example.org/Cobalt"}), False),
+        ("doi-citation", graph({"citation": "doi:10.1000/Cobalt"}), False),
+        ("relative-citation", graph({"citation": "notes/Cobalt.html"}), False),
+        ("expanded-relative-citation", graph({"http://schema.org/citation": "docs/Cobalt.pdf"}), False),
+        ("prose-citation", graph({"citation": "Rivera, The Cobalt worksheet, 2024"}), True),
+        ("one-word-citation", graph({"citation": "Cobalt"}), True),
+        ("labelled-keyword", graph({"keywords": ["Cobalt:1"]}), True),
+        ("labelled-identifier", graph({"identifier": "Cobalt:1"}), True),
+        ("link-only-description", graph({"description": "https://example.org/Cobalt/"}), False),
+        ("irc-only-description", graph({"description": "irc://irc.example.org/Cobalt"}), False),
+        ("doi-only-description", graph({"description": "doi:10.1000/Cobalt"}), False),
+        ("sentence-starting-with-link",
+         graph({"description": "https://example.org is the reference for the Cobalt worksheet."}), True),
+        ("sentence-ending-with-link", graph({"description": "The Cobalt worksheet reference is https://example.org"}), True),
+        ("expanded-description", graph({"https://schema.org/description": "#Cobalt"}), True),
+        ("plain-keyword", graph({"keywords": ["#Cobalt", "#Garden"]}), True),
+        ("language-tagged-keyword", graph({"keywords": [tagged("#Cobalt")]}), True),
+        ("listed-keyword", graph({"keywords": {"@list": ["#Cobalt"]}}), True),
+        ("plain-caption", graph({"image": {"caption": "Cobalt"}}), True),
+        ("language-tagged-caption", graph({"image": {"caption": tagged("#Cobalt")}}), True),
+        ("language-tagged-image-url", graph({"image": {"url": tagged("photos/Cobalt.jpg")}}), False),
+    )
+    for label, fragment, erased in cases:
+        with monkeypatch.context() as mp:
+            root = tmp_path / label
+            kb, client = _r26_owner(root, mp)
+            raw = page(fragment)
+            upload = client.post("/api/research/ingest", files={"file": ("garden.html", raw, "text/html")})
+            assert upload.status_code == 200, (label, upload.text)
+            assert _r26_exports(client, kb, raw) == (True, True), label
+            counts = _r26_erase(client, "Cobalt")
+            on_disk = any(path.is_file() and path.read_bytes() == raw for path in root.rglob("*"))
+            want = (1, 1, False, False, False) if erased else (0, 0, True, True, True)
+            assert (*counts, on_disk, *_r26_exports(client, kb, raw)) == want, label
+
+    # Erasure text cached by R26 (version 14) classified these by spelling, so it is read again.
+    from therapy.knowledge import research_ingest
+
+    cached_by_r26 = (
+        ("r26-expanded-image", graph({"https://schema.org/image": "photos/Cobalt.jpg"}),
+         ["photos/Cobalt.jpg", "Garden worksheet."], False),
+        ("r26-sentence-starting-with-link",
+         graph({"description": "https://example.org is the reference for the Cobalt worksheet."}),
+         ["Garden worksheet."], True),
+    )
+    for label, fragment, units, erased in cached_by_r26:
+        with monkeypatch.context() as mp:
+            root = tmp_path / label
+            kb, client = _r26_owner(root, mp)
+            raw = page(fragment)
+            doc_id = int(kb.ingest_bytes(raw, "garden.html", "text/html")["document_id"])
+            with kb._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+                conn.execute(
+                    "UPDATE research_original_text SET text = ?, extractor_version = 14 WHERE doc_id = ?",
+                    (research_ingest.SEARCHABLE_PROFILE_SEPARATOR.join(units), doc_id),
+                )
+            assert _r26_erase(client, "Cobalt") == ((1, 1) if erased else (0, 0)), label
+            assert _r26_exports(client, kb, raw) == (not erased, not erased), label
+
+
+def test_r27_an_empty_delete_token_is_stale_not_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R26 supplemental: `?expected_document_token=` matches no document, so 409, or 404 without one."""
+    kb, client = _r26_owner(tmp_path / "owner", monkeypatch)
+    raw = b"<p>Garden worksheet.</p>"
+    doc_id = int(kb.ingest_bytes(raw, "notes.html", "text/html")["document_id"])
+    empty = {"expected_document_token": ""}
+    assert client.delete(f"/api/research/{doc_id}", params=empty).status_code == 409
+    assert client.delete(f"/api/research/{doc_id + 1}", params=empty).status_code == 404
+    assert _r26_exports(client, kb, raw) == (True, True)
+
+
+_R27_INTERRUPTED_RESTORE = """
+import json
+import os
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+
+from therapy import data
+
+service = data.DataSovereignty(Path(sys.argv[1]))
+original = data._sovereignty_stage
+
+
+@contextmanager
+def ends_the_process(operation, stage):
+    with original(operation, stage) as span:
+        if operation == "restore" and stage == "activate" and sys.argv[3] == "before-commit":
+            os._exit(77)
+        yield span
+    if operation == "restore" and stage == "activate":
+        os._exit(77)
+
+
+data._sovereignty_stage = ends_the_process
+service.restore_snapshot(json.loads(Path(sys.argv[2]).read_bytes()))
+"""
+
+
+def test_r27_no_original_survives_delete_or_erasure_after_an_interrupted_or_earlier_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R26 P1 #3, #4, #5 and P3 #9: copies an interrupted restore or an earlier build left go too.
+
+    The interrupted restore runs in a child process that ends just before or just after its commit,
+    as a crash would. Each case restarts, optionally restores again, then deletes or erases.
+    """
+    import hashlib
+    import subprocess
+    import sys
+
+    raw = b"<p>Garden worksheet.</p><p hidden>Cobalt.</p>"
+
+    def holders(root: Path) -> list[str]:
+        return sorted(
+            str(path.relative_to(root)) for path in root.rglob("*") if path.is_file() and raw in path.read_bytes()
+        )
+
+    def restore_dirs(root: Path) -> list[str]:
+        return sorted(path.name for path in (root / "research" / "sources").glob(".restore-*"))
+
+    def queued(kb: ResearchKB) -> list[str]:
+        with kb._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+            if conn.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'pending_research_unlinks'"
+            ).fetchone() is None:
+                return []
+            return [str(row[0]) for row in conn.execute("SELECT path FROM pending_research_unlinks")]
+
+    cases = (
+        ("before-commit", True, "delete"),
+        ("before-commit", True, "erase"),
+        ("before-commit", False, "delete"),
+        ("before-commit", False, "erase"),
+        ("after-commit", False, "delete"),
+        ("after-commit", False, "erase"),
+        ("earlier-build", True, "delete"),
+        ("earlier-build", True, "erase"),
+        ("earlier-build", False, "delete"),
+        ("earlier-build", False, "erase"),
+    )
+    for leftover, restores, ending in cases:
+        label = f"{leftover}-{'restore-' if restores else ''}{ending}"
+        with monkeypatch.context() as mp:
+            root = tmp_path / label
+            _kb, client = _r26_owner(root, mp)
+            upload = client.post("/api/research/ingest", files={"file": ("notes.html", raw, "text/html")})
+            assert upload.status_code == 200, upload.text
+            doc_id = int(upload.json()["document"]["id"])
+            backup = client.get("/api/data/export").content
+            if leftover == "earlier-build":
+                # The release base named an original by its digest; R25 added a suffix. Both
+                # builds' restores kept the upload they replaced.
+                digest = hashlib.sha256(raw).hexdigest()
+                for name in (f"{digest}.html", f"{digest}-abdada55f061.html"):
+                    (root / "research" / "sources" / name).write_bytes(raw)
+            else:
+                archive = tmp_path / f"{label}.json"
+                archive.write_bytes(backup)
+                ended = subprocess.run(
+                    [sys.executable, "-c", _R27_INTERRUPTED_RESTORE, str(root), str(archive), leftover],
+                    check=False,
+                    timeout=120,
+                )
+                assert ended.returncode == 77, label
+            assert len(holders(root)) == (3 if leftover == "earlier-build" else 2), (label, holders(root))
+        with monkeypatch.context() as mp:
+            kb, client = _r26_owner(root, mp)
+            if leftover == "after-commit":
+                assert len(queued(kb)) == 1, label
+            if restores:
+                response = client.post(
+                    "/api/data/restore", files={"file": ("backup.json", backup, "application/json")}
+                )
+                assert response.status_code == 200, (label, response.text)
+                assert (len(holders(root)), len(restore_dirs(root)), queued(kb)) == (1, 1, []), (label, holders(root))
+            assert _r26_exports(client, kb, raw) == (True, True), label
+            if ending == "erase":
+                assert _r26_erase(client, "Cobalt") == (1, 1), label
+            else:
+                token = client.get(f"/api/research/{doc_id}").json()["document"]["edit_token"]
+                deleted = client.delete(f"/api/research/{doc_id}", params={"expected_document_token": token})
+                assert deleted.status_code == 200, (label, deleted.text)
+            assert client.get(f"/api/research/{doc_id}").status_code == 404, label
+            assert _r26_exports(client, kb, raw) == (False, False), label
+            assert (holders(root), restore_dirs(root), queued(kb)) == ([], [], []), label
+
+
+def test_r27_a_delete_during_a_restore_keeps_the_originals_it_staged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Delete from another tab while a restore writes its files never removes them."""
+    import json
+
+    from therapy import data as data_module
+
+    first, second = b"<p>Garden worksheet.</p>", b"<p>Spring worksheet.</p>"
+    kb, client = _r26_owner(tmp_path / "owner", monkeypatch)
+    kb.ingest_bytes(first, "garden.html", "text/html")
+    second_id = int(kb.ingest_bytes(second, "spring.html", "text/html")["document_id"])
+    snapshot = client.get("/api/data/export").json()
+    stage = data_module._sovereignty_stage  # pyright: ignore[reportPrivateUsage]
+    deleted: list[bool] = []
+
+    @contextmanager
+    def deletes_after_staging(operation: data_module.SovereigntyOperation, name: str) -> Generator[object]:
+        with stage(operation, name) as span:
+            yield span
+        if operation == "restore" and name == "stage_files" and not deleted:
+            deleted.append(kb.delete_document(second_id))
+
+    monkeypatch.setattr(data_module, "_sovereignty_stage", deletes_after_staging)
+    restored = client.post(
+        "/api/data/restore",
+        files={"file": ("backup.json", json.dumps(snapshot).encode(), "application/json")},
+    )
+    assert restored.status_code == 200, restored.text
+    assert deleted == [True]
+    assert sorted(str(row["filename"]) for row in kb.documents()) == ["garden.html", "spring.html"]
+    assert [_r26_exports(client, kb, raw) for raw in (first, second)] == [(True, True), (True, True)]
+
+
+def test_r27_an_upload_in_flight_keeps_its_original_through_a_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Delete removes every unreferenced original, never the file of an upload not yet committed."""
+    from types import SimpleNamespace
+
+    from therapy import write_fence
+    from therapy.knowledge import research
+
+    kept, old, arriving = b"<p>Kept worksheet.</p>", b"<p>Old worksheet.</p>", b"<p>New worksheet.</p>"
+
+    def upload_while_deleting(point: str) -> None:
+        with monkeypatch.context() as mp:
+            root = tmp_path / point
+            kb, client = _r26_owner(root, mp)
+            kb.ingest_bytes(kept, "kept.html", "text/html")
+            old_id = int(kb.ingest_bytes(old, "old.html", "text/html")["document_id"])
+            deleted: list[bool] = []
+
+            def delete_old() -> None:
+                if not deleted:
+                    deleted.append(kb.delete_document(old_id))
+
+            if point == "before-rename":
+                durable = write_fence.durable
+
+                @contextmanager
+                def deletes_first() -> Generator[None]:
+                    delete_old()
+                    with durable():
+                        yield
+
+                mp.setattr(research, "write_fence", SimpleNamespace(durable=deletes_first))
+            else:
+                write = kb._write_artifact  # pyright: ignore[reportPrivateUsage]
+
+                def deletes_after(digest: str, filename: str, data: bytes) -> Path:
+                    path = write(digest, filename, data)
+                    delete_old()
+                    return path
+
+                mp.setattr(kb, "_write_artifact", deletes_after)
+            kb.ingest_bytes(arriving, "new.html", "text/html")
+            assert deleted == [True], point
+            on_disk = sorted(
+                content
+                for content in (path.read_bytes() for path in root.rglob("*") if path.is_file())
+                if content in (kept, old, arriving)
+            )
+            assert on_disk == sorted([kept, arriving]), point
+            assert [_r26_exports(client, kb, raw) for raw in (kept, old, arriving)] == [
+                (True, True), (False, False), (True, True)
+            ], point
+
+    upload_while_deleting("before-rename")
+    upload_while_deleting("before-commit")

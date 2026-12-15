@@ -11,7 +11,7 @@ import sqlite3
 import time
 import wave
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from functools import partial
 from io import BytesIO
@@ -32,7 +32,11 @@ from therapy.dialogue.styles import (
     resolve_conversation_style,
 )
 from therapy.extensions import LifecycleOperation
-from therapy.knowledge.research import ResearchKB
+from therapy.knowledge.research import (
+    ResearchKB,
+    drain_research_unlinks,
+    research_sources_lock,
+)
 from therapy.knowledge.schema import (
     SCHEMA_VERSION,
     TOMBSTONE_KEY_FILE,
@@ -1671,7 +1675,9 @@ class DataSovereignty:
         activation_started = False
         committed = False
         primary_error: BaseException | None = None
+        staging_lock = ExitStack()
         try:
+            staging_lock.enter_context(research_sources_lock(self.data_dir, restore=True))
             with _sovereignty_stage("restore", "stage_files"):
                 self._stage_restore_files(files, references, staging_root, staged)
             # Sample pre-lock key (also keeps interleaving hooks observable), then
@@ -1969,30 +1975,13 @@ class DataSovereignty:
                     activation_started = True
                     connection.commit()
                     committed = True
-            files_filtered = 0
-            if dropped_artifact_paths or superseded_artifact_paths:
-                research_root = (self.data_dir / "research" / "sources").resolve()
-                completed_unlinks: list[str] = []
-                try:
-                    for rel_path in sorted(dropped_artifact_paths | superseded_artifact_paths):
-                        target = (self.data_dir / rel_path).resolve()
-                        if target.is_relative_to(research_root) and target.exists():
-                            target.unlink(missing_ok=True)
-                            if rel_path in dropped_artifact_paths:
-                                files_filtered += 1
-                            if target.parent != research_root and target.parent.name.startswith(".restore-"):
-                                with suppress(OSError):
-                                    target.parent.rmdir()
-                        completed_unlinks.append(rel_path)
-                finally:
-                    if completed_unlinks:
-                        with self._connect() as connection:
-                            if _table_exists(connection, "pending_research_unlinks"):
-                                with connection:
-                                    connection.executemany(
-                                        "DELETE FROM pending_research_unlinks WHERE path = ?",
-                                        [(rel,) for rel in completed_unlinks],
-                                    )
+            # Also removes what no restored row references: work an earlier restore committed and
+            # never finished, staging an interrupted one abandoned, copies earlier builds kept.
+            with self._connect() as connection, connection:
+                connection.execute("BEGIN IMMEDIATE")
+                removed = drain_research_unlinks(connection, self.data_dir, staging=True)
+            staging_lock.close()
+            files_filtered = len(removed & dropped_artifact_paths)
             with _sovereignty_stage("restore", "refresh_keys"):
                 self._refresh_keys()
             from therapy.knowledge.research import refresh_stale_html_documents
@@ -2049,18 +2038,19 @@ class DataSovereignty:
                     record_metric("therapy_sovereignty_rollbacks_total", 1, {"outcome": outcome})
             raise
         finally:
-            if not activation_started:
-                try:
-                    with _sovereignty_stage("restore", "cleanup_staged_files"):
-                        for path in (*staged, *copied_key_files):
-                            path.unlink(missing_ok=True)
-                        if staging_root.exists():
-                            confined_data_path(staging_root)
-                            shutil.rmtree(staging_root)
-                except Exception as cleanup:
-                    if primary_error is None:
-                        raise
-                    primary_error.add_note(f"Restore staging cleanup failed: {type(cleanup).__name__}")
+            with staging_lock:
+                if not activation_started:
+                    try:
+                        with _sovereignty_stage("restore", "cleanup_staged_files"):
+                            for path in (*staged, *copied_key_files):
+                                path.unlink(missing_ok=True)
+                            if staging_root.exists():
+                                confined_data_path(staging_root)
+                                shutil.rmtree(staging_root)
+                    except Exception as cleanup:
+                        if primary_error is None:
+                            raise
+                        primary_error.add_note(f"Restore staging cleanup failed: {type(cleanup).__name__}")
 
     def _restore_intent(
         self,

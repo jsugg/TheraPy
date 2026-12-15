@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import json
 import logging
@@ -13,7 +14,7 @@ import sqlite3
 from array import array
 from collections import Counter
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
@@ -244,6 +245,112 @@ def _citation(title: str, page: int | None, heading: str | None, anchor: str) ->
         details.append(f"§ {heading}")
     details.append(f"#{anchor}")
     return "[" + ", ".join(details) + "]"
+
+
+@contextmanager
+def research_sources_lock(data_dir: Path, *, restore: bool) -> Generator[bool]:
+    """Lock `research/sources` while a restore's staged originals are not yet referenced.
+
+    A restore waits for the exclusive lock. A sweep takes a shared one without waiting and gets
+    False while a restore holds it, so it leaves every `.restore-*` directory alone.
+    """
+    sources = confined_data_path(data_dir / "research" / "sources")
+    if restore:
+        sources.mkdir(parents=True, exist_ok=True)
+    try:
+        descriptor: int | None = os.open(sources, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        descriptor = None
+    if descriptor is None:
+        yield False
+        return
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX if restore else fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            held = False
+        else:
+            held = True
+        yield held
+    finally:
+        os.close(descriptor)
+
+
+def _research_files(data_dir: Path, *, staging: bool) -> list[str]:
+    """Files under `research/sources`, relative to `data_dir`, upload temporaries left out.
+
+    Without `staging`, only files directly in `research/sources`, never those in `.restore-*`.
+    """
+    root = data_dir.resolve()
+    sources = (data_dir / "research" / "sources").resolve()
+    found: list[str] = []
+    for directory, folders, names in os.walk(sources):
+        here = Path(directory)
+        if not staging:
+            folders.clear()
+        for name in sorted(names):
+            if here == sources and name.startswith(".") and name.endswith(".tmp"):
+                continue
+            if (here / name).is_file():
+                found.append((here / name).relative_to(root).as_posix())
+    return found
+
+
+def drain_research_unlinks(
+    connection: sqlite3.Connection, data_dir: Path, *, staging: bool
+) -> set[str]:
+    """Remove queued originals and every original no document references; return what was removed.
+
+    Run it inside the caller's write transaction: an upload whose file is removed before its own
+    transaction writes the file again under that lock. With `staging`, the caller holds
+    `research_sources_lock`, so `.restore-*` directories are swept and removed once empty.
+    """
+    if not _has_table(connection, "research_documents"):
+        return set()
+    sources = (data_dir / "research" / "sources").resolve()
+    referenced = {
+        (data_dir / str(row[0])).resolve()
+        for row in connection.execute(
+            "SELECT artifact_path FROM research_documents WHERE artifact_path IS NOT NULL"
+        )
+    }
+    queued = (
+        [str(row[0]) for row in connection.execute("SELECT path FROM pending_research_unlinks")]
+        if _has_table(connection, "pending_research_unlinks")
+        else []
+    )
+    removed: set[str] = set()
+    for relative in dict.fromkeys([*queued, *_research_files(data_dir, staging=staging)]):
+        target = (data_dir / relative).resolve()
+        if target.is_relative_to(sources) and target not in referenced and target.is_file():
+            target.unlink(missing_ok=True)
+            removed.add(relative)
+    if queued:
+        connection.executemany(
+            "DELETE FROM pending_research_unlinks WHERE path = ?", [(relative,) for relative in queued]
+        )
+    if staging and sources.is_dir():
+        for entry in sources.iterdir():
+            if entry.name.startswith(".restore-"):
+                with suppress(OSError):
+                    entry.rmdir()
+    return removed
+
+
+def reconcile_research_sources(
+    connect: Callable[[], AbstractContextManager[sqlite3.Connection]], data_dir: Path
+) -> None:
+    """After a Delete or an erasure, remove every original no document references any more."""
+    with research_sources_lock(data_dir, restore=False) as staging:
+        with connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            drain_research_unlinks(connection, data_dir, staging=staging)
+
+
+def _has_table(connection: sqlite3.Connection, name: str) -> bool:
+    return connection.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone() is not None
 
 
 class ResearchKB:
@@ -1558,18 +1665,19 @@ class ResearchKB:
                     "SELECT 1 FROM research_documents WHERE artifact_path = ? AND corpus_state = 'active' LIMIT 1",
                     (relative_artifact,),
                 ).fetchone()
-            if adopted is not None:
-                return True
-            try:
-                with _research_stage("artifact"):
-                    if artifact.is_relative_to(self.artifact_dir.resolve()):
-                        artifact.unlink(missing_ok=True)
-            except Exception:
+            if adopted is None:
+                try:
+                    with _research_stage("artifact"):
+                        if artifact.is_relative_to(self.artifact_dir.resolve()):
+                            artifact.unlink(missing_ok=True)
+                except Exception:
+                    if artifact.exists():
+                        _record_divergence("file_without_db", "delete")
+                    raise
                 if artifact.exists():
                     _record_divergence("file_without_db", "delete")
-                raise
-            if artifact.exists():
-                _record_divergence("file_without_db", "delete")
+        # Copies an interrupted restore or an earlier build left behind go with it.
+        reconcile_research_sources(self._connect, self.data_dir)
         return True
 
     def export_all(self) -> dict[str, object]:

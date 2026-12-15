@@ -78,6 +78,29 @@ Defects that reached the owner, the test added for each one, and the review chec
 - **Tests added:** the BOM erasure case and a one-paragraph BOM file check their paragraphs and anchors exactly; `test_a_utf8_bom_html_upload_shows_one_editable_paragraph` checks the rendered card. `test_research_delete_sends_a_token_only_when_the_list_row_has_one` covers the related edge where a list row without a token sent an empty one, which the server refused as invalid.
 - **Missing review check:** run every historical mutation against the full manifest, not only the tests written for it.
 
-## Open: copies left by restores before the R26 fix
+## 2026-12-15: a link erased an unrelated worksheet and a sentence that began with a link was kept (R26 P1 #1 and #2)
 
-Restores made by earlier builds, the release base included, may have left originals on disk that no row references. The R26 fix removes only what a new restore replaces.
+- **Cause:** link detection depended on how a property was spelled and how its value began. An expanded or compact property IRI (`https://schema.org/image`), a numbered gallery property (`twitter:image0`), and a citation path, DOI or IRC URI counted as text. A value beginning with `http` counted as a link before its spaces were checked, and a value wrapped in `@value` lost the property that held it.
+- **Fix:** JSON-LD properties are compared by their last IRI segment, and `@value`, `@list` and `@set` keep the enclosing property. A value with whitespace is never a link. Any `scheme://` token is a URI; without `//`, only known schemes such as `mailto`, `urn` and `doi` are, so `Cobalt:1` stays text. A `citation` token is a link when it is a URI or a path. A numbered social property reads as its unnumbered name. `ERASURE_TEXT_VERSION` is 15; paragraphs are unchanged.
+- **Tests added:** `test_r27_a_whole_link_is_never_text_and_a_sentence_that_starts_with_one_always_is` (each link beside a readable control on the same property family, with preview, removal, disk and both exports; erasure text cached at version 14 is read again).
+- **Missing review check:** for each link rule, vary the property's spelling (expanded, compact, numbered, wrapped in `@value`) and where the link sits in a sentence.
+
+## 2026-12-15: copies of an original survived Delete and erasure after interrupted or earlier restores (R26 P1 #3, #4, #5 and P3 #9)
+
+- **Cause:** a restore removed only the files its own transaction listed, after it committed. A restore that ended before its commit left its staged copies in a `.restore-*` directory; one that ended right after left the replaced original queued, and Delete never read the queue. Restores made by the release base and R25 kept originals no row references, so nothing found them. The last emptied `.restore-*` directory stayed.
+- **Fix:** restore, Delete and confirmed erasure each end by removing, inside one SQLite write transaction, every queued path and every file under `research/sources` that no row references, then every empty `.restore-*` directory. A restore holds an exclusive lock on `research/sources` from staging until that sweep. Delete and erasure sweep `.restore-*` directories only when they get the shared lock, so they never touch a restore in progress. An upload whose file is swept before its transaction writes it again under the same SQLite lock, and upload temporaries are skipped.
+- **Tests added:** `test_r27_no_original_survives_delete_or_erasure_after_an_interrupted_or_earlier_restore` (a child process ends the restore just before or just after its commit, or release-base and R25 copies are on disk; after a restart, with and without another restore, Delete and erasure leave no file holding the bytes, no `.restore-*` directory and an empty queue), `test_r27_an_upload_in_flight_keeps_its_original_through_a_delete`, and the directory check in `test_r26_restored_originals_leave_no_copy_after_erasure_or_delete`.
+- **Missing review check:** end each destructive operation with a real process exit at every commit boundary, then run the owner's next Delete and erasure on that data root.
+
+## 2026-12-15: the permanent tests accepted losing `aria-placeholder` (R26 P2 #6)
+
+- **Fix:** none needed in the product; the tests now catch it.
+- **Tests added:** an `aria-placeholder` case in `test_r26_link_metadata_is_never_text_and_readable_aria_text_always_is`.
+- **Missing review check:** mutate one attribute at a time, not a whole family.
+
+## 2026-12-15: an empty Delete token was refused as invalid (R26 supplemental)
+
+- **Cause:** the query parameter required one character, so `?expected_document_token=` returned 422 instead of the stale-token answer.
+- **Fix:** an empty token matches no document: 409 when the document exists, 404 when it does not.
+- **Tests added:** `test_r27_an_empty_delete_token_is_stale_not_invalid`.
+- **Missing review check:** send an empty value for every token a destructive endpoint takes.

@@ -1462,7 +1462,9 @@ class UserModel:
                 )
             raise
         if valid_kind == "never_store":
-            self._drain_pending_research_unlinks(paths_to_unlink)
+            from therapy.knowledge.research import reconcile_research_sources
+
+            reconcile_research_sources(self._connect, self.data_dir)
             for table_class, count in suppression_counts.items():
                 _record_suppression(table_class, count)
             _record_graph_mutation("purge", "success")
@@ -1494,64 +1496,6 @@ class UserModel:
                 """,
                 (rel, now),
             )
-
-    def _drain_pending_research_unlinks(
-        self, immediate_paths: Sequence[Path] = ()
-    ) -> None:
-        """Unlink durably recorded purged research artifacts that are no longer referenced."""
-        sources_root = (self.data_dir / "research" / "sources").resolve()
-        data_root = self.data_dir.resolve()
-        pending_rels: list[str] = []
-        with self._connect() as connection:
-            has_pending = self._table_exists(connection, "pending_research_unlinks")
-            if has_pending:
-                pending_rels = [
-                    str(row["path"])
-                    for row in connection.execute(
-                        "SELECT path FROM pending_research_unlinks ORDER BY created_at, path"
-                    )
-                ]
-            referenced: set[Path] = set()
-            if self._table_exists(connection, "research_documents"):
-                columns = {
-                    str(row["name"])
-                    for row in connection.execute("PRAGMA table_info(research_documents)")
-                }
-                if "artifact_path" in columns:
-                    referenced = {
-                        (self.data_dir / str(row["artifact_path"])).resolve()
-                        for row in connection.execute(
-                            "SELECT artifact_path FROM research_documents "
-                            "WHERE artifact_path IS NOT NULL"
-                        )
-                    }
-        for artifact in immediate_paths:
-            try:
-                rel = str(artifact.resolve().relative_to(data_root))
-            except ValueError:
-                continue
-            if rel not in pending_rels:
-                pending_rels.append(rel)
-        if not pending_rels:
-            return
-        completed: list[str] = []
-        try:
-            for rel in pending_rels:
-                target = (self.data_dir / rel).resolve()
-                if not target.is_relative_to(sources_root) or target in referenced:
-                    completed.append(rel)
-                    continue
-                target.unlink(missing_ok=True)
-                completed.append(rel)
-        finally:
-            if completed:
-                with self._connect() as connection:
-                    if self._table_exists(connection, "pending_research_unlinks"):
-                        with connection:
-                            connection.executemany(
-                                "DELETE FROM pending_research_unlinks WHERE path = ?",
-                                [(rel,) for rel in completed],
-                            )
 
     def enforce_never_store_boundaries(
         self, extra_values: Sequence[str] = ()
