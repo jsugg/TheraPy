@@ -1313,6 +1313,7 @@ class UserModel:
         expected_total: int | None = None,
         expected_research_documents: int | None = None,
         expected_research_document_ids: Sequence[int] | None = None,
+        expected_unverified_research_documents: int | None = None,
         expected_approval_token: str | None = None,
         require_original_approval: bool = False,
     ) -> dict[str, int]:
@@ -1323,6 +1324,7 @@ class UserModel:
             expected_total=expected_total,
             expected_research_documents=expected_research_documents,
             expected_research_document_ids=expected_research_document_ids,
+            expected_unverified_research_documents=expected_unverified_research_documents,
             expected_approval_token=expected_approval_token,
             require_original_approval=require_original_approval,
         )
@@ -1336,6 +1338,7 @@ class UserModel:
         expected_total: int | None = None,
         expected_research_documents: int | None = None,
         expected_research_document_ids: Sequence[int] | None = None,
+        expected_unverified_research_documents: int | None = None,
         expected_approval_token: str | None = None,
         require_original_approval: bool = False,
     ) -> tuple[dict[str, int], bool, list[UnverifiedResearchDocument]]:
@@ -1378,7 +1381,18 @@ class UserModel:
                         )
                         missing_unverified_approval = (
                             live_preview["unverified_research_documents"] > 0
-                            and expected_approval_token is None
+                            and (
+                                expected_approval_token is None
+                                or (
+                                    expected_total is not None
+                                    and expected_unverified_research_documents is None
+                                )
+                            )
+                        )
+                        unverified_mismatch = (
+                            expected_unverified_research_documents is not None
+                            and live_preview["unverified_research_documents"]
+                            != expected_unverified_research_documents
                         )
                         missing_orig_approval = (
                             require_original_approval
@@ -1413,7 +1427,7 @@ class UserModel:
                             raise BoundaryPreviewMismatch(
                                 live_preview, "refresh and review matching uploaded originals before erasing",
                             )
-                        if token_mismatch or total_grew or docs_grew or derived_grew or new_doc_ids:
+                        if token_mismatch or total_grew or docs_grew or derived_grew or new_doc_ids or unverified_mismatch:
                             raise BoundaryPreviewMismatch(live_preview)
                         approved_research_ids = live_preview["research_document_ids"]
                         unverified = [

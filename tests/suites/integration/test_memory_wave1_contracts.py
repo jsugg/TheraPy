@@ -9088,13 +9088,16 @@ def _r30_erase_pair(
 
 
 def _r30_erasure_approval(rule: dict[str, str], preview: dict[str, object]) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         **rule,
         "expected_total": preview["total"],
         "expected_research_documents": preview["research_documents"],
         "expected_research_document_ids": preview["research_document_ids"],
         "expected_approval_token": preview["approval_token"],
     }
+    if "unverified_research_documents" in preview:
+        payload["expected_unverified_research_documents"] = preview["unverified_research_documents"]
+    return payload
 
 
 def _r30_cover(meaning: str) -> dict[str, str]:
@@ -9849,3 +9852,43 @@ def test_r32_upload_rechecks_unreadable_metadata_under_the_write_lock(
     assert "unreadable metadata" in refused.json()["detail"]
     assert _r26_exports(client, kb, raw) == (False, False)
     assert not any(path.is_file() for path in kb.artifact_dir.rglob("*"))
+
+
+def test_r32_json_ld_scalar_blank_and_unicode_unreadable_edges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kb, client = _r26_owner(tmp_path / "scalar", monkeypatch)
+    scalar_pair = (
+        _r29_sheet('<script type="application/ld+json">   </script><script type="application/ld+json">"https://example.org/Cobalt"</script>'),
+        _r29_sheet('<script type="application/ld+json">"Cobalt notes."</script>'),
+    )
+    docs = _r30_upload_pair(client, scalar_pair)
+    _r30_erase_pair(client, kb, docs, scalar_pair)
+    snapshot = client.get("/api/data/export").json()
+    assert "research_unreadable_metadata" not in snapshot
+
+    kb2, client2 = _r26_owner(tmp_path / "unicode", monkeypatch)
+    escaped_pair = (
+        _r29_sheet('<script type="application/ld+json">{"image": "photos/C\\u006fbalt.jpg"</script>'),
+        _r29_sheet('<script type="application/ld+json">{"description": "C\\u006fbalt notes."</script>'),
+    )
+    docs2 = _r30_upload_pair(client2, escaped_pair)
+    rule = {"kind": "never_store", "value": "Cobalt"}
+    preview = cast(dict[str, object], client2.post("/api/graph/boundaries/preview", json=rule).json()["preview"])
+    assert preview["total"] == 0
+    assert preview["unverified_research_document_ids"] == list(docs2)
+    assert preview["unverified_research_filenames"] == ["garden.html", "reading.html"]
+    stale_browser_payload = {
+        **rule,
+        "expected_total": 0,
+        "expected_research_documents": 0,
+        "expected_approval_token": preview["approval_token"],
+    }
+    rejected = client2.post("/api/graph/boundaries", json=stale_browser_payload)
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["preview"] == preview
+    approved = client2.post("/api/graph/boundaries", json=_r30_erasure_approval(rule, preview))
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["removed"]["research_documents_removed"] == 0
+    for raw in escaped_pair:
+        assert _r26_exports(client2, kb2, raw) == (True, True)

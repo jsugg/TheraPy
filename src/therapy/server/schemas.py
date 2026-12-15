@@ -61,6 +61,7 @@ class BoundaryRequest(APIRequest):
     expected_total: int | None = Field(default=None, ge=0)
     expected_research_documents: int | None = Field(default=None, ge=0)
     expected_research_document_ids: list[int] | None = None
+    expected_unverified_research_documents: int | None = Field(default=None, ge=0)
     expected_approval_token: str | None = Field(default=None, max_length=128)
 
 

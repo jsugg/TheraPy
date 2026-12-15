@@ -918,26 +918,41 @@ def _json_ld_expand_offline(data: object) -> list[object]:
     })
 
 
+def _json_ld_json_literal_terms(context: object) -> frozenset[str]:
+    terms: set[str] = set()
+    for entry in _json_ld_context_entries([context]):
+        if not isinstance(entry, dict):
+            continue
+        for term, definition in cast(dict[str, object], entry).items():
+            if isinstance(definition, dict) and cast(dict[str, object], definition).get("@type") == "@json":
+                terms.add(term)
+    return frozenset(terms)
+
+
 def _json_ld_context_slots(data: object) -> list[dict[str, object]] | None:
     """Find context declarations and bound the tree before handing it to PyLD."""
     contexts: list[dict[str, object]] = []
-    pending: list[tuple[object, int, bool]] = [(data, 0, False)]
+    pending: list[tuple[object, int, bool, frozenset[str]]] = [(data, 0, False, frozenset())]
     remaining = _JSON_LD_MAX_VALUES
     while pending:
-        item, depth, literal = pending.pop()
+        item, depth, literal, json_terms = pending.pop()
         remaining -= 1
         if remaining < 0 or depth > _JSON_LD_MAX_DEPTH:
             return None
         if isinstance(item, dict):
             mapping = cast(dict[str, object], item)
+            active_json_terms = json_terms
             if not literal and "@context" in mapping:
                 contexts.append(mapping)
+                declared = _json_ld_json_literal_terms(mapping["@context"])
+                if declared:
+                    active_json_terms = active_json_terms | declared
             pending.extend(
-                (value, depth + 1, literal or key == "@value")
+                (value, depth + 1, literal or key == "@value" or key in active_json_terms, active_json_terms)
                 for key, value in mapping.items()
             )
         elif isinstance(item, list):
-            pending.extend((value, depth + 1, literal) for value in cast(list[object], item))
+            pending.extend((value, depth + 1, literal, json_terms) for value in cast(list[object], item))
     return contexts
 
 
@@ -1158,13 +1173,87 @@ def _parse_json_ld(source: str) -> object:
     return json.loads("".join(repaired), strict=False)
 
 
-def _json_ld_extract(source: str) -> tuple[list[str], str]:
-    """Extract confirmed prose or return the unreadable block for separate matching."""
+_JSON_UNICODE_ESCAPE_RE = re.compile(
+    r"(?:\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4})"
+)
+
+
+def _decode_json_unicode_escapes(source: str) -> str:
+    def decode(match: re.Match[str]) -> str:
+        token = match.group(0)
+        try:
+            decoded = cast(str, json.loads('"' + token + '"'))
+        except ValueError:
+            return token
+        return decoded
+
+    return _JSON_UNICODE_ESCAPE_RE.sub(decode, source)
+
+
+def _unreadable_json_ld_units(source: str, parsed: object | None = None) -> list[str]:
+    if isinstance(parsed, (dict, list)):
+        units: list[str] = []
+        seen: set[str] = set()
+        pending: list[object] = [parsed]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, str):
+                if item == _UNMAPPED_VOCAB:
+                    continue
+                text = _normalize(item)
+                if text and text not in seen:
+                    seen.add(text)
+                    units.append(text)
+            elif isinstance(item, dict):
+                for key, value in reversed(cast(dict[str, object], item).items()):
+                    if key == "@vocab" and value == _UNMAPPED_VOCAB:
+                        continue
+                    pending.append(value)
+                    key_text = _normalize(key)
+                    if key_text and key_text not in seen:
+                        seen.add(key_text)
+                        units.append(key_text)
+            elif isinstance(item, list):
+                pending.extend(reversed(cast(list[object], item)))
+        if units:
+            return units
+    raw_norm = _normalize(source)
+    if not raw_norm:
+        return []
+    if "\\u" in source or "\\U" in source:
+        decoded_norm = _normalize(_decode_json_unicode_escapes(source))
+        if decoded_norm and decoded_norm != raw_norm:
+            return [raw_norm, decoded_norm]
+    return [raw_norm]
+
+
+def _json_ld_error_code(error: jsonld.JsonLdError) -> str:
+    cause: object = error
+    code = error.code or ""
+    while True:
+        inner = getattr(cause, "cause", None)
+        if not isinstance(inner, jsonld.JsonLdError):
+            inner = getattr(cause, "__cause__", None)
+        if not isinstance(inner, jsonld.JsonLdError):
+            return code
+        cause = inner
+        if inner.code:
+            code = inner.code
+
+
+def _json_ld_extract(source: str) -> tuple[list[str], list[str]]:
+    """Extract confirmed prose or return unreadable units for separate matching."""
+    if not source.strip():
+        return [], []
+    parsed: object | None = None
     try:
         document = _parse_json_ld(source)
+        parsed = document
+        if not isinstance(document, (dict, list)):
+            return _json_ld_text(document), []
         contexts = _json_ld_context_slots(document)
         if contexts is None:
-            return [], source
+            return [], _unreadable_json_ld_units(source, document)
         for slot in contexts:
             local = slot["@context"]
             if local is None or isinstance(local, list):
@@ -1178,16 +1267,13 @@ def _json_ld_extract(source: str) -> tuple[list[str], str]:
         }
         while True:
             try:
-                return _json_ld_text(_json_ld_expand_offline(document)), ""
+                return _json_ld_text(_json_ld_expand_offline(document)), []
             except jsonld.JsonLdError as error:
-                cause = error
-                while isinstance(cause.__cause__, jsonld.JsonLdError):
-                    cause = cause.__cause__
-                repair = repairs.pop(cause.code or "", None)
+                repair = repairs.pop(_json_ld_error_code(error), None)
                 if repair is None or not repair(_json_ld_local_contexts(contexts)):
-                    return [], source
+                    return [], _unreadable_json_ld_units(source, document)
     except (ValueError, TypeError, LookupError, RecursionError):
-        return [], source
+        return [], _unreadable_json_ld_units(source, parsed)
 
 
 def _is_uri(token: str, *, relative: bool) -> bool:
@@ -1299,8 +1385,9 @@ def _source_text_units(root: _HTMLElement) -> tuple[list[str], list[str]]:
             kind = node.attrs.get("type", "").split(";", 1)[0].strip().casefold()
             if kind == "application/ld+json":
                 values, unreadable = _json_ld_extract(_element_text(node))
-                if unreadable:
-                    unreadable_blocks.append(_normalize(unreadable))
+                for block in unreadable:
+                    if block:
+                        unreadable_blocks.append(block)
                 for value in values:
                     add(value)
             continue
@@ -1477,7 +1564,7 @@ def _parse_html_views(text: str) -> HTMLSourceViews:
     units = dict.fromkeys([*source_units, *full.order, *main.order])
     return HTMLSourceViews(
         _html_blocks(chosen.blocks), SEARCHABLE_PROFILE_SEPARATOR.join(units), chosen.visibility_map,
-        SEARCHABLE_PROFILE_SEPARATOR.join(filter(None, unreadable_blocks)),
+        SEARCHABLE_PROFILE_SEPARATOR.join(dict.fromkeys(filter(None, unreadable_blocks))),
     )
 
 

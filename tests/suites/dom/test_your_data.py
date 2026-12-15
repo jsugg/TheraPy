@@ -1385,3 +1385,4 @@ def test_never_store_names_unverified_originals_before_saving(
     ) as sent:
         sheet.get_by_role("button", name=label).click()
     assert sent.value.post_data_json["expected_approval_token"] == "current-preview"
+    assert sent.value.post_data_json["expected_unverified_research_documents"] == 2

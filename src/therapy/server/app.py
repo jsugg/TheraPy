@@ -4011,6 +4011,7 @@ def add_boundary(body: BoundaryRequest) -> dict[str, object]:
             expected_total=body.expected_total,
             expected_research_documents=body.expected_research_documents,
             expected_research_document_ids=body.expected_research_document_ids,
+            expected_unverified_research_documents=body.expected_unverified_research_documents,
             expected_approval_token=body.expected_approval_token,
             require_original_approval=True,
         )
@@ -4021,6 +4022,7 @@ def add_boundary(body: BoundaryRequest) -> dict[str, object]:
             body.expected_total is None
             and body.expected_research_documents is None
             and body.expected_research_document_ids is None
+            and body.expected_unverified_research_documents is None
             and body.expected_approval_token is None
         )
         detail: str | dict[str, object] = (

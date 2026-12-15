@@ -8915,15 +8915,16 @@ $("boundary-form").addEventListener("submit", async (event) => {
       for (let attempt = 0; attempt < 2; attempt += 1) {
         destructiveTotal = Number(preview.total || 0);
         const docCount = Number(preview.research_documents || 0);
+        const unverifiedCount = Number(preview.unverified_research_documents || 0);
         requestBody = {
           ...boundary,
           expected_total: destructiveTotal,
           expected_research_documents: docCount,
+          expected_unverified_research_documents: unverifiedCount,
           ...(typeof preview.approval_token === "string" && preview.approval_token
             ? { expected_approval_token: preview.approval_token }
             : {}),
         };
-        const unverifiedCount = Number(preview.unverified_research_documents || 0);
         if (destructiveTotal > 0 || unverifiedCount > 0) {
           const sampleItems = (preview.sample_statements || []).slice(0, 3);
           const samplesText = sampleItems.length ? `\n\n${sampleItems.map((s) => `• ${s}`).join("\n")}` : "";
