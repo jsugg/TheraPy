@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -24,18 +25,17 @@ import time
 import uuid
 import wave
 from array import array
-from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
+from bisect import bisect_right
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import lru_cache
 from io import BufferedReader, BytesIO
-from itertools import islice
 from pathlib import Path
 from time import time as _display_wall_time
 from typing import Final, Literal, NamedTuple, ParamSpec, TypeVar, cast
-from unicodedata import category
 
 from therapy import write_fence
 from therapy.accounts.catalog import deployment_root
@@ -54,9 +54,10 @@ from therapy.extensions import (
     worker_policies,
 )
 from therapy.knowledge.schema import (
+    MAX_BOUNDARY_CHARS,
+    MAX_QUOTE_CHARS,
     TOMBSTONE_KEY_FILE,
     normalize_statement,
-    tombstone_digest,
 )
 from therapy.lifecycle import (
     account_for_root,
@@ -6236,40 +6237,34 @@ def stamp_observation_seal(connection: sqlite3.Connection) -> None:
     )
 
 
-def _purge_candidates(text: str) -> Iterator[str]:
+def matches_purge_digest(text: str, key: bytes, digests: Collection[str]) -> bool:
+    """Check all eligible boundary substrings against the historical event digests."""
+    if not digests:
+        return False
+    # Historical events use tombstone_digest, which folds case and collapses
+    # whitespace. Edges at non-space characters represent every stripped candidate.
     normalized = normalize_statement(text)
-    yield normalized
-    words = normalized.split()
-    stripped_words = [
-        stripped
-        for word in words
-        if (stripped := "".join(char for char in word if not category(char).startswith("P")))
-    ]
-    for length in range(1, 9):
-        for tokens in (words, stripped_words):
-            for start in range(len(tokens) - length + 1):
-                yield " ".join(tokens[start : start + length])
-    short = len(normalized) <= 160
-    parts = dict.fromkeys(
-        (normalized, *(word for word in stripped_words if word not in words))
-        if short else (*words, *stripped_words)
-    )
-    for part in parts:
-        for start in range(len(part) - 1):
-            for end in range(start + 2, min(len(part), start + 64) + 1):
-                yield part[start:end].strip()
-
-
-def _matches_purge_digest(text: str, key: bytes, digests: set[str]) -> bool:
-    seen: set[str] = set()
-    for candidate in islice(_purge_candidates(text), 12_288):
-        if not candidate or candidate in seen:
+    encoded = normalized.encode("utf-8")
+    offsets = [0]
+    for char in normalized:
+        offsets.append(offsets[-1] + len(char.encode("utf-8")))
+    non_space = [index for index, char in enumerate(normalized) if char != " "]
+    byte_ends = [offsets[index + 1] for index in non_space]
+    prefix = hmac.new(key, b"boundary:", "sha256")
+    # Unicode full case folding expands one original character to at most three.
+    max_length = MAX_BOUNDARY_CHARS * 3
+    for first, start in enumerate(non_space):
+        stop = bisect_right(non_space, start + max_length - 1, lo=first)
+        byte_start = offsets[start]
+        byte_stop = byte_ends[stop - 1]
+        # An earlier occurrence has already covered every shorter prefix.
+        if encoded.find(encoded[byte_start:byte_stop], 0, byte_stop - 1) >= 0:
             continue
-        if tombstone_digest(key, f"boundary:{candidate}") in digests:
-            return True
-        seen.add(candidate)
-        if len(seen) == 8_192:
-            break
+        for last in range(first, stop):
+            candidate = prefix.copy()
+            candidate.update(encoded[byte_start:byte_ends[last]])
+            if candidate.hexdigest() in digests:
+                return True
     return False
 
 
@@ -6304,7 +6299,8 @@ def _seal_purged_pending_turns(
         [
             (int(turn[0]),)
             for turn in pending
-            if _matches_purge_digest(str(turn[1] or ""), key, digests)
+            if len(text := str(turn[1] or "").strip()) > MAX_QUOTE_CHARS
+            or matches_purge_digest(text, key, digests)
         ],
     )
 

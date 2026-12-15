@@ -4859,8 +4859,13 @@ def _prepare_restore(
 @app.get("/api/data/export")
 def export_owner_data() -> Response:
     """Download one complete inspectable owner-data JSON snapshot."""
+    from therapy.data import DataExportRetry
+
     with _audit("export_owner_data", "data"):
-        payload = _data().export_json()
+        try:
+            payload = _data().export_json()
+        except DataExportRetry as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         return Response(
             payload,
             media_type="application/json",

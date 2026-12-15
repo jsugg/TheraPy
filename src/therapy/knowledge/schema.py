@@ -32,6 +32,8 @@ from therapy.write_fence import FencedConnection
 SCHEMA_COMPONENT = "knowledge"
 SCHEMA_VERSION = 7
 TOMBSTONE_KEY_FILE = "tombstone.key"
+MAX_BOUNDARY_CHARS = 1_000
+MAX_QUOTE_CHARS = 8_000
 
 NODE_TYPES: tuple[str, ...] = (
     "identity_fact",

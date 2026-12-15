@@ -14,7 +14,7 @@ from typing import cast
 
 from therapy import extensions
 from therapy.control_format import check_compatibility
-from therapy.data import DataPartialErase, DataSovereignty
+from therapy.data import DataExportRetry, DataPartialErase, DataSovereignty
 from therapy.database import database_path
 from therapy.knowledge.research import ResearchKB
 from therapy.server.data_marker import (
@@ -201,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("research document not found")
             _print_json({"deleted": args.document_id})
             return 0
-    except DataVolumeRefused as exc:
+    except (DataExportRetry, DataVolumeRefused) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:

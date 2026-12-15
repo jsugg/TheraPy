@@ -33,7 +33,12 @@ from therapy.dialogue.styles import (
 )
 from therapy.extensions import LifecycleOperation
 from therapy.knowledge.research import ResearchKB
-from therapy.knowledge.schema import SCHEMA_VERSION, migrate_database
+from therapy.knowledge.schema import (
+    MAX_QUOTE_CHARS,
+    SCHEMA_VERSION,
+    TOMBSTONE_KEY_FILE,
+    migrate_database,
+)
 from therapy.knowledge.user_model import UserModel
 from therapy.lifecycle import (
     account_for_root,
@@ -53,6 +58,7 @@ from therapy.memory.store import (
     emotion_parent_words,
     emotion_readings_exist,
     ensure_observation_sources,
+    matches_purge_digest,
     observation_seal_current,
     privacy_history_exists,
     repair_observation_seal,
@@ -78,6 +84,13 @@ MAX_RESTORE_BYTES: Final = 512 * 1024 * 1024
 _ID_CHUNK: Final = 500
 _ERASE_CHECKPOINT_TRIES: Final = 5
 _ERASE_CHECKPOINT_WAIT_MS: Final = 1000
+
+
+class DataExportRetry(RuntimeError):
+    """The export could not establish a current observation seal."""
+
+    def __init__(self) -> None:
+        super().__init__("Observation recovery is waiting for a write. Retry the export.")
 
 
 class DataPartialErase(RuntimeError):
@@ -495,6 +508,44 @@ def _archived_preferences(value: object) -> dict[str, str | float]:
     }
 
 
+def _reject_incomplete_observation_export(
+    tables: Mapping[str, list[dict[str, object]]],
+    turns: Mapping[int, dict[str, object]],
+    recorded: set[int],
+    key: bytes | None,
+) -> None:
+    # Versions that track provenance could export with a stale seal and omit owed
+    # observations. Legacy archives with no provenance retain their restore policy.
+    digests = {str(row.get("boundary_digest")) for row in tables["privacy_purge_events"]}
+    rules = [
+        str(row["value"]).casefold()
+        for row in tables["boundaries"]
+        if row.get("kind") == "never_store" and row.get("value")
+    ]
+    if not digests and not rules:
+        return
+    by_session: dict[object, list[dict[str, object]]] = {}
+    for observation in tables["observation_inbox"]:
+        by_session.setdefault(observation.get("session_id"), []).append(observation)
+    for turn_id, turn in turns.items():
+        words = str(turn.get("text") or "").strip()
+        if (
+            turn_id in recorded
+            or not words
+            or len(words) > MAX_QUOTE_CHARS
+            or any(rule in words.casefold() for rule in rules)
+            or any(
+                UserModel.observation_matches_turn(observation, turn)
+                for observation in by_session.get(turn.get("session_id"), ())
+            )
+            or (key is not None and len(key) == 32 and matches_purge_digest(words, key, digests))
+        ):
+            continue
+        raise _SnapshotRejection(
+            "format", "Archive may be missing observations. Run the export again before restoring."
+        )
+
+
 def _export_preferences(connection: sqlite3.Connection) -> dict[str, str | float]:
     if not _table_exists(connection, "account_preferences"):
         return {}
@@ -557,16 +608,26 @@ class DataSovereignty:
 
     def export_snapshot(self) -> dict[str, object]:
         """Return complete inspectable personal rows and owner-owned source/audio files."""
-        # Before anything drains or is materialized from turns the seal may no
-        # longer vouch for; an archive says sealed only if it still holds.
         model = cast(UserModel | None, getattr(self, "model", None))
         if model is not None:
-            with suppress(OSError, sqlite3.Error):
+            try:
                 self._repair_observation_seal()
-                model.drain_pending_turn_observations(busy_timeout_ms=1500)
+            except sqlite3.OperationalError as error:
+                if (getattr(error, "sqlite_errorcode", 0) & 0xFF) not in {
+                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+                }:
+                    raise
+            else:
+                with suppress(OSError, sqlite3.Error):
+                    model.drain_pending_turn_observations(busy_timeout_ms=1500)
         with _sovereignty_stage("export", "tables"):
             with self._connect() as connection:
                 connection.execute("BEGIN")
+                sealed = observation_seal_current(connection)
+                if not sealed and (model is not None or any(
+                    row[1] == "observation_state" for row in connection.execute("PRAGMA table_info(turns)")
+                )):
+                    raise DataExportRetry()
                 raw_turns: list[dict[str, object]] = []
                 tables: dict[str, list[dict[str, object]]] = {}
                 for table in TABLES:
@@ -599,7 +660,6 @@ class DataSovereignty:
                     if _table_exists(connection, "observation_sources")
                     else {}
                 )
-                sealed = observation_seal_current(connection)
                 if sealed:
                     tables["observation_inbox"].extend(
                         UserModel.synthesize_pending_turn_observations(
@@ -971,6 +1031,12 @@ class DataSovereignty:
                     )
                 source_links[observation] = raw_turn
                 linked_turns.add(raw_turn)
+        observations_sealed = listed and raw_seal == OBSERVATION_SEAL_VERSION
+        if not observations_sealed and listed and "observation_source_turns" in snapshot:
+            _reject_incomplete_observation_export(
+                tables, user_turns, set(recorded_turn_ids) | set(source_links.values()),
+                files.get(TOMBSTONE_KEY_FILE),
+            )
         return partial(
             self._apply_restore,
             tables,
@@ -982,7 +1048,7 @@ class DataSovereignty:
             recorded_turn_ids=recorded_turn_ids,
             # Only this version's seal with a validated list says which turns
             # are done; anything else takes the fallback.
-            observations_sealed=listed and raw_seal == OBSERVATION_SEAL_VERSION,
+            observations_sealed=observations_sealed,
             source_links=source_links,
             ambiguous_turn_ids=ambiguous_turn_ids,
             ambiguous_observation_ids=ambiguous_observation_ids,
@@ -1536,6 +1602,7 @@ def _emit_delete_partial(exc: Exception) -> None:
 
 
 __all__ = [
+    "DataExportRetry",
     "DataPartialErase",
     "DataOperationSuperseded",
     "DataPartialRestore",

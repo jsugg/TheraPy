@@ -5339,6 +5339,17 @@ def test_r17_a_stale_earlier_voice_commit_retries_the_followup(
     assert answers[-1]["id"] == reply.json()["answer_id"]
 
 
+def _r14_purge_event(data: DataSovereignty, rule: str) -> None:
+    # R14 left only the event after rule removal, without updating the seal.
+    with closing(_owner_db(data.data_dir)) as connection, connection:
+        connection.execute(
+            "INSERT INTO privacy_purge_events (boundary_digest, graph_claims_removed, "
+            "inbox_rows_removed, summaries_removed, research_documents_removed, created_at) "
+            "VALUES (?, 0, 0, 0, 0, '2099-01-01T00:00:00+00:00')",
+            (data.model.digest(f"boundary:{rule.strip()}"),),
+        )
+
+
 @pytest.mark.parametrize(
     ("rule", "key_available", "delivered"),
     [
@@ -5363,15 +5374,7 @@ def test_r14_purge_since_seal_keeps_pending_voice_out_of_memory(
     assert _user_states(tmp_path, sid) == {turn: "pending"}
     assert _notes(tmp_path, sid) == []
 
-    # R14 added and removed the rule while the recording was still pending.
-    # Its only lasting write here is the purge event, with the seal untouched.
-    with closing(_owner_db(tmp_path)) as connection, connection:
-        connection.execute(
-            "INSERT INTO privacy_purge_events (boundary_digest, graph_claims_removed, "
-            "inbox_rows_removed, summaries_removed, research_documents_removed, created_at) "
-            "VALUES (?, 0, 0, 0, 0, '2099-01-01T00:00:00+00:00')",
-            (data.model.digest(f"boundary:{rule}"),),
-        )
+    _r14_purge_event(data, rule)
     if not key_available:
         (tmp_path / TOMBSTONE_KEY_FILE).unlink()
 
@@ -5528,18 +5531,17 @@ def test_retention_does_not_make_a_settled_turn_compete_for_unowned_rows(
     assert set(_user_states(tmp_path, sid).values()) == {"recorded"}
 
 
-@pytest.mark.parametrize("original_writers", ["ac", "bd"])
-def test_four_legacy_turns_keep_ambiguous_rows_unkeyed_in_every_replay_order(
-    tmp_path: Path, original_writers: str
-) -> None:
-    from itertools import permutations
+def _r10_four_turn_history(
+    data: DataSovereignty, original_writers: str,
+) -> tuple[str, dict[str, int], list[int]]:
+    import time
 
-    data = DataSovereignty(tmp_path)
     sid = data.store.create_session()
     turns: dict[str, int] = {}
     submitted: dict[str, str] = {}
     original: list[int] = []
     for name in "abcd":
+        time.sleep(0.002)
         submitted[name] = _PORTO
         turns[name] = data.store.add_turn(
             sid, "user", "text", "en", submitted[name], client_turn_id=f"http/{name}",
@@ -5552,6 +5554,17 @@ def test_four_legacy_turns_keep_ambiguous_rows_unkeyed_in_every_replay_order(
             assert row is not None
             original.append(row)
 
+    return sid, turns, original
+
+
+@pytest.mark.parametrize("original_writers", ["ac", "bd"])
+def test_four_legacy_turns_keep_ambiguous_rows_unkeyed_in_every_replay_order(
+    tmp_path: Path, original_writers: str
+) -> None:
+    from itertools import permutations
+
+    data = DataSovereignty(tmp_path)
+    sid, turns, original = _r10_four_turn_history(data, original_writers)
     seed = data.export_snapshot()
     expected = [(row, None) for row in original]
     for order in permutations("abcd"):
@@ -5564,3 +5577,185 @@ def test_four_legacy_turns_keep_ambiguous_rows_unkeyed_in_every_replay_order(
         assert notes[:2] == expected, order
         assert len(notes) == 4, order
         assert set(_user_states(tmp_path, sid).values()) == {"recorded"}, order
+
+
+@pytest.mark.parametrize(
+    ("words", "rule", "delivered"),
+    [
+        (
+            'Before I left, she said, "The spare key is on the small shelf beside '
+            'the blue lamp in the upstairs hallway."',
+            '  "THE SPARE KEY IS ON THE SMALL SHELF BESIDE THE BLUE LAMP IN THE UPSTAIRS HALLWAY."  ',
+            False,
+        ),
+        ("我今天买了茶和咖啡。", "茶", False),
+        ("I re-signed the lease last week.", "resigned", True),
+        ("x " * 700 + "Straße?! beside the window.", "STRASSE?! BESIDE THE WIN", False),
+    ],
+    ids=["quoted-sentence", "cjk-character", "hyphenated-control", "late-casefolded-match"],
+)
+def test_r14_removed_boundary_matches_literal_recording_in_export(
+    tmp_path: Path, words: str, rule: str, delivered: bool,
+) -> None:
+    data = DataSovereignty(tmp_path)
+    sid = data.store.create_session()
+    turn = data.store.add_turn(
+        sid, "user", "voice", "en", words, client_turn_id="recording",
+        pending_observation=True,
+    )
+    assert _user_states(tmp_path, sid) == {turn: "pending"}
+    assert _notes(tmp_path, sid) == []
+    _r14_purge_event(data, rule)
+    assert data.model.never_store_topics() == []
+    data.store.invalidate_connections()
+    data.model.invalidate_connections()
+
+    snapshot = DataSovereignty(tmp_path).export_snapshot()
+    tables = cast(Mapping[str, list[object]], snapshot["tables"])
+    assert len(tables["observation_inbox"]) == int(delivered)
+    assert _exported_notes(snapshot, sid) == ([(words, "recording")] if delivered else [])
+
+
+def test_cli_export_retries_stale_seal_and_round_trips_pending_observation(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    from therapy.memory.__main__ import main
+
+    data = DataSovereignty(data_dir)
+    sid = data.store.create_session()
+    words = "I bought a new cello."
+    turn = data.store.add_turn(sid, "user", "voice", "en", words, pending_observation=True)
+    data.store.commit_answer(sid, turn, "voice", "en", "Thanks.")
+    output = data_dir / "owner-export.json"
+    export = DataSovereignty.export_snapshot
+
+    def export_during_older_purge(service: DataSovereignty) -> dict[str, object]:
+        _r14_purge_event(service, "Zebra")
+        with closing(_owner_db(data_dir)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            return export(service)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(DataSovereignty, "export_snapshot", export_during_older_purge)
+        assert main(["export", "--output", str(output)]) != 0
+    assert "retry" in capsys.readouterr().err.casefold()
+    assert not output.exists()
+    assert _user_states(data_dir, sid) == {turn: "pending"}
+
+    assert main(["export", "--output", str(output)]) == 0
+    snapshot = cast(Mapping[str, object], json.loads(output.read_text(encoding="utf-8")))
+    assert snapshot["observation_seal_version"] == OBSERVATION_SEAL_VERSION
+    assert _exported_notes(snapshot, sid) == [(words, None)]
+    assert main(["restore", "--input", str(output), "--yes"]) == 0
+    assert _exported_notes(DataSovereignty(data_dir).export_snapshot(), sid) == [(words, None)]
+
+
+def test_http_export_retries_when_the_seal_goes_stale_after_the_repair_check(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.server import app as server_app
+
+    data = DataSovereignty(data_dir)
+    with TestClient(server_app.app) as raw:
+        client = cast(HttpTestClient, raw)
+        assert client.get("/api/data/export").status_code == 200
+
+        sid = data.store.create_session()
+        words = "I bought a cello."
+        turn = data.store.add_turn(sid, "user", "voice", "en", words, pending_observation=True)
+        repair = DataSovereignty._repair_observation_seal  # pyright: ignore[reportPrivateUsage]
+        with closing(sqlite3.connect(data.db_path, check_same_thread=False)) as writer:
+            def purge_after_check(service: DataSovereignty) -> None:
+                repair(service)
+                _r14_purge_event(service, "Zebra")
+                writer.execute("BEGIN IMMEDIATE")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(DataSovereignty, "_repair_observation_seal", purge_after_check)
+                failed = client.get("/api/data/export")
+                assert failed.status_code == 503
+                assert "retry" in failed.text.casefold()
+        assert _user_states(data_dir, sid) == {turn: "pending"}
+        retried = client.get("/api/data/export")
+        assert retried.status_code == 200
+        assert _exported_notes(cast(Mapping[str, object], retried.json()), sid) == [(words, None)]
+
+
+def test_restore_refuses_an_incomplete_unsealed_export_after_an_unrelated_purge(
+    tmp_path: Path,
+) -> None:
+    data = DataSovereignty(tmp_path)
+    _purge(data.model, "Zebra")
+    sid = data.store.create_session()
+    words = "I bought a new cello."
+    turn = data.store.add_turn(sid, "user", "voice", "en", words, pending_observation=True)
+    snapshot = data.export_snapshot()
+    assert _exported_notes(snapshot, sid) == [(words, None)]
+    snapshot.pop("observation_seal_version")
+    snapshot["recorded_turn_ids"] = []
+    snapshot["observation_source_turns"] = {}
+    cast(dict[str, object], snapshot["tables"])["observation_inbox"] = []
+    generation = data.store.transcript_generation()
+
+    with pytest.raises(ValueError, match="export.*again"):
+        data.restore_snapshot(snapshot)
+    assert data.store.transcript_generation() == generation
+    assert _user_states(tmp_path, sid) == {turn: "recorded"}
+    assert _exported_notes(data.export_snapshot(), sid) == [(words, None)]
+
+
+@pytest.mark.parametrize("original_writers", ["ac", "bd"])
+def test_r18_keyed_retry_cannot_prove_another_legacy_turn_owned_an_earlier_row(
+    tmp_path: Path, original_writers: str,
+) -> None:
+    data = DataSovereignty(tmp_path)
+    sid, turns, original = _r10_four_turn_history(data, original_writers)
+
+    # R18 left both older rows unkeyed and linked its new row to A.
+    a = turns["a"]
+    keyed = f"http-turn:{sid}:{a}"
+    retry = data.model.add_observation(_PORTO, session_id=sid, language="en", client_turn_id=keyed)
+    assert retry is not None
+    with closing(_owner_db(tmp_path)) as connection, connection:
+        connection.execute("UPDATE turns SET observation_state = 'recorded' WHERE id = ?", (a,))
+        connection.execute(
+            "INSERT INTO observation_sources (observation_id, turn_id) VALUES (?, ?)", (retry, a),
+        )
+    expected = [(row, None) for row in original]
+    assert _notes(tmp_path, sid) == [*expected, (retry, keyed)]
+
+    for name in "bcd":
+        _replay_legacy(data.model, sid, turns[name])
+        assert _notes(tmp_path, sid)[:2] == expected
+    assert len(_notes(tmp_path, sid)) == 4
+    assert set(_user_states(tmp_path, sid).values()) == {"recorded"}
+    links = cast(dict[str, int], data.export_snapshot()["observation_source_turns"])
+    assert links[str(retry)] == a
+    assert all(str(row) not in links for row in original)
+
+
+def test_legacy_retry_adopts_new_observation_after_ambiguous_rows_expire(tmp_path: Path) -> None:
+    data = DataSovereignty(tmp_path)
+    sid, turns, original = _r10_cohort(data, "abrr")
+    for name in "ab":
+        _replay_legacy(data.model, sid, turns[name])
+    assert _notes(tmp_path, sid) == [(row, None) for row in original]
+    assert data.export_snapshot()["ambiguous_observation_turns"] == list(turns.values())
+
+    with closing(_owner_db(tmp_path)) as connection, connection:
+        connection.execute("UPDATE observation_inbox SET processed_at = '2001-01-01T00:00:00+00:00'")
+    assert data.model.prune_processed_observations() == 2
+    assert _notes(tmp_path, sid) == []
+
+    turn = data.store.add_turn(sid, "user", "text", "en", _PORTO, client_turn_id="http/c")
+    data.store.commit_answer(sid, turn, "text", "en", "Noted.")
+    row = data.model.add_observation(_PORTO, session_id=sid, language="en")
+    assert row == original[-1] + 1
+    assert _replay_legacy(data.model, sid, turn) == row
+    assert _notes(tmp_path, sid) == [(row, f"http-turn:{sid}:{turn}")]
+    assert data.export_snapshot()["observation_source_turns"] == {str(row): turn}

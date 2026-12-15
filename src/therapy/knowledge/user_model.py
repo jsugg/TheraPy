@@ -27,6 +27,8 @@ from therapy.knowledge.schema import (
     EDGE_TYPES,
     LEGACY_EDGE_TYPE_MAP,
     LEGACY_NODE_TYPE_MAP,
+    MAX_BOUNDARY_CHARS,
+    MAX_QUOTE_CHARS,
     NODE_TYPES,
     TOMBSTONE_KEY_FILE,
     canonical_edge_type,
@@ -55,7 +57,6 @@ _STATUS_WEIGHT = {
 }
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _MAX_STATEMENT_CHARS = 4_000
-_MAX_QUOTE_CHARS = 8_000
 
 type ClaimKind = Literal["node", "edge"]
 type GraphMutationOperation = Literal[
@@ -486,10 +487,10 @@ class UserModel:
         if kind not in {"never_store", "never_initiate"}:
             raise ValueError(f"Unknown boundary kind: {kind!r}")
         value = value.strip()
-        if not value or len(value) > 1_000:
+        if not value or len(value) > MAX_BOUNDARY_CHARS:
             if kind == "never_store":
                 _record_graph_mutation("purge", "rejected")
-            raise ValueError("Boundary value must contain 1..1000 characters")
+            raise ValueError(f"Boundary value must contain 1..{MAX_BOUNDARY_CHARS} characters")
         suppression_counts: dict[SuppressionTableClass, int] = {
             "node": 0,
             "edge": 0,
@@ -855,9 +856,12 @@ class UserModel:
         """
         del adopt_unkeyed
         text = text.strip()
-        if not text or len(text) > _MAX_QUOTE_CHARS:
+        if not text or len(text) > MAX_QUOTE_CHARS:
             return None
-        from therapy.memory.store import ensure_observation_sources
+        from therapy.memory.store import (
+            ensure_observation_sources,
+            repair_observation_seal,
+        )
 
         def _mark_turn_recorded(
             connection: sqlite3.Connection, source: int | None, has_obs_state: bool
@@ -895,6 +899,8 @@ class UserModel:
                     if session_row is None:
                         return None
                 has_obs_state = self._has_observation_state(connection)
+                if has_obs_state and require_pending_source_turn:
+                    repair_observation_seal(connection, data_dir=self.data_dir)
                 linked = ensure_observation_sources(connection)
                 source = source_turn_id
                 legacy_source = False
@@ -1122,14 +1128,21 @@ class UserModel:
             last_purge = None if purge_row is None else cast(str | None, purge_row[0])
         open_turns: list[sqlite3.Row] = []
         settled_turns: list[sqlite3.Row] = []
+        keyed_writes: dict[int, tuple[int, str]] = {}
+        keyed_ids = {int(row["id"]) for row in rows if row["client_turn_id"] is not None}
+        ambiguous_rows = [row for row in unowned if row["ambiguous"]]
         for turn in turns:
             turn_id = int(turn["id"])
-            if turn_id in linked_turns or keyed_row(turn) is not None:
+            known_row = linked_turns.get(turn_id) or keyed_row(turn)
+            if known_row is not None:
+                if known_row in keyed_ids:
+                    keyed_writes[turn_id] = known_row, str(turn["ts"])
                 continue
             if turn["observation_state"] is None:
                 open_turns.append(turn)
             elif turn["observation_state"] == "recorded" and (
-                turn["ambiguous"] or (turn["modality"] == "voice" and turn["client_turn_id"] is None)
+                (turn["ambiguous"] and ambiguous_rows)
+                or (turn["modality"] == "voice" and turn["client_turn_id"] is None)
             ) and (
                 last_purge is None or str(turn["ts"]) >= last_purge
                 or any(str(row["created_at"]) >= str(turn["ts"]) for row in unowned)
@@ -1138,7 +1151,8 @@ class UserModel:
         if not any(int(turn["id"]) == source for turn in open_turns):
             return False, None
         competing = sorted([*open_turns, *settled_turns], key=lambda turn: int(turn["id"]))
-        stamps = [str(turn["ts"]) for turn in competing]
+        competing_ids = {int(turn["id"]) for turn in competing}.union(keyed_writes)
+        stamps = [str(turn["ts"]) for turn in turns if int(turn["id"]) in competing_ids]
         # A clock that moved back makes no turn's window trustworthy: any turn
         # may have written any of these rows.
         rolled_back = any(
@@ -1147,7 +1161,7 @@ class UserModel:
         adjacency: dict[int, list[int]] = {
             int(turn["id"]): [
                 int(row["id"])
-                for row in unowned
+                for row in (ambiguous_rows if turn["ambiguous"] else unowned)
                 if rolled_back or str(row["created_at"]) >= str(turn["ts"])
             ]
             for turn in competing
@@ -1176,11 +1190,21 @@ class UserModel:
 
         size = _matching_size(adjacency, adjacency)
         assignable = {int(row["id"]) for row in unowned if not row["ambiguous"]}
+        # An older retry could insert its keyed row even after writing an unkeyed
+        # one. The later row proves delivery, but cannot prove who wrote the first.
+        possibly_retried = {
+            int(row["id"])
+            for row in unowned
+            if any(
+                int(row["id"]) < keyed_id and (rolled_back or str(row["created_at"]) >= ts)
+                for keyed_id, ts in keyed_writes.values()
+            )
+        }
         forced = [
             (turn_id, row_id)
             for turn_id in open_ids
             for row_id in adjacency[turn_id]
-            if row_id in assignable
+            if row_id in assignable and row_id not in possibly_retried
             and _matching_size(adjacency, adjacency, skip_edge=(turn_id, row_id)) < size
         ]
         taken = {row_id for _, row_id in forced}
@@ -1325,7 +1349,7 @@ class UserModel:
                 _record_suppression("turn")
             elif (
                 cleaned
-                and len(cleaned) <= _MAX_QUOTE_CHARS
+                and len(cleaned) <= MAX_QUOTE_CHARS
                 and connection.execute(
                     "SELECT 1 FROM sessions WHERE id = ?", (sid,)
                 ).fetchone()
@@ -1481,7 +1505,7 @@ class UserModel:
             ):
                 continue
             cleaned = str(turn.get("text") or "").strip()
-            if not cleaned or len(cleaned) > _MAX_QUOTE_CHARS:
+            if not cleaned or len(cleaned) > MAX_QUOTE_CHARS:
                 continue
             lowered = cleaned.casefold()
             if any(val in lowered for val in suppressed_values):
@@ -1616,7 +1640,7 @@ class UserModel:
         for quote in quotes:
             text = quote.get("text", "").strip()
             language = quote.get("language", "").strip()
-            if not text or len(text) > _MAX_QUOTE_CHARS or not language:
+            if not text or len(text) > MAX_QUOTE_CHARS or not language:
                 raise ValueError("quotes require bounded text and language")
             if self.is_never_store(text):
                 raise PermissionError("quote matches a never_store boundary")
