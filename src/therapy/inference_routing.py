@@ -21,6 +21,7 @@ from therapy.extensions import (
     InferencePurpose,
     InferenceRouteUnavailable,
     LLMRoute,
+    LLMUsageReport,
     ProviderQuotaOrAuthError,
     RouteSlot,
     SpeechProviderIdentity,
@@ -250,6 +251,19 @@ def report_provider_status(
                 policy.report_provider_status(slot, ref, generation, error.status, error.retry_after_s)
             except Exception:
                 continue
+
+
+def report_llm_usage(report: LLMUsageReport) -> None:
+    if report.reported_cost_usd is None and not (
+        report.input_tokens or report.output_tokens or report.cache_creation_tokens or report.cache_read_tokens
+    ):
+        return
+    for policy in extensions.worker_policies():
+        try:
+            if policy.record_llm_usage is not None:
+                policy.record_llm_usage(report)
+        except Exception:
+            continue
 
 
 def _secret_file(path: Path) -> str:

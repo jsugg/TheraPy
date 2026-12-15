@@ -165,6 +165,23 @@ class LLMRoute:
 
 
 @dataclass(frozen=True, slots=True)
+class LLMUsageReport:
+    """Token counts as reported by the provider, including its cache counting rules."""
+
+    account_id: str
+    purpose: InferencePurpose
+    provider: str
+    model: str
+    credential_ref: str | None = None
+    route_id: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_creation_tokens: int = 0
+    cache_read_tokens: int = 0
+    reported_cost_usd: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class TTSRoute:
     provider: Literal["kokoro", "elevenlabs"]
     api_key: str | None = field(default=None, repr=False)
@@ -266,6 +283,7 @@ class WorkerPolicy:
     report_provider_status: Callable[[CredentialSlot, str, str, int, float | None], None] | None = field(
         default=None, kw_only=True,
     )
+    record_llm_usage: Callable[[LLMUsageReport], None] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
