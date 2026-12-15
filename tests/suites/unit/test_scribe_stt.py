@@ -334,7 +334,7 @@ def test_the_transcript_is_every_segment_in_order_in_the_language_most_of_it_is_
     ]
     assert scribe._joined(segments) == scribe.ScribeTranscript("hola and then a much longer stretch y adiós", "en")
     assert scribe._joined([scribe.ScribeTranscript("", None), scribe.ScribeTranscript("", "pt")]) == (
-        scribe.ScribeTranscript("", "pt")
+        scribe.ScribeTranscript("", "pt", "empty")
     )
 
 
@@ -845,7 +845,7 @@ def test_a_long_live_turn_is_committed_at_its_pauses_before_scribe_commits_on_it
     assert connection.chunks[-1] == b""
     assert service.remembered == [(
         hashlib.sha256(pcm).hexdigest(), len(pcm) // 2, _first_loud(pcm),
-        " ".join(_label(window) for window in windows), "en",
+        " ".join(_label(window) for window in windows), "en", "unknown",
     )]
 
 
@@ -861,7 +861,7 @@ def test_a_long_live_turn_keeps_every_segment_scribe_commits_on_its_own(monkeypa
     assert b"".join(connection.segments) == connection.audio == pcm
     assert service.remembered == [(
         hashlib.sha256(pcm).hexdigest(), len(pcm) // 2, _first_loud(pcm),
-        " ".join(_label(segment) for segment in connection.segments), "en",
+        " ".join(_label(segment) for segment in connection.segments), "en", "unknown",
     )]
 
 
@@ -883,7 +883,7 @@ def test_a_release_just_after_scribe_commits_on_its_own_keeps_that_transcript() 
     assert connection.commits == [len(connection.chunks)]
     assert connection.segments == [pcm]
     assert service.remembered == [
-        (hashlib.sha256(pcm).hexdigest(), len(pcm) // 2, _first_loud(pcm), _label(pcm), "en"),
+        (hashlib.sha256(pcm).hexdigest(), len(pcm) // 2, _first_loud(pcm), _label(pcm), "en", "unknown"),
     ]
 
     # A forced-language session ignores timestamped copies even when commit_throttled flushes on close.
