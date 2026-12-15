@@ -499,7 +499,49 @@ class IngestHub(Protocol):
     def subscribe(self, callback: Callable[[TurnAudioStream], None]) -> Callable[[], None]: ...
 
 
-def attach(hub: IngestHub) -> Callable[[], None] | None:
+class WatcherHandle:
+    """Callable unsubscribe handle that also tracks and joins active streaming STT tasks."""
+
+    def __init__(
+        self,
+        unsubscribe: Callable[[], None],
+        watching: set[asyncio.Task[None]],
+    ) -> None:
+        self._unsubscribe = unsubscribe
+        self._watching = watching
+        self._unsubscribed = False
+
+    def __call__(self) -> None:
+        if not self._unsubscribed:
+            self._unsubscribed = True
+            self._unsubscribe()
+
+    @property
+    def active_count(self) -> int:
+        return sum(1 for task in self._watching if not task.done())
+
+    async def drain(self, timeout: float | None = None) -> bool:
+        """Wait for currently active streaming STT tasks to finish without cancelling them."""
+        tasks = tuple(task for task in self._watching if not task.done())
+        if not tasks:
+            return True
+        pending = asyncio.gather(*tasks, return_exceptions=True)
+        if timeout is None:
+            await pending
+            return self.active_count == 0
+        try:
+            await asyncio.wait_for(asyncio.shield(pending), timeout=timeout)
+        except TimeoutError:
+            return False
+        return self.active_count == 0
+
+    async def close(self, timeout: float | None = None) -> bool:
+        """Stop subscribing to new turns and wait for in-flight decoders to settle."""
+        self()
+        return await self.drain(timeout=timeout)
+
+
+def attach(hub: IngestHub) -> WatcherHandle | None:
     """Decode every live turn on `hub` while it is spoken; None when streaming STT is off.
 
     Main process only, with the inference service: the pieces go to it, and the
@@ -514,4 +556,4 @@ def attach(hub: IngestHub) -> Callable[[], None] | None:
         watching.add(task)
         task.add_done_callback(watching.discard)
 
-    return hub.subscribe(on_turn)
+    return WatcherHandle(hub.subscribe(on_turn), watching)

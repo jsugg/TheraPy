@@ -367,6 +367,13 @@ class Extension(WorkerPolicy):
     on_presentation_receipt: Callable[[PresentationReceipt], None] | None = None
     default_preferences: Callable[[str], Mapping[str, object] | None] | None = None
     turn_safety_actions: Callable[[str, str], frozenset[int]] | None = None
+    prepare_drain: Callable[[FastAPI], Awaitable[None]] | None = field(default=None, kw_only=True)
+    activate: Callable[[FastAPI], Awaitable[None]] | None = field(default=None, kw_only=True)
+    resume_active: Callable[[FastAPI], Awaitable[None]] | None = field(default=None, kw_only=True)
+    on_boot_died: Callable[[str], Awaitable[None]] | None = field(default=None, kw_only=True)
+    on_evict_account: Callable[[str], Awaitable[None]] | None = field(default=None, kw_only=True)
+    is_quiescent: Callable[[], bool] | None = field(default=None, kw_only=True)
+    compatibility_manifest: Callable[[], Mapping[str, object]] | None = field(default=None, kw_only=True)
 
 _extensions: tuple[Extension, ...] = ()
 _worker_policies: tuple[WorkerPolicy, ...] = ()

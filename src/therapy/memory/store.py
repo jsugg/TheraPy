@@ -814,10 +814,25 @@ def _settle_voice_recovery(
     connection: sqlite3.Connection, now: float, *, session: str | None = None,
     turn: str | None = None, limit: int = 1000, expired_only: bool = False,
     claimant_pattern: str | None = None,
+    exclude_sessions: Collection[str] = (),
 ) -> int:
     """While holding the write lock, choose publication, retirement, or exhaustion."""
     scopes = _recovery_scope(session, turn)
     actionable = _EXPIRED_CLAIM if expired_only else _RECOVERY_ACTIONABLE
+    params: dict[str, object] = {
+        "session": session,
+        "turn": turn,
+        "now": now,
+        "limit": limit,
+        "claimant": claimant_pattern,
+        "attempts": VOICE_RECOVERY_ATTEMPTS,
+    }
+    excluded = tuple(dict.fromkeys(exclude_sessions))
+    if excluded:
+        placeholders = ", ".join(f":excl_{i}" for i in range(len(excluded)))
+        scopes += f" AND intake.session_id NOT IN ({placeholders})"
+        for i, sid in enumerate(excluded):
+            params[f"excl_{i}"] = sid
     if claimant_pattern is not None:
         scopes += " AND intake.claim_token LIKE :claimant ESCAPE '\\'"
     elif turn is None:
@@ -833,8 +848,7 @@ def _settle_voice_recovery(
           {scopes}
         LIMIT :limit
         """,  # noqa: S608 - fixed SQL predicates; values bound separately
-        {"session": session, "turn": turn, "now": now, "limit": limit, "claimant": claimant_pattern,
-         "attempts": VOICE_RECOVERY_ATTEMPTS},
+        params,
     ).fetchall()
     changed = 0
     for row in rows:
@@ -2308,17 +2322,28 @@ class MemoryStore:
         return _voice_intake_record(row)
 
     @_traced_storage("memory", "recover_voice_intakes")
-    def recover_voice_intakes(self) -> int:
-        """Return work left in progress by a stopped process to pending."""
+    def recover_voice_intakes(
+        self,
+        *,
+        exclude_sessions: Collection[str] = (),
+    ) -> int:
+        """Return work left in progress by a stopped process to pending.
+
+        When `exclude_sessions` is provided, BOTH SQL passes skip rows belonging
+        to those sessions so an overlapping draining boot keeps exclusive ownership.
+        """
+        excluded_sql, excluded_params = _none_of("intake.session_id", exclude_sessions)
         with self._connect() as connection:
             with _voice_write(connection):
                 published = connection.execute(
-                    """
+                    f"""
                     SELECT DISTINCT intake.assistant_turn_id AS turn
                     FROM voice_intake AS intake
                     JOIN turns AS reply ON reply.id = intake.assistant_turn_id
                     WHERE intake.state = 'transcribed' AND reply.audio_path IS NOT NULL
-                    """
+                      AND {excluded_sql}
+                    """,  # noqa: S608 - fixed SQL predicate with bound session exclusions
+                    excluded_params,
                 ).fetchall()
                 # A legacy split: completed as the online repair completes it.
                 completed = sum(
@@ -2330,7 +2355,10 @@ class MemoryStore:
                     for row in published
                 )
                 return completed + _settle_voice_recovery(
-                    connection, time.time(), expired_only=True,
+                    connection,
+                    time.time(),
+                    expired_only=True,
+                    exclude_sessions=exclude_sessions,
                 )
 
     def release_expired_voice_intake_claims(self) -> int:
