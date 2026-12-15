@@ -965,7 +965,9 @@ def _json_ld_context_entries(context: list[object]) -> list[object]:
             pending.extend(reversed(cast(list[object], entry)))
         elif entry is None:
             entries.extend((None, {"@vocab": _UNMAPPED_VOCAB}))
-        elif isinstance(entry, (dict, str)):
+        elif isinstance(entry, dict):
+            entries.append(cast(dict[str, object], entry))
+        elif isinstance(entry, str):
             entries.append(entry)
     return entries
 
@@ -1251,9 +1253,10 @@ def _json_ld_extract(source: str) -> tuple[list[str], list[str]]:
         parsed = document
         if not isinstance(document, (dict, list)):
             return _json_ld_text(document), []
-        contexts = _json_ld_context_slots(document)
+        container: dict[str, object] | list[object] = cast(dict[str, object] | list[object], document)
+        contexts = _json_ld_context_slots(container)
         if contexts is None:
-            return [], _unreadable_json_ld_units(source, document)
+            return [], _unreadable_json_ld_units(source, container)
         for slot in contexts:
             local = slot["@context"]
             if local is None or isinstance(local, list):
@@ -1267,11 +1270,11 @@ def _json_ld_extract(source: str) -> tuple[list[str], list[str]]:
         }
         while True:
             try:
-                return _json_ld_text(_json_ld_expand_offline(document)), []
+                return _json_ld_text(_json_ld_expand_offline(container)), []
             except jsonld.JsonLdError as error:
                 repair = repairs.pop(_json_ld_error_code(error), None)
                 if repair is None or not repair(_json_ld_local_contexts(contexts)):
-                    return [], _unreadable_json_ld_units(source, document)
+                    return [], _unreadable_json_ld_units(source, container)
     except (ValueError, TypeError, LookupError, RecursionError):
         return [], _unreadable_json_ld_units(source, parsed)
 

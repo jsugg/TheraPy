@@ -1384,5 +1384,10 @@ def test_never_store_names_unverified_originals_before_saving(
         lambda request: request.method == "POST" and request.url.endswith("/api/graph/boundaries")
     ) as sent:
         sheet.get_by_role("button", name=label).click()
-    assert sent.value.post_data_json["expected_approval_token"] == "current-preview"
-    assert sent.value.post_data_json["expected_unverified_research_documents"] == 2
+    from typing import cast
+
+    raw_payload: object = sent.value.post_data_json
+    assert isinstance(raw_payload, dict)
+    payload = cast(dict[str, object], raw_payload)
+    assert payload["expected_approval_token"] == "current-preview"
+    assert payload["expected_unverified_research_documents"] == 2

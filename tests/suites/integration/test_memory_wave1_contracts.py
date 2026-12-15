@@ -9539,7 +9539,7 @@ def _r32_json_ld_pair(case: str) -> tuple[bytes, bytes]:
         if case in ("type_alias", "type_keyword", "id_alias", "id_keyword"):
             if not reading:
                 node["type" if case == "type_alias" else "@type"] = "Recipe"
-                node["id" if case == "id_alias" else "@id"] = "Cobalt"
+                node["id" if case == "id_alias" else "@id"] = "Cobalt notes"
             elif case.startswith("type"):
                 node["description"] = "Recipe notes."
             node["@context"] = remote
