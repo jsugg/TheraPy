@@ -39,8 +39,10 @@ def validate_request(header: Mapping[str, object], pcm: bytes) -> None:
             raise ValueError("invalid SER audio")
     elif pcm:
         raise ValueError("unexpected SER payload")
-    if op in {"open", "accepted_end", "claim", "fallback"} and header.get("rate") != RATE:
-        raise ValueError("invalid SER rate")
+    cancel_with_proof = op == "cancel" and any(field in header for field in ("rate", "samples", "digest"))
+    if op in {"open", "accepted_end", "claim", "fallback"} or cancel_with_proof:
+        if header.get("rate") != RATE:
+            raise ValueError("invalid SER rate")
     if op == "push_pcm" and (type(header.get("seq")) is not int or cast(int, header["seq"]) < 0):
         raise ValueError("invalid SER sequence")
     if "queued_at" in header:
@@ -52,7 +54,7 @@ def validate_request(header: Mapping[str, object], pcm: bytes) -> None:
             or not 0 <= stamp <= 2**53
         ):
             raise ValueError("invalid SER queue timestamp")
-    if op in {"claim", "accepted_end"}:
+    if op in {"claim", "accepted_end"} or cancel_with_proof:
         digest = header.get("digest")
         samples = header.get("samples")
         if (

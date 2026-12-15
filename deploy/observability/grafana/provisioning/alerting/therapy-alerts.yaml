@@ -330,6 +330,32 @@ groups:
               conditions:
                 - evaluator: {type: lt, params: [1]}
               refId: C
+      - uid: ser-hop-queue-wait-high
+        title: SER hop queue wait p95 over 100ms
+        condition: C
+        for: 5m
+        noDataState: OK
+        annotations:
+          runbook: deploy/observability/runbooks/resources.md
+          summary: Streaming SER hop queue wait p95 exceeds 100ms, indicating host saturation ahead of the 320ms hop budget.
+        labels: {severity: warning, group: resources}
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: prometheus
+            model:
+              expr: histogram_quantile(0.95, sum(rate(therapy_executor_queue_wait_seconds_bucket{workload_class="ser_hop"}[5m])) by (le, kind))
+              instant: true
+              range: false
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [0.1]}
+              refId: C
       - uid: repeated-process-restarts
         title: Repeated therapy process restarts
         condition: C

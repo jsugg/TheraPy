@@ -476,3 +476,27 @@ def test_disabled_ser_is_quiet_and_sustained_unreadiness_warns() -> None:
     condition = by_ref[str(alert["condition"])]
     assert condition["expression"] == "A"
     assert condition["conditions"] == [{"evaluator": {"type": "lt", "params": [1]}}]
+
+
+def test_ser_hop_queue_wait_alert_warns_above_100ms() -> None:
+    groups = _load_mapping(ALERTS_PATH)["groups"]
+    assert isinstance(groups, list)
+    resources = next(group for group in groups
+                     if isinstance(group, dict) and group["name"] == "therapy-resources")
+    rules = resources["rules"]
+    assert isinstance(rules, list)
+    alert = next(rule for rule in rules
+                 if isinstance(rule, dict) and rule["uid"] == "ser-hop-queue-wait-high")
+    assert alert["labels"] == {"severity": "warning", "group": "resources"}
+    assert alert["noDataState"] == "OK"
+    assert alert["for"] == "5m"
+    queries = alert["data"]
+    assert isinstance(queries, list)
+    by_ref = {str(q["refId"]): require_json_object(q.get("model"), "model")
+              for q in queries if isinstance(q, dict)}
+    assert by_ref["A"]["expr"] == (
+        'histogram_quantile(0.95, sum(rate(therapy_executor_queue_wait_seconds_bucket{workload_class="ser_hop"}[5m])) by (le, kind))'
+    )
+    condition = by_ref[str(alert["condition"])]
+    assert condition["expression"] == "A"
+    assert condition["conditions"] == [{"evaluator": {"type": "gt", "params": [0.1]}}]

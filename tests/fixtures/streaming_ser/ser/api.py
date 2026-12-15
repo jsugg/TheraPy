@@ -30,8 +30,9 @@ class _Session:
         self.language = language
 
     def push_pcm(self, samples: npt.NDArray[np.float32], *, sample_rate_hz: int) -> None:
+        self.analyzer.pushes += 1
         block = os.environ.get("FAKE_SER_BLOCK")
-        if block and Path(block).exists():
+        if self.analyzer.pushes > 1 and block and Path(block).exists():
             Path(block + ".entered").touch()
             while Path(block).exists():
                 time.sleep(0.01)
@@ -64,6 +65,7 @@ class StreamingAnalyzer:
         model = str(Path(ort.__file__).parent / "datasets" / "mul_1.onnx")
         sess = ort.SessionOptions()
         sess.intra_op_num_threads = sess.inter_op_num_threads = config.max_threads
+        self.pushes = 0
         self.graphs = [
             ort.InferenceSession(model, sess_options=sess, providers=["CPUExecutionProvider"]) for _ in range(2)
         ]

@@ -435,26 +435,204 @@ def test_a_voice_message_without_a_turn_id_is_answered_but_not_analysed(
     assert analyser.calls == []
 
 
-def test_only_detected_english_from_the_same_session_gets_a_note(
+def test_decoded_recording_passes_verified_en_es_pt_and_none_for_unproven_or_foreign(
     monkeypatch: pytest.MonkeyPatch, data_dir: Path,
 ) -> None:
-    monkeypatch.setenv("THERAPY_SER_LANGUAGE", "en")
-    analyser = FakeAnalyser()
+    """Verified EN/ES/PT pass their language; unproven or foreign speech passes None (never clamped)."""
+
+    class LanguageAwareAnalyser(FakeAnalyser):
+        def analyze(
+            self, pcm16: bytes, sample_rate_hz: int, *, language: str | None = None,
+        ) -> dict[str, object]:
+            with self._lock:
+                self.calls.append((pcm16, sample_rate_hz))
+                self.languages.append(language)
+            self.entered.set()
+            if language in ("en", "es", "pt"):
+                return ser_record("ok", duration_s=len(pcm16) / 2 / sample_rate_hz)
+            return ser_record("language_unproven", duration_s=len(pcm16) / 2 / sample_rate_hz)
+
+    analyser = LanguageAwareAnalyser()
     utterances = (
         (WORDS, "en", 0.99),
         ("Estoy contento porque hoy salió el sol.", "es", 0.99),
         ("Hoje eu quero caminhar com os meus amigos.", "pt", 0.99),
         ("These words do not prove the language.", "en", 0.4),
+        ("Bonjour tout le monde, comment allez-vous aujourd'hui?", "fr", 0.99),
     )
     seen, session = _voice_turn(monkeypatch, data_dir, analyser, utterances=utterances)
-    assert analyser.languages == ["en"]
+    assert analyser.languages == ["en", "es", "pt", None, None]
     assert [any(_note_words_in(str(message)) for message in request) for request in seen] == [
-        True, False, False, False,
+        True, True, True, False, False,
     ]
     store = MemoryStore(data_dir)
     user_rows = [row["id"] for row in store.session_turns(session) if row["role"] == "user"]
-    assert len(user_rows) == 4
-    assert [len(store.emotion_readings(row)) for row in user_rows if isinstance(row, int)] == [1, 0, 0, 0]
+    assert len(user_rows) == 5
+    statuses = [
+        [r["status"] for r in store.emotion_readings(row)]
+        for row in user_rows
+        if isinstance(row, int)
+    ]
+    assert statuses == [["ok"], ["ok"], ["ok"], ["language_unproven"], ["language_unproven"]]
+
+
+def test_empty_decode_cancels_stream_while_rejected_fragment_stays_alive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty non-rejected decodes cancel open SER streams; rejected fragments held for redecode do not."""
+    decoded: list[tuple[str, str, str | None]] = []
+    cancelled: list[tuple[str, str]] = []
+    buf = pipeline.UserTurnBuffer(
+        on_decoded_recording=lambda turn_id, claim, _pcm, _sr, lang: decoded.append((turn_id, claim, lang)),
+        on_empty_recording=lambda turn_id, claim: cancelled.append((turn_id, claim)),
+    )
+    def skip_load(_self: pipeline.MultilingualWhisperSTTService) -> None:
+        pass
+
+    monkeypatch.setattr(pipeline.MultilingualWhisperSTTService, "_load", skip_load)
+    stt = pipeline.MultilingualWhisperSTTService(turn_buffer=buf)
+    monkeypatch.setattr(stt, "_model", object())
+    monkeypatch.setattr(stt, "_sample_rate", 16_000)
+    monkeypatch.setattr(stt, "push_frame", AsyncMock())
+
+    async def exercise() -> None:
+        # 1. Intermediate rejected fragment: must NOT cancel.
+        monkeypatch.setattr(
+            stt,
+            "_decode_audio",
+            AsyncMock(
+                return_value=pipeline.DecodedUtterance(
+                    text="", language="en", language_probability=0.9,
+                    segments=0, implausible=1, rejected=True,
+                )
+            ),
+        )
+        stt._recordings_awaiting_a_decode.append(  # pyright: ignore[reportPrivateUsage]
+            pipeline._HeardRecording("turn-rejected", "live", "claim-rejected")  # pyright: ignore[reportPrivateUsage]
+        )
+        assert [f async for f in stt.run_stt(PCM)] == []
+        assert cancelled == []
+        assert decoded == []
+
+        # 2. Truly empty non-rejected turn: MUST cancel.
+        monkeypatch.setattr(
+            stt,
+            "_decode_audio",
+            AsyncMock(
+                return_value=pipeline.DecodedUtterance(
+                    text="", language="en", language_probability=0.9,
+                    segments=0, implausible=0, rejected=False,
+                )
+            ),
+        )
+        stt._recordings_awaiting_a_decode.append(  # pyright: ignore[reportPrivateUsage]
+            pipeline._HeardRecording("turn-empty", "live", "claim-empty")  # pyright: ignore[reportPrivateUsage]
+        )
+        assert [f async for f in stt.run_stt(PCM)] == []
+        assert cancelled == [("turn-empty", "claim-empty")]
+        assert decoded == []
+
+    asyncio.run(exercise())
+
+
+def test_late_ser_reading_carries_over_once_before_next_turn_without_blocking(
+    monkeypatch: pytest.MonkeyPatch,
+    data_dir: Path,
+    client: object,
+) -> None:
+    """Option B: turn 1 never blocks on slow SER; its late ok reading carries over once before turn 2."""
+    turn1_entered = threading.Event()
+    turn1_release = threading.Event()
+    turn1_finished = threading.Event()
+
+    class SlowFirstAnalyser(FakeAnalyser):
+        def analyze(
+            self, pcm16: bytes, sample_rate_hz: int, *, language: str | None = None,
+        ) -> dict[str, object]:
+            with self._lock:
+                self.calls.append((pcm16, sample_rate_hz))
+                self.languages.append(language)
+                index = len(self.calls)
+            if index == 1:
+                turn1_entered.set()
+                assert turn1_release.wait(5)
+                record = ser_record("ok", top_label="angry", confidence=0.92, duration_s=len(pcm16) / 2 / sample_rate_hz)
+                turn1_finished.set()
+                return record
+            return ser_record("low_confidence", top_label="neutral", confidence=0.4, duration_s=len(pcm16) / 2 / sample_rate_hz)
+
+    analyser = SlowFirstAnalyser()
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setenv(SWITCH, "1")
+    def from_env(_env: object) -> Analyser:
+        return analyser
+
+    monkeypatch.setattr(pipeline, "analyser_from_environment", from_env)
+    monkeypatch.setattr(pipeline, "SmallWebRTCTransport", voice._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
+
+    utterances = (
+        ("First voice turn.", "en", 0.99),
+        ("Second voice turn.", "en", 0.99),
+        ("Third voice turn.", "en", 0.99),
+    )
+    _stub_whisper(monkeypatch, data_dir, utterances, ser_entered=turn1_entered)
+    seen: list[list[dict[str, object]]] = []
+
+    class Capture(pipeline.DeterministicTestLLM):
+        async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+            if isinstance(frame, LLMContextFrame):
+                seen.append(json.loads(json.dumps(frame.context.get_messages())))
+                if len(seen) == 1:
+                    # Turn 1 dispatched without waiting on SER; release SER now so it finishes late.
+                    assert not turn1_release.is_set()
+                    turn1_release.set()
+            await super().process_frame(frame, direction)
+
+    monkeypatch.setattr(pipeline, "DeterministicTestLLM", Capture)
+    session: list[str] = []
+
+    async def deliver(handler: object, transport: object) -> None:
+        for number, _ in enumerate(utterances, 1):
+            if number == 2:
+                # Ensure turn 1's late SER finishes and stores carryover before turn 2 boundary.
+                assert await asyncio.to_thread(turn1_finished.wait, 5)
+                readings = pipeline._emotion_readings[str(data_dir)]  # pyright: ignore[reportPrivateUsage]
+                assert await asyncio.to_thread(readings.wait_idle, 5)
+            await voice._deliver_audio_turn(handler, transport, f"carryover-voice-{number}")  # type: ignore[arg-type]
+            assert await voice._await_acks(number) == number  # pyright: ignore[reportPrivateUsage]
+            if not session:
+                ack = voice._recorded_acks()[0]  # pyright: ignore[reportPrivateUsage]
+                session.append(ack["session_id"])  # type: ignore[index]
+            async with asyncio.timeout(5):
+                assert await voice._await_assistant_turns(session[0], number)  # pyright: ignore[reportPrivateUsage]
+        readings = pipeline._emotion_readings[str(data_dir)]  # pyright: ignore[reportPrivateUsage]
+        assert await asyncio.to_thread(readings.wait_idle, 5)
+
+    try:
+        voice._run_bot_with_delivery(monkeypatch, deliver)  # type: ignore[arg-type]
+    finally:
+        readings = pipeline._emotion_readings.pop(str(data_dir), None)  # pyright: ignore[reportPrivateUsage]
+        if readings is not None:
+            readings.close()
+    asyncio.run(pipeline.drain_session_finalizers(5.0))
+
+    assert len(seen) == 3
+    # Turn 1: zero-blocking boundary, no tone note.
+    assert not any("voice-tone estimate" in str(m.get("content", "")).lower() for m in seen[0])
+    # Turn 2: receives the K=1 late carryover note for turn 1 (append-only before turn 2).
+    carryover_notes_2 = [
+        m for m in seen[1]
+        if m.get("role") == "system" and "late voice-tone estimate" in str(m.get("content", "")).lower()
+    ]
+    assert len(carryover_notes_2) == 1
+    assert "angry" in str(carryover_notes_2[0]["content"]).lower()
+    assert seen[1][-1] == {"role": "user", "content": "Second voice turn."}
+    # Turn 3: carryover was consumed once and does NOT repeat.
+    assert not any("late voice-tone estimate" in str(m.get("content", "")).lower() for m in seen[2])
+    # Privacy: late tone note never leaks into the interaction journal.
+    journal = _journal_text(data_dir)
+    assert "late voice-tone estimate" not in journal
+    assert "voice may have sounded" not in journal
 
 
 @pytest.mark.parametrize("reason", ["other_pcm", "redacted"])
