@@ -2,7 +2,7 @@
 
 The text path shares the voice path's system prompt (``build_system_prompt``),
 so once a persona is the conversation's identity a typed turn owes the same
-obligation a spoken one does: a conversation opened as Alder answers as Alder
+obligation a spoken one does: a conversation opened as Nico answers as Nico
 whether the owner speaks or types. These pin the two halves of that — the prompt
 is built from a persona, and the service hands the responder the persona the
 session was opened under — and both fail while the text path is stuck on the
@@ -37,23 +37,22 @@ def test_the_text_prompt_is_built_from_the_persona() -> None:
     bare = cast("TurnContext", {"note": None})
 
     luna = system_text(bare, "luna")
-    alder = system_text(bare, "alder")
+    nico = system_text(bare, "nico")
 
     assert "Luna" in luna, "the text prompt did not name Luna"
-    assert "Alder" in alder, "the text prompt did not name Alder"
-    assert luna != alder, "the persona did not change the text prompt"
+    assert "Nico" in nico, "the text prompt did not name Nico"
+    assert luna != nico, "the persona did not change the text prompt"
 
 
 def test_a_typed_turn_answers_as_the_sessions_persona(tmp_path: Path) -> None:
     """The service reads the persona off the session, not a client global.
 
-    A conversation opened as Alder — over voice or on the new-conversation path —
-    is continued by typing into the same session. The turn has to answer as Alder,
-    which means the service must hand the responder the stored persona.
+    The responder gets the stored persona when a typed turn continues a
+    conversation opened as Nico.
     """
     store = MemoryStore(tmp_path)
     model = UserModel(tmp_path)
-    session_id = store.create_session(persona="alder")
+    session_id = store.create_session(persona="nico")
 
     captured = _CapturingResponder()
     service = TextTurnService(
@@ -65,7 +64,7 @@ def test_a_typed_turn_answers_as_the_sessions_persona(tmp_path: Path) -> None:
 
     asyncio.run(service.turn("olá", "pt", session_id=session_id))
 
-    assert captured.persona == "alder", (
+    assert captured.persona == "nico", (
         "the typed turn was not answered as the session's persona"
     )
 

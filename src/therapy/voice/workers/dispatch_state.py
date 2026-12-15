@@ -123,6 +123,7 @@ _CLOSING: Final = frozenset(
 _DEPARTS_FROM: Final = (_ATTEMPT - {SlotState.RESERVED, SlotState.PENDING}) | (
     _COMMITTED | {SlotState.RETIRING, SlotState.CANCELLING}
 )
+_TERMINAL: Final = frozenset({SlotState.RETIRED, SlotState.DEAD})
 
 
 @dataclass(frozen=True, slots=True)
@@ -370,6 +371,9 @@ class _Recent[K, V]:
         self._entries.move_to_end(key)
         if len(self._entries) > self._capacity:
             self._entries.popitem(last=False)
+
+    def items(self) -> tuple[tuple[K, V], ...]:
+        return tuple(self._entries.items())
 
 
 @dataclass(frozen=True, slots=True)
@@ -1114,6 +1118,69 @@ class DispatchState:
         ):
             return None
         return slot
+
+    def page_high_water(self) -> dict[tuple[str, str], int]:
+        """Export per-(account, client_id) offer sequence high-water marks."""
+        marks: dict[tuple[str, str], int] = {}
+        for account, ledger in self._ledgers.items():
+            for client_id, seq in ledger.sequences.items():
+                marks[(str(account), str(client_id))] = seq
+        return marks
+
+    def seed_page_high_water(self, marks: dict[tuple[str, str], int]) -> None:
+        """Raise per-(account, client_id) sequence high-water marks without lowering existing ones."""
+        for (account_str, client_id), seq in marks.items():
+            ledger = self._ledger(AccountId(account_str))
+            existing = ledger.sequences.get(client_id)
+            if existing is None or seq > existing:
+                ledger.sequences.put(client_id, seq)
+
+    def residency_parts(
+        self,
+    ) -> tuple[
+        frozenset[str],
+        frozenset[str],
+        frozenset[tuple[str, str]],
+        frozenset[tuple[str, str]],
+    ]:
+        """Return `(accounts, peers, pages, sessions)` for every non-terminal slot."""
+        accounts: set[str] = set()
+        peers: set[str] = set()
+        pages: set[tuple[str, str]] = set()
+        sessions: set[tuple[str, str]] = set()
+        for slot in self._slots.values():
+            if slot.state in _TERMINAL:
+                continue
+            acc = str(slot.account)
+            accounts.add(acc)
+            if slot.pc_id is not None:
+                peers.add(str(slot.pc_id))
+            if slot.ordering is not None:
+                pages.add((acc, slot.ordering.client_id))
+            if slot.session is not None:
+                sessions.add((acc, str(slot.session)))
+        for account, ledger in self._ledgers.items():
+            acc = str(account)
+            for pc_id in ledger.routes:
+                accounts.add(acc)
+                peers.add(str(pc_id))
+        return (
+            frozenset(accounts),
+            frozenset(peers),
+            frozenset(pages),
+            frozenset(sessions),
+        )
+
+    def strictly_idle_workers(self) -> tuple[int, ...]:
+        """Worker indices that are warm and hold zero non-terminal slots."""
+        busy = {
+            int(slot.worker)
+            for slot in self._slots.values()
+            if slot.state not in _TERMINAL
+        }
+        return tuple(
+            sorted(int(worker) for worker in self._warm if int(worker) not in busy)
+        )
 
 
 def _cancel_is_unsent(slot: Slot) -> bool:

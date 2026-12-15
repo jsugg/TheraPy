@@ -120,6 +120,7 @@ class Provider(StrEnum):
 
     ANTHROPIC = "anthropic"
     OPENROUTER = "openrouter"
+    OPENAI_COMPATIBLE = "openai_compatible"
     OLLAMA = "ollama"
     UNKNOWN = "unknown"
 
@@ -192,6 +193,7 @@ class Destination(StrEnum):
 
     ANTHROPIC = "anthropic"
     OPENROUTER = "openrouter"
+    OPENAI_COMPATIBLE = "openai_compatible"
     OLLAMA = "ollama"
     WEBPUSH = "webpush"
     EMBEDDING_DOWNLOAD = "embedding_download"
@@ -354,6 +356,7 @@ HTTP_ROUTE_MANIFEST: list[RoutePolicy] = [
     ),
     RoutePolicy("GET", "/api/proactivity/in-app", "in_app_outreach"),
     RoutePolicy("GET", "/api/proactivity/digests", "proactivity_digests"),
+    RoutePolicy("GET", "/api/data/destructive-readiness", "destructive_readiness"),
     RoutePolicy("GET", "/api/data/export", "export_owner_data", mutation_audit=True),
     RoutePolicy("POST", "/api/data/restore", "restore_owner_data", mutation_audit=True),
     RoutePolicy("DELETE", "/api/data", "delete_owner_data", mutation_audit=True),
@@ -667,7 +670,7 @@ VOICE_STAGE_MANIFEST: tuple[VoiceStage, ...] = (
         name="voice.finalize",
         component="voice",
         operation="summary|distill|recap|title",
-        module="therapy.integrations.pipecat.pipeline",
+        module="therapy.memory.finalizer",
         entrypoint="generate_session_artifacts",
         symptom="A session ends with no summary, title, recap, or distilled memory.",
     ),

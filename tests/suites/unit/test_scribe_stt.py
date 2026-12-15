@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import itertools
 import time
 import traceback
 import wave
@@ -27,7 +28,7 @@ import numpy as np
 import pytest
 from pipecat.transcriptions.language import Language
 
-from tests.utils.scribe_server import ScribeServer, scribe_server
+from tests.utils.scribe_server import Heard, ScribeServer, scribe_server
 from therapy.inference import protocol
 from therapy.inference.streamed_turns import StreamedTurns
 from therapy.inference.types import DecodedUtterance
@@ -81,6 +82,55 @@ def _stt(server: ScribeServer, clock: _Clock | None = None, *, result_timeout_s:
     return scribe.ScribeSTT(
         KEY, url=server.url, clock=clock or _Clock(), connect_timeout_s=2.0, result_timeout_s=result_timeout_s,
     )
+
+
+#: scribe_v3_live commits on its own once this much audio is uncommitted (seen live on 2026-12-14).
+SCRIBE_AUTO_COMMIT = 35 * RATE * 2
+WINDOW = 25 * RATE * 2
+SPLIT_FROM = 18 * RATE * 2
+TAIL = 3 * RATE * 2
+
+
+def _long(seconds: int) -> bytes:
+    """Real speech this long: the streaming clips one after another."""
+    size = seconds * RATE * 2
+    clips = itertools.cycle(sorted(AUDIO.glob("*.wav")))
+    speech = b""
+    while len(speech) < size:
+        speech += _pcm(next(clips).name)
+    return speech[:size]
+
+
+def _label(audio: bytes) -> str:
+    """Scribe's words for one segment, naming exactly the audio it was committed with."""
+    return f"seg{hashlib.sha256(audio).hexdigest()[:8]}"
+
+
+def _by_segment(audio: bytes) -> tuple[str, str]:
+    return _label(audio), "eng"
+
+
+def _committed(connection: Heard) -> list[bytes]:
+    """The audio each commit of the client carried."""
+    starts = [0, *connection.commits[:-1]]
+    return [b"".join(connection.chunks[start:end]) for start, end in zip(starts, connection.commits, strict=True)]
+
+
+def _energy(pcm: bytes) -> int:
+    return int(np.square(np.frombuffer(pcm, dtype=np.int16).astype(np.int64)).sum())
+
+
+def _cut_at_pauses(pcm: bytes, windows: list[bytes], *, live: bool) -> bool:
+    """Every window but the last ends in the middle of the quietest 100 ms past 18 s it could end in."""
+    rest = pcm
+    for window in windows[:-1]:
+        end = WINDOW - TAIL if live else min(WINDOW, len(rest) - TAIL)
+        starts = range(SPLIT_FROM, end - 3_200 + 1, 3_200)
+        energies = [_energy(rest[at : at + 3_200]) for at in starts]
+        if len(window) != starts[energies.index(min(energies))] + 1_600:
+            return False
+        rest = rest[len(window) :]
+    return True
 
 
 # Path 1: a whole recording.
@@ -178,7 +228,7 @@ def test_a_silent_clip_never_opens_a_connection() -> None:
         ({"mode": "refuse", "status": 503}, "HTTP 503", 503),
         ({"mode": "close"}, "ws_closed", None),
         ({"mode": "hang"}, "timeout", None),
-        ({"mode": "error", "error": "quota_exceeded"}, "quota_exceeded", None),
+        ({"mode": "error", "error": "quota_exceeded"}, "quota_exceeded", 402),
     ],
     ids=["401", "403", "429", "503", "ws_close", "timeout", "error_message"],
 )
@@ -220,6 +270,123 @@ def test_too_little_audio_activity_falls_back_without_resting_scribe() -> None:
     failure, available = asyncio.run(scenario())
     assert failure.reason == "insufficient_audio_activity"
     assert available
+
+
+@pytest.mark.parametrize("seconds", [49, 70, 120])
+def test_a_long_recording_is_read_whole_in_windows_that_end_at_pauses(seconds: int) -> None:
+    """The owner's 49 s turn of 2026-12-14 was stored whole but read only to ~35 s, mid-sentence.
+
+    Scribe commits on its own once ~35 s are uncommitted, even with manual
+    commits, and the session took that first segment as the whole transcript.
+    """
+    pcm = _long(seconds)
+
+    async def scenario() -> tuple[scribe.ScribeTranscript, ScribeServer]:
+        async with scribe_server(
+            reply=_by_segment, auto_commit_bytes=SCRIBE_AUTO_COMMIT, flip_timestamp_order=True,
+        ) as server:
+            return await _stt(server).transcribe(pcm), server
+
+    heard, server = asyncio.run(scenario())
+
+    [connection] = server.connections
+    windows = _committed(connection)
+    assert b"".join(windows) == connection.audio == pcm
+    assert connection.auto_commits == [], "a window reached Scribe's own commit"
+    assert connection.segments == windows
+    assert heard == scribe.ScribeTranscript(" ".join(_label(window) for window in windows), "en")
+    assert all(len(chunk) <= 3_200 for chunk in connection.chunks)
+    assert all(SPLIT_FROM < len(window) <= WINDOW for window in windows[:-1])
+    assert TAIL <= len(windows[-1]) <= WINDOW
+    assert _cut_at_pauses(pcm, windows, live=False)
+
+
+@pytest.mark.parametrize("language", [None, "en", "es", "pt"], ids=["detected", "en", "es", "pt"])
+def test_every_segment_scribe_commits_on_its_own_inside_a_window_is_kept(
+    monkeypatch: pytest.MonkeyPatch, language: str | None,
+) -> None:
+    """A segment's timestamped copy comes before or after its committed_transcript; a forced language ignores it."""
+    monkeypatch.setattr(scribe, "_QUIET_S", 0.2)
+    pcm = _long(49)
+
+    async def scenario() -> tuple[scribe.ScribeTranscript, ScribeServer]:
+        async with scribe_server(
+            reply=_by_segment, auto_commit_bytes=8 * RATE * 2, flip_timestamp_order=True, always_timestamps=True,
+        ) as server:
+            return await _stt(server).transcribe(pcm, language), server
+
+    heard, server = asyncio.run(scenario())
+
+    [connection] = server.connections
+    assert len(connection.auto_commits) >= 4
+    assert b"".join(connection.segments) == connection.audio == pcm
+    assert heard == scribe.ScribeTranscript(
+        " ".join(_label(segment) for segment in connection.segments), language or "en",
+    )
+
+
+def test_the_transcript_is_every_segment_in_order_in_the_language_most_of_it_is_in() -> None:
+    segments = [
+        scribe.ScribeTranscript("hola", "es"),
+        scribe.ScribeTranscript("", "pt"),
+        scribe.ScribeTranscript("and then a much longer stretch", "en"),
+        scribe.ScribeTranscript("y adiós", "es"),
+    ]
+    assert scribe._joined(segments) == scribe.ScribeTranscript("hola and then a much longer stretch y adiós", "en")
+    assert scribe._joined([scribe.ScribeTranscript("", None), scribe.ScribeTranscript("", "pt")]) == (
+        scribe.ScribeTranscript("", "pt", "empty")
+    )
+
+
+@pytest.mark.parametrize("tail", ["silent", "noise"])
+def test_a_quiet_last_window_neither_fails_nor_drops_the_speech(tail: str) -> None:
+    """A silent window is not sent; Scribe's insufficient_audio_activity for a noise window answers its commit."""
+    speech = SPEECH[: 15 * RATE * 2]
+    quiet = (
+        np.zeros(15 * RATE, dtype=np.int16) if tail == "silent"
+        else np.random.default_rng(3).integers(-400, 401, 15 * RATE)
+    ).astype("<i2").tobytes()
+    pcm = speech + quiet
+    clock = _Clock()
+
+    async def scenario() -> tuple[scribe.ScribeTranscript, ScribeServer, bool]:
+        async with scribe_server(reply=_by_segment, quiet_peak=1_000) as server:
+            stt = _stt(server, clock)
+            return await stt.transcribe(pcm), server, stt.available
+
+    heard, server, available = asyncio.run(scenario())
+
+    [connection] = server.connections
+    [segment] = connection.segments
+    assert len(segment) > len(speech)
+    assert pcm.startswith(segment)
+    assert heard == scribe.ScribeTranscript(_label(segment), "en")
+    assert available
+    assert connection.audio == (segment if tail == "silent" else pcm)
+
+
+def test_a_throttled_commit_with_nothing_transcribed_still_fails_and_rests_scribe() -> None:
+    first = _first_loud(SPEECH) * 2
+    clip = SPEECH[first : first + 6_400]
+    clock = _Clock()
+    service = _Service()
+
+    async def scenario() -> tuple[scribe.ScribeError, bool, bool]:
+        async with scribe_server(throttle_empty_commit=True) as server:
+            stt = _stt(server, clock)
+            with pytest.raises(scribe.ScribeError) as raised:
+                await stt.transcribe(clip)
+            rested = not stt.available
+            clock.now += scribe.COOLDOWN_S + 1
+            await live_scribe.LiveScribe(stt, service.remember).run(_Stream(clip))
+            return raised.value, rested, not stt.available
+
+    failure, rested, rested_live = asyncio.run(scenario())
+
+    assert failure.reason == "commit_throttled"
+    assert rested
+    assert service.remembered == []
+    assert rested_live
 
 
 # Configuration.
@@ -660,6 +827,84 @@ def test_a_live_error_stops_the_stream_at_once_and_is_reported(monkeypatch: pyte
     assert KEY not in repr(seen)
 
 
+def test_a_long_live_turn_is_committed_at_its_pauses_before_scribe_commits_on_its_own() -> None:
+    """Scribe's own commit at ~35 s cuts mid-sentence, and its reply can cross the release commit."""
+    pcm = _long(49)
+    service, server, _ = _live(
+        _Stream(pcm), reply=_by_segment, auto_commit_bytes=SCRIBE_AUTO_COMMIT, flip_timestamp_order=True,
+    )
+
+    [connection] = server.connections
+    windows = _committed(connection)
+    assert connection.auto_commits == [], "a window reached Scribe's own commit"
+    assert b"".join(windows) == connection.audio == pcm
+    assert connection.segments == windows
+    assert len(windows) == 3
+    assert all(SPLIT_FROM < len(window) < WINDOW - TAIL for window in windows[:-1])
+    assert _cut_at_pauses(pcm, windows, live=True)
+    assert connection.chunks[-1] == b""
+    assert service.remembered == [(
+        hashlib.sha256(pcm).hexdigest(), len(pcm) // 2, _first_loud(pcm),
+        " ".join(_label(window) for window in windows), "en", "unknown",
+    )]
+
+
+def test_a_long_live_turn_keeps_every_segment_scribe_commits_on_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(scribe, "_QUIET_S", 0.2)
+    pcm = _long(49)
+    service, server, _ = _live(
+        _Stream(pcm), reply=_by_segment, auto_commit_bytes=8 * RATE * 2, flip_timestamp_order=True,
+    )
+
+    [connection] = server.connections
+    assert len(connection.auto_commits) >= 4
+    assert b"".join(connection.segments) == connection.audio == pcm
+    assert service.remembered == [(
+        hashlib.sha256(pcm).hexdigest(), len(pcm) // 2, _first_loud(pcm),
+        " ".join(_label(segment) for segment in connection.segments), "en", "unknown",
+    )]
+
+
+def test_a_release_just_after_scribe_commits_on_its_own_keeps_that_transcript() -> None:
+    """Scribe throttles the release commit and closes when its own commit left nothing to commit."""
+    pcm = _long(16)
+    stream = _Stream(pcm)
+
+    async def wait_for_auto_commit() -> None:
+        await asyncio.sleep(0.05)
+
+    stream.before_end = wait_for_auto_commit
+    service, server, _ = _live(
+        stream, reply=_by_segment, auto_commit_bytes=len(pcm) - 1_600, throttle_empty_commit=True,
+    )
+
+    [connection] = server.connections
+    assert connection.auto_commits == [len(connection.chunks) - 1]
+    assert connection.commits == [len(connection.chunks)]
+    assert connection.segments == [pcm]
+    assert service.remembered == [
+        (hashlib.sha256(pcm).hexdigest(), len(pcm) // 2, _first_loud(pcm), _label(pcm), "en", "unknown"),
+    ]
+
+    # A forced-language session ignores timestamped copies even when commit_throttled flushes on close.
+    async def forced_throttled() -> tuple[scribe.ScribeTranscript, bool]:
+        async with scribe_server(
+            reply=_by_segment,
+            auto_commit_bytes=len(pcm) - 1_600,
+            throttle_empty_commit=True,
+            always_timestamps=True,
+        ) as forced_server:
+            stt = _stt(forced_server)
+            async with stt.session("es") as session:
+                await session.hear(pcm)
+                await asyncio.sleep(0.05)
+                return await session.finish(), stt.available
+
+    heard, available = asyncio.run(forced_throttled())
+    assert heard == scribe.ScribeTranscript(_label(pcm), "es")
+    assert available
+
+
 class _Recall:
     """The worker's inference client: its recall of the live transcript, or none."""
 
@@ -755,3 +1000,134 @@ def test_live_scribe_attaches_only_with_scribe_and_the_service(monkeypatch: pyte
     monkeypatch.setenv("THERAPY_INFERENCE_SOCKET", "/tmp/x.sock")
     assert live_scribe.attach(hub) is not None
     assert len(hub.subscribed) == 1
+
+
+@pytest.mark.parametrize(("kind", "status"), [("auth_error", 401), ("quota_exceeded", 402), ("rate_limited", 429)])
+def test_scribe_in_band_error_carries_http_status(kind: str, status: int) -> None:
+    import json
+
+    with pytest.raises(scribe.ScribeError) as raised:
+        scribe._message(json.dumps({"message_type": kind, "message": KEY}))
+    assert raised.value.status == status
+    assert KEY not in str(raised.value)
+
+
+def test_recall_rejects_an_earlier_assignment_of_the_same_route() -> None:
+    kept = StreamedTurns()
+    pcm = SPEECH
+    original = "route-a:1:key-1:1"
+    reassigned = "route-a:1:key-1:3"
+    kept.remember_transcript(
+        TURN_KEY, sha256=hashlib.sha256(pcm).hexdigest(), samples=len(pcm) // 2,
+        first_loud=_first_loud(pcm), text="Old words", language="en", route_stamp=original,
+    )
+    assert kept.recall_transcript(TURN_KEY, pcm, route_stamp=reassigned) is None
+    assert kept.recall_transcript(
+        TURN_KEY, pcm, route_stamp=original, route_current=lambda _stamp: False,
+    ) is None
+
+
+def test_live_quota_failure_blocks_the_batch_request_for_that_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy import extensions
+    from therapy.extensions import STTRoute, WorkerPolicy
+
+    route = STTRoute(
+        "elevenlabs", api_key=KEY, credential_ref="routed",
+        credential_generation="2", route_stamp="stt:1:2:1",
+        allow_local_fallback=False,
+    )
+    reported: list[tuple[str, str, str, int, float | None]] = []
+
+    def report(slot: str, ref: str, generation: str, status: int, retry_after: float | None) -> None:
+        reported.append((slot, ref, generation, status, retry_after))
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        resolve_stt=lambda _account: route,
+        is_route_current=lambda _account, _slot, stamp: stamp == route.route_stamp,
+        is_credential_available=lambda _slot, ref, generation: not any(
+            old_ref == ref and old_generation == generation for _, old_ref, old_generation, _, _ in reported
+        ),
+        report_provider_status=report,
+    ),))
+
+    async def scenario() -> int:
+        async with scribe_server(mode="error", error="quota_exceeded") as server:
+            stt = _stt(server)
+            replay = _Service()
+            await live_scribe.LiveScribe(
+                stt, replay.remember, account_id="account", route=route,
+            ).run(_Stream(SPEECH, pace_s=0.005))
+            def reopened(*_args: object) -> scribe.ScribeSTT:
+                return _stt(server)
+
+            monkeypatch.setattr(scribe, "for_route", reopened)
+            with pytest.raises(pipeline._TranscriptionUnavailable):
+                await pipeline._heard_by_scribe(SPEECH, None, 0.6, turn_id=None)
+            assert replay.remembered == []
+            return len(server.connections)
+
+    assert asyncio.run(scenario()) == 1
+    assert reported == [("stt", "routed", "2", 402, None)]
+
+
+def test_live_revocation_before_commit_keeps_no_transcript(monkeypatch: pytest.MonkeyPatch) -> None:
+    from therapy import extensions
+    from therapy.extensions import STTRoute, WorkerPolicy
+
+    stamp = "stt:1:2:1"
+    current = stamp
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        is_route_current=lambda _account, _slot, candidate: candidate == current,
+    ),))
+    replay = _Service()
+
+    async def revoke() -> None:
+        nonlocal current
+        current = "stt:1:2:2"
+
+    async def scenario() -> list[int]:
+        async with scribe_server() as server:
+            stream = _Stream(SPEECH)
+            stream.before_end = revoke
+            await live_scribe.LiveScribe(
+                _stt(server), replay.remember, account_id="account",
+                route=STTRoute("elevenlabs", route_stamp=stamp),
+            ).run(stream)
+            [connection] = server.connections
+            return connection.commits
+
+    assert asyncio.run(scenario()) == []
+    assert replay.remembered == []
+
+
+def test_scribe_cannot_send_after_a_pause_and_revocation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from therapy import extensions
+    from therapy.extensions import STTRoute, WorkerPolicy
+
+    route = STTRoute("elevenlabs", route_stamp="stt:1:2:1")
+    current = route.route_stamp
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        is_route_current=lambda _account, _slot, stamp: stamp == current,
+    ),))
+    send = scribe.ScribeSession.send
+
+    async def paused(session: scribe.ScribeSession, pcm: bytes, *, commit: bool = False) -> None:
+        nonlocal current
+        await asyncio.sleep(0.26)
+        current = "stt:1:2:2"
+        await send(session, pcm, commit=commit)
+
+    monkeypatch.setattr(scribe.ScribeSession, "send", paused)
+
+    async def scenario() -> bytes:
+        async with scribe_server() as server:
+            replay = _Service()
+            await live_scribe.LiveScribe(
+                _stt(server), replay.remember, account_id="account", route=route,
+            ).run(_Stream(SPEECH))
+            [connection] = server.connections
+            return connection.audio
+
+    assert asyncio.run(scenario()) == b""

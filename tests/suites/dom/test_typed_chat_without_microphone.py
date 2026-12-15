@@ -62,7 +62,11 @@ def dom_browser(request: pytest.FixtureRequest) -> Generator[Browser]:
 
 def _type_and_see_reply(app: AppHarness, text: str) -> None:
     app.type_message(text)
-    assert app.sent()[-1] == {"type": "user_text", "text": text}
+    sent = app.sent()[-1]
+    assert sent["type"] == "user_text"
+    assert sent["text"] == text
+    assert isinstance(sent.get("client_turn_id"), str)
+    assert str(sent["client_turn_id"]).startswith("webrtc-text:")
     app.receive({"type": "transcript", "role": "assistant", "text": f"Reply to {text}"})
     expect(app.page.locator("#chat .msg.assistant").last).to_contain_text(f"Reply to {text}")
 

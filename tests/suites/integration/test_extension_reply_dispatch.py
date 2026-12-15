@@ -381,9 +381,10 @@ def test_guarded_voice_style_preferences_are_read_off_the_event_loop(
     _run_bot_with_delivery(monkeypatch, ask)
 
 
+@pytest.mark.parametrize("recognizer", ["faster-whisper", "parakeet", "elevenlabs-scribe"])
 @pytest.mark.parametrize(("mode", "speak"), [("manual", False), ("hands_free", True)])
 def test_low_confidence_capture_notifies_before_cleanup_and_keeps_its_words(
-    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str, speak: bool,
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str, speak: bool, recognizer: str,
 ) -> None:
     from pipecat.frames.frames import Frame, TTSSpeakFrame
     from pipecat.processors.frame_processor import FrameDirection
@@ -400,7 +401,7 @@ def test_low_confidence_capture_notifies_before_cleanup_and_keeps_its_words(
     from therapy.extensions import UnheardCapture, UserTurnCommit
     from therapy.integrations.pipecat import pipeline
 
-    turn_id = f"synthetic-low-confidence-{mode}"
+    turn_id = f"synthetic-low-confidence-{mode}-{recognizer}"
     words = "I'm getting settled in."
     seen: list[tuple[UnheardCapture, bool]] = []
     guidance = "Here is some local guidance."
@@ -435,7 +436,7 @@ def test_low_confidence_capture_notifies_before_cleanup_and_keeps_its_words(
 
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
-    _simulate_stt_on_release(monkeypatch, words, quality="low")
+    _simulate_stt_on_release(monkeypatch, words, quality="low", recognizer=recognizer)
     monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
         before_unheard=before_unheard, on_user_turn_committed=commits.append,
     ),))
@@ -466,6 +467,7 @@ def test_low_confidence_capture_notifies_before_cleanup_and_keeps_its_words(
     assert synthesis_text == ([guidance] if speak else [])
     [commit] = commits
     assert commit.stt_quality == "low"
+    assert commit.recognizer == recognizer
     [message] = (cast(dict[str, object], reply) for reply in _recorded_user_transcripts())
     assert (commit.session_id, commit.turn_id) == (stored.session_id, message["id"])
 
@@ -702,7 +704,7 @@ def test_configured_completion_admits_and_posts_only_to_its_endpoint(
     async def receive(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
         requests.append(request)
         return httpx.Response(200, json={
-            "model": "approved-model", "choices": [{"message": {"content": "Approved reply."}}],
+            "model": "approved-model", **({"provider": "Azure"} if tag else {}), "choices": [{"message": {"content": "Approved reply."}}],
         })
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", receive)
@@ -882,13 +884,15 @@ def test_http_qualification_controls_the_published_and_stored_reply(
     [
         (None, "none", "maker/model", None, None, False),
         ("azure", "standard", "maker/model", None, None, False),
-        ("azure", "zero_retention", "maker/model", "Azure", None, True),
+        ("azure", "zero_retention", "maker/model", "Azure", None, False),
         ("amazon-bedrock/global", "none", "maker/model:exact", "Amazon Bedrock", None, True),
-        ("some-backend", "none", "maker/model", "Expected Backend", "Expected Backend", True),
+        ("some-backend", "none", "maker/model:exact", "Expected Backend", "Expected Backend", True),
         ("azure", "none", "another/model", None, None, False),
         ("azure", "none", None, "Azure", None, False),
         ("azure", "none", "", "Azure", None, False),
-        ("azure", "none", "maker/model", "Different Backend", None, False),
+        ("azure", "none", "maker/model:exact", None, None, False),
+        ("azure", "none", "maker/model:exact", "", None, False),
+        ("azure", "none", "maker/model:exact", "Different Backend", None, False),
         ("azure", "none", "maker/model", "Azure", "Expected Backend", False),
     ],
 )
@@ -976,3 +980,120 @@ def test_openrouter_private_dispatch_pins_the_backend_and_checks_the_model(
             "require_parameters": True, "data_collection": "deny", "zdr": True,
         },
     }]
+
+
+def test_unavailable_route_at_connect_still_commits_a_spoken_turn(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    from tests.suites.integration.test_voice_turn_pipeline import (
+        _await_acks,
+        _deliver_audio_turn,
+        _recorded_assistant_transcripts,
+        _RecordingTransport,
+        _run_bot_with_delivery,
+        _simulate_stt_on_release,
+    )
+    from therapy.extensions import (
+        InferenceRouteUnavailable,
+        LLMRoute,
+        ReplyPolicyOverride,
+    )
+    from therapy.integrations.pipecat import pipeline
+
+    asks: list[tuple[str, str]] = []
+    turn_id = "local-guidance-after-revocation"
+    fallback = "I can stay with you. Can we slow down together?"
+
+    def revoked(account_id: str, purpose: str) -> LLMRoute:
+        asks.append((account_id, purpose))
+        raise InferenceRouteUnavailable("route_revoked")
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
+    _simulate_stt_on_release(monkeypatch, "I want to slow down.", recognizer="faster-whisper")
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        resolve_llm=revoked,
+        reply_policy=lambda _context: ReplyPolicyOverride(fallback_reply=fallback, safety_action=True),
+    ),))
+
+    async def deliver(handler: _AppMessageHandler, incoming: object) -> None:
+        assert [purpose for _, purpose in asks] == ["chat"]
+        await handler(incoming, {"type": "voice_replies", "enabled": False}, "test-client")
+        await _deliver_audio_turn(handler, incoming, turn_id)
+        assert await _await_acks(1) == 1
+        for _ in range(100):
+            if _recorded_assistant_transcripts():
+                break
+            await asyncio.sleep(0.01)
+
+    _run_bot_with_delivery(monkeypatch, deliver)
+    stored = MemoryStore(data_dir).stored_client_turn(turn_id)
+    assert stored is not None
+    assert stored.text == "I want to slow down."
+    [reply] = (cast(dict[str, object], message) for message in _recorded_assistant_transcripts())
+    assert reply["text"] == fallback
+    assert reply["safety_action"] is True
+    assert [purpose for _, purpose in asks] == ["chat", "chat"]
+
+
+def test_streaming_quota_denial_commits_and_voices_one_reply(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    import httpx
+
+    from tests.suites.integration.test_voice_turn_pipeline import (
+        _assert_durable_replies,
+        _recorded_assistant_transcripts,
+        _RecordingTransport,
+        _run_bot_with_delivery,
+    )
+    from therapy.extensions import LLMRoute
+    from therapy.integrations.pipecat import pipeline
+
+    route = LLMRoute(
+        "openai_compatible", "fixture", api_key="connection-key",
+        base_url="https://gateway.invalid/v1", credential_ref="stream",
+        credential_generation="2", route_stamp="stream:1:2:1",
+    )
+    sent: list[httpx.Request] = []
+    quota: list[tuple[str, str, str, int, float | None]] = []
+
+    async def provider(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(402, json={"error": {"message": "upstream-canary"}})
+
+    def report(slot: str, ref: str, generation: str, status: int, delay: float | None) -> None:
+        quota.append((slot, ref, generation, status, delay))
+
+    def make_stub_service(
+        _route: LLMRoute | None = None, *, account_id: str | None = None,
+    ) -> object:
+        return pipeline._streaming_route_service(route, account_id)
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", provider)
+    monkeypatch.setattr(pipeline, "make_llm_service", make_stub_service)
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        resolve_llm=lambda _owner, _purpose: route, report_provider_status=report,
+        is_route_current=lambda _owner, _slot, stamp: stamp == route.route_stamp,
+    ),))
+
+    async def ask(handler: _AppMessageHandler, incoming: object) -> None:
+        await handler(incoming, {"type": "voice_replies", "enabled": True}, "test-client")
+        await handler(incoming, {"type": "user_text", "text": "Can we talk?"}, "test-client")
+        for _ in range(100):
+            if _recorded_assistant_transcripts():
+                break
+            await asyncio.sleep(0.02)
+
+    _run_bot_with_delivery(monkeypatch, ask)
+    _assert_durable_replies("I can't answer right now. Please try again in a little while.")
+    assert _RecordingTransport.current is not None
+    tts_audio = _RecordingTransport.current.output_processor.tts_audio
+    assert len(tts_audio) == 1
+    assert len(tts_audio[0].audio) > 0
+    assert len(_recorded_assistant_transcripts()) == 1
+    [request] = sent
+    assert request.headers.get("authorization") == "Bearer connection-key"
+    assert quota == [("llm", "stream", "2", 402, None)]

@@ -23,6 +23,7 @@ import functools
 import logging
 import sqlite3
 import time
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -1142,6 +1143,24 @@ class CaptureRuntime:
     stall_watch: asyncio.Task[None] | None = None
     beacon: SupervisorChannel | None = None
 
+    async def stop_maintenance(self, timeout: float = 5.0) -> None:
+        """Stop background exporter and health monitor while keeping the writer open."""
+        import contextlib
+
+        if self.monitor is not None:
+            task, self.monitor = self.monitor, None
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(task, min(2.0, timeout))
+        if self.worker is not None:
+            worker, self.worker = self.worker, None
+            await worker.close(timeout)
+
+    async def flush(self) -> None:
+        """Flush any queued journal writes without closing the writer."""
+        if self.writer is not None:
+            await self.writer.flush()
+
     async def close(self, timeout: float = 5.0) -> None:
         """Bounded flush + close; never blocks product shutdown."""
         import contextlib
@@ -1156,10 +1175,13 @@ class CaptureRuntime:
             # which is the app's shutdown, taking the rest of it with it.
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await asyncio.wait_for(task, 2.0)
+        self.monitor = None
+        self.stall_watch = None
         if self.beacon is not None:
             self.beacon.close()
         if self.worker is not None:
             await self.worker.close(timeout)
+            self.worker = None
         if self.writer is not None:
             try:
                 await self.writer.flush()
@@ -1178,6 +1200,10 @@ async def start_capture(
     build_version: str = "0.1.0",
     recover: bool = True,
     incarnation: str | None = None,
+    writer_boot_id: str | None = None,
+    live_boot_ids: Collection[str] | None = None,
+    include_legacy_null: bool = True,
+    start_maintenance: bool = True,
 ) -> CaptureRuntime:
     """Open the journal, recover stale attempts, install the service.
 
@@ -1195,8 +1221,19 @@ async def start_capture(
     store: JournalStore | None = None
     writer: AsyncJournalWriter | None = None
     try:
-        store = JournalStore(config.journal_path, incarnation=incarnation)
-        recovered = store.recover() if recover else 0
+        store = JournalStore(
+            config.journal_path,
+            incarnation=incarnation,
+            writer_boot_id=writer_boot_id,
+        )
+        recovered = (
+            store.recover(
+                live_boot_ids=live_boot_ids,
+                include_legacy_null=include_legacy_null,
+            )
+            if recover
+            else 0
+        )
         if recovered:
             emit_event(
                 "capture_recovered_incomplete",
@@ -1234,7 +1271,7 @@ async def start_capture(
         journal=store,
     )
     set_capture_service(service)
-    if not recover:
+    if not recover or not start_maintenance:
         return CaptureRuntime(store=store, writer=writer, service=service)
 
     # Selected-backend export: asynchronous, ACK-gated, retryable.

@@ -24,6 +24,10 @@ class ControlFormatUnavailable(RuntimeError):
     pass
 
 
+class ControlFormatBusy(ControlFormatUnavailable):
+    pass
+
+
 def check_compatibility(root: Path | None = None, *, supported: int = SUPPORTED_CONTROL_FORMAT) -> int:
     directory = root if root is not None else Path(os.environ.get("THERAPY_DATA_DIR", "./data"))
     try:
@@ -97,8 +101,11 @@ def _header(active: Path) -> bytes:
 
 
 def _read_database_format(active: Path, *, immutable: bool) -> int:
+    from therapy.database import sqlite_contention, sqlite_timeout
+
+    uri = f"{active.as_uri()}?mode=ro" + ("&immutable=1" if immutable else "")
     try:
-        with closing(sqlite3.connect(f"{active.as_uri()}?mode=ro" + ("&immutable=1" if immutable else ""), uri=True, timeout=30.0)) as reader:
+        with closing(sqlite3.connect(uri, uri=True, timeout=sqlite_timeout(30.0))) as reader:
             names = {row[0] for row in reader.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
             if "schema_migrations" not in names:
                 if "data_control" in names:
@@ -113,6 +120,6 @@ def _read_database_format(active: Path, *, immutable: bool) -> int:
                 raise ControlFormatError("Invalid data control format migration record")
             return row[0]
     except sqlite3.Error as exc:
-        if (getattr(exc, "sqlite_errorcode", 0) & 255) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
-            raise ControlFormatUnavailable("Data control format check is temporarily busy") from exc
+        if sqlite_contention(exc):
+            raise ControlFormatBusy("Data control format check is temporarily busy") from exc
         raise ControlFormatError("Unreadable data control format migration record") from exc

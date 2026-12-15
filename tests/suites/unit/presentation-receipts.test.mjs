@@ -23,9 +23,12 @@ function page(statuses) {
       getBoundingClientRect: () => ({top: 20, bottom: 350, left: 20, right: 300}),
     } : null,
     getBoundingClientRect: () => bounds,
+    contains: (element) => element === node,
   };
   let clock = 100;
   let intersect;
+  let focusActive = false;
+  let rootChanged;
   const listen = (type, callback) => {
     const callbacks = listeners.get(type) || [];
     callbacks.push(callback);
@@ -36,15 +39,20 @@ function page(statuses) {
     window,
     document: {
       visibilityState: "visible",
-      documentElement: {classList: {contains: () => false}},
+      documentElement: {classList: {contains: (name) => name === "focus-active" && focusActive}},
       querySelector: (selector) => selector.startsWith("meta") ? {} : null,
       querySelectorAll: () => [node],
+      elementFromPoint: () => node,
       createRange: () => ({
         setStart() {},
         setEnd() {},
         getClientRects: () => [textBounds],
       }),
       addEventListener: listen,
+    },
+    MutationObserver: class {
+      constructor(callback) { rootChanged = callback; }
+      observe() {}
     },
     IntersectionObserver: class {
       constructor(callback) { intersect = () => callback([{target: node, isIntersecting: true}]); }
@@ -71,6 +79,7 @@ function page(statuses) {
     bounds, textBounds, posts, intersect, receipts: window.PresentationReceipts,
     fire: (type) => listeners.get(type)?.forEach((callback) => callback()),
     setClock: (value) => { clock = value; },
+    setFocus: (active) => { focusActive = active; rootChanged(); },
   };
 }
 
@@ -134,4 +143,21 @@ test("failed text and audio receipts retry with their first observed clocks", as
     ["text_displayed", 100], ["audio_completed", 150],
     ["text_displayed", 100], ["audio_completed", 150],
   ]);
+});
+
+
+test("a text receipt waits to retry until Focus closes", async () => {
+  const view = page([false, true]);
+  Object.assign(view.textBounds, {top: 145, bottom: 165});
+  view.intersect();
+  await new Promise(setImmediate);
+  assert.equal(view.posts.length, 1);
+
+  view.setFocus(true);
+  await new Promise(setImmediate);
+  assert.equal(view.posts.length, 1);
+  view.setFocus(false);
+  await new Promise(setImmediate);
+  assert.equal(view.posts.length, 2);
+  assert.equal(view.posts[1].event_mono_ms, view.posts[0].event_mono_ms);
 });

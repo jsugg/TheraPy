@@ -272,7 +272,7 @@ def test_closed_legacy_wal_check_creates_no_auxiliary_files(tmp_path: Path) -> N
 
 @pytest.mark.parametrize("code", [sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED])
 def test_exhausted_legacy_lock_budget_is_temporary_unavailability_not_damage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int) -> None:
-    from therapy.control_format import check_compatibility
+    from therapy.control_format import ControlFormatBusy, check_compatibility
     with sqlite3.connect(tmp_path/"therapy-v2.db") as writer:
         writer.execute("CREATE TABLE ordinary(value)")
     writer.close()
@@ -284,8 +284,7 @@ def test_exhausted_legacy_lock_budget_is_temporary_unavailability_not_damage(tmp
         failure.sqlite_errorcode = code
         raise failure
     monkeypatch.setattr(sqlite3,"connect",unavailable)
-    with pytest.raises(RuntimeError) as refused:
+    with pytest.raises(ControlFormatBusy):
         check_compatibility(tmp_path)
-    assert type(refused.value).__name__ == "ControlFormatUnavailable"
     assert observed == [30.0]
     assert image(tmp_path) == before

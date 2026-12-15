@@ -52,11 +52,11 @@ _LUNA = Persona(
     voices=MappingProxyType({"en": "af_heart", "es": "ef_dora", "pt": "pf_dora"}),
 )
 
-_ALDER = Persona(
-    id="alder",
-    name="Alder",
+_NICO = Persona(
+    id="nico",
+    name="Nico",
     character=(
-        "You are Alder. You are grounded and direct, steady and practical in how "
+        "You are Nico. You are grounded and direct, steady and practical in how "
         "you meet the user. You are genuinely curious about them and never "
         "clinical or saccharine. You say what you see plainly and help the user "
         "find the one next concrete step, without ever pushing a dysregulated "
@@ -70,22 +70,26 @@ _ALDER = Persona(
 DEFAULT_PERSONA = _LUNA
 
 _REGISTRY: Mapping[str, Persona] = MappingProxyType(
-    {_LUNA.id: _LUNA, _ALDER.id: _ALDER}
+    {_LUNA.id: _LUNA, _NICO.id: _NICO}
 )
 
-# The portrait rename outlived the id in stored conversations and saved
-# preferences; a persona lookup honours the old name the same way the client's
-# avatar layer already does.
-_ALIASES: Mapping[str, str] = MappingProxyType({"rowan": "alder"})
+# In rename order, from oldest to newest.
+_ALIASES: Mapping[str, str] = MappingProxyType({"rowan": "nico", "alder": "nico"})
+
+
+def persona_read_ids(persona_id: str) -> tuple[str, ...]:
+    """Read the current id first, then its most recent aliases."""
+    return (
+        persona_id,
+        *(old for old, current in reversed(tuple(_ALIASES.items())) if current == persona_id),
+    )
 
 
 def persona_for(persona_id: str | None) -> Persona:
     """Resolve an id to a persona, defaulting to Luna.
 
-    Tolerant by design: nothing, an unknown id, or a renamed one (`rowan`)
-    resolves to the default rather than raising. This sits on the path that
-    builds every prompt, and a stale stored id must not be able to end a
-    conversation.
+    Retired ids resolve to their current persona. Missing and unknown ids
+    fall back to Luna so a stale stored id cannot interrupt a conversation.
     """
     if not persona_id:
         return DEFAULT_PERSONA

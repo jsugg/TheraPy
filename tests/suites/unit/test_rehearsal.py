@@ -141,8 +141,8 @@ def test_exit_restores_the_companion_prompt_and_requires_a_new_start(
     from therapy.dialogue import rehearsal
     from therapy.dialogue.policy import build_system_prompt
 
-    session = rehearsal.RehearsalSession()
-    normal_prompt = build_system_prompt()
+    session = rehearsal.RehearsalSession(persona="nico")
+    normal_prompt = build_system_prompt("nico")
     assert session.build_prompt() == normal_prompt
     session.start("hard_conversation")
     old_state = session.step(turn())
@@ -199,10 +199,10 @@ def test_prompt_preserves_shared_guardrails_and_marks_role_as_practice() -> None
     from therapy.dialogue import rehearsal
     from therapy.dialogue.policy import build_system_prompt
 
-    session = rehearsal.RehearsalSession()
+    session = rehearsal.RehearsalSession(persona="nico")
     session.start("interview")
     prompt = session.build_prompt()
-    assert prompt.startswith(build_system_prompt())
+    assert prompt.startswith(build_system_prompt("nico"))
     assert "practice" in prompt.lower()
     assert "stop" in prompt.lower()
     assert "de-escalat" in prompt.lower()

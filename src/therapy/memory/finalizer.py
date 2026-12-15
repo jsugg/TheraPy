@@ -24,7 +24,7 @@ from therapy.memory.summarizer import entitle, make_summarizer
 from therapy.observability import clock
 from therapy.observability.logging import emit_event
 from therapy.observability.model import WorkloadClass
-from therapy.observability.telemetry import run_in_thread
+from therapy.observability.telemetry import broad_span, run_in_thread
 from therapy.voice import floor, live
 
 logger = logging.getLogger(__name__)
@@ -363,7 +363,8 @@ async def generate_session_artifacts(
                 return await summarize(stage_turns)
 
             try:
-                raw_summary = await _once_nobody_is_waiting(_run_summary)
+                with broad_span("voice.finalize", component="voice", operation="summary"):
+                    raw_summary = await _once_nobody_is_waiting(_run_summary)
                 if raw_summary is stage_suppressed:
                     summary_outcome = "suppressed"
                 else:
@@ -396,7 +397,8 @@ async def generate_session_artifacts(
                 return await distill(model, stage_turns, session_id)
 
             try:
-                raw_distill = await _once_nobody_is_waiting(_run_distill)
+                with broad_span("voice.finalize", component="voice", operation="distill"):
+                    raw_distill = await _once_nobody_is_waiting(_run_distill)
                 if raw_distill is stage_suppressed:
                     distill_outcome = "suppressed"
                 else:
@@ -427,7 +429,8 @@ async def generate_session_artifacts(
                 return await recap(stage_turns)
 
             try:
-                raw_recap = await _once_nobody_is_waiting(_run_recap)
+                with broad_span("voice.finalize", component="voice", operation="recap"):
+                    raw_recap = await _once_nobody_is_waiting(_run_recap)
                 if raw_recap is stage_suppressed:
                     recap_outcome = "suppressed"
                 else:
@@ -462,7 +465,8 @@ async def generate_session_artifacts(
                 return await title(stage_turns)
 
             try:
-                raw_title = await _once_nobody_is_waiting(_run_title)
+                with broad_span("voice.finalize", component="voice", operation="title"):
+                    raw_title = await _once_nobody_is_waiting(_run_title)
                 if raw_title is stage_suppressed:
                     title_outcome = "suppressed"
                 else:
@@ -573,6 +577,7 @@ async def _finalize_under_one_lease(
     test_mode: bool,
     is_hosted: Callable[[str], bool],
     granted_lease: int | None = None,
+    account_id: str | None = None,
 ) -> bool:
     """Generate all artifacts and close the session; whether its lease refused that.
 
@@ -733,7 +738,7 @@ async def _finalize_under_one_lease(
         else:
             from therapy.dialogue.dispatch import background_reply_source
 
-            with background_reply_source(store.data_dir, session_id):
+            with background_reply_source(store.data_dir, session_id, account_id=account_id):
                 if skip_artifacts:
                     artifacts = await generate_session_artifacts(
                         turns,
@@ -930,6 +935,7 @@ def finalize_on_mains_word(
     stores: FinalizerStores,
     test_mode: bool,
     done: Callable[[str], None],
+    account_id: str | None = None,
 ) -> None:
     """Run the one pass main granted, under the lease it read; a worker's `finalize_start`.
 
@@ -964,6 +970,7 @@ def finalize_on_mains_word(
                     test_mode=test_mode,
                     is_hosted=_held_by_nobody,
                     granted_lease=lease_g,
+                    account_id=account_id,
                 )
             )
 

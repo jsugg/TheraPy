@@ -61,6 +61,9 @@ async def _serving(
     async def freeze() -> None:
         asyncio.get_running_loop().call_soon(warmed.set)
 
+    async def no_catch_up() -> list[str]:
+        return []
+
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setenv("THERAPY_GC_FREEZE", "0")
     monkeypatch.setattr(server, "_prewarm_done", False)
@@ -68,6 +71,7 @@ async def _serving(
     monkeypatch.setattr(server, "_bring_the_voice_gateway_up", gateway_ready)
     monkeypatch.setattr(server, "_warm_the_sentence_splitter", lambda: None)
     monkeypatch.setattr(server, "_freeze_the_startup_heap", freeze)
+    monkeypatch.setattr(server, "_catch_up_on_finalization", no_catch_up)
     store_factory = server._store  # pyright: ignore[reportPrivateUsage]
     store_factory.cache_clear()
     try:
@@ -158,7 +162,7 @@ def test_a_resume_reads_one_wal_snapshot_and_returns_intake_state(
     data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = MemoryStore(data_dir)
-    session = store.create_session("alder")
+    session = store.create_session("nico")
     store.add_turn(session, "user", "text", "en", "Before")
     intake = store.accept_voice_intake(session, "recording", b"\x16\x00", 16_000)
     transcript = MemoryStore.session_transcript
@@ -184,7 +188,7 @@ def test_a_resume_reads_one_wal_snapshot_and_returns_intake_state(
             assert response.status_code == 200
             answer = response.json()
             assert answer["session_id"] == session
-            assert answer["persona"] == "alder"
+            assert answer["persona"] == "nico"
             assert [turn["text"] for turn in answer["turns"]] == ["Before"]
             # Mutation: dropping BEGIN shows the new intake beside the old transcript.
             assert [(row["status"], row["revision"]) for row in answer.get("voice_intakes", ())] == [
@@ -519,7 +523,7 @@ def test_materializing_explicit_session_is_rechecked_outside_the_old_view(
         present = original(self, session_id)
         if not materialized and session_id == session:
             assert not present
-            materialized = writer.ensure_session(session, persona="alder")
+            materialized = writer.ensure_session(session, persona="nico")
         return present
 
     def ephemeral(
@@ -535,6 +539,6 @@ def test_materializing_explicit_session_is_rechecked_outside_the_old_view(
             response = await http.post(f"/api/offer?session={session}", json=_OFFER)
             assert response.status_code == 200
             assert materialized
-            assert response.json()["persona"] == "alder"
+            assert response.json()["persona"] == "nico"
 
     asyncio.run(exercise())

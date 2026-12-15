@@ -155,21 +155,16 @@ def test_tts_settings_carry_the_personas_voice() -> None:
     and the persona is silent — audible only in the avatar, never in the reply.
     """
     luna = tts_settings_for("es", "luna")
-    alder = tts_settings_for("es", "alder")
+    nico = tts_settings_for("es", "nico")
 
     assert _voice(luna) == persona_for("luna").voices["es"]
-    assert _voice(alder) == persona_for("alder").voices["es"]
-    assert _voice(luna) != _voice(alder), "the switch ignored the persona"
+    assert _voice(nico) == persona_for("nico").voices["es"]
+    assert _voice(luna) != _voice(nico), "the switch ignored the persona"
 def test_turnrelay_revoices_in_its_conversations_persona(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A language switch inside an Alder conversation re-voices as Alder.
-
-    The relay carries the conversation's persona, so the voice it switches to on
-    a Spanish turn is Alder's Spanish voice — the persona reaches the wire, not
-    just the frame builder it happens to call.
-    """
-    relay = TurnRelay(ReplyModality(), ReplyLanguage(), persona="alder")
+    """A language switch sends Nico's Spanish voice through the relay."""
+    relay = TurnRelay(ReplyModality(), ReplyLanguage(), persona="nico")
     pushed = _capture(monkeypatch, relay)
 
     asyncio.run(
@@ -180,7 +175,7 @@ def test_turnrelay_revoices_in_its_conversations_persona(
 
     revoice = _of_type(pushed, TTSUpdateSettingsFrame)
     assert revoice, "supported switch re-voices TTS"
-    assert _voice(revoice[0]) == persona_for("alder").voices["es"]
+    assert _voice(revoice[0]) == persona_for("nico").voices["es"]
 
 
 @pytest.mark.parametrize("stream", [True, False], ids=["opening", "buffered"])

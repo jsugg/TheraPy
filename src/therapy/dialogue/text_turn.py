@@ -14,28 +14,35 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 
+from therapy import extensions
 from therapy.accounts.scope import current_account
+from therapy.dialogue import responder as responder_module
 from therapy.dialogue.dispatch import (
     ReplyDispatch,
     admit_provider,
     qualified_reply_outcome,
     resolve_reply_dispatch,
+    unavailable_reply,
 )
 from therapy.dialogue.handoff import run_with_handoff_guard
 from therapy.dialogue.language_choice import dominant_language, label_language
+from therapy.dialogue.llm_transport import llm_request_scope
 from therapy.dialogue.policy import request_crisis_country
 from therapy.dialogue.publication import reserve_display
-from therapy.dialogue.responder import Message, TextResponder, make_text_responder
-from therapy.dialogue.styles import ConversationStyle
+from therapy.dialogue.responder import Message, TextResponder
 from therapy.extensions import (
     AssistantTurnCommit,
+    InferenceRouteUnavailable,
+    ProviderQuotaOrAuthError,
     ReplyPolicyContext,
     safety_action_turns,
 )
 from therapy.inference.client import warm_timeout_s
+from therapy.inference_routing import canonical_account_id, resolve_chat_route
 from therapy.knowledge.context import ContextAssembler, TurnContext
 from therapy.knowledge.embeddings import recall_deadline, recall_priority
 from therapy.knowledge.insight import (
@@ -49,7 +56,10 @@ from therapy.memory import MemoryStore
 from therapy.memory.store import (
     CONNECT_TIMEOUT_S,
     AnswerMembershipConflict,
+    BlockingUserTurn,
     StaleTranscriptGenerationError,
+    StaleVoiceIntakeClaimError,
+    TurnWriteResult,
     VoiceReplyWriteResult,
     track_display_delivery,
 )
@@ -60,6 +70,7 @@ from therapy.perception.stt import DEFAULT_LANGUAGE, clamp_language
 from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 from therapy.voice.recovery_policy import (
     FOREGROUND_REPLY_DEADLINE_S,
+    VOICE_RECOVERY_ATTEMPTS,
     recognized_reply_observation_s,
     voice_commit_wait_s,
 )
@@ -67,20 +78,26 @@ from therapy.voice.recovery_policy import (
 #: Fail-soft recall bound matching the live voice path so slow or unavailable
 #: recall degrades to an empty memory note instead of failing the HTTP turn.
 _TEXT_RECALL_DEADLINE_S = 1.5
-#: Strong references to background cancellation cleanup tasks so Python never
-#: collects an in-flight lease release before SQLite finishes it.
+#: Bounded hold matching the WebRTC path before answering HTTP text ahead of
+#: an earlier still-transcribing voice intake.
+_HTTP_VOICE_HOLD_DEADLINE_S = 8.0
+_BACKGROUND_OBSERVATION_TASKS: set[asyncio.Task[object]] = set()
 _BACKGROUND_RELEASE_TASKS: set[asyncio.Task[object]] = set()
+_HTTP_VOICE_STILL_TRANSCRIBING_NOTE = (
+    "[An earlier voice message from the user is still being transcribed and is not yet "
+    "available. Answer what they just typed without guessing what the voice message says "
+    "or claiming they did not send one.]"
+)
 
 
 def _release_with_retry_sync(
-    release_fn: object,
+    release_fn: Callable[[], tuple[int, str] | None],
     *,
     owner: str,
     generation: str,
     session_id: str,
 ) -> None:
     """Execute reservation release synchronously on a worker thread, retrying past SQLite timeouts."""
-    assert callable(release_fn)
     retry_deadline = (
         time.monotonic()
         + FOREGROUND_REPLY_DEADLINE_S
@@ -131,7 +148,7 @@ def _release_with_retry_sync(
                 error_type=type(err).__name__,
             )
             return
-        if isinstance(failure, tuple) and failure and isinstance(failure[0], int):
+        if failure is not None:
             wake_assistant_commit(
                 AssistantTurnCommit(owner, generation, session_id, failure[0])
             )
@@ -139,14 +156,13 @@ def _release_with_retry_sync(
 
 
 def _schedule_background_release(
-    release_fn: object,
+    release_fn: Callable[[], tuple[int, str] | None],
     *,
     owner: str,
     generation: str,
     session_id: str,
 ) -> asyncio.Task[object]:
     async def _run() -> None:
-        assert callable(release_fn)
         try:
             # Run the complete bounded retry loop inside the worker thread so
             # event-loop shutdown / coroutine cancellation while SQLite is locked
@@ -212,6 +228,80 @@ def _empty_turn_context() -> TurnContext:
         "resolution": None,
         "research": "",
     }
+def _schedule_background_observation(
+    obs_fn: Callable[[], int | None],
+    *,
+    session_id: str,
+) -> asyncio.Task[object]:
+    """Enqueue a durable turn observation off-loop, retrying past transient SQLite locks."""
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        retry_deadline = (
+            loop.time()
+            + FOREGROUND_REPLY_DEADLINE_S
+            + voice_commit_wait_s(CONNECT_TIMEOUT_S)
+            + 15.0
+        )
+        delay_s = 0.05
+        attempt_num = 0
+        while True:
+            attempt_num += 1
+            try:
+                await run_in_thread(WorkloadClass.REALTIME, obs_fn)
+                return
+            except (OSError, sqlite3.Error) as err:
+                remaining = retry_deadline - loop.time()
+                if remaining <= 0:
+                    emit_event(
+                        "text_turn.observation_failed",
+                        severity=logging.ERROR,
+                        component="dialogue",
+                        operation="add_observation",
+                        outcome="exhausted",
+                        session_id=session_id,
+                        error_type=type(err).__name__,
+                        retry_count=attempt_num,
+                    )
+                    return
+                emit_event(
+                    "text_turn.observation_retry",
+                    severity=logging.WARNING,
+                    component="dialogue",
+                    operation="add_observation",
+                    outcome="retry",
+                    session_id=session_id,
+                    error_type=type(err).__name__,
+                    retry_count=attempt_num,
+                )
+                await asyncio.sleep(min(delay_s, remaining))
+                delay_s = min(delay_s * 2, 0.5)
+
+    task: asyncio.Task[object] = asyncio.create_task(_run())
+    _BACKGROUND_OBSERVATION_TASKS.add(task)
+
+    def _done(finished: asyncio.Task[object]) -> None:
+        _BACKGROUND_OBSERVATION_TASKS.discard(finished)
+        if not finished.cancelled():
+            with suppress(BaseException):
+                exc = finished.exception()
+                if exc is not None:
+                    emit_event(
+                        "text_turn.observation_failed",
+                        severity=logging.ERROR,
+                        component="dialogue",
+                        operation="add_observation",
+                        outcome="error",
+                        session_id=session_id,
+                        error_type=type(exc).__name__,
+                    )
+
+    task.add_done_callback(_done)
+    return task
+
+
+def _hosted_nowhere(_owner: str, _session_id: str) -> bool:
+    return False
 
 
 @dataclass(frozen=True)
@@ -242,11 +332,13 @@ class TextTurnService:
         model: UserModel | None = None,
         context: ContextAssembler | None = None,
         responder: TextResponder | None = None,
+        is_session_hosted: Callable[[str, str], bool] | None = None,
     ) -> None:
         self.model = model or UserModel()
         self.store = store or MemoryStore(self.model.data_dir)
         self.context = context or ContextAssembler(self.model, self.store)
-        self.responder = responder or make_text_responder()
+        self.responder = responder
+        self._is_session_hosted = is_session_hosted or _hosted_nowhere
 
     async def turn(
         self,
@@ -265,39 +357,134 @@ class TextTurnService:
         if language is None:
             fallback = clamp_language(label_language(text, DEFAULT_LANGUAGE), DEFAULT_LANGUAGE)
             language = dominant_language(text, fallback)
-        active, accepted, text, language = await run_in_thread(
-            WorkloadClass.REALTIME,
-            self.store.accept_http_turn,
-            session_id,
-            text,
-            language,
-            submission_id=submission_id,
-            expected_generation=generation,
-        )
-        if accepted.inserted:
-            await run_in_thread(
+        accept_future = asyncio.ensure_future(
+            run_in_thread(
                 WorkloadClass.REALTIME,
-                self.model.add_observation,
+                self.store.accept_http_turn,
+                session_id,
                 text,
-                session_id=active,
-                language=language,
+                language,
+                submission_id=submission_id,
+                expected_generation=generation,
             )
+        )
+        try:
+            active, accepted, text, language = await asyncio.shield(accept_future)
+        except asyncio.CancelledError:
+            def _schedule_late_obs(
+                done: asyncio.Future[tuple[str, TurnWriteResult, str, str]],
+            ) -> None:
+                with suppress(BaseException):
+                    if done.cancelled():
+                        return
+                    late_active, late_accepted, late_text, late_lang = done.result()
+                    if late_accepted.observation_completed:
+                        return
+                    _schedule_background_observation(
+                        lambda: self.model.add_observation(
+                            late_text,
+                            session_id=late_active,
+                            language=late_lang,
+                            client_turn_id=f"http-turn:{late_active}:{late_accepted.turn_id}",
+                            require_stored_session=True,
+                            expected_generation=generation,
+                            adopt_unkeyed=late_accepted.legacy_observation,
+                            source_turn_id=late_accepted.turn_id,
+                        ),
+                        session_id=late_active,
+                    )
+
+            accept_future.add_done_callback(_schedule_late_obs)
+            raise
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + recognized_reply_observation_s()
+        accepted_at = loop.time()
+        voice_hold_deadline = accepted_at + _HTTP_VOICE_HOLD_DEADLINE_S
+        deadline = accepted_at + recognized_reply_observation_s()
+
+        async def _retry_store_read[T](
+            fn: Callable[..., T],
+            *args: object,
+            read_deadline: float | None = None,
+            **kwargs: object,
+        ) -> tuple[bool, T | None]:
+            bound = deadline if read_deadline is None else min(deadline, read_deadline)
+            delay_s = 0.02
+            while True:
+                rem = bound - loop.time()
+                if rem <= 0:
+                    return False, None
+                try:
+                    async with asyncio.timeout(rem):
+                        return True, await run_in_thread(
+                            WorkloadClass.REALTIME, fn, *args, **kwargs
+                        )
+                except TimeoutError:
+                    return False, None
+                except (OSError, sqlite3.Error):
+                    rem = bound - loop.time()
+                    if rem <= 0:
+                        return False, None
+                    await asyncio.sleep(min(delay_s, rem))
+                    delay_s = min(delay_s * 2, 0.1)
+
+        # Enqueue the observation with a durable per-turn identity immediately after
+        # durable acceptance (before any await that can be cancelled), retrying past
+        # transient SQLite write contention. Restrict unkeyed adoption strictly to
+        # legacy pre-migration turns (observation_state IS NULL) so retrying a fresh
+        # turn can never steal an unrelated earlier unkeyed observation. One writer:
+        # each write records earlier pending turns first, in the same transaction.
+        if not accepted.observation_completed:
+            obs_task = _schedule_background_observation(
+                lambda: self.model.add_observation(
+                    text,
+                    session_id=active,
+                    language=language,
+                    client_turn_id=f"http-turn:{active}:{accepted.turn_id}",
+                    require_stored_session=True,
+                    expected_generation=generation,
+                    adopt_unkeyed=accepted.legacy_observation,
+                    source_turn_id=accepted.turn_id,
+                ),
+                session_id=active,
+            )
+        else:
+            obs_task = _schedule_background_observation(
+                lambda: self.model.drain_pending_turn_observations(
+                    before_turn_id=accepted.turn_id,
+                    expected_generation=generation,
+                ),
+                session_id=active,
+            )
+
+        # Bound optional presentation-sequence lookup off the event loop so a slow
+        # or persistently busy read never stalls peer routes (/health), never
+        # consumes the observation budget, and falls back to the committed position.
+        pseq_deadline = min(deadline, accepted_at + min(0.25, _HTTP_VOICE_HOLD_DEADLINE_S * 0.25))
+        pseq_ok, typed_pseq = await _retry_store_read(
+            self.store.turn_presentation_seq,
+            active,
+            accepted.turn_id,
+            read_deadline=pseq_deadline,
+        )
+        if not pseq_ok or typed_pseq is None:
+            typed_pseq = accepted.presentation_seq
+        account_for_release = current_account.get()
+        owner_for_release = (
+            account_for_release.account_id
+            if account_for_release
+            else DEFAULT_ACCOUNT_ID
+        )
         processing_failed = False
         safety_action = False
         last_store_error: Exception | None = None
+        unadmitted_polls = 0
         while True:
             try:
-                if (
-                    await run_in_thread(
-                        WorkloadClass.REALTIME, self.store.transcript_generation
-                    )
-                    != generation
-                ):
-                    raise StaleTranscriptGenerationError(
-                        "Transcript changed during admission"
-                    )
+                current_gen = await run_in_thread(
+                    WorkloadClass.REALTIME, self.store.transcript_generation
+                )
+                if current_gen != generation:
+                    raise StaleTranscriptGenerationError("Transcript changed during admission")
                 answer, processing_failed = await run_in_thread(
                     WorkloadClass.REALTIME,
                     self.store.resolved_http_reply,
@@ -307,63 +494,199 @@ class TextTurnService:
                 )
                 if answer is not None:
                     break
-                if (
-                    await run_in_thread(
+                owed = await run_in_thread(
+                    WorkloadClass.REALTIME,
+                    self.store.owed_reconnect_reply,
+                    active,
+                    turn_id=accepted.turn_id,
+                )
+                if owed is None:
+                    # Re-check canonical membership in case the live worker committed a
+                    # combined reply right between the two reads.
+                    answer, processing_failed = await run_in_thread(
                         WorkloadClass.REALTIME,
-                        self.store.owed_reconnect_reply,
+                        self.store.resolved_http_reply,
                         active,
-                        turn_id=accepted.turn_id,
+                        accepted.turn_id,
+                        generation,
                     )
-                    is None
-                ):
-                    raise AnswerMembershipConflict(
-                        "The HTTP question is no longer eligible"
-                    )
-                remaining = deadline - loop.time()
+                    if answer is not None:
+                        break
+                    raise AnswerMembershipConflict("The HTTP question is no longer eligible")
+                now_mono = loop.time()
+                remaining = deadline - now_mono
                 if remaining <= 0:
+                    answer, processing_failed = await run_in_thread(
+                        WorkloadClass.REALTIME,
+                        self.store.resolved_http_reply,
+                        active,
+                        accepted.turn_id,
+                        generation,
+                    )
+                    if answer is not None:
+                        break
                     if last_store_error is not None:
                         raise last_store_error
-                    raise AnswerMembershipConflict(
-                        "The HTTP question already has an active attempt"
-                    )
+                    raise AnswerMembershipConflict("The HTTP question already has an active attempt")
+                allow_pending_voice = now_mono >= voice_hold_deadline
                 attempt = uuid.uuid4().hex
                 provider_budget = min(remaining, FOREGROUND_REPLY_DEADLINE_S)
-                hold_seconds = min(
+                hold_s = min(
                     remaining, provider_budget + voice_commit_wait_s(CONNECT_TIMEOUT_S)
                 )
-                refund_window = warm_timeout_s()
                 admitted = await self._admit_attempt(
-                    active,
-                    accepted.turn_id,
-                    attempt,
-                    language=language,
-                    hold_seconds=hold_seconds,
-                    refund_window_seconds=refund_window,
+                    active, accepted.turn_id, attempt,
+                    language=language, hold_seconds=hold_s,
+                    refund_window_seconds=warm_timeout_s(),
                     expected_generation=generation,
+                    allow_earlier_pending_voice=allow_pending_voice,
                 )
                 last_store_error = None
-            except (OSError, sqlite3.Error) as store_err:
-                last_store_error = store_err
+            except (OSError, sqlite3.Error) as store_error:
+                last_store_error = store_error
                 rem = deadline - loop.time()
                 if rem <= 0:
                     raise
                 await asyncio.sleep(min(0.05, rem))
                 continue
             if admitted:
+                # Immediately enter _answer so EVERY post-admission await (including
+                # optional advisory reads) is covered by release_reconnect_answer cleanup.
                 try:
                     answer, safety_action = await self._answer(
-                        active,
-                        accepted.turn_id,
-                        text,
-                        language,
-                        generation,
-                        attempt,
+                        active, accepted.turn_id, text, language, generation, attempt,
                         loop.time() + provider_budget,
+                        allow_pending_voice=allow_pending_voice,
+                        typed_pseq=typed_pseq,
                     )
                 except _ProviderAttemptFailed:
                     continue
                 break
-            await asyncio.sleep(min(0.05, remaining))
+            unadmitted_polls += 1
+            if unadmitted_polls >= 2:
+                # This question used every attempt and its last worker died:
+                # settle it now so the caller reads its failure instead of 409.
+                own_retired = False
+                with suppress(OSError, sqlite3.Error):
+                    if await run_in_thread(
+                        WorkloadClass.REALTIME,
+                        self.store.is_turn_exhausted,
+                        active,
+                        accepted.turn_id,
+                    ):
+                        own_retired = await run_in_thread(
+                            WorkloadClass.REALTIME,
+                            self._retire_exhausted,
+                            active,
+                            accepted.turn_id,
+                            generation,
+                            owner_for_release,
+                            True,
+                        )
+                if own_retired:
+                    continue
+                # Settle or answer the exact question oldest-first admission waits
+                # behind when nobody else can: a worker that died after commit, on
+                # either transport, or an exhausted head whose lease ran out. Its
+                # answer is read from history, so it queues no display event that
+                # would hold this reply back.
+                blocking: BlockingUserTurn | None = None
+                with suppress(OSError, sqlite3.Error):
+                    blocking = await run_in_thread(
+                        WorkloadClass.REALTIME,
+                        self.store.oldest_blocking_user_turn,
+                        active,
+                        before_turn_id=accepted.turn_id,
+                    )
+                now_wall = time.time()
+                if blocking is None:
+                    pass
+                elif blocking.reconnect_attempt_count >= VOICE_RECOVERY_ATTEMPTS and (
+                    blocking.reconnect_attempt_expires is None
+                    or blocking.reconnect_attempt_expires <= now_wall
+                ):
+                    blocker_retired = False
+                    with suppress(OSError, sqlite3.Error):
+                        blocker_retired = await run_in_thread(
+                            WorkloadClass.REALTIME,
+                            self._retire_exhausted,
+                            active,
+                            blocking.turn_id,
+                            generation,
+                            owner_for_release,
+                            False,
+                        )
+                    if blocker_retired:
+                        continue
+                elif (
+                    blocking.reconnect_attempt_token is not None
+                    and blocking.reconnect_attempt_expires is not None
+                    and blocking.reconnect_attempt_expires > now_wall
+                ):
+                    pass
+                elif (
+                    blocking.modality == "text"
+                    and not (
+                        (blocking.client_turn_id or "").startswith("webrtc-text:")
+                        and self._is_session_hosted(owner_for_release, active)
+                    )
+                ) or (
+                    # Transcribed live speech nobody hosts; a recording stays
+                    # with its intake recovery, which answers it aloud.
+                    blocking.modality == "voice"
+                    and not blocking.intake_owned
+                    and not self._is_session_hosted(owner_for_release, active)
+                ):
+                    e_id, e_text, e_lang = blocking.turn_id, blocking.text, blocking.language
+                    e_pseq = blocking.presentation_seq
+                    e_rem = deadline - loop.time()
+                    if e_rem > 0:
+                        e_attempt = uuid.uuid4().hex
+                        e_budget = min(e_rem, FOREGROUND_REPLY_DEADLINE_S)
+                        e_hold = min(
+                            e_rem, e_budget + voice_commit_wait_s(CONNECT_TIMEOUT_S)
+                        )
+                        try:
+                            e_admitted = await self._admit_attempt(
+                                active, e_id, e_attempt,
+                                language=e_lang, hold_seconds=e_hold,
+                                refund_window_seconds=warm_timeout_s(),
+                                expected_generation=generation,
+                                allow_earlier_pending_voice=allow_pending_voice,
+                                track_display=False,
+                            )
+                        except (OSError, sqlite3.Error):
+                            e_admitted = False
+                        if e_admitted:
+                            # A live writer may still commit the canonical answer
+                            # first; this request then reads it like any other.
+                            with suppress(
+                                _ProviderAttemptFailed,
+                                AnswerMembershipConflict,
+                                StaleVoiceIntakeClaimError,
+                            ):
+                                await self._answer(
+                                    active,
+                                    e_id,
+                                    e_text,
+                                    e_lang,
+                                    generation,
+                                    e_attempt,
+                                    loop.time() + e_budget,
+                                    allow_pending_voice=allow_pending_voice,
+                                    typed_pseq=e_pseq,
+                                    track_display=False,
+                                )
+                            continue
+            sleep_for = min(0.05, remaining)
+            if not allow_pending_voice:
+                sleep_for = min(sleep_for, max(0.0, voice_hold_deadline - now_mono))
+            await asyncio.sleep(sleep_for)
+        if not obs_task.done():
+            # Give the local observation write a bounded grace without blocking
+            # delivery of a ready reply behind a stalled observation.
+            with suppress(TimeoutError, Exception):
+                await asyncio.wait_for(asyncio.shield(obs_task), timeout=1.0)
         if not safety_action:
             account = current_account.get()
             owner = account.account_id if account else DEFAULT_ACCOUNT_ID
@@ -403,6 +726,8 @@ class TextTurnService:
         hold_seconds: float,
         refund_window_seconds: float,
         expected_generation: str,
+        allow_earlier_pending_voice: bool = False,
+        track_display: bool = True,
     ) -> bool:
         """Reserve an attempt off-loop and release/refund it if cancelled before transfer."""
         admit_lock = threading.Lock()
@@ -413,7 +738,7 @@ class TextTurnService:
         owner = account.account_id if account else DEFAULT_ACCOUNT_ID
 
         def _release_abandoned() -> tuple[int, str] | None:
-            with track_display_delivery():
+            with track_display_delivery(track_display):
                 return self.store.release_reconnect_answer(
                     session_id,
                     turn_id,
@@ -432,6 +757,7 @@ class TextTurnService:
                 refund_window_seconds=refund_window_seconds,
                 expected_generation=expected_generation,
                 oldest_first=True,
+                allow_earlier_pending_voice=allow_earlier_pending_voice,
             )
             if not acquired:
                 return False
@@ -473,14 +799,63 @@ class TextTurnService:
     async def _answer(
         self, session_id: str, turn_id: int, text: str, language: str,
         generation: str, attempt: str, deadline: float,
+        *,
+        allow_pending_voice: bool = False,
+        typed_pseq: int | None = None,
+        track_display: bool = True,
     ) -> tuple[VoiceReplyWriteResult, bool]:
         dispatched = False
+        committed = False
         safety_action = False
         cancelled_in_answer = False
         account = current_account.get()
         owner = account.account_id if account else DEFAULT_ACCOUNT_ID
+        self.store.consume_admitted_pending_voice(attempt)
         try:
+            if extensions.worker_policies():
+                owner = await asyncio.to_thread(canonical_account_id, owner, self.store.data_dir)
             try:
+                loop = asyncio.get_running_loop()
+
+                async def _bounded_advisory[T](
+                    fn: Callable[..., T],
+                    *args: object,
+                    budget_s: float = 0.25,
+                ) -> tuple[bool, T | None]:
+                    bound = min(deadline, loop.time() + budget_s)
+                    delay_s = 0.02
+                    while True:
+                        rem = bound - loop.time()
+                        if rem <= 0:
+                            return False, None
+                        try:
+                            async with asyncio.timeout(rem):
+                                return True, await run_in_thread(
+                                    WorkloadClass.REALTIME, fn, *args
+                                )
+                        except TimeoutError:
+                            return False, None
+                        except (OSError, sqlite3.Error):
+                            rem = bound - loop.time()
+                            if rem <= 0:
+                                return False, None
+                            await asyncio.sleep(min(delay_s, rem))
+                            delay_s = min(delay_s * 2, 0.1)
+
+                if allow_pending_voice:
+                    if typed_pseq is None:
+                        pseq_ok, retry_pseq = await _bounded_advisory(
+                            self.store.turn_presentation_seq, session_id, turn_id
+                        )
+                        if pseq_ok and retry_pseq is not None:
+                            typed_pseq = retry_pseq
+                    if typed_pseq is not None:
+                        await _bounded_advisory(
+                            self.store.has_earlier_pending_voice_intakes,
+                            session_id,
+                            typed_pseq,
+                        )
+
                 def _read_memory_revision() -> tuple[object, ...]:
                     from therapy.knowledge import user_model as user_model_mod
 
@@ -488,12 +863,16 @@ class TextTurnService:
                         return user_model_mod.owner_memory_revision(conn)
 
                 async with asyncio.timeout_at(deadline):
-                    history = await run_in_thread(
+                    history, history_has_pending_voice = await run_in_thread(
                         WorkloadClass.REALTIME,
-                        self._history,
+                        self._history_with_pending_voice,
                         session_id,
                         before_turn_id=turn_id,
                     )
+                    if history_has_pending_voice:
+                        history.append({
+                            "role": "system", "content": _HTTP_VOICE_STILL_TRANSCRIBING_NOTE,
+                        })
                     rev_before_recall = await run_in_thread(
                         WorkloadClass.REALTIME, _read_memory_revision
                     )
@@ -605,64 +984,57 @@ class TextTurnService:
                         used_context = context
                     return used_context
 
-                async def _dispatch_with_handoff(
-                    active_context: TurnContext,
-                    *,
-                    style: ConversationStyle,
-                ) -> str:
-                    nonlocal dispatched, used_context
-                    loop = asyncio.get_running_loop()
-
-                    def _invoke(handoff_rev: tuple[str, int, int]):
-                        nonlocal dispatched, used_context
-                        effective_context = active_context
-                        if handoff_rev != rev_before_recall:
-                            effective_context = _empty_turn_context()
-                            used_context = effective_context
-                        if loop.time() >= deadline:
-                            raise TimeoutError(
-                                "Admitted reply deadline elapsed before dispatch"
-                            )
-                        dispatched = True
-                        return self.responder.respond(
-                            text,
-                            effective_context,
-                            history=history,
-                            language=language,
-                            persona=persona,
-                            style=style,
-                        )
-
-                    return await run_with_handoff_guard(
-                        lambda: self.store.hold_responder_handoff(
-                            session_id, generation
-                        ),
-                        _invoke,
-                        run_worker=run_in_thread,
-                    )
-
                 dispatch = await resolve()
-                if dispatch is None:
-                    style = await run_in_thread(
-                        WorkloadClass.REALTIME, self.store.get_conversation_style
-                    )
-                    async with asyncio.timeout_at(deadline):
-                        active_context = await _current_context()
-                        reply = await _dispatch_with_handoff(
-                            active_context, style=style
+                async def generate(effective: ReplyDispatch | None) -> str:
+                    nonlocal dispatched, used_context
+                    route = await resolve_chat_route(owner) if self.responder is None else None
+                    responder = self.responder
+                    if responder is None:
+                        responder = (
+                            responder_module.make_text_responder()
+                            if route is None
+                            else responder_module.make_text_responder(route)
                         )
-                else:
-                    async def generate(effective: ReplyDispatch) -> str:
-                        check = getattr(self.responder, "check_policy", None)
+                    if effective is not None and route is None:
+                        check = getattr(responder, "check_policy", None)
                         if callable(check):
                             check()
                         else:
                             admit_provider(effective, None, metadata_only_supported=False)
-                        active_context = await _current_context()
-                        return await _dispatch_with_handoff(
-                            active_context, style=effective.context.style
+                    style = (
+                        effective.context.style if effective is not None
+                        else await run_in_thread(WorkloadClass.REALTIME, self.store.get_conversation_style)
+                    )
+                    active_context = await _current_context()
+
+                    def _invoke(handoff_rev: tuple[str, int, int]):
+                        nonlocal dispatched, used_context
+                        if handoff_rev != rev_before_recall:
+                            used_context = _empty_turn_context()
+                        else:
+                            used_context = active_context
+                        if loop.time() >= deadline:
+                            raise TimeoutError("Admitted reply deadline elapsed before dispatch")
+                        dispatched = True
+                        return responder.respond(
+                            text, used_context, history=history, language=language,
+                            persona=persona, style=style,
                         )
 
+                    with llm_request_scope(owner, "chat", deadline):
+                        return await run_with_handoff_guard(
+                            lambda: self.store.hold_responder_handoff(session_id, generation),
+                            _invoke,
+                            run_worker=run_in_thread,
+                        )
+
+                if dispatch is None:
+                    try:
+                        async with asyncio.timeout_at(deadline):
+                            reply = await generate(None)
+                    except (InferenceRouteUnavailable, ProviderQuotaOrAuthError):
+                        reply = unavailable_reply(language)
+                else:
                     outcome = await qualified_reply_outcome(dispatch, generate, resolve, deadline=deadline)
                     reply, safety_action = outcome.text, outcome.safety_action
                 if not reply.strip():
@@ -675,19 +1047,15 @@ class TextTurnService:
                     outcome="retry", session_id=session_id, error_type=type(error).__name__,
                 )
                 raise _ProviderAttemptFailed from error
-            def _commit_reply() -> VoiceReplyWriteResult:
-                with track_display_delivery():
+            def _commit() -> VoiceReplyWriteResult:
+                with track_display_delivery(track_display):
                     return self.store.commit_answer(
-                        session_id,
-                        turn_id,
-                        "text",
-                        language,
-                        reply,
-                        reconnect_token=attempt,
-                        expected_generation=generation,
+                        session_id, turn_id, "text", language, reply,
+                        reconnect_token=attempt, expected_generation=generation,
                     )
 
-            answer = await run_in_thread(WorkloadClass.REALTIME, _commit_reply)
+            answer = await run_in_thread(WorkloadClass.REALTIME, _commit)
+            committed = answer.verdict == "won"
             if answer.inserted and answer.verdict == "won":
                 pending_resolution = used_context.get("resolution")
                 if pending_resolution is not None:
@@ -733,65 +1101,62 @@ class TextTurnService:
             cancelled_in_answer = True
             raise
         finally:
-            # A successful commit consumes the token. A losing or interrupted
-            # attempt can release only its own reservation. When cancelled under
-            # an active SQLite writer, schedule background release and give it a
-            # brief grace so normal cancellation returns already-released while
-            # writer-blocked cancellation never stalls the cancelled caller.
-            def _release_attempt() -> tuple[int, str] | None:
-                with track_display_delivery():
-                    return self.store.release_reconnect_answer(
-                        session_id,
-                        turn_id,
-                        attempt,
-                        language=language,
-                        never_dispatched=not dispatched,
-                    )
+            if not committed:
+                # A successful commit consumes the token. A losing or interrupted
+                # attempt releases only its own reservation off the event loop and
+                # retains retry ownership across transient SQLite write contention.
+                never_dispatched = not dispatched
 
-            if cancelled_in_answer:
-                bg_task = _schedule_background_release(
-                    _release_attempt,
+                def _release() -> tuple[int, str] | None:
+                    with track_display_delivery(track_display):
+                        return self.store.release_reconnect_answer(
+                            session_id,
+                            turn_id,
+                            attempt,
+                            language=language,
+                            never_dispatched=never_dispatched,
+                        )
+
+                release_task = _schedule_background_release(
+                    _release,
                     owner=owner,
                     generation=generation,
                     session_id=session_id,
                 )
-                with suppress(asyncio.CancelledError):
-                    await asyncio.wait({bg_task}, timeout=0.05)
-            else:
-                try:
-                    # Run the complete bounded retry loop inside the worker thread
-                    # so cancelling this coroutine while SQLite is already locked
-                    # (or a >30s writer outlasting a single timeout) still retries
-                    # release through unlock on the worker thread.
-                    await asyncio.shield(
-                        asyncio.to_thread(
-                            _release_with_retry_sync,
-                            _release_attempt,
-                            owner=owner,
-                            generation=generation,
-                            session_id=session_id,
-                        )
-                    )
-                except RuntimeError:
-                    # Default executor is already shut down: finish release on a
-                    # dedicated non-daemon thread so the reservation is never stranded.
-                    threading.Thread(
-                        target=_release_with_retry_sync,
-                        args=(_release_attempt,),
-                        kwargs={
-                            "owner": owner,
-                            "generation": generation,
-                            "session_id": session_id,
-                        },
-                        name="text-turn-release-shutdown",
-                    ).start()
+                if cancelled_in_answer:
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.wait({release_task}, timeout=0.05)
+                else:
+                    await asyncio.shield(release_task)
 
-    def _history(self, session_id: str, *, before_turn_id: int) -> list[Message]:
-        return [
-            {"role": str(turn["role"]), "content": str(turn["text"])}
-            for turn in self.store.resolved_http_history(session_id, before_turn_id)
-            if turn["text"]
-        ]
+    def _retire_exhausted(
+        self, session_id: str, turn_id: int, generation: str, owner: str, track_display: bool,
+    ) -> bool:
+        failure = self.store.retire_exhausted_reconnect_answer(
+            session_id,
+            turn_id=turn_id,
+            expected_generation=generation,
+            track_display=track_display,
+        )
+        if failure is None:
+            return False
+        wake_assistant_commit(AssistantTurnCommit(owner, generation, session_id, failure[0]))
+        return True
+
+    def _history_with_pending_voice(
+        self, session_id: str, *, before_turn_id: int
+    ) -> tuple[list[Message], bool]:
+        turns, has_pending = self.store.resolved_http_history_with_pending_voice(
+            session_id, before_turn_id
+        )
+        return (
+            [
+                {"role": str(turn["role"]), "content": str(turn["text"])}
+                for turn in turns
+                if turn["text"]
+            ],
+            has_pending,
+        )
 
 
 __all__ = ["TextTurnResult", "TextTurnService"]

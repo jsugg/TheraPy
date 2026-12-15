@@ -127,7 +127,7 @@ def test_text_receipt_waits_for_the_question_inside_the_chat(app: AppHarness, wi
         scrollport.id = 'chat';
         document.body.append(scrollport);
         scrollport.style.cssText = 'display:block; position:fixed; inset:120px 0 auto; height:240px;'
-            + 'overflow:auto; overflow-anchor:none; border:0; padding:0; scroll-behavior:auto';
+            + 'overflow:auto; overflow-anchor:none; border:0; padding:0; scroll-behavior:auto; z-index:1000';
         const top = document.createElement('div');
         const bottom = document.createElement('div');
         top.style.height = bottom.style.height = '500px';
@@ -185,3 +185,35 @@ def test_live_answer_receipt_uses_real_received_rtp_and_audible_output(app: AppH
         __rtc.deliver({...answer, phase: 'end', completed: true, audio_ms: 320});
     }""")
     page.wait_for_function("() => receipts.some(receipt => receipt.answer_turn_id === 11)", timeout=5000)
+
+
+@pytest.mark.parametrize("dom_browser", ["chromium", "webkit"], indirect=True)
+def test_focus_mode_delays_text_receipt_until_the_question_is_visible(app: AppHarness) -> None:
+    page = app.page
+    page.set_viewport_size({"width": 320, "height": 740})
+    _enable_receipts(page)
+    assert page.evaluate("""async () => {
+        const chat = document.querySelector('#chat');
+        chat.style.cssText = 'display:block; position:fixed; inset:120px 0 auto; height:240px;';
+        const message = document.createElement('div');
+        message.className = 'msg assistant';
+        message.dataset.sessionId = 'test-session';
+        message.dataset.turnId = '7';
+        message.textContent = 'Can you answer this question?';
+        chat.append(message);
+        const focus = document.querySelector('#focus-mode');
+        focus.hidden = false;
+        document.documentElement.classList.add('focus-active');
+        window.PresentationReceipts.watch(message);
+        document.dispatchEvent(new Event('scroll'));
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return receipts.slice();
+    }""") == []
+    page.evaluate("""() => {
+        document.querySelector('#focus-mode').hidden = true;
+        document.documentElement.classList.remove('focus-active');
+    }""")
+    page.wait_for_function("() => receipts.length === 1")
+    assert page.evaluate("() => receipts.map(({kind, answer_turn_id}) => [kind, answer_turn_id])") == [
+        ["text_displayed", 7],
+    ]

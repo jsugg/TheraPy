@@ -1383,27 +1383,30 @@ def test_r5_legacy_opening_dispatch_parallel_upload_ctor_and_wal(
     assert g5 is not None
     assert src5.model.delete_node(g5)
     snap5 = src5.export_snapshot()
-    orig_load5 = UserModel._load_tombstone_key  # pyright: ignore[reportPrivateUsage]
+    from therapy.knowledge import user_model as user_model_module
+
+    migrate5 = user_model_module.migrate_database
     sampled5 = threading.Event()
     resume5 = threading.Event()
 
-    def pause_ctor_key(model_inst: UserModel) -> bytes:
-        key = orig_load5(model_inst)
+    def pause_ctor_after_migration(path: Path) -> Path | None:
+        backup = migrate5(path)
         if threading.current_thread().name.startswith("ctor-race"):
             sampled5.set()
             assert resume5.wait(15)
-        return key
+        return backup
 
-    monkeypatch.setattr(UserModel, "_load_tombstone_key", pause_ctor_key)
-    with ThreadPoolExecutor(1, thread_name_prefix="ctor-race") as pool:
-        fut5 = pool.submit(UserModel, d5_tgt)
-        try:
-            assert sampled5.wait(15)
-            tgt5.restore_snapshot(snap5)
-        finally:
-            resume5.set()
-        opened5 = fut5.result(timeout=15)
-    monkeypatch.setattr(UserModel, "_load_tombstone_key", orig_load5)
+    with monkeypatch.context() as patch:
+        patch.setattr(user_model_module, "migrate_database", pause_ctor_after_migration)
+        with ThreadPoolExecutor(1, thread_name_prefix="ctor-race") as pool:
+            fut5 = pool.submit(UserModel, d5_tgt)
+            try:
+                assert sampled5.wait(15)
+                assert not (d5_tgt / "tombstone.key").exists()
+                tgt5.restore_snapshot(snap5)
+            finally:
+                resume5.set()
+            opened5 = fut5.result(timeout=15)
     assert opened5.upsert_node("goal", "Grow flowers", session_id="new") is None
 
     # 6. Overflowing artifact_states.attempts fails preflight before WAL backup.

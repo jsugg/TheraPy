@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+import zlib
 from collections import deque
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -45,7 +46,7 @@ from therapy.voice.workers.arbitration import (
     JobId,
     RestoredForeground,
 )
-from therapy.voice.workers.dispatch_state import Incarnation, SlotId
+from therapy.voice.workers.dispatch_state import AccountId, Incarnation, SlotId
 
 #: What the machine is doing for whom, as main decides it.
 ARBITRATION_EVENT: Final = "voice.arbitration"
@@ -77,10 +78,13 @@ class MainArbiter:
         bounds: ArbitrationBounds,
         workers: ArbitrationWorkers,
         clock: Callable[[], float],
+        on_foreground_change: Callable[[bool], None] | None = None,
     ) -> None:
         self._table = ArbitrationTable(bounds)
         self._workers = workers
         self._clock = clock
+        self._on_foreground_change = on_foreground_change
+        self._last_local_foreground = False
         #: Slots the table holds a foreground of, so one `DispatchState` lost goes too.
         self._reporting: set[SlotId] = set()
         self._asked: dict[tuple[SlotId | None, JobId], _Asked] = {}
@@ -88,6 +92,57 @@ class MainArbiter:
         self._timer: asyncio.TimerHandle | None = None
         self._armed_for: float | None = None
         self._closed = False
+
+    def set_on_foreground_change(self, callback: Callable[[bool], None] | None) -> None:
+        self._on_foreground_change = callback
+
+    @property
+    def local_foreground_active(self) -> bool:
+        """Whether THIS boot (excluding relayed external holds) holds speech foreground."""
+        state = self._table.state
+        return state.owner_waiting or any(
+            not str(hold).startswith("external:") for hold in state.foreground_holds
+        )
+
+    @staticmethod
+    def _external_key(source_boot_id: str) -> ArbitrationKey:
+        tag = f"__external__:{source_boot_id}"
+        # Negative integer sentinel so external holds never collide with positive worker SlotIds.
+        external_slot = SlotId(-1 - (zlib.crc32(source_boot_id.encode("utf-8")) & 0x3FFFFFFF))
+        return ArbitrationKey(
+            account=AccountId("__external__"),
+            session=None,
+            slot=external_slot,
+            generation=None,
+            incarnation=Incarnation(tag),
+        )
+
+    def set_external_foreground(
+        self,
+        source_boot_id: str,
+        active: bool,
+        *,
+        ttl_s: float = 5.0,
+    ) -> None:
+        """Apply or clear a relayed foreground hold from another overlapping boot."""
+        now = self._clock()
+        key = self._external_key(source_boot_id)
+        if active:
+            ttl_ms = max(1, int(ttl_s * 1000))
+            effects = self._table.hold_acquired(
+                key,
+                HoldId(f"external:{source_boot_id}"),
+                kind="external_foreground",
+                ttl_ms=ttl_ms,
+                now=now,
+            )
+        else:
+            effects = self._table.slot_ended(key.slot, now=now)
+        self._carry_out(effects, now)
+
+    def clear_external_foreground(self, source_boot_id: str) -> None:
+        """Immediately release any external foreground hold from a dead/exited boot."""
+        self.set_external_foreground(source_boot_id, False)
 
     @property
     def state(self) -> ArbitrationState:
@@ -246,6 +301,11 @@ class MainArbiter:
             if isinstance(effect, ArbitrationState):
                 self._note_state(effect)
                 self._workers.broadcast(effect)
+                local_active = self.local_foreground_active
+                if local_active != self._last_local_foreground:
+                    self._last_local_foreground = local_active
+                    if self._on_foreground_change is not None:
+                        self._on_foreground_change(local_active)
                 continue
             self._note_grant(effect)
             if effect.to is None:

@@ -104,6 +104,19 @@ body {
   border: 0;
 }
 
+.msg-waiting-subline {
+  display: block;
+  box-sizing: border-box;
+  font-size: 0.8125rem;
+  line-height: 1.35;
+  color: var(--text-mid, #5a6368);
+  margin: 4px 0 8px auto;
+  padding: 0 4px;
+  max-width: min(100%, 28rem);
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+
 .network-banner {
   display: flex;
   gap: 0.6rem;
@@ -3413,4 +3426,13 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 :root[data-reading-comfort="spacious"] :is(.msg, .transcript-text, .note) {
   line-height: 1.65;
   letter-spacing: 0.02em;
+}
+
+.destructive-error-note {
+  margin: 0.5rem 0 0;
+  color: var(--warn);
+  font-size: var(--t-meta);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  max-width: 100%;
 }

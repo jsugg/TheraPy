@@ -39,7 +39,7 @@ from therapy.knowledge.research_ingest import (
     extract_source,
     validate_input,
 )
-from therapy.knowledge.schema import migrate_database
+from therapy.knowledge.schema import migrate_database, read_verified_tombstone_key
 from therapy.knowledge.user_model import UserModel
 from therapy.observability import clock
 from therapy.server.data_marker import confined_data_path, confined_sqlite_path
@@ -633,6 +633,7 @@ class ResearchKB:
         duplicate: IngestResult | None = None
         with _research_stage("db"):
             with self._connect() as connection:
+                read_verified_tombstone_key(self.data_dir, connection)
                 existing = connection.execute(
                     "SELECT id, status, artifact_path FROM research_documents "
                     "WHERE content_hash = ? AND corpus_state = 'active'",
@@ -727,6 +728,7 @@ class ResearchKB:
                 with self._connect() as connection:
                     with connection:
                         connection.execute("BEGIN IMMEDIATE")
+                        read_verified_tombstone_key(self.data_dir, connection)
                         if error := boundary_error(connection):
                             blocked_by_boundary = True
                             raise ValueError(error)
@@ -992,6 +994,7 @@ class ResearchKB:
     def _reindex(self, document_id: int | None) -> int:
         metadata = self.embedder.metadata
         with self._connect() as connection:
+            read_verified_tombstone_key(self.data_dir, connection)
             query = (
                 "SELECT id FROM research_documents WHERE corpus_state = 'active'"
                 + (" AND id = ?" if document_id is not None else "")
@@ -1056,6 +1059,7 @@ class ResearchKB:
                     with self._connect() as connection:
                         with connection:
                             connection.execute("BEGIN IMMEDIATE")
+                            read_verified_tombstone_key(self.data_dir, connection)
                             doc_row = connection.execute(
                                 """
                                 SELECT source_title, source_ref, filename, extracted_markdown
@@ -1616,9 +1620,11 @@ class ResearchKB:
             raise ValueError("corrected block must be 1-20000 characters")
         now = _utc_now()
         with self._connect() as connection:
+            read_verified_tombstone_key(self.data_dir, connection)
             refresh_stale_html_documents(connection, self.data_dir, doc_id=document_id)
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
+                read_verified_tombstone_key(self.data_dir, connection)
                 current = connection.execute(
                     "SELECT text FROM research_blocks WHERE doc_id = ? AND anchor = ?",
                     (document_id, anchor),
@@ -1727,6 +1733,7 @@ class ResearchKB:
         with self._connect() as connection:
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
+                read_verified_tombstone_key(self.data_dir, connection)
                 row = connection.execute(
                     "SELECT * FROM research_documents WHERE id = ? AND corpus_state = 'active'",
                     (document_id,),

@@ -402,8 +402,49 @@ class IngestHub:
         self._acks: OrderedDict[TurnKey, tuple[str, Message]] = OrderedDict()
         self._subscribers: list[Callable[[LiveTurnStream], None]] = []
         self._tasks: set[asyncio.Task[object]] = set()
+        self._finishing: dict[asyncio.Task[object], str] = {}
         self._sockets: dict[str | None, int] = {}
         self._connections: set[_Connection] = set()
+        self._accepting_new_turns = True
+
+    def fence_new_turns(self, accepting: bool = False) -> None:
+        """Stop or resume accepting fresh `turn_begin` requests on open sockets."""
+        self._accepting_new_turns = accepting
+
+    @property
+    def accepting_new_turns(self) -> bool:
+        return self._accepting_new_turns
+
+    def track_finish(self, task: asyncio.Task[object], account_id: str) -> None:
+        """Track a turn-finish task until its ACK send completes."""
+        self._finishing[task] = account_id
+        task.add_done_callback(lambda done: self._finishing.pop(done, None))
+
+    @property
+    def resident_turns(self) -> frozenset[tuple[str, str, str]]:
+        """`(account_id, session_id, turn_id)` for every open or unbound spool."""
+        return frozenset(
+            (turn.account_id, turn.session_id, turn.turn_id)
+            for turn in self._turns.values()
+        )
+
+    @property
+    def active_count(self) -> int:
+        """All open/resumable turns, in-flight finish/ACK tasks, and background hub tasks."""
+        return len(self._turns) + len(self._finishing) + len(self._tasks)
+
+    @property
+    def is_quiescent(self) -> bool:
+        return self.active_count == 0
+
+    async def close_idle_connections(self, *, code: int = 1001) -> int:
+        """Close open sockets that own no active or ending turn (safe after fencing new turns)."""
+        closed = 0
+        for connection in tuple(self._connections):
+            if not connection.has_active_turns():
+                await connection.close_gracefully(code)
+                closed += 1
+        return closed
 
     def stream(self, session_id: str, turn_id: str) -> LiveTurnStream | None:
         """The open turn's stream; None once it has ended (its readers keep theirs)."""
@@ -482,16 +523,37 @@ class IngestHub:
             connection.release()
 
     async def close_account(self, account_id: str) -> None:
-        """An account switched off: close its sockets and drop its open turns unstored."""
+        """An account switched off: close its sockets, drop open turns, and await settlements."""
         for connection in tuple(self._connections):
             if connection.account_id == account_id:
                 await connection.evict()
+        settling: list[asyncio.Task[object]] = []
         for turn in tuple(self._turns.values()):
-            if turn.account_id != account_id or turn.ending is not None or turn.closing:
+            if turn.account_id != account_id:
+                continue
+            if turn.ending is not None:
+                settling.append(turn.ending)
+                continue
+            if turn.closing:
                 continue
             self.table.abandon(turn.key)
             del self._turns[turn.key]
             turn.stream.publish(TurnEnded("abandoned", None, None, None, 0, None))
+        for task, owner in tuple(self._finishing.items()):
+            if owner == account_id and not task.done():
+                settling.append(task)
+        if settling:
+            await asyncio.gather(*settling, return_exceptions=True)
+        # Re-check any turn that was mid-`closing` while we evicted sockets.
+        for turn in tuple(self._turns.values()):
+            if turn.account_id != account_id:
+                continue
+            if turn.ending is not None:
+                await asyncio.gather(turn.ending, return_exceptions=True)
+            elif not turn.closing:
+                self.table.abandon(turn.key)
+                del self._turns[turn.key]
+                turn.stream.publish(TurnEnded("abandoned", None, None, None, 0, None))
 
     def opened(self, turn: _Turn) -> None:
         self._turns[turn.key] = turn
@@ -611,6 +673,16 @@ class _Connection:
     async def _close(self, code: int) -> None:
         with contextlib.suppress(Exception):
             await self.socket.close(code)
+
+    def has_active_turns(self) -> bool:
+        return any(
+            turn.ending is not None or turn.closing or self.hub.spool(turn) is not None
+            for turn in self._mine()
+        )
+
+    async def close_gracefully(self, code: int = 1001) -> None:
+        self._open = False
+        await self._close(code)
 
     async def evict(self) -> None:
         self._open = False
@@ -751,6 +823,11 @@ class _Connection:
         if existing is not None and existing.ending is not None:
             self._answer_when(existing.ending)
             return
+        if existing is None and not self.hub.accepting_new_turns:
+            await self._send(
+                {"type": "turn_progress", "turn_id": turn_id, "acked_samples": 0, "refused": "warming"}
+            )
+            return
         outcome = self.hub.table.begin(self, session_id, turn_id, slot, capture)
         if existing is not None:
             if outcome == "rebound":
@@ -855,6 +932,7 @@ class _Connection:
             await self._progress(turn, "incomplete")
             return
         turn.ending = asyncio.create_task(self._finish(turn, end, first_sample, end_sample, sha256))
+        self.hub.track_finish(turn.ending, turn.account_id)
 
     async def _finish(
         self, turn: _Turn, end: SpoolEnd, first_sample: int, end_sample: int, sha256: str

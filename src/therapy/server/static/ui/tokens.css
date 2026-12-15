@@ -118,9 +118,9 @@
   --accent-ink: #08110F;
 }
 
-/* Alder's accent is drawn from his own fur and berries, not the old spring
+/* Nico's accent is drawn from his own fur and berries, not the old spring
    green — two personas must not share one colour. */
-:root[data-persona="alder"] {
+:root[data-persona="nico"] {
   --accent: #C08457;
   --accent-dim: #5E4433;
   --accent-glow: #E3B48D;

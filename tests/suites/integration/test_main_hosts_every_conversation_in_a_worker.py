@@ -825,14 +825,14 @@ def test_a_resent_turn_can_store_a_session_held_in_another_worker_as_it_was_open
     Mutation: send `session_personas` empty -> the default persona -> RED."""
 
     async def scenario(rig: Rig) -> None:
-        a = await rig.live("a", persona="alder")
+        a = await rig.live("a", persona="nico")
         rig.builds.held = asyncio.Event()
         b = await rig.offered("b", sequence=2)
         worker = rig.hosting(b.pc_id)
         assert worker.index != _on_worker(rig, a.connection.pc_id)
         cast(FakePeerEmits, worker.handler.connections[b.pc_id].pc).connect()
         await until(lambda: b.pc_id in worker.targets, "B began")
-        assert worker.targets[b.pc_id].session_personas == {a.session_id: "alder"}
+        assert worker.targets[b.pc_id].session_personas == {a.session_id: "nico"}
 
     _run(data_dir, scenario)
 

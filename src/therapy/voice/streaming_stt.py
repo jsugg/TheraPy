@@ -414,16 +414,82 @@ async def _watch(stream: TurnAudioStream) -> None:
     account_id = getattr(stream, "account_id", DEFAULT_ACCOUNT_ID)
     if isinstance(session_id, str) and isinstance(account_id, str):
         own_session(session_id, account_id=account_id)
+    from therapy import extensions
+    from therapy.extensions import InferenceRouteUnavailable
+    from therapy.inference_routing import (
+        local_speech_permitted,
+        resolve_stt,
+        voice_account_id,
+    )
+    from therapy.speech import scribe
+
+    route = None
+    allow_local = True
+    policies = extensions.worker_policies()
+    has_speech_policy = any(
+        policy.resolve_stt is not None
+        or policy.admit_speech_provider is not None
+        or policy.is_route_current is not None
+        for policy in policies
+    )
+    has_current = any(policy.is_route_current is not None for policy in policies)
+    owner = await asyncio.to_thread(voice_account_id, account_id)
+
+    fallback_stamp: str | None = None
+    try:
+        if any(policy.resolve_stt is not None for policy in policies):
+            route = await asyncio.to_thread(resolve_stt, owner)
+        if route is None or route.provider == "elevenlabs":
+            if route is not None:
+                allow_local = route.allow_local_fallback
+            stt = scribe.for_route(route)
+            if stt is not None and stt.available:
+                await asyncio.to_thread(scribe.admit_route, owner, "live_stt", route, stt)
+                return
+    except InferenceRouteUnavailable as error:
+        allow_local = allow_local and error.allow_local_fallback
+        fallback_stamp = error.route_stamp
+    route_stamp = (
+        (
+            route.route_stamp if route is not None
+            else (fallback_stamp if fallback_stamp is not None else ("" if has_current else None))
+        )
+        if has_speech_policy
+        else None
+    )
+    if route_stamp == "" and not has_current:
+        route_stamp = None
+
+    def _local_live_stt_allowed() -> bool:
+        if not has_speech_policy:
+            return True
+        return local_speech_permitted(owner, "live_stt", route_stamp=route_stamp)
+
+    if not allow_local or (has_speech_policy and not await asyncio.to_thread(_local_live_stt_allowed)):
+        return
     client = inference_client()
 
+    async def forget() -> None:
+        await client.forget_turn(stream.turn_id)
+
+    revoked_local = False
+
     async def decode_piece(pcm: bytes, language: str | None, span: tuple[int, int]) -> DecodedUtterance:
+        nonlocal revoked_local
+        if has_speech_policy and (revoked_local or not await asyncio.to_thread(_local_live_stt_allowed)):
+            if not revoked_local:
+                revoked_local = True
+                await forget()
+            raise InferenceUnavailable("not_admitted")
+        if route_stamp is not None:
+            return await client.transcribe(
+                pcm, no_speech=NO_SPEECH, priority="live_stt", language=language,
+                turn_id=stream.turn_id, turn_piece=span, route_stamp=route_stamp,
+            )
         return await client.transcribe(
             pcm, no_speech=NO_SPEECH, priority="live_stt", language=language,
             turn_id=stream.turn_id, turn_piece=span,
         )
-
-    async def forget() -> None:
-        await client.forget_turn(stream.turn_id)
 
     with contextlib.suppress(InferenceUnavailable):
         await LiveSegmenter(decode_piece, forget).run(stream)
@@ -433,7 +499,49 @@ class IngestHub(Protocol):
     def subscribe(self, callback: Callable[[TurnAudioStream], None]) -> Callable[[], None]: ...
 
 
-def attach(hub: IngestHub) -> Callable[[], None] | None:
+class WatcherHandle:
+    """Callable unsubscribe handle that also tracks and joins active streaming STT tasks."""
+
+    def __init__(
+        self,
+        unsubscribe: Callable[[], None],
+        watching: set[asyncio.Task[None]],
+    ) -> None:
+        self._unsubscribe = unsubscribe
+        self._watching = watching
+        self._unsubscribed = False
+
+    def __call__(self) -> None:
+        if not self._unsubscribed:
+            self._unsubscribed = True
+            self._unsubscribe()
+
+    @property
+    def active_count(self) -> int:
+        return sum(1 for task in self._watching if not task.done())
+
+    async def drain(self, timeout: float | None = None) -> bool:
+        """Wait for currently active streaming STT tasks to finish without cancelling them."""
+        tasks = tuple(task for task in self._watching if not task.done())
+        if not tasks:
+            return True
+        pending = asyncio.gather(*tasks, return_exceptions=True)
+        if timeout is None:
+            await pending
+            return self.active_count == 0
+        try:
+            await asyncio.wait_for(asyncio.shield(pending), timeout=timeout)
+        except TimeoutError:
+            return False
+        return self.active_count == 0
+
+    async def close(self, timeout: float | None = None) -> bool:
+        """Stop subscribing to new turns and wait for in-flight decoders to settle."""
+        self()
+        return await self.drain(timeout=timeout)
+
+
+def attach(hub: IngestHub) -> WatcherHandle | None:
     """Decode every live turn on `hub` while it is spoken; None when streaming STT is off.
 
     Main process only, with the inference service: the pieces go to it, and the
@@ -448,4 +556,4 @@ def attach(hub: IngestHub) -> Callable[[], None] | None:
         watching.add(task)
         task.add_done_callback(watching.discard)
 
-    return hub.subscribe(on_turn)
+    return WatcherHandle(hub.subscribe(on_turn), watching)

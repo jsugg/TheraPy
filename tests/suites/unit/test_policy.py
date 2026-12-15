@@ -58,13 +58,13 @@ def test_the_persona_reaches_the_prompt() -> None:
     does.
     """
     luna = build_system_prompt("luna")
-    alder = build_system_prompt("alder")
+    nico = build_system_prompt("nico")
 
-    assert luna != alder, "the persona did not change the system prompt"
+    assert luna != nico, "the persona did not change the system prompt"
     assert "Luna" in luna, "Luna's prompt is not named as itself"
-    assert "Alder" in alder, "Alder's prompt is not named as itself"
-    assert "Alder" not in luna, "Alder bled into Luna's prompt"
-    assert "Luna" not in alder, "Luna bled into Alder's prompt"
+    assert "Nico" in nico, "Nico's prompt is not named as itself"
+    assert "Nico" not in luna, "Nico bled into Luna's prompt"
+    assert "Luna" not in nico, "Luna bled into Nico's prompt"
 
 
 def test_persona_keeps_the_shared_rules_it_must_not_rewrite() -> None:
@@ -74,7 +74,7 @@ def test_persona_keeps_the_shared_rules_it_must_not_rewrite() -> None:
     plain-text rule — those belong to every persona. A persona that rewrote the
     whole prompt would be as wrong as one that changed nothing.
     """
-    for persona in ("luna", "alder"):
+    for persona in ("luna", "nico"):
         prompt = build_system_prompt(persona)
         for shared in ("Spanish", "English", "Portuguese", "never diagnose"):
             assert shared in prompt, f"{persona} lost the shared rule: {shared!r}"

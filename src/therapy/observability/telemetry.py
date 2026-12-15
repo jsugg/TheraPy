@@ -801,7 +801,7 @@ def outbound_tls_context() -> ssl.SSLContext:
 
 
 def instrumented_async_client(
-    destination: str, *, timeout: httpx.Timeout | float = 5.0
+    destination: str, *, timeout: httpx.Timeout | float = 5.0, trust_env: bool = False,
 ) -> httpx.AsyncClient:
     """An httpx.AsyncClient for ONE audited outbound destination.
 
@@ -823,7 +823,7 @@ def instrumented_async_client(
             outcome="rejected",
             rate_limited=True,
         )
-    client = httpx.AsyncClient(timeout=timeout, verify=outbound_tls_context())
+    client = httpx.AsyncClient(timeout=timeout, verify=outbound_tls_context(), trust_env=trust_env)
 
     async def _owned_request(request: httpx.Request) -> None:
         request.extensions["therapy.started_at"] = clock.now()

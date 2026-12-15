@@ -1,0 +1,252 @@
+"""HTTP transport for completions with explicit inference routes."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from collections import OrderedDict
+from collections.abc import AsyncGenerator, Generator
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from typing import cast
+
+import httpx
+
+from therapy.extensions import (
+    InferencePurpose,
+    LLMRoute,
+    LLMUsageReport,
+    ProviderQuotaOrAuthError,
+)
+from therapy.inference_routing import (
+    default_credential_ref,
+    origin,
+    report_llm_usage,
+    report_provider_status,
+    require_credential,
+    require_route_current,
+)
+from therapy.llm_compat import post_ollama_completion
+from therapy.observability.telemetry import outbound_tls_context
+
+
+@dataclass(frozen=True, slots=True)
+class RequestScope:
+    account_id: str
+    purpose: InferencePurpose
+    deadline: float | None
+
+
+_request_scope: ContextVar[RequestScope | None] = ContextVar("llm_request_scope", default=None)
+
+
+def current_request_scope() -> RequestScope | None:
+    return _request_scope.get()
+
+
+@contextmanager
+def llm_request_scope(
+    account_id: str, purpose: InferencePurpose, deadline: float | None = None,
+) -> Generator[None]:
+    token = _request_scope.set(RequestScope(account_id, purpose, deadline))
+    try:
+        yield
+    finally:
+        _request_scope.reset(token)
+
+
+@dataclass(slots=True)
+class _Client:
+    http: httpx.AsyncClient
+    uses: int = 0
+    retired: bool = False
+
+
+type _ClientKey = tuple[str, tuple[str, str, int | None], str, str]
+_clients: OrderedDict[_ClientKey, _Client] = OrderedDict()
+_client_loop: asyncio.AbstractEventLoop | None = None
+_MAX_CLIENTS = 16
+
+
+def _new_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        timeout=60, verify=outbound_tls_context(), trust_env=False, follow_redirects=False,
+    )
+
+
+@asynccontextmanager
+async def _http_client(route: LLMRoute | None, endpoint: str) -> AsyncGenerator[httpx.AsyncClient]:
+    global _client_loop
+    loop = asyncio.get_running_loop()
+    if route is None or not (route.credential_ref and route.credential_generation):
+        async with _new_client() as http:
+            yield http
+        return
+    if _client_loop is None:
+        _client_loop = loop
+    if _client_loop is not loop:
+        async with _new_client() as http:
+            yield http
+        return
+    key = (route.provider, origin(endpoint), route.credential_ref, route.credential_generation)
+    client = _clients.get(key)
+    if client is None:
+        client = _clients[key] = _Client(_new_client())
+    else:
+        _clients.move_to_end(key)
+    client.uses += 1
+    try:
+        if len(_clients) > _MAX_CLIENTS:
+            _, evicted = _clients.popitem(last=False)
+            evicted.retired = True
+            if not evicted.uses:
+                await evicted.http.aclose()
+        yield client.http
+    finally:
+        client.uses -= 1
+        if client.retired and not client.uses:
+            await client.http.aclose()
+
+
+async def close_llm_clients() -> None:
+    global _client_loop
+    if _client_loop is not asyncio.get_running_loop():
+        return
+    retired = tuple(_clients.values())
+    _clients.clear()
+    _client_loop = None
+    for client in retired:
+        client.retired = True
+        if not client.uses:
+            await client.http.aclose()
+
+
+def _retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        try:
+            delay = float(value)
+        except ValueError:
+            delay = (parsedate_to_datetime(value).astimezone(UTC) - datetime.now(UTC)).total_seconds()
+        return max(0.0, delay) if math.isfinite(delay) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def denial_from_response(response: httpx.Response) -> ProviderQuotaOrAuthError | None:
+    status = response.status_code
+    if status == 401 or status == 402 or status == 403 or status == 429:
+        return ProviderQuotaOrAuthError(status, retry_after_s=_retry_after(response.headers.get("retry-after")))
+    return None
+
+
+def _json_fields(value: object) -> dict[str, object]:
+    return cast(dict[str, object], value) if isinstance(value, dict) else {}
+
+
+def _token_count(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _completion_provider(url: httpx.URL, *, ollama: bool) -> str:
+    if ollama:
+        return "ollama"
+    if url.path.rstrip("/").endswith("/v1/messages"):
+        return "anthropic"
+    host = url.host.rstrip(".")
+    if host == "openrouter.ai" or host.endswith(".openrouter.ai"):
+        return "openrouter"
+    return "ollama" if url.port == 11434 else "openai_compatible"
+
+
+def _completion_usage(
+    response: httpx.Response,
+    endpoint: str,
+    payload: dict[str, object],
+    *,
+    route: LLMRoute | None,
+    scope: RequestScope | None,
+    ref: str | None,
+    ollama_compat: bool,
+) -> LLMUsageReport | None:
+    body = _json_fields(response.json())
+    usage = _json_fields(body.get("usage"))
+    native_ollama = "prompt_eval_count" in body or "eval_count" in body
+    if not usage and not native_ollama:
+        return None
+    prompt_details = _json_fields(usage.get("prompt_tokens_details"))
+    input_tokens = usage.get("input_tokens", usage.get("prompt_tokens", body.get("prompt_eval_count")))
+    output_tokens = usage.get("output_tokens", usage.get("completion_tokens", body.get("eval_count")))
+    cost = usage.get("cost")
+    model = route.model if route else payload.get("model")
+    return LLMUsageReport(
+        account_id=scope.account_id if scope else "default",
+        purpose=scope.purpose if scope else "background",
+        provider=route.provider if route else _completion_provider(
+            httpx.URL(endpoint), ollama=ollama_compat or native_ollama,
+        ),
+        model=model if isinstance(model, str) else "",
+        credential_ref=ref,
+        route_id=route.route_id if route else "",
+        input_tokens=_token_count(input_tokens),
+        output_tokens=_token_count(output_tokens),
+        cache_creation_tokens=_token_count(usage.get("cache_creation_input_tokens")),
+        cache_read_tokens=_token_count(usage.get("cache_read_input_tokens", prompt_details.get("cached_tokens"))),
+        reported_cost_usd=(
+            float(cost) if isinstance(cost, int | float) and not isinstance(cost, bool) and math.isfinite(cost) else None
+        ),
+    )
+
+
+async def post_completion(
+    endpoint: str,
+    payload: dict[str, object],
+    headers: dict[str, str] | None,
+    *,
+    route: LLMRoute | None,
+    ollama_compat: bool = False,
+) -> httpx.Response:
+    scope = _request_scope.get()
+    ref = route.credential_ref if route else default_credential_ref("llm")
+    generation = route.credential_generation if route else ""
+    async def before_send() -> None:
+        await asyncio.to_thread(require_credential, "llm", ref, generation)
+        if scope is not None:
+            await asyncio.to_thread(
+                require_route_current,
+                scope.account_id,
+                scope.purpose,
+                route.route_stamp if route is not None else "",
+            )
+
+    async with _http_client(route, endpoint) as http:
+        for attempt in range(2):
+            await before_send()
+            if ollama_compat:
+                response, _ = await post_ollama_completion(http, endpoint, payload, headers=headers, before_retry=before_send)
+            else:
+                response = await http.post(endpoint, json=payload, headers=headers)
+            denial = denial_from_response(response)
+            if denial is None:
+                response.raise_for_status()
+                try:
+                    report = _completion_usage(
+                        response, endpoint, payload, route=route, scope=scope, ref=ref, ollama_compat=ollama_compat,
+                    )
+                    if report is not None:
+                        await asyncio.to_thread(report_llm_usage, report)
+                except Exception:
+                    pass
+                return response
+            delay = denial.retry_after_s
+            remaining = scope.deadline - asyncio.get_running_loop().time() if scope and scope.deadline else 0.0
+            if attempt == 0 and denial.status == 429 and delay is not None and delay <= 5 and delay < remaining:
+                await asyncio.sleep(delay)
+                continue
+            await asyncio.to_thread(report_provider_status, "llm", ref, generation, denial)
+            raise denial
+    raise AssertionError("Completion attempt did not settle")

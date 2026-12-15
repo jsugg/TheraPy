@@ -46,9 +46,8 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   // hangs rather than fails would leave the button doing nothing at all.
   const AVATAR_ASSET_TIMEOUT_MS = 5000;
 
-  // Deprecated persona id alias; prevents stale localStorage from leaving a user
-  // on an unresolvable persona.
-  const AVATAR_ALIASES = Object.freeze({ rowan: "alder" });
+  // Resolve retired ids in saved preferences and conversation history.
+  const AVATAR_ALIASES = Object.freeze({ rowan: "nico", alder: "nico" });
   const root = document.documentElement;
   const callbacks = {
     onHoldStart: null,
@@ -287,7 +286,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
 
   function updateCompanionText() {
     setText("avatar-name", state.manifest.name);
-    setText("avatar-tagline", window.I18n?.t(state.avatarId === "alder" ? "alderStyle" : "lunaStyle") || state.manifest.tagline);
+    setText("avatar-tagline", window.I18n?.t(state.avatarId === "nico" ? "nicoStyle" : "lunaStyle") || state.manifest.tagline);
     const pickerButton = byId("avatar-pick");
     if (pickerButton) {
       const label = window.I18n?.t("chooseCompanion") || "Switch companion";
@@ -379,7 +378,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     const base = window.I18n?.t(key) || presence;
     label.textContent = base;
     if (presence !== "thinking") return;
-    const alternateKey = state.avatarId === "alder" ? "thinkingAlder" : "thinkingLuna";
+    const alternateKey = state.avatarId === "nico" ? "thinkingNico" : "thinkingLuna";
     state.thinkingTimer = window.setInterval(() => {
       state.thinkingRotations += 1;
       label.textContent = state.thinkingRotations % 2
@@ -648,7 +647,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       options: state.avatarOptions.map((manifest) => ({
         id: manifest.id,
         label: manifest.name,
-        description: window.I18n?.t(manifest.id === "luna" ? "lunaStyle" : "alderStyle")
+        description: window.I18n?.t(manifest.id === "luna" ? "lunaStyle" : "nicoStyle")
           || manifest.tagline,
         avatar: avatarUrl(manifest.id, "portrait-sm.webp"),
         selected: manifest.id === state.avatarId,
@@ -685,11 +684,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     else void selectAvatar(wanted);
   }
 
-  // The memory is ONE brain shared by every persona, so the screen that exists
-  // to earn trust must not credit a single one of them (it used to hardcode
-  // "Rowan", and read as a lie whenever Luna was active — audit C5). Naming all
-  // of them and disclosing the sharing fixes the bug at the root.
-  // The explanation belongs in the one-off note; the subtitle is the count.
+  // Name every companion in the first-visit note about shared memory.
   async function updateSharedMemoryCopy() {
     const subtitle = byId("memory-note")?.querySelector("span");
     if (!subtitle) return;

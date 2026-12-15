@@ -34,7 +34,7 @@ from therapy.voice.push import ConversationReports, Landing
 pytestmark = [pytest.mark.integration, pytest.mark.needs_pipecat]
 
 _FOREIGN_SESSION = "fedcba9876543210fedcba9876543210"
-_FOREIGN_PERSONA = "alder"
+_FOREIGN_PERSONA = "nico"
 
 
 @dataclass
@@ -109,11 +109,11 @@ def test_a_new_conversation_says_it_is_bound_and_then_that_it_is_stored(
         assert await _await_acks(1) == 1
 
     with promoting(_hosted_promotion(reports)):
-        _run_bot_with_delivery(monkeypatch, deliver, persona="alder")
+        _run_bot_with_delivery(monkeypatch, deliver, persona="nico")
 
     print(f"[reports] bound={reports.bound} persisted={reports.persisted}")
     ((session, stored, persona),) = reports.bound
-    assert (stored, persona) == (False, "alder")
+    assert (stored, persona) == (False, "nico")
     assert MemoryStore().has_session(session)
     assert len(reports.persisted) == 1, "main was never told the row exists"
     assert reports.foreign == []

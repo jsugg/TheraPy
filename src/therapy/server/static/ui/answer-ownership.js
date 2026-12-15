@@ -274,8 +274,29 @@ function acceptsTranscriptEvent(message) {
     && (!message.session_id || !openSessionId || message.session_id === openSessionId);
 }
 
+function isIdentityFreeTypedRow(row) {
+  return Boolean(
+    row && row.role === "user" && row.modality === "text"
+    && !(typeof row.client_turn_id === "string" && row.client_turn_id),
+  );
+}
+
 function replaceAuthoritativeTranscript(sessionId, rows, generation, persona, intakes, watermark = 0) {
-  const awaitingEchoes = [...chat.querySelectorAll(".msg[data-awaiting-echo]")];
+  const sameSession = sessionId === openSessionId;
+  const place = sameSession ? readingPlace() : null;
+  const unacknowledgedEchoes = sameSession
+    ? [...chat.querySelectorAll(".msg[data-awaiting-echo], .msg[data-echo-timed-out]")]
+    : [];
+  const priorLegacyTextCounts = new Map();
+  if (sameSession) {
+    for (const el of chat.querySelectorAll(
+      ".msg.user[data-typed-turn]:not([data-awaiting-echo]):not([data-echo-timed-out]):not([data-queued])",
+    )) {
+      if (el.dataset.clientTurnId) continue;
+      const t = el.textContent || "";
+      priorLegacyTextCounts.set(t, (priorLegacyTextCounts.get(t) || 0) + 1);
+    }
+  }
   setOpenSession(sessionId);
   activeTranscriptGeneration = generation;
   pendingAssistantAttachments.clear();
@@ -287,13 +308,56 @@ function replaceAuthoritativeTranscript(sessionId, rows, generation, persona, in
   renderedLanguage = "";
   chat.replaceChildren();
   for (const row of rows) addMessage(row.role, row.text, row.language, row, persona);
-  for (const element of awaitingEchoes) chat.appendChild(element);
+  if (unacknowledgedEchoes.length) {
+    const landedClientIds = new Set();
+    const newLegacyTextCounts = new Map();
+    for (const row of rows) {
+      if (row.role === "user" && row.modality === "text") {
+        if (typeof row.client_turn_id === "string" && row.client_turn_id) {
+          landedClientIds.add(row.client_turn_id);
+        } else {
+          const t = row.text || "";
+          newLegacyTextCounts.set(t, (newLegacyTextCounts.get(t) || 0) + 1);
+        }
+      }
+    }
+    const newlyLandedByText = new Map();
+    for (const [t, count] of newLegacyTextCounts.entries()) {
+      const delta = count - (priorLegacyTextCounts.get(t) || 0);
+      if (delta > 0) newlyLandedByText.set(t, delta);
+    }
+    for (const element of unacknowledgedEchoes) {
+      const subId = element.dataset.rtcSubmissionId || "";
+      let matched = false;
+      if (subId && landedClientIds.has(subId)) {
+        matched = true;
+      } else {
+        const t = element.textContent || "";
+        const remaining = newlyLandedByText.get(t) || 0;
+        if (remaining > 0) {
+          newlyLandedByText.set(t, remaining - 1);
+          matched = true;
+        }
+      }
+      if (matched) {
+        if (typeof pendingTypedEchoes !== "undefined") {
+          const pIdx = pendingTypedEchoes.findIndex((p) => p.element === element);
+          if (pIdx >= 0) {
+            clearTimeout(pendingTypedEchoes[pIdx].timer);
+            pendingTypedEchoes.splice(pIdx, 1);
+          }
+        }
+      } else {
+        chat.appendChild(element);
+      }
+    }
+  }
   drawQueuedMessagesForOpenSession();
   for (const entry of audioTurnOutbox.values()) ensurePendingAudioTurnBubble(entry);
   ensureUnsentAudioTurnDraftBubbles();
   ensureAudioTurnAdmissionNotice();
   reconcileDurableVoiceIntakeHistory(intakes);
-  scrollTranscriptToLatest();
+  returnToReadingPlace(place);
 }
 
 async function transcriptForOffer(answer) {
@@ -446,7 +510,29 @@ function showVoiceRecovery(intake) {
 
 function reconcileCanonicalVoiceTurns(turns) {
   for (const turn of turns || []) {
-    const clientTurnId = typeof turn?.client_turn_id === "string"
+    // Match already-rendered durable turns by (session_id, id) FIRST across both
+    // voice and text turns so an echoed typed turn carrying a webrtc-text:*
+    // client_turn_id is settled in place rather than treated as a new recording.
+    if (turn?.id != null && turn.session_id) {
+      const drawn = messageForTurn(turn.session_id, turn.id);
+      if (drawn) {
+        settleDrawnRow(drawn, turn);
+        if (typeof turn.client_turn_id === "string" && turn.client_turn_id) {
+          if (!durableVoiceNotices.has(turn.client_turn_id)) {
+            forgetAudioTurnFirstRender(turn.client_turn_id);
+          }
+          const pending = pendingDurableAudioTurns.get(turn.client_turn_id);
+          if (pending && !pending.manualRetry) {
+            clearTimeout(pending.statusTimer);
+            clearTimeout(pending.deadlineTimer);
+            pendingDurableAudioTurns.delete(turn.client_turn_id);
+          }
+        }
+        continue;
+      }
+    }
+    const isVoiceTurn = turn?.modality === "voice" || Boolean(turn?.has_audio);
+    const clientTurnId = isVoiceTurn && typeof turn?.client_turn_id === "string"
       ? turn.client_turn_id : null;
     if (clientTurnId) {
       if (!durableVoiceNotices.has(clientTurnId)) forgetAudioTurnFirstRender(clientTurnId);
@@ -456,16 +542,31 @@ function reconcileCanonicalVoiceTurns(turns) {
       const existing = chat.querySelector(selector)
         || (pending && !pending.manualRetry && pending.bubble?.isConnected ? pending.bubble : null);
       if (!existing?.dataset.turnId) {
+        const sentAt = existing ? document.createComment("sent") : null;
+        if (sentAt) existing.before(sentAt);
         const before = chat.lastChild;
         const message = addMessage(turn.role, turn.text, turn.language, turn);
-        if (existing && message.dataset.presentationSeq) {
+        if (existing) {
           existing.remove();
-        } else if (existing) {
-          // A language divider travels with the message it introduces.
-          const appended = [];
-          for (let node = before.nextSibling; node; node = node.nextSibling) appended.push(node);
-          existing.replaceWith(...appended);
+          if (typeof waitingAudioTurnBubbles !== "undefined") {
+            const held = waitingAudioTurnBubbles.get(clientTurnId);
+            if (held) {
+              held.bubble?.remove();
+              waitingAudioTurnBubbles.delete(clientTurnId);
+            }
+          }
+          if (typeof placeSettledTranscript === "function") {
+            placeSettledTranscript(message, sentAt, turn.presentation_seq);
+          } else if (sentAt?.isConnected) {
+            // A language divider travels with the message it introduces.
+            const appended = [];
+            for (let node = before?.nextSibling; node; node = node.nextSibling) appended.push(node);
+            sentAt.replaceWith(...appended);
+          }
+        } else if (typeof placeSettledTranscript === "function") {
+          placeSettledTranscript(message, null, turn.presentation_seq);
         }
+        sentAt?.remove();
       } else if (turn.role === "user") {
         upgradePersistedMessage(turn.role, turn.text, turn);
       }
@@ -480,10 +581,36 @@ function reconcileCanonicalVoiceTurns(turns) {
     // An identity-free replay cannot prove it is new; the live/history merge
     // already rendered it, so appending would duplicate every legacy payload.
     if (turn?.id == null || !turn.session_id) continue;
-    const drawn = messageForTurn(turn.session_id, turn.id);
-    if (drawn) {
-      settleDrawnRow(drawn, turn);
-      continue;
+    // If this canonical typed row matches an unacknowledged local RTC bubble by
+    // exact client_turn_id before the live echo arrives, bind it in place.
+    if (
+      turn.role === "user" && turn.modality === "text"
+      && typeof turn.client_turn_id === "string" && turn.client_turn_id
+    ) {
+      const pendingBubble = chat.querySelector(
+        `.msg.user[data-rtc-submission-id="${CSS.escape(turn.client_turn_id)}"]:not([data-turn-id])`,
+      );
+      if (pendingBubble) {
+        if (typeof bindMessageTurn === "function") bindMessageTurn(pendingBubble, turn);
+        pendingBubble.removeAttribute("data-awaiting-echo");
+        pendingBubble.removeAttribute("data-echo-timed-out");
+        pendingBubble.dataset.echoReceived = "true";
+        if (typeof languageLabel === "function") {
+          const label = languageLabel(turn.language);
+          if (label) pendingBubble.dataset.language = label;
+        }
+        if (typeof pendingTypedEchoes !== "undefined") {
+          const pIdx = pendingTypedEchoes.findIndex((p) => p.element === pendingBubble);
+          if (pIdx >= 0) {
+            clearTimeout(pendingTypedEchoes[pIdx].timer);
+            pendingTypedEchoes.splice(pIdx, 1);
+          }
+        }
+        if (typeof placeSettledTranscript === "function") {
+          placeSettledTranscript(pendingBubble, null, turn.presentation_seq);
+        }
+        continue;
+      }
     }
     addMessage(turn.role, turn.text, turn.language, turn);
   }
@@ -525,19 +652,39 @@ function markDurableVoiceRetryable(turnId) {
 
 function waitingAudioTurnBubble(turnId) {
   const pending = pendingDurableAudioTurns.get(turnId);
+  const waitingEntry = typeof waitingAudioTurnBubbles !== "undefined"
+    ? waitingAudioTurnBubbles.get(turnId) : null;
+  const waiting = waitingEntry
+    && (typeof conversationOwnershipToken === "undefined"
+      || waitingEntry.owner === conversationOwnershipToken)
+    ? waitingEntry.bubble : null;
   const bubble = (pending?.manualRetry ? null : pending?.bubble)
-    || audioTurnOutbox.get(turnId)?.pendingBubble;
-  return bubble?.isConnected ? bubble : null;
+    || audioTurnOutbox.get(turnId)?.pendingBubble
+    || waiting;
+  if (bubble?.isConnected) return bubble;
+  if (typeof turnId !== "string" || !turnId) return null;
+  return chat.querySelector(
+    `.msg.user[data-client-turn-id="${CSS.escape(turnId)}"]:not([data-turn-id])`,
+  );
 }
 
 function settleDurableAudioTranscript(turnId, sessionId) {
+  let settled = false;
+  if (typeof waitingAudioTurnBubbles !== "undefined") {
+    const held = waitingAudioTurnBubbles.get(turnId);
+    if (held) {
+      held.bubble?.remove();
+      waitingAudioTurnBubbles.delete(turnId);
+      settled = true;
+    }
+  }
   const pending = pendingDurableAudioTurns.get(turnId);
   if (!pending) {
     if (!durableVoiceNotices.has(turnId)) forgetAudioTurnFirstRender(turnId);
-    return false;
+    return settled;
   }
-  if (pending.sessionId && sessionId && pending.sessionId !== sessionId) return false;
-  if (pending.manualRetry) return false;  // Existing words do not settle the new attempt.
+  if (pending.sessionId && sessionId && pending.sessionId !== sessionId) return settled;
+  if (pending.manualRetry) return settled;  // Existing words do not settle the new attempt.
   clearTimeout(pending.statusTimer);
   clearTimeout(pending.deadlineTimer);
   pending.bubble?.remove();

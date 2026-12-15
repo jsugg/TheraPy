@@ -238,7 +238,7 @@ def test_preload_builds_both_detectors_with_models_in_memory() -> None:
 # Field defect 2026-12-10: in a Portuguese session the owner said the first
 # sentence below; lingua's segmenter tagged its opening "Não, acho que vai--
 # ela vai instalar" as Spanish (7 words vs 5), the reply language flipped and
-# Alder answered in Spanish, though the utterance as a whole scores pt 0.94.
+# Nico answered in Spanish, though the utterance as a whole scores pt 0.94.
 
 PORTUGUESE_WITH_SPANISH_COGNATES = [
     "Não, acho que vai-- ela vai instalar daqui a pouco, já, já.",

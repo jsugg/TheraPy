@@ -5,6 +5,13 @@ ever hears a copy of the 16 kHz mono PCM16 the local pipeline keeps: the
 stored turn, its archive and the emotion model read the same bytes as before.
 A clip quieter than `SILENT_PEAK_ABS` never opens a connection.
 
+Scribe commits on its own once about 35 s are uncommitted, even with
+`commit_strategy=manual`, and a session can hold many committed segments. Audio
+is therefore committed in windows of at most 25 s, each ending at its quietest
+100 ms past 18 s, and every segment of the session is kept. Once something is
+transcribed, `commit_throttled` or `insufficient_audio_activity` only says a
+window had nothing (left) to commit.
+
 Any failure (an HTTP refusal at the handshake, a server error message, a closed
 socket, a timeout) rests Scribe for `COOLDOWN_S`, and the caller decodes with
 the local recogniser instead. Too little audio activity in one clip falls back
@@ -17,11 +24,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import json
 import math
 import os
 import time
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections import OrderedDict, deque
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import (
     AbstractAsyncContextManager,
     AsyncExitStack,
@@ -30,11 +39,26 @@ from contextlib import (
 )
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Final, Protocol, cast
 from urllib.parse import urlencode
 
 import numpy as np
 
+from therapy.extensions import (
+    InferenceRouteUnavailable,
+    SpeechProviderIdentity,
+    SpeechSlot,
+    STTRoute,
+)
+from therapy.inference_routing import (
+    default_credential_ref,
+    extension_manages_cooldowns,
+    report_speech_status,
+    require_credential,
+    require_route_current,
+    require_speech_admission,
+)
 from therapy.perception.stt import TranscriptQuality
 from therapy.speech import providers
 
@@ -47,8 +71,17 @@ CHUNK_BYTES: Final = 3_200
 #: As `pipeline._SILENT_CLIP_PEAK_ABS`: quieter than this holds no speech.
 SILENT_PEAK_ABS: Final = 150
 CONNECT_TIMEOUT_S: Final = 5.0
-#: From the commit to the committed transcript.
+#: From a commit to its committed transcript.
 RESULT_TIMEOUT_S: Final = 10.0
+#: The most audio one commit carries, well below the ~35 s at which Scribe commits on its own.
+_WINDOW_BYTES: Final = 25 * RATE * 2
+#: A window ends at its quietest 100 ms after this much audio.
+_SPLIT_FROM_BYTES: Final = 18 * RATE * 2
+#: The least audio a window leaves for the next, so no commit is a sliver Scribe throttles.
+_TAIL_BYTES: Final = 3 * RATE * 2
+#: When Scribe has committed on its own, the segment counted as our last commit's answer may be
+#: one of its own, so the session is read until no segment has come for this long.
+_QUIET_S: Final = 2.0
 #: A failed session is not waited on to close.
 _CLOSE_TIMEOUT_S: Final = 1.0
 
@@ -62,6 +95,8 @@ _ERRORS: Final = frozenset({
 })
 #: Said of one clip, not of the service.
 _NOT_RESTING: Final = frozenset({"insufficient_audio_activity"})
+#: Scribe's answers to a commit with nothing (left) to transcribe; it closes after `commit_throttled`.
+_NOTHING_TO_COMMIT: Final = frozenset({"commit_throttled", "insufficient_audio_activity"})
 _ISO_639_3: Final[Mapping[str, str]] = {
     "eng": "en", "spa": "es", "por": "pt", "deu": "de", "ger": "de", "fra": "fr",
     "fre": "fr", "ita": "it", "cat": "ca", "glg": "gl", "nld": "nl", "dut": "nl",
@@ -114,6 +149,47 @@ def silent(pcm: bytes) -> bool:
     return not samples.size or int(np.abs(samples.astype(np.int32)).max()) < SILENT_PEAK_ABS
 
 
+def _quietest(pcm: bytes, start: int, end: int) -> int:
+    """The middle of the quietest 100 ms of `pcm[start:end]`."""
+    blocks = (end - start) // CHUNK_BYTES
+    samples = np.frombuffer(pcm, dtype=np.int16, count=blocks * CHUNK_BYTES // 2, offset=start)
+    energy = np.square(samples.astype(np.int64)).reshape(blocks, -1).sum(axis=1)
+    return start + int(np.argmin(energy)) * CHUNK_BYTES + CHUNK_BYTES // 2
+
+
+def _windows(pcm: bytes) -> list[bytes]:
+    """`pcm` in windows of at most 25 s, the last at least 3 s, each ending at its quietest 100 ms past 18 s."""
+    windows: list[bytes] = []
+    while len(pcm) > _WINDOW_BYTES:
+        cut = _quietest(pcm, _SPLIT_FROM_BYTES, min(_WINDOW_BYTES, len(pcm) - _TAIL_BYTES))
+        windows.append(pcm[:cut])
+        pcm = pcm[cut:]
+    windows.append(pcm)
+    return windows
+
+
+def _joined(segments: list[ScribeTranscript]) -> ScribeTranscript:
+    """The segments' words in order, in the language most of their text is in."""
+    spoken = [segment for segment in segments if segment.text]
+    weights: dict[str, int] = {}
+    for segment in spoken:
+        if segment.language is not None:
+            weights[segment.language] = weights.get(segment.language, 0) + len(segment.text)
+    language = (
+        max(weights, key=weights.__getitem__) if weights
+        else next((segment.language for segment in segments if segment.language is not None), None)
+    )
+    if not spoken:
+        quality: TranscriptQuality = "empty"
+    elif any(segment.quality == "low" for segment in spoken):
+        quality = "low"
+    elif all(segment.quality == "high" for segment in spoken):
+        quality = "high"
+    else:
+        quality = "unknown"
+    return ScribeTranscript(" ".join(segment.text for segment in spoken), language, quality)
+
+
 def normalize_language(code: object) -> str | None:
     if not isinstance(code, str) or not code.strip():
         return None
@@ -137,8 +213,13 @@ type Connect = Callable[[str, dict[str, str]], AbstractAsyncContextManager[_Sock
 def _websockets_connect(url: str, headers: dict[str, str]) -> AbstractAsyncContextManager[_Socket]:
     from websockets.asyncio.client import connect
 
-    return connect(
-        url, additional_headers=headers, open_timeout=None, close_timeout=_CLOSE_TIMEOUT_S, max_size=2**20,
+    class NoRedirect(connect):
+        def process_redirect(self, exc: Exception) -> Exception | str:
+            return exc
+
+    return NoRedirect(
+        url, additional_headers=headers, open_timeout=None, close_timeout=_CLOSE_TIMEOUT_S,
+        max_size=2**20, proxy=None,
     )
 
 
@@ -166,53 +247,122 @@ def _message(raw: str | bytes) -> dict[str, object]:
         raise ScribeError("bad_message")
     fields = cast(dict[str, object], message)
     kind = fields.get("message_type")
-    if kind in _ERRORS:
-        raise ScribeError(str(kind))
+    if isinstance(kind, str) and kind in _ERRORS:
+        raise ScribeError(kind, {"auth_error": 401, "quota_exceeded": 402, "rate_limited": 429}.get(kind))
     return fields
 
 
 class ScribeSession:
-    """One open Scribe stream: audio in, a committed transcript out on `commit`.
+    """One open Scribe stream: audio in, every committed segment kept until it closes.
 
     The socket is read for as long as the session is open, so partial
-    transcripts never back up and a server error ends the next send.
+    transcripts never back up and a server error ends the next send. A segment
+    arriving while a commit of ours waits answers it; one arriving otherwise is
+    a commit Scribe made on its own.
     """
 
-    def __init__(self, socket: _Socket, result_timeout_s: float, *, language: str | None) -> None:
+    def __init__(
+        self, socket: _Socket, result_timeout_s: float, *, language: str | None,
+        authorize_send: Callable[[bool], Awaitable[None]] | None = None,
+    ) -> None:
         self._socket = socket
         self._result_timeout_s = result_timeout_s
+        self._authorize_send = authorize_send
         #: A forced language: Scribe then sends no `committed_transcript_with_timestamps`.
         self._language = language
-        self._transcript: ScribeTranscript | None = None
+        self._segments: list[ScribeTranscript] = []
+        #: A segment's two messages, which Scribe sends in either order.
+        self._plain: deque[tuple[str, object]] = deque()
+        self._timed: deque[tuple[str, str | None, object]] = deque()
+        self._commits = 0
+        self._answered = 0
+        self._uncommitted = 0
+        #: Live audio past 18 s of a window, held until the window's quietest 100 ms is known.
+        self._held = bytearray()
         self._failure: ScribeError | None = None
+        self._progress = asyncio.Event()
         self._ended = asyncio.Event()
         self._reader = asyncio.create_task(self._read())
 
     async def _read(self) -> None:
-        text: str | None = None
         try:
             while True:
-                message = _message(await self._socket.recv())
+                try:
+                    message = _message(await self._socket.recv())
+                except ScribeError as error:
+                    if error.reason not in _NOTHING_TO_COMMIT or not self._nothing_to_commit():
+                        raise
+                    continue
                 kind = message.get("message_type")
                 if kind == "committed_transcript":
-                    text = str(message.get("text") or "").strip()
-                    if self._language is not None:
-                        self._transcript = ScribeTranscript(
-                            text, normalize_language(self._language), _transcript_quality(text, message.get("words")),
-                        )
-                        return
-                elif kind == "committed_transcript_with_timestamps":
-                    final = text if text is not None else str(message.get("text") or "").strip()
-                    self._transcript = ScribeTranscript(
-                        final,
+                    self._take_plain(str(message.get("text") or ""), message.get("words"))
+                elif kind == "committed_transcript_with_timestamps" and self._language is None:
+                    self._take_timed(
+                        str(message.get("text") or "").strip(),
                         normalize_language(message.get("language_code")),
-                        _transcript_quality(final, message.get("words")),
+                        message.get("words"),
                     )
-                    return
         except Exception as exc:  # noqa: BLE001 - reported to the next send or result
             self._failure = _failure(exc)
         finally:
+            self._flush()
             self._ended.set()
+            self._notify()
+
+    def _notify(self) -> None:
+        progress, self._progress = self._progress, asyncio.Event()
+        progress.set()
+
+    def _complete(self, segment: ScribeTranscript) -> None:
+        self._segments.append(segment)
+        if self._answered < self._commits:
+            self._answered += 1
+        self._notify()
+
+    def _take_plain(self, text: str, words: object = None) -> None:
+        stripped = text.strip()
+        if self._language is not None:
+            self._complete(ScribeTranscript(
+                stripped, normalize_language(self._language), _transcript_quality(stripped, words),
+            ))
+        elif self._timed:
+            timed_text, language, timed_words = self._timed.popleft()
+            final = stripped or timed_text
+            self._complete(ScribeTranscript(final, language, _transcript_quality(final, timed_words)))
+        else:
+            self._plain.append((text, words))
+
+    def _take_timed(self, timed_text: str, language: str | None, words: object) -> None:
+        if self._plain:
+            plain_text, _ = self._plain.popleft()
+            final = plain_text.strip() or timed_text
+            self._complete(ScribeTranscript(final, language, _transcript_quality(final, words)))
+        else:
+            self._timed.append((timed_text, language, words))
+
+    def _flush(self) -> None:
+        """A segment's message whose other half never came is a segment on its own."""
+        while self._plain:
+            plain_text, words = self._plain.popleft()
+            stripped = plain_text.strip()
+            self._complete(ScribeTranscript(stripped, None, _transcript_quality(stripped, words)))
+        while self._timed:
+            timed_text, language, words = self._timed.popleft()
+            self._complete(ScribeTranscript(timed_text, language, _transcript_quality(timed_text, words)))
+
+    def _nothing_to_commit(self) -> bool:
+        """Scribe had nothing (more) to commit: once it has transcribed something, that answers a commit of ours.
+
+        `commit_throttled` follows a commit Scribe made on its own just before
+        ours; `insufficient_audio_activity` a window of noise after speech.
+        With nothing transcribed yet either is a failure.
+        """
+        self._flush()
+        if not self._commits or not self._segments:
+            return False
+        self._answered = min(self._commits, self._answered + 1)
+        self._notify()
+        return True
 
     def _raise_failure(self) -> None:
         if self._failure is not None:
@@ -225,6 +375,12 @@ class ScribeSession:
 
     async def send(self, pcm: bytes, *, commit: bool = False) -> None:
         self._raise_failure()
+        if self._authorize_send is not None:
+            await self._authorize_send(commit)
+            self._raise_failure()
+        if commit:
+            self._commits += 1
+        self._uncommitted = 0 if commit else self._uncommitted + len(pcm)
         async with asyncio.timeout(self._result_timeout_s):
             await self._socket.send(json.dumps({
                 "message_type": "input_audio_chunk",
@@ -233,14 +389,66 @@ class ScribeSession:
                 "sample_rate": RATE,
             }))
 
-    async def result(self) -> ScribeTranscript:
-        """The committed transcript, in the forced language or the one its timestamped copy names."""
-        async with asyncio.timeout(self._result_timeout_s):
-            await self._ended.wait()
+    async def stream(self, pcm: bytes, *, commit: bool = False) -> None:
+        """`pcm` in 100 ms chunks, the last committing when `commit`."""
+        chunks = [pcm[at : at + CHUNK_BYTES] for at in range(0, len(pcm), CHUNK_BYTES)]
+        for index, chunk in enumerate(chunks):
+            await self.send(chunk, commit=commit and index == len(chunks) - 1)
+
+    async def hear(self, pcm: bytes) -> None:
+        """Live audio, sent as it comes until 18 s of a window and committed at its quietest 100 ms by 22 s.
+
+        The audio past 18 s is held until the window reaches 25 s, then sent up
+        to the cut with a commit; the rest opens the next window.
+        """
         self._raise_failure()
-        if self._transcript is None:
+        if not self._held:
+            now = pcm[: max(0, _SPLIT_FROM_BYTES - self._uncommitted)]
+            await self.stream(now)
+            pcm = pcm[len(now) :]
+        self._held += pcm
+        if self._uncommitted + len(self._held) < _WINDOW_BYTES:
+            return
+        held = bytes(self._held)
+        self._held.clear()
+        cut = _quietest(held, 0, _WINDOW_BYTES - _TAIL_BYTES - self._uncommitted)
+        await self.stream(held[:cut], commit=True)
+        await self.hear(held[cut:])
+
+    async def finish(self) -> ScribeTranscript:
+        """Sends what `hear` holds, commits the rest and returns the whole transcript."""
+        held = bytes(self._held)
+        self._held.clear()
+        await self.stream(held)
+        await self.send(b"", commit=True)
+        return await self.result()
+
+    async def settled(self) -> None:
+        """Waits, for at most the result timeout, until Scribe has answered every commit sent."""
+        async with asyncio.timeout(self._result_timeout_s):
+            while self._answered < self._commits and not self._ended.is_set():
+                await self._progress.wait()
+        if self._answered < self._commits:
+            self._raise_failure()
             raise ScribeError("ws_closed")
-        return self._transcript
+
+    async def _quiet(self) -> None:
+        """Waits until Scribe has committed nothing for `_QUIET_S`, for at most the result timeout."""
+        with suppress(TimeoutError):
+            async with asyncio.timeout(self._result_timeout_s):
+                while not self._ended.is_set():
+                    async with asyncio.timeout(_QUIET_S):
+                        await self._progress.wait()
+
+    async def result(self) -> ScribeTranscript:
+        """Every committed segment joined, in the forced language or the one most of the words are in."""
+        await self.settled()
+        if len(self._segments) > self._commits:
+            await self._quiet()
+        if not self._segments:
+            self._raise_failure()
+            raise ScribeError("ws_closed")
+        return _joined(self._segments)
 
 
 class ScribeSTT:
@@ -256,6 +464,8 @@ class ScribeSTT:
         connect_timeout_s: float = CONNECT_TIMEOUT_S,
         result_timeout_s: float = RESULT_TIMEOUT_S,
         clock: Callable[[], float] = time.monotonic,
+        zero_retention_params: Mapping[str, str | bool] | None = None,
+        credential_ref: str | None = None,
     ) -> None:
         self._api_key = api_key
         self._model = model
@@ -264,6 +474,8 @@ class ScribeSTT:
         self._connect_timeout_s = connect_timeout_s
         self._result_timeout_s = result_timeout_s
         self._clock = clock
+        self._zero_retention_params = dict(zero_retention_params or {})
+        self._credential_ref = credential_ref
         self._resting_until = float("-inf")
 
     def __repr__(self) -> str:
@@ -277,15 +489,41 @@ class ScribeSTT:
     def model(self) -> str:
         return self._model
 
+    def identity(self, slot: SpeechSlot, route: STTRoute | None) -> SpeechProviderIdentity:
+        return SpeechProviderIdentity(
+            slot, self._url, self._model, route.retention_policy if route else None,
+            route.credential_ref if route else default_credential_ref("stt"),
+            route.credential_generation if route else "",
+            zero_retention_enforced=providers.disables_retention(self._zero_retention_params),
+        )
+
     @property
     def available(self) -> bool:
         return self._clock() >= self._resting_until
+
+    @property
+    def uses_network(self) -> bool:
+        return self._connect is _websockets_connect
+
+    def with_route(self, route: STTRoute) -> ScribeSTT:
+        if not route.api_key:
+            raise InferenceRouteUnavailable("credential_unavailable")
+        return ScribeSTT(
+            route.api_key,
+            model=route.model or SCRIBE_MODEL,
+            url=self._url,
+            connect=self._connect,
+            zero_retention_params=route.zero_retention_params,
+            credential_ref=route.credential_ref,
+        )
 
     def trip(self) -> None:
         self._resting_until = self._clock() + COOLDOWN_S
 
     def _session_url(self, language: str | None) -> str:
         query: dict[str, str] = {
+            **{key: str(value).lower() if isinstance(value, bool) else value
+               for key, value in self._zero_retention_params.items()},
             "model_id": self._model,
             "audio_format": f"pcm_{RATE}",
             "commit_strategy": "manual",
@@ -298,7 +536,10 @@ class ScribeSTT:
         return f"{self._url}?{urlencode(query)}"
 
     @asynccontextmanager
-    async def session(self, language: str | None = None) -> AsyncGenerator[ScribeSession]:
+    async def session(
+        self, language: str | None = None, *,
+        authorize_send: Callable[[bool], Awaitable[None]] | None = None,
+    ) -> AsyncGenerator[ScribeSession]:
         """A started session; raises `ScribeError` (and rests Scribe) on any failure."""
         failure: ScribeError | None = None
         try:
@@ -312,27 +553,43 @@ class ScribeSTT:
                     raise ScribeError("no_session")
                 session = ScribeSession(
                     socket, self._result_timeout_s, language=_language_code(language) if language else None,
+                    authorize_send=authorize_send,
                 )
                 stack.push_async_callback(session.close)
                 yield session
+        except InferenceRouteUnavailable:
+            raise
         except Exception as exc:  # noqa: BLE001 - every failure falls back
             failure = _failure(exc)
         if failure is not None:
-            if failure.reason not in _NOT_RESTING:
+            if failure.reason not in _NOT_RESTING and not (
+                failure.status in (401, 402, 403, 429)
+                and self._credential_ref is not None
+                and extension_manages_cooldowns()
+            ):
                 self.trip()
             raise failure from None
 
-    async def transcribe(self, pcm: bytes, language: str | None = None) -> ScribeTranscript:
-        """A whole recording, sent in 100 ms chunks and committed on the last.
+    async def transcribe(
+        self,
+        pcm: bytes,
+        language: str | None = None,
+        *,
+        authorize_send: Callable[[bool], Awaitable[None]] | None = None,
+    ) -> ScribeTranscript:
+        """A whole recording in windows of at most 25 s, each sent in 100 ms chunks and committed on its last.
 
-        A silent recording is heard as nothing without opening a connection.
+        Each window's commit is answered before the next is sent. A silent
+        recording is heard as nothing without opening a connection, and a
+        silent window is not sent.
         """
         if silent(pcm):
             return ScribeTranscript("", None, "empty")
-        async with self.session(language) as session:
-            chunks = [pcm[at : at + CHUNK_BYTES] for at in range(0, len(pcm), CHUNK_BYTES)]
-            for index, chunk in enumerate(chunks):
-                await session.send(chunk, commit=index == len(chunks) - 1)
+        async with self.session(language, authorize_send=authorize_send) as session:
+            for window in _windows(pcm):
+                if not silent(window):
+                    await session.stream(window, commit=True)
+                    await session.settled()
             return await session.result()
 
 
@@ -381,6 +638,7 @@ def stt_from_environment(environ: Mapping[str, str] | None = None) -> ScribeSTT 
         return ScribeSTT(
             _scribe_key(environ),
             model=environ.get("THERAPY_ELEVENLABS_STT_MODEL", "").strip() or SCRIBE_MODEL,
+            credential_ref=environ.get("THERAPY_ELEVENLABS_STT_CREDENTIAL_REF") or None,
         )
     raise ValueError(f"THERAPY_STT must be one of {', '.join(_BACKENDS)}, not {name!r}")
 
@@ -396,3 +654,65 @@ def configured() -> ScribeSTT | None:
         _configured = stt_from_environment()
         _resolved = True
     return _configured
+
+
+_ROUTE_CACHE_SALT = os.urandom(32)
+_routed_stt: OrderedDict[tuple[str, str, str, str, tuple[tuple[str, str | bool], ...]], ScribeSTT] = OrderedDict()
+_routed_stt_lock = Lock()
+
+
+def for_route(route: STTRoute | None, default: ScribeSTT | None = None) -> ScribeSTT | None:
+    if route is None:
+        try:
+            return default if default is not None else configured()
+        except ValueError as error:
+            raise InferenceRouteUnavailable("credential_unavailable") from error
+    if route.provider == "local":
+        return None
+    if not route.api_key:
+        raise InferenceRouteUnavailable("credential_unavailable")
+    model = route.model or SCRIBE_MODEL
+    if default is not None and not default.uses_network:
+        return default.with_route(route)
+    if not route.credential_ref and not route.route_id:
+        return ScribeSTT(
+            route.api_key, model=model, zero_retention_params=route.zero_retention_params,
+            credential_ref=route.credential_ref,
+        )
+    key_tag = (
+        route.credential_generation
+        or hmac.digest(_ROUTE_CACHE_SALT, route.api_key.encode("utf-8"), "sha256").hex()
+    )
+    key = (
+        route.credential_ref or "", key_tag, route.route_id, model,
+        tuple(sorted((route.zero_retention_params or {}).items())),
+    )
+    with _routed_stt_lock:
+        stt = _routed_stt.pop(key, None)
+        if stt is None:
+            stt = ScribeSTT(
+                route.api_key, model=model, zero_retention_params=route.zero_retention_params,
+                credential_ref=route.credential_ref,
+            )
+        _routed_stt[key] = stt
+        if len(_routed_stt) > 16:
+            _routed_stt.popitem(last=False)
+        return stt
+
+
+def check_route_current(account_id: str, slot: SpeechSlot, route: STTRoute | None, stt: ScribeSTT) -> None:
+    identity = stt.identity(slot, route)
+    require_credential("stt", identity.credential_ref, identity.credential_generation)
+    require_speech_admission(account_id, identity)
+    require_route_current(account_id, slot, route.route_stamp if route is not None else "")
+
+
+def admit_route(account_id: str, slot: SpeechSlot, route: STTRoute | None, stt: ScribeSTT) -> None:
+    check_route_current(account_id, slot, route, stt)
+
+
+def report_route_failure(route: STTRoute | None, failure: ScribeError) -> None:
+    report_speech_status(
+        "stt", route.credential_ref if route else default_credential_ref("stt"),
+        route.credential_generation if route else "", failure.status,
+    )

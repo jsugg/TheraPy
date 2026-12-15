@@ -762,6 +762,7 @@ class WorkerHost:
                 stores=stores,
                 test_mode=os.environ.get("THERAPY_TEST_MODE") == "1",
                 done=partial(self._finalize_done, account, slot_id, session_id),
+                account_id=account,
             )
         return Admission(reply=Reply("accepted", {"slot": slot_id}))
 

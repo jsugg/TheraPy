@@ -795,7 +795,7 @@ def legacy_owner_layout(tmp_path: Path) -> tuple[DataSovereignty, str]:
     return service, session
 
 
-@pytest.mark.parametrize("table", ["nodes","research_documents","owner_restore_generation"])
+@pytest.mark.parametrize("table", ["nodes","research_documents","owner_restore_generation","privacy_purge_events"])
 def test_supported_owner_schema_checks_all_record_tables_before_enrollment(tmp_path: Path, ownership: DataDirOwnership, legacy_owner_layout: tuple[DataSovereignty, str], table: str) -> None:
     from therapy.data_operations import ControlDamaged, DataOperations
     service, session = legacy_owner_layout
@@ -809,6 +809,21 @@ def test_supported_owner_schema_checks_all_record_tables_before_enrollment(tmp_p
     assert not (tmp_path/".data-control-format.json").exists()
     with sqlite3.connect(service.db_path) as reader:
         assert not reader.execute("SELECT 1 FROM sqlite_schema WHERE name='data_control'").fetchone()
+
+
+@pytest.mark.parametrize("withdrawal_column", [False, True], ids=["original", "with-withdrawal"])
+def test_knowledge_seven_enrolls_with_or_without_purge_withdrawal_column(
+    tmp_path: Path, ownership: DataDirOwnership, legacy_owner_layout: tuple[DataSovereignty, str],
+    withdrawal_column: bool,
+) -> None:
+    service, _ = legacy_owner_layout
+    with sqlite3.connect(service.db_path) as writer:
+        if not withdrawal_column:
+            writer.execute("ALTER TABLE privacy_purge_events DROP COLUMN withdrawn_at")
+        assert writer.execute(
+            "SELECT version FROM schema_migrations WHERE component='knowledge'"
+        ).fetchone() == (7,)
+    assert operations.DataOperations(tmp_path).initialize(ownership, boot_id=BOOT).phase == "BOOT"
 
 
 @pytest.mark.parametrize("damage", ["missing_plan","altered_plan","altered_digest"])
