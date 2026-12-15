@@ -1,8 +1,9 @@
 """Scribe hears a live turn while it is spoken, so its words are ready at release.
 
 The hook is `streaming_stt`'s: in the main process, each turn on the ingest hub
-is streamed to Scribe in its 100 ms frames, committed when the turn ends, and
-the committed transcript is handed to the inference service under the turn and
+is streamed to Scribe in its 100 ms frames, committed at a pause every 18 to
+22 s (`ScribeSession.hear`) and when the turn ends, and the whole committed
+transcript is handed to the inference service under the turn and
 the digest of exactly the audio Scribe heard. The worker's transcribe of the
 stored turn asks the service for it and uses it only when the stored audio is
 that audio (`StreamedTurns.recall_transcript`); otherwise it decodes as usual.
@@ -122,12 +123,12 @@ class LiveScribe:
 
             async with self._stt.session(authorize_send=authorize_send) as session:
                 for pcm in held:
-                    await session.send(pcm)
+                    await session.hear(pcm)
                     digest.update(pcm)
                     samples += len(pcm) // 2
                 async for event in events:
                     if isinstance(event, PcmFrame):
-                        await session.send(event.pcm)
+                        await session.hear(event.pcm)
                         digest.update(event.pcm)
                         samples += len(event.pcm) // 2
                     elif isinstance(event, SpanMark) and event.kind == "cancelled":
@@ -135,8 +136,7 @@ class LiveScribe:
                     elif isinstance(event, TurnEnded):
                         if event.status != "accepted" or event.sha256 != digest.hexdigest():
                             return None
-                        await session.send(b"", commit=True)
-                        transcript = await session.result()
+                        transcript = await session.finish()
                         return (
                             digest.hexdigest(), samples, first_loud,
                             transcript.text, transcript.language, transcript.quality,
