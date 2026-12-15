@@ -89,11 +89,22 @@ class BoundaryPreview(TypedDict):
     summaries: int
     research_documents: int
     research_document_ids: list[int]
+    unverified_research_documents: int
+    unverified_research_document_ids: list[int]
+    unverified_research_filenames: list[str]
     html_documents: int
     approval_token: str
     matching_sessions_kept: int
     total: int
     sample_statements: list[str]
+
+
+class UnverifiedResearchDocument(TypedDict):
+    id: int
+    filename: str
+
+
+type _UnverifiedFingerprint = tuple[int, str, str, str]
 
 
 class BoundaryPreviewMismatch(RuntimeError):
@@ -976,13 +987,14 @@ class UserModel:
         return cast(Literal["never_store", "never_initiate"], kind), cleaned
 
     def _scan_boundary_matches(
-        self, connection: sqlite3.Connection, value: str
+        self, connection: sqlite3.Connection, value: str, *, include_research: bool = True,
     ) -> tuple[
         set[int],
         set[int],
         list[int],
         dict[str, set[str]],
         list[object],
+        list[_UnverifiedFingerprint],
         int,
         list[str],
     ]:
@@ -1057,7 +1069,9 @@ class UserModel:
                 if boundary_matches(value, str(row["text"] or "")):
                     kept_sessions.add(str(row["session_id"]))
             matching_sessions_kept = len(kept_sessions)
-        research_ids = self._matching_research_ids(connection, value)
+        research_ids, unverified_docs = (
+            self._matching_research_ids(connection, value) if include_research else ([], [])
+        )
         samples: list[str] = []
         for nid in sorted(node_ids):
             stmt = node_statements.get(nid)
@@ -1078,6 +1092,7 @@ class UserModel:
             inbox_ids,
             session_field_matches,
             research_ids,
+            unverified_docs,
             matching_sessions_kept,
             samples,
         )
@@ -1094,9 +1109,12 @@ class UserModel:
             inbox_ids,
             session_field_matches,
             research_ids,
+            unverified_docs,
             matching_sessions_kept,
             samples,
         ) = self._scan_boundary_matches(connection, value)
+        if kind != "never_store":
+            unverified_docs = []
         graph_claims = len(node_ids) + len(edge_ids)
         summaries = len(session_field_matches)
         research_documents = len(research_ids)
@@ -1257,6 +1275,7 @@ class UserModel:
                 "summaries": summary_fingerprints,
                 "research_documents": research_documents,
                 "docs": doc_fingerprints,
+                "unverified_docs": unverified_docs,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -1270,6 +1289,9 @@ class UserModel:
             "summaries": summaries,
             "research_documents": research_documents,
             "research_document_ids": research_doc_ids,
+            "unverified_research_documents": len(unverified_docs),
+            "unverified_research_document_ids": [doc[0] for doc in unverified_docs],
+            "unverified_research_filenames": [doc[1] for doc in unverified_docs],
             "html_documents": html_documents,
             "approval_token": approval_token,
             "matching_sessions_kept": matching_sessions_kept,
@@ -1295,7 +1317,7 @@ class UserModel:
         require_original_approval: bool = False,
     ) -> dict[str, int]:
         """Add boundary and synchronously purge matching data for `never_store`."""
-        counts, _created = self.add_boundary_with_status(
+        counts, _created, _unverified = self.add_boundary_with_status(
             kind,
             value,
             expected_total=expected_total,
@@ -1316,8 +1338,8 @@ class UserModel:
         expected_research_document_ids: Sequence[int] | None = None,
         expected_approval_token: str | None = None,
         require_original_approval: bool = False,
-    ) -> tuple[dict[str, int], bool]:
-        """Add boundary, returning `(purge_counts, created)` where `created` is False on duplicates."""
+    ) -> tuple[dict[str, int], bool, list[UnverifiedResearchDocument]]:
+        """Add the rule and report purged rows and originals that require manual review."""
         try:
             valid_kind, cleaned = self._validate_boundary_inputs(kind, value)
         except ValueError:
@@ -1333,6 +1355,8 @@ class UserModel:
         }
         paths_to_unlink: list[Path] = []
         created = False
+        unverified: list[UnverifiedResearchDocument] = []
+        approved_research_ids: list[int] = []
         try:
             with self._connect() as connection:
                 if valid_kind == "never_store":
@@ -1340,72 +1364,66 @@ class UserModel:
                 with connection:
                     if valid_kind == "never_store":
                         connection.execute("BEGIN IMMEDIATE")
-                        if (
+                        if self._table_exists(connection, "research_original_text"):
+                            from therapy.knowledge.research import (
+                                ensure_research_original_text_columns,
+                            )
+
+                            ensure_research_original_text_columns(connection)
+                        live_preview = self._build_preview(connection, valid_kind, value)
+                        live_derived = (
+                            live_preview["graph_claims"]
+                            + live_preview["inbox_rows"]
+                            + live_preview["summaries"]
+                        )
+                        missing_unverified_approval = (
+                            live_preview["unverified_research_documents"] > 0
+                            and expected_approval_token is None
+                        )
+                        missing_orig_approval = (
                             require_original_approval
-                            or expected_approval_token is not None
-                            or expected_total is not None
-                            or expected_research_documents is not None
-                            or expected_research_document_ids is not None
-                        ):
-                            live_preview = self._build_preview(
-                                connection, valid_kind, value
+                            and live_preview["total"] > 0
+                            and expected_approval_token is None
+                        )
+                        token_mismatch = (
+                            expected_approval_token is not None
+                            and expected_approval_token != live_preview["approval_token"]
+                        )
+                        total_grew = expected_total is not None and live_preview["total"] > expected_total
+                        docs_grew = (
+                            expected_research_documents is not None
+                            and live_preview["research_documents"] > expected_research_documents
+                        )
+                        derived_grew = (
+                            expected_total is not None
+                            and expected_research_documents is not None
+                            and live_derived > max(0, expected_total - expected_research_documents)
+                        )
+                        new_doc_ids = (
+                            expected_research_document_ids is not None
+                            and not set(live_preview["research_document_ids"]).issubset(
+                                set(expected_research_document_ids)
                             )
-                            live_derived = (
-                                live_preview["graph_claims"]
-                                + live_preview["inbox_rows"]
-                                + live_preview["summaries"]
+                        )
+                        if missing_unverified_approval:
+                            raise BoundaryPreviewMismatch(
+                                live_preview, "Review uploaded originals with unreadable metadata before saving this rule",
                             )
-                            # At the HTTP boundary, ANY destructive never_store purge
-                            # (whether uploaded originals or derived memories) requires
-                            # an affirmative, generation-and-content-bound approval_token
-                            # so older tabs (release-base/R15/R16), post-restore ID reuse,
-                            # category swaps, and edited statements cannot erase
-                            # unreviewed items.
-                            missing_orig_approval = (
-                                require_original_approval
-                                and live_preview["total"] > 0
-                                and expected_approval_token is None
+                        if missing_orig_approval:
+                            raise BoundaryPreviewMismatch(
+                                live_preview, "refresh and review matching uploaded originals before erasing",
                             )
-                            token_mismatch = (
-                                expected_approval_token is not None
-                                and expected_approval_token
-                                != live_preview["approval_token"]
+                        if token_mismatch or total_grew or docs_grew or derived_grew or new_doc_ids:
+                            raise BoundaryPreviewMismatch(live_preview)
+                        approved_research_ids = live_preview["research_document_ids"]
+                        unverified = [
+                            {"id": doc_id, "filename": filename}
+                            for doc_id, filename in zip(
+                                live_preview["unverified_research_document_ids"],
+                                live_preview["unverified_research_filenames"],
+                                strict=True,
                             )
-                            total_grew = (
-                                expected_total is not None
-                                and live_preview["total"] > expected_total
-                            )
-                            docs_grew = (
-                                expected_research_documents is not None
-                                and live_preview["research_documents"]
-                                > expected_research_documents
-                            )
-                            derived_grew = (
-                                expected_total is not None
-                                and expected_research_documents is not None
-                                and live_derived
-                                > max(0, expected_total - expected_research_documents)
-                            )
-                            new_doc_ids = (
-                                expected_research_document_ids is not None
-                                and not set(live_preview["research_document_ids"]).issubset(
-                                    set(expected_research_document_ids)
-                                )
-                            )
-                            if (
-                                missing_orig_approval
-                                or token_mismatch
-                                or total_grew
-                                or docs_grew
-                                or derived_grew
-                                or new_doc_ids
-                            ):
-                                reason = (
-                                    "refresh and review matching uploaded originals before erasing"
-                                    if missing_orig_approval
-                                    else None
-                                )
-                                raise BoundaryPreviewMismatch(live_preview, reason)
+                        ]
                     cursor = connection.execute(
                         """
                         INSERT INTO boundaries (kind, value, created_at)
@@ -1423,7 +1441,8 @@ class UserModel:
                     }
                     if valid_kind == "never_store":
                         counts, paths_to_unlink = self._purge_boundary(
-                            connection, value, suppression_counts
+                            connection, value, suppression_counts,
+                            approved_research_ids=approved_research_ids,
                         )
                         if paths_to_unlink:
                             self._queue_pending_research_unlinks_tx(
@@ -1468,7 +1487,7 @@ class UserModel:
             for table_class, count in suppression_counts.items():
                 _record_suppression(table_class, count)
             _record_graph_mutation("purge", "success")
-        return counts, created
+        return counts, created, unverified
 
     def _queue_pending_research_unlinks_tx(
         self, connection: sqlite3.Connection, paths: Sequence[Path]
@@ -1519,16 +1538,19 @@ class UserModel:
         connection: sqlite3.Connection,
         value: str,
         suppression_counts: dict[SuppressionTableClass, int],
+        *,
+        approved_research_ids: Sequence[int],
     ) -> tuple[dict[str, int], list[Path]]:
         (
             node_ids,
             edge_ids,
             inbox_ids,
             session_field_matches,
-            research_ids,
+            _research_ids,
+            _unverified_docs,
             _matching_sessions_kept,
             _samples,
-        ) = self._scan_boundary_matches(connection, value)
+        ) = self._scan_boundary_matches(connection, value, include_research=False)
         for node_id in node_ids:
             row = connection.execute(
                 "SELECT type, statement FROM nodes WHERE id = ?", (node_id,)
@@ -1651,7 +1673,7 @@ class UserModel:
                     tuple(episode_summary_ids),
                 )
         research_removed, paths_to_unlink = self._delete_research_ids(
-            connection, research_ids
+            connection, approved_research_ids
         )
         suppression_counts.update(
             {
@@ -1681,7 +1703,7 @@ class UserModel:
             is not None
         )
 
-    def _artifact_matches_boundary(
+    def _artifact_boundary_match(
         self,
         artifact_root: Path,
         artifact_path: str,
@@ -1690,10 +1712,10 @@ class UserModel:
         value: str,
         *,
         raise_on_error: bool = False,
-    ) -> bool:
+    ) -> tuple[bool, str]:
         artifact = (self.data_dir / artifact_path).resolve()
         if not artifact.is_relative_to(artifact_root) or not artifact.is_file():
-            return False
+            return False, ""
         try:
             raw = artifact.read_bytes()
         except OSError:
@@ -1701,11 +1723,11 @@ class UserModel:
                 raise BoundaryEvaluationUnavailableError(
                     f"Cannot read preserved research document {filename or artifact.name!r} to evaluate privacy boundary"
                 ) from None
-            return False
-        from therapy.knowledge.research_ingest import extract_searchable_source_text
+            return False, ""
+        from therapy.knowledge.research_ingest import extract_source_erasure_profile
 
         try:
-            searchable = extract_searchable_source_text(
+            searchable, unreadable = extract_source_erasure_profile(
                 raw,
                 filename or artifact.name,
                 media_type or None,
@@ -1716,14 +1738,14 @@ class UserModel:
                 raise BoundaryEvaluationUnavailableError(
                     f"Cannot evaluate preserved research document {filename or artifact.name!r}: {exc}"
                 ) from exc
-            return False
-        return bool(searchable and boundary_matches(value, searchable))
+            return False, ""
+        return bool(searchable and boundary_matches(value, searchable)), unreadable
 
     def _matching_research_ids(
         self, connection: sqlite3.Connection, value: str
-    ) -> list[object]:
+    ) -> tuple[list[object], list[_UnverifiedFingerprint]]:
         if not self._table_exists(connection, "research_documents"):
-            return []
+            return [], []
         columns = {
             str(row["name"])
             for row in connection.execute("PRAGMA table_info(research_documents)")
@@ -1743,7 +1765,7 @@ class UserModel:
             if name in columns
         ]
         if not text_columns and "artifact_path" not in columns:
-            return []
+            return [], []
         from therapy.knowledge.research_ingest import (
             min_trusted_original_text_version,
             strip_generated_markdown_markup,
@@ -1763,34 +1785,27 @@ class UserModel:
         has_block_heading = "heading" in block_cols
         has_block_method = "extraction_method" in block_cols
         has_block_edited = "edited_at" in block_cols
-        has_original_text = self._table_exists(connection, "research_original_text")
-        has_orig_version = (
-            has_original_text
-            and "extractor_version"
-            in {
-                str(r["name"])
-                for r in connection.execute("PRAGMA table_info(research_original_text)")
-            }
-        )
+        from hashlib import sha256
+
+        orig_cols = {
+            str(row["name"])
+            for row in connection.execute("PRAGMA table_info(research_original_text)")
+        }
+        version_col = "extractor_version" if "extractor_version" in orig_cols else "1"
+        unreadable_col = "unreadable_text" if "unreadable_text" in orig_cols else "''"
         matched: list[object] = []
-        for row in connection.execute("SELECT * FROM research_documents"):
+        unverified: list[_UnverifiedFingerprint] = []
+        for row in connection.execute("SELECT * FROM research_documents ORDER BY id"):
             orig_row = (
                 connection.execute(
-                    (
-                        "SELECT text, extractor_version FROM research_original_text WHERE doc_id = ?"
-                        if has_orig_version
-                        else "SELECT text FROM research_original_text WHERE doc_id = ?"
-                    ),
+                    f"SELECT text, {version_col} AS extractor_version, {unreadable_col} AS unreadable_text "
+                    "FROM research_original_text WHERE doc_id = ?",
                     (row["id"],),
                 ).fetchone()
-                if has_original_text
+                if orig_cols
                 else None
             )
-            orig_ver = (
-                int(orig_row["extractor_version"])
-                if orig_row is not None and has_orig_version
-                else 1
-            )
+            orig_ver = int(orig_row["extractor_version"]) if orig_row is not None else 1
             doc_fmt = str(row["format"] or "").casefold() if "format" in columns else ""
             doc_fname = str(row["filename"] or "").casefold() if "filename" in columns else ""
             doc_mtype = str(row["media_type"] or "").casefold() if "media_type" in columns else ""
@@ -1879,9 +1894,11 @@ class UserModel:
                         doc_text_match = True
                         break
             artifact_match = False
+            unreadable = ""
             if not block_match and not doc_text_match:
                 if cache_is_current and orig_row is not None:
                     artifact_match = boundary_matches(value, str(orig_row["text"]))
+                    unreadable = str(orig_row["unreadable_text"])
                 else:
                     # Stale pre-current cache or missing cache: re-extract the
                     # preserved artifact via the current format-aware extractor
@@ -1891,7 +1908,7 @@ class UserModel:
                     artifact_checked = False
                     if has_disk_artifact:
                         artifact_checked = True
-                        artifact_match = self._artifact_matches_boundary(
+                        artifact_match, unreadable = self._artifact_boundary_match(
                             artifact_root,
                             str(row["artifact_path"]),
                             str(row["filename"] or "") if "filename" in columns else "",
@@ -1901,9 +1918,17 @@ class UserModel:
                         )
                     if not artifact_checked and orig_row is not None:
                         artifact_match = boundary_matches(value, str(orig_row["text"]))
+                        unreadable = str(orig_row["unreadable_text"])
             if block_match or artifact_match or doc_text_match:
                 matched.append(row["id"])
-        return matched
+            elif is_html_doc and unreadable and boundary_matches(value, unreadable):
+                unverified.append((
+                    int(row["id"]),
+                    str(row["filename"] or "") if "filename" in columns else "",
+                    str(row["content_hash"] or "") if "content_hash" in columns else "",
+                    sha256(unreadable.encode("utf-8")).hexdigest(),
+                ))
+        return matched, unverified
 
     def _delete_research_ids(
         self, connection: sqlite3.Connection, matched: Sequence[object]

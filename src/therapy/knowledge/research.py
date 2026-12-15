@@ -32,6 +32,7 @@ from therapy.database import open_database_path, owner_generation
 from therapy.knowledge.embeddings import EmbeddingBackend, backend_for
 from therapy.knowledge.research_ingest import (
     SUPPORTED_EXTENSIONS,
+    UNREADABLE_METADATA_BOUNDARY_ERROR,
     ExtractedSource,
     OCRBackend,
     SourceBlock,
@@ -627,7 +628,7 @@ class ResearchKB:
                 source_title or Path(filename).stem,
                 source_ref or filename,
             )
-            validate_input(data, filename, declared_type)
+            source_format = validate_input(data, filename, declared_type)
         digest = hashlib.sha256(data).hexdigest()
         duplicate: IngestResult | None = None
         with _research_stage("db"):
@@ -637,7 +638,7 @@ class ResearchKB:
                     "WHERE content_hash = ? AND corpus_state = 'active'",
                     (digest,),
                 ).fetchone()
-                if existing is not None and not force:
+                if existing is not None and not force and source_format != "html":
                     counts = connection.execute(
                         """
                         SELECT COUNT(*) AS total,
@@ -688,9 +689,19 @@ class ResearchKB:
             *(block.text for block in extracted.blocks),
             *([visible_original_text] if visible_original_text else []),
         ]
-        with self._connect() as connection:
+
+        def boundary_error(connection: sqlite3.Connection) -> str | None:
             if self._matches_never_store(connection, haystacks):
-                raise ValueError("Source matches an active never_store boundary")
+                return "Source matches an active never_store boundary"
+            if extracted.unreadable_metadata_text and self._matches_never_store(
+                connection, [extracted.unreadable_metadata_text],
+            ):
+                return UNREADABLE_METADATA_BOUNDARY_ERROR
+            return None
+
+        with self._connect() as connection:
+            if error := boundary_error(connection):
+                raise ValueError(error)
         existing_artifact = (
             self.data_dir / str(existing["artifact_path"])
             if existing is not None and existing["artifact_path"]
@@ -716,11 +727,9 @@ class ResearchKB:
                 with self._connect() as connection:
                     with connection:
                         connection.execute("BEGIN IMMEDIATE")
-                        if self._matches_never_store(connection, haystacks):
+                        if error := boundary_error(connection):
                             blocked_by_boundary = True
-                            raise ValueError(
-                                "Source matches an active never_store boundary"
-                            )
+                            raise ValueError(error)
                         locked_existing = connection.execute(
                             "SELECT id, status, artifact_path, retired_anchors_json "
                             "FROM research_documents WHERE content_hash = ? AND corpus_state = 'active'",
@@ -868,32 +877,10 @@ class ResearchKB:
                                 "UPDATE research_documents SET blocks_extractor_version = ? WHERE id = ?",
                                 (HTML_BLOCK_PRODUCER_VERSION, document_id),
                             )
-                            connection.execute(
-                                "CREATE TABLE IF NOT EXISTS research_original_text ("
-                                "doc_id INTEGER PRIMARY KEY "
-                                "REFERENCES research_documents(id) ON DELETE CASCADE, "
-                                "text TEXT NOT NULL, "
-                                "extractor_version INTEGER NOT NULL DEFAULT 1)"
-                            )
-                            orig_cols = {
-                                str(r["name"])
-                                for r in connection.execute(
-                                    "PRAGMA table_info(research_original_text)"
-                                )
-                            }
-                            if "extractor_version" not in orig_cols:
-                                connection.execute(
-                                    "ALTER TABLE research_original_text "
-                                    "ADD COLUMN extractor_version INTEGER NOT NULL DEFAULT 1"
-                                )
-                            connection.execute(
-                                "INSERT OR REPLACE INTO research_original_text "
-                                "(doc_id, text, extractor_version) VALUES (?, ?, ?)",
-                                (
-                                    document_id,
-                                    visible_original_text,
-                                    ERASURE_TEXT_VERSION,
-                                ),
+                            ensure_research_original_text_columns(connection)
+                            _store_erasure_profile(
+                                connection, document_id, visible_original_text,
+                                extracted.unreadable_metadata_text, ERASURE_TEXT_VERSION,
                             )
                             from therapy.database import (
                                 bump_owner_memory_revision,
@@ -2243,6 +2230,40 @@ def _release_base_sources(
     ]
 
 
+def ensure_research_original_text_columns(connection: sqlite3.Connection) -> None:
+    """Create or migrate the original-text cache inside the caller's write transaction."""
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS research_original_text ("
+        "doc_id INTEGER PRIMARY KEY REFERENCES research_documents(id) ON DELETE CASCADE, "
+        "text TEXT NOT NULL, extractor_version INTEGER NOT NULL DEFAULT 1, "
+        "unreadable_text TEXT NOT NULL DEFAULT '')"
+    )
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(research_original_text)")}
+    if "extractor_version" not in columns:
+        connection.execute(
+            "ALTER TABLE research_original_text ADD COLUMN extractor_version INTEGER NOT NULL DEFAULT 1"
+        )
+    if "unreadable_text" not in columns:
+        connection.execute(
+            "ALTER TABLE research_original_text ADD COLUMN unreadable_text TEXT NOT NULL DEFAULT ''"
+        )
+
+
+def _store_erasure_profile(
+    connection: sqlite3.Connection, doc_id: int, text: str, unreadable: str, version: int,
+) -> None:
+    connection.execute(
+        """
+        INSERT INTO research_original_text (doc_id, text, unreadable_text, extractor_version)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(doc_id) DO UPDATE
+        SET text = excluded.text, unreadable_text = excluded.unreadable_text,
+            extractor_version = excluded.extractor_version
+        """,
+        (doc_id, text, unreadable, version),
+    )
+
+
 def _refresh_stale_erasure_text(
     connection: sqlite3.Connection, data_dir: Path, *, doc_id: int | None, version: int
 ) -> None:
@@ -2269,7 +2290,7 @@ def _refresh_stale_erasure_text(
         if not artifact.is_relative_to(artifact_root):
             continue
         try:
-            text = extract_html_views(artifact.read_bytes()).searchable_text
+            views = extract_html_views(artifact.read_bytes())
         except (OSError, ValueError):
             continue
         with connection:
@@ -2287,14 +2308,8 @@ def _refresh_stale_erasure_text(
                 or (cached is not None and int(cached["extractor_version"]) >= version)
             ):
                 continue
-            connection.execute(
-                """
-                INSERT INTO research_original_text (doc_id, text, extractor_version)
-                VALUES (?, ?, ?)
-                ON CONFLICT(doc_id) DO UPDATE
-                SET text = excluded.text, extractor_version = excluded.extractor_version
-                """,
-                (row["id"], text, version),
+            _store_erasure_profile(
+                connection, int(row["id"]), views.searchable_text, views.unreadable_metadata_text, version,
             )
 
 
@@ -2318,11 +2333,13 @@ def refresh_stale_html_documents(
     }
     if not {"research_documents", "research_blocks"} <= tables:
         return []
-    has_cache = "research_original_text" in tables
-    versioned_cache = has_cache and any(
-        row["name"] == "extractor_version"
-        for row in connection.execute("PRAGMA table_info(research_original_text)")
-    )
+    original_columns = {
+        row["name"] for row in connection.execute("PRAGMA table_info(research_original_text)")
+    }
+    if not {"extractor_version", "unreadable_text"} <= original_columns:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            ensure_research_original_text_columns(connection)
     version = HTML_BLOCK_PRODUCER_VERSION
     where = """
         FROM research_documents
@@ -2364,7 +2381,7 @@ def refresh_stale_html_documents(
             producer = document["blocks_extractor_version"]
             if producer is None and producer_versions is not None:
                 producer = producer_versions.get(did)
-            if producer is None and versioned_cache:
+            if producer is None:
                 cache_row = connection.execute(
                     "SELECT extractor_version FROM research_original_text WHERE doc_id = ?", (did,)
                 ).fetchone()
@@ -2446,29 +2463,12 @@ def refresh_stale_html_documents(
                     """,
                     (markdown, status, _utc_now(), version, retired_json, did),
                 )
-                if versioned_cache:
-                    connection.execute(
-                        """
-                        INSERT INTO research_original_text (doc_id, text, extractor_version)
-                        VALUES (?, ?, ?)
-                        ON CONFLICT(doc_id) DO UPDATE
-                        SET text = excluded.text, extractor_version = excluded.extractor_version
-                        """,
-                        (did, views.searchable_text, ERASURE_TEXT_VERSION),
-                    )
-                elif has_cache:
-                    connection.execute(
-                        """
-                        INSERT INTO research_original_text (doc_id, text)
-                        VALUES (?, ?)
-                        ON CONFLICT(doc_id) DO UPDATE SET text = excluded.text
-                        """,
-                        (did, views.searchable_text),
-                    )
+                _store_erasure_profile(
+                    connection, did, views.searchable_text, views.unreadable_metadata_text, ERASURE_TEXT_VERSION,
+                )
             refreshed.append(did)
             break
-    if versioned_cache:
-        _refresh_stale_erasure_text(connection, data_dir, doc_id=doc_id, version=ERASURE_TEXT_VERSION)
+    _refresh_stale_erasure_text(connection, data_dir, doc_id=doc_id, version=ERASURE_TEXT_VERSION)
     return refreshed
 
 

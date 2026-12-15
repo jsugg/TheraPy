@@ -1335,3 +1335,53 @@ def test_research_delete_sends_a_token_only_when_the_list_row_has_one(app: AppHa
         {"expected_document_token": ["tok-1"]} if token else {}
     ), deletes
     assert page.evaluate("() => window.__researchRejections") == []
+
+
+@pytest.mark.parametrize("width", [320, 1024])
+@pytest.mark.parametrize("destructive", [False, True], ids=["unverified-only", "mixed"])
+def test_never_store_names_unverified_originals_before_saving(
+    app: AppHarness, width: int, destructive: bool
+) -> None:
+    app.page.set_viewport_size({"width": width, "height": 740})
+    _stub_workspace(app, claims=1, conversations=1)
+    filenames = ["garden.html", "reading-" + "Fern" * 40 + ".html"]
+    app.api["/api/graph/boundaries/preview"] = {
+        "preview": {
+            "total": int(destructive),
+            "research_documents": int(destructive),
+            "sample_statements": ["confirmed.html"] if destructive else [],
+            "unverified_research_documents": 2,
+            "unverified_research_filenames": filenames,
+            "approval_token": "current-preview",
+        },
+    }
+    app.api["/api/graph/boundaries"] = {"created": True, "boundaries": [{"kind": "never_store", "value": "Cobalt"}]}
+    _open_data_panel(app)
+    app.page.select_option("#boundary-kind", "never_store")
+    app.page.fill("#boundary-value", "Cobalt")
+    app.page.click("#boundary-form button[type='submit']")
+
+    sheet = app.page.locator(".sheet[role='dialog']").first
+    subtitle = sheet.locator(".sub")
+    subtitle.wait_for(state="visible")
+    text = subtitle.inner_text()
+    assert all(f"• {filename}" in text for filename in filenames)
+    assert "metadata" in text
+    assert "Review these files manually" in text
+    assert ("confirmed.html" in text) is destructive
+    assert subtitle.evaluate(
+        """(el) => {
+            const dialog = el.closest('[role=dialog]').getBoundingClientRect();
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            return Array.from(range.getClientRects()).every(
+                (line) => line.left >= dialog.left - 1 && line.right <= dialog.right + 1
+            );
+        }"""
+    )
+    label = "Erase and add limit" if destructive else "Save rule anyway"
+    with app.page.expect_request(
+        lambda request: request.method == "POST" and request.url.endswith("/api/graph/boundaries")
+    ) as sent:
+        sheet.get_by_role("button", name=label).click()
+    assert sent.value.post_data_json["expected_approval_token"] == "current-preview"

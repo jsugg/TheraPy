@@ -4005,7 +4005,7 @@ def add_boundary(body: BoundaryRequest) -> dict[str, object]:
     )
 
     try:
-        counts, created = _model().add_boundary_with_status(
+        counts, created, unverified = _model().add_boundary_with_status(
             body.kind,
             body.value,
             expected_total=body.expected_total,
@@ -4025,7 +4025,7 @@ def add_boundary(body: BoundaryRequest) -> dict[str, object]:
         )
         detail: str | dict[str, object] = (
             "Refresh this page and review matching items before erasing."
-            if legacy_no_preview_client
+            if legacy_no_preview_client and not exc.preview["unverified_research_documents"]
             else {"message": str(exc), "preview": exc.preview}
         )
         raise HTTPException(status_code=409, detail=detail) from exc
@@ -4035,6 +4035,7 @@ def add_boundary(body: BoundaryRequest) -> dict[str, object]:
         "boundaries": _model().boundaries(),
         "removed": counts,
         "created": created,
+        "unverified_research_documents": unverified,
     }
 
 

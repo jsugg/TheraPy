@@ -9042,11 +9042,12 @@ def _r30_erase_pair(
     pair: tuple[bytes, bytes],
     *,
     erased: tuple[int, ...] = (1,),
+    value: str = "Cobalt",
 ) -> None:
     import base64
 
     assert sorted(path.read_bytes() for path in kb.artifact_dir.rglob("*") if path.is_file()) == sorted(pair)
-    rule = {"kind": "never_store", "value": "Cobalt"}
+    rule = {"kind": "never_store", "value": value}
     reviewed = client.post("/api/graph/boundaries/preview", json=rule)
     assert reviewed.status_code == 200, reviewed.text
     preview = cast(dict[str, object], reviewed.json()["preview"])
@@ -9301,14 +9302,14 @@ def test_r30_v17_cache_is_reextracted_before_erasure(
         with kb._connect() as conn:  # pyright: ignore[reportPrivateUsage]
             assert dict[int, int](conn.execute(
                 "SELECT doc_id, extractor_version FROM research_original_text"
-            ).fetchall()) == dict.fromkeys(docs, 19)
+            ).fetchall()) == dict.fromkeys(docs, research_ingest.ERASURE_TEXT_VERSION)
 
     erased = (0, 1) if kind == "type-map" else (1,)
     _r30_erase_pair(client, kb, docs, pair, erased=erased)
     with kb._connect() as conn:  # pyright: ignore[reportPrivateUsage]
         assert dict[int, int](conn.execute(
             "SELECT doc_id, extractor_version FROM research_original_text"
-        ).fetchall()) == ({} if kind == "type-map" else {docs[0]: 19})
+        ).fetchall()) == ({} if kind == "type-map" else {docs[0]: research_ingest.ERASURE_TEXT_VERSION})
 
 
 def test_r30_property_valued_index_map_classifies_keys_by_property(
@@ -9472,35 +9473,6 @@ def test_r31_malformed_json_ld_keeps_prose_erasable(
     _r30_erase_pair(client, kb, _r30_upload_pair(client, pair), pair)
 
 
-@pytest.mark.parametrize("overflow", ["depth", "values", "size"])
-def test_r31_json_ld_expansion_is_bounded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overflow: str
-) -> None:
-    from pyld import jsonld
-
-    def reject_expansion(*args: object, **kwargs: object) -> None:
-        pytest.fail("JSON-LD outside the input bounds reached expansion")
-
-    def sheet(description: str) -> bytes:
-        node: dict[str, object] = {"description": description}
-        if overflow == "depth":
-            for _ in range(40):
-                node = {"hasPart": node}
-        elif overflow == "values":
-            node["name"] = ["Fern"] * 5000
-        else:
-            node["name"] = "x" * (257 * 1024)
-        return _r29_sheet(node)
-
-    kb, client = _r26_owner(tmp_path, monkeypatch)
-    monkeypatch.setattr(jsonld, "expand", reject_expansion)
-    reading = sheet("Cobalt worksheet.")
-    if overflow == "size":
-        reading = reading.replace(b"<p>Garden worksheet.", b"<p>Cobalt worksheet.")
-    pair = (sheet("Fern worksheet."), reading)
-    _r30_erase_pair(client, kb, _r30_upload_pair(client, pair), pair)
-
-
 @pytest.mark.parametrize("kind", _R31_GRAPH_CASES)
 @pytest.mark.parametrize("restore", [False, True], ids=["upgrade", "restore"])
 def test_r31_v18_cache_refreshes_before_erasure(
@@ -9541,7 +9513,7 @@ def test_r31_v18_cache_refreshes_before_erasure(
         with kb._connect() as conn:  # pyright: ignore[reportPrivateUsage]
             assert dict[int, int](conn.execute(
                 "SELECT doc_id, extractor_version FROM research_original_text"
-            ).fetchall()) == dict.fromkeys(docs, 19)
+            ).fetchall()) == dict.fromkeys(docs, research_ingest.ERASURE_TEXT_VERSION)
     rejected = client.post("/api/graph/boundaries", json=_r30_erasure_approval(rule, stale_preview))
     assert rejected.status_code == 409, rejected.text
     assert rejected.json()["detail"]["preview"]["sample_statements"] == ["reading.html"]
@@ -9549,4 +9521,331 @@ def test_r31_v18_cache_refreshes_before_erasure(
     with kb._connect() as conn:  # pyright: ignore[reportPrivateUsage]
         assert dict[int, int](conn.execute(
             "SELECT doc_id, extractor_version FROM research_original_text"
-        ).fetchall()) == {docs[0]: 19}
+        ).fetchall()) == {docs[0]: research_ingest.ERASURE_TEXT_VERSION}
+
+
+def _r32_json_ld_pair(case: str) -> tuple[bytes, bytes]:
+    import json
+
+    schema = "https://schema.org/"
+    remote = "https://schema.org/docs/jsonldcontext.jsonld?view=local"
+
+    def sheet(reading: bool) -> bytes:
+        value = "Cobalt notes." if reading else "Garden notes."
+        node: dict[str, object] = {"@context": schema, "description": value}
+        if case in ("type_alias", "type_keyword", "id_alias", "id_keyword"):
+            if not reading:
+                node["type" if case == "type_alias" else "@type"] = "Recipe"
+                node["id" if case == "id_alias" else "@id"] = "Cobalt"
+            elif case.startswith("type"):
+                node["description"] = "Recipe notes."
+            node["@context"] = remote
+        elif case.startswith("json_literal"):
+            payload = {"details": [{"description": value}, {"schema:image": "photos/Cobalt.jpg"}]}
+            if case == "json_literal_compact":
+                node = {
+                    "@context": {"notes": {"@id": schema + "additionalProperty", "@type": "@json"}},
+                    "notes": payload,
+                }
+            else:
+                node = {schema + "additionalProperty": [{"@type": "@json", "@value": payload}]}
+        elif case == "article":
+            node = {"@context": schema, "articleBody": value + " A fern grew beside the garden path in November." * 6100}
+        elif case in ("trailing_comma", "raw_newline"):
+            node = {"description": "Cobalt\nnotes."} if reading else {"image": "photos/Cobalt.jpg"}
+            source = json.dumps(node)
+            if case == "trailing_comma":
+                source = source[:-1] + ",}"
+            else:
+                source = source.replace(r"\n", "\n")
+            return _r29_sheet('<script type="application/ld+json">' + source + "</script>")
+        elif case in ("value_limit", "nested", "syntax", "comments", "context_repair"):
+            term = _r30_cover("caption" if reading else "image")
+            node = {"@context": {"entry": term}, "entry": "#Cobalt" if reading else "Cobalt"}
+            if case == "value_limit":
+                node["keywords"] = ["Fern"] * 4091
+            elif case == "nested":
+                nested: object = "Fern"
+                for _ in range(33):
+                    nested = {"hasPart": nested}
+                node["hasPart"] = nested
+            elif case == "syntax":
+                node["description"] = "Fern\nnotes with // and /* inside the string, }."
+                source = json.dumps(node).replace(r"\n", "\n")
+                return _r29_sheet('<script type="application/ld+json">' + source[:-1] + ',}</script>')
+            elif case == "comments":
+                source = json.dumps(node)
+                return _r29_sheet(
+                    '<script type="application/ld+json">\ufeff// context\n'
+                    + source[:-1] + ' /* end */}</script>'
+                )
+            else:
+                node["@context"] = [
+                    42,
+                    {"entry": term, "alpha": "beta", "beta": "alpha", "other": "alpha:word"},
+                ]
+        elif case == "vocab_reset":
+            node = {
+                "@context": [remote, False, {"@vocab": None}],
+                "caption" if reading else "image": "#Cobalt" if reading else "Cobalt",
+            }
+        if case == "size_limit":
+            return _r29_sheet('<script type="application/ld+json">' + json.dumps(node).ljust(262_145) + "</script>")
+        return _r29_sheet(node)
+
+    return sheet(False), sheet(True)
+
+
+@pytest.mark.parametrize("path", ["upload", "upgrade", "restore"])
+@pytest.mark.parametrize("case", [
+    "type_alias", "type_keyword", "id_alias", "id_keyword", "json_literal_compact", "json_literal_expanded",
+    "size_limit", "article", "value_limit", "nested", "syntax", "trailing_comma", "raw_newline",
+    "comments", "vocab_reset", "context_repair",
+])
+def test_r32_json_ld_keeps_the_owner_erasure_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, case: str
+) -> None:
+    from therapy.knowledge import research_ingest
+
+    pair = _r32_json_ld_pair(case)
+    value = "Recipe" if case.startswith("type") else "Cobalt"
+    if path == "upload":
+        kb, client = _r26_owner(tmp_path, monkeypatch)
+        docs = _r30_upload_pair(client, pair)
+    else:
+        source = tmp_path / "source"
+        rule = {"kind": "never_store", "value": value}
+        with monkeypatch.context() as legacy:
+            legacy.setattr(research_ingest, "ERASURE_TEXT_VERSION", 19)
+            kb, client = _r26_owner(source, legacy)
+            docs = _r30_upload_pair(client, pair)
+            with kb._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+                conn.executemany(
+                    "UPDATE research_original_text SET text = ?, extractor_version = 19 WHERE doc_id = ?",
+                    ((value, docs[0]), ("Fern", docs[1])),
+                )
+            reviewed = client.post("/api/graph/boundaries/preview", json=rule)
+            assert reviewed.status_code == 200, reviewed.text
+            stale = cast(dict[str, object], reviewed.json()["preview"])
+            assert stale["research_document_ids"] == [docs[0]]
+            backup = client.get("/api/data/export")
+            assert backup.status_code == 200, backup.text
+            assert backup.json()["research_original_text_versions"] == {str(doc): 19 for doc in docs}
+
+        kb, client = _r26_owner(tmp_path / "restored" if path == "restore" else source, monkeypatch)
+        if path == "restore":
+            restored = client.post("/api/data/restore", files={"file": ("backup.json", backup.content, "application/json")})
+            assert restored.status_code == 200, restored.text
+        rejected = client.post("/api/graph/boundaries", json=_r30_erasure_approval(rule, stale))
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["detail"]["preview"]["research_document_ids"] == [docs[1]]
+
+    _r30_erase_pair(client, kb, docs, pair, value=value)
+    snapshot = client.get("/api/data/export").json()
+    assert snapshot["research_original_text_versions"] == {str(docs[0]): research_ingest.ERASURE_TEXT_VERSION}
+    assert "research_unreadable_metadata" not in snapshot
+
+
+def _r32_unreadable_pair(overflow: str) -> tuple[bytes, bytes]:
+    from therapy.knowledge import research_ingest
+
+    def sheet(reading: bool) -> bytes:
+        term = _r30_cover("caption" if reading else "image")
+        node: dict[str, object] = {"@context": {"entry": term}, "entry": "#Cobalt" if reading else "Cobalt"}
+        if overflow == "values":
+            overhead = 6 if reading else 7
+            node["keywords"] = ["Fern"] * (research_ingest._JSON_LD_MAX_VALUES + 1 - overhead)  # pyright: ignore[reportPrivateUsage]
+        elif overflow == "depth":
+            nested: object = "Fern"
+            for _ in range(research_ingest._JSON_LD_MAX_DEPTH):  # pyright: ignore[reportPrivateUsage]
+                nested = {"hasPart": nested}
+            node["hasPart"] = nested
+        elif overflow == "semantic":
+            node["@context"] = {"entry": {"@id": 7}}
+        return _r29_sheet(node)
+
+    if overflow == "truncated":
+        return (
+            _r29_sheet('<script type="application/ld+json">{"image": "photos/Cobalt.jpg"</script>'),
+            _r29_sheet('<script type="application/ld+json">{"description": "Cobalt notes.</script>'),
+        )
+    if overflow == "recursion":
+        opening = '<script type="application/ld+json">' + "[" * 1_200
+        closing = "]" * 1_200 + "</script>"
+        return (
+            _r29_sheet(opening + '{"image": "photos/Cobalt.jpg"}' + closing),
+            _r29_sheet(opening + '{"description": "Cobalt notes."}' + closing),
+        )
+    return sheet(False), sheet(True)
+
+
+@pytest.mark.parametrize("overflow", ["depth", "values", "recursion", "truncated", "semantic"])
+def test_r31_json_ld_expansion_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overflow: str
+) -> None:
+    from pyld import jsonld
+
+    def reject_expansion(*args: object, **kwargs: object) -> None:
+        pytest.fail("Unparseable or oversized JSON-LD reached expansion")
+
+    if overflow != "semantic":
+        monkeypatch.setattr(jsonld, "expand", reject_expansion)
+    pair = _r32_unreadable_pair(overflow)
+    kb, client = _r26_owner(tmp_path / "source", monkeypatch)
+    docs = _r30_upload_pair(client, pair)
+    confirmed_body = pair[1].replace(b"Garden worksheet.", b"Cobalt worksheet.")
+    uploaded = client.post(
+        "/api/research/ingest", files={"file": ("confirmed.html", confirmed_body, "text/html")},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    confirmed_id = uploaded.json()["document"]["id"]
+
+    backup = client.get("/api/data/export")
+    assert backup.status_code == 200, backup.text
+    assert set(backup.json()["research_unreadable_metadata"]) == {str(doc) for doc in (*docs, confirmed_id)}
+    rule = {"kind": "never_store", "value": "Cobalt"}
+    reviewed = client.post("/api/graph/boundaries/preview", json=rule)
+    assert reviewed.status_code == 200, reviewed.text
+    preview = cast(dict[str, object], reviewed.json()["preview"])
+    assert preview["research_document_ids"] == [confirmed_id]
+    assert preview["unverified_research_documents"] == 2
+    assert preview["unverified_research_document_ids"] == list(docs)
+    assert preview["unverified_research_filenames"] == ["garden.html", "reading.html"]
+    for payload in (rule, {**rule, "expected_approval_token": "stale"}):
+        rejected = client.post("/api/graph/boundaries", json=payload)
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["detail"]["preview"] == preview
+
+    saved = client.post("/api/graph/boundaries", json=_r30_erasure_approval(rule, preview))
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["removed"]["research_documents_removed"] == 1
+    assert saved.json()["unverified_research_documents"] == [
+        {"id": docs[0], "filename": "garden.html"}, {"id": docs[1], "filename": "reading.html"},
+    ]
+    assert sorted(path.read_bytes() for path in kb.artifact_dir.rglob("*") if path.is_file()) == sorted(pair)
+    for raw in pair:
+        assert _r26_exports(client, kb, raw) == (True, True)
+    assert _r26_exports(client, kb, confirmed_body) == (False, False)
+
+    different = pair[0].replace(b"Garden worksheet.", b"Another worksheet.")
+    for raw in (different, pair[0]):
+        refused = client.post("/api/research/ingest", files={"file": ("another.html", raw, "text/html")})
+        assert refused.status_code == 422, refused.text
+        assert "unreadable metadata" in refused.json()["detail"]
+    refused = client.post("/api/data/restore", files={"file": ("backup.json", backup.content, "application/json")})
+    assert refused.status_code == 422, refused.text
+    assert "unreadable metadata" in refused.json()["detail"]
+    assert sorted(path.read_bytes() for path in kb.artifact_dir.rglob("*") if path.is_file()) == sorted(pair)
+    assert _r26_exports(client, kb, confirmed_body) == (False, False)
+
+
+@pytest.mark.parametrize("path", ["upgrade", "restore"])
+def test_r32_refresh_finds_unverified_html_and_invalidates_v19_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    import json
+
+    from therapy.knowledge import research_ingest
+
+    pair = _r32_unreadable_pair("truncated")
+    source = tmp_path / "source"
+    rule = {"kind": "never_store", "value": "Cobalt"}
+    with monkeypatch.context() as legacy:
+        legacy.setattr(research_ingest, "ERASURE_TEXT_VERSION", 19)
+        kb, client = _r26_owner(source, legacy)
+        docs = _r30_upload_pair(client, pair)
+        with kb._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+            conn.execute("UPDATE research_original_text SET unreadable_text = ''")
+        reviewed = client.post("/api/graph/boundaries/preview", json=rule)
+        assert reviewed.status_code == 200, reviewed.text
+        stale = cast(dict[str, object], reviewed.json()["preview"])
+        assert stale["total"] == 0
+        backup_response = client.get("/api/data/export")
+        assert backup_response.status_code == 200, backup_response.text
+        backup = cast(dict[str, object], backup_response.json())
+        assert "research_unreadable_metadata" not in backup
+        with kb._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+            conn.execute("ALTER TABLE research_original_text DROP COLUMN unreadable_text")
+
+    kb, client = _r26_owner(tmp_path / "restored" if path == "restore" else source, monkeypatch)
+    if path == "restore":
+        restored = client.post(
+            "/api/data/restore", files={"file": ("backup.json", json.dumps(backup), "application/json")},
+        )
+        assert restored.status_code == 200, restored.text
+    rejected = client.post("/api/graph/boundaries", json=_r30_erasure_approval(rule, stale))
+    assert rejected.status_code == 409, rejected.text
+    preview = cast(dict[str, object], rejected.json()["detail"]["preview"])
+    assert preview["total"] == 0
+    assert preview["unverified_research_document_ids"] == list(docs)
+    assert preview["unverified_research_filenames"] == ["garden.html", "reading.html"]
+    no_token = client.post("/api/graph/boundaries", json=rule)
+    assert no_token.status_code == 409, no_token.text
+    assert no_token.json()["detail"]["preview"] == preview
+    current = client.get("/api/data/export").json()
+    assert current["research_original_text_versions"] == {str(doc): research_ingest.ERASURE_TEXT_VERSION for doc in docs}
+    assert set(current["research_unreadable_metadata"]) == {str(doc) for doc in docs}
+    with kb._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+        conn.execute(
+            "UPDATE research_original_text SET unreadable_text = unreadable_text || ' changed' WHERE doc_id = ?",
+            (docs[0],),
+        )
+    changed = client.post("/api/graph/boundaries", json=_r30_erasure_approval(rule, preview))
+    assert changed.status_code == 409, changed.text
+    fresh = cast(dict[str, object], changed.json()["detail"]["preview"])
+    assert fresh["unverified_research_document_ids"] == list(docs)
+    assert fresh["approval_token"] != preview["approval_token"]
+    preview = fresh
+    saved = client.post("/api/graph/boundaries", json=_r30_erasure_approval(rule, preview))
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["removed"]["research_documents_removed"] == 0
+    for raw in pair:
+        assert _r26_exports(client, kb, raw) == (True, True)
+
+
+@pytest.mark.parametrize("limit", ["values", "depth"])
+def test_r32_json_ld_at_the_structural_bound_still_expands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    from therapy.knowledge import research_ingest
+
+    def sheet(reading: bool) -> bytes:
+        term = _r30_cover("caption" if reading else "image")
+        node: dict[str, object] = {"@context": {"entry": term}, "entry": "#Cobalt" if reading else "Cobalt"}
+        if limit == "values":
+            overhead = 6 if reading else 7
+            node["keywords"] = ["Fern"] * (research_ingest._JSON_LD_MAX_VALUES - overhead)  # pyright: ignore[reportPrivateUsage]
+        else:
+            nested: object = "Fern"
+            for _ in range(research_ingest._JSON_LD_MAX_DEPTH - 1):  # pyright: ignore[reportPrivateUsage]
+                nested = {"hasPart": nested}
+            node["hasPart"] = nested
+        return _r29_sheet(node)
+
+    pair = sheet(False), sheet(True)
+    kb, client = _r26_owner(tmp_path, monkeypatch)
+    _r30_erase_pair(client, kb, _r30_upload_pair(client, pair), pair)
+
+
+def test_r32_upload_rechecks_unreadable_metadata_under_the_write_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kb, client = _r26_owner(tmp_path, monkeypatch)
+    write_artifact = kb._write_artifact  # pyright: ignore[reportPrivateUsage]
+
+    def write_then_activate_rule(digest: str, filename: str, raw: bytes) -> Path:
+        artifact = write_artifact(digest, filename, raw)
+        assert artifact.read_bytes() == raw
+        with kb._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+            conn.execute(
+                "INSERT INTO boundaries (kind, value, created_at) VALUES ('never_store', 'Cobalt', datetime('now'))",
+            )
+        return artifact
+
+    monkeypatch.setattr(kb, "_write_artifact", write_then_activate_rule)
+    raw, _ = _r32_unreadable_pair("truncated")
+    refused = client.post("/api/research/ingest", files={"file": ("garden.html", raw, "text/html")})
+    assert refused.status_code == 422, refused.text
+    assert "unreadable metadata" in refused.json()["detail"]
+    assert _r26_exports(client, kb, raw) == (False, False)
+    assert not any(path.is_file() for path in kb.artifact_dir.rglob("*"))

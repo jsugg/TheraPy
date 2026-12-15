@@ -2391,6 +2391,7 @@ html.sheet-open { overflow: hidden; }
   overflow-wrap: anywhere;
   word-break: break-word;
   max-width: 100%;
+  white-space: pre-line;
 }
 .sheet .opt {
   display: grid;

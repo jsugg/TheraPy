@@ -8923,13 +8923,17 @@ $("boundary-form").addEventListener("submit", async (event) => {
             ? { expected_approval_token: preview.approval_token }
             : {}),
         };
-        if (destructiveTotal > 0) {
+        const unverifiedCount = Number(preview.unverified_research_documents || 0);
+        if (destructiveTotal > 0 || unverifiedCount > 0) {
           const sampleItems = (preview.sample_statements || []).slice(0, 3);
           const samplesText = sampleItems.length ? `\n\n${sampleItems.map((s) => `• ${s}`).join("\n")}` : "";
           const derivedCount = Math.max(0, destructiveTotal - docCount);
           let titleText;
           let descText;
-          if (docCount > 0 && derivedCount === 0) {
+          if (destructiveTotal === 0) {
+            titleText = I18n.t("neverStoreUnverifiedTitle");
+            descText = "";
+          } else if (docCount > 0 && derivedCount === 0) {
             titleText = I18n.t(
               docCount === 1 ? "neverStorePreviewDocsTitle_one" : "neverStorePreviewDocsTitle",
               { count: docCount, value: boundary.value },
@@ -8977,13 +8981,18 @@ $("boundary-form").addEventListener("submit", async (event) => {
           if (Number(preview.html_documents || 0) > 0) {
             descText = `${descText}\n\n${I18n.t("neverStoreHtmlNote")}`;
           }
+          if (unverifiedCount > 0) {
+            const filenames = (preview.unverified_research_filenames || []).map((name) => `• ${name}`).join("\n");
+            const notice = I18n.t("neverStoreUnverifiedDesc", { filenames });
+            descText = descText ? `${descText}\n\n${notice}` : notice;
+          }
           if (attempt > 0) {
             descText = `${I18n.t("neverStorePreviewChanged")}\n\n${descText}`;
           }
           const confirmed = await confirmSheet(
             titleText,
             descText,
-            I18n.t("neverStoreConfirmButton"),
+            I18n.t(destructiveTotal > 0 ? "neverStoreConfirmButton" : "neverStoreUnverifiedButton"),
           );
           if (!confirmed) return;
         }

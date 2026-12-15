@@ -8,6 +8,7 @@ import logging
 import os
 import re
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from html import unescape
 from html.parser import HTMLParser
@@ -127,6 +128,7 @@ class ExtractedSource:
     status: str
     ocr_metadata: dict[str, object]
     searchable_text: str | None = None
+    unreadable_metadata_text: str = ""
 
 
 class OCRBackend(Protocol):
@@ -358,7 +360,7 @@ class TesseractOCR:
 
 # Versions the cached erasure text (`research_original_text`). Raising it re-reads originals
 # for privacy rules and never rebuilds paragraphs.
-ERASURE_TEXT_VERSION = 19
+ERASURE_TEXT_VERSION = 20
 # Versions the generated HTML paragraphs (`research_documents.blocks_extractor_version`).
 HTML_BLOCK_PRODUCER_VERSION = 13
 _NON_HTML_MIN_ORIGINAL_TEXT_VERSION = 5
@@ -514,11 +516,65 @@ _META_LINK_PARTS = frozenset({"url", "secure_url", "src", "stream"})
 _META_TOKEN_PARTS = frozenset({"type", "locale", "determiner", "card", "width", "height"})
 _LOCAL_BASE = "https://therapy.invalid/local/"
 _UNMAPPED_VOCAB = "https://therapy.invalid/unmapped/"
-_SCHEMA_VOCAB = "https://schema.org/"
-_SCHEMA_CONTEXT_URL = re.compile(r"https?://(?:www\.)?schema\.org(?:/|/[^?#]*\.jsonld)?", re.IGNORECASE)
-_JSON_LD_MAX_CHARS = 256 * 1024
-_JSON_LD_MAX_DEPTH = 32
-_JSON_LD_MAX_VALUES = 4096
+_SCHEMA_CONTEXT_URL = re.compile(
+    r"https?://(?:www\.)?schema\.org(?:/|/[^?#]*\.jsonld)?(?:\?[^#]*)?", re.IGNORECASE
+)
+_SCHEMA_CONTEXT: dict[str, object] = {
+    "@vocab": "http://schema.org/",
+    "type": "@type",
+    "id": "@id",
+    "schema": "http://schema.org/",
+    "HTML": {"@id": "rdf:HTML"},
+    "xsd": "http://www.w3.org/2001/XMLSchema#",
+    "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+    "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
+    "owl": "http://www.w3.org/2002/07/owl#",
+    "dc": "http://purl.org/dc/elements/1.1/",
+    "dct": "http://purl.org/dc/terms/",
+    "dcam": "http://purl.org/dc/dcam/",
+    "dcat": "http://www.w3.org/ns/dcat#",
+    "dctype": "http://purl.org/dc/dcmitype/",
+    "foaf": "http://xmlns.com/foaf/0.1/",
+    "og": "http://ogp.me/ns#",
+    "skos": "http://www.w3.org/2004/02/skos/core#",
+    "vcard": "http://www.w3.org/2006/vcard/ns#",
+    "bibo": "http://purl.org/ontology/bibo/",
+    "csvw": "http://www.w3.org/ns/csvw#",
+    "doap": "http://usefulinc.com/ns/doap#",
+    "eli": "http://data.europa.eu/eli/ontology#",
+    "hydra": "http://www.w3.org/ns/hydra/core#",
+    "mo": "http://purl.org/ontology/mo/",
+    "odrl": "http://www.w3.org/ns/odrl/2/",
+    "org": "http://www.w3.org/ns/org#",
+    "prof": "http://www.w3.org/ns/dx/prof/",
+    "prov": "http://www.w3.org/ns/prov#",
+    "qb": "http://purl.org/linked-data/cube#",
+    "sh": "http://www.w3.org/ns/shacl#",
+    "sosa": "http://www.w3.org/ns/sosa/",
+    "ssn": "http://www.w3.org/ns/ssn/",
+    "time": "http://www.w3.org/2006/time#",
+    "vann": "http://purl.org/vocab/vann/",
+    "void": "http://rdfs.org/ns/void#",
+    "wgs": "http://www.w3.org/2003/01/geo/wgs84_pos#",
+    "xml": "http://www.w3.org/XML/1998/namespace",
+    **{
+        term: {"@id": f"schema:{term}"}
+        for term in (
+            "image", "url", "sameAs", "logo", "photo", "screenshot", "target", "email",
+            "mainEntityOfPage", "isPartOf", "hasPart", "license", "codeRepository",
+            "additionalType", "hasMap", "acquireLicensePage", "archivedAt", "publishingPrinciples",
+            "relatedLink", "significantLink", "termsOfService", "usageInfo", "name", "alternateName",
+            "headline", "alternativeHeadline", "description", "disambiguatingDescription", "text",
+            "articleBody", "abstract", "caption", "keywords", "comment", "reviewBody", "about",
+            "citation", "inLanguage", "encodingFormat", "fileFormat", "additionalProperty",
+        )
+    },
+}
+_JSON_LD_MAX_DEPTH = 96
+_JSON_LD_MAX_VALUES = 32_768
+UNREADABLE_METADATA_BOUNDARY_ERROR = (
+    "Source contains unreadable metadata that cannot be verified against an active never_store boundary"
+)
 _JSON_LD_VALUE_KEYS = frozenset({"@list", "@set", "@none"})
 _JSON_LD_NODE_KEYS = frozenset({"@graph", "@included", "@nest", "@reverse"})
 # A property IRI or compact IRI names the same property as its last segment.
@@ -849,8 +905,8 @@ def _css_content_strings(css: str) -> list[str]:
 
 
 def _json_ld_offline_loader(url: str, _options: dict[str, object]) -> RemoteDocument:
-    vocab = _SCHEMA_VOCAB if _SCHEMA_CONTEXT_URL.fullmatch(url) else _UNMAPPED_VOCAB
-    return {"contextUrl": None, "documentUrl": url, "document": {"@context": {"@vocab": vocab}}}
+    context = deepcopy(_SCHEMA_CONTEXT) if _SCHEMA_CONTEXT_URL.fullmatch(url) else {"@vocab": _UNMAPPED_VOCAB}
+    return {"contextUrl": None, "documentUrl": url, "document": {"@context": context}}
 
 
 def _json_ld_expand_offline(data: object) -> list[object]:
@@ -865,20 +921,23 @@ def _json_ld_expand_offline(data: object) -> list[object]:
 def _json_ld_context_slots(data: object) -> list[dict[str, object]] | None:
     """Find context declarations and bound the tree before handing it to PyLD."""
     contexts: list[dict[str, object]] = []
-    pending: list[tuple[object, int]] = [(data, 0)]
+    pending: list[tuple[object, int, bool]] = [(data, 0, False)]
     remaining = _JSON_LD_MAX_VALUES
     while pending:
-        item, depth = pending.pop()
+        item, depth, literal = pending.pop()
         remaining -= 1
         if remaining < 0 or depth > _JSON_LD_MAX_DEPTH:
             return None
         if isinstance(item, dict):
             mapping = cast(dict[str, object], item)
-            if "@context" in mapping:
+            if not literal and "@context" in mapping:
                 contexts.append(mapping)
-            pending.extend((value, depth + 1) for value in mapping.values())
+            pending.extend(
+                (value, depth + 1, literal or key == "@value")
+                for key, value in mapping.items()
+            )
         elif isinstance(item, list):
-            pending.extend((value, depth + 1) for value in cast(list[object], item))
+            pending.extend((value, depth + 1, literal) for value in cast(list[object], item))
     return contexts
 
 
@@ -889,59 +948,146 @@ def _json_ld_context_entries(context: list[object]) -> list[object]:
         entry = pending.pop()
         if isinstance(entry, list):
             pending.extend(reversed(cast(list[object], entry)))
-        else:
+        elif entry is None:
+            entries.extend((None, {"@vocab": _UNMAPPED_VOCAB}))
+        elif isinstance(entry, (dict, str)):
             entries.append(entry)
-            if entry is None:
-                entries.append({"@vocab": _UNMAPPED_VOCAB})
     return entries
+
+
+def _json_ld_local_contexts(contexts: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [
+        cast(dict[str, object], entry)
+        for slot in contexts
+        for entry in _json_ld_context_entries([slot.get("@context")])
+        if isinstance(entry, dict)
+    ]
 
 
 def _json_ld_repair_containers(contexts: list[dict[str, object]]) -> bool:
     """Keep usable term definitions when a container contains non-string entries."""
     repaired = False
-    for slot in contexts:
-        local = slot["@context"]
-        for entry in cast(list[object], local) if isinstance(local, list) else [local]:
-            if not isinstance(entry, dict):
+    for context in contexts:
+        for definition in context.values():
+            if not isinstance(definition, dict):
                 continue
-            for definition in cast(dict[str, object], entry).values():
-                if not isinstance(definition, dict):
+            term = cast(dict[str, object], definition)
+            container = term.get("@container")
+            if isinstance(container, list):
+                values = cast(list[object], container)
+                valid = [value for value in values if isinstance(value, str)]
+                if len(valid) == len(values):
                     continue
-                term = cast(dict[str, object], definition)
-                container = term.get("@container")
-                if isinstance(container, list):
-                    values = cast(list[object], container)
-                    valid = [value for value in values if isinstance(value, str)]
-                    if len(valid) == len(values):
-                        continue
-                    if valid:
-                        term["@container"] = valid
-                    else:
-                        del term["@container"]
-                elif isinstance(container, dict):
-                    del term["@container"]
+                if valid:
+                    term["@container"] = valid
                 else:
-                    continue
+                    del term["@container"]
+            elif isinstance(container, dict):
+                del term["@container"]
+            else:
+                continue
+            repaired = True
+    return repaired
+
+
+def _json_ld_term_dependencies(context: dict[str, object], term: str) -> set[str]:
+    definition = context[term]
+    iris: list[object]
+    if isinstance(definition, dict):
+        mapping = cast(dict[str, object], definition)
+        iris = [mapping.get("@type"), mapping.get("@reverse")]
+        if "@reverse" not in mapping:
+            iri = mapping.get("@id", term)
+            if iri != term:
+                iris.append(iri)
+            if iri is not None:
+                prefix, colon, suffix = term.partition(":")
+                if colon and prefix != "_" and (iri == term or not suffix.startswith("//")):
+                    iris.append(prefix)
+    elif definition != term:
+        iris = [definition]
+    else:
+        prefix, colon, _ = term.partition(":")
+        iris = [prefix] if colon and prefix != "_" else []
+
+    dependencies: set[str] = set()
+    for iri in iris:
+        if not isinstance(iri, str) or iri.startswith("@"):
+            continue
+        if iri in context:
+            dependencies.add(iri)
+        prefix, colon, suffix = iri.partition(":")
+        if (
+            colon and prefix not in ("_", "") and not prefix.startswith("@")
+            and not suffix.startswith("//") and prefix in context
+        ):
+            dependencies.add(prefix)
+    return dependencies
+
+
+def _json_ld_repair_cycles(contexts: list[dict[str, object]]) -> bool:
+    """Drop cyclic components while keeping terms that only depend on them."""
+    repaired = False
+    for context in contexts:
+        edges = {
+            term: _json_ld_term_dependencies(context, term)
+            for term in context if not term.startswith("@")
+        }
+        reverse: dict[str, list[str]] = {term: [] for term in edges}
+        for term, dependencies in edges.items():
+            for dependency in dependencies:
+                reverse[dependency].append(term)
+
+        # Compute finishing order, then use reversed edges to find strongly connected components.
+        seen: set[str] = set()
+        finished: list[str] = []
+        for term in edges:
+            pending: list[tuple[str, bool]] = [(term, False)]
+            while pending:
+                current, visited = pending.pop()
+                if visited:
+                    finished.append(current)
+                elif current not in seen:
+                    seen.add(current)
+                    pending.append((current, True))
+                    pending.extend((dependency, False) for dependency in edges[current])
+        seen.clear()
+        for term in reversed(finished):
+            component: list[str] = []
+            reachable = [term]
+            while reachable:
+                current = reachable.pop()
+                if current not in seen:
+                    seen.add(current)
+                    component.append(current)
+                    reachable.extend(reverse[current])
+            if len(component) > 1 or (component and term in edges[term]):
+                for member in component:
+                    del context[member]
                 repaired = True
     return repaired
 
 
 def _json_ld_text(data: object) -> list[str]:
     found: list[str] = []
-    pending: list[tuple[str, object]] = [("", data)]
+    pending: list[tuple[str, object, bool]] = [("", data, False)]
     while pending:
-        prop, item = pending.pop()
+        prop, item, literal = pending.pop()
         if isinstance(item, str):
             if not _json_ld_link(prop, item):
                 found.append(item)
         elif isinstance(item, list):
-            pending.extend((prop, value) for value in reversed(cast(list[object], item)))
+            pending.extend((prop, value, literal) for value in reversed(cast(list[object], item)))
         elif isinstance(item, dict):
             node = cast(dict[str, object], item)
+            if literal:
+                pending.extend(
+                    (_JSON_LD_PREFIX_RE.sub("", key.casefold()), value, True)
+                    for key, value in reversed(node.items())
+                )
+                continue
             if "@value" in node:
-                value = node["@value"]
-                if isinstance(value, str) and not _json_ld_link(prop, value):
-                    found.append(value)
+                pending.append((prop, node["@value"], True))
                 continue
             iri = node.get("@id")
             if prop and len(node) == 1 and isinstance(iri, str):
@@ -951,46 +1097,97 @@ def _json_ld_text(data: object) -> list[str]:
                 continue
             for name, value in reversed(node.items()):
                 if name in _JSON_LD_VALUE_KEYS:
-                    pending.append((prop, value))
+                    pending.append((prop, value, False))
                 elif name in _JSON_LD_NODE_KEYS:
-                    pending.append(("", value))
+                    pending.append(("", value, False))
                 elif not name.startswith("@"):
-                    pending.append((_JSON_LD_PREFIX_RE.sub("", name.casefold()), value))
+                    pending.append((_JSON_LD_PREFIX_RE.sub("", name.casefold()), value, False))
     return found
 
 
-def _json_ld_strings(source: str) -> list[str]:
-    """Return prose from JSON-LD, including readable values in malformed blocks."""
-    if len(source) > _JSON_LD_MAX_CHARS:
-        return []
+def _parse_json_ld(source: str) -> object:
     try:
-        data: object = json.loads(source)
-    except (ValueError, RecursionError):
-        return []
-    if not isinstance(data, (dict, list)):
-        return _json_ld_text(data)
-    document = cast(dict[str, object] | list[object], data)
-    contexts = _json_ld_context_slots(document)
-    if contexts is None:
-        return _json_ld_text(document)
-    for slot in contexts:
-        local = slot["@context"]
-        if local is None:
-            slot["@context"] = [None, {"@vocab": _UNMAPPED_VOCAB}]
-        elif isinstance(local, list):
-            slot["@context"] = _json_ld_context_entries(cast(list[object], local))
+        return json.loads(source)
+    except json.JSONDecodeError:
+        pass
     try:
-        expanded = _json_ld_expand_offline(document)
-    except jsonld.JsonLdError as error:
-        if error.code == "invalid container mapping" and _json_ld_repair_containers(contexts):
+        return json.loads(source, strict=False)
+    except json.JSONDecodeError:
+        pass
+
+    source = source.removeprefix("\ufeff")
+    repaired: list[str] = []
+    comma: int | None = None
+    significant = ""
+    index = 0
+    while index < len(source):
+        char = source[index]
+        if char == '"':
+            start = index
+            index += 1
+            while index < len(source):
+                if source[index] == "\\":
+                    index += 2
+                elif source[index] == '"':
+                    index += 1
+                    break
+                else:
+                    index += 1
+            repaired.append(source[start:index])
+            significant, comma = '"', None
+            continue
+        if source.startswith("//", index):
+            end = source.find("\n", index + 2)
+            index = len(source) if end < 0 else end + 1
+            repaired.append(" ")
+            continue
+        if source.startswith("/*", index):
+            end = source.find("*/", index + 2)
+            if end < 0:
+                raise ValueError("Unclosed JSON-LD comment")
+            repaired.append(" ")
+            index = end + 2
+            continue
+        if char not in " \t\r\n":
+            if comma is not None and char in "]}":
+                repaired[comma] = ""
+            comma = len(repaired) if char == "," and significant not in ("", "[", "{", ":", ",") else None
+            significant = char
+        repaired.append(char)
+        index += 1
+    return json.loads("".join(repaired), strict=False)
+
+
+def _json_ld_extract(source: str) -> tuple[list[str], str]:
+    """Extract confirmed prose or return the unreadable block for separate matching."""
+    try:
+        document = _parse_json_ld(source)
+        contexts = _json_ld_context_slots(document)
+        if contexts is None:
+            return [], source
+        for slot in contexts:
+            local = slot["@context"]
+            if local is None or isinstance(local, list):
+                slot["@context"] = _json_ld_context_entries([local])
+            elif not isinstance(local, (dict, str)):
+                del slot["@context"]
+
+        repairs = {
+            "invalid container mapping": _json_ld_repair_containers,
+            "cyclic IRI mapping": _json_ld_repair_cycles,
+        }
+        while True:
             try:
-                return _json_ld_text(_json_ld_expand_offline(document))
-            except (jsonld.JsonLdError, ValueError, TypeError, RecursionError):
-                pass
-        return _json_ld_text(document)
-    except (ValueError, TypeError, RecursionError):
-        return _json_ld_text(document)
-    return _json_ld_text(expanded)
+                return _json_ld_text(_json_ld_expand_offline(document)), ""
+            except jsonld.JsonLdError as error:
+                cause = error
+                while isinstance(cause.__cause__, jsonld.JsonLdError):
+                    cause = cause.__cause__
+                repair = repairs.pop(cause.code or "", None)
+                if repair is None or not repair(_json_ld_local_contexts(contexts)):
+                    return [], source
+    except (ValueError, TypeError, LookupError, RecursionError):
+        return [], source
 
 
 def _is_uri(token: str, *, relative: bool) -> bool:
@@ -1065,12 +1262,13 @@ def _attribute_text(node: _HTMLElement) -> list[str]:
     return found
 
 
-def _source_text_units(root: _HTMLElement) -> list[str]:
+def _source_text_units(root: _HTMLElement) -> tuple[list[str], list[str]]:
     """Every text node, readable attribute, CSS content string and JSON-LD string, one unit each.
 
     Inline markup keeps its text together; script code, style rules and comments add nothing.
     """
     units: list[str] = []
+    unreadable_blocks: list[str] = []
     buffer: list[str] = []
 
     def add(value: str) -> None:
@@ -1100,7 +1298,10 @@ def _source_text_units(root: _HTMLElement) -> list[str]:
         if node.tag == "script":
             kind = node.attrs.get("type", "").split(";", 1)[0].strip().casefold()
             if kind == "application/ld+json":
-                for value in _json_ld_strings(_element_text(node)):
+                values, unreadable = _json_ld_extract(_element_text(node))
+                if unreadable:
+                    unreadable_blocks.append(_normalize(unreadable))
+                for value in values:
                     add(value)
             continue
         if node.tag in _TEXT_UNIT_TAGS:
@@ -1108,7 +1309,7 @@ def _source_text_units(root: _HTMLElement) -> list[str]:
             pending.append(None)
         pending.extend(reversed(node.children))
     flush()
-    return units
+    return units, unreadable_blocks
 
 
 class _HTMLText:
@@ -1261,6 +1462,7 @@ class HTMLSourceViews:
     blocks: list[SourceBlock]
     searchable_text: str
     visibility_map: list[tuple[bool, str]]
+    unreadable_metadata_text: str = ""
 
 
 def _parse_html_views(text: str) -> HTMLSourceViews:
@@ -1271,9 +1473,11 @@ def _parse_html_views(text: str) -> HTMLSourceViews:
     full = _reading_view(builder, main_content=False)
     main = _reading_view(builder, main_content=True)
     chosen = main if main.has_body_text or main.pending_heading or main.heading is not None else full
-    units = dict.fromkeys([*_source_text_units(builder.root), *full.order, *main.order])
+    source_units, unreadable_blocks = _source_text_units(builder.root)
+    units = dict.fromkeys([*source_units, *full.order, *main.order])
     return HTMLSourceViews(
-        _html_blocks(chosen.blocks), SEARCHABLE_PROFILE_SEPARATOR.join(units), chosen.visibility_map
+        _html_blocks(chosen.blocks), SEARCHABLE_PROFILE_SEPARATOR.join(units), chosen.visibility_map,
+        SEARCHABLE_PROFILE_SEPARATOR.join(filter(None, unreadable_blocks)),
     )
 
 
@@ -1734,6 +1938,7 @@ def extract_source(
     """Validate and normalize one supported local source without network access."""
     format_ = validate_input(data, filename, declared_type)
     searchable_text = None
+    unreadable_metadata_text = ""
     if format_ == "pdf":
         blocks, metadata = _pdf_blocks(data, ocr_backend)
         media_type = "application/pdf"
@@ -1746,6 +1951,7 @@ def extract_source(
             views = _parse_html_views(text)
             blocks = views.blocks
             searchable_text = views.searchable_text
+            unreadable_metadata_text = views.unreadable_metadata_text
         else:
             blocks = _text_blocks(text, markdown=format_ == "markdown")
         media_type = {
@@ -1762,7 +1968,7 @@ def extract_source(
         "review_required" if any(block.needs_review for block in blocks) else "indexed"
     )
     return ExtractedSource(
-        format_, media_type, _markdown(blocks), tuple(blocks), status, metadata, searchable_text
+        format_, media_type, _markdown(blocks), tuple(blocks), status, metadata, searchable_text, unreadable_metadata_text
     )
 
 
@@ -1781,18 +1987,34 @@ def extract_searchable_source_text(
     anchor comments never cause false boundary matches, while HTML elements/entities,
     digital PDFs, mixed PDFs, scanned PDFs, and OCR images are matched accurately.
     """
+    searchable, _ = extract_source_erasure_profile(
+        data, filename, declared_type, ocr_backend=ocr_backend, raise_on_error=raise_on_error,
+    )
+    return searchable
+
+
+def extract_source_erasure_profile(
+    data: bytes,
+    filename: str,
+    declared_type: str | None = None,
+    *,
+    ocr_backend: OCRBackend | None = None,
+    raise_on_error: bool = False,
+) -> tuple[str, str]:
+    """Return confirmed searchable text and unreadable HTML metadata."""
     suffix = Path(filename).suffix.casefold()
     if suffix not in SUPPORTED_EXTENSIONS:
-        return ""
+        return "", ""
     if SUPPORTED_EXTENSIONS[suffix] == "html":
         # All source text, hidden or not, as separately matched units.
         try:
             validate_input(data, filename, declared_type)
-            return extract_html_views(data).searchable_text
+            views = extract_html_views(data)
+            return views.searchable_text, views.unreadable_metadata_text
         except Exception:
             if raise_on_error:
                 raise
-            return ""
+            return "", ""
     try:
         extracted = extract_source(
             data, filename, declared_type, ocr_backend=ocr_backend
@@ -1800,14 +2022,14 @@ def extract_searchable_source_text(
     except Exception:
         if raise_on_error:
             raise
-        return ""
+        return "", ""
     parts: list[str] = []
     for block in extracted.blocks:
         if block.heading:
             parts.append(block.heading)
         if block.text:
             parts.append(block.text)
-    return "\n".join(parts)
+    return "\n".join(parts), ""
 
 
 __all__ = [
@@ -1821,6 +2043,7 @@ __all__ = [
     "SUPPORTED_EXTENSIONS",
     "TesseractOCR",
     "extract_searchable_source_text",
+    "extract_source_erasure_profile",
     "extract_source",
     "min_trusted_original_text_version",
     "strip_generated_markdown_markup",
