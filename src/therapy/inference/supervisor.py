@@ -263,6 +263,7 @@ class ExternalInferenceObserver:
         self._full_models_loaded = False
         self._protocol_version: int | None = None
         self._protocol_compatible = True
+        self._pid: int | None = None
         self._health: InferenceHealth = "starting"
         self._stop = asyncio.Event()
         self._warm_event = asyncio.Event()
@@ -271,6 +272,10 @@ class ExternalInferenceObserver:
     @property
     def warm(self) -> bool:
         return self._warm
+
+    @property
+    def pid(self) -> int | None:
+        return self._pid
 
     @property
     def health(self) -> InferenceHealth:
@@ -306,6 +311,8 @@ class ExternalInferenceObserver:
                 health="unresponsive" if self._ever_warm else "starting",
             )
             return False
+        raw_pid = hello.get("pid")
+        self._pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
         raw_version = hello.get("protocol_version")
         if raw_version is None:
             self._protocol_version = None
