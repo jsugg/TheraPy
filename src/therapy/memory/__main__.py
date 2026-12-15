@@ -14,7 +14,12 @@ from typing import cast
 
 from therapy import extensions
 from therapy.control_format import check_compatibility
-from therapy.data import DataExportRetry, DataPartialErase, DataSovereignty
+from therapy.data import (
+    DataExportRetry,
+    DataPartialErase,
+    DataSovereignty,
+    export_database_access,
+)
 from therapy.database import database_path
 from therapy.knowledge.research import ResearchKB
 from therapy.server.data_marker import (
@@ -115,11 +120,13 @@ def main(argv: list[str] | None = None) -> int:
                     raise DataVolumeRefused("Guarded export requires --output inside exports/")
                 volume.sqlite_path(database_path(volume.root))
                 volume.export_parent(output)
-                payload = DataSovereignty(volume.root).export_json()
+                with export_database_access():
+                    payload = DataSovereignty(volume.root).export_json()
                 refuse_live_export_path(data_dir, output)
                 volume.write_export(output, payload)
             else:
-                payload = DataSovereignty(data_dir).export_json()
+                with export_database_access():
+                    payload = DataSovereignty(data_dir).export_json()
                 if output is None:
                     sys.stdout.buffer.write(payload)
                 else:

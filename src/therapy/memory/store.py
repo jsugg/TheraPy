@@ -40,7 +40,13 @@ from typing import Final, Literal, NamedTuple, ParamSpec, TypeVar, cast
 from therapy import write_fence
 from therapy.accounts.catalog import deployment_root
 from therapy.control_format import check_compatibility
-from therapy.database import open_database_path, owner_generation, owner_key_directory
+from therapy.database import (
+    open_database_path,
+    owner_generation,
+    owner_key_directory,
+    sqlite_busy_timeout,
+    sqlite_timeout,
+)
 from therapy.dialogue.persona import persona_for
 from therapy.dialogue.styles import (
     CONVERSATION_STYLES,
@@ -1217,7 +1223,7 @@ class MemoryStore:
         if connection is None:
             connection = sqlite3.connect(
                 confined_sqlite_path(self._db_path),
-                timeout=CONNECT_TIMEOUT_S,
+                timeout=sqlite_timeout(CONNECT_TIMEOUT_S),
                 factory=FencedConnection,
             )
             connection.row_factory = sqlite3.Row
@@ -1228,9 +1234,12 @@ class MemoryStore:
             connection.execute("PRAGMA synchronous=FULL")
             # Disable auto-checkpoint; maintenance truncates the WAL explicitly.
             connection.execute("PRAGMA wal_autocheckpoint=0")
+            if sqlite_timeout(CONNECT_TIMEOUT_S) != CONNECT_TIMEOUT_S:
+                connection.execute(f"PRAGMA busy_timeout={int(CONNECT_TIMEOUT_S * 1000)}")
             self._thread_local.conn = connection
         try:
-            yield connection
+            with sqlite_busy_timeout(connection):
+                yield connection
         except Exception:
             self._invalidate_connection()
             raise
@@ -1614,8 +1623,8 @@ class MemoryStore:
             # An older build's restore or purge since the last seal left rows the
             # seal cannot vouch for; they get the fallback, stamped atomically.
             if not observation_seal_current(connection):
-                with _voice_write(connection):
-                    repair_observation_seal(connection, data_dir=self.data_dir)
+                with observation_write(connection, self.data_dir, enforce_process=True):
+                    pass
             if _table_present(connection, "observation_inbox") and any(
                 not _table_present(connection, table)
                 for table in (
@@ -6237,22 +6246,78 @@ def stamp_observation_seal(connection: sqlite3.Connection) -> None:
     )
 
 
-def matches_purge_digest(text: str, key: bytes, digests: Collection[str]) -> bool:
-    """Check all eligible boundary substrings against the historical event digests."""
+PURGE_UNRESOLVED: Final = "purge_unresolved"
+type PurgeDigestMatch = Literal["exact", "ambiguous"]
+
+
+def literal_purge_digest(key: bytes, rule: str) -> str:
+    """Identify the same folded substring as the live rule, including its whitespace."""
+    folded = rule.strip().casefold()
+    digest = hmac.new(key, b"literal-boundary:" + folded.encode("utf-8"), "sha256")
+    return f"literal:{len(folded)}:{digest.hexdigest()}"
+
+
+def _utf8_offsets(text: str) -> list[int]:
+    offsets = [0]
+    for char in text:
+        offsets.append(offsets[-1] + len(char.encode("utf-8")))
+    return offsets
+
+
+def matches_purge_digest(text: str, key: bytes, digests: Collection[str]) -> PurgeDigestMatch | None:
+    """Distinguish exact historical matches from ones that lost whitespace identity."""
     if not digests:
-        return False
-    # Historical events use tombstone_digest, which folds case and collapses
-    # whitespace. Edges at non-space characters represent every stripped candidate.
+        return None
+    literal: dict[int, set[bytes]] = {}
+    legacy: set[bytes] = set()
+    # Full case folding can expand one character to three.
+    max_length = MAX_BOUNDARY_CHARS * 3
+    for digest in digests:
+        try:
+            if len(digest) == 64:
+                legacy.add(bytes.fromhex(digest))
+            elif digest.startswith("literal:"):
+                _, length, value = digest.split(":")
+                if 0 < (size := int(length)) <= max_length and len(value) == 64:
+                    literal.setdefault(size, set()).add(bytes.fromhex(value))
+        except ValueError:
+            continue
+
+    if literal:
+        folded = text.strip().casefold()
+        encoded = folded.encode("utf-8")
+        offsets = _utf8_offsets(folded)
+        prefix = hmac.new(key, b"literal-boundary:", "sha256")
+        for length, targets in literal.items():
+            for start in range(len(folded) - length + 1):
+                end = start + length
+                if folded[start].isspace() or folded[end - 1].isspace():
+                    continue
+                candidate = prefix.copy()
+                candidate.update(encoded[offsets[start]:offsets[end]])
+                if candidate.digest() in targets:
+                    return "exact"
+    if not legacy:
+        return None
+
     normalized = normalize_statement(text)
     encoded = normalized.encode("utf-8")
-    offsets = [0]
-    for char in normalized:
-        offsets.append(offsets[-1] + len(char.encode("utf-8")))
+    offsets = _utf8_offsets(normalized)
     non_space = [index for index, char in enumerate(normalized) if char != " "]
     byte_ends = [offsets[index + 1] for index in non_space]
-    prefix = hmac.new(key, b"boundary:", "sha256")
-    # Unicode full case folding expands one original character to at most three.
-    max_length = MAX_BOUNDARY_CHARS * 3
+    next_space = len(normalized)
+    word_ends = [next_space] * len(normalized)
+    for index in range(len(normalized) - 1, -1, -1):
+        if normalized[index] == " ":
+            next_space = index
+        word_ends[index] = next_space
+
+    # Reuse the inner SHA-256 state as each candidate grows, so long
+    # candidates hash each byte once per starting point. The key is 32 bytes.
+    block = key.ljust(hashlib.sha256().block_size, b"\0")
+    inner_prefix = hashlib.sha256(bytes(byte ^ 0x36 for byte in block) + b"boundary:")
+    outer_prefix = hashlib.sha256(bytes(byte ^ 0x5C for byte in block))
+    ambiguous = False
     for first, start in enumerate(non_space):
         stop = bisect_right(non_space, start + max_length - 1, lo=first)
         byte_start = offsets[start]
@@ -6260,84 +6325,129 @@ def matches_purge_digest(text: str, key: bytes, digests: Collection[str]) -> boo
         # An earlier occurrence has already covered every shorter prefix.
         if encoded.find(encoded[byte_start:byte_stop], 0, byte_stop - 1) >= 0:
             continue
+        inner = inner_prefix.copy()
         for last in range(first, stop):
-            candidate = prefix.copy()
-            candidate.update(encoded[byte_start:byte_ends[last]])
-            if candidate.hexdigest() in digests:
-                return True
-    return False
+            end = byte_ends[last]
+            inner.update(encoded[byte_start:end])
+            byte_start = end
+            outer = outer_prefix.copy()
+            outer.update(inner.digest())
+            if (found := outer.digest()) in legacy:
+                # The old normalization can only change internal whitespace.
+                if non_space[last] < word_ends[start]:
+                    return "exact"
+                legacy.remove(found)
+                ambiguous = True
+                if not legacy:
+                    return "ambiguous"
+    return "ambiguous" if ambiguous else None
 
 
-def _seal_purged_pending_turns(
-    connection: sqlite3.Connection, data_dir: Path | None, seal_max_purge_id: int
-) -> None:
-    digests = {
-        str(row[0])
-        for row in connection.execute(
-            "SELECT boundary_digest FROM privacy_purge_events WHERE id > ?",
-            (seal_max_purge_id,),
-        )
-    }
-    pending = connection.execute(
-        "SELECT id, text FROM turns WHERE role = 'user' AND observation_state = 'pending'"
-    ).fetchall()
-    if not digests or not pending:
-        return
-    key = b""
-    if data_dir is not None:
-        with suppress(OSError):
-            path = owner_key_directory(data_dir, connection) / TOMBSTONE_KEY_FILE
-            key = confined_data_path(path).read_bytes()
-    if len(key) != 32:
-        connection.execute(
-            "UPDATE turns SET observation_state = 'recorded' "
-            "WHERE role = 'user' AND observation_state = 'pending'"
-        )
-        return
-    connection.executemany(
-        "UPDATE turns SET observation_state = 'recorded' WHERE id = ?",
-        [
-            (int(turn[0]),)
-            for turn in pending
-            if len(text := str(turn[1] or "").strip()) > MAX_QUOTE_CHARS
-            or matches_purge_digest(text, key, digests)
-        ],
+type _PendingPurgeTurn = tuple[int, str]
+
+
+class _ObservationStamp(NamedTuple):
+    generation: str
+    purge_id: int
+    seal: tuple[int, str, int]
+
+    def sealed_purge_id(self) -> int:
+        _, sealed_generation, purge_id = self.seal
+        return purge_id if sealed_generation == self.generation else 0
+
+
+class _ObservationRepair(NamedTuple):
+    stamp: _ObservationStamp
+    pending: list[_PendingPurgeTurn]
+    changes: list[tuple[str, int]]
+
+
+def _observation_stamp(connection: sqlite3.Connection) -> _ObservationStamp:
+    return _ObservationStamp(
+        owner_generation(connection), current_max_purge_id(connection), _observation_seal_row(connection),
     )
 
 
-def repair_observation_seal(
-    connection: sqlite3.Connection, *, data_dir: Path | None = None
-) -> bool:
-    """Reapply the purge fallback when the seal no longer vouches for this database.
-
-    Runs in the caller's write transaction. Pending turns survive an older build's
-    intervening purge only when its digests leave those turns eligible.
-    """
-    if observation_seal_current(connection):
-        return False
-    if (
-        _table_present(connection, "turns")
-        and any(
-            str(row[1]) == "observation_state"
-            for row in connection.execute("PRAGMA table_info(turns)")
+def _pending_purge_turns(
+    connection: sqlite3.Connection, stamp: _ObservationStamp,
+) -> list[_PendingPurgeTurn]:
+    if stamp.seal[0] < 1 or stamp.purge_id <= stamp.sealed_purge_id():
+        return []
+    return [
+        (int(row[0]), str(row[1] or "").strip())
+        for row in connection.execute(
+            "SELECT id, text FROM turns WHERE role = 'user' "
+            "AND observation_state IN ('pending', ?) ORDER BY id",
+            (PURGE_UNRESOLVED,),
         )
-        and privacy_history_exists(connection)
-    ):
-        version, _, seal_max_purge_id = _observation_seal_row(connection)
-        if version < 1:
-            connection.execute(
-                "UPDATE turns SET observation_state = 'recorded' WHERE role = 'user' AND "
-                "(observation_state IS NULL OR observation_state = 'pending')"
-            )
-        else:
-            connection.execute(
-                "UPDATE turns SET observation_state = 'recorded' "
-                "WHERE role = 'user' AND observation_state IS NULL"
-            )
-            if current_max_purge_id(connection) > seal_max_purge_id:
-                _seal_purged_pending_turns(connection, data_dir, seal_max_purge_id)
-    stamp_observation_seal(connection)
-    return True
+    ]
+
+
+def _plan_observation_repair(
+    connection: sqlite3.Connection, data_dir: Path,
+) -> _ObservationRepair:
+    connection.execute("BEGIN")
+    try:
+        stamp = _observation_stamp(connection)
+        pending = _pending_purge_turns(connection, stamp)
+        digests = (
+            {
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT boundary_digest FROM privacy_purge_events WHERE id > ?", (stamp.sealed_purge_id(),),
+                )
+            }
+            if pending else set[str]()
+        )
+        key_path = owner_key_directory(data_dir, connection) / TOMBSTONE_KEY_FILE
+    finally:
+        connection.rollback()
+
+    if not digests:
+        return _ObservationRepair(stamp, pending, [])
+    key = b""
+    with suppress(OSError):
+        key = confined_data_path(key_path).read_bytes()
+    changes: list[tuple[str, int]] = []
+    for turn, text in pending:
+        if len(text) > MAX_QUOTE_CHARS or len(key) != 32:
+            changes.append(("recorded", turn))
+        elif (match := matches_purge_digest(text, key, digests)) is not None:
+            changes.append(("recorded" if match == "exact" else PURGE_UNRESOLVED, turn))
+    return _ObservationRepair(stamp, pending, changes)
+
+
+@contextmanager
+def observation_write(
+    connection: sqlite3.Connection, data_dir: Path, *, enforce_process: bool = False,
+) -> Generator[None, None, None]:
+    """Apply a current purge decision before writing or publishing observations."""
+    while True:
+        plan = (
+            None if observation_seal_current(connection)
+            else _plan_observation_repair(connection, data_dir)
+        )
+        with _voice_write(connection, enforce_process=enforce_process):
+            if not observation_seal_current(connection):
+                stamp = _observation_stamp(connection)
+                if (
+                    plan is None or plan.stamp != stamp
+                    or plan.pending != _pending_purge_turns(connection, stamp)
+                ):
+                    continue
+                if privacy_history_exists(connection):
+                    version = stamp.seal[0]
+                    connection.execute(
+                        "UPDATE turns SET observation_state = 'recorded' WHERE role = 'user' "
+                        "AND (observation_state IS NULL OR (? < 1 AND observation_state = 'pending'))",
+                        (version,),
+                    )
+                    connection.executemany(
+                        "UPDATE turns SET observation_state = ? WHERE id = ?", plan.changes,
+                    )
+                stamp_observation_seal(connection)
+            yield
+            return
 
 
 def ensure_observation_sources(connection: sqlite3.Connection) -> bool:

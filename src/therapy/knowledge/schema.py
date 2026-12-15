@@ -25,7 +25,7 @@ from uuid import uuid4
 
 from therapy import write_fence
 from therapy.control_format import check_compatibility
-from therapy.database import owner_key_directory
+from therapy.database import owner_key_directory, sqlite_timeout
 from therapy.server.data_marker import confined_data_path, confined_sqlite_path
 from therapy.write_fence import FencedConnection
 
@@ -1132,7 +1132,7 @@ def migrate_database(db_path: Path, *, create_backup: bool = True) -> Path | Non
     backup_failed = False
     try:
         db_path = confined_sqlite_path(db_path)
-        connection = sqlite3.connect(db_path, timeout=30.0, factory=FencedConnection)
+        connection = sqlite3.connect(db_path, timeout=sqlite_timeout(30.0), factory=FencedConnection)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         # `journal_mode=WAL` is persisted in the DB header, not per connection,

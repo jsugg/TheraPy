@@ -5,7 +5,9 @@ from __future__ import annotations
 import fcntl
 import os
 import sqlite3
-from contextlib import closing
+from collections.abc import Generator
+from contextlib import closing, contextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Final
 
@@ -14,6 +16,51 @@ from therapy.control_format import check_compatibility
 
 LEGACY_DATABASE_NAME: Final = "therapy.db"
 DATABASE_NAME: Final = "therapy-v2.db"
+
+
+_busy_limit_ms: ContextVar[int | None] = ContextVar("sqlite_busy_limit_ms", default=None)
+
+
+@contextmanager
+def sqlite_time_limit(milliseconds: int) -> Generator[None, None, None]:
+    """Apply a shorter lock wait to connections opened by this operation."""
+    previous = _busy_limit_ms.get()
+    token = _busy_limit_ms.set(milliseconds if previous is None else min(previous, milliseconds))
+    try:
+        yield
+    finally:
+        _busy_limit_ms.reset(token)
+
+
+def sqlite_timeout(default_seconds: float) -> float:
+    limit = _busy_limit_ms.get()
+    return default_seconds if limit is None else min(default_seconds, limit / 1000)
+
+
+@contextmanager
+def sqlite_busy_timeout(
+    connection: sqlite3.Connection, milliseconds: int | None = None,
+) -> Generator[None, None, None]:
+    """Bound this call's lock wait on a cached connection and restore the prior value."""
+    limit = _busy_limit_ms.get()
+    if limit is not None:
+        milliseconds = limit if milliseconds is None else min(limit, milliseconds)
+    if milliseconds is None:
+        yield
+        return
+    previous = int(connection.execute("PRAGMA busy_timeout").fetchone()[0])
+    connection.execute(f"PRAGMA busy_timeout={int(milliseconds)}")
+    try:
+        yield
+    finally:
+        with suppress(sqlite3.Error):
+            connection.execute(f"PRAGMA busy_timeout={previous}")
+
+
+def sqlite_contention(error: sqlite3.Error) -> bool:
+    return (getattr(error, "sqlite_errorcode", 0) & 0xFF) in {
+        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+    }
 
 
 def database_path(data_dir: Path) -> Path:

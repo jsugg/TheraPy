@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import time
 import wave
+from collections import Counter
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
@@ -25,6 +26,9 @@ from therapy.database import (
     LEGACY_DATABASE_NAME,
     open_database_path,
     owner_key_directory,
+    sqlite_contention,
+    sqlite_time_limit,
+    sqlite_timeout,
 )
 from therapy.dialogue.outreach import ProactivityService
 from therapy.dialogue.styles import (
@@ -55,13 +59,14 @@ from therapy.memory.store import (
     EMOTION_REDACTION_TRIGGER,
     OBSERVATION_SEAL_VERSION,
     PENDING_SER_DELETES,
+    PURGE_UNRESOLVED,
     emotion_parent_words,
     emotion_readings_exist,
     ensure_observation_sources,
     matches_purge_digest,
     observation_seal_current,
+    observation_write,
     privacy_history_exists,
-    repair_observation_seal,
     stamp_observation_seal,
 )
 from therapy.perception.ser_switch import emotion_enabled
@@ -84,6 +89,9 @@ MAX_RESTORE_BYTES: Final = 512 * 1024 * 1024
 _ID_CHUNK: Final = 500
 _ERASE_CHECKPOINT_TRIES: Final = 5
 _ERASE_CHECKPOINT_WAIT_MS: Final = 1000
+_EXPORT_BUSY_MS: Final = 1500
+# Older readers take their unsealed fallback for archives with unresolved purges.
+_UNRESOLVED_PURGE_SEAL: Final = 3
 
 
 class DataExportRetry(RuntimeError):
@@ -91,6 +99,18 @@ class DataExportRetry(RuntimeError):
 
     def __init__(self) -> None:
         super().__init__("Observation recovery is waiting for a write. Retry the export.")
+
+
+@contextmanager
+def export_database_access() -> Generator[None, None, None]:
+    """Bound SQLite lock waits, including first-use service construction."""
+    with sqlite_time_limit(_EXPORT_BUSY_MS):
+        try:
+            yield
+        except sqlite3.Error as error:
+            if sqlite_contention(error):
+                raise DataExportRetry() from error
+            raise
 
 
 class DataPartialErase(RuntimeError):
@@ -508,42 +528,94 @@ def _archived_preferences(value: object) -> dict[str, str | float]:
     }
 
 
+def _archive_timestamp(value: object) -> datetime | None:
+    if isinstance(value, str):
+        with suppress(ValueError):
+            stamp = datetime.fromisoformat(value)
+            if stamp.tzinfo is not None:
+                return stamp
+    return None
+
+
 def _reject_incomplete_observation_export(
     tables: Mapping[str, list[dict[str, object]]],
     turns: Mapping[int, dict[str, object]],
+    observations: Mapping[int, dict[str, object]],
     recorded: set[int],
+    links: Mapping[int, int],
     key: bytes | None,
 ) -> None:
     # Versions that track provenance could export with a stale seal and omit owed
     # observations. Legacy archives with no provenance retain their restore policy.
-    digests = {str(row.get("boundary_digest")) for row in tables["privacy_purge_events"]}
+    events = tables["privacy_purge_events"]
     rules = [
         str(row["value"]).casefold()
         for row in tables["boundaries"]
         if row.get("kind") == "never_store" and row.get("value")
     ]
-    if not digests and not rules:
+    if not events and not rules:
         return
-    by_session: dict[object, list[dict[str, object]]] = {}
-    for observation in tables["observation_inbox"]:
-        by_session.setdefault(observation.get("session_id"), []).append(observation)
+
+    def identity(row: Mapping[str, object]) -> tuple[object, str, object]:
+        return row.get("session_id"), str(row.get("text") or "").strip(), row.get("language")
+
+    unkeyed: Counter[tuple[object, str, object]] = Counter()
+    keyed: dict[tuple[object, str, object], list[dict[str, object]]] = {}
+    for observation_id, observation in observations.items():
+        if observation_id in links or not isinstance(observation.get("session_id"), str):
+            continue
+        group = identity(observation)
+        if observation.get("client_turn_id") is None:
+            unkeyed[group] += 1
+        else:
+            keyed.setdefault(group, []).append(observation)
+    covered = recorded.union(links.values())
+    outstanding: dict[tuple[object, str, object], list[dict[str, object]]] = {}
     for turn_id, turn in turns.items():
-        words = str(turn.get("text") or "").strip()
+        group = identity(turn)
+        words = group[1]
         if (
-            turn_id in recorded
-            or not words
-            or len(words) > MAX_QUOTE_CHARS
+            turn_id in covered or not words or len(words) > MAX_QUOTE_CHARS
             or any(rule in words.casefold() for rule in rules)
-            or any(
-                UserModel.observation_matches_turn(observation, turn)
-                for observation in by_session.get(turn.get("session_id"), ())
-            )
-            or (key is not None and len(key) == 32 and matches_purge_digest(words, key, digests))
         ):
             continue
-        raise _SnapshotRejection(
-            "format", "Archive may be missing observations. Run the export again before restoring."
-        )
+        candidates = keyed.get(group, [])
+        for index, observation in enumerate(candidates):
+            if UserModel.observation_matches_turn(observation, turn):
+                candidates.pop(index)
+                break
+        else:
+            outstanding.setdefault(group, []).append(turn)
+
+    dated_events = [
+        (stamp, str(event.get("boundary_digest")))
+        for event in events
+        if (stamp := _archive_timestamp(event.get("created_at"))) is not None
+    ]
+    for group, owed in outstanding.items():
+        missing = len(owed) - unkeyed[group]
+        if missing <= 0:
+            continue
+        if key is not None and len(key) == 32:
+            words = group[1]
+            matches: dict[frozenset[str], bool] = {}
+            for turn in owed:
+                recorded_at = _archive_timestamp(turn.get("ts"))
+                if recorded_at is None:
+                    continue
+                digests = frozenset(
+                    digest for event_at, digest in dated_events if event_at >= recorded_at
+                )
+                if digests not in matches:
+                    matches[digests] = matches_purge_digest(words, key, digests) == "exact"
+                if matches[digests]:
+                    missing -= 1
+                    if missing == 0:
+                        break
+        if missing:
+            raise _SnapshotRejection(
+                "format", "Archive may be missing observations. Run the export again before restoring."
+            )
 
 
 def _export_preferences(connection: sqlite3.Connection) -> dict[str, str | float]:
@@ -589,37 +661,31 @@ class DataSovereignty:
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
-        connection = sqlite3.connect(confined_sqlite_path(self.db_path), timeout=30.0)
+        connection = sqlite3.connect(confined_sqlite_path(self.db_path), timeout=sqlite_timeout(30.0))
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA foreign_keys=ON")
-            connection.execute("PRAGMA busy_timeout=30000")
             yield connection
         finally:
             connection.close()
 
     def _repair_observation_seal(self) -> None:
-        with self._connect() as connection, connection:
-            if observation_seal_current(connection):
-                return
-            connection.execute("PRAGMA busy_timeout=1500")
-            connection.execute("BEGIN IMMEDIATE")
-            repair_observation_seal(connection, data_dir=self.data_dir)
+        with self._connect() as connection:
+            if not observation_seal_current(connection):
+                with observation_write(connection, self.data_dir):
+                    pass
 
+    @export_database_access()
     def export_snapshot(self) -> dict[str, object]:
         """Return complete inspectable personal rows and owner-owned source/audio files."""
         model = cast(UserModel | None, getattr(self, "model", None))
         if model is not None:
             try:
                 self._repair_observation_seal()
-            except sqlite3.OperationalError as error:
-                if (getattr(error, "sqlite_errorcode", 0) & 0xFF) not in {
-                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
-                }:
+                model.drain_pending_turn_observations(busy_timeout_ms=_EXPORT_BUSY_MS)
+            except sqlite3.Error as error:
+                if not sqlite_contention(error):
                     raise
-            else:
-                with suppress(OSError, sqlite3.Error):
-                    model.drain_pending_turn_observations(busy_timeout_ms=1500)
         with _sovereignty_stage("export", "tables"):
             with self._connect() as connection:
                 connection.execute("BEGIN")
@@ -729,8 +795,21 @@ class DataSovereignty:
         if preferences:
             snapshot["preferences"] = preferences
         snapshot["recorded_turn_ids"] = recorded_turn_ids
+        unresolved_purges = sorted(
+            tid for turn in raw_turns
+            if turn.get("role") == "user" and turn.get("observation_state") == PURGE_UNRESOLVED
+            and type(tid := turn.get("id")) is int
+        )
         if sealed:
-            snapshot["observation_seal_version"] = OBSERVATION_SEAL_VERSION
+            snapshot["observation_seal_version"] = (
+                _UNRESOLVED_PURGE_SEAL if unresolved_purges else OBSERVATION_SEAL_VERSION
+            )
+        if unresolved_purges:
+            snapshot["unresolved_purge_turn_ids"] = unresolved_purges
+            snapshot["observation_warning"] = (
+                "An older privacy rule lost its original whitespace. The listed recordings "
+                "remain in the backup, and their observations are withheld from memory."
+            )
         user_turns = {
             turn.get("id"): turn for turn in raw_turns if turn.get("role") == "user"
         }
@@ -1031,10 +1110,20 @@ class DataSovereignty:
                     )
                 source_links[observation] = raw_turn
                 linked_turns.add(raw_turn)
-        observations_sealed = listed and raw_seal == OBSERVATION_SEAL_VERSION
+        unresolved_purges = _archive_ids(snapshot, "unresolved_purge_turn_ids", user_turns.keys())
+        if unresolved_purges and (
+            raw_seal != _UNRESOLVED_PURGE_SEAL or not listed or not tables["privacy_purge_events"]
+            or set(unresolved_purges).intersection(recorded_turn_ids)
+            or set(unresolved_purges).intersection(source_links.values())
+        ):
+            raise _SnapshotRejection("format", "Invalid unresolved purge observations")
+        observations_sealed = listed and (
+            raw_seal == OBSERVATION_SEAL_VERSION
+            or (raw_seal == _UNRESOLVED_PURGE_SEAL and bool(unresolved_purges))
+        )
         if not observations_sealed and listed and "observation_source_turns" in snapshot:
             _reject_incomplete_observation_export(
-                tables, user_turns, set(recorded_turn_ids) | set(source_links.values()),
+                tables, user_turns, observations, set(recorded_turn_ids), source_links,
                 files.get(TOMBSTONE_KEY_FILE),
             )
         return partial(
@@ -1046,6 +1135,7 @@ class DataSovereignty:
             preferences=preferences,
             target_restore_token=target_restore_token,
             recorded_turn_ids=recorded_turn_ids,
+            unresolved_purge_turn_ids=unresolved_purges,
             # Only this version's seal with a validated list says which turns
             # are done; anything else takes the fallback.
             observations_sealed=observations_sealed,
@@ -1070,6 +1160,7 @@ class DataSovereignty:
         preferences: Mapping[str, str | float] | None = None,
         target_restore_token: str | None = None,
         recorded_turn_ids: tuple[int, ...] = (),
+        unresolved_purge_turn_ids: tuple[int, ...] = (),
         observations_sealed: bool = False,
         source_links: Mapping[int, int] | None = None,
         ambiguous_turn_ids: tuple[int, ...] = (),
@@ -1114,6 +1205,7 @@ class DataSovereignty:
                 if observation_states:
                     if observations_sealed:
                         _record_turns(connection, recorded_turn_ids)
+                        _record_turns(connection, unresolved_purge_turn_ids, state=PURGE_UNRESOLVED)
                     rules = [
                         str(row["value"]).casefold()
                         for row in connection.execute(
@@ -1579,12 +1671,14 @@ def _archive_ids(
     return tuple(sorted(set(cast(list[int], raw))))
 
 
-def _record_turns(connection: sqlite3.Connection, turn_ids: Sequence[int]) -> None:
+def _record_turns(
+    connection: sqlite3.Connection, turn_ids: Sequence[int], *, state: str = "recorded",
+) -> None:
     for start in range(0, len(turn_ids), _ID_CHUNK):
         chunk = turn_ids[start : start + _ID_CHUNK]
         connection.execute(
-            f"UPDATE turns SET observation_state = 'recorded' WHERE id IN ({','.join('?' for _ in chunk)})",  # noqa: S608 - placeholders only
-            chunk,
+            f"UPDATE turns SET observation_state = ? WHERE id IN ({','.join('?' for _ in chunk)})",  # noqa: S608 - placeholders only
+            (state, *chunk),
         )
 
 

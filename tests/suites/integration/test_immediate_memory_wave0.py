@@ -5351,18 +5351,18 @@ def _r14_purge_event(data: DataSovereignty, rule: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("rule", "key_available", "delivered"),
+    ("rule", "key_available", "repaired_state"),
     [
-        ("remembered", True, False),
-        ("member", True, False),
-        ("my remembered words", True, False),
-        ("Zebra", True, True),
-        ("Zebra", False, False),
+        ("remembered", True, "recorded"),
+        ("member", True, "recorded"),
+        ("my remembered words", True, "purge_unresolved"),
+        ("Zebra", True, "pending"),
+        ("Zebra", False, "recorded"),
     ],
     ids=["word", "substring", "phrase", "unrelated", "missing-key"],
 )
 def test_r14_purge_since_seal_keeps_pending_voice_out_of_memory(
-    tmp_path: Path, rule: str, key_available: bool, delivered: bool
+    tmp_path: Path, rule: str, key_available: bool, repaired_state: str,
 ) -> None:
     from therapy.knowledge.schema import TOMBSTONE_KEY_FILE
 
@@ -5379,10 +5379,15 @@ def test_r14_purge_since_seal_keeps_pending_voice_out_of_memory(
         (tmp_path / TOMBSTONE_KEY_FILE).unlink()
 
     reopened = DataSovereignty(tmp_path)
-    assert _user_states(tmp_path, sid) == {turn: "pending" if delivered else "recorded"}
+    assert _user_states(tmp_path, sid) == {turn: repaired_state}
     assert _seal_row(tmp_path) == (OBSERVATION_SEAL_VERSION, "original", 1)
-    assert _exported_notes(reopened.export_snapshot(), sid) == ([(words, None)] if delivered else [])
-    assert _user_states(tmp_path, sid) == {turn: "recorded"}
+    archive = reopened.export_snapshot()
+    delivered = repaired_state == "pending"
+    assert _exported_notes(archive, sid) == ([(words, None)] if delivered else [])
+    assert _user_states(tmp_path, sid) == {turn: "recorded" if delivered else repaired_state}
+    assert archive.get("unresolved_purge_turn_ids") == (
+        [turn] if repaired_state == "purge_unresolved" else None
+    )
 
 
 def test_startup_delivers_completed_members_pending_voice(
@@ -5766,3 +5771,379 @@ def test_legacy_retry_adopts_new_observation_after_ambiguous_rows_expire(tmp_pat
     assert _replay_legacy(data.model, sid, turn) == row
     assert _notes(tmp_path, sid) == [(row, f"http-turn:{sid}:{turn}")]
     assert data.export_snapshot()["observation_source_turns"] == {str(row): turn}
+
+
+def _pending_recording(data: DataSovereignty, sid: str, words: str) -> int:
+    turn = data.store.add_turn(sid, "user", "voice", "en", words, pending_observation=True)
+    data.store.commit_answer(sid, turn, "voice", "en", "Thanks.")
+    return turn
+
+
+@pytest.mark.parametrize("missing", ["linked-twin", "unlinked-twins", "older-purge"])
+def test_http_restore_rejects_unsealed_archive_without_distinct_current_evidence(
+    data_dir: Path, missing: str,
+) -> None:
+    import json
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.server import app as server_app
+
+    data = DataSovereignty(data_dir)
+    if missing == "older-purge":
+        _purge(data.model, "violin")
+        time.sleep(0.002)
+    sid = data.store.create_session()
+    words = "I started playing the violin today."
+    first = _pending_recording(data, sid, words)
+    if missing != "older-purge":
+        _pending_recording(data, sid, words)
+        if missing == "unlinked-twins":
+            _pending_recording(data, sid, words)
+    _r14_purge_event(data, "Zebra")
+    _reset_app_singletons()
+    try:
+        with TestClient(server_app.app) as raw:
+            client = cast(HttpTestClient, raw)
+            response = client.get("/api/data/export")
+            assert response.status_code == 200
+            backup = cast(dict[str, object], response.json())
+            before = _exported_notes(backup, sid)
+            expected_count = {"linked-twin": 2, "unlinked-twins": 3, "older-purge": 1}[missing]
+            assert before == [(words, None)] * expected_count
+            generation = data.store.transcript_generation()
+            backup.pop("observation_seal_version")
+            backup["recorded_turn_ids"] = [first] if missing == "linked-twin" else []
+            tables = cast(dict[str, list[dict[str, object]]], backup["tables"])
+            rows = tables["observation_inbox"]
+            tables["observation_inbox"] = rows[:1] if missing != "older-purge" else []
+            backup["observation_source_turns"] = (
+                {str(rows[0]["id"]): first} if missing == "linked-twin" else {}
+            )
+            rejected = client.post(
+                "/api/data/restore",
+                files={"file": ("backup.json", json.dumps(backup).encode("utf-8"), "application/json")},
+            )
+            assert rejected.status_code == 422
+            assert data.store.transcript_generation() == generation
+            after = client.get("/api/data/export")
+            assert after.status_code == 200
+            assert cast(dict[str, object], after.json())["observation_source_turns"] == (
+                cast(dict[str, object], response.json())["observation_source_turns"]
+            )
+            assert _exported_notes(cast(dict[str, object], after.json()), sid) == before
+    finally:
+        _reset_app_singletons()
+
+
+@pytest.mark.parametrize("original_writers", ["ac", "bd"])
+def test_pruned_r18_retry_keeps_earlier_same_text_observations_unassigned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, original_writers: str,
+) -> None:
+    from therapy.knowledge import user_model
+
+    data = DataSovereignty(tmp_path)
+    sid, turns, original = _r10_four_turn_history(data, original_writers)
+    a = turns["a"]
+    key = f"http-turn:{sid}:{a}"
+    retry = data.model.add_observation(_PORTO, session_id=sid, language="en", client_turn_id=key)
+    assert retry is not None
+    with closing(_owner_db(tmp_path)) as connection, connection:
+        connection.execute("UPDATE turns SET observation_state = 'recorded' WHERE id = ?", (a,))
+        connection.execute(
+            "INSERT INTO observation_sources (observation_id, turn_id) VALUES (?, ?)", (retry, a),
+        )
+    expected = [(row, None) for row in original]
+    assert _notes(tmp_path, sid) == [*expected, (retry, key)]
+    with monkeypatch.context() as patch:
+        patch.setattr(user_model, "_utc_now", lambda: "2001-01-01T00:00:00+00:00")
+        data.model.mark_observations_processed([*original, retry])
+    assert data.model.prune_processed_observations() == 1
+    assert _notes(tmp_path, sid) == expected
+
+    data.restore_snapshot(data.export_snapshot())
+    for name in "bcd":
+        _replay_legacy(data.model, sid, turns[name])
+        assert _notes(tmp_path, sid)[:2] == expected
+    assert set(_user_states(tmp_path, sid).values()) == {"recorded"}
+    links = cast(dict[str, int], data.export_snapshot()["observation_source_turns"])
+    assert all(str(row) not in links for row in original)
+
+
+def test_cold_cli_export_reports_sqlite_contention(
+    data_dir: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+    import time
+
+    from therapy.memory.__main__ import main
+
+    data = DataSovereignty(data_dir)
+    sid = data.store.create_session()
+    words = "I walk along the river."
+    _pending_recording(data, sid, words)
+    _r14_purge_event(data, "Zebra")
+    path = data_dir / "owner-backup.json"
+    with closing(_owner_db(data_dir)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        assert main(["export", "--output", str(path)]) != 0
+        assert time.monotonic() - started < 8
+    error = capsys.readouterr().err
+    assert "retry" in error.casefold()
+    assert "Traceback" not in error
+    assert not path.exists()
+    assert main(["export", "--output", str(path)]) == 0
+    assert _exported_notes(cast(dict[str, object], json.loads(path.read_bytes())), sid) == [(words, None)]
+
+
+@pytest.mark.parametrize("normal_services", [False, True], ids=["deterministic", "normal"])
+def test_first_http_export_reports_sqlite_contention(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch, normal_services: bool,
+) -> None:
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.server import app as server_app
+
+    _reset_app_singletons()
+    try:
+        with TestClient(server_app.app, raise_server_exceptions=False) as raw:
+            client = cast(HttpTestClient, raw)
+            if normal_services:
+                monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+            data = DataSovereignty(data_dir)
+            sid = data.store.create_session()
+            words = "I walk along the river."
+            _pending_recording(data, sid, words)
+            _r14_purge_event(data, "Zebra")
+            with closing(_owner_db(data_dir)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                started = time.monotonic()
+                busy = client.get("/api/data/export")
+                assert busy.status_code == 503
+                assert "retry" in busy.text.casefold()
+                assert time.monotonic() - started < 8
+            exported = client.get("/api/data/export")
+            assert exported.status_code == 200
+            assert _exported_notes(cast(dict[str, object], exported.json()), sid) == [(words, None)]
+    finally:
+        _reset_app_singletons()
+
+
+def test_cold_export_keeps_real_sqlite_error_distinct(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.database import database_path
+    from therapy.memory.__main__ import main
+    from therapy.server import app as server_app
+
+    invalid = data_dir / "invalid"
+    invalid.mkdir()
+    database_path(invalid).write_bytes(b"not a SQLite database" * 32)
+
+    _reset_app_singletons()
+    try:
+        with TestClient(server_app.app, raise_server_exceptions=False) as raw:
+            client = cast(HttpTestClient, raw)
+            with monkeypatch.context() as patch:
+                patch.setenv("THERAPY_DATA_DIR", str(invalid))
+                with pytest.raises(sqlite3.DatabaseError, match="file is not a database"):
+                    main(["export", "--output", str(invalid / "backup.json")])
+            monkeypatch.setattr(server_app, "_data", lambda: DataSovereignty(invalid))
+            response = client.get("/api/data/export")
+            assert response.status_code == 500
+            assert "retry" not in response.text.casefold()
+    finally:
+        _reset_app_singletons()
+
+
+def _reopen_purge_replay(data: DataSovereignty, turn: int) -> None:
+    # Replay the new event against a pending turn whose older seal predates it.
+    with closing(_owner_db(data.data_dir)) as connection, connection:
+        connection.execute("UPDATE observation_seal SET max_purge_id = 0")
+        connection.execute("UPDATE turns SET observation_state = 'pending' WHERE id = ?", (turn,))
+
+
+@pytest.mark.parametrize(
+    ("rule", "words", "literal_match"),
+    [
+        ("blue  bird", "We saw a blue bird today.", False),
+        ("blue bird", "We saw a blue\tbird today.", False),
+        ("blue  bird", "We saw a blue  bird today.", True),
+        ("blue\tbird", "We saw a blue\tbird today.", True),
+    ],
+)
+def test_new_purge_events_replay_literal_whitespace(
+    tmp_path: Path, rule: str, words: str, literal_match: bool,
+) -> None:
+    data = DataSovereignty(tmp_path)
+    sid = data.store.create_session()
+    turn = _pending_recording(data, sid, words)
+    _purge(data.model, rule)
+    _reopen_purge_replay(data, turn)
+    archive = data.export_snapshot()
+    assert "unresolved_purge_turn_ids" not in archive
+    assert _exported_notes(archive, sid) == ([] if literal_match else [(words, None)])
+
+
+@pytest.mark.parametrize(
+    ("rule", "words"),
+    [
+        ("blue  bird", "We saw a blue bird today."),
+        ("blue bird", "We saw a blue\tbird today."),
+        ("blue bird", "We saw a blue bird today."),
+    ],
+    ids=["double-space-rule", "tab-in-recording", "possible-exact-match"],
+)
+def test_legacy_purge_whitespace_preserves_unresolved_recording_in_backup(
+    tmp_path: Path, rule: str, words: str,
+) -> None:
+    data = DataSovereignty(tmp_path)
+    sid = data.store.create_session()
+    turn = _pending_recording(data, sid, words)
+    _r14_purge_event(data, rule)
+    for _ in range(2):
+        data.model.drain_pending_turn_observations()
+        data.model.add_observation(words, session_id=sid, language="en", source_turn_id=turn)
+        archive = data.export_snapshot()
+        assert archive["unresolved_purge_turn_ids"] == [turn]
+        assert "whitespace" in str(archive["observation_warning"]).casefold()
+        assert turn not in cast(list[int], archive["recorded_turn_ids"])
+        assert _exported_notes(archive, sid) == []
+        tables = cast(dict[str, list[dict[str, object]]], archive["tables"])
+        assert [(row["id"], row["text"]) for row in tables["turns"] if row["role"] == "user"] == [
+            (turn, words),
+        ]
+        data.restore_snapshot(archive)
+
+
+def test_long_purge_repair_allows_concurrent_session_creation_and_rechecks_watermark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Collection
+    from concurrent.futures import ThreadPoolExecutor
+    from random import Random
+    from threading import Event
+
+    from therapy.memory import store
+
+    data = DataSovereignty(tmp_path)
+    sid = data.store.create_session()
+    rng = Random(42)
+    vocabulary = "walking station neighbor afternoon important dinner yesterday".split()
+    words = " ".join(rng.choices(vocabulary, k=2000))[:7999] + "茶"
+    assert len(words) == 8000
+    _pending_recording(data, sid, words)
+    for rule in ("Zebra", "trombone", "cactus"):
+        _r14_purge_event(data, rule)
+    started, release = Event(), Event()
+    match_purge = store.matches_purge_digest
+
+    def pause_matching(
+        text: str, key: bytes, digests: Collection[str],
+    ) -> store.PurgeDigestMatch | None:
+        if not started.is_set():
+            started.set()
+            assert release.wait(15)
+        return match_purge(text, key, digests)
+
+    monkeypatch.setattr(store, "matches_purge_digest", pause_matching)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        export = pool.submit(data.export_snapshot)
+        try:
+            assert started.wait(5)
+            assert pool.submit(data.store.create_session).result(timeout=3)
+            _r14_purge_event(data, "茶")
+        finally:
+            release.set()
+        archive = export.result(timeout=60)
+    assert _exported_notes(archive, sid) == []
+    assert "unresolved_purge_turn_ids" not in archive
+
+
+@pytest.mark.parametrize("historical", [True, False], ids=["legacy-digest", "literal-digest"])
+@pytest.mark.parametrize("match", [True, False], ids=["expanded-match", "expanded-near-miss"])
+def test_purge_replay_preserves_late_threefold_literal_match(
+    tmp_path: Path, match: bool, historical: bool,
+) -> None:
+    data = DataSovereignty(tmp_path)
+    sid = data.store.create_session()
+    rule = "ﬃ" * 1000
+    suffix = rule if match else rule[:-1] + "ﬂ"
+    words = "x" * 7000 + suffix
+    turn = _pending_recording(data, sid, words)
+    if historical:
+        _r14_purge_event(data, rule)
+    else:
+        _purge(data.model, rule)
+        _reopen_purge_replay(data, turn)
+    archive = data.export_snapshot()
+    assert _exported_notes(archive, sid) == ([] if match else [(words, None)])
+
+
+def test_purge_repair_rechecks_generation_with_reused_event_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Collection
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from therapy.knowledge.schema import TOMBSTONE_KEY_FILE
+    from therapy.memory import store
+
+    data = DataSovereignty(tmp_path)
+    sid = data.store.create_session()
+    _pending_recording(data, sid, "I bought some tea.")
+    _r14_purge_event(data, "Zebra")
+    started, release = Event(), Event()
+    match_purge = store.matches_purge_digest
+
+    def pause_matching(
+        text: str, key: bytes, digests: Collection[str],
+    ) -> store.PurgeDigestMatch | None:
+        if not started.is_set():
+            started.set()
+            assert release.wait(15)
+        return match_purge(text, key, digests)
+
+    monkeypatch.setattr(store, "matches_purge_digest", pause_matching)
+    token = "a" * 32
+    key_root = tmp_path / ".owner-keys" / token
+    key_root.mkdir(parents=True)
+    (key_root / TOMBSTONE_KEY_FILE).write_bytes((tmp_path / TOMBSTONE_KEY_FILE).read_bytes())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        export = pool.submit(data.export_snapshot)
+        try:
+            assert started.wait(5)
+            with closing(_owner_db(tmp_path)) as connection, connection:
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS owner_restore_generation "
+                    "(id INTEGER PRIMARY KEY, token TEXT NOT NULL)"
+                )
+                connection.execute("INSERT INTO owner_restore_generation VALUES (1, ?)", (token,))
+                connection.execute(
+                    "UPDATE privacy_purge_events SET boundary_digest = ?",
+                    (data.model.digest("boundary:tea"),),
+                )
+        finally:
+            release.set()
+        archive = export.result(timeout=15)
+    assert data.store.transcript_generation() == token
+    assert _exported_notes(archive, sid) == []

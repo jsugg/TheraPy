@@ -13,7 +13,7 @@ import re
 import sqlite3
 import threading
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -21,7 +21,12 @@ from typing import Literal, NotRequired, Protocol, TypedDict, cast
 from uuid import uuid4
 
 from therapy.control_format import check_compatibility
-from therapy.database import open_database_path, owner_key_directory
+from therapy.database import (
+    open_database_path,
+    owner_key_directory,
+    sqlite_busy_timeout,
+    sqlite_timeout,
+)
 from therapy.knowledge.schema import (
     CLAIM_STATUSES,
     EDGE_TYPES,
@@ -255,23 +260,6 @@ def _fact_kind_to_type(kind: str) -> str:
     return mapping.get(kind, "pattern")
 
 
-@contextmanager
-def _busy_timeout(
-    connection: sqlite3.Connection, milliseconds: int | None
-) -> Generator[None, None, None]:
-    """Bound this call's lock wait on a cached connection, then restore the old bound."""
-    if milliseconds is None:
-        yield
-        return
-    previous = int(connection.execute("PRAGMA busy_timeout").fetchone()[0])
-    connection.execute(f"PRAGMA busy_timeout={int(milliseconds)}")
-    try:
-        yield
-    finally:
-        with suppress(sqlite3.Error):
-            connection.execute(f"PRAGMA busy_timeout={previous}")
-
-
 def _matching_size(
     adjacency: Mapping[int, Sequence[int]],
     turns: Iterable[int],
@@ -341,17 +329,18 @@ class UserModel:
         connection = getattr(self._thread_local, "conn", None)
         if connection is None:
             connection = sqlite3.connect(
-                confined_sqlite_path(self._db_path), timeout=30.0, factory=FencedConnection
+                confined_sqlite_path(self._db_path), timeout=sqlite_timeout(30.0), factory=FencedConnection
             )
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys=ON")
-            connection.execute("PRAGMA busy_timeout=30000")
             connection.execute("PRAGMA synchronous=NORMAL")
+            connection.execute("PRAGMA busy_timeout=30000")
             # Disable auto-checkpoint; maintenance truncates the WAL explicitly.
             connection.execute("PRAGMA wal_autocheckpoint=0")
             self._thread_local.conn = connection
         try:
-            yield connection
+            with sqlite_busy_timeout(connection):
+                yield connection
         except Exception:
             # Drop a handle that may be locked or corrupted; the next call
             # reopens clean. Swallowing the error would leave a bad conn cached.
@@ -497,19 +486,18 @@ class UserModel:
             "file": 0,
             "turn": 0,
         }
-        from therapy.memory.store import repair_observation_seal, stamp_observation_seal
+        from therapy.memory.store import (
+            literal_purge_digest,
+            observation_write,
+            stamp_observation_seal,
+        )
 
         try:
             with self._connect() as connection:
-                with connection:
-                    sealed = kind == "never_store" and self._has_observation_state(
-                        connection
-                    )
-                    if sealed:
-                        # Settle what the seal no longer vouches for before this
-                        # purge becomes part of the history it names.
-                        connection.execute("BEGIN IMMEDIATE")
-                        repair_observation_seal(connection, data_dir=self.data_dir)
+                sealed = kind == "never_store" and self._has_observation_state(connection)
+                with connection, (
+                    observation_write(connection, self.data_dir) if sealed else nullcontext()
+                ):
                     connection.execute(
                         """
                         INSERT INTO boundaries (kind, value, created_at)
@@ -537,7 +525,7 @@ class UserModel:
                             ) VALUES (?, ?, ?, ?, ?, ?)
                             """,
                             (
-                                self.digest(f"boundary:{value}"),
+                                literal_purge_digest(self._tombstone_key, value),
                                 counts["graph_claims_removed"],
                                 counts["inbox_rows_removed"],
                                 counts["summaries_removed"],
@@ -742,7 +730,7 @@ class UserModel:
                 """
                 SELECT id, text FROM turns
                 WHERE role = 'user'
-                  AND (observation_state IS NULL OR observation_state = 'pending')
+                  AND (observation_state IS NULL OR observation_state IN ('pending', 'purge_unresolved'))
                 """
             )
             if pattern in str(row["text"] or "").casefold()
@@ -859,8 +847,9 @@ class UserModel:
         if not text or len(text) > MAX_QUOTE_CHARS:
             return None
         from therapy.memory.store import (
+            PURGE_UNRESOLVED,
             ensure_observation_sources,
-            repair_observation_seal,
+            observation_write,
         )
 
         def _mark_turn_recorded(
@@ -883,9 +872,13 @@ class UserModel:
                     (observation, source),
                 )
 
-        with self._connect() as connection, _busy_timeout(connection, busy_timeout_ms):
-            with connection:
-                connection.execute("BEGIN IMMEDIATE")
+        with self._connect() as connection, sqlite_busy_timeout(connection, busy_timeout_ms):
+            has_obs_state = self._has_observation_state(connection)
+            with connection, (
+                observation_write(connection, self.data_dir) if has_obs_state else nullcontext()
+            ):
+                if not has_obs_state:
+                    connection.execute("BEGIN IMMEDIATE")
                 if expected_generation is not None:
                     from therapy.database import owner_generation
 
@@ -898,9 +891,6 @@ class UserModel:
                     ).fetchone()
                     if session_row is None:
                         return None
-                has_obs_state = self._has_observation_state(connection)
-                if has_obs_state and require_pending_source_turn:
-                    repair_observation_seal(connection, data_dir=self.data_dir)
                 linked = ensure_observation_sources(connection)
                 source = source_turn_id
                 legacy_source = False
@@ -928,6 +918,8 @@ class UserModel:
                         if turn_row["observation_state"] is not None
                         else None
                     )
+                    if obs_state == PURGE_UNRESOLVED:
+                        return None
                     if obs_state == "recorded":
                         if client_turn_id is not None:
                             done_obs = connection.execute(
@@ -1401,7 +1393,7 @@ class UserModel:
 
         pending_rows: list[tuple[int, str, str, str | None, str, str | None]] = []
         effective_generation: str | None = expected_generation
-        with self._connect() as connection, _busy_timeout(connection, busy_timeout_ms):
+        with self._connect() as connection, sqlite_busy_timeout(connection, busy_timeout_ms):
             connection.execute("BEGIN")
             try:
                 if not self._has_observation_state(connection):
@@ -1592,33 +1584,50 @@ class UserModel:
                     if self._table_exists(connection, "observation_sources")
                     else set[int]()
                 )
+                def group(row: sqlite3.Row) -> tuple[str, str, str | None]:
+                    return (
+                        str(row["session_id"]), str(row["text"] or "").strip(),
+                        cast(str | None, row["language"]),
+                    )
+
                 open_groups: set[tuple[str, str, str | None]] = set()
                 if self._has_observation_state(connection):
                     open_groups = {
-                        (
-                            str(row["session_id"]),
-                            str(row["text"] or "").strip(),
-                            cast(str | None, row["language"]),
-                        )
+                        group(row)
                         for row in connection.execute(
                             "SELECT session_id, text, language FROM turns "
                             "WHERE role = 'user' AND observation_state IS NULL"
                         )
                     }
                 # An unowned row stays while a legacy turn of its words may still
-                # settle against it.
-                doomed = [
-                    int(row["id"])
-                    for row in expired
-                    if row["client_turn_id"] is not None
-                    or int(row["id"]) in linked
-                    or (
-                        str(row["session_id"]),
-                        str(row["text"] or "").strip(),
-                        cast(str | None, row["language"]),
+                # settle against it. An expiring keyed retry can also be evidence
+                # that an earlier unowned row has more than one possible writer.
+                doomed: list[int] = []
+                retired_retries: dict[tuple[str, str, str | None], int] = {}
+                for row in expired:
+                    row_id = int(row["id"])
+                    cohort = group(row)
+                    if row["client_turn_id"] is not None and cohort in open_groups:
+                        retired_retries[cohort] = max(row_id, retired_retries.get(cohort, 0))
+                    if row["client_turn_id"] is not None or row_id in linked or cohort not in open_groups:
+                        doomed.append(row_id)
+                if retired_retries:
+                    from therapy.memory.store import ensure_observation_sources
+
+                    ensure_observation_sources(connection)
+                    connection.executemany(
+                        "INSERT OR IGNORE INTO ambiguous_observations (observation_id) VALUES (?)",
+                        [
+                            (row_id,)
+                            for row in connection.execute(
+                                "SELECT id, session_id, text, language FROM observation_inbox "
+                                "WHERE client_turn_id IS NULL AND id < ?",
+                                (max(retired_retries.values()),),
+                            )
+                            if (row_id := int(row["id"])) not in linked
+                            and row_id < retired_retries.get(group(row), 0)
+                        ],
                     )
-                    not in open_groups
-                ]
                 for start in range(0, len(doomed), 500):
                     chunk = doomed[start : start + 500]
                     connection.execute(

@@ -20,7 +20,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from therapy.control_format import check_compatibility
-from therapy.database import open_database_path, owner_key_directory
+from therapy.database import open_database_path, owner_key_directory, sqlite_timeout
 from therapy.dialogue.proactive import CHANNELS, CHECK_IN, GREETING, PUSH
 from therapy.knowledge.research import ReadingSuggestion, ResearchKB
 from therapy.knowledge.schema import migrate_database
@@ -457,11 +457,10 @@ class ProactivityService:
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
-        connection = sqlite3.connect(confined_sqlite_path(self.db_path), timeout=30.0)
+        connection = sqlite3.connect(confined_sqlite_path(self.db_path), timeout=sqlite_timeout(30.0))
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA foreign_keys=ON")
-            connection.execute("PRAGMA busy_timeout=30000")
             yield connection
         finally:
             connection.close()
