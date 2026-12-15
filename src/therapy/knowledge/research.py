@@ -282,7 +282,40 @@ _UPLOADS_IN_FLIGHT: set[Path] = set()
 _UPLOADS_IN_FLIGHT_LOCK = threading.Lock()
 
 
-def _upload_in_flight(path: Path) -> bool:
+@contextmanager
+def _upload_creation_gate(data_dir: Path, *, sweep: bool) -> Generator[bool]:
+    """Coordinate `.tmp` creation with sweeps across processes.
+
+    An upload holds a shared lock on `research/` only across creating its `.tmp`
+    and locking that file. A sweep takes a non-blocking exclusive lock and yields
+    whether any upload is inside that creation window (`True`) or not (`False`).
+    """
+    research_dir = confined_data_path(data_dir / "research")
+    if not sweep:
+        research_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        descriptor: int | None = os.open(research_dir, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        descriptor = None
+    if descriptor is None:
+        yield False
+        return
+    try:
+        if sweep:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield True
+            else:
+                yield False
+        else:
+            fcntl.flock(descriptor, fcntl.LOCK_SH)
+            yield True
+    finally:
+        os.close(descriptor)
+
+
+def _upload_in_flight(path: Path, *, upload_creating: bool = False) -> bool:
     """Whether a live upload still writes this temporary; a writer that ended holds no lock on it."""
     with _UPLOADS_IN_FLIGHT_LOCK:
         if path.resolve() in _UPLOADS_IN_FLIGHT:
@@ -295,9 +328,12 @@ def _upload_in_flight(path: Path) -> bool:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         return True
+    else:
+        # An upload never writes bytes before locking its .tmp; an empty unlocked
+        # .tmp seen while another process holds the creation gate may be that upload.
+        return upload_creating and os.fstat(descriptor).st_size == 0
     finally:
         os.close(descriptor)
-    return False
 
 
 def _research_files(data_dir: Path, *, staging: bool) -> list[str]:
@@ -308,15 +344,21 @@ def _research_files(data_dir: Path, *, staging: bool) -> list[str]:
     root = data_dir.resolve()
     sources = (data_dir / "research" / "sources").resolve()
     found: list[str] = []
-    for directory, folders, names in os.walk(sources):
-        here = Path(directory)
-        if not staging:
-            folders.clear()
-        for name in sorted(names):
-            if here == sources and name.startswith(".") and name.endswith(".tmp") and _upload_in_flight(here / name):
-                continue
-            if (here / name).is_file():
-                found.append((here / name).relative_to(root).as_posix())
+    with _upload_creation_gate(data_dir, sweep=True) as upload_creating:
+        for directory, folders, names in os.walk(sources):
+            here = Path(directory)
+            if not staging:
+                folders.clear()
+            for name in sorted(names):
+                if (
+                    here == sources
+                    and name.startswith(".")
+                    and name.endswith(".tmp")
+                    and _upload_in_flight(here / name, upload_creating=upload_creating)
+                ):
+                    continue
+                if (here / name).is_file():
+                    found.append((here / name).relative_to(root).as_posix())
     return found
 
 
@@ -461,10 +503,16 @@ class ResearchKB:
             with _UPLOADS_IN_FLIGHT_LOCK:
                 _UPLOADS_IN_FLIGHT.add(tracked)
             try:
-                descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with _upload_creation_gate(self.data_dir, sweep=False):
+                    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    try:
+                        # Held until the rename, so a sweep tells this upload from one whose process ended.
+                        fcntl.flock(descriptor, fcntl.LOCK_EX)
+                    except BaseException:
+                        temporary.unlink(missing_ok=True)
+                        os.close(descriptor)
+                        raise
                 try:
-                    # Held until the rename, so a sweep tells this upload from one whose process ended.
-                    fcntl.flock(descriptor, fcntl.LOCK_EX)
                     with os.fdopen(descriptor, "wb", closefd=False) as handle:
                         handle.write(data)
                         handle.flush()

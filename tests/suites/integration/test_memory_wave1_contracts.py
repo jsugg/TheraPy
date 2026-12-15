@@ -8539,6 +8539,7 @@ def test_r27_an_upload_in_flight_keeps_its_original_through_a_delete(
 
 
 _R28_UPLOAD = """
+import fcntl
 import os
 import sys
 from contextlib import contextmanager
@@ -8550,19 +8551,40 @@ from tests.suites.integration.test_research import SemanticEmbedder
 from therapy import write_fence
 from therapy.knowledge import research
 
-
-@contextmanager
-def before_rename():
-    if sys.argv[3] == "ends":
-        os._exit(77)
-    print("written", flush=True)
-    sys.stdin.readline()
-    with write_fence.durable():
-        yield
-
-
-research.write_fence = SimpleNamespace(durable=before_rename)
+mode = sys.argv[3]
 kb = research.ResearchKB(Path(sys.argv[1]), embedder=SemanticEmbedder())
+if mode in ("before-lock", "ends-empty"):
+    original_flock = fcntl.flock
+
+    def lock_boundary(fd: int, operation: int) -> None:
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if operation != fcntl.LOCK_EX or path.parent != kb.artifact_dir or path.suffix != ".tmp":
+            original_flock(fd, operation)
+            return
+        if mode == "ends-empty":
+            os._exit(78)
+        print("created", flush=True)
+        sys.stdin.readline()
+        original_flock(fd, operation)
+
+    research.fcntl = SimpleNamespace(
+        flock=lock_boundary,
+        LOCK_EX=fcntl.LOCK_EX,
+        LOCK_SH=fcntl.LOCK_SH,
+        LOCK_NB=fcntl.LOCK_NB,
+    )
+else:
+    @contextmanager
+    def before_rename():
+        if mode == "ends":
+            os._exit(77)
+        print("written", flush=True)
+        sys.stdin.readline()
+        with write_fence.durable():
+            yield
+
+    research.write_fence = SimpleNamespace(durable=before_rename)
+
 kb.ingest_bytes(Path(sys.argv[4]).read_bytes(), "garden.html", "text/html")
 """
 
@@ -8627,24 +8649,39 @@ def test_r28_an_upload_whose_process_ended_leaves_no_copy_and_a_live_one_keeps_i
             assert (holders(root), temporaries(root)) == ([], []), ending
 
     with monkeypatch.context() as mp:
-        root = tmp_path / "live"
+        root = tmp_path / "ends-empty"
         kb, client = _r26_owner(root, mp)
         old_id = int(kb.ingest_bytes(b"<p>Old worksheet.</p>", "old.html", "text/html")["document_id"])
-        with upload_in_child(root, "pauses") as child:
-            assert child.stdin is not None
-            assert child.stdout is not None
-            assert child.stdout.readline() == b"written\n"
-            [temporary] = (root / "research" / "sources").glob("*.tmp")
-            token = client.get(f"/api/research/{old_id}").json()["document"]["edit_token"]
-            deleted = client.delete(f"/api/research/{old_id}", params={"expected_document_token": token})
-            assert deleted.status_code == 200, deleted.text
-            assert temporary.read_bytes() == raw
-            child.stdin.write(b"go\n")
-            child.stdin.flush()
-            assert child.wait(timeout=120) == 0
-        assert [str(row["filename"]) for row in kb.documents()] == ["garden.html"]
-        assert (len(holders(root)), temporaries(root)) == (1, [])
-        assert _r26_exports(client, kb, raw) == (True, True)
+        with upload_in_child(root, "ends-empty") as ended:
+            assert ended.wait(timeout=120) == 78
+        assert len(temporaries(root)) == 1
+        token = client.get(f"/api/research/{old_id}").json()["document"]["edit_token"]
+        deleted = client.delete(f"/api/research/{old_id}", params={"expected_document_token": token})
+        assert deleted.status_code == 200, deleted.text
+        assert temporaries(root) == []
+
+    for mode, ready_line in (("pauses", b"written\n"), ("before-lock", b"created\n")):
+        with monkeypatch.context() as mp:
+            root = tmp_path / f"live-{mode}"
+            kb, client = _r26_owner(root, mp)
+            old_id = int(kb.ingest_bytes(b"<p>Old worksheet.</p>", "old.html", "text/html")["document_id"])
+            with upload_in_child(root, mode) as child:
+                assert child.stdin is not None
+                assert child.stdout is not None
+                assert child.stdout.readline() == ready_line, mode
+                [temporary] = (root / "research" / "sources").glob("*.tmp")
+                token = client.get(f"/api/research/{old_id}").json()["document"]["edit_token"]
+                deleted = client.delete(f"/api/research/{old_id}", params={"expected_document_token": token})
+                assert deleted.status_code == 200, (mode, deleted.text)
+                assert temporary.is_file(), (mode, temporary)
+                if mode == "pauses":
+                    assert temporary.read_bytes() == raw
+                child.stdin.write(b"go\n")
+                child.stdin.flush()
+                assert child.wait(timeout=120) == 0, mode
+            assert [str(row["filename"]) for row in kb.documents()] == ["garden.html"], mode
+            assert (len(holders(root)), temporaries(root)) == (1, []), mode
+            assert _r26_exports(client, kb, raw) == (True, True), mode
 
 
 def test_r28_local_terms_keywords_and_whitespace_decide_erasure_by_meaning(
