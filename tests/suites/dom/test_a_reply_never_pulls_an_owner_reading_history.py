@@ -22,9 +22,9 @@ from collections.abc import Callable
 from typing import cast
 
 import pytest
-from playwright.sync_api import CDPSession
 
 from tests.suites.dom.harness import AppHarness
+from tests.utils.type_contracts import CdpCommands
 
 pytestmark = pytest.mark.dom
 
@@ -147,14 +147,14 @@ ESCAPED = """() => {
 Step = tuple[str, Callable[[AppHarness], None]]
 
 
-def _touch(app: AppHarness, width: int) -> CDPSession | None:
+def _touch(app: AppHarness, width: int) -> CdpCommands | None:
     """A phone width is driven by a finger on Chromium, falling back to wheel elsewhere."""
     if width >= DESKTOP:
         return None
     browser = app.page.context.browser
     if browser is None or browser.browser_type.name != "chromium":
         return None
-    cdp = app.page.context.new_cdp_session(app.page)
+    cdp = cast("CdpCommands", app.page.context.new_cdp_session(app.page))
     cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
     return cdp
 
@@ -182,7 +182,7 @@ def _open_a_long_conversation(app: AppHarness, width: int) -> None:
 
 
 def _touch_drag(
-    cdp: CDPSession, x: float, box_y: float, box_h: float, up: float
+    cdp: CdpCommands, x: float, box_y: float, box_h: float, up: float
 ) -> None:
     """Drag a finger across the transcript using direct CDP touch events.
 
@@ -212,7 +212,7 @@ def _touch_drag(
         remaining -= stroke
 
 
-def _scroll(app: AppHarness, cdp: CDPSession | None, up: float) -> None:
+def _scroll(app: AppHarness, cdp: CdpCommands | None, up: float) -> None:
     """Move the transcript by `up` pixels (negative is down) the way the owner does."""
     box = app.page.locator("#chat").bounding_box()
     assert box is not None
@@ -237,7 +237,7 @@ def _scroll(app: AppHarness, cdp: CDPSession | None, up: float) -> None:
     app.page.evaluate(SCROLL_SETTLED)
 
 
-def _read_back(app: AppHarness, cdp: CDPSession | None) -> dict[str, object]:
+def _read_back(app: AppHarness, cdp: CdpCommands | None) -> dict[str, object]:
     """Scroll well back into the history, and say what is being read there."""
     _scroll(app, cdp, 900)
     place = cast("dict[str, object]", app.page.evaluate(READING))
