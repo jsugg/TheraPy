@@ -5969,7 +5969,10 @@ def test_cold_export_keeps_real_sqlite_error_distinct(
                 patch.setenv("THERAPY_DATA_DIR", str(invalid))
                 with pytest.raises(ControlFormatError, match="Unreadable data control format"):
                     memory_cli.main(["export", "--output", str(invalid / "backup.json")])
-                patch.setattr(control_format, "_database_format", lambda _directory: 0)
+                def _zero_format(_directory: Path) -> int:
+                    return 0
+
+                patch.setattr(control_format, "_database_format", _zero_format)
                 with pytest.raises(sqlite3.DatabaseError, match="file is not a database"):
                     memory_cli.main(["export", "--output", str(invalid / "backup.json")])
                 with export_database_access(), pytest.raises(
