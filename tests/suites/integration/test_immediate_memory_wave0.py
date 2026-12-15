@@ -5657,33 +5657,40 @@ def test_http_export_retries_when_the_seal_goes_stale_after_the_repair_check(
 ) -> None:
     from fastapi.testclient import TestClient
 
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
     from tests.utils.type_contracts import HttpTestClient
     from therapy.server import app as server_app
 
+    _reset_app_singletons()
     data = DataSovereignty(data_dir)
-    with TestClient(server_app.app) as raw:
-        client = cast(HttpTestClient, raw)
-        assert client.get("/api/data/export").status_code == 200
+    try:
+        with TestClient(server_app.app) as raw:
+            client = cast(HttpTestClient, raw)
+            assert client.get("/api/data/export").status_code == 200
 
-        sid = data.store.create_session()
-        words = "I bought a cello."
-        turn = data.store.add_turn(sid, "user", "voice", "en", words, pending_observation=True)
-        repair = DataSovereignty._repair_observation_seal  # pyright: ignore[reportPrivateUsage]
-        with closing(sqlite3.connect(data.db_path, check_same_thread=False)) as writer:
-            def purge_after_check(service: DataSovereignty) -> None:
-                repair(service)
-                _r14_purge_event(service, "Zebra")
-                writer.execute("BEGIN IMMEDIATE")
+            sid = data.store.create_session()
+            words = "I bought a cello."
+            turn = data.store.add_turn(sid, "user", "voice", "en", words, pending_observation=True)
+            repair = DataSovereignty._repair_observation_seal  # pyright: ignore[reportPrivateUsage]
+            with closing(sqlite3.connect(data.db_path, check_same_thread=False)) as writer:
+                def purge_after_check(service: DataSovereignty) -> None:
+                    repair(service)
+                    _r14_purge_event(service, "Zebra")
+                    writer.execute("BEGIN IMMEDIATE")
 
-            with monkeypatch.context() as patch:
-                patch.setattr(DataSovereignty, "_repair_observation_seal", purge_after_check)
-                failed = client.get("/api/data/export")
-                assert failed.status_code == 503
-                assert "retry" in failed.text.casefold()
-        assert _user_states(data_dir, sid) == {turn: "pending"}
-        retried = client.get("/api/data/export")
-        assert retried.status_code == 200
-        assert _exported_notes(cast(Mapping[str, object], retried.json()), sid) == [(words, None)]
+                with monkeypatch.context() as patch:
+                    patch.setattr(DataSovereignty, "_repair_observation_seal", purge_after_check)
+                    failed = client.get("/api/data/export")
+                    assert failed.status_code == 503
+                    assert "retry" in failed.text.casefold()
+            assert _user_states(data_dir, sid) == {turn: "pending"}
+            retried = client.get("/api/data/export")
+            assert retried.status_code == 200
+            assert _exported_notes(cast(Mapping[str, object], retried.json()), sid) == [(words, None)]
+    finally:
+        _reset_app_singletons()
 
 
 def test_restore_refuses_an_incomplete_unsealed_export_after_an_unrelated_purge(
