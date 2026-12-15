@@ -189,11 +189,13 @@ def _require_tombstone_key(data_dir: Path, connection: sqlite3.Connection) -> by
 
     if connection.in_transaction:
         return _create_tombstone_key(data_dir, connection)
-    with connection:
-        connection.execute("BEGIN IMMEDIATE")
+    connection.execute("BEGIN")
+    try:
         key = read_verified_tombstone_key(data_dir, connection)
-        if key is not None:
-            return key
+    finally:
+        connection.rollback()
+    if key is not None:
+        return key
     has_state = any(row[1] == "observation_state" for row in connection.execute("PRAGMA table_info(turns)"))
     if has_state and privacy_history_exists(connection):
         with observation_write(connection, data_dir):
