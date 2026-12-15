@@ -348,6 +348,8 @@ def reconcile_research_sources(
     """
     with research_sources_lock(data_dir, restore=False) as staging:
         sources = (data_dir / "research" / "sources").resolve()
+        referenced: set[Path] = set()
+        queued: list[str] = []
         with connect() as connection:
             if _has_table(connection, "pending_research_unlinks") and _has_table(
                 connection, "research_documents"
@@ -362,9 +364,6 @@ def reconcile_research_sources(
                     str(row[0])
                     for row in connection.execute("SELECT path FROM pending_research_unlinks")
                 ]
-            else:
-                referenced = set()
-                queued = []
         for relative in dict.fromkeys(queued):
             target = (data_dir / relative).resolve()
             if target.is_relative_to(sources) and target not in referenced and target.is_file():
