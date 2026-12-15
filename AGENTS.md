@@ -23,6 +23,11 @@ We shipped defects a user notices in seconds: Android recordings with crackles a
 - A reviewer hunts for what the builder missed: platforms not listed, fallback paths, phone layouts, timing edges, tests that pass with the bug present. Checking only the brief's list is not a review.
 - A reviewer runs the feature the way a user would on the affected platform class and looks at the result.
 
+## Pull requests
+
+- Merge pull requests with regular merge commits by default (`method: "merge"`), preserving bisectable history and stacked-PR ancestry.
+- Never squash-merge unless the owner explicitly asks for it on a specific PR.
+
 ## When a defect reaches the owner
 
 It is a process failure. Add the test that would have caught it and the review check that was missing, and record both in the ledger (`docs/qa-ledger.md`).
