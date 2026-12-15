@@ -19,9 +19,20 @@ import pytest
 from tests.utils.type_contracts import HttpTestClient
 from therapy.data import DataSovereignty
 from therapy.dialogue.policy import rehydrated_turns
-from therapy.knowledge.user_model import UserModel
+from therapy.knowledge.user_model import BoundaryPreview, UserModel
 from therapy.memory import MemoryStore
 from therapy.memory.store import OBSERVATION_SEAL_VERSION
+
+
+def _add_approved_boundary(client: HttpTestClient, rule: dict[str, str]) -> None:
+    response = client.post("/api/graph/boundaries/preview", json=rule)
+    assert response.status_code == 200, response.text
+    preview = cast(BoundaryPreview, response.json()["preview"])
+    applied = client.post(
+        "/api/graph/boundaries",
+        json={**rule, "expected_approval_token": preview["approval_token"]},
+    )
+    assert applied.status_code == 200, applied.text
 
 
 def _msg_content(message: object) -> str:
@@ -3184,7 +3195,7 @@ def test_r13_export_restore_generation_replay_suppression_legacy_pair_and_wire_k
             c3 = cast(HttpTestClient, raw_c3)
             sid3 = server_app._text_turn_service().store.create_session()  # pyright: ignore[reportPrivateUsage]
             bnd = {"kind": "never_store", "value": "Lyra"}
-            assert c3.post("/api/graph/boundaries", json=bnd).status_code == 200
+            _add_approved_boundary(c3, bnd)
             body3 = {
                 "session_id": sid3,
                 "language": "en",
@@ -3462,7 +3473,7 @@ def test_r14_purge_pending_legacy_restore_same_session_crash_and_boundary_order(
                 c1 = cast(HttpTestClient, raw_c1)
                 svc1 = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
                 if existing_rule:
-                    assert c1.post("/api/graph/boundaries", json=bnd).status_code == 200
+                    _add_approved_boundary(c1, bnd)
                 sid1 = svc1.store.create_session()
                 gen1 = svc1.store.transcript_generation()
                 # Accept directly (simulating crash before in-memory observation worker runs).
@@ -3480,7 +3491,7 @@ def test_r14_purge_pending_legacy_restore_same_session_crash_and_boundary_order(
             with TestClient(server_app.app) as raw_c1b:
                 c1b = cast(HttpTestClient, raw_c1b)
                 if not existing_rule:
-                    assert c1b.post("/api/graph/boundaries", json=bnd).status_code == 200
+                    _add_approved_boundary(c1b, bnd)
                 assert (
                     c1b.request("DELETE", "/api/graph/boundaries", json=bnd).status_code
                     == 200
@@ -3656,7 +3667,7 @@ def test_r14_purge_pending_legacy_restore_same_session_crash_and_boundary_order(
             c4 = cast(HttpTestClient, raw_c4)
             svc4 = server_app._text_turn_service()  # pyright: ignore[reportPrivateUsage]
             bnd4 = {"kind": "never_store", "value": "Rio"}
-            assert c4.post("/api/graph/boundaries", json=bnd4).status_code == 200
+            _add_approved_boundary(c4, bnd4)
             first4 = c4.post(
                 "/api/turn",
                 json={"text": "Rio.", "language": "en", "client_turn_id": "first"},
@@ -3892,7 +3903,7 @@ def test_r15_legacy_purge_r14_restore_orphan_delivery_rtc_exhausted_voice_window
             _make_legacy(sid1, drop_observations=False)
             assert len(_inbox(c1, sid1)) == 3
             upper = {"kind": "never_store", "value": "STRASSE"}
-            assert c1.post("/api/graph/boundaries", json=upper).status_code == 200
+            _add_approved_boundary(c1, upper)
             assert _inbox(c1, sid1) == []
             exp_after_purge = cast(dict[str, object], c1.get("/api/data/export").json())
             user_turn_ids1 = {
@@ -3925,7 +3936,7 @@ def test_r15_legacy_purge_r14_restore_orphan_delivery_rtc_exhausted_voice_window
             # Removing a rule seals a matching turn still unobserved under it
             # (a turn restored from an older archive while the rule was active).
             folded = {"kind": "never_store", "value": "Straße"}
-            assert c1.post("/api/graph/boundaries", json=folded).status_code == 200
+            _add_approved_boundary(c1, folded)
             body1b = {
                 "session_id": sid1,
                 "text": "Meet me at STRASSE Lyra.",
@@ -3951,7 +3962,7 @@ def test_r15_legacy_purge_r14_restore_orphan_delivery_rtc_exhausted_voice_window
             with TestClient(server_app.app) as raw_c2:
                 c2 = cast(HttpTestClient, raw_c2)
                 rule2 = {"kind": "never_store", "value": "Lyra"}
-                assert c2.post("/api/graph/boundaries", json=rule2).status_code == 200
+                _add_approved_boundary(c2, rule2)
                 body2 = {
                     "text": "My violin is named Lyra.",
                     "language": "en",
@@ -4396,7 +4407,7 @@ def test_r16_intermediate_seal_version_live_mic_voice_durability_and_delayed_r10
             svc1.store.commit_answer(sid1, voice1, "text", "en", "Noted.")
             for value in ("Rio", "Lyra"):
                 rule1 = {"kind": "never_store", "value": value}
-                assert c1.post("/api/graph/boundaries", json=rule1).status_code == 200
+                _add_approved_boundary(c1, rule1)
                 assert c1.request("DELETE", "/api/graph/boundaries", json=rule1).status_code == 200
             assert _tables(c1)["privacy_purge_events"]
             assert _inbox(c1, sid1) == []
@@ -4460,7 +4471,7 @@ def test_r16_intermediate_seal_version_live_mic_voice_durability_and_delayed_r10
             _wait_observed(sid2, 1)
             rio2 = _turn_id(svc2.store, "r10-rio")
             rule2 = {"kind": "never_store", "value": "Rio"}
-            assert c2.post("/api/graph/boundaries", json=rule2).status_code == 200
+            _add_approved_boundary(c2, rule2)
             assert c2.request("DELETE", "/api/graph/boundaries", json=rule2).status_code == 200
             newer2 = c2.post(
                 "/api/turn",
@@ -5018,7 +5029,7 @@ def test_r17_archive_seal_authority_and_validation(
                 assert first.status_code == 200, first.text
                 sid = str(first.json()["session_id"])
                 rule = {"kind": "never_store", "value": "Wren"}
-                assert client.post("/api/graph/boundaries", json=rule).status_code == 200
+                _add_approved_boundary(client, rule)
                 assert client.request("DELETE", "/api/graph/boundaries", json=rule).status_code == 200
                 snapshot = cast(dict[str, object], client.get("/api/data/export").json())
                 assert _restore(client, _with_seal({**snapshot, "recorded_turn_ids": []}, seal)) == 200
@@ -7152,6 +7163,12 @@ def test_shipped_graph_tombstones_block_writes_until_original_key_returns(
 
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     _, original, session, src, dst, visible, kept_edge = _shipped_graph_fixture(data_dir)
+    candidate = {
+        "kind": "node",
+        "type": "preference",
+        "statement": _DELETED_NODE,
+        "quotes": [{"text": _DELETED_NODE}],
+    }
     key = data_dir / TOMBSTONE_KEY_FILE
     if key_on_disk == "missing":
         key.unlink()
@@ -7217,7 +7234,7 @@ def test_shipped_graph_tombstones_block_writes_until_original_key_returns(
             model.apply_distillation(
                 session_id=session,
                 extractor_version="shipped-tombstone-retry",
-                candidates=[{"kind": "node", "type": "preference", "statement": _DELETED_NODE}],
+                candidates=[candidate],
                 inbox_ids=[],
             )
         assert _graph_rows(data_dir) == before
@@ -7232,7 +7249,7 @@ def test_shipped_graph_tombstones_block_writes_until_original_key_returns(
     _, nodes, edges = model.apply_distillation(
         session_id=session,
         extractor_version="shipped-tombstone-retry",
-        candidates=[{"kind": "node", "type": "preference", "statement": _DELETED_NODE}],
+        candidates=[candidate],
         inbox_ids=[],
     )
     assert nodes == edges == []

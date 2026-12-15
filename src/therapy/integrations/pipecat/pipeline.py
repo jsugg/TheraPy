@@ -19111,19 +19111,10 @@ async def run_bot(
         async def complete_guarded(
             effective: ReplyDispatch | None, deadline: float,
         ) -> str:
-            from therapy.dialogue.handoff import run_with_handoff_guard
-
-            expected_rev = latest_memory_revision if memory_refreshed else opening_memory_revision
             route = await resolve_chat_route(policy_account_id)
-
-            def _invoke(live_rev: tuple[str, int, int]) -> Coroutine[object, object, str]:
-                if expected_rev is not None and live_rev != expected_rev:
-                    _strip_stale_frame_memory(frame)
-                return complete_policy_reply(lambda: messages(effective), route)
-
             with llm_request_scope(policy_account_id, "chat", deadline):
-                return await run_with_handoff_guard(
-                    store.hold_memory_revision_guard, _invoke, run_worker=run_in_thread,
+                return await _dispatch_with_voice_memory_guard(
+                    frame, lambda: complete_policy_reply(lambda: messages(effective), route)
                 )
 
         if dispatch is None:
@@ -19193,26 +19184,24 @@ async def run_bot(
         if expected_rev is not None and await _read_memory_privacy_revision() != expected_rev:
             _strip_stale_frame_memory(frame)
 
-    async def _dispatch_ordinary_with_memory_guard(
+    async def _dispatch_with_voice_memory_guard[R](
         frame: LLMContextFrame,
-        push_fn: Callable[[], Coroutine[object, object, None]],
-    ) -> None:
+        invoke: Callable[[], Coroutine[object, object, R]],
+    ) -> R:
         from therapy.dialogue.handoff import run_with_handoff_guard
 
-        def _invoke_ordinary(
-            live_rev: tuple[str, int, int],
-        ) -> Coroutine[object, object, None]:
-            expected_rev = (
-                latest_memory_revision if memory_refreshed else opening_memory_revision
-            )
-            if expected_rev is not None and live_rev != expected_rev:
-                _strip_stale_frame_memory(frame)
-            return push_fn()
+        if not any(_is_memory_note(message) for message in frame.context.get_messages()):
+            return await invoke()
 
-        await run_with_handoff_guard(
-            store.hold_memory_revision_guard,
-            _invoke_ordinary,
-            run_worker=run_in_thread,
+        expected_rev = latest_memory_revision if memory_refreshed else opening_memory_revision
+
+        def _invoke(live_rev: tuple[str, int, int] | None) -> Coroutine[object, object, R]:
+            if live_rev is None or live_rev != expected_rev:
+                _strip_stale_frame_memory(frame)
+            return invoke()
+
+        return await run_with_handoff_guard(
+            store.hold_memory_revision_guard, _invoke, run_worker=run_in_thread,
         )
 
     pipeline = Pipeline(
@@ -19239,7 +19228,7 @@ async def run_bot(
                 prepare_shared=_prepare_shared_reply,
                 prepare_voice_reply=turn_relay.prepare_voice_reply,
                 validate_memory=_validate_request_memory,
-                dispatch_with_memory_guard=_dispatch_ordinary_with_memory_guard,
+                dispatch_with_memory_guard=_dispatch_with_voice_memory_guard,
                 dispatch_reconnect=reply_ledger.dispatch_reconnect,
                 on_dropped=_let_go_of_a_dropped_request,
                 floor=floor_hold,

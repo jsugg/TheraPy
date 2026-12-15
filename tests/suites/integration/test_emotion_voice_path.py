@@ -24,6 +24,7 @@ from tests.suites.integration import test_voice_turn_pipeline as voice
 from tests.utils.fake_ser import FakeAnalyser, ser_record
 from tests.utils.type_contracts import MetricCall
 from therapy.integrations.pipecat import pipeline
+from therapy.knowledge.user_model import UserModel
 from therapy.memory import MemoryStore
 from therapy.memory.store import EmotionAnchor, RowDict
 from therapy.perception.ser_adapter import SWITCH, Analyser, EmotionReadings, Reading
@@ -473,12 +474,19 @@ def test_a_ready_note_cannot_follow_replacement_audio_or_words(
     assert store.emotion_readings(row) == []
 
 
+@pytest.mark.parametrize("pin_writer", [False, True], ids=["available", "held"])
 def test_a_ready_note_dispatches_while_a_writer_holds_the_committed_database(
-    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, pin_writer: bool,
 ) -> None:
-    seen, _ = _voice_turn(monkeypatch, data_dir, FakeAnalyser(), pin_writer=True)
-    assert len(seen) == 1
-    assert any("voice may sound sad" in str(message) for message in seen[0])
+    goal = "Plant orange tulips in the garden"
+    assert UserModel(data_dir).add_user_statement("goal", goal) is not None
+
+    seen, _ = _voice_turn(monkeypatch, data_dir, FakeAnalyser(), pin_writer=pin_writer)
+
+    (messages,) = seen
+    assert any("voice may sound sad" in str(message) for message in messages)
+    assert messages[-1] == {"role": "user", "content": WORDS}
+    assert any(goal in str(message.get("content")) for message in messages) is (not pin_writer)
 
 
 def test_a_failed_anchor_read_preserves_the_reply_without_the_note(

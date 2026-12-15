@@ -10,6 +10,10 @@ import numpy as np
 from therapy.knowledge.context import ContextAssembler, ContextBudget, TurnContext
 from therapy.knowledge.distill import DistillResult, distill_session
 from therapy.knowledge.embeddings import EmbeddingMetadata
+from therapy.knowledge.insight import (
+    deferred_insight_delivery,
+    reflection_surfaced_in_reply,
+)
 from therapy.knowledge.research import ResearchKB
 from therapy.knowledge.user_model import UserModel
 from therapy.memory import MemoryStore
@@ -164,13 +168,51 @@ class AcceptanceAgent:
         from therapy.observability.model import WorkloadClass
         from therapy.observability.telemetry import run_in_thread
 
-        context = await run_in_thread(
-            WorkloadClass.REALTIME, self.context.assemble, text, active_session
+        generation = self.store.transcript_generation()
+        with deferred_insight_delivery(expected_generation=generation):
+            context = await run_in_thread(
+                WorkloadClass.REALTIME,
+                self.context.assemble,
+                text,
+                active_session,
+                require_stored_session=True,
+            )
+        answer = self.store.commit_answer(
+            active_session,
+            user_turn_id,
+            "text",
+            language,
+            self.llm.respond(text, context),
+            expected_generation=generation,
         )
-        reply = self.llm.respond(text, context)
-        reply = self.store.commit_answer(
-            active_session, user_turn_id, "text", language, reply
-        ).text
+        insight = context["insight"]
+        resolution = context["resolution"]
+        if answer.inserted and answer.verdict == "won":
+            if insight is not None and reflection_surfaced_in_reply(answer.text, insight):
+                await run_in_thread(
+                    WorkloadClass.REALTIME,
+                    self.context.insights.commit_delivery,
+                    insight["insight_id"],
+                    insight["delivery_token"],
+                    active_session,
+                    require_stored_session=True,
+                    expected_generation=generation,
+                    delivery_turn_id=answer.turn_id,
+                )
+            if resolution is not None and (state := resolution["state"]) in (
+                "confirmed", "rejected", "snoozed"
+            ):
+                resolution = await run_in_thread(
+                    WorkloadClass.REALTIME,
+                    self.context.insights.commit_resolution,
+                    resolution["id"],
+                    state,
+                    active_session,
+                    expected_generation=generation,
+                    reply_turn_id=answer.turn_id,
+                    user_text=text,
+                    require_stored_assistant=True,
+                )
         distilled: DistillResult | None = None
         if finalize:
             summary = f"The user said: {text}"
@@ -185,11 +227,9 @@ class AcceptanceAgent:
                 extractor_version="acceptance-script-v1",
             )
             self.store.set_auto_title(active_session, "Acceptance conversation")
-        insight = context["insight"]
-        resolution = context["resolution"]
         return AgentTurnResult(
             session_id=active_session,
-            reply=reply,
+            reply=answer.text,
             memory_note=context["note"],
             insight=dict(insight) if insight is not None else None,
             resolution=dict(resolution) if resolution is not None else None,

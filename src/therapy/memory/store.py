@@ -45,6 +45,7 @@ from therapy.database import (
     open_database_path,
     owner_generation,
     sqlite_busy_timeout,
+    sqlite_contention,
     sqlite_timeout,
 )
 from therapy.dialogue.persona import persona_for
@@ -5696,12 +5697,18 @@ class MemoryStore:
             _snapshot_immediate.reset(token)
 
     @contextmanager
-    def hold_memory_revision_guard(self) -> Generator[tuple[str, int, int], None, None]:
-        """Hold an off-loop BEGIN IMMEDIATE read of owner memory revision across provider entry."""
+    def hold_memory_revision_guard(self) -> Generator[tuple[str, int, int] | None, None, None]:
+        """Hold the memory revision stable at voice handoff, or yield None if a writer is active."""
         from therapy.database import owner_memory_revision as db_owner_memory_revision
 
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self._connect() as connection, sqlite_busy_timeout(connection, 50):
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if not sqlite_contention(exc):
+                    raise
+                yield None
+                return
             try:
                 yield db_owner_memory_revision(connection)
             finally:

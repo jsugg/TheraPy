@@ -24,6 +24,7 @@ from therapy.knowledge.insight import InsightService, deferred_insight_delivery
 from therapy.knowledge.research import ResearchKB
 from therapy.knowledge.user_model import UserModel
 from therapy.memory import MemoryStore, finalizer
+from therapy.memory.store import RowDict
 from therapy.voice import floor
 
 
@@ -3880,22 +3881,22 @@ def test_r15_erasure_binding_roles_cancellation_html_history_and_offline_filenam
     assert prev4["research_documents"] == 1
     assert data4.model.add_boundary("never_store", "cobalt", expected_total=prev4["total"])["research_documents_removed"] == 1
 
-    # 6. R15 P2 #6: TextTurnService runs resolved_http_history off the asyncio event loop.
+    # 6. R15 P2 #6: TextTurnService reads history and pending voice off the event loop.
     d6 = tmp_path / "r15-history-offloop"
     d6.mkdir()
     data6 = DataSovereignty(d6)
     sid6 = data6.store.create_session()
     hist_on_loop: list[bool] = []
-    orig_hist6 = data6.store.resolved_http_history
+    orig_hist6 = data6.store.resolved_http_history_with_pending_voice
 
-    def _spy_hist(s: str, tid: int) -> list[dict[str, object]]:
+    def _spy_hist(s: str, tid: int) -> tuple[list[RowDict], bool]:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
             hist_on_loop.append(False)
         else:
             hist_on_loop.append(True)
-        return orig_hist6(s, tid)  # type: ignore[return-value]
+        return orig_hist6(s, tid)
 
     svc6 = TextTurnService(
         store=data6.store,
@@ -3904,7 +3905,7 @@ def test_r15_erasure_binding_roles_cancellation_html_history_and_offline_filenam
         responder=_Reply3(),
     )
     with monkeypatch.context() as mp:
-        mp.setattr(data6.store, "resolved_http_history", _spy_hist)
+        mp.setattr(data6.store, "resolved_http_history_with_pending_voice", _spy_hist)
         assert asyncio.run(svc6.turn("Hello", "en", session_id=sid6)).reply == "Okay."
     assert hist_on_loop == [False]
 

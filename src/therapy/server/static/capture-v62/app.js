@@ -10755,9 +10755,9 @@ $("boundary-form").addEventListener("submit", async (event) => {
             });
             descText = I18n.t("neverStorePreviewMixedDesc", {
               derived: derivedLabel,
-              derivedKind,
+              derivedKind: derivedKind,
               docs: docsLabel,
-              origKind,
+              origKind: origKind,
               value: boundary.value,
               samples: samplesText,
             });
@@ -10776,7 +10776,7 @@ $("boundary-form").addEventListener("submit", async (event) => {
           }
           if (unverifiedCount > 0) {
             const filenames = (preview.unverified_research_filenames || []).map((name) => `• ${name}`).join("\n");
-            const notice = I18n.t("neverStoreUnverifiedDesc", { filenames });
+            const notice = I18n.t("neverStoreUnverifiedDesc", { filenames: filenames });
             descText = descText ? `${descText}\n\n${notice}` : notice;
           }
           if (attempt > 0) {
