@@ -1005,7 +1005,7 @@ class UserModel:
         set[int],
         list[int],
         dict[str, set[str]],
-        list[object],
+        Sequence[object],
         list[_UnverifiedFingerprint],
         int,
         list[str],
