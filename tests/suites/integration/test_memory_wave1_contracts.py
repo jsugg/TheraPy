@@ -8680,12 +8680,12 @@ def test_r28_an_upload_whose_process_ended_leaves_no_copy_and_a_live_one_keeps_i
             root = tmp_path / f"live-{mode}"
             kb, client = _r26_owner(root, mp)
             old_id = int(kb.ingest_bytes(b"<p>Old worksheet.</p>", "old.html", "text/html")["document_id"])
-            abandoned: set[Path] = set()
+            abandoned_paths: set[Path] = set()
             if mode == "simultaneous":
                 with upload_in_child(root, "ends", lost) as ended:
                     assert ended.wait(timeout=120) == 77
-                abandoned = set(kb.artifact_dir.glob("*.tmp"))
-                [full_temporary] = abandoned
+                abandoned_paths = set(kb.artifact_dir.glob("*.tmp"))
+                [full_temporary] = abandoned_paths
                 assert full_temporary.read_bytes() == lost
             with upload_in_child(root, mode) as child:
                 try:
@@ -8693,7 +8693,7 @@ def test_r28_an_upload_whose_process_ended_leaves_no_copy_and_a_live_one_keeps_i
                     assert child.stdout is not None
                     assert select.select([child.stdout], [], [], 120)[0], mode
                     assert child.stdout.readline() == ready_line, mode
-                    [temporary] = set(kb.artifact_dir.glob("*.tmp")) - abandoned
+                    [temporary] = set(kb.artifact_dir.glob("*.tmp")) - abandoned_paths
                     expected_bytes = raw if mode == "pauses" else b""
                     assert temporary.read_bytes() == expected_bytes, mode
                     token = client.get(f"/api/research/{old_id}").json()["document"]["edit_token"]
@@ -8701,7 +8701,7 @@ def test_r28_an_upload_whose_process_ended_leaves_no_copy_and_a_live_one_keeps_i
                     assert deleted.status_code == 200, (mode, deleted.text)
                     assert temporary.is_file(), (mode, temporary)
                     assert temporary.read_bytes() == expected_bytes, mode
-                    assert not any(path.exists() for path in abandoned), (mode, abandoned)
+                    assert not any(path.exists() for path in abandoned_paths), (mode, abandoned_paths)
                     child.stdin.write(b"go\n")
                     child.stdin.flush()
                     assert child.wait(timeout=120) == 0, mode

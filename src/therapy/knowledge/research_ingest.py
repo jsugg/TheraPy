@@ -857,9 +857,13 @@ class _JSONLDTerm:
     scope: object = _NO_JSON_LD_CONTEXT
 
 
+def _empty_json_ld_terms() -> dict[str, _JSONLDTerm]:
+    return {}
+
+
 @dataclass(frozen=True, slots=True)
 class _JSONLDContext:
-    terms: dict[str, _JSONLDTerm] = field(default_factory=dict)
+    terms: dict[str, _JSONLDTerm] = field(default_factory=_empty_json_ld_terms)
     previous: _JSONLDContext | None = None
 
 
@@ -874,8 +878,9 @@ def _json_ld_context(active: _JSONLDContext, local: object, *, propagate: bool =
     previous = active.previous
     if not propagate and previous is None:
         previous = active
-    terms = dict(active.terms)
-    for entry in cast(list[object], local) if isinstance(local, list) else [local]:
+    terms: dict[str, _JSONLDTerm] = dict(active.terms)
+    entries: list[object] = cast(list[object], local) if isinstance(local, list) else [local]
+    for entry in entries:
         if entry is None:
             terms.clear()
             if propagate:
@@ -890,11 +895,11 @@ def _json_ld_context(active: _JSONLDContext, local: object, *, propagate: bool =
                     spec = cast(dict[str, object], definition)
                     iri = spec.get("@id", spec.get("@reverse", term))
                     container = spec.get("@container")
-                    containers = cast(list[object], container) if isinstance(container, list) else [container]
+                    containers: list[object] = cast(list[object], container) if isinstance(container, list) else [container]
                     terms[term] = _JSONLDTerm(
                         iri if isinstance(iri, str) else term,
                         link=spec.get("@type") in ("@id", "@vocab"),
-                        mapped=any(isinstance(entry, str) and entry in _JSON_LD_MAP_CONTAINERS for entry in containers),
+                        mapped=any(isinstance(item, str) and item in _JSON_LD_MAP_CONTAINERS for item in containers),
                         scope=spec.get("@context", _NO_JSON_LD_CONTEXT),
                     )
                 else:
