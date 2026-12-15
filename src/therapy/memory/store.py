@@ -6177,9 +6177,9 @@ def privacy_history_exists(connection: sqlite3.Connection) -> bool:
     ).fetchone() is not None
 
 
-#: Every user turn's observation_state is authoritative from this version on,
-#: for the generation and purge history the seal row names.
-OBSERVATION_SEAL_VERSION: Final = 2
+#: The seal certifies observation_state for its generation and purge history.
+#: Version 3 rechecks historical purges with unknown withdrawal times.
+OBSERVATION_SEAL_VERSION: Final = 3
 
 
 def ensure_observation_seal_schema(connection: sqlite3.Connection) -> None:
@@ -6400,7 +6400,7 @@ class _ObservationStamp(NamedTuple):
 
     def sealed_purge_id(self) -> int:
         version, sealed_generation, purge_id = self.seal
-        return purge_id if version >= 1 and sealed_generation == self.generation else 0
+        return purge_id if version == OBSERVATION_SEAL_VERSION and sealed_generation == self.generation else 0
 
 
 class _ObservationRepair(NamedTuple):
@@ -6419,7 +6419,7 @@ def _observation_stamp(connection: sqlite3.Connection) -> _ObservationStamp:
 def _pending_purge_turns(
     connection: sqlite3.Connection, stamp: _ObservationStamp,
 ) -> list[_PendingPurgeTurn]:
-    if stamp.seal[0] >= 1 and stamp.purge_id <= stamp.sealed_purge_id():
+    if stamp.purge_id <= stamp.sealed_purge_id():
         return []
     return [
         _PendingPurgeTurn(int(row[0]), str(row[1] or "").strip(), parse_purge_timestamp(row[2]))
@@ -6464,15 +6464,20 @@ def _plan_observation_repair(
 
     if not events:
         return _ObservationRepair(stamp, pending, events, [])
-    key = b""
-    with suppress(OSError):
-        key = confined_data_path(key_path).read_bytes()
+    key_path = confined_data_path(key_path)
+    try:
+        key = key_path.read_bytes()
+    except FileNotFoundError:
+        key = None
+    else:
+        if len(key) != 32:
+            raise RuntimeError(f"Invalid tombstone key length in {key_path}")
     changes: list[tuple[str, _PendingPurgeTurn]] = []
     for turn in pending:
         confirmed, unknown = applicable_purge_digests(events, turn.created_at)
         if not confirmed and not unknown:
             continue
-        if len(turn.words) > MAX_QUOTE_CHARS or len(key) != 32:
+        if len(turn.words) > MAX_QUOTE_CHARS or key is None:
             changes.append(("recorded", turn))
         elif (state := purge_observation_state(turn.words, key, confirmed, unknown)) is not None:
             changes.append((state, turn))

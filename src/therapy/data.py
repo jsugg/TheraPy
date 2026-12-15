@@ -57,7 +57,6 @@ from therapy.memory.store import (
     EMOTION_READINGS,
     EMOTION_READINGS_SCHEMA,
     EMOTION_REDACTION_TRIGGER,
-    OBSERVATION_SEAL_VERSION,
     PENDING_SER_DELETES,
     PURGE_UNRESOLVED,
     PurgeEvent,
@@ -94,6 +93,8 @@ _ID_CHUNK: Final = 500
 _ERASE_CHECKPOINT_TRIES: Final = 5
 _ERASE_CHECKPOINT_WAIT_MS: Final = 1000
 _EXPORT_BUSY_MS: Final = 1500
+# Archive seal versions are independent of the local database repair version.
+_OBSERVATION_ARCHIVE_SEAL: Final = 2
 # Older readers take their unsealed fallback for archives with unresolved purges.
 _UNRESOLVED_PURGE_SEAL: Final = 3
 
@@ -841,7 +842,7 @@ class DataSovereignty:
         )
         if sealed:
             snapshot["observation_seal_version"] = (
-                _UNRESOLVED_PURGE_SEAL if unresolved_purges else OBSERVATION_SEAL_VERSION
+                _UNRESOLVED_PURGE_SEAL if unresolved_purges else _OBSERVATION_ARCHIVE_SEAL
             )
         if unresolved_purges:
             snapshot["unresolved_purge_turn_ids"] = unresolved_purges
@@ -1157,10 +1158,10 @@ class DataSovereignty:
         ):
             raise _SnapshotRejection("format", "Invalid unresolved purge observations")
         observations_sealed = listed and (
-            raw_seal == OBSERVATION_SEAL_VERSION
+            raw_seal == _OBSERVATION_ARCHIVE_SEAL
             or (raw_seal == _UNRESOLVED_PURGE_SEAL and bool(unresolved_purges))
         )
-        if listed and raw_seal == OBSERVATION_SEAL_VERSION:
+        if listed and raw_seal == _OBSERVATION_ARCHIVE_SEAL:
             # A version 2 export dropped withheld states it did not recognize.
             recovered, unresolved_purges = _recover_legacy_purge_states(
                 tables, user_turns, set(recorded_turn_ids).union(source_links.values()),
@@ -1182,8 +1183,6 @@ class DataSovereignty:
             target_restore_token=target_restore_token,
             recorded_turn_ids=recorded_turn_ids,
             unresolved_purge_turn_ids=unresolved_purges,
-            # Only this version's seal with a validated list says which turns
-            # are done; anything else takes the fallback.
             observations_sealed=observations_sealed,
             source_links=source_links,
             ambiguous_turn_ids=ambiguous_turn_ids,

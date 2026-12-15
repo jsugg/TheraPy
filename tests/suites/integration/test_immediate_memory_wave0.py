@@ -4467,7 +4467,7 @@ def test_r16_intermediate_seal_version_live_mic_voice_durability_and_delayed_r10
                         "UPDATE turns SET observation_state = NULL WHERE id = ?", (rio2,)
                     )
             snap2 = cast(dict[str, object], c2.get("/api/data/export").json())
-            assert snap2["observation_seal_version"] == OBSERVATION_SEAL_VERSION
+            assert snap2["observation_seal_version"] == 2
             recorded2 = cast(list[int], snap2["recorded_turn_ids"])
             assert recorded2
             assert rio2 not in recorded2
@@ -4509,7 +4509,7 @@ def test_r16_intermediate_seal_version_live_mic_voice_durability_and_delayed_r10
                     )
                     conn3.execute("DELETE FROM observation_inbox WHERE session_id = ?", (sid3,))
             snap3 = cast(dict[str, object], c3.get("/api/data/export").json())
-            assert snap3["observation_seal_version"] == OBSERVATION_SEAL_VERSION
+            assert snap3["observation_seal_version"] == 2
             assert snap3["recorded_turn_ids"] == []
             assert cast(dict[str, list[object]], snap3["tables"])["privacy_purge_events"] == []
             assert _post_restore(c3, snap3) == 200
@@ -4967,7 +4967,8 @@ def test_r17_archive_seal_authority_and_validation(
         snapshot = cast(Mapping[str, object], client.get("/api/data/export").json())
         return [text for text, _ in _exported_notes(snapshot, sid)]
 
-    untrusted: list[object] = ["missing", 0, 1, OBSERVATION_SEAL_VERSION + 1]
+    archive_seal = 2
+    untrusted: list[object] = ["missing", 0, 1, archive_seal + 1]
 
     def _with_seal(snapshot: Mapping[str, object], seal: object) -> dict[str, object]:
         archive = {k: v for k, v in snapshot.items() if k != "observation_seal_version"}
@@ -4978,7 +4979,7 @@ def test_r17_archive_seal_authority_and_validation(
     # A clean archive whose turn missed its observation: an ID list the seal does
     # not vouch for is ignored, so the retry repairs the observation; under this
     # version's seal the list is honored.
-    for seal in [*untrusted, OBSERVATION_SEAL_VERSION]:
+    for seal in [*untrusted, archive_seal]:
         with monkeypatch.context() as mp:
             root = _fresh(mp, f"clean-{seal}")
             with TestClient(server_app.app) as raw:
@@ -4992,16 +4993,16 @@ def test_r17_archive_seal_authority_and_validation(
                     connection.execute("UPDATE turns SET observation_state = NULL")
                     connection.execute("DELETE FROM observation_inbox")
                 snapshot = cast(dict[str, object], client.get("/api/data/export").json())
-                assert snapshot["observation_seal_version"] == OBSERVATION_SEAL_VERSION
+                assert snapshot["observation_seal_version"] == archive_seal
                 assert snapshot["recorded_turn_ids"] == []
                 [turn] = list(_user_states(root, sid))
                 archive = _with_seal({**snapshot, "recorded_turn_ids": [turn]}, seal)
                 assert _restore(client, archive) == 200
                 replay = client.post("/api/turn", json={**body, "session_id": sid})
                 assert replay.status_code == 200, replay.text
-                if seal != OBSERVATION_SEAL_VERSION:
+                if seal != archive_seal:
                     _observed(root, sid, 1)
-                expected = [] if seal == OBSERVATION_SEAL_VERSION else ["Rio."]
+                expected = [] if seal == archive_seal else ["Rio."]
                 assert _texts(client, sid) == expected, seal
 
     # After a purge, an archive whose seal is not this version takes the fallback:
@@ -5056,7 +5057,7 @@ def test_r17_archive_seal_authority_and_validation(
                 ("recorded_turn_ids", [assistant]),
                 ("observation_seal_version", None),
                 ("observation_seal_version", True),
-                ("observation_seal_version", str(OBSERVATION_SEAL_VERSION)),
+                ("observation_seal_version", "2"),
                 ("observation_source_turns", None),
                 ("observation_source_turns", [[observation, turn]]),
                 ("observation_source_turns", {observation: str(turn)}),
@@ -5656,7 +5657,7 @@ def test_cli_export_retries_stale_seal_and_round_trips_pending_observation(
 
     assert main(["export", "--output", str(output)]) == 0
     snapshot = cast(Mapping[str, object], json.loads(output.read_text(encoding="utf-8")))
-    assert snapshot["observation_seal_version"] == OBSERVATION_SEAL_VERSION
+    assert snapshot["observation_seal_version"] == 2
     assert _exported_notes(snapshot, sid) == [(words, None)]
     assert main(["restore", "--input", str(output), "--yes"]) == 0
     assert _exported_notes(DataSovereignty(data_dir).export_snapshot(), sid) == [(words, None)]
@@ -6203,6 +6204,7 @@ def test_r20_archive_restore_recovers_withheld_observation_warning(
         _r14_purge_event(source, "blue  bird")
     snapshot = source.export_snapshot()
     warning = "withdrawal time" if active_at_accept else "whitespace"
+    assert snapshot["observation_seal_version"] == 3
     assert snapshot["unresolved_purge_turn_ids"] == [turn]
     assert warning in str(snapshot["observation_warning"]).casefold()
     assert snapshot["recorded_turn_ids"] == []
@@ -6242,6 +6244,7 @@ def test_r20_archive_restore_recovers_withheld_observation_warning(
     response = http.get("/api/data/export")
     assert response.status_code == 200, response.text
     result = cast(dict[str, object], response.json())
+    assert result["observation_seal_version"] == 3
     assert result["unresolved_purge_turn_ids"] == [turn]
     assert warning in str(result["observation_warning"]).casefold()
     assert _exported_notes(result, sid) == []
@@ -6439,6 +6442,75 @@ def test_legacy_purge_with_unknown_withdrawal(
     assert _user_states(root, sid) == expected_states
 
 
+@pytest.mark.parametrize("entry", ["export", "http-retry"])
+@pytest.mark.parametrize("startup", [False, True], ids=["without-startup", "with-startup"])
+def test_version_two_seal_rechecks_unknown_withdrawal(
+    data_dir: Path, clean_app_singletons: None, monkeypatch: pytest.MonkeyPatch, entry: str, startup: bool,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.server import app as server_app
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    data = DataSovereignty(data_dir)
+    violin_sid = data.store.create_session()
+    maple_sid = data.store.create_session()
+    violin_words = "I play the violin."
+    maple_words = "I planted a maple tree."
+    _r14_purge_event(data, "violin", created_at="2000-01-01T00:00:00+00:00")
+    violin = _accept_interrupted_text(data, violin_sid, violin_words, "violin")
+    maple = _accept_interrupted_text(data, maple_sid, maple_words, "maple")
+    generation = data.store.transcript_generation()
+    with closing(_owner_db(data_dir)) as connection, connection:
+        event = connection.execute("SELECT id, created_at, withdrawn_at FROM privacy_purge_events").fetchone()
+        assert event["withdrawn_at"] is None
+        assert all(
+            row["ts"] > event["created_at"]
+            for row in connection.execute("SELECT ts FROM turns WHERE id IN (?, ?)", (violin, maple))
+        )
+        connection.execute(
+            "UPDATE observation_seal SET version = 2, max_purge_id = ? WHERE id = 1", (event["id"],),
+        )
+    assert _seal_row(data_dir) == (2, generation, 1)
+    assert _user_states(data_dir, violin_sid) == {violin: "pending"}
+    assert _user_states(data_dir, maple_sid) == {maple: "pending"}
+
+    violin_body = {"session_id": violin_sid, "text": violin_words, "language": "en", "client_turn_id": "violin"}
+    maple_body = {"session_id": maple_sid, "text": maple_words, "language": "en", "client_turn_id": "maple"}
+    raw = TestClient(server_app.app)
+    with (raw if startup else closing(raw)):
+        http = cast(HttpTestClient, raw)
+        if entry == "http-retry":
+            reply = http.post("/api/turn", json=violin_body)
+            assert reply.status_code == 200, reply.text
+            assert _notes(data_dir, violin_sid) == []
+            assert _user_states(data_dir, violin_sid) == {violin: "purge_unresolved"}
+            reply = http.post("/api/turn", json=maple_body)
+            assert reply.status_code == 200, reply.text
+            assert _user_states(data_dir, maple_sid) == {maple: "recorded"}
+
+        response = http.get("/api/data/export")
+        assert response.status_code == 200, response.text
+        snapshot = cast(dict[str, object], response.json())
+        assert _exported_notes(snapshot, violin_sid) == []
+        assert snapshot["unresolved_purge_turn_ids"] == [violin]
+        assert "withdrawal time" in str(snapshot["observation_warning"])
+        assert snapshot["observation_seal_version"] == 3
+        assert _exported_notes(snapshot, maple_sid) == [(maple_words, f"http-turn:{maple_sid}:{maple}")]
+        tables = cast(dict[str, list[dict[str, object]]], snapshot["tables"])
+        [note] = tables["observation_inbox"]
+        assert snapshot["observation_source_turns"] == {str(note["id"]): maple}
+        assert any(row["id"] == violin and row["text"] == violin_words for row in tables["turns"])
+
+        for _ in range(2):
+            reply = http.post("/api/turn", json=violin_body)
+            assert reply.status_code == 200, reply.text
+            assert _notes(data_dir, violin_sid) == []
+            assert _user_states(data_dir, violin_sid) == {violin: "purge_unresolved"}
+    assert _seal_row(data_dir) == (OBSERVATION_SEAL_VERSION, generation, 1)
+
+
 def _run_memory_export(output: Path) -> subprocess.CompletedProcess[str]:
     return _run_memory_cli("export", "--output", str(output))
 
@@ -6519,6 +6591,85 @@ def test_unreadable_database_export_reports_error_without_write_retry(
         cli = _run_memory_export(output)
         assert cli.returncode == 0, cli.stderr
         assert _exported_notes(cast(dict[str, object], json.loads(output.read_bytes())), sid) == expected
+
+
+@pytest.mark.parametrize("recovery", ["cli-export", "http-export", "http-retry"])
+def test_unreadable_tombstone_key_leaves_pending_observation_for_recovery(
+    data_dir: Path, clean_app_singletons: None, monkeypatch: pytest.MonkeyPatch, recovery: str,
+) -> None:
+    import json
+    from stat import S_IMODE
+
+    from fastapi.testclient import TestClient
+
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.knowledge.schema import TOMBSTONE_KEY_FILE
+    from therapy.server import app as server_app
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    data = DataSovereignty(data_dir)
+    sid = data.store.create_session()
+    words = "I planted a maple tree."
+    _r14_purge_event(data, "violin", created_at="2000-01-01T00:00:00+00:00")
+    turn = _accept_interrupted_text(data, sid, words, "maple")
+    with closing(_owner_db(data_dir)) as connection, connection:
+        connection.execute("DELETE FROM observation_seal")
+    key = data_dir / TOMBSTONE_KEY_FILE
+    assert len(original_key := key.read_bytes()) == 32
+    mode = S_IMODE(key.stat().st_mode)
+    output = data_dir / "archive.json"
+    body = {"session_id": sid, "text": words, "language": "en", "client_turn_id": "maple"}
+
+    def assert_pending_and_unsealed() -> None:
+        assert _user_states(data_dir, sid) == {turn: "pending"}
+        assert _notes(data_dir, sid) == []
+        with closing(_owner_db(data_dir)) as connection:
+            assert connection.execute("SELECT 1 FROM observation_seal").fetchone() is None
+
+    assert_pending_and_unsealed()
+    with closing(TestClient(server_app.app, raise_server_exceptions=False)) as raw:
+        http = cast(HttpTestClient, raw)
+        key.chmod(0)
+        try:
+            with pytest.raises(PermissionError):
+                key.read_bytes()
+            cli = _run_memory_export(output)
+            assert cli.returncode == 1
+            assert cli.stderr.strip() == "error: PermissionError"
+            assert not output.exists()
+            assert_pending_and_unsealed()
+            response = http.get("/api/data/export")
+            assert response.status_code == 500, response.text
+            assert "waiting for a write" not in response.text
+            assert_pending_and_unsealed()
+            reply = http.post("/api/turn", json=body)
+            assert reply.status_code == 500, reply.text
+            assert_pending_and_unsealed()
+        finally:
+            key.chmod(mode)
+
+        assert key.read_bytes() == original_key
+        snapshot: dict[str, object]
+        if recovery == "cli-export":
+            cli = _run_memory_export(output)
+            assert cli.returncode == 0, cli.stderr
+            snapshot = cast(dict[str, object], json.loads(output.read_bytes()))
+        else:
+            if recovery == "http-retry":
+                reply = http.post("/api/turn", json=body)
+                assert reply.status_code == 200, reply.text
+                assert _user_states(data_dir, sid) == {turn: "recorded"}
+            response = http.get("/api/data/export")
+            assert response.status_code == 200, response.text
+            snapshot = cast(dict[str, object], response.json())
+
+        assert snapshot["observation_seal_version"] == 2
+        assert _exported_notes(snapshot, sid) == [(words, f"http-turn:{sid}:{turn}")]
+        tables = cast(dict[str, list[dict[str, object]]], snapshot["tables"])
+        [note] = tables["observation_inbox"]
+        assert snapshot["observation_source_turns"] == {str(note["id"]): turn}
+        assert "unresolved_purge_turn_ids" not in snapshot
+        assert _seal_row(data_dir) == (OBSERVATION_SEAL_VERSION, "original", 1)
 
 
 @pytest.mark.parametrize("entry", ["cli", "http"])

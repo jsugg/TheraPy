@@ -1,5 +1,12 @@
 # QA ledger
 
+## Wave 0 R24
+
+| Defect | Regression check | Review check |
+| --- | --- | --- |
+| A matching version-2 seal let pending turns bypass historical purges with unknown withdrawal times. | Seed a seal that covers the purge. Check the withheld turn, archive warning, and empty inbox after retries. Require the unrelated observation and its source link. | Replay native R18 to R20 volumes on first export and first HTTP retry, including with startup recovery bypassed. |
+| A key read error marked pending turns recorded and advanced the seal. | Remove read permission from an existing tombstone key. Require CLI exit 1 and HTTP 500 with the turn pending and seal unadvanced. Restore permissions and verify recovery on export and HTTP retry. | Compare the turn and seal after each failed request. Check the recovered observation's source link. |
+
 ## Wave 0 R23
 
 | Defect | Regression check | Review check |
