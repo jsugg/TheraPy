@@ -275,6 +275,7 @@ function acceptsTranscriptEvent(message) {
 }
 
 function replaceAuthoritativeTranscript(sessionId, rows, generation, persona, intakes, watermark = 0) {
+  const place = sessionId === openSessionId ? readingPlace() : null;
   const awaitingEchoes = [...chat.querySelectorAll(".msg[data-awaiting-echo]")];
   setOpenSession(sessionId);
   activeTranscriptGeneration = generation;
@@ -293,7 +294,7 @@ function replaceAuthoritativeTranscript(sessionId, rows, generation, persona, in
   ensureUnsentAudioTurnDraftBubbles();
   ensureAudioTurnAdmissionNotice();
   reconcileDurableVoiceIntakeHistory(intakes);
-  scrollTranscriptToLatest();
+  returnToReadingPlace(place);
 }
 
 async function transcriptForOffer(answer) {
