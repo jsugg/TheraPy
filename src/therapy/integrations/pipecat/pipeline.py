@@ -18157,12 +18157,17 @@ async def run_bot(
         rtvi_observer_params=RTVIObserverParams(bot_llm_enabled=False),
         params=PipelineParams(
             enable_metrics=True,
+            enable_usage_metrics=any(
+                policy.record_llm_usage is not None for policy in extensions.worker_policies()
+            ),
         ),
         cancel_timeout_secs=_PIPELINE_CANCEL_TIMEOUT_S,
         **build_task_telemetry(
             llm, session_id=session_id, pc_id=webrtc_connection.pc_id,
+            account_id=policy_account_id,
             provider=chat_route.provider if chat_route else None,
             model=(chat_route.model_revision or chat_route.model) if chat_route else None,
+            credential_ref=chat_route.credential_ref if chat_route else default_credential_ref("llm"),
             route_id=chat_route.route_id if chat_route else "",
             on_provider_denied=_voice_provider_denied,
         ),

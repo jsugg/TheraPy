@@ -18,6 +18,7 @@ conversation ID that is never the product session ID.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import uuid
@@ -57,7 +58,12 @@ from pipecat.processors.frame_processor import FrameDirection
 
 from therapy import llm_defaults
 from therapy.dialogue.llm_transport import denial_from_response
-from therapy.extensions import InferenceRouteUnavailable, ProviderQuotaOrAuthError
+from therapy.extensions import (
+    InferenceRouteUnavailable,
+    LLMUsageReport,
+    ProviderQuotaOrAuthError,
+)
+from therapy.inference_routing import report_llm_usage
 from therapy.observability import clock
 from therapy.observability.capture import AttemptHandle, capture_service
 from therapy.observability.interactions import (
@@ -444,11 +450,10 @@ class InteractionCaptureObserver(BaseObserver):
 class MetricsFrameAdapter(BaseObserver):
     """Translate Pipecat `MetricsFrame` payloads to owned instruments.
 
-    Consumes the signal `PipelineParams(enable_metrics=True)` already emits —
-    no parallel Pipecat metric system. Values that owned code already
-    represents (the TTFAMonitor broad event) are recorded here exactly once
-    as histograms; processor class names map to a bounded component set and
-    are never used as raw labels.
+    Pipecat emits usage frames when the pipeline enables `enable_usage_metrics`.
+    Values that owned code already represents (the TTFAMonitor broad event)
+    are recorded here exactly once as histograms. Processor class names map
+    to a bounded component set.
     """
 
     # Pipecat names its services `<Vendor><KIND>Service`, and the KIND is the
@@ -474,9 +479,21 @@ class MetricsFrameAdapter(BaseObserver):
         ("llm", "llm"),
     )
 
-    def __init__(self, provider: str | None = None) -> None:
+    def __init__(
+        self,
+        provider: str | None = None,
+        *,
+        account_id: str = "default",
+        model: str | None = None,
+        credential_ref: str | None = None,
+        route_id: str = "",
+    ) -> None:
         _initialize_observer(self)
         self._provider = normalize_enum(provider, Provider, Provider.UNKNOWN).value if provider else _env_provider()
+        self._account_id = account_id
+        self._model = model
+        self._credential_ref = credential_ref
+        self._route_id = route_id
         self._tts_audio_seconds = 0.0
         self._tts_processing_seconds = 0.0
         self._tts_started_at: float | None = None
@@ -584,15 +601,35 @@ class MetricsFrameAdapter(BaseObserver):
                     # cold/warm labeling); recording here double-counted.
                     pass
                 elif isinstance(item, LLMUsageMetricsData):
+                    # The observer sees each push as the same frame travels downstream.
+                    if processor != data.source.name or data.direction is not FrameDirection.DOWNSTREAM:
+                        continue
                     usage = item.value
+                    input_tokens: int = getattr(usage, "prompt_tokens", 0) or 0
+                    output_tokens: int = getattr(usage, "completion_tokens", 0) or 0
+                    cache_creation_tokens: int = getattr(usage, "cache_creation_input_tokens", 0) or 0
+                    cache_read_tokens: int = getattr(usage, "cache_read_input_tokens", 0) or 0
+                    report = LLMUsageReport(
+                        account_id=self._account_id,
+                        purpose="chat",
+                        provider=self._provider,
+                        model=self._model or item.model or "",
+                        credential_ref=self._credential_ref,
+                        route_id=self._route_id,
+                        input_tokens=input_tokens,
+                        output_tokens=output_tokens,
+                        cache_creation_tokens=cache_creation_tokens,
+                        cache_read_tokens=cache_read_tokens,
+                    )
+                    asyncio.get_running_loop().run_in_executor(None, report_llm_usage, report)
                     record_metric(
                         "therapy_llm_input_tokens_total",
-                        getattr(usage, "prompt_tokens", 0) or 0,
+                        input_tokens,
                         {"provider": self._provider, "operation": "reply"},
                     )
                     record_metric(
                         "therapy_llm_output_tokens_total",
-                        getattr(usage, "completion_tokens", 0) or 0,
+                        output_tokens,
                         {"provider": self._provider, "operation": "reply"},
                     )
                 elif isinstance(item, TTSUsageMetricsData):
@@ -789,6 +826,8 @@ def build_task_telemetry(
     provider: str | None = None,
     model: str | None = None,
     route_id: str = "",
+    account_id: str = "default",
+    credential_ref: str | None = None,
     on_provider_denied: Callable[[ProviderDenied], Awaitable[str]] | None = None,
 ) -> TaskTelemetry:
     """`PipelineWorker` telemetry kwargs (pinned 1.5.0 parameter surface).
@@ -806,17 +845,18 @@ def build_task_telemetry(
     from therapy.observability.telemetry import state
 
     provider = provider or os.environ.get("THERAPY_LLM", "anthropic")
+    requested_model = model or os.environ.get("THERAPY_LLM_MODEL") or {
+        "anthropic": llm_defaults.ANTHROPIC_MODEL,
+        "openrouter": llm_defaults.OPENROUTER_MODEL,
+        "openai_compatible": "gpt-4o-mini",
+    }.get(provider, llm_defaults.OLLAMA_MODEL)
     observer = InteractionCaptureObserver(
         llm_service,
         session_id=session_id,
         pc_id=pc_id,
         provider=provider,
         route_id=route_id,
-        requested_model=model or os.environ.get("THERAPY_LLM_MODEL")
-        or {
-            "anthropic": llm_defaults.ANTHROPIC_MODEL,
-            "openrouter": llm_defaults.OPENROUTER_MODEL,
-        }.get(provider, llm_defaults.OLLAMA_MODEL),
+        requested_model=requested_model,
     )
     _exclude_request_notes_from_provider_telemetry(llm_service)
     _sanitize_provider_errors(llm_service, on_provider_denied)
@@ -825,5 +865,8 @@ def build_task_telemetry(
         "enable_tracing": tracing,
         "enable_turn_tracking": tracing,
         "conversation_id": f"tele-{uuid.uuid4().hex}",
-        "observers": [observer, MetricsFrameAdapter(provider)],
+        "observers": [observer, MetricsFrameAdapter(
+            provider, account_id=account_id, model=requested_model,
+            credential_ref=credential_ref, route_id=route_id,
+        )],
     }

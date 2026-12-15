@@ -14,6 +14,7 @@ from typing import Final, Literal, TypeGuard, cast
 
 from therapy.speech.tts import VOICE_SPEEDS
 
+PROTOCOL_VERSION: Final = 1
 MAX_HEADER_BYTES: Final = 64 * 1024
 MAX_PAYLOAD_BYTES: Final = 32 * 1024 * 1024
 MAX_ID_CHARS: Final = 128
@@ -454,7 +455,15 @@ def _validate_hello(header: Mapping[str, object], payload: bytes) -> None:
         _require_id(header)
     if set(header) <= {"type", "id", "payload_bytes"}:
         return
-    _require_exact_keys(header, {"type", "warm", "pid", "models"}, frozenset({"id"}))
+    _require_exact_keys(
+        header,
+        {"type", "warm", "pid", "models"},
+        frozenset({"id", "protocol_version"}),
+    )
+    if "protocol_version" in header:
+        pv = header["protocol_version"]
+        if isinstance(pv, bool) or not isinstance(pv, int) or pv <= 0:
+            raise _fail("protocol_version must be a positive integer")
     if not isinstance(header["warm"], bool):
         raise _fail("warm must be boolean")
     pid = header["pid"]

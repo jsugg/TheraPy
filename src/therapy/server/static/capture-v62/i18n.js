@@ -370,6 +370,7 @@
       deleteAllDesc: "Type DELETE EVERYTHING to erase your conversations, memories, and settings. Your account stays active.",
       deleteAccountQuestion: "Delete your account?",
       deleteAccountDesc: "Type DELETE MY ACCOUNT to permanently remove your account and all data. You will be signed out and will need a new invite to return.",
+      destructiveDrainBusy: "An update is finishing an active conversation. Your selected file is kept; try again in a moment.",
     }),
     es: Object.freeze({
       messageComposer: "Compositor de mensajes",
@@ -702,6 +703,7 @@
       deleteAllDesc: "Escribe DELETE EVERYTHING para borrar tus conversaciones, recuerdos y ajustes. Tu cuenta seguirá activa.",
       deleteAccountQuestion: "¿Eliminar tu cuenta?",
       deleteAccountDesc: "Escribe DELETE MY ACCOUNT para eliminar para siempre tu cuenta y todos tus datos. Se cerrará tu sesión y necesitarás una nueva invitación para volver.",
+      destructiveDrainBusy: "Una actualización está terminando una conversación activa. Tu archivo sigue seleccionado; inténtalo de nuevo en un momento.",
     }),
     pt: Object.freeze({
       messageComposer: "Compositor de mensagens",
@@ -1034,6 +1036,7 @@
       deleteAllDesc: "Digite DELETE EVERYTHING para apagar suas conversas, memórias e configurações. Sua conta continuará ativa.",
       deleteAccountQuestion: "Excluir sua conta?",
       deleteAccountDesc: "Digite DELETE MY ACCOUNT para excluir permanentemente sua conta e todos os seus dados. Sua sessão será encerrada e você precisará de um novo convite para voltar.",
+      destructiveDrainBusy: "Uma atualização está concluindo uma conversa ativa. Seu arquivo continua selecionado; tente novamente em instantes.",
     }),
   });
   const SUPPORTED = new Set(Object.keys(STRINGS));

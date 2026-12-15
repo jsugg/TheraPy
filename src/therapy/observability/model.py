@@ -357,6 +357,7 @@ HTTP_ROUTE_MANIFEST: list[RoutePolicy] = [
     ),
     RoutePolicy("GET", "/api/proactivity/in-app", "in_app_outreach"),
     RoutePolicy("GET", "/api/proactivity/digests", "proactivity_digests"),
+    RoutePolicy("GET", "/api/data/destructive-readiness", "destructive_readiness"),
     RoutePolicy("GET", "/api/data/export", "export_owner_data", mutation_audit=True),
     RoutePolicy("POST", "/api/data/restore", "restore_owner_data", mutation_audit=True),
     RoutePolicy("DELETE", "/api/data", "delete_owner_data", mutation_audit=True),

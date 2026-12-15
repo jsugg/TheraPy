@@ -165,6 +165,23 @@ class LLMRoute:
 
 
 @dataclass(frozen=True, slots=True)
+class LLMUsageReport:
+    """Token counts as reported by the provider, including its cache counting rules."""
+
+    account_id: str
+    purpose: InferencePurpose
+    provider: str
+    model: str
+    credential_ref: str | None = None
+    route_id: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_creation_tokens: int = 0
+    cache_read_tokens: int = 0
+    reported_cost_usd: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class TTSRoute:
     provider: Literal["kokoro", "elevenlabs"]
     api_key: str | None = field(default=None, repr=False)
@@ -266,6 +283,7 @@ class WorkerPolicy:
     report_provider_status: Callable[[CredentialSlot, str, str, int, float | None], None] | None = field(
         default=None, kw_only=True,
     )
+    record_llm_usage: Callable[[LLMUsageReport], None] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,6 +371,13 @@ class Extension(WorkerPolicy):
         default=None, kw_only=True
     )
     ser_sidecar_entrypoint: Callable[[], str] | None = field(default=None, kw_only=True)
+    prepare_drain: Callable[[FastAPI], Awaitable[None]] | None = field(default=None, kw_only=True)
+    activate: Callable[[FastAPI], Awaitable[None]] | None = field(default=None, kw_only=True)
+    resume_active: Callable[[FastAPI], Awaitable[None]] | None = field(default=None, kw_only=True)
+    on_boot_died: Callable[[str], Awaitable[None]] | None = field(default=None, kw_only=True)
+    on_evict_account: Callable[[str], Awaitable[None]] | None = field(default=None, kw_only=True)
+    is_quiescent: Callable[[], bool] | None = field(default=None, kw_only=True)
+    compatibility_manifest: Callable[[], Mapping[str, object]] | None = field(default=None, kw_only=True)
 
 _extensions: tuple[Extension, ...] = ()
 _worker_policies: tuple[WorkerPolicy, ...] = ()

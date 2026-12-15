@@ -1071,7 +1071,8 @@ class Catalog:
                     (now, token_hash),
                 )
             lock = _session_lock(connection, str(session_id))
-            assert lock is not None
+            if lock is None:
+                return None
             locked = (
                 self._settle_lock(connection, str(session_id), lock, now)
                 if touch else lock.protected and self._lapsed(lock, now)

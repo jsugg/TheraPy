@@ -39,17 +39,24 @@ if TYPE_CHECKING:
 
     from therapy.acceptance import AcceptanceAgent
     from therapy.data import DataPartialRestore, DataSovereignty
-    from therapy.dialogue.outreach import ProactivityService
+    from therapy.dialogue.outreach import ProactivityScheduler, ProactivityService
     from therapy.dialogue.text_turn import TextTurnResult, TextTurnService
-    from therapy.inference.supervisor import InferenceSupervisor
+    from therapy.inference.supervisor import (
+        ExternalInferenceObserver,
+        InferenceSupervisor,
+    )
     from therapy.knowledge.insight import InsightService
     from therapy.knowledge.research import ResearchKB
     from therapy.knowledge.user_model import UserModel
     from therapy.memory.store import RecoveryPlacement, VoiceIntakeRecord
+    from therapy.observability.audio_quality import ArchiveQualityService
+    from therapy.observability.capture import CaptureRuntime
     from therapy.observability.gc_pauses import HeapFreeze
     from therapy.perception.ser_supervisor import SerSupervisor
+    from therapy.voice.live_scribe import WatcherHandle as LiveScribeWatcher
     from therapy.voice.protocol import SessionStateMessage
     from therapy.voice.push import Landing
+    from therapy.voice.streaming_stt import WatcherHandle as StreamingSttWatcher
     from therapy.voice.workers.boot_record import DataDirOwnership
     from therapy.voice.workers.finalization import FinalizerHome
     from therapy.voice.workers.supervisor import WorkerPoolHealth, WorkerPoolSupervisor
@@ -210,6 +217,14 @@ from therapy.server.shell_manifest import (
     build_shell_manifest,
     split_shell_alias,
 )
+from therapy.server.supervision import (
+    SUPERVISION,
+    QuiescenceSnapshot,
+    ResidencySnapshot,
+    env_external_inference,
+    env_lock_fd,
+    env_worker_budget,
+)
 from therapy.speech import scribe
 from therapy.speech.providers import provider_from_environment
 from therapy.voice import live_scribe, peer_admission, stream_ingest, streaming_stt
@@ -282,12 +297,31 @@ _voice_reload_reason: str | None = None
 _WORKER_RELOAD_RETRY_S = 1.0
 _WORKER_RELOAD_MAX_PAUSE_S = 30.0
 
-_inference_supervisor: "InferenceSupervisor | None" = None
+_inference_supervisor: "InferenceSupervisor | ExternalInferenceObserver | None" = None
 _ser_supervisor: "SerSupervisor | None" = None
 _inference_warm = False
 _inference_readiness_active = False
 _local_models_warm = False
+_smart_turn_warmed = False
 _worker_pool: "WorkerPoolSupervisor | None" = None
+
+
+@dataclass
+class _ServingHandles:
+    """Active per-serving handles controlled by lifespan and external supervision."""
+
+    app: FastAPI | None = None
+    capture_runtime: "CaptureRuntime | None" = None
+    archive_quality: "ArchiveQualityService | None" = None
+    scheduler: "ProactivityScheduler | None" = None
+    scheduler_task: asyncio.Task[None] | None = None
+    catch_up_task: asyncio.Task[list[str]] | None = None
+    erase_recovery_task: asyncio.Task[None] | None = None
+    detach_streaming_stt: "StreamingSttWatcher | None" = None
+    detach_live_scribe: "LiveScribeWatcher | None" = None
+
+
+_serving_handles: _ServingHandles | None = None
 #: Every worker this boot spawned, by pid and start time, for the next boot (C2 §3).
 _WORKER_RECORD: Final = "voice-workers.json"
 #: The conversation workers as their pool last reported them, for readiness:
@@ -563,6 +597,10 @@ def _start_the_worker_pool() -> "asyncio.Task[None] | None":
                 warm_timeout_s=settings.warm_timeout_s,
                 record_path=record_path,
                 ownership=ownership,
+                boot_id=SUPERVISION.boot_id,
+                skip_earlier_cleanup=SUPERVISION.boot_id is not None,
+                active_slot_limit=env_worker_budget(),
+                slot_released=SUPERVISION.on_slot_released,
             )
         ),
         name="therapy-worker-pool",
@@ -584,7 +622,18 @@ def _own_the_data_dir() -> None:
     global _data_dir_ownership
     from therapy.voice.workers.boot_record import DataDirOwnership, ownership_lock
 
-    _data_dir_ownership = DataDirOwnership.take(ownership_lock(_worker_record_path()))
+    lock_path = ownership_lock(_worker_record_path())
+    inherited = env_lock_fd()
+    if inherited is not None:
+        _data_dir_ownership = DataDirOwnership.adopt_inherited_fd(
+            inherited,
+            lock_path,
+            on_adopted=SUPERVISION.on_lock_adopted,
+        )
+        return
+    _data_dir_ownership = DataDirOwnership.take(lock_path)
+    if _data_dir_ownership is not None and SUPERVISION.on_lock_adopted is not None:
+        _data_dir_ownership.set_on_adopted(SUPERVISION.on_lock_adopted)
 
 
 def _let_go_of_the_data_dir() -> None:
@@ -660,9 +709,11 @@ def _build_the_voice_gateway() -> None:
     )
     install_answer_ledger(ledger)
     store = _store()
-    _voice_gateway = WorkerDispatcher(
+    standby = SUPERVISION.standby
+    leases = LeaseClock(1) if standby else LeaseClock(store.next_boot_epoch())
+    gateway = WorkerDispatcher(
         worker_count=_configured_workers(),
-        leases=LeaseClock(store.next_boot_epoch()),
+        leases=leases,
         ledger=ledger,
         resume_grace_s=reconnect_grace_secs(),
         release_claims=store.release_voice_intake_claims_with_ids,
@@ -680,7 +731,12 @@ def _build_the_voice_gateway() -> None:
         member_release_claims=_member_release_claims,
         member_owes_work=_member_owes_work,
         member_finalizer=_member_finalizer,
+        standby=standby,
+        on_foreground_change=SUPERVISION.on_foreground_change,
     )
+    if SUPERVISION.on_residency_change is not None:
+        gateway.set_on_residency_change(SUPERVISION.on_residency_change)
+    _voice_gateway = gateway
     built_in = clock.measure(started)
     if built_in is None:
         clock.record_clock_refusal()
@@ -1126,11 +1182,14 @@ def _preload_the_language_detector() -> None:
 
 
 def _warm_http_smart_turn() -> None:
+    global _smart_turn_warmed
     if os.getenv("THERAPY_SMART_TURN_PREWARM", "1") == "0":
+        _smart_turn_warmed = True
         return
     from therapy.integrations.pipecat.pipeline import predict_turn_completion
 
     predict_turn_completion(bytes(2))
+    _smart_turn_warmed = True
 
 
 def _positive_seconds(name: str, default: float) -> float:
@@ -1175,11 +1234,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     reader = OfferSnapshotReader()
     try:
         _expensive_limits = limits.load(os.environ)
-        for extension in get_extensions():
-            if extension.recover_lifecycle is not None:
-                await asyncio.to_thread(extension.recover_lifecycle)
-        if auth_required() and get_extensions():
-            await asyncio.to_thread(_mark_extension_erases)
+        if not SUPERVISION.standby:
+            for extension in get_extensions():
+                if extension.recover_lifecycle is not None:
+                    await asyncio.to_thread(extension.recover_lifecycle)
+            if auth_required() and get_extensions():
+                await asyncio.to_thread(_mark_extension_erases)
         try:
             provider_from_environment()
         except ValueError:
@@ -1207,7 +1267,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         await reader.start()
         app.state.offer_snapshot_reader = reader
         async with run_extensions(app), _serving(app):
-            await asyncio.to_thread(_shell_archive().persist, _shell_manifest())
+            if not SUPERVISION.standby:
+                await asyncio.to_thread(_shell_archive().persist, _shell_manifest())
             report_e2e_boot_phase("listener bind")
             yield
     finally:
@@ -1227,12 +1288,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 @asynccontextmanager
 async def _serving(app: FastAPI) -> AsyncGenerator[None]:
     """Everything a main runs over the data directory it holds, start to shutdown."""
-    global _inference_readiness_active, _inference_supervisor, _local_models_warm
-    global _children_stopping, _worker_health, _worker_pool, _ser_supervisor
+    global _inference_readiness_active, _inference_supervisor, _local_models_warm, _smart_turn_warmed
+    global _children_stopping, _worker_health, _worker_pool, _serving_handles, _ser_supervisor
     global _voice_gateway, _model_warmth, _prewarm_task_failed, _voice_recycle_failed, _voice_reload_reason
     from therapy.dialogue.outreach import ProactivityScheduler
     from therapy.observability.audio_quality import ArchiveQualityService
-    from therapy.observability.capture import CaptureRuntime, start_capture
+    from therapy.observability.capture import start_capture
     from therapy.observability.config import ObservabilityConfig
     from therapy.observability.logging import emit_event
     from therapy.observability.profiling import start_profiling, stop_profiling
@@ -1288,46 +1349,51 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
     # From here on, whatever `_serving` starts is torn down however it ends, a
     # startup that fails included, before `lifespan` gives the data directory back
     # (R31): nothing of this main may run on over data the next one has taken.
-    capture_runtime: CaptureRuntime | None = None
-    archive_quality: ArchiveQualityService | None = None
+    handles = _ServingHandles(app=app)
+    _serving_handles = handles
     prewarm_task: asyncio.Task[None] | None = None
     ser_task: asyncio.Task[None] | None = None
     detach_live_ser: Callable[[], Awaitable[None]] | None = None
     previous_ser_socket = os.environ.pop("THERAPY_SER_SOCKET", None)
     inference_task: asyncio.Task[None] | None = None
     worker_task: asyncio.Task[None] | None = None
-    scheduler: ProactivityScheduler | None = None
-    scheduler_task: asyncio.Task[None] | None = None
-    detach_streaming_stt: Callable[[], None] | None = None
-    detach_live_scribe: Callable[[], None] | None = None
-    catch_up_task: asyncio.Task[list[str]] | None = None
-    erase_recovery_task: asyncio.Task[None] | None = None
     collection_suspended = False
     restore_exit_signals: Callable[[], None] = _nothing_to_restore
     previous_inference_socket = os.environ.get("THERAPY_INFERENCE_SOCKET")
     try:
-        # Interaction capture: journal opens and recovers before
-        # any LLM boundary can run; failure degrades visibly, never blocks start.
-        config = ObservabilityConfig.from_env()
-        confined_sqlite_path(config.journal_path)
-        capture_runtime = await start_capture(config, build_version=__version__)
+        if not SUPERVISION.standby:
+            # Interaction capture: journal opens and recovers before
+            # any LLM boundary can run; failure degrades visibly, never blocks start.
+            config = ObservabilityConfig.from_env()
+            confined_sqlite_path(config.journal_path)
+            if SUPERVISION.boot_id is not None:
+                handles.capture_runtime = await start_capture(
+                    config,
+                    build_version=__version__,
+                    writer_boot_id=SUPERVISION.boot_id,
+                )
+            else:
+                handles.capture_runtime = await start_capture(
+                    config,
+                    build_version=__version__,
+                )
 
-        # Before anything can claim a turn. Only main recovers, once: from a worker
-        # this would reset what another process has in flight (C2 §6.1, G13).
-        await asyncio.to_thread(_recover_voice_intakes)
-        try:
-            archive_quality = await asyncio.to_thread(
-                ArchiveQualityService, Path(os.environ.get("THERAPY_DATA_DIR", "data"))
-            )
-        except (OSError, RuntimeError) as error:
-            emit_event(
-                "voice.archive_audio_quality_worker",
-                severity=logging.WARNING,
-                component="voice",
-                operation="archive_audio_quality",
-                outcome="error",
-                error_type=type(error).__name__,
-            )
+            # Before anything can claim a turn. Only main recovers, once: from a worker
+            # this would reset what another process has in flight (C2 §6.1, G13).
+            await asyncio.to_thread(_recover_voice_intakes)
+            try:
+                handles.archive_quality = await asyncio.to_thread(
+                    ArchiveQualityService, Path(os.environ.get("THERAPY_DATA_DIR", "data"))
+                )
+            except (OSError, RuntimeError) as error:
+                emit_event(
+                    "voice.archive_audio_quality_worker",
+                    severity=logging.WARNING,
+                    component="voice",
+                    operation="archive_audio_quality",
+                    outcome="error",
+                    error_type=type(error).__name__,
+                )
         # Before the finalization catch-up below can make main's first LLM call.
         await asyncio.to_thread(_build_the_outbound_tls_context)
 
@@ -1335,31 +1401,21 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
         # after capture so a profile can never be the reason the journal is late,
         # and it reports its own failure rather than raising -- an absent optional
         # wheel must not be a reason the server does not come up.
-        start_profiling(ObservabilityConfig.from_env(), build_version=__version__)
+        if not SUPERVISION.standby:
+            start_profiling(ObservabilityConfig.from_env(), build_version=__version__)
 
-        # The speech and recall models load in seconds, not milliseconds; warmed
-        # here in a worker thread so the first connection after a restart never
-        # pays either on the event loop, and the first turn after it never waits
-        # for one between being heard and being answered. Test mode ships neither
-        # real model and skips the warm-up -- but not the import behind them, which
-        # is warmed in every mode because it is not a model and costs the same
-        # either way.
-        # Whatever the last run of this process ended up believing, this one starts
-        # with everything cold.
         _model_warmth = "warming"
         _prewarm_task_failed = False
         _voice_recycle_failed = False
         _voice_reload_reason = None
         _inference_readiness_active = False
         _local_models_warm = False
+        _smart_turn_warmed = False
         _worker_pool = None
         _worker_health = "starting"
         _children_stopping = False
         # Both modes supervise children (C2 S6: test mode runs the workers too).
         restore_exit_signals = _stop_children_on_exit_signals()
-        # Held until the warmed heap is frozen: a full pass over the heap the warm-up
-        # is growing holds the GIL from the warm-up's thread while the loop answers
-        # "still starting" (AC-13), and every start-up paid four or five of them.
         collection_suspended = _suspend_startup_collection()
         report_e2e_warm_budgets()
         from therapy.perception.ser_switch import emotion_enabled, external_ser_enabled
@@ -1386,47 +1442,54 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
                     detach_live_ser = live_ser.attach(voice_stream_hub, _ser_generation)
         if os.getenv("THERAPY_TEST_MODE") != "1":
             from therapy.inference.supervisor import (
+                ExternalInferenceObserver,
                 InferenceSupervisor,
                 socket_path_for,
             )
 
-            socket_path = socket_path_for(
-                Path(os.environ.get("THERAPY_DATA_DIR", "data"))
-            )
-            os.environ["THERAPY_INFERENCE_SOCKET"] = str(socket_path)
-            supervisor_type: type[InferenceSupervisor] = InferenceSupervisor
-            if os.getenv("THERAPY_E2E_WARM_PROGRESS") == "1":
+            if env_external_inference() and os.environ.get("THERAPY_INFERENCE_SOCKET"):
+                socket_path = Path(os.environ["THERAPY_INFERENCE_SOCKET"])
+                _inference_supervisor = ExternalInferenceObserver(
+                    socket_path, state_changed=_inference_state_changed
+                )
+            else:
+                socket_path = socket_path_for(
+                    Path(os.environ.get("THERAPY_DATA_DIR", "data"))
+                )
+                os.environ["THERAPY_INFERENCE_SOCKET"] = str(socket_path)
+                supervisor_type: type[InferenceSupervisor] = InferenceSupervisor
+                if os.getenv("THERAPY_E2E_WARM_PROGRESS") == "1":
 
-                class _ObservedInference(InferenceSupervisor):
-                    """Record model transitions from hellos already sent by supervision."""
+                    class _ObservedInference(InferenceSupervisor):
+                        """Record model transitions from hellos already sent by supervision."""
 
-                    _first_pid: int | None = None
+                        _first_pid: int | None = None
 
-                    def _hello_is_warm(self, hello: dict[str, object]) -> bool:
-                        pid, models = hello.get("pid"), hello.get("models")
-                        if type(pid) is int and isinstance(models, dict):
-                            if self._first_pid is None:
-                                self._first_pid = pid
-                                self._reported_models: set[str] = set()
-                            if pid == self._first_pid:
-                                for model, state in cast(
-                                    dict[object, object], models
-                                ).items():
-                                    if (
-                                        isinstance(model, str)
-                                        and state == "ready"
-                                        and model not in self._reported_models
-                                    ):
-                                        self._reported_models.add(model)
-                                        report_e2e_warm_phase(
-                                            f"inference model {pid} {model}"
-                                        )
-                        return super()._hello_is_warm(hello)
+                        def _hello_is_warm(self, hello: dict[str, object]) -> bool:
+                            pid, models = hello.get("pid"), hello.get("models")
+                            if type(pid) is int and isinstance(models, dict):
+                                if self._first_pid is None:
+                                    self._first_pid = pid
+                                    self._reported_models: set[str] = set()
+                                if pid == self._first_pid:
+                                    for model, state in cast(
+                                        dict[object, object], models
+                                    ).items():
+                                        if (
+                                            isinstance(model, str)
+                                            and state == "ready"
+                                            and model not in self._reported_models
+                                        ):
+                                            self._reported_models.add(model)
+                                            report_e2e_warm_phase(
+                                                f"inference model {pid} {model}"
+                                            )
+                            return super()._hello_is_warm(hello)
 
-                supervisor_type = _ObservedInference
-            _inference_supervisor = supervisor_type(
-                socket_path, state_changed=_inference_state_changed
-            )
+                    supervisor_type = _ObservedInference
+                _inference_supervisor = supervisor_type(
+                    socket_path, state_changed=_inference_state_changed
+                )
             inference_task = asyncio.create_task(
                 _inference_supervisor.run(), name="therapy-inference-supervisor"
             )
@@ -1448,35 +1511,26 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
             )
         )
 
-        proactivity_service()
-        scheduler = ProactivityScheduler(_EveryAccountsOutreach())
-        scheduler_task = asyncio.create_task(
-            scheduler.run(), name="therapy-proactivity"
-        )
-
-        # Housekeeping that stood aside for the owner and never got its turn back
-        # before the process ended. The debt is durable — a session with turns and
-        # no `ended_at` — so it survives the restart that lost the work, and this
-        # is where it is repaid. A task rather than an await: nothing is waiting on
-        # yesterday's summaries, and the app must be answering today's first
-        # sentence long before they are written. Each session inside it goes
-        # through the same gates as any other housekeeping, so catching up cannot
-        # itself be the thing that makes somebody wait.
-        catch_up_task = asyncio.create_task(
-            _catch_up_on_finalization(), name="therapy-finalizer-catch-up"
-        )
-        if auth_required():
-            # An erase the last run died in is finished, not abandoned: the
-            # member asked for it. In the background, like the catch-up.
-            erase_recovery_task = asyncio.create_task(
-                _finish_interrupted_erases(), name="therapy-erase-recovery"
+        if not SUPERVISION.standby:
+            proactivity_service()
+            handles.scheduler = ProactivityScheduler(_EveryAccountsOutreach())
+            handles.scheduler_task = asyncio.create_task(
+                handles.scheduler.run(), name="therapy-proactivity"
             )
+
+            handles.catch_up_task = asyncio.create_task(
+                _catch_up_on_finalization(), name="therapy-finalizer-catch-up"
+            )
+            if auth_required():
+                handles.erase_recovery_task = asyncio.create_task(
+                    _finish_interrupted_erases(), name="therapy-erase-recovery"
+                )
 
         # Live turns are decoded while spoken only with THERAPY_STREAMING_STT=1 and the
         # inference service, whose socket is named above.
-        detach_streaming_stt = streaming_stt.attach(voice_stream_hub)
+        handles.detach_streaming_stt = streaming_stt.attach(voice_stream_hub)
         # Live turns go to Scribe while spoken only with THERAPY_STT=elevenlabs and the service.
-        detach_live_scribe = live_scribe.attach(voice_stream_hub)
+        handles.detach_live_scribe = live_scribe.attach(voice_stream_hub)
         emit_event(
             "app.ready", component="server", operation="lifecycle", outcome="success"
         )
@@ -1498,23 +1552,23 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
         # Nothing a test seam holds may outlive this loop or delay the teardown.
         lifecycle_fault.uninstall(app)
         stall_fault.uninstall(app)
-        if erase_recovery_task is not None and not erase_recovery_task.done():
+        if handles.erase_recovery_task is not None and not handles.erase_recovery_task.done():
             # Stop recovery before draining a manual erase that may need the journal.
-            erase_recovery_task.cancel()
+            handles.erase_recovery_task.cancel()
             with suppress(asyncio.CancelledError):
-                await erase_recovery_task
+                await handles.erase_recovery_task
         # A restore or delete-all still writing ends before what it writes
         # through, and the workers it recycles, are torn down.
         await _drain_destructive_operations(_DESTRUCTIVE_DRAIN_S)
         # First off, so the sampler stops competing with a shutdown that is
         # already bounded. A no-op when profiling was never started.
         stop_profiling()
-        if catch_up_task is not None and not catch_up_task.done():
+        if handles.catch_up_task is not None and not handles.catch_up_task.done():
             # Unfinished paperwork stays unfinished, and stays owed: the next
             # run reads the same absent `ended_at` and picks it up again.
-            catch_up_task.cancel()
+            handles.catch_up_task.cancel()
             with suppress(asyncio.CancelledError):
-                await catch_up_task
+                await handles.catch_up_task
         if prewarm_task is None:
             if collection_suspended:
                 # Startup failed before the warm-up whose end resumes them began.
@@ -1572,10 +1626,10 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
             worker_task.cancel()
             with suppress(asyncio.CancelledError):
                 await worker_task
-        if detach_streaming_stt is not None:
-            detach_streaming_stt()
-        if detach_live_scribe is not None:
-            detach_live_scribe()
+        if handles.detach_streaming_stt is not None:
+            handles.detach_streaming_stt()
+        if handles.detach_live_scribe is not None:
+            handles.detach_live_scribe()
         if detach_live_ser is not None:
             await detach_live_ser()
         if _ser_supervisor is not None:
@@ -1599,17 +1653,17 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
             os.environ.pop("THERAPY_INFERENCE_SOCKET", None)
         else:
             os.environ["THERAPY_INFERENCE_SOCKET"] = previous_inference_socket
-        if scheduler is not None:
-            scheduler.stop()
-        if scheduler_task is not None:
+        if handles.scheduler is not None:
+            handles.scheduler.stop()
+        if handles.scheduler_task is not None:
             try:
-                await asyncio.wait_for(scheduler_task, 10.0)
+                await asyncio.wait_for(handles.scheduler_task, 10.0)
             except TimeoutError:
                 # A hung tick must not stall shutdown, but its cancellation is
                 # awaited so the drain is bounded AND complete.
-                scheduler_task.cancel()
+                handles.scheduler_task.cancel()
                 try:
-                    await asyncio.wait_for(scheduler_task, 5.0)
+                    await asyncio.wait_for(handles.scheduler_task, 5.0)
                 except (TimeoutError, asyncio.CancelledError):
                     emit_event(
                         "component.scheduler",
@@ -1631,10 +1685,11 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
                 outcome="error",
                 error_type=type(exc).__name__,
             )
-        if archive_quality is not None:
-            await asyncio.to_thread(archive_quality.close)
-        if capture_runtime is not None:
-            await capture_runtime.close()
+        if handles.archive_quality is not None:
+            await asyncio.to_thread(handles.archive_quality.close)
+        if handles.capture_runtime is not None:
+            await handles.capture_runtime.close()
+        _serving_handles = None
         # The workers, the closings and the journal over this data are done; the
         # data directory itself is given back by `lifespan`, last.
         emit_event(
@@ -2095,11 +2150,29 @@ class _ApiBodyBoundMiddleware:
         )(scope, receive, send)
 
 
+class _InFlightHttpMiddleware:
+    """Track active HTTP requests for external-supervision quiescence."""
+
+    def __init__(self, app: "ASGIApp") -> None:
+        self.app = app
+
+    async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        SUPERVISION.enter_http()
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            SUPERVISION.leave_http()
+
+
 app.add_middleware(AccountMiddleware)
 app.add_middleware(limits.ExpensiveRouteGuard, limits=lambda: _expensive_limits)
 app.add_middleware(_ApiBodyBoundMiddleware)
 app.add_middleware(_ApiRequestEventMiddleware)
 app.add_middleware(browser_headers.SecurityHeadersMiddleware)
+app.add_middleware(_InFlightHttpMiddleware)
 
 
 @per_account
@@ -2108,9 +2181,28 @@ def _store(data_dir: Path | None) -> MemoryStore:
     return MemoryStore(data_dir)
 
 
-def _recover_voice_intakes() -> None:
-    """Return the turns a stopped run left claimed to whoever takes them next."""
-    _store().recover_voice_intakes()
+def _recover_voice_intakes(
+    *,
+    exclude_residency: ResidencySnapshot | None = None,
+) -> None:
+    """Return the turns a stopped run left claimed across owner and member stores."""
+    owner_excluded = (
+        ()
+        if exclude_residency is None
+        else exclude_residency.sessions_for_account(DEFAULT_ACCOUNT_ID)
+    )
+    _store().recover_voice_intakes(exclude_sessions=owner_excluded)
+    for account_id, root in member_accounts():
+        member_excluded = (
+            ()
+            if exclude_residency is None
+            else exclude_residency.sessions_for_account(account_id)
+        )
+        try:
+            with acting_for(account_id, root):
+                _store().recover_voice_intakes(exclude_sessions=member_excluded)
+        except Exception:
+            continue
 
 
 @per_account
@@ -2795,6 +2887,15 @@ async def offer(
         # retries the 503 through the client's existing offer retry rather than
         # aborting the connect.
         _require_prewarm_done()
+        if SUPERVISION.draining:
+            raw_epoch = request.headers.get("x-therapy-route-epoch", "").strip()
+            pre_switch = raw_epoch.isdigit() and int(raw_epoch) < SUPERVISION.route_epoch
+            if not pre_switch and _gateway_account() not in residency_snapshot().accounts:
+                raise HTTPException(
+                    status_code=503,
+                    detail="warming",
+                    headers={"Retry-After": "1"},
+                )
         # Checked and counted with no await between, so a restore or delete-all
         # either froze first (this offer waits) or sees it (and is refused).
         _require_no_destructive_operation()
@@ -3755,9 +3856,12 @@ def _gateway_account() -> str:
 
 def _session_is_hosted(session_id: str) -> bool:
     """Whether a worker holds this session; on the loop, as its metadata is (R11)."""
+    account = _gateway_account()
+    if SUPERVISION.is_externally_resident_session(account, session_id):
+        return True
     gateway = _voice_gateway
     return isinstance(gateway, ReportsSlots) and gateway.hosts_session(
-        _gateway_account(), session_id
+        account, session_id
     )
 
 
@@ -4884,6 +4988,34 @@ def _prepare_restore(
     return restore
 
 
+_DRAIN_CONFLICT_DETAIL: Final = (
+    "An update is finishing an active conversation. Try again in a moment."
+)
+
+
+def _drain_conflict_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=409,
+        content={"detail": _DRAIN_CONFLICT_DETAIL, "code": "drain_in_progress"},
+    )
+
+
+@app.get("/api/data/destructive-readiness", response_model=dict[str, bool])
+def destructive_readiness() -> dict[str, bool] | JSONResponse:
+    """Report whether destructive data actions can proceed before client teardown."""
+    if SUPERVISION.external_drain_active or SUPERVISION.draining:
+        return _drain_conflict_response()
+    if _destructive_freeze.held or _restore_upload_slot.held:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "Another data restore or delete is still in progress",
+                "code": "operation_in_progress",
+            },
+        )
+    return {"ready": True}
+
+
 @app.get("/api/data/export")
 def export_owner_data() -> Response:
     """Download one complete inspectable owner-data JSON snapshot."""
@@ -4934,6 +5066,8 @@ async def restore_owner_data(
     from therapy.observability.telemetry import run_in_thread
 
     with _audit("restore_owner_data", "data"):
+        if SUPERVISION.external_drain_active or SUPERVISION.draining:
+            return _drain_conflict_response()
         if _destructive_freeze.held:
             raise HTTPException(
                 status_code=409,
@@ -5138,6 +5272,8 @@ async def delete_owner_data(body: DeleteAllRequest) -> dict[str, bool] | JSONRes
     account = current_account.get()
     account_id = None if account is None or account.is_owner else account.account_id
     with _audit("delete_owner_data", "data"):
+        if SUPERVISION.external_drain_active or SUPERVISION.draining:
+            return _drain_conflict_response()
         if _restore_upload_slot.held:
             raise HTTPException(
                 status_code=409, detail="A data restore upload is still in progress"
@@ -5166,6 +5302,8 @@ async def delete_account(
                 status_code=409, detail="A data restore upload is still in progress"
             )
         account_id = account.account_id
+        if SUPERVISION.is_externally_resident_account(account_id):
+            return _drain_conflict_response()
         token = _freeze_for_destructive_operation(account_id)
         if not await _hold_destructive_freeze(
             token, _erase_member_in_foreground(account_id), erasing_account=account_id
@@ -5182,6 +5320,8 @@ async def remove_account(
     del body
     with _audit("remove_account", "accounts"):
         await asyncio.to_thread(_check_removable, account_id)
+        if SUPERVISION.is_externally_resident_account(account_id):
+            return _drain_conflict_response()
         token = _freeze_for_destructive_operation(account_id)
         if not await _hold_destructive_freeze(
             token, _erase_member_in_foreground(account_id), erasing_account=account_id
@@ -6038,6 +6178,11 @@ async def _evict_account(account_id: str) -> None:
     if isinstance(gateway, EvictsAccounts):
         gateway.disconnect_account(account_id)
     await voice_stream_hub.close_account(account_id)
+    for extension in get_extensions():
+        if extension.on_evict_account is not None:
+            await extension.on_evict_account(account_id)
+    if SUPERVISION.external_evict_account is not None:
+        await SUPERVISION.external_evict_account(account_id)
 
 
 def _reenable_account(account_id: str) -> None:
@@ -6045,6 +6190,320 @@ def _reenable_account(account_id: str) -> None:
     gateway = _voice_gateway
     if isinstance(gateway, ReenablesAccounts):
         gateway.enable_account(account_id)
+    if SUPERVISION.external_reenable_account is not None:
+        SUPERVISION.external_reenable_account(account_id)
+
+
+def is_ready_for_cutover() -> bool:
+    """Whether this boot is warm, Smart Turn probed, inference compatible, and 1+ worker assignable."""
+    if not _prewarm_done or _prewarm_task_failed:
+        return False
+    if os.getenv("THERAPY_TEST_MODE") != "1":
+        if not _smart_turn_warmed:
+            return False
+        from therapy.inference.supervisor import ExternalInferenceObserver
+
+        supervisor = _inference_supervisor
+        if supervisor is None or not supervisor.warm:
+            return False
+        if isinstance(supervisor, ExternalInferenceObserver) and not supervisor.protocol_compatible:
+            return False
+    pool = _worker_pool
+    if pool is None or pool.health != "ready":
+        return False
+    return any(worker.assignable for worker in pool.workers)
+
+
+def residency_snapshot() -> ResidencySnapshot:
+    """Current live residency (peers, pages, sessions, turns, page high-water marks)."""
+    from therapy.voice.workers.dispatcher import WorkerDispatcher
+
+    gateway = _voice_gateway
+    turns = voice_stream_hub.resident_turns
+    if isinstance(gateway, WorkerDispatcher):
+        return gateway.residency_snapshot(extra_turns=turns)
+    accounts = frozenset(acc for acc, _, _ in turns)
+    sessions = frozenset((acc, sid) for acc, sid, _ in turns)
+    return ResidencySnapshot(accounts=accounts, sessions=sessions, turns=turns)
+
+
+def quiescence_snapshot() -> QuiescenceSnapshot:
+    """Exact quiescence breakdown across HTTP, voice, streams, STT watchers, and extensions."""
+    from therapy.memory.finalizer import finalization_pending
+    from therapy.voice.workers.dispatcher import WorkerDispatcher
+
+    counts = {
+        "active_peers": 0,
+        "pending_recoveries": 0,
+        "pending_closings": 0,
+        "pending_pushes": 0,
+    }
+    gateway = _voice_gateway
+    if isinstance(gateway, WorkerDispatcher):
+        counts = gateway.quiescence_counts()
+    handles = _serving_handles
+    stt_watchers = 0
+    if handles is not None:
+        if handles.detach_streaming_stt is not None:
+            stt_watchers += handles.detach_streaming_stt.active_count
+        if handles.detach_live_scribe is not None:
+            stt_watchers += handles.detach_live_scribe.active_count
+    pool = _worker_pool
+    active_workers = 0 if pool is None else pool.active_slot_count
+    ext_quiescent = all(
+        ext.is_quiescent()
+        for ext in get_extensions()
+        if ext.is_quiescent is not None
+    )
+    return QuiescenceSnapshot(
+        inflight_http=SUPERVISION.inflight_http,
+        active_peers=counts["active_peers"],
+        active_workers=active_workers,
+        pending_recoveries=counts["pending_recoveries"],
+        pending_closings=counts["pending_closings"],
+        pending_finalizers=1 if finalization_pending() else 0,
+        open_stream_turns=voice_stream_hub.active_count,
+        active_stt_watchers=stt_watchers,
+        pending_pushes=counts["pending_pushes"],
+        pending_destructive_ops=len(_destructive_operations),
+        extensions_quiescent=ext_quiescent,
+    )
+
+
+def strictly_idle_workers() -> tuple[int, ...]:
+    """Warm worker indices holding zero active peers, attempts, departures, or jobs."""
+    from therapy.voice.workers.dispatcher import WorkerDispatcher
+
+    gateway = _voice_gateway
+    if not isinstance(gateway, WorkerDispatcher):
+        return ()
+    return gateway.strictly_idle_workers()
+
+
+async def release_idle_worker(index: int | None = None) -> int | None:
+    """Stop one strictly idle worker slot and return its freed slot index."""
+    pool = _worker_pool
+    if pool is None:
+        return None
+    idle = strictly_idle_workers()
+    if not idle:
+        return None
+    target = idle[-1] if index is None else (index if index in idle else None)
+    if target is None:
+        return None
+    released = await pool.release_slot(target)
+    return target if released else None
+
+
+def grant_worker_slot(index: int | None = None) -> int | None:
+    """Activate one deferred worker slot once global budget is available."""
+    pool = _worker_pool
+    return None if pool is None else pool.grant_slot(index)
+
+
+async def prepare_drain_boot(*, join_timeout_s: float = 5.0) -> bool:
+    """Phase B Step 1: stop singletons with bounded positive join and enable sync route registration."""
+    from therapy.voice.workers.dispatcher import WorkerDispatcher
+
+    handles = _serving_handles
+    stopped_ok = True
+    if handles is not None:
+        if handles.scheduler is not None:
+            ok = await handles.scheduler.stop_and_join(
+                handles.scheduler_task, timeout=join_timeout_s
+            )
+            stopped_ok = stopped_ok and ok
+            handles.scheduler = None
+            handles.scheduler_task = None
+        try:
+            proactivity_service().set_delivery_enabled(False)
+        except Exception:
+            pass
+        if handles.catch_up_task is not None and not handles.catch_up_task.done():
+            handles.catch_up_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait_for(handles.catch_up_task, min(2.0, join_timeout_s))
+            handles.catch_up_task = None
+        if handles.erase_recovery_task is not None and not handles.erase_recovery_task.done():
+            handles.erase_recovery_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait_for(
+                    handles.erase_recovery_task, min(2.0, join_timeout_s)
+                )
+            handles.erase_recovery_task = None
+        if handles.archive_quality is not None:
+            ok = await asyncio.to_thread(
+                handles.archive_quality.stop_and_join, timeout=join_timeout_s
+            )
+            stopped_ok = stopped_ok and ok
+            if ok:
+                handles.archive_quality = None
+        if handles.capture_runtime is not None:
+            await handles.capture_runtime.stop_maintenance(timeout=join_timeout_s)
+    gateway = _voice_gateway
+    if isinstance(gateway, WorkerDispatcher):
+        gateway.pause_sweeps()
+        gateway.set_route_register_sync(SUPERVISION.register_route_sync)
+    for extension in get_extensions():
+        if extension.prepare_drain is not None and handles is not None and handles.app is not None:
+            await extension.prepare_drain(handles.app)
+    return stopped_ok
+
+
+async def enter_drain_boot(route_epoch: int) -> None:
+    """Post-barrier switch: fence fresh WS turns and close idle sockets."""
+    SUPERVISION.draining = True
+    SUPERVISION.route_epoch = route_epoch
+    voice_stream_hub.fence_new_turns(False)
+    await voice_stream_hub.close_idle_connections()
+
+
+async def activate_boot(
+    *,
+    external_residency: ResidencySnapshot | None = None,
+    live_boot_ids: Collection[str] = (),
+    publication_cursor: tuple[str, int] | None = None,
+) -> None:
+    """Phase B Step 2: transition standby boot to active writer & singleton owner."""
+    from therapy.dialogue.outreach import ProactivityScheduler
+    from therapy.memory.lease import LeaseClock
+    from therapy.observability.audio_quality import ArchiveQualityService
+    from therapy.observability.capture import start_capture
+    from therapy.observability.config import ObservabilityConfig
+    from therapy.voice.workers.dispatcher import WorkerDispatcher
+
+    residency = external_residency or ResidencySnapshot()
+    SUPERVISION.standby = False
+    SUPERVISION.draining = False
+    SUPERVISION.external_residency = residency
+    SUPERVISION.external_drain_active = not residency.empty
+
+    handles = _serving_handles
+    if handles is not None and handles.capture_runtime is None:
+        config = ObservabilityConfig.from_env()
+        confined_sqlite_path(config.journal_path)
+        all_live = tuple(dict.fromkeys((*live_boot_ids, *(
+            (SUPERVISION.boot_id,) if SUPERVISION.boot_id else ()
+        ))))
+        handles.capture_runtime = await start_capture(
+            config,
+            build_version=__version__,
+            writer_boot_id=SUPERVISION.boot_id,
+            live_boot_ids=all_live,
+            include_legacy_null=False,
+        )
+
+    await asyncio.to_thread(_recover_voice_intakes, exclude_residency=residency)
+
+    store = _store()
+    fresh_leases = LeaseClock(await asyncio.to_thread(store.next_boot_epoch))
+    gateway = _voice_gateway
+    if isinstance(gateway, WorkerDispatcher):
+        gateway.activate_supervision(
+            leases=fresh_leases,
+            external_sessions=residency.sessions,
+            page_high_water=residency.page_high_water,
+            publication_cursor=publication_cursor,
+        )
+
+    if handles is not None:
+        if handles.archive_quality is None:
+            with suppress(OSError, RuntimeError):
+                handles.archive_quality = await asyncio.to_thread(
+                    ArchiveQualityService,
+                    Path(os.environ.get("THERAPY_DATA_DIR", "data")),
+                )
+        service = proactivity_service()
+        await asyncio.to_thread(service.recover_interrupted_jobs)
+        service.set_delivery_enabled(True)
+        if handles.scheduler is None:
+            handles.scheduler = ProactivityScheduler(_EveryAccountsOutreach())
+            handles.scheduler_task = asyncio.create_task(
+                handles.scheduler.run(), name="therapy-proactivity"
+            )
+        handles.catch_up_task = asyncio.create_task(
+            _catch_up_on_finalization(), name="therapy-finalizer-catch-up"
+        )
+        if auth_required():
+            handles.erase_recovery_task = asyncio.create_task(
+                _finish_interrupted_erases(), name="therapy-erase-recovery"
+            )
+        await asyncio.to_thread(_shell_archive().persist, _shell_manifest())
+        for extension in get_extensions():
+            if extension.activate is not None and handles.app is not None:
+                await extension.activate(handles.app)
+
+
+async def resume_active_boot(*, mint_fresh_epoch: bool = False) -> None:
+    """Rollback / post-activation crash recovery: return draining boot to ACTIVE."""
+    from therapy.dialogue.outreach import ProactivityScheduler
+    from therapy.memory.lease import LeaseClock
+    from therapy.observability.audio_quality import ArchiveQualityService
+    from therapy.voice.workers.dispatcher import WorkerDispatcher
+
+    SUPERVISION.draining = False
+    SUPERVISION.standby = False
+    voice_stream_hub.fence_new_turns(True)
+    gateway = _voice_gateway
+    if isinstance(gateway, WorkerDispatcher):
+        gateway.set_route_register_sync(None)
+        if mint_fresh_epoch:
+            fresh = LeaseClock(await asyncio.to_thread(_store().next_boot_epoch))
+            gateway.set_leases(fresh)
+        gateway.resume_sweeps()
+    handles = _serving_handles
+    if handles is not None:
+        if handles.archive_quality is None:
+            with suppress(OSError, RuntimeError):
+                handles.archive_quality = await asyncio.to_thread(
+                    ArchiveQualityService,
+                    Path(os.environ.get("THERAPY_DATA_DIR", "data")),
+                )
+        proactivity_service().set_delivery_enabled(True)
+        if handles.scheduler is None:
+            handles.scheduler = ProactivityScheduler(_EveryAccountsOutreach())
+            handles.scheduler_task = asyncio.create_task(
+                handles.scheduler.run(), name="therapy-proactivity"
+            )
+        for extension in get_extensions():
+            if extension.resume_active is not None and handles.app is not None:
+                await extension.resume_active(handles.app)
+
+
+async def handle_boot_died(
+    dead_boot_id: str,
+    *,
+    remaining_residency: ResidencySnapshot | None = None,
+) -> int:
+    """Recover journal attempts, owed voice work, and catch-up after an overlapping boot exits/dies."""
+    from therapy.observability.capture import capture_store
+    from therapy.voice.workers.dispatcher import WorkerDispatcher
+
+    residency = remaining_residency or ResidencySnapshot()
+    SUPERVISION.external_residency = residency
+    SUPERVISION.external_drain_active = not residency.empty
+    gateway = _voice_gateway
+    if isinstance(gateway, WorkerDispatcher):
+        gateway.arbiter.clear_external_foreground(dead_boot_id)
+        gateway.set_external_resident_sessions(residency.sessions)
+        if residency.page_high_water:
+            gateway.seed_page_high_water(residency.page_high_water)
+    store = capture_store()
+    closed = (
+        0
+        if store is None
+        else await asyncio.to_thread(store.close_attempts_of_boot, dead_boot_id)
+    )
+    await asyncio.to_thread(_recover_voice_intakes, exclude_residency=residency)
+    handles = _serving_handles
+    if handles is not None:
+        handles.catch_up_task = asyncio.create_task(
+            _catch_up_on_finalization(), name="therapy-finalizer-catch-up"
+        )
+    for extension in get_extensions():
+        if extension.on_boot_died is not None:
+            await extension.on_boot_died(dead_boot_id)
+    return closed
 
 
 def install_accounts() -> Callable[[], None]:
