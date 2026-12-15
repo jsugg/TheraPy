@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
 from array import array
 from collections import Counter
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
@@ -276,8 +277,31 @@ def research_sources_lock(data_dir: Path, *, restore: bool) -> Generator[bool]:
         os.close(descriptor)
 
 
+# Upload temporaries this process is writing, registered before each file exists.
+_UPLOADS_IN_FLIGHT: set[Path] = set()
+_UPLOADS_IN_FLIGHT_LOCK = threading.Lock()
+
+
+def _upload_in_flight(path: Path) -> bool:
+    """Whether a live upload still writes this temporary; a writer that ended holds no lock on it."""
+    with _UPLOADS_IN_FLIGHT_LOCK:
+        if path.resolve() in _UPLOADS_IN_FLIGHT:
+            return True
+    try:
+        descriptor = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(descriptor)
+    return False
+
+
 def _research_files(data_dir: Path, *, staging: bool) -> list[str]:
-    """Files under `research/sources`, relative to `data_dir`, upload temporaries left out.
+    """Files under `research/sources`, relative to `data_dir`, temporaries of live uploads left out.
 
     Without `staging`, only files directly in `research/sources`, never those in `.restore-*`.
     """
@@ -289,7 +313,7 @@ def _research_files(data_dir: Path, *, staging: bool) -> list[str]:
         if not staging:
             folders.clear()
         for name in sorted(names):
-            if here == sources and name.startswith(".") and name.endswith(".tmp"):
+            if here == sources and name.startswith(".") and name.endswith(".tmp") and _upload_in_flight(here / name):
                 continue
             if (here / name).is_file():
                 found.append((here / name).relative_to(root).as_posix())
@@ -433,16 +457,26 @@ class ResearchKB:
             if destination.exists():
                 return destination
             temporary = destination.with_name(f".{destination.name}.{uuid4().hex}.tmp")
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            tracked = temporary.resolve()
+            with _UPLOADS_IN_FLIGHT_LOCK:
+                _UPLOADS_IN_FLIGHT.add(tracked)
             try:
-                with os.fdopen(descriptor, "wb") as handle:
-                    handle.write(data)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                with write_fence.durable():
-                    temporary.replace(destination)
+                descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    # Held until the rename, so a sweep tells this upload from one whose process ended.
+                    fcntl.flock(descriptor, fcntl.LOCK_EX)
+                    with os.fdopen(descriptor, "wb", closefd=False) as handle:
+                        handle.write(data)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    with write_fence.durable():
+                        temporary.replace(destination)
+                finally:
+                    temporary.unlink(missing_ok=True)
+                    os.close(descriptor)
             finally:
-                temporary.unlink(missing_ok=True)
+                with _UPLOADS_IN_FLIGHT_LOCK:
+                    _UPLOADS_IN_FLIGHT.discard(tracked)
             return destination
 
     def _artifact_has_db_record(self, artifact: Path) -> bool:

@@ -356,7 +356,7 @@ class TesseractOCR:
 
 # Versions the cached erasure text (`research_original_text`). Raising it re-reads originals
 # for privacy rules and never rebuilds paragraphs.
-ERASURE_TEXT_VERSION = 15
+ERASURE_TEXT_VERSION = 16
 # Versions the generated HTML paragraphs (`research_documents.blocks_extractor_version`).
 HTML_BLOCK_PRODUCER_VERSION = 13
 _NON_HTML_MIN_ORIGINAL_TEXT_VERSION = 5
@@ -508,9 +508,17 @@ _META_LINK_NAMES = frozenset({
     "twitter:url", "twitter:image", "twitter:player",
 })
 _META_LINK_PARTS = frozenset({"url", "secure_url", "src", "stream"})
-_JSON_LD_SKIPPED_KEYS = frozenset({"@context", "@type", "@id"})
+# Social properties whose one-token content is a code, not prose: `og:locale` is `en_US`.
+_META_TOKEN_PARTS = frozenset({"type", "locale", "determiner", "card", "width", "height"})
+# Every JSON-LD keyword has this form; those not listed below are never text (`@language`, `@direction`).
+_JSON_LD_KEYWORD_RE = re.compile(r"@[A-Za-z]+")
 # Their strings belong to the enclosing property: `{"keywords": [{"@value": "#tag", "@language": "en"}]}`.
-_JSON_LD_VALUE_KEYS = frozenset({"@value", "@list", "@set"})
+# `@none` keys the untagged entry of a language or index map.
+_JSON_LD_VALUE_KEYS = frozenset({"@value", "@list", "@set", "@none"})
+# Their values are node objects, or for `@nest` and `@reverse` a map of properties.
+_JSON_LD_NODE_KEYS = frozenset({"@graph", "@included", "@nest", "@reverse"})
+# A map under a term with one of these containers is keyed by language tag or index, not by property.
+_JSON_LD_MAP_CONTAINERS = frozenset({"@language", "@index"})
 # A property IRI or compact IRI names the same property as its last segment.
 _JSON_LD_PREFIX_RE = re.compile(r"^.*[/#:]")
 _JSON_LD_LINK_KEYS = frozenset({
@@ -523,6 +531,8 @@ _JSON_LD_TEXT_KEYS = frozenset({
     "name", "alternatename", "headline", "alternativeheadline", "description", "disambiguatingdescription",
     "text", "articlebody", "abstract", "caption", "keywords", "comment", "reviewbody", "about",
 })
+# One token there is a language tag or a media type, not text.
+_JSON_LD_TOKEN_KEYS = frozenset({"inlanguage", "encodingformat", "fileformat"})
 # Text or a reference: one token there is a link when it is a URI or a path.
 _JSON_LD_REFERENCE_KEYS = frozenset({"citation"})
 _URI_RE = re.compile(r"([a-z][a-z0-9+.-]*):(.+)")
@@ -836,28 +846,96 @@ def _css_content_strings(css: str) -> list[str]:
     return found
 
 
+@dataclass(frozen=True, slots=True)
+class _JSONLDTerm:
+    iri: str
+    link: bool
+    mapped: bool
+
+
+_JSONLDContext = dict[str, _JSONLDTerm]
+
+
+def _json_ld_context(active: _JSONLDContext, local: object) -> _JSONLDContext:
+    """Apply an embedded `@context`. Remote contexts are not fetched; `null` clears the terms."""
+    context: _JSONLDContext = dict(active)
+    for entry in cast(list[object], local) if isinstance(local, list) else [local]:
+        if entry is None:
+            context = {}
+        elif isinstance(entry, dict):
+            for term, definition in cast(dict[str, object], entry).items():
+                if term.startswith("@"):
+                    continue
+                if isinstance(definition, str):
+                    context[term] = _JSONLDTerm(definition, link=False, mapped=False)
+                elif isinstance(definition, dict):
+                    spec = cast(dict[str, object], definition)
+                    iri = spec.get("@id", spec.get("@reverse", term))
+                    container = spec.get("@container")
+                    containers = cast(list[object], container) if isinstance(container, list) else [container]
+                    context[term] = _JSONLDTerm(
+                        iri if isinstance(iri, str) else term,
+                        link=spec.get("@type") in ("@id", "@vocab"),
+                        mapped=not _JSON_LD_MAP_CONTAINERS.isdisjoint(containers),
+                    )
+                else:
+                    context.pop(term, None)
+    return context
+
+
+def _json_ld_expand(context: _JSONLDContext, name: str) -> str:
+    """The IRI or keyword a key stands for, through local terms and keyword aliases.
+
+    A compact IRI such as `s:image` needs no prefix lookup: its last segment names the property.
+    """
+    iri = name
+    for _ in range(8):
+        term = context.get(iri)
+        if term is None or term.iri == iri:
+            break
+        iri = term.iri
+    return iri
+
+
 def _json_ld_strings(source: str) -> list[str]:
-    """Return the string values of a JSON-LD block, leaving out links and JSON-LD keywords."""
+    """Return the string values of a JSON-LD block, leaving out links and JSON-LD keywords.
+
+    A key is read through the `@context` of its object and every object around it.
+    """
     try:
         data: object = json.loads(source)
     except (ValueError, RecursionError):
         return []
     found: list[str] = []
-    pending: list[tuple[str, object]] = [("", data)]
+    pending: list[tuple[str, bool, _JSONLDContext, object]] = [("", False, {}, data)]
     while pending:
-        key, item = pending.pop()
+        key, typed, context, item = pending.pop()
         if isinstance(item, str):
-            if not _json_ld_link(key, item):
+            if not _json_ld_link(key, item, typed=typed):
                 found.append(item)
         elif isinstance(item, list):
-            pending.extend((key, value) for value in reversed(cast(list[object], item)))
+            pending.extend((key, typed, context, value) for value in reversed(cast(list[object], item)))
         elif isinstance(item, dict):
             mapping = cast(dict[str, object], item)
-            pending.extend(
-                (key if name in _JSON_LD_VALUE_KEYS else _JSON_LD_PREFIX_RE.sub("", name.casefold()), value)
-                for name, value in reversed(mapping.items())
-                if name not in _JSON_LD_SKIPPED_KEYS
-            )
+            if "@context" in mapping:
+                context = _json_ld_context(context, mapping["@context"])
+            children: list[tuple[str, bool, _JSONLDContext, object]] = []
+            for name, value in mapping.items():
+                iri = _json_ld_expand(context, name)
+                if iri in _JSON_LD_VALUE_KEYS:
+                    children.append((key, typed and iri != "@value", context, value))
+                elif iri in _JSON_LD_NODE_KEYS:
+                    children.append(("", False, context, value))
+                elif _JSON_LD_KEYWORD_RE.fullmatch(iri) is None:
+                    term = context.get(name)
+                    prop = _JSON_LD_PREFIX_RE.sub("", iri.casefold())
+                    link = term is not None and term.link
+                    if term is not None and term.mapped and isinstance(value, dict):
+                        entries = cast(dict[str, object], value).values()
+                        children.extend((prop, link, context, entry) for entry in entries)
+                    else:
+                        children.append((prop, link, context, value))
+            pending.extend(reversed(children))
     return found
 
 
@@ -870,19 +948,21 @@ def _is_uri(token: str, *, relative: bool) -> bool:
     return text.startswith("//") or (relative and text.startswith(_RELATIVE_URI_PREFIXES))
 
 
-def _json_ld_link(key: str, value: str) -> bool:
+def _json_ld_link(key: str, value: str, *, typed: bool = False) -> bool:
     """Whether a JSON-LD string is one link: by its key, or by its form unless the key holds prose.
 
-    A link never holds whitespace, so a sentence is prose even when it begins with a URL.
+    A link never holds whitespace, even at its ends, so a sentence is prose even when it begins
+    with a URL. `typed` marks a term whose `@context` gives it `"@type": "@id"`.
     """
-    text = value.strip()
-    if not text or any(character.isspace() for character in text):
+    if not value or any(character.isspace() for character in value):
         return False
-    if key in _JSON_LD_LINK_KEYS or key.endswith("url") or key.startswith("url"):
+    if typed or key in _JSON_LD_LINK_KEYS or key in _JSON_LD_TOKEN_KEYS:
         return True
-    if key in _JSON_LD_REFERENCE_KEYS and "/" in text:
+    if key.endswith("url") or key.startswith("url"):
         return True
-    return _is_uri(text, relative=key not in _JSON_LD_TEXT_KEYS)
+    if key in _JSON_LD_REFERENCE_KEYS and "/" in value:
+        return True
+    return _is_uri(value, relative=key not in _JSON_LD_TEXT_KEYS)
 
 
 def _social_meta_link(name: str) -> bool:
@@ -891,17 +971,26 @@ def _social_meta_link(name: str) -> bool:
     return ":".join(parts) in _META_LINK_NAMES or not _META_LINK_PARTS.isdisjoint(parts[1:])
 
 
+def _meta_text(name: str, content: str) -> bool:
+    """Whether `<meta>` content is text under this name, by the whole-value rule JSON-LD follows."""
+    social = name.startswith(("og:", "twitter:"))
+    if not social and name not in _META_TEXT_NAMES:
+        return False
+    if any(character.isspace() for character in content):
+        return True
+    if social and (_social_meta_link(name) or not _META_TOKEN_PARTS.isdisjoint(name.split(":")[1:])):
+        return False
+    return not _is_uri(content, relative=False)
+
+
 def _attribute_text(node: _HTMLElement) -> list[str]:
     attrs = node.attrs
     found = [attrs[name] for name in _READABLE_ATTRIBUTES if attrs.get(name)]
     if node.tag == "meta":
+        content = attrs.get("content", "")
         names = {attrs.get(key, "").strip().casefold() for key in ("name", "property")}
-        if any(
-            name in _META_TEXT_NAMES
-            or (name.startswith(("og:", "twitter:")) and not _social_meta_link(name))
-            for name in names
-        ):
-            found.append(attrs.get("content", ""))
+        if any(_meta_text(name, content) for name in names):
+            found.append(content)
     if attrs.get("style"):
         found.extend(_css_content_strings(attrs["style"]))
     return found

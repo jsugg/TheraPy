@@ -104,3 +104,17 @@ Defects that reached the owner, the test added for each one, and the review chec
 - **Fix:** an empty token matches no document: 409 when the document exists, 404 when it does not.
 - **Tests added:** `test_r27_an_empty_delete_token_is_stale_not_invalid`.
 - **Missing review check:** send an empty value for every token a destructive endpoint takes.
+
+## 2026-12-15: an interrupted upload left a full copy after Delete and erasure (R27 P1 #1)
+
+- **Cause:** an upload writes its original to a hidden `.tmp` file and then renames it. A process that ended between the two left the file, and every sweep skipped upload temporaries, live or not.
+- **Fix:** an upload holds an exclusive lock on its temporary from creation through the rename, and its process also tracks it. A sweep removes a temporary that neither protects, so Delete, confirmed erasure and restore remove abandoned copies while an upload in progress keeps its file.
+- **Tests added:** `test_r28_an_upload_whose_process_ended_leaves_no_copy_and_a_live_one_keeps_its_own` (a child process ends after writing and syncing the temporary; after a retry, Delete, erasure and restore leave no copy and no `.tmp`; an upload paused in another process keeps its temporary through a Delete and then commits) and a case without file locks in `test_r27_an_upload_in_flight_keeps_its_original_through_a_delete`.
+- **Missing review check:** end the process at each step between writing a file and recording it, then run every owner action that should remove it.
+
+## 2026-12-15: JSON-LD aliases and keywords, and link-like `meta` values, decided erasure (R27 P1 #2 to #4 and P2 #5)
+
+- **Cause:** a property was judged by its spelling, so an embedded `@context` naming `cover` as `image` or `legend` as `caption` had no effect. Keywords other than `@context`, `@type` and `@id` counted as text, so `@language: en-US` and `@direction: rtl` matched. Social `meta` content was judged by property name alone, and JSON-LD values were trimmed before the whitespace check.
+- **Fix:** an object's `@context`, with those of the objects around it, resolves terms, terms naming other terms, keyword aliases, `"@type": "@id"` and language or index maps. Only `@value`, `@list`, `@set`, `@none`, `@graph`, `@included`, `@nest` and `@reverse` are read; every other keyword is skipped. One-token `inLanguage` and `encodingFormat` values are codes, not text. `meta` content follows the JSON-LD rule: any whitespace, even at its ends, makes it prose; otherwise a link property, a code property (`og:locale`, `og:type`, `og:determiner`, `twitter:card`, any `type`, `width` or `height` part) or a URI is not text. `ERASURE_TEXT_VERSION` is 16; paragraphs are unchanged (13).
+- **Tests added:** `test_r28_local_terms_keywords_and_whitespace_decide_erasure_by_meaning` (48 cases; each kept worksheet has an erased control; preview, removal, disk and both exports; erasure text cached at version 15 is read again).
+- **Missing review check:** for each JSON-LD keyword and `@context` feature, check whether the value it governs is text by what it means, and repeat each `meta` and JSON-LD link case with whitespace at the ends of the value.

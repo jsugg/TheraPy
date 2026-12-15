@@ -8470,13 +8470,21 @@ def test_r27_a_delete_during_a_restore_keeps_the_originals_it_staged(
 def test_r27_an_upload_in_flight_keeps_its_original_through_a_delete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A Delete removes every unreferenced original, never the file of an upload not yet committed."""
+    """A Delete removes every unreferenced original, never the file of an upload not yet committed.
+
+    Without file locks, as on a filesystem whose locks never conflict, the process still knows its
+    own uploads.
+    """
+    import fcntl
     from types import SimpleNamespace
 
     from therapy import write_fence
     from therapy.knowledge import research
 
     kept, old, arriving = b"<p>Kept worksheet.</p>", b"<p>Old worksheet.</p>", b"<p>New worksheet.</p>"
+
+    def never_held(descriptor: int, operation: int) -> None:
+        return None
 
     def upload_while_deleting(point: str) -> None:
         with monkeypatch.context() as mp:
@@ -8490,7 +8498,11 @@ def test_r27_an_upload_in_flight_keeps_its_original_through_a_delete(
                 if not deleted:
                     deleted.append(kb.delete_document(old_id))
 
-            if point == "before-rename":
+            if point == "before-rename-without-file-locks":
+                mp.setattr(research, "fcntl", SimpleNamespace(
+                    flock=never_held, LOCK_EX=fcntl.LOCK_EX, LOCK_SH=fcntl.LOCK_SH, LOCK_NB=fcntl.LOCK_NB
+                ))
+            if point.startswith("before-rename"):
                 durable = write_fence.durable
 
                 @contextmanager
@@ -8522,4 +8534,254 @@ def test_r27_an_upload_in_flight_keeps_its_original_through_a_delete(
             ], point
 
     upload_while_deleting("before-rename")
+    upload_while_deleting("before-rename-without-file-locks")
     upload_while_deleting("before-commit")
+
+
+_R28_UPLOAD = """
+import os
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, sys.argv[2])
+from tests.suites.integration.test_research import SemanticEmbedder
+from therapy import write_fence
+from therapy.knowledge import research
+
+
+@contextmanager
+def before_rename():
+    if sys.argv[3] == "ends":
+        os._exit(77)
+    print("written", flush=True)
+    sys.stdin.readline()
+    with write_fence.durable():
+        yield
+
+
+research.write_fence = SimpleNamespace(durable=before_rename)
+kb = research.ResearchKB(Path(sys.argv[1]), embedder=SemanticEmbedder())
+kb.ingest_bytes(Path(sys.argv[4]).read_bytes(), "garden.html", "text/html")
+"""
+
+
+def test_r28_an_upload_whose_process_ended_leaves_no_copy_and_a_live_one_keeps_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R27 P1 #1: a process that ends after writing an upload's temporary, before renaming it, leaves
+    a full copy. Delete, confirmed erasure and restore remove it; an upload still running in another
+    process keeps its temporary through a Delete and completes.
+    """
+    import subprocess
+    import sys
+
+    repository = Path(__file__).resolve().parents[3]
+    raw = b"<p>Garden worksheet.</p><p>Cobalt.</p>"
+
+    def holders(root: Path) -> list[str]:
+        return sorted(
+            path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file() and raw in path.read_bytes()
+        )
+
+    def temporaries(root: Path) -> list[str]:
+        return sorted(path.name for path in (root / "research" / "sources").glob("*.tmp"))
+
+    def upload_in_child(root: Path, mode: str) -> subprocess.Popen[bytes]:
+        source = root.parent / f"{root.name}-upload.html"
+        source.write_bytes(raw)
+        return subprocess.Popen(
+            [sys.executable, "-c", _R28_UPLOAD, str(root), str(repository), mode, str(source)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+
+    for ending in ("delete", "erase", "restore"):
+        with monkeypatch.context() as mp:
+            root = tmp_path / ending
+            kb, client = _r26_owner(root, mp)
+            with upload_in_child(root, "ends") as ended:
+                assert ended.wait(timeout=120) == 77, ending
+            [abandoned] = temporaries(root)
+            assert holders(root) == [f"research/sources/{abandoned}"], ending
+            upload = client.post("/api/research/ingest", files={"file": ("garden.html", raw, "text/html")})
+            assert upload.status_code == 200, (ending, upload.text)
+            doc_id = int(upload.json()["document"]["id"])
+            assert len(holders(root)) == 2, (ending, holders(root))
+            assert _r26_exports(client, kb, raw) == (True, True), ending
+            if ending == "restore":
+                backup = client.get("/api/data/export").content
+                restored = client.post("/api/data/restore", files={"file": ("backup.json", backup, "application/json")})
+                assert restored.status_code == 200, restored.text
+                assert (len(holders(root)), temporaries(root)) == (1, []), holders(root)
+                assert _r26_exports(client, kb, raw) == (True, True)
+            if ending == "erase":
+                assert _r26_erase(client, "Cobalt") == (1, 1)
+            else:
+                token = client.get(f"/api/research/{doc_id}").json()["document"]["edit_token"]
+                deleted = client.delete(f"/api/research/{doc_id}", params={"expected_document_token": token})
+                assert deleted.status_code == 200, (ending, deleted.text)
+            assert client.get(f"/api/research/{doc_id}").status_code == 404, ending
+            assert _r26_exports(client, kb, raw) == (False, False), ending
+            assert (holders(root), temporaries(root)) == ([], []), ending
+
+    with monkeypatch.context() as mp:
+        root = tmp_path / "live"
+        kb, client = _r26_owner(root, mp)
+        old_id = int(kb.ingest_bytes(b"<p>Old worksheet.</p>", "old.html", "text/html")["document_id"])
+        with upload_in_child(root, "pauses") as child:
+            assert child.stdin is not None
+            assert child.stdout is not None
+            assert child.stdout.readline() == b"written\n"
+            [temporary] = (root / "research" / "sources").glob("*.tmp")
+            token = client.get(f"/api/research/{old_id}").json()["document"]["edit_token"]
+            deleted = client.delete(f"/api/research/{old_id}", params={"expected_document_token": token})
+            assert deleted.status_code == 200, deleted.text
+            assert temporary.read_bytes() == raw
+            child.stdin.write(b"go\n")
+            child.stdin.flush()
+            assert child.wait(timeout=120) == 0
+        assert [str(row["filename"]) for row in kb.documents()] == ["garden.html"]
+        assert (len(holders(root)), temporaries(root)) == (1, [])
+        assert _r26_exports(client, kb, raw) == (True, True)
+
+
+def test_r28_local_terms_keywords_and_whitespace_decide_erasure_by_meaning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R27 P1 #2 to #4 and P2 #5: an embedded `@context` renames properties for this object and those
+    inside it, JSON-LD keywords and codes are never text, and one rule decides whether a JSON-LD or
+    `<meta>` value is a link: any whitespace, even at its ends, makes it prose.
+    """
+    import json
+
+    def script(document: dict[str, object]) -> str:
+        return '<script type="application/ld+json">' + json.dumps(document) + "</script>"
+
+    def graph(fields: dict[str, object]) -> str:
+        return script({"@context": "https://schema.org", "@type": "Article", **fields})
+
+    def meta(field: str, content: str) -> str:
+        return f'<meta property="{field}" content="{content}">'
+
+    cover_is_image = {"cover": "https://schema.org/image"}
+    # Each case that keeps the worksheet has a control that erases it.
+    cases: tuple[tuple[str, str, str, bool], ...] = (
+        ("context-image-alias", script({"@context": cover_is_image, "cover": "photos/Cobalt.jpg"}), "Cobalt", False),
+        ("context-caption-alias",
+         script({"@context": {"legend": "https://schema.org/caption"}, "legend": "#Cobalt"}), "Cobalt", True),
+        ("context-list-with-compact-alias", script({
+            "@context": ["https://schema.org", {"s": "https://schema.org/", "cover": "s:image"}],
+            "cover": "photos/Cobalt.jpg",
+        }), "Cobalt", False),
+        ("context-term-of-a-term", script({
+            "@context": {"pic": "https://schema.org/image", "cover": "pic"}, "cover": "photos/Cobalt.jpg",
+        }), "Cobalt", False),
+        ("context-id-typed-term", script({
+            "@context": {"cover": {"@id": "https://example.org/terms#pic", "@type": "@id"}},
+            "cover": "photos/Cobalt.jpg",
+        }), "Cobalt", False),
+        ("context-untyped-term", script({
+            "@context": {"cover": {"@id": "https://example.org/terms#pic"}}, "cover": "photos/Cobalt.jpg",
+        }), "Cobalt", True),
+        ("context-id-typed-sentence", script({
+            "@context": {"cover": {"@id": "https://example.org/terms#pic", "@type": "@id"}},
+            "cover": "The Cobalt photo",
+        }), "Cobalt", True),
+        ("context-id-typed-term-with-a-literal", script({
+            "@context": {"cover": {"@id": "https://example.org/terms#pic", "@type": "@id"}},
+            "cover": {"@value": "photos/Cobalt.jpg"},
+        }), "Cobalt", True),
+        ("context-scoped-to-nested-object", graph({
+            "hasPart": {"@context": cover_is_image, "cover": "photos/Cobalt.jpg"},
+        }), "Cobalt", False),
+        ("context-not-seen-by-a-sibling", graph({
+            "hasPart": {"@context": cover_is_image, "name": "Garden"}, "about": {"cover": "photos/Cobalt.jpg"},
+        }), "Cobalt", True),
+        ("context-cleared-inside", script({
+            "@context": cover_is_image, "hasPart": {"@context": None, "cover": "photos/Cobalt.jpg"},
+        }), "Cobalt", True),
+        ("context-language-map", script({
+            "@context": {"desc": {"@id": "https://schema.org/description", "@container": "@language"}},
+            "desc": {"en": "/Cobalt"},
+        }), "Cobalt", True),
+        ("context-vocab-never-text", script({
+            "@context": {"@vocab": "https://example.org/Cobalt/"}, "description": "Garden worksheet.",
+        }), "Cobalt", False),
+        ("type-alias", script({"@context": {"kind": "@type"}, "kind": "CobaltObject"}), "CobaltObject", False),
+        ("language-alias", script({
+            "@context": {"lang": "@language"}, "description": {"@value": "Garden worksheet.", "lang": "en-US"},
+        }), "en-US", False),
+        ("language-tag", graph({"description": {"@value": "Garden worksheet.", "@language": "en-US"}}), "en-US", False),
+        ("visible-language", graph({"description": "The en-US translation."}), "en-US", True),
+        ("language-tag-beside-its-text",
+         graph({"description": {"@value": "The en-US translation.", "@language": "en-US"}}), "en-US", True),
+        ("direction-tag", graph({"description": {"@value": "Garden worksheet.", "@direction": "rtl"}}), "rtl", False),
+        ("visible-direction", graph({"description": "Set the page to rtl."}), "rtl", True),
+        ("type-name", graph({"@type": ["Article", "CobaltObject"]}), "CobaltObject", False),
+        ("visible-type-name", graph({"description": "A CobaltObject note."}), "CobaltObject", True),
+        ("index-tag", graph({"description": {"@value": "Garden worksheet.", "@index": "Cobalt"}}), "Cobalt", False),
+        ("untagged-map-entry", graph({"description": {"@none": "Cobalt worksheet."}}), "Cobalt", True),
+        ("reverse-node-name", graph({"@reverse": {"author": {"@type": "Person", "name": "Cobalt"}}}), "Cobalt", True),
+        ("graph-node-description", script({"@graph": [{"description": "Cobalt worksheet."}]}), "Cobalt", True),
+        ("included-node-name", graph({"@included": [{"@type": "Person", "name": "Cobalt"}]}), "Cobalt", True),
+        ("nested-description", graph({"@nest": {"description": "Cobalt worksheet."}}), "Cobalt", True),
+        ("schema-language-code", graph({"inLanguage": "en-US"}), "en-US", False),
+        ("schema-media-type", graph({"encodingFormat": "application/x-cobalt"}), "Cobalt", False),
+        ("image-with-spaces-at-its-ends", graph({"image": " Cobalt "}), "Cobalt", True),
+        ("image-without-spaces", graph({"image": "Cobalt"}), "Cobalt", False),
+        ("og-image-sentence-starting-with-link",
+         meta("og:image", "https://example.org is the reference for the Cobalt worksheet."), "Cobalt", True),
+        ("og-description-link", meta("og:description", "https://example.org/Cobalt"), "Cobalt", False),
+        ("twitter-description-irc-link", meta("twitter:description", "irc://example.org/Cobalt"), "Cobalt", False),
+        ("numbered-twitter-image", meta("twitter:image0", "https://example.org/Cobalt"), "Cobalt", False),
+        ("og-image-alt", meta("og:image:alt", "Cobalt worksheet."), "Cobalt", True),
+        ("twitter-description-sentence-starting-with-link",
+         meta("twitter:description", "https://example.org mentions Cobalt."), "Cobalt", True),
+        ("og-image-with-spaces-at-its-ends", meta("og:image", " Cobalt "), "Cobalt", True),
+        ("meta-description-link", '<meta name="description" content="https://example.org/Cobalt">', "Cobalt", False),
+        ("meta-description-hashtag", '<meta name="description" content="#Cobalt">', "Cobalt", True),
+        ("og-locale", meta("og:locale", "en_US"), "en_US", False),
+        ("og-locale-alternate", meta("og:locale:alternate", "en_US"), "en_US", False),
+        ("og-description-naming-a-locale", meta("og:description", "Written in en_US spelling."), "en_US", True),
+        ("og-type", meta("og:type", "cobalt.worksheet"), "Cobalt", False),
+        ("og-image-media-type", meta("og:image:type", "image/x-cobalt"), "Cobalt", False),
+        ("twitter-card", '<meta name="twitter:card" content="Cobalt">', "Cobalt", False),
+        ("twitter-title", '<meta name="twitter:title" content="Cobalt">', "Cobalt", True),
+    )
+    for label, fragment, term, erased in cases:
+        with monkeypatch.context() as mp:
+            root = tmp_path / label
+            kb, client = _r26_owner(root, mp)
+            raw = ("<!doctype html><html><head>" + fragment + "</head><body><p>Garden worksheet.</p></body></html>").encode()
+            upload = client.post("/api/research/ingest", files={"file": ("garden.html", raw, "text/html")})
+            assert upload.status_code == 200, (label, upload.text)
+            assert _r26_exports(client, kb, raw) == (True, True), label
+            counts = _r26_erase(client, term)
+            on_disk = any(path.is_file() and path.read_bytes() == raw for path in root.rglob("*"))
+            want = (1, 1, False, False, False) if erased else (0, 0, True, True, True)
+            assert (*counts, on_disk, *_r26_exports(client, kb, raw)) == want, label
+
+    # Erasure text cached by R27 (version 15) took these by spelling, so it is read again.
+    from therapy.knowledge import research_ingest
+
+    cached_by_r27 = (
+        ("r27-language-tag", graph({"description": {"@value": "Garden worksheet.", "@language": "en-US"}}),
+         ["Garden worksheet.", "en-US"], "en-US", False),
+        ("r27-caption-alias", script({"@context": {"legend": "https://schema.org/caption"}, "legend": "#Cobalt"}),
+         ["Garden worksheet."], "Cobalt", True),
+    )
+    for label, fragment, units, term, erased in cached_by_r27:
+        with monkeypatch.context() as mp:
+            root = tmp_path / label
+            kb, client = _r26_owner(root, mp)
+            raw = ("<!doctype html><html><head>" + fragment + "</head><body><p>Garden worksheet.</p></body></html>").encode()
+            doc_id = int(kb.ingest_bytes(raw, "garden.html", "text/html")["document_id"])
+            with kb._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+                conn.execute(
+                    "UPDATE research_original_text SET text = ?, extractor_version = 15 WHERE doc_id = ?",
+                    (research_ingest.SEARCHABLE_PROFILE_SEPARATOR.join(units), doc_id),
+                )
+            assert _r26_erase(client, term) == ((1, 1) if erased else (0, 0)), label
+            assert _r26_exports(client, kb, raw) == (not erased, not erased), label
