@@ -7167,7 +7167,7 @@ def test_shipped_graph_tombstones_block_writes_until_original_key_returns(
         "kind": "node",
         "type": "preference",
         "statement": _DELETED_NODE,
-        "quotes": [{"text": _DELETED_NODE}],
+        "quotes": [{"text": _DELETED_NODE, "language": "en"}],
     }
     key = data_dir / TOMBSTONE_KEY_FILE
     if key_on_disk == "missing":

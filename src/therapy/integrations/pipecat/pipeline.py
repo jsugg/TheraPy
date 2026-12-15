@@ -13934,6 +13934,12 @@ class PresenceRelay(FrameProcessor):
         #: background housekeeping keeps off the model while I wait. See
         #: `therapy.voice.floor`.
         self._floor: object | None = None
+        self._start_seen = False
+
+    @property
+    def started(self) -> bool:
+        """Whether a frame queued here now will be pushed rather than dropped."""
+        return self._start_seen
 
     @property
     def bot_speaking(self) -> bool:
@@ -14076,6 +14082,8 @@ class PresenceRelay(FrameProcessor):
                 # A typed turn has no VAD frames; its echoed transcript marks thinking.
                 await self._emit("thinking")
         await self.push_frame(frame, direction)
+        if isinstance(frame, StartFrame):
+            self._start_seen = True
 
 
 class TurnStateRelay(FrameProcessor):
@@ -22187,7 +22195,12 @@ async def run_bot(
                     "text": text,
                 }
             )
-            await presence_relay.queue_frame(echo_frame)
+            if not presence_relay.started:
+                # Nothing is decoding before StartFrame reaches presence_relay, and
+                # the source orders this behind StartFrame so it is never dropped.
+                await worker.queue_frames([echo_frame])
+            else:
+                await presence_relay.queue_frame(echo_frame)
             hold_deadline = accepted_at + _TYPED_VOICE_HOLD_DEADLINE_S
             initial_read_deadline = min(
                 hold_deadline,
