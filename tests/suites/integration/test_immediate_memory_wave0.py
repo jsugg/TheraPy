@@ -5778,8 +5778,8 @@ def test_legacy_retry_adopts_new_observation_after_ambiguous_rows_expire(tmp_pat
     assert data.export_snapshot()["observation_source_turns"] == {str(row): turn}
 
 
-def _pending_recording(data: DataSovereignty, sid: str, words: str) -> int:
-    turn = data.store.add_turn(sid, "user", "voice", "en", words, pending_observation=True)
+def _pending_recording(data: DataSovereignty, sid: str, words: str, *, audio: bytes | None = None) -> int:
+    turn = data.store.add_turn(sid, "user", "voice", "en", words, audio=audio, pending_observation=True)
     data.store.commit_answer(sid, turn, "voice", "en", "Thanks.")
     return turn
 
@@ -5826,6 +5826,9 @@ def test_http_restore_rejects_unsealed_archive_without_distinct_current_evidence
             backup["recorded_turn_ids"] = [first] if missing == "linked-twin" else []
             tables = cast(dict[str, list[dict[str, object]]], backup["tables"])
             rows = tables["observation_inbox"]
+            if missing == "older-purge":
+                for event in tables["privacy_purge_events"]:
+                    event.pop("withdrawn_at", None)
             tables["observation_inbox"] = rows[:1] if missing != "older-purge" else []
             backup["observation_source_turns"] = (
                 {str(rows[0]["id"]): first} if missing == "linked-twin" else {}
@@ -5975,7 +5978,7 @@ def test_cold_export_keeps_real_sqlite_error_distinct(
                 output = invalid / "backup.json"
                 cli = _run_memory_export(output)
                 assert cli.returncode == 1
-                assert "ControlFormatError" in cli.stderr
+                assert "Unreadable data control format migration record" in cli.stderr
                 assert "retry" not in cli.stderr.casefold()
                 assert not output.exists()
 
@@ -6179,9 +6182,10 @@ def test_purge_repair_rechecks_generation_with_reused_event_id(
     assert _exported_notes(archive, sid) == []
 
 
+@pytest.mark.parametrize("active_at_accept", [False, True], ids=["before-rule", "during-rule"])
 @pytest.mark.parametrize("include_key", [True, False], ids=["with-key", "missing-key"])
 def test_r20_archive_restore_recovers_withheld_observation_warning(
-    data_dir: Path, client: object, include_key: bool,
+    data_dir: Path, client: object, include_key: bool, active_at_accept: bool,
 ) -> None:
     import json
 
@@ -6192,17 +6196,30 @@ def test_r20_archive_restore_recovers_withheld_observation_warning(
     source = DataSovereignty(data_dir / "source")
     sid = source.store.create_session()
     words = "We saw a blue bird today."
-    turn = _pending_recording(source, sid, words)
-    _r14_purge_event(source, "blue  bird")
+    turn = _pending_recording(source, sid, words, audio=b"\x01\x02\x03\x04" * 320)
+    if active_at_accept:
+        _r14_purge_event(source, "bird", created_at="2000-01-01T00:00:00+00:00")
+    else:
+        _r14_purge_event(source, "blue  bird")
     snapshot = source.export_snapshot()
+    warning = "withdrawal time" if active_at_accept else "whitespace"
     assert snapshot["unresolved_purge_turn_ids"] == [turn]
+    assert warning in str(snapshot["observation_warning"]).casefold()
     assert snapshot["recorded_turn_ids"] == []
     assert _exported_notes(snapshot, sid) == []
+    audio = [
+        file["content_base64"] for file in cast(list[dict[str, object]], snapshot["files"])
+        if str(file["path"]).startswith("audio/")
+    ]
+    assert len(audio) == 1
 
     # R20 exported the transcripts and purge events but omitted the new state.
     snapshot.pop("unresolved_purge_turn_ids")
     snapshot.pop("observation_warning")
     snapshot["observation_seal_version"] = 2
+    events = cast(dict[str, list[dict[str, object]]], snapshot["tables"])["privacy_purge_events"]
+    for event in events:
+        event.pop("withdrawn_at", None)
     target = MemoryStore(data_dir)
     generation = target.transcript_generation()
     if not include_key:
@@ -6220,28 +6237,30 @@ def test_r20_archive_restore_recovers_withheld_observation_warning(
     assert restored.status_code == 200, restored.text
 
     model = UserModel(data_dir)
+    model.drain_pending_turn_observations()
     assert model.add_observation(words, session_id=sid, language="en", source_turn_id=turn) is None
     response = http.get("/api/data/export")
     assert response.status_code == 200, response.text
     result = cast(dict[str, object], response.json())
     assert result["unresolved_purge_turn_ids"] == [turn]
-    assert "whitespace" in str(result["observation_warning"]).casefold()
+    assert warning in str(result["observation_warning"]).casefold()
     assert _exported_notes(result, sid) == []
     tables = cast(dict[str, list[dict[str, object]]], result["tables"])
     assert [(row["id"], row["text"]) for row in tables["turns"] if row["role"] == "user"] == [
         (turn, words),
     ]
+    assert [
+        file["content_base64"] for file in cast(list[dict[str, object]], result["files"])
+        if str(file["path"]).startswith("audio/")
+    ] == audio
 
 
 @pytest.mark.parametrize("entry", ["export", "http-retry"])
-def test_r14_interrupted_turn_repair_respects_purge_chronology(
+def test_withdrawn_boundary_repair_respects_purge_chronology(
     data_dir: Path, client: object, monkeypatch: pytest.MonkeyPatch, entry: str,
 ) -> None:
-    import json
-    from hashlib import sha256
-
     from tests.utils.type_contracts import HttpTestClient
-    from therapy.server.app import OWNER_PRINCIPAL
+    from therapy.knowledge import user_model
 
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     http = cast(HttpTestClient, client)
@@ -6249,24 +6268,28 @@ def test_r14_interrupted_turn_repair_respects_purge_chronology(
     sid = data.store.create_session()
     words = "I started playing the violin today."
     earlier = _pending_recording(data, sid, words)
-    _r14_purge_event(data, "violin", created_at="2026-12-15T01:00:00.123456+01:00")
-    identity = json.dumps((OWNER_PRINCIPAL, "violin"), separators=(",", ":"))
-    _, accepted, _, _ = data.store.accept_http_turn(
-        sid, words, "en",
-        submission_id="http/" + sha256(identity.encode()).hexdigest(),
-        expected_generation=data.store.transcript_generation(),
-    )
-    # Both writes stopped after acceptance. Different offsets still leave the
-    # purge one microsecond after the earlier turn and before the later one.
+    timestamps = iter(("2026-12-15T01:00:00.123456+01:00",) * 2 + ("2026-12-15T00:00:00.123458+00:00",))
+
+    def next_timestamp() -> str:
+        return next(timestamps)
+
+    with monkeypatch.context() as clock:
+        clock.setattr(user_model, "_utc_now", next_timestamp)
+        data.model.add_boundary("never_store", "violin")
+        during = _pending_recording(data, sid, "My violin has four strings.")
+        assert data.model.remove_boundary("never_store", "violin")
+    after = _accept_interrupted_text(data, sid, words, "violin")
+    # Reconstruct pending markers left by the interrupted older writer.
     with closing(_owner_db(data_dir)) as connection, connection:
         connection.executemany(
-            "UPDATE turns SET ts = ? WHERE id = ?",
+            "UPDATE turns SET ts = ?, observation_state = 'pending' WHERE id = ?",
             [
                 ("2026-12-15T00:00:00.123455Z", earlier),
-                ("2026-12-14T19:00:00.123457-05:00", accepted.turn_id),
+                ("2026-12-14T19:00:00.123458-05:00", during),
+                ("2026-12-15T00:00:00.123459Z", after),
             ],
         )
-    assert _user_states(data_dir, sid) == {earlier: "pending", accepted.turn_id: "pending"}
+        connection.execute("UPDATE observation_seal SET max_purge_id = 0")
     assert _notes(data_dir, sid) == []
     assert data.model.never_store_topics() == []
 
@@ -6283,21 +6306,209 @@ def test_r14_interrupted_turn_repair_respects_purge_chronology(
         snapshot = cast(dict[str, object], response.json())
     else:
         snapshot = DataSovereignty(data_dir).export_snapshot()
-    assert _exported_notes(snapshot, sid) == [(words, f"http-turn:{sid}:{accepted.turn_id}")]
+    assert _exported_notes(snapshot, sid) == [(words, f"http-turn:{sid}:{after}")]
     links = cast(dict[str, int], snapshot["observation_source_turns"])
-    assert list(links.values()) == [accepted.turn_id]
-    assert _user_states(data_dir, sid) == {earlier: "recorded", accepted.turn_id: "recorded"}
+    assert list(links.values()) == [after]
+    assert _user_states(data_dir, sid) == {turn: "recorded" for turn in (earlier, during, after)}
+    events = cast(dict[str, list[dict[str, object]]], snapshot["tables"])["privacy_purge_events"]
+    assert [event["withdrawn_at"] for event in events] == ["2026-12-15T00:00:00.123458+00:00"]
+    restored = DataSovereignty(data_dir / "restored")
+    restored.restore_snapshot(snapshot)
+    restored_tables = cast(dict[str, list[dict[str, object]]], restored.export_snapshot()["tables"])
+    assert restored_tables["privacy_purge_events"] == events
+
+
+def test_withdrawing_legacy_boundary_keeps_shared_digest_open_until_last_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.knowledge import user_model
+
+    data = DataSovereignty(tmp_path)
+    created = "2026-12-15T00:00:00+00:00"
+    withdrawn = "2026-12-15T01:00:00+00:00"
+    with closing(_owner_db(tmp_path)) as connection, connection:
+        connection.executemany(
+            "INSERT INTO boundaries (kind, value, created_at) VALUES ('never_store', ?, ?)",
+            [("blue bird", created), ("blue  bird", created)],
+        )
+    _r14_purge_event(data, "blue bird", created_at=created)
+    _r14_purge_event(data, "blue  bird", created_at=created)
+    monkeypatch.setattr(user_model, "_utc_now", lambda: withdrawn)
+
+    assert data.model.remove_boundary("never_store", "blue bird")
+    with closing(_owner_db(tmp_path)) as connection:
+        assert [row[0] for row in connection.execute("SELECT withdrawn_at FROM privacy_purge_events")] == [None, None]
+    assert data.model.remove_boundary("never_store", "blue  bird")
+    with closing(_owner_db(tmp_path)) as connection:
+        assert [row[0] for row in connection.execute("SELECT withdrawn_at FROM privacy_purge_events")] == [
+            withdrawn, withdrawn,
+        ]
+
+
+def _accept_interrupted_text(data: DataSovereignty, sid: str, words: str, client_turn_id: str) -> int:
+    import json
+    from hashlib import sha256
+
+    from therapy.server.app import OWNER_PRINCIPAL
+
+    identity = json.dumps((OWNER_PRINCIPAL, client_turn_id), separators=(",", ":"))
+    _, accepted, _, _ = data.store.accept_http_turn(
+        sid, words, "en",
+        submission_id="http/" + sha256(identity.encode()).hexdigest(),
+        expected_generation=data.store.transcript_generation(),
+    )
+    return accepted.turn_id
+
+
+@pytest.mark.parametrize("entry", ["export", "http-retry"])
+@pytest.mark.parametrize("preseal", [False, True], ids=["older-writer", "first-upgrade"])
+@pytest.mark.parametrize(
+    ("rule", "words", "withheld"),
+    [
+        ("violin", "I started playing the violin today.", True),
+        ("blue  bird", "We saw a blue bird today.", True),
+        ("violin", "I planted a maple tree.", False),
+    ],
+    ids=["exact", "whitespace", "unrelated"],
+)
+def test_legacy_purge_with_unknown_withdrawal(
+    data_dir: Path, client: object, monkeypatch: pytest.MonkeyPatch, entry: str, preseal: bool,
+    rule: str, words: str, withheld: bool,
+) -> None:
+    from tests.utils.type_contracts import HttpTestClient
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    http = cast(HttpTestClient, client)
+    root = data_dir / "legacy"
+    data = DataSovereignty(root)
+    sid = data.store.create_session()
+    _r14_purge_event(data, rule, created_at="2000-01-01T00:00:00+00:00")
+    legacy_turn: int | None = None
+    if preseal:
+        legacy_turn = data.store.add_turn(sid, "user", "text", "en", "An older untracked message.")
+        data.store.commit_answer(sid, legacy_turn, "text", "en", "Noted.")
+    turn = _accept_interrupted_text(data, sid, words, "legacy-rule")
+    states_before = _user_states(root, sid)
+    assert states_before[turn] == "pending"
+    if preseal:
+        assert legacy_turn is not None
+        assert states_before[legacy_turn] is None
+        with closing(_owner_db(root)) as connection, connection:
+            connection.execute("DROP TABLE observation_seal")
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(privacy_purge_events)")}
+            if "withdrawn_at" in columns:
+                connection.execute("ALTER TABLE privacy_purge_events DROP COLUMN withdrawn_at")
+
+    body = {"session_id": sid, "text": words, "language": "en", "client_turn_id": "legacy-rule"}
+    with monkeypatch.context() as env:
+        env.setenv("THERAPY_DATA_DIR", str(root))
+        if entry == "http-retry":
+            reply = http.post("/api/turn", json=body)
+            assert reply.status_code == 200, reply.text
+            assert bool(_notes(root, sid)) is not withheld
+
+        response = http.get("/api/data/export")
+        assert response.status_code == 200, response.text
+        snapshot = cast(dict[str, object], response.json())
+        expected = [] if withheld else [(words, f"http-turn:{sid}:{turn}")]
+        assert _exported_notes(snapshot, sid) == expected
+        assert snapshot.get("unresolved_purge_turn_ids") == ([turn] if withheld else None)
+        if withheld:
+            assert "withdrawal time" in str(snapshot["observation_warning"]).casefold()
+            reply = http.post("/api/turn", json=body)
+            assert reply.status_code == 200, reply.text
+            assert UserModel(root).add_observation(words, session_id=sid, language="en", source_turn_id=turn) is None
+            assert _notes(root, sid) == []
+        visible = http.get(f"/api/sessions/{sid}")
+        assert visible.status_code == 200, visible.text
+        turns = cast(list[dict[str, object]], visible.json()["turns"])
+        assert any(row["id"] == turn and row["text"] == words for row in turns)
+    expected_states = {turn: "purge_unresolved" if withheld else "recorded"}
+    if legacy_turn is not None:
+        expected_states[legacy_turn] = "recorded"
+    assert _user_states(root, sid) == expected_states
 
 
 def _run_memory_export(output: Path) -> subprocess.CompletedProcess[str]:
+    return _run_memory_cli("export", "--output", str(output))
+
+
+def _run_memory_cli(*args: str) -> subprocess.CompletedProcess[str]:
     source = str(Path(__file__).resolve().parents[3] / "src")
     inherited = os.environ.get("PYTHONPATH")
     python_path = os.pathsep.join((source, inherited)) if inherited else source
     return subprocess.run(
-        [sys.executable, "-B", "-m", "therapy.memory", "export", "--output", str(output)],
+        [sys.executable, "-B", "-m", "therapy.memory", *args],
         env={**os.environ, "PYTHONPATH": python_path},
         capture_output=True, text=True, timeout=8, check=False,
     )
+
+
+@pytest.mark.parametrize("command", ["--help", "export"])
+def test_memory_cli_refuses_newer_control_format(
+    data_dir: Path, command: str,
+) -> None:
+    from therapy.control_format import FORMAT_MARKER
+
+    marker = data_dir / FORMAT_MARKER
+    original = '{"format_version":1}'
+    marker.write_text(original)
+    before = set(data_dir.iterdir())
+    output = data_dir / "archive.json"
+    run = _run_memory_cli(command, "--output", str(output)) if command == "export" else _run_memory_cli(command)
+    assert run.returncode == 1
+    assert run.stderr.strip() == "error: Data control format 1 requires a newer executable"
+    assert not run.stdout
+    assert set(data_dir.iterdir()) == before
+    assert marker.read_text() == original
+
+
+def test_unreadable_database_export_reports_error_without_write_retry(
+    data_dir: Path, clean_app_singletons: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from stat import S_IMODE
+
+    from fastapi.testclient import TestClient
+
+    from tests.utils.type_contracts import HttpTestClient
+    from therapy.server import app as server_app
+
+    root = data_dir / "owner"
+    data = DataSovereignty(root)
+    sid = data.store.create_session()
+    words = "My garden has a pear tree."
+    _pending_recording(data, sid, words)
+    expected = [(words, None)]
+    assert _exported_notes(data.export_snapshot(), sid) == expected
+    data.store.invalidate_connections()
+    data.model.invalidate_connections()
+    database = data.db_path
+    mode = S_IMODE(database.stat().st_mode)
+    output = root / "archive.json"
+    with TestClient(server_app.app, raise_server_exceptions=False) as raw, monkeypatch.context() as env:
+        http = cast(HttpTestClient, raw)
+        env.setenv("THERAPY_DATA_DIR", str(root))
+        assert not database.with_name(database.name + "-wal").exists()
+        database.chmod(0)
+        try:
+            assert not os.access(database, os.R_OK)
+            cli = _run_memory_export(output)
+            assert cli.returncode == 1
+            assert cli.stderr.strip() == "error: Data control format header is unreadable"
+            assert "waiting for a write" not in cli.stderr
+            assert not output.exists()
+            response = http.get("/api/data/export")
+            assert response.status_code == 500, response.text
+            assert "waiting for a write" not in response.text
+        finally:
+            database.chmod(mode)
+        response = http.get("/api/data/export")
+        assert response.status_code == 200, response.text
+        assert _exported_notes(cast(dict[str, object], response.json()), sid) == expected
+        cli = _run_memory_export(output)
+        assert cli.returncode == 0, cli.stderr
+        assert _exported_notes(cast(dict[str, object], json.loads(output.read_bytes())), sid) == expected
 
 
 @pytest.mark.parametrize("entry", ["cli", "http"])

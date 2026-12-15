@@ -1,5 +1,14 @@
 # QA ledger
 
+## Wave 0 R23
+
+| Defect | Regression check | Review check |
+| --- | --- | --- |
+| Repair published turns accepted during an older privacy rule. R20 backup restore lost the withheld state. | Recover only turns after a known withdrawal. Withhold exact and whitespace matches when the withdrawal time is unknown. Restore an R20 backup and check the warning, transcript, audio and empty inbox after retry. Reject an unsealed R19 backup with a missing observation. | Interrupt acceptance before, during and after a rule. Check the inbox on first export and first retry in separate histories. |
+| First upgrade marked unrelated pending turns recorded without writing an observation. | Remove the seal and withdrawal column from a knowledge schema 7 volume. Check the recovered observation and its source link on first export and first HTTP retry. | Start from a native R14 database with its own pending marker. |
+| The memory CLI parsed arguments before checking the control format and hid the error. | Invoke export and `--help` on a format-1 volume. Check exit 1, the full diagnostic and the untouched volume. | Put a tripwire on parser construction. |
+| Cold export reported unreadable storage as SQLite contention. | Remove database read permission. Check HTTP 500 and CLI exit 1. Restore permission and compare exported observations. | Repeat with an exclusive SQLite lock and require the separate retry response. |
+
 ## Wave 0 R22
 
 | Defect | Regression check | Review check |

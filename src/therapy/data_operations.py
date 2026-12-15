@@ -97,6 +97,7 @@ _OWNER_COLUMNS = {
     'observation_inbox': frozenset('id session_id text language client_turn_id created_at processed_at distillation_run_id'.split()),
     'outreach_topic_suppressions': frozenset('topic created_at'.split()),
     'pending_insights': frozenset('id claim_kind claim_id proposal_event_id statement_snapshot evidence_snapshot_json proposed_at state delivery_token delivery_session_id delivered_at snoozed_until resolved_at created_at updated_at'.split()),
+    # withdrawn_at is optional in knowledge schema 7.
     'privacy_purge_events': frozenset('id boundary_digest graph_claims_removed inbox_rows_removed summaries_removed research_documents_removed created_at'.split()),
     'proactivity_jobs': frozenset('id channel due_at idempotency_key topic payload_json state attempt_count next_attempt_at result_json created_at updated_at delivered_at opened_at'.split()),
     'proactivity_settings': frozenset('channel enabled timezone quiet_start quiet_end schedule_time schedule_day frequency topic updated_at timezone_source timezone_declined'.split()),

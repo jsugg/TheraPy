@@ -6352,14 +6352,39 @@ def parse_purge_timestamp(value: object) -> datetime | None:
     return None
 
 
+class PurgeEvent(NamedTuple):
+    created_at: datetime | None
+    withdrawn_at: datetime | None
+    digest: str
+
+
 def applicable_purge_digests(
-    events: Collection[tuple[datetime | None, str]], turn_at: datetime | None,
-) -> set[str]:
-    # An unknown date cannot establish that a purge predates a turn.
-    return {
-        digest for event_at, digest in events
-        if event_at is None or turn_at is None or event_at >= turn_at
-    }
+    events: Collection[PurgeEvent], turn_at: datetime | None,
+) -> tuple[set[str], set[str]]:
+    """Return digests for confirmed and unknown purge intervals, respectively."""
+    confirmed: set[str] = set()
+    unknown: set[str] = set()
+    for created_at, withdrawn_at, digest in events:
+        if turn_at is None:
+            unknown.add(digest)
+        elif created_at is not None and turn_at <= created_at:
+            confirmed.add(digest)
+        elif withdrawn_at is None:
+            unknown.add(digest)
+        elif turn_at <= withdrawn_at:
+            confirmed.add(digest)
+    return confirmed, unknown
+
+
+def purge_observation_state(
+    text: str, key: bytes, confirmed: Collection[str], unknown: Collection[str],
+) -> str | None:
+    match = matches_purge_digest(text, key, confirmed)
+    if match == "exact":
+        return "recorded"
+    if match == "ambiguous" or matches_purge_digest(text, key, unknown) is not None:
+        return PURGE_UNRESOLVED
+    return None
 
 
 class _PendingPurgeTurn(NamedTuple):
@@ -6374,14 +6399,15 @@ class _ObservationStamp(NamedTuple):
     seal: tuple[int, str, int]
 
     def sealed_purge_id(self) -> int:
-        _, sealed_generation, purge_id = self.seal
-        return purge_id if sealed_generation == self.generation else 0
+        version, sealed_generation, purge_id = self.seal
+        return purge_id if version >= 1 and sealed_generation == self.generation else 0
 
 
 class _ObservationRepair(NamedTuple):
     stamp: _ObservationStamp
     pending: list[_PendingPurgeTurn]
-    changes: list[tuple[str, int]]
+    events: list[PurgeEvent]
+    changes: list[tuple[str, _PendingPurgeTurn]]
 
 
 def _observation_stamp(connection: sqlite3.Connection) -> _ObservationStamp:
@@ -6393,7 +6419,7 @@ def _observation_stamp(connection: sqlite3.Connection) -> _ObservationStamp:
 def _pending_purge_turns(
     connection: sqlite3.Connection, stamp: _ObservationStamp,
 ) -> list[_PendingPurgeTurn]:
-    if stamp.seal[0] < 1 or stamp.purge_id <= stamp.sealed_purge_id():
+    if stamp.seal[0] >= 1 and stamp.purge_id <= stamp.sealed_purge_id():
         return []
     return [
         _PendingPurgeTurn(int(row[0]), str(row[1] or "").strip(), parse_purge_timestamp(row[2]))
@@ -6405,6 +6431,25 @@ def _pending_purge_turns(
     ]
 
 
+def _read_purge_events(
+    connection: sqlite3.Connection, stamp: _ObservationStamp, pending: list[_PendingPurgeTurn],
+) -> list[PurgeEvent]:
+    sealed_purge_id = stamp.sealed_purge_id()
+    if not pending or stamp.purge_id <= sealed_purge_id:
+        return []
+    # MemoryStore can open a database before the knowledge migration runs.
+    withdrawn_at = "withdrawn_at" if any(
+        row[1] == "withdrawn_at" for row in connection.execute("PRAGMA table_info(privacy_purge_events)")
+    ) else "NULL"
+    return [
+        PurgeEvent(parse_purge_timestamp(row[0]), parse_purge_timestamp(row[1]), str(row[2]))
+        for row in connection.execute(
+            f"SELECT created_at, {withdrawn_at}, boundary_digest FROM privacy_purge_events WHERE id > ?",  # noqa: S608
+            (sealed_purge_id,),
+        )
+    ]
+
+
 def _plan_observation_repair(
     connection: sqlite3.Connection, data_dir: Path,
 ) -> _ObservationRepair:
@@ -6412,32 +6457,26 @@ def _plan_observation_repair(
     try:
         stamp = _observation_stamp(connection)
         pending = _pending_purge_turns(connection, stamp)
-        events = [
-            (parse_purge_timestamp(row[0]), str(row[1]))
-            for row in connection.execute(
-                "SELECT created_at, boundary_digest FROM privacy_purge_events WHERE id > ?",
-                (stamp.sealed_purge_id(),),
-            )
-        ] if pending else []
+        events = _read_purge_events(connection, stamp, pending)
         key_path = owner_key_directory(data_dir, connection) / TOMBSTONE_KEY_FILE
     finally:
         connection.rollback()
 
     if not events:
-        return _ObservationRepair(stamp, pending, [])
+        return _ObservationRepair(stamp, pending, events, [])
     key = b""
     with suppress(OSError):
         key = confined_data_path(key_path).read_bytes()
-    changes: list[tuple[str, int]] = []
-    for turn, text, turn_at in pending:
-        digests = applicable_purge_digests(events, turn_at)
-        if not digests:
+    changes: list[tuple[str, _PendingPurgeTurn]] = []
+    for turn in pending:
+        confirmed, unknown = applicable_purge_digests(events, turn.created_at)
+        if not confirmed and not unknown:
             continue
-        if len(text) > MAX_QUOTE_CHARS or len(key) != 32:
+        if len(turn.words) > MAX_QUOTE_CHARS or len(key) != 32:
             changes.append(("recorded", turn))
-        elif (match := matches_purge_digest(text, key, digests)) is not None:
-            changes.append(("recorded" if match == "exact" else PURGE_UNRESOLVED, turn))
-    return _ObservationRepair(stamp, pending, changes)
+        elif (state := purge_observation_state(turn.words, key, confirmed, unknown)) is not None:
+            changes.append((state, turn))
+    return _ObservationRepair(stamp, pending, events, changes)
 
 
 @contextmanager
@@ -6456,18 +6495,20 @@ def observation_write(
                 if (
                     plan is None or plan.stamp != stamp
                     or plan.pending != _pending_purge_turns(connection, stamp)
+                    or plan.events != _read_purge_events(connection, stamp, plan.pending)
                 ):
                     continue
                 if privacy_history_exists(connection):
-                    version = stamp.seal[0]
                     connection.execute(
                         "UPDATE turns SET observation_state = 'recorded' WHERE role = 'user' "
-                        "AND (observation_state IS NULL OR (? < 1 AND observation_state = 'pending'))",
-                        (version,),
+                        "AND observation_state IS NULL"
                     )
-                    connection.executemany(
-                        "UPDATE turns SET observation_state = ? WHERE id = ?", plan.changes,
-                    )
+                    for state, turn in plan.changes:
+                        if state == PURGE_UNRESOLVED and matches_never_store(connection, turn.words):
+                            state = "recorded"
+                        connection.execute(
+                            "UPDATE turns SET observation_state = ? WHERE id = ?", (state, turn.turn_id),
+                        )
                 stamp_observation_seal(connection)
             yield
             return

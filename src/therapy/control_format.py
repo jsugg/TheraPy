@@ -24,6 +24,10 @@ class ControlFormatUnavailable(RuntimeError):
     pass
 
 
+class ControlFormatBusy(ControlFormatUnavailable):
+    pass
+
+
 def check_compatibility(root: Path | None = None, *, supported: int = SUPPORTED_CONTROL_FORMAT) -> int:
     directory = root if root is not None else Path(os.environ.get("THERAPY_DATA_DIR", "./data"))
     try:
@@ -117,5 +121,5 @@ def _read_database_format(active: Path, *, immutable: bool) -> int:
             return row[0]
     except sqlite3.Error as exc:
         if sqlite_contention(exc):
-            raise ControlFormatUnavailable("Data control format check is temporarily busy") from exc
+            raise ControlFormatBusy("Data control format check is temporarily busy") from exc
         raise ControlFormatError("Unreadable data control format migration record") from exc

@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Final, Literal, cast
 from uuid import uuid4
 
-from therapy.control_format import ControlFormatUnavailable, check_compatibility
+from therapy.control_format import ControlFormatBusy, check_compatibility
 from therapy.database import (
     LEGACY_DATABASE_NAME,
     open_database_path,
@@ -60,6 +60,7 @@ from therapy.memory.store import (
     OBSERVATION_SEAL_VERSION,
     PENDING_SER_DELETES,
     PURGE_UNRESOLVED,
+    PurgeEvent,
     applicable_purge_digests,
     emotion_parent_words,
     emotion_readings_exist,
@@ -69,6 +70,7 @@ from therapy.memory.store import (
     observation_write,
     parse_purge_timestamp,
     privacy_history_exists,
+    purge_observation_state,
     stamp_observation_seal,
 )
 from therapy.perception.ser_switch import emotion_enabled
@@ -109,7 +111,7 @@ def export_database_access() -> Generator[None, None, None]:
     with sqlite_time_limit(_EXPORT_BUSY_MS):
         try:
             yield
-        except ControlFormatUnavailable as error:
+        except ControlFormatBusy as error:
             raise DataExportRetry() from error
         except sqlite3.Error as error:
             if sqlite_contention(error):
@@ -532,35 +534,53 @@ def _archived_preferences(value: object) -> dict[str, str | float]:
     }
 
 
+def _archived_purge_events(rows: Sequence[dict[str, object]]) -> list[PurgeEvent]:
+    return [
+        PurgeEvent(
+            parse_purge_timestamp(row.get("created_at")),
+            parse_purge_timestamp(row.get("withdrawn_at")),
+            digest,
+        )
+        for row in rows if isinstance((digest := row.get("boundary_digest")), str)
+    ]
+
+
+def _archived_never_store_rules(rows: Sequence[dict[str, object]]) -> list[str]:
+    return [
+        str(row["value"]).casefold()
+        for row in rows if row.get("kind") == "never_store" and row.get("value")
+    ]
+
+
 def _recover_legacy_purge_states(
-    events: Sequence[dict[str, object]],
+    tables: Mapping[str, list[dict[str, object]]],
     turns: Mapping[int, dict[str, object]],
     covered: set[int],
     key: bytes | None,
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    legacy_events = [
-        (parse_purge_timestamp(event.get("created_at")), digest)
-        for event in events
-        if isinstance((digest := event.get("boundary_digest")), str) and len(digest) == 64
-    ]
-    if not legacy_events:
+    events = _archived_purge_events(tables["privacy_purge_events"])
+    if not events:
         return (), ()
 
+    rules = _archived_never_store_rules(tables["boundaries"])
     recorded: list[int] = []
     unresolved: list[int] = []
     for turn_id, turn in turns.items():
         text = str(turn.get("text") or "").strip()
         if turn_id in covered or not text or len(text) > MAX_QUOTE_CHARS:
             continue
-        digests = applicable_purge_digests(legacy_events, parse_purge_timestamp(turn.get("ts")))
-        if not digests:
+        if any(rule in text.casefold() for rule in rules):
+            recorded.append(turn_id)
+            continue
+        confirmed, unknown = applicable_purge_digests(events, parse_purge_timestamp(turn.get("ts")))
+        if not confirmed and not unknown:
             continue
         if key is None:
             raise _SnapshotRejection("format", "Archive lacks the key needed to check old privacy rules.")
-        match = matches_purge_digest(text, key, digests)
-        if match == "ambiguous":
+        state = purge_observation_state(text, key, confirmed, unknown)
+        if state == PURGE_UNRESOLVED:
             unresolved.append(turn_id)
-        elif match == "exact":
+        elif state == "recorded":
             recorded.append(turn_id)
     return tuple(recorded), tuple(unresolved)
 
@@ -575,12 +595,8 @@ def _reject_incomplete_observation_export(
 ) -> None:
     # Versions that track provenance could export with a stale seal and omit owed
     # observations. Legacy archives with no provenance retain their restore policy.
-    events = tables["privacy_purge_events"]
-    rules = [
-        str(row["value"]).casefold()
-        for row in tables["boundaries"]
-        if row.get("kind") == "never_store" and row.get("value")
-    ]
+    events = _archived_purge_events(tables["privacy_purge_events"])
+    rules = _archived_never_store_rules(tables["boundaries"])
     if not events and not rules:
         return
 
@@ -615,11 +631,7 @@ def _reject_incomplete_observation_export(
         else:
             outstanding.setdefault(group, []).append(turn)
 
-    dated_events = [
-        (stamp, str(event.get("boundary_digest")))
-        for event in events
-        if (stamp := parse_purge_timestamp(event.get("created_at"))) is not None
-    ]
+    dated_events = [event for event in events if event.created_at is not None]
     for group, owed in outstanding.items():
         missing = len(owed) - unkeyed[group]
         if missing <= 0:
@@ -631,9 +643,8 @@ def _reject_incomplete_observation_export(
                 recorded_at = parse_purge_timestamp(turn.get("ts"))
                 if recorded_at is None:
                     continue
-                digests = frozenset(
-                    digest for event_at, digest in dated_events if event_at >= recorded_at
-                )
+                confirmed, _ = applicable_purge_digests(dated_events, recorded_at)
+                digests = frozenset(confirmed)
                 if digests not in matches:
                     matches[digests] = matches_purge_digest(words, key, digests) == "exact"
                 if matches[digests]:
@@ -835,8 +846,8 @@ class DataSovereignty:
         if unresolved_purges:
             snapshot["unresolved_purge_turn_ids"] = unresolved_purges
             snapshot["observation_warning"] = (
-                "An older privacy rule lost its original whitespace. The listed recordings "
-                "remain in the backup, and their observations are withheld from memory."
+                "An older privacy rule has ambiguous whitespace or an unknown withdrawal time. "
+                "The listed turns remain in the backup, and their observations are withheld from memory."
             )
         user_turns = {
             turn.get("id"): turn for turn in raw_turns if turn.get("role") == "user"
@@ -1152,8 +1163,8 @@ class DataSovereignty:
         if listed and raw_seal == OBSERVATION_SEAL_VERSION:
             # A version 2 export dropped withheld states it did not recognize.
             recovered, unresolved_purges = _recover_legacy_purge_states(
-                tables["privacy_purge_events"], user_turns,
-                set(recorded_turn_ids).union(source_links.values()), files.get(TOMBSTONE_KEY_FILE),
+                tables, user_turns, set(recorded_turn_ids).union(source_links.values()),
+                files.get(TOMBSTONE_KEY_FILE),
             )
             recorded_turn_ids += recovered
         if not observations_sealed and listed and "observation_source_turns" in snapshot:

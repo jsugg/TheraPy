@@ -802,22 +802,31 @@ class UserModel:
 
     def remove_boundary(self, kind: str, value: str) -> bool:
         """Remove one boundary."""
-        with self._connect() as connection:
-            with connection:
-                connection.execute("BEGIN IMMEDIATE")
-                if (
-                    kind == "never_store"
-                    and connection.execute(
-                        "SELECT 1 FROM boundaries WHERE kind = ? AND value = ?",
-                        (kind, value),
-                    ).fetchone()
-                    is not None
-                ):
-                    self._seal_matching_user_turns(connection, value.casefold())
-                cursor = connection.execute(
-                    "DELETE FROM boundaries WHERE kind = ? AND value = ?", (kind, value)
+        from therapy.memory.store import literal_purge_digest
+
+        with self._connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            removed = connection.execute(
+                "DELETE FROM boundaries WHERE kind = ? AND value = ?", (kind, value)
+            ).rowcount > 0
+            if removed and kind == "never_store":
+                self._seal_matching_user_turns(connection, value.casefold())
+                digests = {
+                    literal_purge_digest(self._tombstone_key, value),
+                    self.digest(f"boundary:{value}"),
+                }
+                # Several active rules can share a folded or whitespace-normalized digest.
+                for row in connection.execute("SELECT value FROM boundaries WHERE kind = 'never_store'"):
+                    active = str(row[0])
+                    digests.discard(literal_purge_digest(self._tombstone_key, active))
+                    digests.discard(self.digest(f"boundary:{active}"))
+                withdrawn_at = _utc_now()
+                connection.executemany(
+                    "UPDATE privacy_purge_events SET withdrawn_at = ? "
+                    "WHERE boundary_digest = ? AND withdrawn_at IS NULL",
+                    [(withdrawn_at, digest) for digest in digests],
                 )
-        return cursor.rowcount > 0
+        return removed
 
     # ------------------------------------------------------------------
     # Inbox and distillation runs

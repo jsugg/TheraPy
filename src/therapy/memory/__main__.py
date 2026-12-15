@@ -13,7 +13,11 @@ from tempfile import mkstemp
 from typing import cast
 
 from therapy import extensions
-from therapy.control_format import check_compatibility
+from therapy.control_format import (
+    ControlFormatError,
+    ControlFormatUnavailable,
+    check_compatibility,
+)
 from therapy.data import (
     DataExportRetry,
     DataPartialErase,
@@ -106,13 +110,15 @@ def _destructive_maintenance() -> Generator[None]:
 
 def main(argv: list[str] | None = None) -> int:
     """Run one owner maintenance command and return a process exit code."""
-    args = _parser().parse_args(argv)
-    if args.command != "export":
+    arguments = sys.argv[1:] if argv is None else argv
+    exporting = arguments[:1] == ["export"]
+    if not exporting:
         check_compatibility()
     try:
-        if args.command == "export":
+        if exporting:
             with export_database_access():
                 check_compatibility()
+        args = _parser().parse_args(arguments)
         data_dir = Path(os.environ.get("THERAPY_DATA_DIR", "data"))
         volume = require_data_marker(data_dir)
         if args.command == "export":
@@ -212,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("research document not found")
             _print_json({"deleted": args.document_id})
             return 0
-    except (DataExportRetry, DataVolumeRefused) as exc:
+    except (ControlFormatError, ControlFormatUnavailable, DataExportRetry, DataVolumeRefused) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
@@ -222,4 +228,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (ControlFormatError, ControlFormatUnavailable) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None

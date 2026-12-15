@@ -351,7 +351,8 @@ def _create_support_tables(connection: sqlite3.Connection) -> None:
             inbox_rows_removed INTEGER NOT NULL,
             summaries_removed INTEGER NOT NULL,
             research_documents_removed INTEGER NOT NULL,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            withdrawn_at TEXT
         )
         """
     )
@@ -1247,6 +1248,14 @@ def migrate_database(db_path: Path, *, create_backup: bool = True) -> Path | Non
                     {"outcome": "success"},
                 )
                 current = migration.version
+            if (
+                _table_exists(connection, "privacy_purge_events")
+                and "withdrawn_at" not in _columns(connection, "privacy_purge_events")
+            ):
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    if "withdrawn_at" not in _columns(connection, "privacy_purge_events"):
+                        connection.execute("ALTER TABLE privacy_purge_events ADD COLUMN withdrawn_at TEXT")
             record_metric("therapy_schema_version", current, {"component": "knowledge"})
             return backup
     except Exception as exc:
