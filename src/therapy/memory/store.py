@@ -15,6 +15,7 @@ import hmac
 import json
 import math
 import os
+import secrets
 import shutil
 import sqlite3
 import stat
@@ -4329,7 +4330,7 @@ class MemoryStore:
             stored_client_turn_id = (
                 submission_id
                 if submission_id is not None
-                else f"http-text:{uuid.uuid4().hex}"
+                else f"http-text:{secrets.token_hex(16)}"
             )
             presentation_seq = _next_presentation_seq(connection, session_id)
             suppressed_at_accept = matches_never_store(connection, text)
@@ -6190,7 +6191,9 @@ def privacy_history_exists(connection: sqlite3.Connection) -> bool:
         "SELECT 1 FROM privacy_purge_events LIMIT 1"
     ).fetchone() is not None:
         return True
-    return _table_present(connection, "boundaries") and connection.execute(
+    if not any(row[1] == "kind" for row in connection.execute("PRAGMA table_info(boundaries)")):
+        return False
+    return connection.execute(
         "SELECT 1 FROM boundaries WHERE kind = 'never_store' LIMIT 1"
     ).fetchone() is not None
 
@@ -6225,7 +6228,8 @@ def current_max_purge_id(connection: sqlite3.Connection) -> int:
 
 def current_max_user_turn_id(connection: sqlite3.Connection) -> int:
     """The newest user turn in the caller's view, 0 when none exists."""
-    if not _table_present(connection, "turns"):
+    columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(turns)")}
+    if not {"id", "role"} <= columns:
         return 0
     row = connection.execute("SELECT COALESCE(MAX(id), 0) FROM turns WHERE role = 'user'").fetchone()
     return int(row[0])
