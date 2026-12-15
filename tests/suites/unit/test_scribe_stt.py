@@ -466,7 +466,8 @@ class _Buffer:
     """The turn buffer: what the archive and the emotion model are given."""
 
     client_turn_id = None
-    on_english_recording = None
+    on_decoded_recording = None
+    on_empty_recording = None
 
     def __init__(self) -> None:
         self.audio: list[bytes] = []

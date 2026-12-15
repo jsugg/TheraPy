@@ -180,6 +180,22 @@ def context_line(reading: Reading) -> str:
     return _PREFIX + _REASONS.get(reading.status, _UNUSABLE)
 
 
+def late_carryover_line(reading: Reading) -> str | None:
+    """Append-only system note for a late ok reading carried once before the next turn."""
+    if reading.status != "ok":
+        return None
+    phrase = _phrase(reading.record)
+    if phrase is None:
+        return None
+    return (
+        "Late voice-tone estimate for the user's previous voice message, which finished "
+        "after the last reply began; it is weak and often wrong, and not a fact about how "
+        f"the person feels: their previous voice message may have sounded {phrase}. Do not "
+        "tell them what they feel and do not act on this alone; use it only as light "
+        "context alongside what they say now."
+    )
+
+
 def _phrase(record: object) -> str | None:
     """TheraPy's words and rounded probabilities for a usable ok record, or None."""
     if not isinstance(record, Mapping):
@@ -530,6 +546,7 @@ class EmotionReadings:
         self._max_waiting = max_waiting
         self._jobs: dict[Hashable, _Job] = {}
         self._delivered: OrderedDict[tuple[str, str, str, str], None] = OrderedDict()
+        self._late_carryover: OrderedDict[str, tuple[int, Reading]] = OrderedDict()
         self._waiting: deque[_Job] = deque()
         self._closing = False
         self._lock = threading.Lock()
@@ -633,6 +650,62 @@ class EmotionReadings:
         self._write(anchor, reading)
         return reading, "hit" if reading.record is not None else "miss"
 
+    def consume_late_carryover(self, session_id: str, before_turn_id: int) -> Reading | None:
+        """Consume at most one late ok reading from an earlier turn in the same session."""
+        with self._lock:
+            held = self._late_carryover.pop(session_id, None)
+            if held is None:
+                return None
+            source_turn_id, reading = held
+            if source_turn_id >= before_turn_id or reading.status != "ok":
+                return None
+            self._counts["carryover.consumed"] += 1
+            return reading
+
+    def cancel_recording(self, recording: EmotionRecording, *, account_id: str = "") -> None:
+        """Best-effort async cancel of an unclaimed sidecar stream on an empty turn."""
+        cancel = getattr(self._analyser, "cancel_recording", None)
+        if not callable(cancel):
+            return
+        with self._lock:
+            if self._closing:
+                return
+            self._busy += 1
+        try:
+            self._writer.submit(self._cancel_one, cast(Callable[[str, EmotionRecording], object], cancel), account_id, recording)
+        except RuntimeError:
+            with self._lock:
+                self._done()
+
+    def _cancel_one(
+        self, cancel: Callable[[str, EmotionRecording], object], account_id: str, recording: EmotionRecording,
+    ) -> None:
+        try:
+            cancel(account_id, recording)
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                self._counts["cancelled.empty"] += 1
+                self._done()
+
+    def _record_late_carryover(self, anchor: object, reading: Reading) -> None:
+        """Hold the newest late ok reading (K=1) per session; caller holds self._lock."""
+        if reading.status != "ok":
+            return
+        session_id = getattr(anchor, "session_id", None)
+        turn_id = getattr(anchor, "turn_id", None)
+        if not isinstance(session_id, str) or not session_id or type(turn_id) is not int:
+            return
+        prior = self._late_carryover.get(session_id)
+        if prior is not None and prior[0] > turn_id:
+            return
+        self._late_carryover[session_id] = (turn_id, reading)
+        self._late_carryover.move_to_end(session_id)
+        while len(self._late_carryover) > self._max_held:
+            self._late_carryover.popitem(last=False)
+        self._counts["carryover.stored"] += 1
+
     def wait_idle(self, timeout: float) -> bool:
         with self._idle:
             return self._idle.wait_for(lambda: self._busy == 0, timeout)
@@ -688,6 +761,7 @@ class EmotionReadings:
             if job.bound and not job.dropped:
                 self._jobs = {k: v for k, v in self._jobs.items() if v is not job}
                 self._write(job.anchor, reading)
+                self._record_late_carryover(job.anchor, reading)
             self._done()
 
     @staticmethod

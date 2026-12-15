@@ -60,6 +60,37 @@ class SidecarAnalyser:
     ) -> _Result:
         return asyncio.run(self._claim(account_id, recording, pcm, language))
 
+    def cancel_recording(self, account_id: str, recording: EmotionRecording) -> bool:
+        """Best-effort release of an unclaimed stream slot for an empty turn."""
+        if not self.path or self._closed:
+            return False
+        try:
+            return asyncio.run(self._cancel(account_id, recording))
+        except Exception:
+            return False
+
+    async def _cancel(self, account_id: str, recording: EmotionRecording) -> bool:
+        if not self.path:
+            return False
+        key = (
+            account_id,
+            recording.session_id,
+            recording.client_turn_id,
+            recording.generation,
+        )
+        async with (
+            asyncio.timeout(2.0),
+            SerClient(self.path, timeout_s=2.0) as client,
+        ):
+            reply = await client.request(
+                "cancel",
+                key,
+                rate=recording.sample_rate,
+                samples=recording.sample_count,
+                digest=recording.sha256,
+            )
+            return reply.get("state") == "shed" and reply.get("reason") == "cancelled"
+
     async def _claim(
         self,
         account_id: str,

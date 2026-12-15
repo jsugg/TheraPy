@@ -3557,6 +3557,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
         label = label_language(text, fallback="")
         if label and not is_supported(label):
             detected = label
+        used_redecode_fallback = False
         if genuine_foreign_speech(detected, text):
             # The user really is speaking a language TheraPy doesn't (the
             # decode survived the plausibility filter) — transcribe it
@@ -3565,6 +3566,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
             language = str(detected).lower().split("-")[0]
         else:
             if detected and not is_supported(detected):
+                used_redecode_fallback = True
                 # Unsupported detection whose decode died in the filter —
                 # a hallucination signature (repeated Korean stock phrases
                 # in field testing), not a user switching languages.
@@ -3667,14 +3669,30 @@ class MultilingualWhisperSTTService(WhisperSTTService):
             _mark_turn_heard_out_empty(decoding_for_turn, decoding_claim)
         if (
             self._turn_buffer is not None
-            and self._turn_buffer.on_english_recording is not None
-            and heard_turn is not None and decoding_claim is not None
-            and text.strip() and not decode.rejected
-            and decode.language == detected == language == "en"
-            and 0.5 < probability <= 1.0
-            and label in ("", "en")
+            and heard_turn is not None
+            and decoding_claim is not None
         ):
-            self._turn_buffer.on_english_recording(heard_turn, decoding_claim, pcm_int16, self.sample_rate, language)
+            if text.strip() and not decode.rejected:
+                on_decoded = getattr(self._turn_buffer, "on_decoded_recording", None)
+                if on_decoded is not None:
+                    verified_language: str | None = (
+                        language
+                        if (
+                            not used_redecode_fallback
+                            and decode.language in ("en", "es", "pt")
+                            and decode.language == detected == language
+                            and 0.5 < probability <= 1.0
+                            and label in ("", language)
+                        )
+                        else None
+                    )
+                    on_decoded(heard_turn, decoding_claim, pcm_int16, self.sample_rate, verified_language)
+            elif not text.strip() and not decode.rejected:
+                # Truly empty turn (not an intermediate rejected fragment held for redecode):
+                # cancel any open SER stream so its slot frees immediately.
+                on_empty = getattr(self._turn_buffer, "on_empty_recording", None)
+                if on_empty is not None:
+                    on_empty(heard_turn, decoding_claim)
         if text:
             # The words exist now. From here the turn is between being understood
             # and being answered — the transcript stored, memory refreshed, the
@@ -7190,9 +7208,13 @@ class UserTurnBuffer:
     """
 
     def __init__(
-        self, *, on_english_recording: Callable[[str, str, bytes, int, str], None] | None = None,
+        self,
+        *,
+        on_decoded_recording: Callable[[str, str, bytes, int, str | None], None] | None = None,
+        on_empty_recording: Callable[[str, str], None] | None = None,
     ) -> None:
-        self.on_english_recording = on_english_recording
+        self.on_decoded_recording = on_decoded_recording
+        self.on_empty_recording = on_empty_recording
         self._texts: list[tuple[str, str, str | None, TranscriptQuality, str | None]] = []
         self._audio: list[tuple[bytes, str | None]] = []
         self._rejected: list[str | None] = []
@@ -7769,7 +7791,22 @@ class UserTurnAssembler(FrameProcessor):
                 projected.restrict(through, through_order=through_order)
                 frame.context = projected
                 if self._emotion is not None:
-                    from therapy.perception.ser_adapter import context_line
+                    from therapy.perception.ser_adapter import (
+                        context_line,
+                        late_carryover_line,
+                    )
+
+                    if committed and self._emotion_notes():
+                        first_turn = committed[0][2]
+                        late_reading = self._emotion.consume_late_carryover(
+                            first_turn.session_id, first_turn.id,
+                        )
+                        if late_reading is not None:
+                            carryover_note = late_carryover_line(late_reading)
+                            if carryover_note is not None:
+                                projected.note_before(
+                                    first_turn.id, {"role": "system", "content": carryover_note},
+                                )
 
                     for _, _, turn in committed:
                         recording, anchor = turn.emotion_recording, turn.emotion_anchor
@@ -15777,8 +15814,8 @@ async def run_bot(
         """Whether this claim still permits normal pipeline work. Any thread."""
         return intake_claims.get(client_turn_id) == claim
 
-    def _analyse_english_recording(
-        client_turn_id: str, claim: str, decoded_pcm: bytes, sample_rate: int, language: str,
+    def _analyse_decoded_recording(
+        client_turn_id: str, claim: str, decoded_pcm: bytes, sample_rate: int, language: str | None,
     ) -> None:
         recording = emotion_recordings.get(claim)
         if (
@@ -15790,6 +15827,16 @@ async def run_bot(
         pcm = recording.audio_from(decoded_pcm, sample_rate)
         if pcm is not None:
             emotion_readings.start(recording, pcm, sample_rate_hz=sample_rate, language=language, account_id=account_id)
+
+    def _cancel_empty_recording(client_turn_id: str, claim: str) -> None:
+        recording = emotion_recordings.get(claim)
+        if (
+            emotion_readings is None or recording is None
+            or recording.client_turn_id != client_turn_id
+            or not _claim_is_current(client_turn_id, claim)
+        ):
+            return
+        emotion_readings.cancel_recording(recording, account_id=account_id)
 
     capture_modes: OrderedDict[str, _VoiceCaptureMode] = OrderedDict()
 
@@ -17654,7 +17701,8 @@ async def run_bot(
             intake_scheduler_wakeup.set()
 
     user_turn_buffer = UserTurnBuffer(
-        on_english_recording=_analyse_english_recording if emotion_readings is not None else None,
+        on_decoded_recording=_analyse_decoded_recording if emotion_readings is not None else None,
+        on_empty_recording=_cancel_empty_recording if emotion_readings is not None else None,
     )
     # One clock per pipeline, handed to every processor that stamps a landmark,
     # so the stages it records are this connection's turn and nobody else's.

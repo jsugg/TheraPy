@@ -7,6 +7,7 @@ import hashlib
 import importlib
 import inspect
 import json
+import math
 import os
 import socket
 from collections import OrderedDict
@@ -43,6 +44,28 @@ type Reply = dict[str, Any]
 type _Proof = tuple[int, int, str]
 type _Kind = Literal["hop", "final_tail"]
 MAX_WAITING = 2
+WARMUP_SAMPLES = 5_200  # 325 ms at 16 kHz (one first streaming hop)
+_WARMUP_HZ = 440.0
+_WARMUP_AMPLITUDE = float(10.0 ** (-35.0 / 20.0))  # -35 dBFS active-level tone
+CLAIM_WAIT_S = 25.0
+
+
+def _warmup_sine() -> npt.NDArray[np.float32]:
+    t = np.arange(WARMUP_SAMPLES, dtype=np.float32) / np.float32(RATE)
+    return (_WARMUP_AMPLITUDE * np.sin(np.float32(2.0 * math.pi * _WARMUP_HZ) * t)).astype(np.float32)
+
+
+def _warm_up_stream_model(model: StreamModel) -> None:
+    """Exercise frontend, step, and head graphs once before announcing serving."""
+    session = model.open_stream(language=None)
+    try:
+        session.push_pcm(_warmup_sine(), sample_rate_hz=RATE)
+        try:
+            _final_record(session, None, None)
+        except Exception:
+            session.cancel()
+    finally:
+        session.close()
 
 
 class NativeSession(Protocol):
@@ -148,6 +171,7 @@ class StreamingService:
         native_timeout_s: float = 10.0,
         per_audio_second: float = 2.0,
         idle_s: float = 120.0,
+        claim_wait_s: float = CLAIM_WAIT_S,
     ) -> None:
         if limit != 1:
             raise ValueError("single-stream SER supports at most one live stream")
@@ -157,6 +181,7 @@ class StreamingService:
         self.native_timeout_s = native_timeout_s
         self.per_audio_second = per_audio_second
         self.idle_s = idle_s
+        self.claim_wait_s = min(claim_wait_s, idle_s)
         self._turns: dict[TurnKey, _Turn] = {}
         self._slots = 0
         self._broken = False
@@ -178,7 +203,7 @@ class StreamingService:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    def _touch(self, key: TurnKey, turn: _Turn) -> None:
+    def _touch(self, key: TurnKey, turn: _Turn, *, timeout_s: float | None = None) -> None:
         if turn.expired:
             turn.expired.cancel()
 
@@ -188,7 +213,8 @@ class StreamingService:
                     telemetry.record_metric("therapy_ser_shed_total", 1, {"reason": "deadline"})
                 self._task(self._discard(key, turn, "deadline"))
 
-        turn.expired = asyncio.get_running_loop().call_later(self.idle_s, expire)
+        delay = self.idle_s if timeout_s is None else timeout_s
+        turn.expired = asyncio.get_running_loop().call_later(delay, expire)
 
     def _remember(self, key: TurnKey, owner: object | None, reply: Reply) -> None:
         # Final answers belong to the claimant. A consumed result leaves a small
@@ -457,8 +483,18 @@ class StreamingService:
             return {"state": "pending"}
         if op == "result":
             return {"state": "pending"} if turn.claimant is peer else _shed("stale_claim")
-        if op == "cancel" and (turn.source is peer or turn.claimant is peer):
-            return await self._discard(key, turn, "cancelled")
+        if op == "cancel":
+            if turn.source is peer or turn.claimant is peer:
+                return await self._discard(key, turn, "cancelled")
+            if (
+                turn.source is None
+                and turn.claimant is None
+                and turn.accepted is not None
+                and "digest" in h
+                and _proof(h) == turn.accepted
+            ):
+                return await self._discard(key, turn, "cancelled")
+            return _shed("stale_claim")
         if turn.source is not peer or turn.discarded:
             return _shed("stale_claim")
         self._touch(key, turn)
@@ -471,6 +507,8 @@ class StreamingService:
             if proof != (RATE, turn.samples, turn.heard.hexdigest()):
                 return await self._discard(key, turn, "digest_mismatch")
             turn.source, turn.accepted = None, proof
+            if turn.claimant is None:
+                self._touch(key, turn, timeout_s=self.claim_wait_s)
             self._maybe_finalize(key, turn)
             return {"state": "accepted"}
         return _shed("not_accepted")
@@ -566,6 +604,7 @@ def _load(options: Mapping[str, Any]) -> tuple[StreamingService, Callable[[], No
             "stream_expected_sha256"
         )
         analyzer = stream.load(**args, config=config(**common, max_concurrent_streams=limit))
+        _warm_up_stream_model(analyzer)
         return StreamingService(
             analyzer, limit=limit, native_timeout_s=timeout, per_audio_second=per_second
         ), analyzer.close

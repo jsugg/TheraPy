@@ -415,3 +415,118 @@ def test_full_fallback_leaves_a_peer_that_never_reads_before_it_is_released(
                     await client.aclose()
 
     asyncio.run(run())
+
+
+def test_stream_loader_runs_one_hop_synthetic_sine_warmup_before_serving(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sidecar startup warms streaming ONNX graphs with 5,200 -35 dBFS sine samples before serving."""
+    import types
+
+    from therapy.perception import ser_streaming as ser
+
+    model = StreamingModel()
+    model.release.set()
+    closed = {"called": False}
+
+    class FakeAnalyzer(StreamingModel):
+        def __init__(self) -> None:
+            super().__init__()
+            self.release.set()
+
+        def close(self) -> None:
+            closed["called"] = True
+
+    loaded_analyzer = FakeAnalyzer()
+
+    class FakeStreamingAnalyzer:
+        @staticmethod
+        def load(**_kwargs: object) -> FakeAnalyzer:
+            return loaded_analyzer
+
+    def make_config(**kw: object) -> dict[str, object]:
+        return dict(kw)
+
+    fake_api = types.SimpleNamespace(
+        StreamingAnalyzer=FakeStreamingAnalyzer,
+        StreamConfig=make_config,
+    )
+
+    def import_fake(name: str) -> object:
+        return fake_api if name == "ser.api" else None
+
+    monkeypatch.setattr(ser.importlib, "import_module", import_fake)
+    monkeypatch.setattr(
+        "therapy.observability.inference_loads.install_inference_session_observer", lambda: None,
+    )
+
+    service, close_fn = ser._load({"profile": "medium"})  # pyright: ignore[reportPrivateUsage]
+    assert service.batch is None
+    assert len(loaded_analyzer.sessions) == 1
+    warmup = loaded_analyzer.sessions[0]
+    assert len(warmup.heard) == 5_200
+    assert warmup.closed is True
+    peak = max(abs(sample) for sample in warmup.heard)
+    assert 0.015 < peak < 0.020, f"expected -35 dBFS sine peak (~0.0178), got {peak}"
+    close_fn()
+    assert closed["called"] is True
+
+
+def test_unclaimed_accepted_end_expires_on_claim_wait_budget(tmp_path: Path) -> None:
+    """An accepted_end stream not claimed by a worker releases on claim_wait_s, not idle_s."""
+    from therapy.perception.ser_streaming import SerClient, StreamingService
+
+    async def run() -> None:
+        path = tmp_path / "claim-wait.sock"
+        model = StreamingModel()
+        model.release.set()
+        async with (
+            StreamingService(model, idle_s=120.0, claim_wait_s=0.15).listen(path),
+            SerClient(path) as first,
+            SerClient(path) as second,
+        ):
+            key1 = ("account-0", "session", "unclaimed-turn", "gen")
+            key2 = ("account-1", "session", "next-turn", "gen")
+            assert (await first.request("open", key1, rate=16_000))["state"] == "open"
+            assert (await first.request("push_pcm", key1, seq=0, pcm=PCM))["state"] == "pushed"
+            assert (await first.request("accepted_end", key1, **PROOF))["state"] == "accepted"
+            assert (await second.request("open", key2, rate=16_000))["reason"] == "capacity"
+            await asyncio.sleep(0.3)
+            assert model.sessions[0].closed is True
+            assert (await second.request("open", key2, rate=16_000))["state"] == "open"
+
+    asyncio.run(run())
+
+
+def test_cancel_with_matching_proof_frees_unclaimed_accepted_stream_immediately(tmp_path: Path) -> None:
+    """Empty-turn worker cancel with matching proof frees the slot at once; wrong proof is refused."""
+    from therapy.perception.ser_streaming import SerClient, StreamingService
+
+    async def run() -> None:
+        path = tmp_path / "cancel-proof.sock"
+        model = StreamingModel()
+        model.release.set()
+        async with (
+            StreamingService(model, idle_s=120.0, claim_wait_s=60.0).listen(path),
+            SerClient(path) as ingest,
+            SerClient(path) as worker,
+            SerClient(path) as next_turn,
+        ):
+            key1 = ("account-0", "session", "empty-turn", "gen")
+            key2 = ("account-1", "session", "next-turn", "gen")
+            assert (await ingest.request("open", key1, rate=16_000))["state"] == "open"
+            assert (await ingest.request("push_pcm", key1, seq=0, pcm=PCM))["state"] == "pushed"
+            assert (await ingest.request("accepted_end", key1, **PROOF))["state"] == "accepted"
+
+            bad_proof: dict[str, Any] = {**PROOF, "digest": "0" * 64}
+            bad_reply = await worker.request("cancel", key1, **bad_proof)
+            assert bad_reply["reason"] == "stale_claim"
+            assert (await next_turn.request("open", key2, rate=16_000))["reason"] == "capacity"
+
+            ok_reply = await worker.request("cancel", key1, **PROOF)
+            assert ok_reply["state"] == "shed"
+            assert ok_reply["reason"] == "cancelled"
+            assert model.sessions[0].closed is True
+            assert (await next_turn.request("open", key2, rate=16_000))["state"] == "open"
+
+    asyncio.run(run())
