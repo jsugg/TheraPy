@@ -360,7 +360,7 @@ class TesseractOCR:
 
 # Versions the cached erasure text (`research_original_text`). Raising it re-reads originals
 # for privacy rules and never rebuilds paragraphs.
-ERASURE_TEXT_VERSION = 20
+ERASURE_TEXT_VERSION = 21
 # Versions the generated HTML paragraphs (`research_documents.blocks_extractor_version`).
 HTML_BLOCK_PRODUCER_VERSION = 13
 _NON_HTML_MIN_ORIGINAL_TEXT_VERSION = 5
@@ -905,8 +905,9 @@ def _css_content_strings(css: str) -> list[str]:
 
 
 def _json_ld_offline_loader(url: str, _options: dict[str, object]) -> RemoteDocument:
-    context = deepcopy(_SCHEMA_CONTEXT) if _SCHEMA_CONTEXT_URL.fullmatch(url) else {"@vocab": _UNMAPPED_VOCAB}
-    return {"contextUrl": None, "documentUrl": url, "document": {"@context": context}}
+    if not _SCHEMA_CONTEXT_URL.fullmatch(url):
+        raise ValueError(f"Unknown remote JSON-LD context: {url}")
+    return {"contextUrl": None, "documentUrl": url, "document": {"@context": deepcopy(_SCHEMA_CONTEXT)}}
 
 
 def _json_ld_expand_offline(data: object) -> list[object]:

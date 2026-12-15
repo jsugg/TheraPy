@@ -9425,8 +9425,13 @@ def test_r31_compact_and_expanded_graphs_erase_the_same_original(
     _r30_erase_pair(client, kb, _r30_upload_pair(client, pair), pair)
 
 
-def test_r31_remote_contexts_keep_erasure_offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("remote_kind", ["top-level", "import", "scoped"])
+def test_r31_remote_contexts_keep_erasure_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remote_kind: str
+) -> None:
     import socket
+
+    from therapy.knowledge import research_ingest
 
     requests: list[str] = []
 
@@ -9434,24 +9439,107 @@ def test_r31_remote_contexts_keep_erasure_offline(tmp_path: Path, monkeypatch: p
         requests.append(repr((args, kwargs)))
         raise OSError("JSON-LD network request")
 
-    kb, client = _r26_owner(tmp_path, monkeypatch, raise_server_exceptions=False)
     monkeypatch.setattr(socket, "getaddrinfo", block_network)
     monkeypatch.setattr(socket.socket, "connect", block_network)
     monkeypatch.setattr(socket.socket, "connect_ex", block_network)
-    pair = (
+
+    # Bundled Schema.org URLs expand offline cleanly without network requests.
+    kb_schema, client_schema = _r26_owner(tmp_path / "schema", monkeypatch, raise_server_exceptions=False)
+    schema_pair = (
         _r29_sheet({
             "@context": "https://www.schema.org/docs/jsonldcontext.jsonld",
             "image": "photos/Cobalt.jpg",
         }),
         _r29_sheet({
-            "@context": ["https://offline-context.example/context.jsonld", {
-                "@import": "https://offline-import.example/context.jsonld",
-                "part": {"@context": "https://offline-scoped.example/context.jsonld", "@id": "https://schema.org/hasPart"},
-            }],
-            "part": {"description": "Cobalt worksheet."},
+            "@context": "https://www.schema.org/docs/jsonldcontext.jsonld",
+            "description": "Cobalt worksheet.",
         }),
     )
-    _r30_erase_pair(client, kb, _r30_upload_pair(client, pair), pair)
+    _r30_erase_pair(client_schema, kb_schema, _r30_upload_pair(client_schema, schema_pair), schema_pair)
+    assert requests == []
+
+    # Unknown non-Schema.org remote contexts route to manual review and never authorize silent erasure.
+    if remote_kind == "top-level":
+        unknown_doc: dict[str, object] = {
+            "@context": "https://offline-context.example/context.jsonld",
+            "entry": "Cobalt worksheet.",
+        }
+    elif remote_kind == "import":
+        unknown_doc = {
+            "@context": {"@import": "https://offline-import.example/context.jsonld"},
+            "entry": "Cobalt worksheet.",
+        }
+    else:
+        unknown_doc = {
+            "@context": {
+                "part": {
+                    "@context": "https://offline-scoped.example/context.jsonld",
+                    "@id": "https://schema.org/hasPart",
+                },
+            },
+            "part": {"entry": "Cobalt worksheet."},
+        }
+
+    pair = (
+        _r29_sheet({
+            "@context": "https://www.schema.org/docs/jsonldcontext.jsonld",
+            "image": "photos/Cobalt.jpg",
+        }),
+        _r29_sheet(unknown_doc),
+    )
+    source = tmp_path / "unknown"
+    rule = {"kind": "never_store", "value": "Cobalt"}
+    with monkeypatch.context() as legacy:
+        legacy.setattr(research_ingest, "ERASURE_TEXT_VERSION", 20)
+        kb_old, client_old = _r26_owner(source, legacy, raise_server_exceptions=False)
+        docs = _r30_upload_pair(client_old, pair)
+        with kb_old._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+            conn.execute(
+                "UPDATE research_original_text SET text = ?, unreadable_text = '', extractor_version = 20 WHERE doc_id = ?",
+                ("Garden worksheet.\x1eCobalt worksheet.", docs[1]),
+            )
+        stale_backup = client_old.get("/api/data/export")
+        assert stale_backup.status_code == 200, stale_backup.text
+
+    for mode in ("upgrade", "restore"):
+        kb, client = _r26_owner(
+            tmp_path / f"restored-{remote_kind}" if mode == "restore" else source,
+            monkeypatch,
+            raise_server_exceptions=False,
+        )
+        if mode == "restore":
+            loaded = client.post(
+                "/api/data/restore",
+                files={"file": ("backup.json", stale_backup.content, "application/json")},
+            )
+            assert loaded.status_code == 200, loaded.text
+        reviewed = client.post("/api/graph/boundaries/preview", json=rule)
+        assert reviewed.status_code == 200, reviewed.text
+        preview = cast(dict[str, object], reviewed.json()["preview"])
+        assert preview["total"] == 0
+        assert preview["research_document_ids"] == []
+        assert preview["unverified_research_documents"] == 1
+        assert preview["unverified_research_document_ids"] == [docs[1]]
+        assert preview["unverified_research_filenames"] == ["reading.html"]
+        saved = client.post("/api/graph/boundaries", json=_r30_erasure_approval(rule, preview))
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["removed"]["research_documents_removed"] == 0
+        assert saved.json()["unverified_research_documents"] == [{"id": docs[1], "filename": "reading.html"}]
+        for raw in pair:
+            assert _r26_exports(client, kb, raw) == (True, True)
+        # Under the active rule, uploading or restoring the unknown-context document fails closed with 422.
+        refused_upload = client.post(
+            "/api/research/ingest",
+            files={"file": ("another.html", pair[1].replace(b"Garden worksheet.", b"Another worksheet."), "text/html")},
+        )
+        assert refused_upload.status_code == 422, refused_upload.text
+        assert "unreadable metadata" in refused_upload.json()["detail"]
+        refused_restore = client.post(
+            "/api/data/restore",
+            files={"file": ("backup.json", stale_backup.content, "application/json")},
+        )
+        assert refused_restore.status_code == 422, refused_restore.text
+        assert "unreadable metadata" in refused_restore.json()["detail"]
     assert requests == []
 
 
