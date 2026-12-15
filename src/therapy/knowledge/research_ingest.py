@@ -1025,7 +1025,7 @@ def _json_ld_strings(source: str) -> list[str]:
                                 prop, link, map_context, entry, child_scope, from_map=True, implicit_type=implicit_type
                             ))
                     else:
-                        children.append(_JSONLDValue(prop, link, context, value, child_scope))
+                        children.append(_JSONLDValue(prop, link, context, cast(object, value), child_scope))
             pending.extend(reversed(children))
     return found
 
