@@ -8773,6 +8773,10 @@ def test_r28_local_terms_keywords_and_whitespace_decide_erasure_by_meaning(
         ("context-cleared-inside", script({
             "@context": cover_is_image, "hasPart": {"@context": None, "cover": "photos/Cobalt.jpg"},
         }), "Cobalt", True),
+        ("context-cleared-in-array", script({
+            "@context": cover_is_image,
+            "hasPart": {"@context": [None, {"@propagate": False}], "cover": "photos/Cobalt.jpg"},
+        }), "Cobalt", True),
         ("context-language-map", script({
             "@context": {"desc": {"@id": "https://schema.org/description", "@container": "@language"}},
             "desc": {"en": "/Cobalt"},
@@ -9032,7 +9036,12 @@ def _r30_upload_pair(client: HttpTestClient, pair: tuple[bytes, bytes]) -> tuple
 
 
 def _r30_erase_pair(
-    client: HttpTestClient, kb: ResearchKB, docs: tuple[int, int], pair: tuple[bytes, bytes]
+    client: HttpTestClient,
+    kb: ResearchKB,
+    docs: tuple[int, int],
+    pair: tuple[bytes, bytes],
+    *,
+    erased: tuple[int, ...] = (1,),
 ) -> None:
     import base64
 
@@ -9041,39 +9050,50 @@ def _r30_erase_pair(
     reviewed = client.post("/api/graph/boundaries/preview", json=rule)
     assert reviewed.status_code == 200, reviewed.text
     preview = cast(dict[str, object], reviewed.json()["preview"])
+    names = ("garden.html", "reading.html")
+    assert preview["research_documents"] == len(erased)
+    assert preview["research_document_ids"] == [docs[index] for index in erased]
+    assert preview["sample_statements"] == [names[index] for index in erased]
     confirmed = client.post(
-        "/api/graph/boundaries",
-        json={
-            **rule,
-            "expected_total": preview["total"],
-            "expected_research_documents": preview["research_documents"],
-            "expected_research_document_ids": preview["research_document_ids"],
-            "expected_approval_token": preview["approval_token"],
-        },
+        "/api/graph/boundaries", json=_r30_erasure_approval(rule, preview),
     )
     assert confirmed.status_code == 200, confirmed.text
-    assert confirmed.json()["removed"]["research_documents_removed"] == 1
-    assert preview["research_documents"] == 1
-    assert preview["research_document_ids"] == [docs[1]]
-    assert preview["sample_statements"] == ["reading.html"]
-    assert sorted(path.read_bytes() for path in kb.artifact_dir.rglob("*") if path.is_file()) == [pair[0]]
+    assert confirmed.json()["removed"]["research_documents_removed"] == len(erased)
+    kept = [
+        (doc, name, raw)
+        for index, (doc, name, raw) in enumerate(zip(docs, names, pair, strict=True))
+        if index not in erased
+    ]
+    assert sorted(path.read_bytes() for path in kb.artifact_dir.rglob("*") if path.is_file()) == sorted(
+        raw for _, _, raw in kept
+    )
 
     exported = client.get("/api/data/export")
     assert exported.status_code == 200, exported.text
     snapshot = cast(dict[str, object], exported.json())
     tables = cast(dict[str, list[dict[str, object]]], snapshot["tables"])
     account_docs = tables["research_documents"]
-    assert [(row["id"], row["filename"]) for row in account_docs] == [(docs[0], "garden.html")]
+    assert [(row["id"], row["filename"]) for row in account_docs] == [(doc, name) for doc, name, _ in kept]
     originals = {
         str(item["path"]): base64.b64decode(str(item["content_base64"]))
         for item in cast(list[dict[str, object]], snapshot["files"])
         if str(item["path"]).startswith("research/sources/")
     }
-    assert originals == {str(account_docs[0]["artifact_path"]): pair[0]}
+    assert originals == {str(row["artifact_path"]): raw for row, (_, _, raw) in zip(account_docs, kept, strict=True)}
     research_docs = cast(list[dict[str, object]], kb.export_all()["documents"])
     assert [
         (row["id"], row["filename"], base64.b64decode(str(row["artifact_base64"]))) for row in research_docs
-    ] == [(docs[0], "garden.html", pair[0])]
+    ] == kept
+
+
+def _r30_erasure_approval(rule: dict[str, str], preview: dict[str, object]) -> dict[str, object]:
+    return {
+        **rule,
+        "expected_total": preview["total"],
+        "expected_research_documents": preview["research_documents"],
+        "expected_research_document_ids": preview["research_document_ids"],
+        "expected_approval_token": preview["approval_token"],
+    }
 
 
 def _r30_cover(meaning: str) -> dict[str, str]:
@@ -9131,7 +9151,9 @@ def test_r30_scoped_context_arrays_preserve_the_erasure_pair(
 ) -> None:
     kb, client = _r26_owner(tmp_path, monkeypatch)
     pair = _r30_scoped_pair(kind, wrapped)
-    _r30_erase_pair(client, kb, _r30_upload_pair(client, pair), pair)
+    # PyLD reads the propagation override at the start of the array.
+    erased = (0,) if kind in ("property-mixed", "type-mixed-early") else (1,)
+    _r30_erase_pair(client, kb, _r30_upload_pair(client, pair), pair, erased=erased)
 
 
 def _r30_type_map_pair(kind: str, mapped: bool) -> tuple[bytes, bytes]:
@@ -9176,11 +9198,14 @@ def test_r30_type_maps_match_explicit_types_for_erasure(
 ) -> None:
     kb, client = _r26_owner(tmp_path, monkeypatch)
     pair = _r30_type_map_pair(kind, mapped)
-    _r30_erase_pair(client, kb, _r30_upload_pair(client, pair), pair)
+    # Only the compact form applies Alpha's scope after Zulu's map-key scope.
+    erased = (0, 1) if kind == "implicit-last" and mapped else (1,)
+    _r30_erase_pair(client, kb, _r30_upload_pair(client, pair), pair, erased=erased)
 
 
+@pytest.mark.parametrize("key", ["@none", "untyped"], ids=["keyword", "scoped-alias"])
 def test_r30_type_map_none_and_lists_preserve_the_erasure_pair(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
 ) -> None:
     context: dict[str, object] = {
         "@vocab": "https://schema.org/",
@@ -9194,14 +9219,14 @@ def test_r30_type_map_none_and_lists_preserve_the_erasure_pair(
             "@context": context,
             "parts": {
                 "Picture": [{"cover": "Fern"}, "photos/Cobalt.jpg"],
-                "@none": {"cover": "#Cobalt"},
-                "untyped": [{"cover": "#Cobalt"}],
+                key: [{"cover": "#Cobalt"}],
             },
         }),
         _r29_sheet({"@context": context, "parts": {"Picture": [{"cover": "Fern"}, {"cover": "#Cobalt"}]}}),
     )
     kb, client = _r26_owner(tmp_path, monkeypatch)
-    _r30_erase_pair(client, kb, _r30_upload_pair(client, pair), pair)
+    erased = (0, 1) if key == "untyped" else (1,)
+    _r30_erase_pair(client, kb, _r30_upload_pair(client, pair), pair, erased=erased)
 
 
 def _r30_container_pair(container: tuple[str, ...]) -> tuple[bytes, bytes]:
@@ -9276,13 +9301,14 @@ def test_r30_v17_cache_is_reextracted_before_erasure(
         with kb._connect() as conn:  # pyright: ignore[reportPrivateUsage]
             assert dict[int, int](conn.execute(
                 "SELECT doc_id, extractor_version FROM research_original_text"
-            ).fetchall()) == dict.fromkeys(docs, 18)
+            ).fetchall()) == dict.fromkeys(docs, 19)
 
-    _r30_erase_pair(client, kb, docs, pair)
+    erased = (0, 1) if kind == "type-map" else (1,)
+    _r30_erase_pair(client, kb, docs, pair, erased=erased)
     with kb._connect() as conn:  # pyright: ignore[reportPrivateUsage]
         assert dict[int, int](conn.execute(
             "SELECT doc_id, extractor_version FROM research_original_text"
-        ).fetchall()) == {docs[0]: 18}
+        ).fetchall()) == ({} if kind == "type-map" else {docs[0]: 19})
 
 
 def test_r30_property_valued_index_map_classifies_keys_by_property(
@@ -9322,3 +9348,205 @@ def test_r30_property_valued_index_map_classifies_keys_by_property(
     )
     kb, client = _r26_owner(tmp_path, monkeypatch)
     _r30_erase_pair(client, kb, _r30_upload_pair(client, pair), pair)
+
+
+_R31_GRAPH_CASES = ("map_local", "map_declared", "nest", "index_empty")
+
+
+def _r31_graph_pair(kind: str, compact: bool) -> tuple[bytes, bytes]:
+    schema = "https://schema.org/"
+    base = "https://example.org/garden/"
+    value = "#Cobalt"
+
+    def sheet(meaning: str, other: str) -> bytes:
+        literal = {"@value": value} if meaning == "caption" else {"@id": base + value}
+        if kind == "index_empty":
+            reading = {"name": "Reading"}
+            has_caption = meaning == "caption"
+            if compact:
+                return _r29_sheet({
+                    "@context": {
+                        "@vocab": schema,
+                        "chapters": {"@id": schema + "hasPart", "@container": "@index", "@index": "caption"},
+                    },
+                    "name": "Garden",
+                    "chapters": {value: [reading] if has_caption else []},
+                })
+            return _r29_sheet({
+                schema + "name": [{"@value": "Garden"}],
+                schema + "hasPart": [{
+                    schema + "name": [{"@value": "Reading"}], schema + "caption": [literal],
+                }] if has_caption else [],
+            })
+        if kind == "nest":
+            if compact:
+                return _r29_sheet({
+                    "@context": {
+                        "@version": 1.1,
+                        "@vocab": schema,
+                        "@base": base,
+                        "entry": _r30_cover(other),
+                        "fields": {"@id": "@nest", "@context": {"entry": _r30_cover(meaning)}},
+                    },
+                    "fields": {"entry": value},
+                })
+            return _r29_sheet({schema + meaning: [literal]})
+
+        local = kind == "map_local"
+        if compact:
+            overrides = {"@context": {"entry": _r30_cover(meaning)}} if local else {"@type": "Alpha"}
+            return _r29_sheet({
+                "@context": {
+                    "@vocab": schema,
+                    "@base": base,
+                    "parts": {"@id": schema + "hasPart", "@container": "@type"},
+                    "Zulu": {"@id": schema + "CreativeWork", "@context": {"entry": _r30_cover(other)}},
+                    "Alpha": {"@id": schema + "Article", "@context": {"entry": _r30_cover(meaning)}},
+                },
+                "parts": {"Zulu": {"entry": value, **overrides}},
+            })
+        types = [schema + "CreativeWork"] if local else [schema + "CreativeWork", schema + "Article"]
+        return _r29_sheet({schema + "hasPart": [{"@type": types, schema + meaning: [literal]}]})
+
+    return sheet("image", "caption"), sheet("caption", "image")
+
+
+@pytest.mark.parametrize("kind", _R31_GRAPH_CASES)
+@pytest.mark.parametrize("compact", [True, False], ids=["compact", "expanded"])
+def test_r31_compact_and_expanded_graphs_erase_the_same_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, compact: bool
+) -> None:
+    kb, client = _r26_owner(tmp_path, monkeypatch)
+    pair = _r31_graph_pair(kind, compact)
+    _r30_erase_pair(client, kb, _r30_upload_pair(client, pair), pair)
+
+
+def test_r31_remote_contexts_keep_erasure_offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+
+    requests: list[str] = []
+
+    def block_network(*args: object, **kwargs: object) -> None:
+        requests.append(repr((args, kwargs)))
+        raise OSError("JSON-LD network request")
+
+    kb, client = _r26_owner(tmp_path, monkeypatch, raise_server_exceptions=False)
+    monkeypatch.setattr(socket, "getaddrinfo", block_network)
+    monkeypatch.setattr(socket.socket, "connect", block_network)
+    monkeypatch.setattr(socket.socket, "connect_ex", block_network)
+    pair = (
+        _r29_sheet({
+            "@context": "https://www.schema.org/docs/jsonldcontext.jsonld",
+            "image": "photos/Cobalt.jpg",
+        }),
+        _r29_sheet({
+            "@context": ["https://offline-context.example/context.jsonld", {
+                "@import": "https://offline-import.example/context.jsonld",
+                "part": {"@context": "https://offline-scoped.example/context.jsonld", "@id": "https://schema.org/hasPart"},
+            }],
+            "part": {"description": "Cobalt worksheet."},
+        }),
+    )
+    _r30_erase_pair(client, kb, _r30_upload_pair(client, pair), pair)
+    assert requests == []
+
+
+@pytest.mark.parametrize("context", [
+    pytest.param(
+        {"note": {"@id": "https://schema.org/description", "@container": [dict[str, object]()]}}, id="container-array",
+    ),
+    pytest.param(
+        {"note": {"@id": "https://schema.org/description", "@container": dict[str, object]()}}, id="container-object",
+    ),
+    pytest.param(42, id="invalid-context"),
+    pytest.param({"note": "other", "other": "note"}, id="cyclic-terms"),
+])
+def test_r31_malformed_json_ld_keeps_prose_erasable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, context: object
+) -> None:
+    kb, client = _r26_owner(tmp_path, monkeypatch, raise_server_exceptions=False)
+    pair = (
+        _r29_sheet({"@context": context, "@type": "Cobalt", "note": "https://example.org/Cobalt"}),
+        _r29_sheet({"@context": context, "note": "Cobalt worksheet."}),
+    )
+    _r30_erase_pair(client, kb, _r30_upload_pair(client, pair), pair)
+
+
+@pytest.mark.parametrize("overflow", ["depth", "values", "size"])
+def test_r31_json_ld_expansion_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overflow: str
+) -> None:
+    from pyld import jsonld
+
+    def reject_expansion(*args: object, **kwargs: object) -> None:
+        pytest.fail("JSON-LD outside the input bounds reached expansion")
+
+    def sheet(description: str) -> bytes:
+        node: dict[str, object] = {"description": description}
+        if overflow == "depth":
+            for _ in range(40):
+                node = {"hasPart": node}
+        elif overflow == "values":
+            node["name"] = ["Fern"] * 5000
+        else:
+            node["name"] = "x" * (257 * 1024)
+        return _r29_sheet(node)
+
+    kb, client = _r26_owner(tmp_path, monkeypatch)
+    monkeypatch.setattr(jsonld, "expand", reject_expansion)
+    reading = sheet("Cobalt worksheet.")
+    if overflow == "size":
+        reading = reading.replace(b"<p>Garden worksheet.", b"<p>Cobalt worksheet.")
+    pair = (sheet("Fern worksheet."), reading)
+    _r30_erase_pair(client, kb, _r30_upload_pair(client, pair), pair)
+
+
+@pytest.mark.parametrize("kind", _R31_GRAPH_CASES)
+@pytest.mark.parametrize("restore", [False, True], ids=["upgrade", "restore"])
+def test_r31_v18_cache_refreshes_before_erasure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, restore: bool
+) -> None:
+    from therapy.knowledge import research_ingest
+
+    pair = _r31_graph_pair(kind, compact=True)
+    source_root = tmp_path / "before"
+    rule = {"kind": "never_store", "value": "Cobalt"}
+    with monkeypatch.context() as legacy:
+        legacy.setattr(research_ingest, "ERASURE_TEXT_VERSION", 18)
+        kb, client = _r26_owner(source_root, legacy)
+        docs = _r30_upload_pair(client, pair)
+        stale_docs = list(docs) if kind == "index_empty" else [docs[0]]
+        with kb._connect() as conn, conn:  # pyright: ignore[reportPrivateUsage]
+            conn.executemany(
+                "UPDATE research_original_text SET text = ?, extractor_version = 18 WHERE doc_id = ?",
+                (
+                    (research_ingest.SEARCHABLE_PROFILE_SEPARATOR.join(
+                        ("Garden worksheet.", "#Cobalt") if doc in stale_docs else ("Garden worksheet.",)
+                    ), doc)
+                    for doc in docs
+                ),
+            )
+        response = client.post("/api/graph/boundaries/preview", json=rule)
+        assert response.status_code == 200, response.text
+        stale_preview = cast(dict[str, object], response.json()["preview"])
+        assert stale_preview["research_document_ids"] == stale_docs
+        backup = client.get("/api/data/export")
+        assert backup.status_code == 200, backup.text
+        assert backup.json()["research_original_text_versions"] == {str(doc): 18 for doc in docs}
+
+    kb, client = _r26_owner(tmp_path / "restored" if restore else source_root, monkeypatch)
+    if restore:
+        loaded = client.post("/api/data/restore", files={"file": ("backup.json", backup.content, "application/json")})
+        assert loaded.status_code == 200, loaded.text
+        with kb._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+            assert dict[int, int](conn.execute(
+                "SELECT doc_id, extractor_version FROM research_original_text"
+            ).fetchall()) == dict.fromkeys(docs, 19)
+    rejected = client.post("/api/graph/boundaries", json=_r30_erasure_approval(rule, stale_preview))
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["preview"]["sample_statements"] == ["reading.html"]
+    _r30_erase_pair(client, kb, docs, pair)
+    with kb._connect() as conn:  # pyright: ignore[reportPrivateUsage]
+        assert dict[int, int](conn.execute(
+            "SELECT doc_id, extractor_version FROM research_original_text"
+        ).fetchall()) == {docs[0]: 19}

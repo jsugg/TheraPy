@@ -137,3 +137,10 @@ Defects that reached the owner, the test added for each one, and the review chec
 - **Fix.** Process context entries in order with their own propagation settings. Apply type-map scopes with explicit types in lexical order. Version 18 refreshes v17 erasure text on upgrade and restore.
 - **Tests.** The R30 cases check the named preview, exact document IDs, and original bytes on disk and in both exports after erasure.
 - **Missing review check.** Compare equivalent object and array contexts and equivalent explicit types and type maps, including nested values and restored backups.
+
+## 2026-12-15 JSON-LD expansion erased the wrong originals (R30 P1 #1 to #3)
+
+- **Cause.** Type-map scopes overrode entry contexts and explicit types. A scoped `@nest` alias lost its scope. An empty property-valued index created a caption with no item.
+- **Fix.** PyLD 3.3.0 expands bounded JSON-LD with local context replacements. Prose in malformed blocks remains searchable through a fallback. Erasure text version 19 refreshes v18 caches on upgrade and restore.
+- **Tests.** R31 compares four compact and expanded pairs and checks the preview filenames, removed IDs, and surviving bytes on disk and in both exports. It also checks offline context resolution, malformed blocks, expansion limits, and rejection of stale v18 approvals. The R30 type-map and scope-array expectations follow the expanded graphs.
+- **Missing review check.** Use independently expanded controls and replay saved approvals across cache versions. Include empty maps, nested scopes, and malformed input.
