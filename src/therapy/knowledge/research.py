@@ -340,8 +340,35 @@ def drain_research_unlinks(
 def reconcile_research_sources(
     connect: Callable[[], AbstractContextManager[sqlite3.Connection]], data_dir: Path
 ) -> None:
-    """After a Delete or an erasure, remove every original no document references any more."""
+    """After a Delete or an erasure, remove every original no document references any more.
+
+    Unlink already-queued `pending_research_unlinks` files before taking the SQLite write
+    lock so concurrent research ingests are never blocked behind filesystem unlinks, then
+    sweep remaining unreferenced disk copies and clear the queue inside `BEGIN IMMEDIATE`.
+    """
     with research_sources_lock(data_dir, restore=False) as staging:
+        sources = (data_dir / "research" / "sources").resolve()
+        with connect() as connection:
+            if _has_table(connection, "pending_research_unlinks") and _has_table(
+                connection, "research_documents"
+            ):
+                referenced = {
+                    (data_dir / str(row[0])).resolve()
+                    for row in connection.execute(
+                        "SELECT artifact_path FROM research_documents WHERE artifact_path IS NOT NULL"
+                    )
+                }
+                queued = [
+                    str(row[0])
+                    for row in connection.execute("SELECT path FROM pending_research_unlinks")
+                ]
+            else:
+                referenced = set()
+                queued = []
+        for relative in dict.fromkeys(queued):
+            target = (data_dir / relative).resolve()
+            if target.is_relative_to(sources) and target not in referenced and target.is_file():
+                target.unlink(missing_ok=True)
         with connect() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             drain_research_unlinks(connection, data_dir, staging=staging)
