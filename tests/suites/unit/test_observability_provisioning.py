@@ -453,3 +453,26 @@ def test_alert_promql_and_runbook_provisioning() -> None:
         assert len(group_runbooks) == 1
 
     assert alert_count >= 20
+
+
+
+def test_disabled_ser_is_quiet_and_sustained_unreadiness_warns() -> None:
+    groups = _load_mapping(ALERTS_PATH)["groups"]
+    assert isinstance(groups, list)
+    resources = next(group for group in groups
+                     if isinstance(group, dict) and group["name"] == "therapy-resources")
+    rules = resources["rules"]
+    assert isinstance(rules, list)
+    alert = next(rule for rule in rules
+                 if isinstance(rule, dict) and rule["uid"] == "ser-sidecar-unready")
+    assert alert["labels"] == {"severity": "warning", "group": "resources"}
+    assert alert["noDataState"] == "OK"
+    assert alert["for"] == "5m"
+    queries = alert["data"]
+    assert isinstance(queries, list)
+    by_ref = {str(q["refId"]): require_json_object(q.get("model"), "model")
+              for q in queries if isinstance(q, dict)}
+    assert by_ref["A"]["expr"] == "therapy_ser_sidecar_ready"
+    condition = by_ref[str(alert["condition"])]
+    assert condition["expression"] == "A"
+    assert condition["conditions"] == [{"evaluator": {"type": "lt", "params": [1]}}]

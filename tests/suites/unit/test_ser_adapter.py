@@ -1466,3 +1466,21 @@ def test_subprocess_send_works_above_fd_setsize(tmp_path: Path) -> None:
         writer.close()
         os.close(read_fd)
 
+
+
+def test_pending_reply_boundary_never_asks_backend_for_health() -> None:
+    class Client(FakeAnalyser):
+        @property
+        def availability(self) -> str:
+            assert not self.entered.is_set(), "the reply thread consulted a backend while it was busy"
+            return "ready"
+
+    analyser = Client(["slow:ok"])
+    readings = _readings(analyser)
+    try:
+        readings.start("turn", ONE_SECOND)
+        assert analyser.entered.wait(3)
+        assert readings.at_boundary("turn", 1).status == "not_ready"
+    finally:
+        analyser.release()
+        readings.close()

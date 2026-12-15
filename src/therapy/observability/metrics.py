@@ -244,6 +244,7 @@ _COMPONENTS = tuple(item.value for item in Component)
 _LANGUAGE_GROUPS = tuple(item.value for item in LanguageGroup)
 _MODALITIES = tuple(item.value for item in Modality)
 _WORKLOAD_CLASSES = tuple(item.value for item in WorkloadClass)
+_EXECUTOR_KINDS = ("task", "hop", "final_tail")
 _DESTINATIONS = tuple(item.value for item in Destination)
 _CLIENT_EVENT_NAMES = (
     "media_permission",
@@ -329,6 +330,7 @@ _STORAGE_OPERATIONS = (
     "reopen_session",
     "commit_session_lease",
     "add_turn",
+    "add_emotion_reading",
     "accept_voice_intake",
     "claim_voice_intake",
     "recover_voice_intakes",
@@ -531,6 +533,41 @@ INSTRUMENTS: tuple[InstrumentSpec, ...] = (
             "outcome": _OUTCOMES,
         },
     ),
+    InstrumentSpec(
+        "therapy_ser_boundary_seconds",
+        InstrumentKind.HISTOGRAM,
+        "s",
+        {"result": ("hit", "pending", "miss")},
+        buckets=_SECONDS_FAST,
+    ),
+    InstrumentSpec(
+        "therapy_ser_turns_total",
+        InstrumentKind.COUNTER,
+        "1",
+        {
+            "path": ("stream", "offline", "none"),
+            "status": (
+                "ok", "too_short", "too_long", "silent", "unreadable", "timeout",
+                "model_error", "low_confidence", "language_unproven", "unavailable",
+                "unusable", "shed",
+            ),
+        },
+    ),
+    InstrumentSpec(
+        "therapy_ser_shed_total",
+        InstrumentKind.COUNTER,
+        "1",
+        {"reason": (
+            "capacity", "queue_full", "deadline", "cancelled", "not_accepted",
+            "digest_mismatch", "language_unavailable", "sidecar_down",
+            "stale_claim", "store_busy",
+        )},
+    ),
+    InstrumentSpec(
+        "therapy_ser_stream_slots", InstrumentKind.GAUGE, "1", {"kind": ("used", "limit")},
+    ),
+    InstrumentSpec("therapy_ser_fallback_queue_depth", InstrumentKind.GAUGE, "1"),
+    InstrumentSpec("therapy_ser_sidecar_ready", InstrumentKind.GAUGE, "1"),
     InstrumentSpec(
         "therapy_turn_stage_duration_seconds",
         InstrumentKind.HISTOGRAM,
@@ -1128,26 +1165,26 @@ INSTRUMENTS: tuple[InstrumentSpec, ...] = (
         "therapy_executor_queue_wait_seconds",
         InstrumentKind.HISTOGRAM,
         "s",
-        {"workload_class": _WORKLOAD_CLASSES},
+        {"workload_class": _WORKLOAD_CLASSES, "kind": _EXECUTOR_KINDS},
         buckets=_SECONDS_FAST,
     ),
     InstrumentSpec(
         "therapy_executor_active",
         InstrumentKind.GAUGE,
         "1",
-        {"workload_class": _WORKLOAD_CLASSES},
+        {"workload_class": _WORKLOAD_CLASSES, "kind": _EXECUTOR_KINDS},
     ),
     InstrumentSpec(
         "therapy_executor_completed_total",
         InstrumentKind.COUNTER,
         "1",
-        {"workload_class": _WORKLOAD_CLASSES, "outcome": ("success", "error")},
+        {"workload_class": _WORKLOAD_CLASSES, "kind": _EXECUTOR_KINDS, "outcome": ("success", "error")},
     ),
     InstrumentSpec(
         "therapy_executor_task_seconds",
         InstrumentKind.HISTOGRAM,
         "s",
-        {"workload_class": _WORKLOAD_CLASSES, "outcome": ("success", "error")},
+        {"workload_class": _WORKLOAD_CLASSES, "kind": _EXECUTOR_KINDS, "outcome": ("success", "error")},
         buckets=_SECONDS_FAST,
     ),
     InstrumentSpec("therapy_event_loop_tasks", InstrumentKind.GAUGE, "1"),

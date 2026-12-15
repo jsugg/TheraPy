@@ -1,8 +1,14 @@
 """An in-process stand-in for SER's analyser: any status on demand, slow, or dead."""
 
+from __future__ import annotations
+
 import threading
 from collections import deque
 from collections.abc import Iterable
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
 
 from therapy.perception.ser_adapter import AnalyserUnavailable
 
@@ -96,3 +102,47 @@ class FakeAnalyser:
     def close(self) -> None:
         self.closed = True
         self._gate.set()
+
+
+class StreamingSession:
+    def __init__(self, model: StreamingModel, language: str | None) -> None:
+        self.model = model
+        self.language = language
+        self.heard: list[float] = []
+        self.closed = False
+
+    def push_pcm(self, samples: npt.NDArray[np.float32], *, sample_rate_hz: int) -> None:
+        assert sample_rate_hz == 16_000
+        self.model.entered.set()
+        assert self.model.release.wait(5)
+        self.heard.extend(samples.tolist())
+
+    def finalize(self, *, reset: bool, language: str | None) -> dict[str, Any]:
+        assert reset is False
+        self.language = language
+        return {"record": ser_record(), "kind": "final"}
+
+    def cancel(self) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class StreamingModel:
+    def __init__(self) -> None:
+        self.sessions: list[StreamingSession] = []
+        self.release = threading.Event()
+        self.entered = threading.Event()
+        self.offline_calls = 0
+
+    def analyze(
+        self, samples: npt.NDArray[np.float32], *, sample_rate_hz: int, language: str | None
+    ) -> dict[str, object]:
+        self.offline_calls += 1
+        return ser_record()
+
+    def open_stream(self, *, language: str | None) -> StreamingSession:
+        session = StreamingSession(self, language)
+        self.sessions.append(session)
+        return session

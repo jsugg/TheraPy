@@ -12,7 +12,7 @@ import json
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
@@ -936,3 +936,93 @@ def test_a_turn_end_that_fails_still_ends_the_stream_and_answers(
     assert consumer.done.wait(5)
     assert consumer.events["t-broken"][-1][1] == TurnEnded("retryable", "storage_unavailable", None, None, 0, None)
     assert ingest.hub.stream(session, "t-broken") is None
+
+
+def test_stream_claim_between_durable_acceptance_and_end_uses_no_offline_pass(
+    ingest: Ingest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import Any
+
+    from tests.utils.fake_ser import StreamingModel
+    from therapy.perception.ser_adapter import EmotionReadings
+    from therapy.perception.ser_client import SidecarAnalyser
+    from therapy.perception.ser_streaming import StreamingService
+    from therapy.perception.ser_wire import SerClient, TurnKey
+    from therapy.voice import live_ser
+    from therapy.voice.fence import DEFAULT_ACCOUNT_ID
+
+    path = tmp_path / "ser.sock"
+    monkeypatch.setenv("THERAPY_SER_ENABLED", "1")
+    monkeypatch.setenv("THERAPY_SER_SOCKET", str(path))
+    model = StreamingModel()
+    model.release.set()
+    accepted, claimed = threading.Event(), threading.Event()
+    accept = ingest.hub.acceptor.accept
+    request = SerClient.request
+    offline_calls = 0
+
+    async def hold_end(session: str, turn: str, pcm: bytes, record: Message) -> Message:
+        ack = await accept(session, turn, pcm, record)
+        accepted.set()
+        assert await asyncio.to_thread(claimed.wait, 5)
+        return ack
+
+    async def observe(self: SerClient, op: str, key: TurnKey | None = None, **fields: Any) -> dict[str, Any]:
+        nonlocal offline_calls
+        reply = await request(self, op, key, **fields)
+        if op == "claim" and reply["state"] == "pending":
+            claimed.set()
+        if op == "fallback":
+            offline_calls += 1
+        return reply
+
+    monkeypatch.setattr(ingest.hub.acceptor, "accept", hold_end)
+    monkeypatch.setattr(SerClient, "request", observe)
+
+    async def scenario() -> None:
+        async with StreamingService(model).listen(path):
+            async def attach() -> Callable[[], Awaitable[None]] | None:
+                return live_ser.attach(ingest.hub, lambda _: ingest.store.transcript_generation())
+
+            detach = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(attach(), ingest.server.loop))
+            assert detach is not None
+            client = await Client.open(ingest.server.url)
+            readings = EmotionReadings(
+                SidecarAnalyser({"THERAPY_SER_SOCKET": str(path)}),
+                lambda anchor, raw: ingest.store.add_emotion_reading(anchor, raw, max_threads=2),
+            )
+            try:
+                session, turn = uuid4().hex, "shared-turn"
+                pcm = speech(6000)
+                await client.begin(turn, session)
+                for first, chunk in frames(pcm):
+                    await client.frame(0, first, chunk)
+                ending = asyncio.create_task(client.end(turn, 0, len(pcm)//2, sha256(pcm)))
+                assert await asyncio.to_thread(accepted.wait, 3)
+                intake, = ingest.store.claim_pending_voice_intakes(session, claimant="worker", capture_generation=True)
+                recording = intake.emotion_recording()
+                assert recording is not None
+                assert recording.audio_from(pcm, 16_000) == pcm
+                readings.start(recording, pcm, account_id=DEFAULT_ACCOUNT_ID, language="en")
+                written = ingest.store.add_turn_once(
+                    session, "user", "voice", "en", "Verified words", client_turn_id=turn,
+                    voice_intake_claim=recording.claim, audio=pcm, emotion_recording=recording,
+                )
+                readings.at_boundary(recording, written.emotion_anchor)
+                assert (await ending)["status"] == "accepted"
+                assert await asyncio.to_thread(readings.wait_idle, 5)
+                assert [r["status"] for r in ingest.store.emotion_readings(written.turn_id)] == ["ok"]
+                assert len(model.sessions) == 1
+                assert model.sessions[0].language == "en"
+                assert offline_calls == 0
+            finally:
+                claimed.set()
+                await client.ws.close()
+                await asyncio.to_thread(readings.close)
+                await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_detach(detach), ingest.server.loop))
+
+    asyncio.run(scenario())
+
+
+async def _detach(close_streams: Callable[[], Awaitable[None]]) -> None:
+    await close_streams()

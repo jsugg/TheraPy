@@ -367,6 +367,10 @@ class Extension(WorkerPolicy):
     on_presentation_receipt: Callable[[PresentationReceipt], None] | None = None
     default_preferences: Callable[[str], Mapping[str, object] | None] | None = None
     turn_safety_actions: Callable[[str, str], frozenset[int]] | None = None
+    ser_stream_limit: Callable[[Mapping[str, str]], int] | None = field(
+        default=None, kw_only=True
+    )
+    ser_sidecar_entrypoint: Callable[[], str] | None = field(default=None, kw_only=True)
     prepare_drain: Callable[[FastAPI], Awaitable[None]] | None = field(default=None, kw_only=True)
     activate: Callable[[FastAPI], Awaitable[None]] | None = field(default=None, kw_only=True)
     resume_active: Callable[[FastAPI], Awaitable[None]] | None = field(default=None, kw_only=True)

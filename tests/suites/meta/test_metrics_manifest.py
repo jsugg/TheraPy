@@ -308,6 +308,10 @@ def test_no_forbidden_label_dimensions() -> None:
     }
     for spec in INSTRUMENTS:
         overlap = forbidden & set(spec.attributes)
+        if spec.name == "therapy_ser_turns_total":
+            # The path to a reading is a three-member dispatch enum.
+            assert set(spec.attributes["path"]) == {"stream", "offline", "none"}
+            overlap.discard("path")
         assert not overlap, f"{spec.name}: {overlap}"
 
 
