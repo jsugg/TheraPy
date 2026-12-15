@@ -158,11 +158,18 @@ class SerSupervisor(WarmProcessSupervisor[_Probe]):
             env[variable] = str(self._settings.max_threads)
         env["CUDA_VISIBLE_DEVICES"] = ""
         env["ORT_DISABLE_TELEMETRY"] = "1"
+        entrypoint = str(Path(__file__).with_name("ser_sidecar_entry.py"))
+        from therapy.extensions import get_extensions
+
+        for extension in get_extensions():
+            if extension.ser_sidecar_entrypoint is not None:
+                entrypoint = extension.ser_sidecar_entrypoint()
+                break
         read_fd, write_fd = os.pipe()
         try:
             process = await asyncio.create_subprocess_exec(
                 self._settings.python,
-                str(Path(__file__).with_name("ser_sidecar_entry.py")),
+                entrypoint,
                 json.dumps(options),
                 stdin=read_fd, pass_fds=(owned.descriptor,), start_new_session=True,
                 env=env,

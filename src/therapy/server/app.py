@@ -1362,7 +1362,7 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
         # "still starting" (AC-13), and every start-up paid four or five of them.
         collection_suspended = _suspend_startup_collection()
         report_e2e_warm_budgets()
-        from therapy.perception.ser_switch import emotion_enabled
+        from therapy.perception.ser_switch import emotion_enabled, external_ser_enabled
 
         if emotion_enabled(os.environ):
             from therapy.observability.health import ComponentState
@@ -1373,14 +1373,17 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
             )
             from therapy.voice import live_ser
 
-            try:
-                _ser_supervisor = SerSupervisor.from_environment(os.environ)
-            except (OSError, ValueError):
-                report_state(ComponentState.DEGRADED)
-            else:
-                os.environ[SOCKET_ENV] = str(_ser_supervisor.socket_path)
-                ser_task = asyncio.create_task(_ser_supervisor.run(), name="therapy-ser-supervisor")
+            if external_ser_enabled(os.environ) and os.environ.get(SOCKET_ENV):
                 detach_live_ser = live_ser.attach(voice_stream_hub, _ser_generation)
+            else:
+                try:
+                    _ser_supervisor = SerSupervisor.from_environment(os.environ)
+                except (OSError, ValueError):
+                    report_state(ComponentState.DEGRADED)
+                else:
+                    os.environ[SOCKET_ENV] = str(_ser_supervisor.socket_path)
+                    ser_task = asyncio.create_task(_ser_supervisor.run(), name="therapy-ser-supervisor")
+                    detach_live_ser = live_ser.attach(voice_stream_hub, _ser_generation)
         if os.getenv("THERAPY_TEST_MODE") != "1":
             from therapy.inference.supervisor import (
                 InferenceSupervisor,

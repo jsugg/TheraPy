@@ -137,18 +137,20 @@ class _Peer(asyncio.StreamReader):
 
 
 class StreamingService:
-    """The socket loop owns admission. Native sessions run behind a FIFO, one hop per admission."""
+    """Single-stream SER service. Native sessions run behind a FIFO, one hop per admission."""
 
     def __init__(
         self,
         model: StreamModel | None,
         *,
         batch: BatchModel | None = None,
-        limit: int = 4,
+        limit: int = 1,
         native_timeout_s: float = 10.0,
         per_audio_second: float = 2.0,
         idle_s: float = 120.0,
     ) -> None:
+        if limit != 1:
+            raise ValueError("single-stream SER supports at most one live stream")
         self.model = model
         self.batch = batch
         self.limit = limit
@@ -546,7 +548,7 @@ def _load(options: Mapping[str, Any]) -> tuple[StreamingService, Callable[[], No
         "max_threads": options.get("max_threads", 2),
         "isolation": "inline",
     }
-    limit = int(options.get("max_concurrent_streams", 4))
+    limit = 1
     args = {
         "profile": profile,
         "model_path": options.get("model_path"),

@@ -56,54 +56,80 @@ async def _exercise_late_claim(tmp_path: Path) -> None:
         assert model.offline_calls == 0
 
 
-@pytest.mark.parametrize("accounts", [2, 4, 10])
-def test_accounts_share_one_model_and_never_share_a_turn(tmp_path: Path, accounts: int) -> None:
-    from contextlib import AsyncExitStack
-
+def test_single_stream_enforces_one_live_utterance_and_sheds_second_with_capacity(
+    tmp_path: Path,
+) -> None:
     from therapy.perception.ser_streaming import SerClient, StreamingService
 
     async def run() -> None:
-        path = tmp_path / "isolation.sock"
+        path = tmp_path / "single.sock"
         model = StreamingModel()
         model.release.set()
-        async with StreamingService(model).listen(path), AsyncExitStack() as stack:
-            clients = [await stack.enter_async_context(SerClient(path)) for _ in range(accounts)]
-            keys = [(f"account-{i}", *KEY[1:]) for i in range(accounts)]
+        async with (
+            StreamingService(model).listen(path),
+            SerClient(path) as first,
+            SerClient(path) as second,
+        ):
+            key1 = ("account-0", *KEY[1:])
+            key2 = ("account-1", *KEY[1:])
+            assert (await first.request("open", key1, rate=16_000))["state"] == "open"
+            # OSS is single-stream: a second concurrent utterance sheds cleanly with capacity.
+            refused = await second.request("open", key2, rate=16_000)
+            assert refused["state"] == "shed"
+            assert refused["reason"] == "capacity"
+            assert len(model.sessions) == 1
 
-            async def request(i: int, op: str, **kwargs: Any) -> dict[str, Any]:
-                return await clients[i].request(op, keys[i], **kwargs)
+            pcm = (1).to_bytes(2, "little") * 5200
+            proof: dict[str, Any] = {
+                "samples": 5200,
+                "digest": hashlib.sha256(pcm).hexdigest(),
+                "rate": 16_000,
+            }
+            assert (await first.request("push_pcm", key1, seq=0, pcm=pcm))["state"] == "pushed"
+            assert (await first.request("accepted_end", key1, **proof))["state"] == "accepted"
+            assert (await first.request("claim", key1, language="en", **proof))["state"] == "pending"
+            async with asyncio.timeout(2):
+                while (reply := await first.request("result", key1))["state"] == "pending":
+                    await asyncio.sleep(0)
+            assert reply["record"]["status"] == "ok"
+            assert (
+                await first.request("fallback", key1, pcm=pcm, language="en", rate=16_000)
+            )["reason"] == "stale_claim"
+            assert model.sessions[0].closed
+            assert len(model.sessions[0].heard) == 5200
 
-            replies = await asyncio.gather(*(request(i, "open", rate=16_000) for i in range(accounts)))
-            admitted = [i for i, answer in enumerate(replies) if answer["state"] == "open"]
-            assert len(admitted) == min(accounts, 4) == len(model.sessions)
-            assert all(
-                reply.get("reason") == "capacity" for i, reply in enumerate(replies) if i not in admitted
-            )
-            for i in admitted:
-                pcm = (i + 1).to_bytes(2, "little") * 5200
-                proof: dict[str, Any] = {
-                    "samples": 5200,
-                    "digest": hashlib.sha256(pcm).hexdigest(),
-                    "rate": 16_000,
-                }
-                assert (await request(i, "push_pcm", seq=0, pcm=pcm))["state"] == "pushed"
-                assert (await request(i, "accepted_end", **proof))["state"] == "accepted"
-                assert (await request(i, "claim", language="en", **proof))["state"] == "pending"
-                async with asyncio.timeout(2):
-                    while (reply := await request(i, "result"))["state"] == "pending":
-                        await asyncio.sleep(0)
-                assert reply["record"]["status"] == "ok"
-                assert (await request(i, "fallback", pcm=pcm, language="en", rate=16_000))[
-                    "reason"
-                ] == "stale_claim"
-            assert sorted(s.heard[0] for s in model.sessions) == sorted((i + 1) / 32768.0 for i in admitted)
-            assert all(s.closed and len(s.heard) == 5200 for s in model.sessions)
+            # Once the first utterance settles, the next utterance opens immediately.
+            assert (await second.request("open", key2, rate=16_000))["state"] == "open"
+        assert all(s.closed for s in model.sessions)
 
     asyncio.run(run())
 
 
+def test_oss_streaming_service_rejects_multi_stream_limit_and_extension_seam_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy import extensions
+    from therapy.perception.ser_streaming import StreamingService
+    from therapy.perception.ser_switch import stream_limit
+
+    with pytest.raises(ValueError, match="one live stream"):
+        StreamingService(StreamingModel(), limit=4)
+
+    # Without an extension, OSS always returns 1 regardless of env vars.
+    assert stream_limit({"THERAPY_SER_MAX_CONCURRENT_STREAMS": "8"}) == 1
+
+    ext = extensions.Extension(ser_stream_limit=lambda _env: 6)
+    monkeypatch.setattr(extensions, "_extensions", (ext,))
+    assert stream_limit({}) == 6
+
+    bad_ext = extensions.Extension(ser_stream_limit=lambda _env: 0)
+    monkeypatch.setattr(extensions, "_extensions", (bad_ext,))
+    with pytest.raises(ValueError, match="invalid SER stream limit"):
+        stream_limit({})
+
+
 @pytest.mark.parametrize("cause", ["digest", "sequence", "disconnect", "cancel", "expiry", "native_error"])
-def test_rejected_or_disconnected_turn_releases_only_its_slot(tmp_path: Path, cause: str) -> None:
+def test_rejected_or_disconnected_turn_releases_its_slot(tmp_path: Path, cause: str) -> None:
     from therapy.perception.ser_streaming import SerClient, StreamingService
 
     class BrokenSession(StreamingSession):
@@ -122,14 +148,11 @@ def test_rejected_or_disconnected_turn_releases_only_its_slot(tmp_path: Path, ca
         model.release.set()
         idle_s = 0.25 if cause == "expiry" else 5.0
         async with (
-            StreamingService(model, limit=2, idle_s=idle_s).listen(path),
+            StreamingService(model, idle_s=idle_s).listen(path),
             SerClient(path) as ingest,
             SerClient(path) as neighbour,
         ):
-            await ingest.request("open", KEY, rate=16_000)
-            other = ("other", *KEY[1:])
-            if cause != "expiry":
-                assert (await neighbour.request("open", other, rate=16_000))["state"] == "open"
+            assert (await ingest.request("open", KEY, rate=16_000))["state"] == "open"
             if cause == "digest":
                 await ingest.request("push_pcm", KEY, seq=0, pcm=PCM)
                 wrong: dict[str, Any] = {**PROOF, "digest": "a" * 64}
@@ -149,8 +172,6 @@ def test_rejected_or_disconnected_turn_releases_only_its_slot(tmp_path: Path, ca
             async with asyncio.timeout(2):
                 while not model.sessions[0].closed:
                     await asyncio.sleep(0.005)
-            if cause != "expiry":
-                assert not model.sessions[1].closed
             fresh = ("fresh", *KEY[1:])
             assert (await neighbour.request("open", fresh, rate=16_000))["state"] == "open"
             assert (await neighbour.request("claim", KEY, language="en", **PROOF))["state"] == "miss"

@@ -275,7 +275,6 @@ def test_stop_reaps_a_wedged_native_call_while_its_hold_is_still_in_place(tmp_pa
         ("THERAPY_SER_HELLO_INTERVAL_S", "nan"),
         ("THERAPY_SER_HELLO_DEADLINE_S", "inf"),
         ("THERAPY_SER_NATIVE_DEADLINE_S", "nan"),
-        ("THERAPY_SER_MAX_CONCURRENT_STREAMS", "0"),
     ],
 )
 def test_unbounded_supervision_settings_are_rejected(

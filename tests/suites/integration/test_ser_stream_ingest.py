@@ -193,7 +193,7 @@ def test_one_worker_collects_a_live_final_and_closes_clients_while_post_replies_
 
         async with StreamingService(model).listen(path), SerClient(path) as source:
             readings = EmotionReadings(SidecarAnalyser({
-                "THERAPY_SER_SOCKET": str(path), "THERAPY_SER_MAX_CONCURRENT_STREAMS": "1",
+                "THERAPY_SER_SOCKET": str(path),
             }), store)
             try:
                 first = recording("post")
