@@ -200,9 +200,11 @@ def _spoken_call(
             runner.run(pipeline.run_bot(cast(SmallWebRTCConnection, _FakeConnection()), new_session=True))
     finally:
         restore()
+    import os
+
     from therapy.database import database_path
 
-    db_path = database_path()
+    db_path = database_path(Path(os.environ.get("THERAPY_DATA_DIR", "./data")))
     persisted: list[str] = []
     if db_path.exists():
         with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as connection:
