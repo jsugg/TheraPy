@@ -42,6 +42,7 @@ from therapy.knowledge.schema import (
     load_or_create_tombstone_key,
     migrate_database,
     normalize_statement,
+    read_existing_tombstone_key,
     tombstone_digest,
 )
 from therapy.server.data_marker import confined_sqlite_path
@@ -311,7 +312,7 @@ class UserModel:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._db_path = open_database_path(self.data_dir)
         self.schema_backup_path = migrate_database(self._db_path)
-        self._tombstone_key = self._load_tombstone_key()
+        self._tombstone_key: bytes | None = None
         self._thread_local = threading.local()
         self.migrate_v1_facts()
 
@@ -364,16 +365,17 @@ class UserModel:
         """
         self._invalidate_connection()
 
-    def _load_tombstone_key(self) -> bytes:
-        return load_or_create_tombstone_key(self.data_dir)
+    def _require_tombstone_key(self, connection: sqlite3.Connection | None = None) -> bytes:
+        self._tombstone_key = load_or_create_tombstone_key(self.data_dir, connection=connection)
+        return self._tombstone_key
 
     def reload_tombstone_key(self) -> None:
-        """Reload keyed deletion identity after a validated owner-data restore."""
-        self._tombstone_key = self._load_tombstone_key()
+        """Discard keyed deletion identity after a validated owner-data restore."""
+        self._tombstone_key = None
 
     def digest(self, value: str) -> str:
         """`value` under this model's tombstone key, as a tombstone records it."""
-        return tombstone_digest(self._tombstone_key, value)
+        return tombstone_digest(self._require_tombstone_key(), value)
 
     def _node_signature(self, type_: str, statement: str) -> str:
         return f"node:{canonical_node_type(type_)}:{normalize_statement(statement)}"
@@ -419,21 +421,31 @@ class UserModel:
     def _is_tombstoned(
         self, connection: sqlite3.Connection, claim_kind: ClaimKind, signature: str
     ) -> bool:
+        from therapy.memory.store import verify_tombstone_key
+
+        key = read_existing_tombstone_key(self.data_dir, connection=connection)
+        if key is None:
+            return False
+        verify_tombstone_key(connection, key)
         row = connection.execute(
             "SELECT 1 FROM tombstones WHERE digest = ? AND claim_kind = ?",
-            (self.digest(signature), claim_kind),
+            (tombstone_digest(key, signature), claim_kind),
         ).fetchone()
         return row is not None
 
     def _tombstone(
         self, connection: sqlite3.Connection, claim_kind: ClaimKind, signature: str
     ) -> None:
+        from therapy.memory.store import record_tombstone_key_identity
+
+        key = self._require_tombstone_key(connection)
+        record_tombstone_key_identity(connection, key)
         connection.execute(
             """
             INSERT OR IGNORE INTO tombstones (digest, claim_kind, created_at)
             VALUES (?, ?, ?)
             """,
-            (self.digest(signature), claim_kind, _utc_now()),
+            (tombstone_digest(key, signature), claim_kind, _utc_now()),
         )
 
     # ------------------------------------------------------------------
@@ -489,15 +501,25 @@ class UserModel:
         from therapy.memory.store import (
             literal_purge_digest,
             observation_write,
+            privacy_history_exists,
+            record_tombstone_key_identity,
             stamp_observation_seal,
+            tombstone_key_fingerprint,
         )
 
         try:
             with self._connect() as connection:
                 sealed = kind == "never_store" and self._has_observation_state(connection)
+                if (
+                    sealed and privacy_history_exists(connection)
+                    and read_existing_tombstone_key(self.data_dir, connection=connection) is None
+                ):
+                    # Commit missing-key repair before a later boundary failure can roll it back.
+                    self._require_tombstone_key(connection)
                 with connection, (
                     observation_write(connection, self.data_dir) if sealed else nullcontext()
                 ):
+                    key = self._require_tombstone_key(connection) if kind == "never_store" else None
                     connection.execute(
                         """
                         INSERT INTO boundaries (kind, value, created_at)
@@ -512,7 +534,8 @@ class UserModel:
                         "summaries_removed": 0,
                         "research_documents_removed": 0,
                     }
-                    if kind == "never_store":
+                    if key is not None:
+                        record_tombstone_key_identity(connection, key)
                         counts = self._purge_boundary(
                             connection, value, suppression_counts
                         )
@@ -525,7 +548,7 @@ class UserModel:
                             ) VALUES (?, ?, ?, ?, ?, ?)
                             """,
                             (
-                                literal_purge_digest(self._tombstone_key, value),
+                                literal_purge_digest(key, value),
                                 counts["graph_claims_removed"],
                                 counts["inbox_rows_removed"],
                                 counts["summaries_removed"],
@@ -534,7 +557,9 @@ class UserModel:
                             ),
                         )
                         if sealed:
-                            stamp_observation_seal(connection)
+                            stamp_observation_seal(
+                                connection, key_fingerprint=tombstone_key_fingerprint(key),
+                            )
         except Exception as error:
             if kind == "never_store":
                 _record_graph_mutation("purge", _graph_error_outcome(error))
@@ -802,7 +827,7 @@ class UserModel:
 
     def remove_boundary(self, kind: str, value: str) -> bool:
         """Remove one boundary."""
-        from therapy.memory.store import literal_purge_digest
+        from therapy.memory.store import literal_purge_digest, verify_tombstone_key
 
         with self._connect() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -811,15 +836,19 @@ class UserModel:
             ).rowcount > 0
             if removed and kind == "never_store":
                 self._seal_matching_user_turns(connection, value.casefold())
+                key = read_existing_tombstone_key(self.data_dir, connection=connection)
+                if key is None:
+                    return True
+                verify_tombstone_key(connection, key)
                 digests = {
-                    literal_purge_digest(self._tombstone_key, value),
-                    self.digest(f"boundary:{value}"),
+                    literal_purge_digest(key, value),
+                    tombstone_digest(key, f"boundary:{value}"),
                 }
                 # Several active rules can share a folded or whitespace-normalized digest.
                 for row in connection.execute("SELECT value FROM boundaries WHERE kind = 'never_store'"):
                     active = str(row[0])
-                    digests.discard(literal_purge_digest(self._tombstone_key, active))
-                    digests.discard(self.digest(f"boundary:{active}"))
+                    digests.discard(literal_purge_digest(key, active))
+                    digests.discard(tombstone_digest(key, f"boundary:{active}"))
                 withdrawn_at = _utc_now()
                 connection.executemany(
                     "UPDATE privacy_purge_events SET withdrawn_at = ? "
@@ -1551,8 +1580,19 @@ class UserModel:
         if clauses:
             query += " WHERE " + " AND ".join(clauses)
         query += " ORDER BY id"
+        from therapy.memory.store import observation_seal_current, observation_write
+
         with self._connect() as connection:
-            return [dict(row) for row in connection.execute(query, tuple(params))]
+            connection.execute("BEGIN")
+            try:
+                if not self._has_observation_state(connection) or observation_seal_current(
+                    connection, self.data_dir,
+                ):
+                    return [dict(row) for row in connection.execute(query, tuple(params))]
+            finally:
+                connection.rollback()
+            with observation_write(connection, self.data_dir):
+                return [dict(row) for row in connection.execute(query, tuple(params))]
 
     def mark_observations_processed(
         self, ids: Sequence[int], *, run_id: str | None = None
@@ -3391,7 +3431,9 @@ class UserModel:
                             """,
                             (
                                 now,
-                                self.digest(f"deleted-source:{session_id}:{row['id']}"),
+                                tombstone_digest(
+                                    self._require_tombstone_key(connection), f"deleted-source:{session_id}:{row['id']}",
+                                ),
                                 row["id"],
                             ),
                         )
@@ -3703,9 +3745,10 @@ class UserModel:
             with connection:
                 for table in tables:
                     connection.execute(f"DELETE FROM {table}")
+                connection.execute("DROP TABLE IF EXISTS tombstone_key_identity")
         key_path = owner_key_directory(self.data_dir) / TOMBSTONE_KEY_FILE
         key_path.unlink(missing_ok=True)
-        self._tombstone_key = self._load_tombstone_key()
+        self.reload_tombstone_key()
 
 
 def render_context(assembled: GraphContext) -> str | None:

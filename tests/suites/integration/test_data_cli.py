@@ -1024,6 +1024,7 @@ service.restore_snapshot(json.loads(Path(sys.argv[2]).read_bytes()))
 def test_restore_rejects_an_invalid_generation_key_before_adoption(tmp_path: Path) -> None:
     source = DataSovereignty(tmp_path / "source")
     source.store.create_session()
+    source.model.add_boundary("never_store", "violin")
     target = DataSovereignty(tmp_path / "target")
     retained = target.store.create_session()
     snapshot = source.export_snapshot()

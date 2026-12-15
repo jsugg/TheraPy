@@ -43,7 +43,6 @@ from therapy.control_format import check_compatibility
 from therapy.database import (
     open_database_path,
     owner_generation,
-    owner_key_directory,
     sqlite_busy_timeout,
     sqlite_timeout,
 )
@@ -62,8 +61,8 @@ from therapy.extensions import (
 from therapy.knowledge.schema import (
     MAX_BOUNDARY_CHARS,
     MAX_QUOTE_CHARS,
-    TOMBSTONE_KEY_FILE,
     normalize_statement,
+    read_existing_tombstone_key,
 )
 from therapy.lifecycle import (
     account_for_root,
@@ -1622,7 +1621,7 @@ class MemoryStore:
                             )
             # An older build's restore or purge since the last seal left rows the
             # seal cannot vouch for; they get the fallback, stamped atomically.
-            if not observation_seal_current(connection):
+            if not observation_seal_current(connection, self.data_dir):
                 with observation_write(connection, self.data_dir, enforce_process=True):
                     pass
             if _table_present(connection, "observation_inbox") and any(
@@ -2767,7 +2766,7 @@ class MemoryStore:
                     return []
                 # A transcript an earlier build stored before it owed observations
                 # owes one now, durably, whatever becomes of this claim.
-                if observation_seal_current(connection):
+                if observation_seal_current(connection, self.data_dir):
                     connection.execute(
                         "UPDATE turns SET observation_state = 'pending' "
                         "WHERE role = 'user' AND modality = 'voice' AND client_turn_id = ? "
@@ -3984,11 +3983,13 @@ class MemoryStore:
                             " (SELECT id FROM turns WHERE session_id = ?)",
                             (session_id,),
                         )
+                    max_turn_id = current_max_user_turn_id(connection)
                     cursor = connection.execute(
                         "DELETE FROM sessions WHERE id = ?", (session_id,)
                     )
                     if cursor.rowcount:
                         _detach_insight_deliveries(connection, session_id)
+                        _lower_observation_turn_watermark(connection, max_turn_id)
                     connection.execute(
                         "INSERT OR IGNORE INTO session_deletions (id) VALUES (?)",
                         (session_id,),
@@ -4266,6 +4267,7 @@ class MemoryStore:
         with self._connect() as connection, _voice_write(connection, enforce_process=False):
             if owner_generation(connection) != expected_generation:
                 raise StaleTranscriptGenerationError("Transcript changed before acceptance")
+            seal_current = observation_seal_current(connection, self.data_dir)
             if submission_id is not None:
                 row = connection.execute(
                     "SELECT id, session_id, text, language, presentation_seq, observation_state "
@@ -4304,22 +4306,7 @@ class MemoryStore:
                 else f"http-text:{uuid.uuid4().hex}"
             )
             presentation_seq = _next_presentation_seq(connection, session_id)
-            suppressed_at_accept = False
-            lowered_text = text.strip().casefold()
-            if (
-                lowered_text
-                and connection.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'boundaries'"
-                ).fetchone()
-                is not None
-            ):
-                suppressed_at_accept = any(
-                    str(b["value"]).casefold() in lowered_text
-                    for b in connection.execute(
-                        "SELECT value FROM boundaries WHERE kind = 'never_store'"
-                    )
-                    if b["value"]
-                )
+            suppressed_at_accept = matches_never_store(connection, text)
             if suppressed_at_accept:
                 row = connection.execute(
                     """
@@ -4361,6 +4348,8 @@ class MemoryStore:
             if title:
                 connection.execute("UPDATE sessions SET title = ? WHERE id = ? AND title IS NULL", (title, session_id))
             turn_id = cast(int, row["id"])
+            if seal_current:
+                _advance_observation_turn_watermark(connection, turn_id)
         if suppressed_at_accept:
             from therapy.observability import telemetry
 
@@ -4484,6 +4473,7 @@ class MemoryStore:
                     connection, session_id, client_turn_id
                 )
                 observation_state: str | None = None
+                seal_current = role == "user" and observation_seal_current(connection, self.data_dir)
                 if role == "user":
                     if matches_never_store(connection, text):
                         observation_state = "recorded"
@@ -4533,6 +4523,8 @@ class MemoryStore:
                         presentation_seq=cast(int | None, existing_row["presentation_seq"]),
                     )
                 turn_id = cast(int, inserted_row["id"])
+                if seal_current:
+                    _advance_observation_turn_watermark(connection, turn_id)
                 if notify:
                     generation = owner_generation(connection)
                 if can_anchor and recording is not None and _emotion_intake_matches(connection, recording):
@@ -6177,27 +6169,24 @@ def privacy_history_exists(connection: sqlite3.Connection) -> bool:
     ).fetchone() is not None
 
 
-#: The seal certifies observation_state for its generation and purge history.
-#: Version 3 rechecks historical purges with unknown withdrawal times.
-OBSERVATION_SEAL_VERSION: Final = 3
+OBSERVATION_SEAL_VERSION: Final = 4
 
 
 def ensure_observation_seal_schema(connection: sqlite3.Connection) -> None:
-    """Create the seal table, or widen one an earlier build made, in the caller's write."""
+    """Add the seal fields without breaking readers of an older seal."""
     connection.execute(
         "CREATE TABLE IF NOT EXISTS observation_seal "
-        "(id INTEGER PRIMARY KEY CHECK(id = 1), version INTEGER NOT NULL, "
-        "generation TEXT NOT NULL DEFAULT '', max_purge_id INTEGER NOT NULL DEFAULT 0)"
+        "(id INTEGER PRIMARY KEY CHECK(id = 1), version INTEGER NOT NULL)"
     )
     columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(observation_seal)")}
-    if "generation" not in columns:
-        connection.execute(
-            "ALTER TABLE observation_seal ADD COLUMN generation TEXT NOT NULL DEFAULT ''"
-        )
-    if "max_purge_id" not in columns:
-        connection.execute(
-            "ALTER TABLE observation_seal ADD COLUMN max_purge_id INTEGER NOT NULL DEFAULT 0"
-        )
+    for name, definition in (
+        ("generation", "TEXT NOT NULL DEFAULT ''"),
+        ("max_purge_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("max_turn_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("key_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if name not in columns:
+            connection.execute(f"ALTER TABLE observation_seal ADD COLUMN {name} {definition}")
 
 
 def current_max_purge_id(connection: sqlite3.Connection) -> int:
@@ -6208,42 +6197,113 @@ def current_max_purge_id(connection: sqlite3.Connection) -> int:
     return int(row[0])
 
 
-def _observation_seal_row(connection: sqlite3.Connection) -> tuple[int, str, int]:
-    if not _table_present(connection, "observation_seal"):
-        return 0, "", 0
+def current_max_user_turn_id(connection: sqlite3.Connection) -> int:
+    """The newest user turn in the caller's view, 0 when none exists."""
+    if not _table_present(connection, "turns"):
+        return 0
+    row = connection.execute("SELECT COALESCE(MAX(id), 0) FROM turns WHERE role = 'user'").fetchone()
+    return int(row[0])
+
+
+def tombstone_key_fingerprint(key: bytes) -> str:
+    return hmac.new(key, b"tombstone-key-check", "sha256").hexdigest()
+
+
+def verify_tombstone_key(connection: sqlite3.Connection, key: bytes) -> str:
+    """Reject a key that conflicts with a known digest writer for this generation."""
+    fingerprint = tombstone_key_fingerprint(key)
+    if _table_present(connection, "tombstone_key_identity"):
+        row = connection.execute(
+            "SELECT fingerprint FROM tombstone_key_identity WHERE generation = ? AND authoritative = 1",
+            (owner_generation(connection),),
+        ).fetchone()
+        if row is not None and not hmac.compare_digest(str(row[0]), fingerprint):
+            raise RuntimeError("Tombstone key does not match database key identity")
+    return fingerprint
+
+
+def record_tombstone_key_identity(connection: sqlite3.Connection, key: bytes) -> None:
+    """Record the key used to create or verify digests in this generation."""
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS tombstone_key_identity ("
+        "generation TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, "
+        "authoritative INTEGER NOT NULL DEFAULT 0)"
+    )
+    connection.execute(
+        "INSERT INTO tombstone_key_identity (generation, fingerprint, authoritative) VALUES (?, ?, 1) "
+        "ON CONFLICT(generation) DO UPDATE SET fingerprint = excluded.fingerprint, authoritative = 1 "
+        "WHERE fingerprint != excluded.fingerprint OR authoritative != 1",
+        (owner_generation(connection), tombstone_key_fingerprint(key)),
+    )
+
+
+class _ObservationSeal(NamedTuple):
+    version: int
+    generation: str
+    purge_id: int
+    turn_id: int
+    key_fingerprint: str
+
+
+def _observation_seal_row(connection: sqlite3.Connection) -> _ObservationSeal:
     columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(observation_seal)")}
+    if not columns:
+        return _ObservationSeal(0, "", 0, 0, "")
     generation = "generation" if "generation" in columns else "''"
     purge = "max_purge_id" if "max_purge_id" in columns else "0"
+    turn = "max_turn_id" if "max_turn_id" in columns else "0"
+    key = "key_fingerprint" if "key_fingerprint" in columns else "''"
     row = connection.execute(
-        f"SELECT version, {generation}, {purge} FROM observation_seal WHERE id = 1"  # noqa: S608 - fixed column names
+        f"SELECT version, {generation}, {purge}, {turn}, {key} FROM observation_seal WHERE id = 1"  # noqa: S608
     ).fetchone()
-    return (0, "", 0) if row is None else (int(row[0]), str(row[1]), int(row[2]))
+    if row is None:
+        return _ObservationSeal(0, "", 0, 0, "")
+    version, generation, purge, turn, key = row
+    if type(version) is not int or type(purge) is not int or type(turn) is not int:
+        raise ValueError("Observation seal version and watermarks must be integers")
+    return _ObservationSeal(version, str(generation), purge, turn, str(key))
 
 
 def observation_seal_version(connection: sqlite3.Connection) -> int:
     """The observation seal this database completed, 0 before any."""
-    return _observation_seal_row(connection)[0]
+    return _observation_seal_row(connection).version
 
 
-def observation_seal_current(connection: sqlite3.Connection) -> bool:
-    """Whether the seal is this version's and still names this generation and purge history."""
-    version, generation, max_purge_id = _observation_seal_row(connection)
-    return (
-        version == OBSERVATION_SEAL_VERSION
-        and generation == owner_generation(connection)
-        and max_purge_id == current_max_purge_id(connection)
-    )
+def observation_seal_current(connection: sqlite3.Connection, data_dir: Path | None = None) -> bool:
+    """Whether the seal still covers this generation, purge history, turns and key."""
+    stamp, _ = _observation_stamp(connection, data_dir)
+    return stamp.current
 
 
-def stamp_observation_seal(connection: sqlite3.Connection) -> None:
+def stamp_observation_seal(connection: sqlite3.Connection, *, key_fingerprint: str = "") -> None:
     """Record the current seal in the caller's write transaction."""
     ensure_observation_seal_schema(connection)
     connection.execute(
-        "INSERT INTO observation_seal (id, version, generation, max_purge_id) "
-        "VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version, "
-        "generation = excluded.generation, max_purge_id = excluded.max_purge_id",
-        (OBSERVATION_SEAL_VERSION, owner_generation(connection), current_max_purge_id(connection)),
+        "INSERT INTO observation_seal (id, version, generation, max_purge_id, max_turn_id, key_fingerprint) "
+        "VALUES (1, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET version = excluded.version, "
+        "generation = excluded.generation, max_purge_id = excluded.max_purge_id, "
+        "max_turn_id = excluded.max_turn_id, key_fingerprint = excluded.key_fingerprint",
+        (
+            OBSERVATION_SEAL_VERSION, owner_generation(connection), current_max_purge_id(connection),
+            current_max_user_turn_id(connection), key_fingerprint,
+        ),
     )
+
+
+def _advance_observation_turn_watermark(connection: sqlite3.Connection, turn_id: int) -> None:
+    connection.execute(
+        "UPDATE observation_seal SET max_turn_id = MAX(max_turn_id, ?) WHERE id = 1", (turn_id,),
+    )
+
+
+def _lower_observation_turn_watermark(connection: sqlite3.Connection, previous_max: int) -> None:
+    if _observation_seal_row(connection).version == OBSERVATION_SEAL_VERSION:
+        current_max = current_max_user_turn_id(connection)
+        if current_max < previous_max:
+            connection.execute(
+                "UPDATE observation_seal SET max_turn_id = ? WHERE id = 1 AND max_turn_id = ?",
+                (current_max, previous_max),
+            )
 
 
 PURGE_UNRESOLVED: Final = "purge_unresolved"
@@ -6365,6 +6425,8 @@ def applicable_purge_digests(
     confirmed: set[str] = set()
     unknown: set[str] = set()
     for created_at, withdrawn_at, digest in events:
+        if turn_at is not None and withdrawn_at is not None and turn_at > withdrawn_at:
+            continue
         if turn_at is None:
             unknown.add(digest)
         elif created_at is not None and turn_at <= created_at:
@@ -6387,67 +6449,175 @@ def purge_observation_state(
     return None
 
 
-class _PendingPurgeTurn(NamedTuple):
+class _ObservationStamp(NamedTuple):
+    generation: str
+    purge_id: int
     turn_id: int
+    key_fingerprint: str | None
+    seal: _ObservationSeal
+
+    @property
+    def valid(self) -> bool:
+        return (
+            self.seal.version == OBSERVATION_SEAL_VERSION
+            and self.seal.generation == self.generation
+            and 0 <= self.seal.purge_id <= self.purge_id
+            and 0 <= self.seal.turn_id <= self.turn_id
+            and (self.key_fingerprint is None or self.seal.key_fingerprint == self.key_fingerprint)
+        )
+
+    @property
+    def current(self) -> bool:
+        return self.valid and self.seal.purge_id == self.purge_id and self.seal.turn_id == self.turn_id
+
+    @property
+    def watermarks(self) -> tuple[int, int]:
+        return (self.seal.purge_id, self.seal.turn_id) if self.valid else (0, 0)
+
+
+def _observation_stamp(
+    connection: sqlite3.Connection, data_dir: Path | None,
+) -> tuple[_ObservationStamp, bytes | None]:
+    seal = _observation_seal_row(connection)
+    key = None
+    fingerprint = None
+    if data_dir is not None:
+        has_history = privacy_history_exists(connection)
+        if has_history or _table_present(connection, "tombstone_key_identity"):
+            key = read_existing_tombstone_key(data_dir, connection=connection)
+            disk_fingerprint = "" if key is None else verify_tombstone_key(connection, key)
+            if has_history:
+                fingerprint = disk_fingerprint
+    return _ObservationStamp(
+        owner_generation(connection), current_max_purge_id(connection),
+        current_max_user_turn_id(connection), fingerprint, seal,
+    ), key
+
+
+class _PurgeCandidate(NamedTuple):
+    turn_id: int | None
+    observation_id: int | None
     words: str
     created_at: datetime | None
 
 
-class _ObservationStamp(NamedTuple):
-    generation: str
-    purge_id: int
-    seal: tuple[int, str, int]
-
-    def sealed_purge_id(self) -> int:
-        version, sealed_generation, purge_id = self.seal
-        return purge_id if version == OBSERVATION_SEAL_VERSION and sealed_generation == self.generation else 0
+class _ObservationRepairInputs(NamedTuple):
+    stamp: _ObservationStamp
+    candidates: list[_PurgeCandidate]
+    events: list[tuple[int, PurgeEvent]]
+    rules: tuple[str, ...]
 
 
 class _ObservationRepair(NamedTuple):
-    stamp: _ObservationStamp
-    pending: list[_PendingPurgeTurn]
-    events: list[PurgeEvent]
-    changes: list[tuple[str, _PendingPurgeTurn]]
+    inputs: _ObservationRepairInputs
+    changes: list[tuple[str, _PurgeCandidate]]
+    verified_key: bool
 
 
-def _observation_stamp(connection: sqlite3.Connection) -> _ObservationStamp:
-    return _ObservationStamp(
-        owner_generation(connection), current_max_purge_id(connection), _observation_seal_row(connection),
-    )
-
-
-def _pending_purge_turns(
-    connection: sqlite3.Connection, stamp: _ObservationStamp,
-) -> list[_PendingPurgeTurn]:
-    if stamp.purge_id <= stamp.sealed_purge_id():
-        return []
-    return [
-        _PendingPurgeTurn(int(row[0]), str(row[1] or "").strip(), parse_purge_timestamp(row[2]))
-        for row in connection.execute(
-            "SELECT id, text, ts FROM turns WHERE role = 'user' "
-            "AND observation_state IN ('pending', ?) ORDER BY id",
-            (PURGE_UNRESOLVED,),
-        )
-    ]
-
-
-def _read_purge_events(
-    connection: sqlite3.Connection, stamp: _ObservationStamp, pending: list[_PendingPurgeTurn],
-) -> list[PurgeEvent]:
-    sealed_purge_id = stamp.sealed_purge_id()
-    if not pending or stamp.purge_id <= sealed_purge_id:
-        return []
+def _read_purge_events(connection: sqlite3.Connection) -> list[tuple[int, PurgeEvent]]:
     # MemoryStore can open a database before the knowledge migration runs.
     withdrawn_at = "withdrawn_at" if any(
         row[1] == "withdrawn_at" for row in connection.execute("PRAGMA table_info(privacy_purge_events)")
     ) else "NULL"
     return [
-        PurgeEvent(parse_purge_timestamp(row[0]), parse_purge_timestamp(row[1]), str(row[2]))
+        (int(row[0]), PurgeEvent(
+            parse_purge_timestamp(row[1]), parse_purge_timestamp(row[2]), str(row[3]),
+        ))
         for row in connection.execute(
-            f"SELECT created_at, {withdrawn_at}, boundary_digest FROM privacy_purge_events WHERE id > ?",  # noqa: S608
-            (sealed_purge_id,),
+            f"SELECT id, created_at, {withdrawn_at}, boundary_digest FROM privacy_purge_events ORDER BY id",  # noqa: S608
         )
     ]
+
+
+def _read_purge_candidates(
+    connection: sqlite3.Connection, stamp: _ObservationStamp,
+) -> list[_PurgeCandidate]:
+    sealed_purge, sealed_turn = stamp.watermarks
+    linked: dict[int, int] = {}
+    unlinked: dict[tuple[object, str], list[tuple[int, datetime | None]]] = {}
+    if _table_present(connection, "observation_inbox"):
+        source_column, join = "NULL", ""
+        if _table_present(connection, "observation_sources"):
+            source_column = "source.turn_id"
+            join = "LEFT JOIN observation_sources AS source ON source.observation_id = inbox.id"
+        for row in connection.execute(
+            f"SELECT inbox.id, inbox.session_id, inbox.text, inbox.created_at, {source_column} "  # noqa: S608
+            f"FROM observation_inbox AS inbox {join} ORDER BY inbox.id"
+        ):
+            observation_id = int(row[0])
+            if row[4] is None:
+                identity = row[1], str(row[2] or "").strip()
+                unlinked.setdefault(identity, []).append((observation_id, parse_purge_timestamp(row[3])))
+            else:
+                linked[int(row[4])] = observation_id
+
+    candidates: list[_PurgeCandidate] = []
+    matched: set[tuple[object, str]] = set()
+    if _table_present(connection, "turns") and any(
+        row[1] == "observation_state" for row in connection.execute("PRAGMA table_info(turns)")
+    ):
+        minimum = 0 if stamp.purge_id > sealed_purge else sealed_turn
+        for row in connection.execute(
+            "SELECT id, session_id, text, ts, observation_state FROM turns "
+            "WHERE role = 'user' AND id > ? ORDER BY id", (minimum,),
+        ):
+            turn_id, words, created_at = int(row[0]), str(row[2] or "").strip(), parse_purge_timestamp(row[3])
+            identity = row[1], words
+            if identity in unlinked:
+                matched.add(identity)
+                candidates.extend(
+                    _PurgeCandidate(turn_id, obs_id, words, created_at) for obs_id, _ in unlinked[identity]
+                )
+            if turn_id in linked or row[4] in ("pending", PURGE_UNRESOLVED):
+                candidates.append(_PurgeCandidate(turn_id, linked.get(turn_id), words, created_at))
+    if not stamp.valid:
+        candidates.extend(
+            _PurgeCandidate(None, obs_id, identity[1], created_at)
+            for identity, observations in unlinked.items() if identity not in matched
+            for obs_id, created_at in observations
+        )
+    return candidates
+
+
+def _observation_repair_inputs(
+    connection: sqlite3.Connection, stamp: _ObservationStamp,
+) -> _ObservationRepairInputs:
+    if stamp.purge_id == 0:
+        return _ObservationRepairInputs(stamp, [], [], ())
+    rules = (
+        tuple(str(row[0]).casefold() for row in connection.execute(
+            "SELECT value FROM boundaries WHERE kind = 'never_store' ORDER BY id"
+        ) if row[0])
+        if _table_present(connection, "boundaries") else ()
+    )
+    return _ObservationRepairInputs(
+        stamp, _read_purge_candidates(connection, stamp), _read_purge_events(connection), rules,
+    )
+
+
+def _evaluate_observation_repair(
+    inputs: _ObservationRepairInputs, key: bytes | None,
+) -> _ObservationRepair:
+    sealed_purge, sealed_turn = inputs.stamp.watermarks
+    new_events = [event for event_id, event in inputs.events if event_id > sealed_purge]
+    all_events = [event for _, event in inputs.events]
+    changes: list[tuple[str, _PurgeCandidate]] = []
+    verified_key = False
+    for candidate in inputs.candidates:
+        events = all_events if candidate.turn_id is not None and candidate.turn_id > sealed_turn else new_events
+        confirmed, unknown = applicable_purge_digests(events, candidate.created_at)
+        if not confirmed and not unknown:
+            continue
+        if key is None or len(candidate.words) > MAX_QUOTE_CHARS:
+            state = "recorded"
+        else:
+            state = purge_observation_state(candidate.words, key, confirmed, unknown)
+            verified_key |= state is not None
+            if any(rule in candidate.words.casefold() for rule in inputs.rules):
+                state = "recorded"
+        if state is not None:
+            changes.append((state, candidate))
+    return _ObservationRepair(inputs, changes, verified_key)
 
 
 def _plan_observation_repair(
@@ -6455,33 +6625,49 @@ def _plan_observation_repair(
 ) -> _ObservationRepair:
     connection.execute("BEGIN")
     try:
-        stamp = _observation_stamp(connection)
-        pending = _pending_purge_turns(connection, stamp)
-        events = _read_purge_events(connection, stamp, pending)
-        key_path = owner_key_directory(data_dir, connection) / TOMBSTONE_KEY_FILE
+        stamp, key = _observation_stamp(connection, data_dir)
+        inputs = _observation_repair_inputs(connection, stamp)
     finally:
         connection.rollback()
+    return _evaluate_observation_repair(inputs, key)
 
-    if not events:
-        return _ObservationRepair(stamp, pending, events, [])
-    key_path = confined_data_path(key_path)
-    try:
-        key = key_path.read_bytes()
-    except FileNotFoundError:
-        key = None
-    else:
-        if len(key) != 32:
-            raise RuntimeError(f"Invalid tombstone key length in {key_path}")
-    changes: list[tuple[str, _PendingPurgeTurn]] = []
-    for turn in pending:
-        confirmed, unknown = applicable_purge_digests(events, turn.created_at)
-        if not confirmed and not unknown:
-            continue
-        if len(turn.words) > MAX_QUOTE_CHARS or key is None:
-            changes.append(("recorded", turn))
-        elif (state := purge_observation_state(turn.words, key, confirmed, unknown)) is not None:
-            changes.append((state, turn))
-    return _ObservationRepair(stamp, pending, events, changes)
+
+def _apply_observation_repair(
+    connection: sqlite3.Connection, plan: _ObservationRepair, key: bytes | None,
+) -> None:
+    if privacy_history_exists(connection):
+        removals = {
+            (candidate.observation_id,) for _, candidate in plan.changes if candidate.observation_id is not None
+        }
+        if removals:
+            connection.executemany("DELETE FROM observation_inbox WHERE id = ?", removals)
+        if _table_present(connection, "turns"):
+            connection.execute(
+                "UPDATE turns SET observation_state = 'recorded' WHERE role = 'user' "
+                "AND observation_state IS NULL"
+            )
+            connection.executemany(
+                "UPDATE turns SET observation_state = ? WHERE id = ?",
+                [(state, candidate.turn_id) for state, candidate in plan.changes if candidate.turn_id is not None],
+            )
+    if plan.verified_key and key is not None:
+        record_tombstone_key_identity(connection, key)
+    stamp_observation_seal(connection, key_fingerprint=plan.inputs.stamp.key_fingerprint or "")
+
+
+def repair_before_tombstone_key_creation(connection: sqlite3.Connection, data_dir: Path) -> bool:
+    """Settle historical turns under the write lock while the key is still missing."""
+    if not privacy_history_exists(connection):
+        return False
+    if _table_present(connection, "turns") and not any(
+        row[1] == "observation_state" for row in connection.execute("PRAGMA table_info(turns)")
+    ):
+        connection.execute("ALTER TABLE turns ADD COLUMN observation_state TEXT")
+    stamp, key = _observation_stamp(connection, data_dir)
+    if not stamp.current:
+        plan = _evaluate_observation_repair(_observation_repair_inputs(connection, stamp), key)
+        _apply_observation_repair(connection, plan, key)
+    return True
 
 
 @contextmanager
@@ -6491,30 +6677,18 @@ def observation_write(
     """Apply a current purge decision before writing or publishing observations."""
     while True:
         plan = (
-            None if observation_seal_current(connection)
+            None if observation_seal_current(connection, data_dir)
             else _plan_observation_repair(connection, data_dir)
         )
         with _voice_write(connection, enforce_process=enforce_process):
-            if not observation_seal_current(connection):
-                stamp = _observation_stamp(connection)
+            stamp, key = _observation_stamp(connection, data_dir)
+            if not stamp.current:
                 if (
-                    plan is None or plan.stamp != stamp
-                    or plan.pending != _pending_purge_turns(connection, stamp)
-                    or plan.events != _read_purge_events(connection, stamp, plan.pending)
+                    plan is None or plan.inputs.stamp != stamp
+                    or plan.inputs != _observation_repair_inputs(connection, stamp)
                 ):
                     continue
-                if privacy_history_exists(connection):
-                    connection.execute(
-                        "UPDATE turns SET observation_state = 'recorded' WHERE role = 'user' "
-                        "AND observation_state IS NULL"
-                    )
-                    for state, turn in plan.changes:
-                        if state == PURGE_UNRESOLVED and matches_never_store(connection, turn.words):
-                            state = "recorded"
-                        connection.execute(
-                            "UPDATE turns SET observation_state = ? WHERE id = ?", (state, turn.turn_id),
-                        )
-                stamp_observation_seal(connection)
+                _apply_observation_repair(connection, plan, key)
             yield
             return
 

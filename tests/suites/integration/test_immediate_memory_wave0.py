@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import json
 import os
 import sqlite3
 import subprocess
@@ -14,6 +16,7 @@ from typing import Any, cast
 
 import pytest
 
+from tests.utils.type_contracts import HttpTestClient
 from therapy.data import DataSovereignty
 from therapy.dialogue.policy import rehydrated_turns
 from therapy.knowledge.user_model import UserModel
@@ -4886,12 +4889,7 @@ def test_r17_seal_reapplies_after_an_older_restore_or_purge_only(tmp_path: Path)
     root = tmp_path / "older-purge"
     data = DataSovereignty(root)
     sid, legacy, owed = _legacy_and_owed(data)
-    with closing(_owner_db(root)) as connection, connection:
-        connection.execute(
-            "INSERT INTO privacy_purge_events (boundary_digest, graph_claims_removed, "
-            "inbox_rows_removed, summaries_removed, research_documents_removed, created_at) "
-            "VALUES ('older-build', 0, 0, 0, 0, '2026-01-01T00:00:00+00:00')"
-        )
+    _r14_purge_event(data, "Zebra")
     reopened = DataSovereignty(root)
     assert _user_states(root, sid) == {legacy: "recorded", owed: "pending"}
     assert _replay_legacy(reopened.model, sid, legacy, "Old words.") is None
@@ -6218,6 +6216,7 @@ def test_r20_archive_restore_recovers_withheld_observation_warning(
     # R20 exported the transcripts and purge events but omitted the new state.
     snapshot.pop("unresolved_purge_turn_ids")
     snapshot.pop("observation_warning")
+    snapshot.pop("observation_repair_version", None)
     snapshot["observation_seal_version"] = 2
     events = cast(dict[str, list[dict[str, object]]], snapshot["tables"])["privacy_purge_events"]
     for event in events:
@@ -6718,3 +6717,361 @@ def test_cold_export_retries_exclusive_delete_journal_lock(
         assert response.status_code == 200, response.text
         snapshot = cast(dict[str, object], response.json())
     assert _exported_notes(snapshot, sid) == [(words, None)]
+
+
+_R25_VIOLIN = "I play the violin."
+_R25_MAPLE = "I planted a maple tree."
+
+
+def _r25_submission_id() -> str:
+    from hashlib import sha256
+
+    from therapy.server.app import OWNER_PRINCIPAL
+
+    identity = json.dumps((OWNER_PRINCIPAL, "violin"), separators=(",", ":"))
+    return "http/" + sha256(identity.encode()).hexdigest()
+
+
+def _r25_export(http: HttpTestClient) -> dict[str, object]:
+    response = http.get("/api/data/export")
+    assert response.status_code == 200, response.text
+    return cast(dict[str, object], response.json())
+
+
+def _r25_retry(http: HttpTestClient, sid: str) -> None:
+    response = http.post("/api/turn", json={
+        "session_id": sid, "text": _R25_VIOLIN, "language": "en", "client_turn_id": "violin",
+    })
+    assert response.status_code == 200, response.text
+
+
+def _r25_audio(snapshot: Mapping[str, object]) -> list[object]:
+    return [
+        file["content_base64"] for file in cast(list[dict[str, object]], snapshot["files"])
+        if str(file["path"]).startswith("audio/")
+    ]
+
+
+def _assert_r25_reconciled(
+    snapshot: Mapping[str, object], sid: str, violin: int, maple: int | None = None,
+) -> None:
+    assert snapshot["unresolved_purge_turn_ids"] == [violin]
+    assert "withdrawal time" in str(snapshot["observation_warning"])
+    tables = cast(dict[str, list[dict[str, object]]], snapshot["tables"])
+    assert any(row["id"] == violin and row["text"] == _R25_VIOLIN for row in tables["turns"])
+    notes = [row for row in tables["observation_inbox"] if row["session_id"] == sid]
+    assert [row["text"] for row in notes] == ([] if maple is None else [_R25_MAPLE])
+    assert snapshot["observation_source_turns"] == (
+        {} if maple is None else {str(notes[0]["id"]): maple}
+    )
+
+
+@pytest.mark.parametrize("entry", ["cli", "http-export", "http-retry"])
+def test_r25_older_writer_invalidates_current_turn_watermark(
+    data_dir: Path, clean_app_singletons: None, monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from therapy.server import app as server_app
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    data = DataSovereignty(data_dir)
+    sid = data.store.create_session()
+    _r14_purge_event(data, "violin", created_at="2000-01-01T00:00:00+00:00")
+    with closing(_owner_db(data_dir)) as connection, connection:
+        connection.execute(
+            "INSERT INTO boundaries (kind, value, created_at) VALUES "
+            "('never_store', 'violin', '2000-01-01T00:00:00+00:00')"
+        )
+    data.export_snapshot()
+    before = _seal_row(data_dir)
+
+    with closing(_owner_db(data_dir)) as connection, connection:
+        turn = connection.execute(
+            "INSERT INTO turns (session_id, ts, role, modality, language, text, "
+            "client_turn_id, presentation_seq, observation_state) "
+            "VALUES (?, '2020-01-01T00:00:00+00:00', 'user', 'text', 'en', ?, ?, 1, 'pending') "
+            "RETURNING id",
+            (sid, _R25_VIOLIN, _r25_submission_id()),
+        ).fetchone()
+        violin = cast(int, turn[0])
+        connection.execute("DELETE FROM boundaries WHERE kind = 'never_store'")
+        assert connection.execute("SELECT withdrawn_at FROM privacy_purge_events").fetchone()[0] is None
+    assert _seal_row(data_dir) == before
+    with closing(_owner_db(data_dir)) as connection:
+        fields = {row[1] for row in connection.execute("PRAGMA table_info(observation_seal)")}
+        if "max_turn_id" in fields:
+            assert connection.execute("SELECT max_turn_id FROM observation_seal").fetchone()[0] == 0
+    data.store.commit_answer(sid, violin, "text", "en", "Noted.")
+
+    with closing(TestClient(server_app.app)) as raw:
+        http = cast(HttpTestClient, raw)
+        if entry == "cli":
+            output = data_dir / "r25-interleave.json"
+            cli = _run_memory_export(output)
+            assert cli.returncode == 0, cli.stderr
+            first = cast(dict[str, object], json.loads(output.read_bytes()))
+        else:
+            if entry == "http-retry":
+                _r25_retry(http, sid)
+                assert _notes(data_dir, sid) == []
+                assert _user_states(data_dir, sid) == {violin: "purge_unresolved"}
+            first = _r25_export(http)
+        _assert_r25_reconciled(first, sid, violin)
+        _r25_retry(http, sid)
+        _assert_r25_reconciled(_r25_export(http), sid, violin)
+
+
+def _r25_materialized_pair(data: DataSovereignty) -> tuple[str, int, int, dict[str, object]]:
+    sid = data.store.create_session()
+    violin = data.store.add_turn(
+        sid, "user", "text", "en", _R25_VIOLIN, client_turn_id=_r25_submission_id(),
+        audio=b"\x01\x02\x03\x04" * 320, pending_observation=True,
+    )
+    data.store.commit_answer(sid, violin, "text", "en", "Noted.")
+    maple = _pending_recording(data, sid, _R25_MAPLE)
+    data.model.digest("boundary:violin")
+    before = data.export_snapshot()
+    assert _exported_notes(before, sid) == [
+        (_R25_VIOLIN, f"http-turn:{sid}:{violin}"), (_R25_MAPLE, None),
+    ]
+    assert len(_r25_audio(before)) == 1
+    return sid, violin, maple, before
+
+
+def _r25_legacy_event(data: DataSovereignty) -> None:
+    _r14_purge_event(data, "violin", created_at="2000-01-01T00:00:00+00:00")
+    with closing(_owner_db(data.data_dir)) as connection, connection:
+        connection.execute("UPDATE observation_seal SET version = 2, max_purge_id = 1")
+        connection.execute("DROP TABLE IF EXISTS tombstone_key_identity")
+
+
+@pytest.mark.parametrize("entry", [
+    "live", "restore", "restore-without-key", "live-unlinked", "restore-unlinked",
+    "restore-unsealed", "inbox-first",
+])
+def test_r25_rechecks_previously_materialized_observations(
+    data_dir: Path, clean_app_singletons: None, monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from therapy.knowledge.schema import TOMBSTONE_KEY_FILE
+    from therapy.server import app as server_app
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    restoring = entry.startswith("restore")
+    data = DataSovereignty(data_dir / "source" if restoring else data_dir)
+    sid, violin, maple, before = _r25_materialized_pair(data)
+    _r25_legacy_event(data)
+    with closing(_owner_db(data.data_dir)) as connection, connection:
+        [event] = connection.execute("SELECT * FROM privacy_purge_events")
+        if entry.endswith("unlinked"):
+            connection.execute("DELETE FROM observation_sources WHERE turn_id = ?", (violin,))
+
+    with closing(TestClient(server_app.app)) as raw:
+        http = cast(HttpTestClient, raw)
+        if restoring:
+            generation = MemoryStore(data_dir).transcript_generation()
+            tables = cast(dict[str, list[dict[str, object]]], before["tables"])
+            tables["privacy_purge_events"] = [dict(cast(Mapping[str, object], event))]
+            links = cast(dict[str, int], before["observation_source_turns"])
+            if entry.endswith("unlinked"):
+                before["observation_source_turns"] = {
+                    note: turn for note, turn in links.items() if turn != violin
+                }
+            if entry == "restore-unsealed":
+                before.pop("observation_seal_version")
+            if entry == "restore-without-key":
+                before["files"] = [
+                    file for file in cast(list[dict[str, object]], before["files"])
+                    if file["path"] != TOMBSTONE_KEY_FILE
+                ]
+            restored = http.post("/api/data/restore", files={
+                "file": ("r20.json", json.dumps(before), "application/json"),
+            })
+            if entry == "restore-without-key":
+                assert restored.status_code == 422, restored.text
+                assert "key needed to check old privacy rules" in restored.text
+                assert MemoryStore(data_dir).transcript_generation() == generation
+                return
+            assert restored.status_code == 200, restored.text
+        if entry == "inbox-first":
+            assert [row["text"] for row in data.model.pending_observations(sid)] == [_R25_MAPLE]
+        first = _r25_export(http)
+        _r25_retry(http, sid)
+        for snapshot in (first, _r25_export(http)):
+            _assert_r25_reconciled(snapshot, sid, violin, maple)
+            assert _r25_audio(snapshot) == _r25_audio(before)
+    assert _user_states(data_dir, sid) == {violin: "purge_unresolved", maple: "recorded"}
+
+
+@pytest.mark.parametrize("entry", ["boundaries", "retry", "startup", "production-boundaries"])
+def test_r25_missing_key_stays_missing_during_repair(
+    data_dir: Path, clean_app_singletons: None, monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from therapy.knowledge.schema import TOMBSTONE_KEY_FILE
+    from therapy.server import app as server_app
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    data = DataSovereignty(data_dir)
+    sid = data.store.create_session()
+    violin = _accept_interrupted_text(data, sid, _R25_VIOLIN, "violin")
+    data.store.commit_answer(sid, violin, "text", "en", "Noted.")
+    _r25_legacy_event(data)
+    key = data_dir / TOMBSTONE_KEY_FILE
+    key.unlink()
+    if entry == "production-boundaries":
+        monkeypatch.delenv("THERAPY_TEST_MODE")
+    raw = TestClient(server_app.app)
+    with (raw if entry == "startup" else closing(raw)):
+        http = cast(HttpTestClient, raw)
+        if entry.endswith("boundaries"):
+            response = http.get("/api/graph/boundaries")
+            assert response.status_code == 200, response.text
+        elif entry == "retry":
+            _r25_retry(http, sid)
+            assert _notes(data_dir, sid) == []
+        assert not key.exists()
+        assert _exported_notes(_r25_export(http), sid) == []
+        assert _user_states(data_dir, sid) == {violin: "recorded"}
+        assert not key.exists()
+
+
+@pytest.mark.parametrize("creator", ["standalone", "boundary", "boundary-rollback"])
+def test_r25_replacement_key_is_created_after_repair(tmp_path: Path, creator: str) -> None:
+    from therapy.knowledge.schema import (
+        TOMBSTONE_KEY_FILE,
+        load_or_create_tombstone_key,
+    )
+
+    data = DataSovereignty(tmp_path)
+    sid = data.store.create_session()
+    materialized_sid, _, _, _ = _r25_materialized_pair(data)
+    pending = _accept_interrupted_text(data, sid, _R25_VIOLIN, "another-violin")
+    _r25_legacy_event(data)
+    key = tmp_path / TOMBSTONE_KEY_FILE
+    original = key.read_bytes()
+    key.unlink()
+    if creator == "standalone":
+        assert load_or_create_tombstone_key(tmp_path) != original
+    elif creator == "boundary":
+        data.model.add_boundary("never_store", "trombone")
+    else:
+        with closing(_owner_db(tmp_path)) as connection, connection:
+            connection.execute(
+                "CREATE TRIGGER fail_new_rule BEFORE INSERT ON privacy_purge_events "
+                "BEGIN SELECT RAISE(ABORT, 'new purge rejected'); END"
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="new purge rejected"):
+            data.model.add_boundary("never_store", "trombone")
+    assert key.read_bytes() != original
+    assert _user_states(tmp_path, sid) == {pending: "recorded"}
+    assert _exported_notes(data.export_snapshot(), materialized_sid) == []
+
+
+@pytest.mark.parametrize("authoritative", [False, True], ids=["legacy", "established"])
+def test_r25_same_length_key_change_reconciles_or_refuses(
+    data_dir: Path, authoritative: bool,
+) -> None:
+    from therapy.knowledge.schema import TOMBSTONE_KEY_FILE
+
+    data = DataSovereignty(data_dir)
+    if authoritative:
+        sid = data.store.create_session()
+        data.model.add_boundary("never_store", "violin")
+        assert data.model.remove_boundary("never_store", "violin")
+        turn = _accept_interrupted_text(data, sid, _R25_MAPLE, "maple")
+        maple = turn
+    else:
+        sid, turn, maple, _ = _r25_materialized_pair(data)
+        _r25_legacy_event(data)
+
+    original_states = _user_states(data_dir, sid)
+    original_seal = _seal_row(data_dir)
+    key = data_dir / TOMBSTONE_KEY_FILE
+    original = key.read_bytes()
+    key.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+    output = data_dir / "r25-key.json"
+    cli = _run_memory_export(output)
+    if authoritative:
+        assert cli.returncode == 1
+        assert not output.exists()
+        assert _user_states(data_dir, sid) == original_states
+        assert _seal_row(data_dir) == original_seal
+        assert _notes(data_dir, sid) == []
+    else:
+        assert cli.returncode == 0, cli.stderr
+        corrupted = cast(dict[str, object], json.loads(output.read_bytes()))
+        assert any(text == _R25_VIOLIN for text, _ in _exported_notes(corrupted, sid))
+
+    key.write_bytes(original)
+    restored = data.export_snapshot()
+    if authoritative:
+        assert _exported_notes(restored, sid) == [(_R25_MAPLE, f"http-turn:{sid}:{turn}")]
+    else:
+        _assert_r25_reconciled(restored, sid, turn, maple)
+    with closing(_owner_db(data_dir)) as connection:
+        assert connection.execute(
+            "SELECT authoritative FROM tombstone_key_identity WHERE generation = 'original'"
+        ).fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(("purge_id", "turn_offset"), [(2, 0), (1, 1), (-1, 0), (1, -100)])
+def test_r25_impossible_seal_watermark_rechecks_all_events(
+    data_dir: Path, purge_id: int, turn_offset: int,
+) -> None:
+    data = DataSovereignty(data_dir)
+    sid, violin, maple, before = _r25_materialized_pair(data)
+    _r25_legacy_event(data)
+    with closing(_owner_db(data_dir)) as connection, connection:
+        # An R24 database has no turn or key watermark columns.
+        fields = {row[1] for row in connection.execute("PRAGMA table_info(observation_seal)")}
+        if "max_turn_id" not in fields:
+            connection.execute("ALTER TABLE observation_seal ADD COLUMN max_turn_id INTEGER DEFAULT 0")
+            connection.execute("ALTER TABLE observation_seal ADD COLUMN key_fingerprint TEXT DEFAULT ''")
+        fingerprint = hmac.new(
+            (data_dir / "tombstone.key").read_bytes(), b"tombstone-key-check", "sha256",
+        ).hexdigest()
+        connection.execute(
+            "UPDATE observation_seal SET version = ?, max_purge_id = ?, "
+            "max_turn_id = ?, key_fingerprint = ?",
+            (OBSERVATION_SEAL_VERSION, purge_id, maple + turn_offset, fingerprint),
+        )
+    output = data_dir / "r25-watermark.json"
+    cli = _run_memory_export(output)
+    assert cli.returncode == 0, cli.stderr
+    snapshot = cast(dict[str, object], json.loads(output.read_bytes()))
+    _assert_r25_reconciled(snapshot, sid, violin, maple)
+    assert _r25_audio(snapshot) == _r25_audio(before)
+
+
+@pytest.mark.parametrize("modality", ["text", "voice"])
+def test_r25_current_writer_keeps_post_withdrawal_observation_through_restore(
+    tmp_path: Path, modality: str,
+) -> None:
+    source = DataSovereignty(tmp_path / "source")
+    sid = source.store.create_session()
+    _r14_purge_event(source, "violin", created_at="2000-01-01T00:00:00+00:00")
+    source.export_snapshot()
+
+    # The current writer sees no active rule, even though R14 left no withdrawal time.
+    if modality == "text":
+        turn = _accept_interrupted_text(source, sid, _R25_VIOLIN, "violin")
+        expected_key = f"http-turn:{sid}:{turn}"
+    else:
+        turn = _pending_recording(source, sid, _R25_VIOLIN)
+        expected_key = None
+    extra = source.store.create_session()
+    _pending_recording(source, extra, _R25_MAPLE)
+    assert source.store.delete_session(extra)
+
+    snapshot = source.export_snapshot()
+    assert snapshot["observation_seal_version"] == 2
+    assert _exported_notes(snapshot, sid) == [(_R25_VIOLIN, expected_key)]
+    target = DataSovereignty(tmp_path / "target")
+    target.restore_snapshot(snapshot)
+    after = target.export_snapshot()
+    assert _exported_notes(after, sid) == [(_R25_VIOLIN, expected_key)]
+    assert after["observation_source_turns"] == snapshot["observation_source_turns"]

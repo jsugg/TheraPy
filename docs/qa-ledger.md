@@ -1,5 +1,15 @@
 # QA ledger
 
+## Wave 0 R25
+
+| R24 defect and root cause | Regression check | Review check |
+| --- | --- | --- |
+| An older writer accepted text under an active rule and removed the rule without changing the purge watermark. The seal tracked no user-turn watermark. | `test_r25_older_writer_invalidates_current_turn_watermark` checks CLI export, HTTP export and HTTP retry as independent first entries. | Let the current build seal first, then let the older executable accept and withdraw on the same volume. Verify the first response and another retry. |
+| Live repair and restore trusted observations an older writer had already materialized. | `test_r25_rechecks_previously_materialized_observations` checks inbox-first repair, linked and unlinked rows, missing archive key rejection, the warning, transcript, WAV bytes, and the unrelated source link. | Upgrade a native database after the old exporter has written its inbox. Restore that export into a fresh volume and retry the protected turn. |
+| Model construction replaced a missing key before historical repair. A same-length replacement could also pass key validation. | `test_r25_missing_key_stays_missing_during_repair`, `test_r25_replacement_key_is_created_after_repair` and `test_r25_same_length_key_change_reconciles_or_refuses` exercise read-first paths, a boundary write rollback after key creation, and both established and legacy keys. | Delete the key before the first graph read, direct retry and startup. Repeat the graph read with test mode disabled. Flip one bit before and after identity was established, then restore the original bytes. |
+| A seal watermark larger than the data let repair skip current history. | `test_r25_impossible_seal_watermark_rechecks_all_events` injects ahead and negative values in both watermark columns. | Change one watermark in a current-version seal. Require reconciliation of the affected observation and preservation of the unrelated link and audio. |
+| Full repair after a legitimate current write could misread an old unknown withdrawal. | `test_r25_current_writer_keeps_post_withdrawal_observation_through_restore` checks text, voice, session deletion and a backup round trip. | Accept a matching turn after an old rule was removed and after sealing. Confirm its source link persists through export and restore. |
+
 ## Wave 0 R24
 
 | Defect | Regression check | Review check |
