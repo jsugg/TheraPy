@@ -61,6 +61,7 @@ from therapy.extensions import (
 from therapy.knowledge.schema import (
     MAX_BOUNDARY_CHARS,
     MAX_QUOTE_CHARS,
+    TombstoneKeyUnavailable,
     normalize_statement,
     read_existing_tombstone_key,
 )
@@ -6209,16 +6210,22 @@ def tombstone_key_fingerprint(key: bytes) -> str:
     return hmac.new(key, b"tombstone-key-check", "sha256").hexdigest()
 
 
+def authoritative_tombstone_key_fingerprint(connection: sqlite3.Connection) -> str | None:
+    if not _table_present(connection, "tombstone_key_identity"):
+        return None
+    row = connection.execute(
+        "SELECT fingerprint FROM tombstone_key_identity WHERE generation = ? AND authoritative = 1",
+        (owner_generation(connection),),
+    ).fetchone()
+    return str(row[0]) if row is not None else None
+
+
 def verify_tombstone_key(connection: sqlite3.Connection, key: bytes) -> str:
     """Reject a key that conflicts with a known digest writer for this generation."""
     fingerprint = tombstone_key_fingerprint(key)
-    if _table_present(connection, "tombstone_key_identity"):
-        row = connection.execute(
-            "SELECT fingerprint FROM tombstone_key_identity WHERE generation = ? AND authoritative = 1",
-            (owner_generation(connection),),
-        ).fetchone()
-        if row is not None and not hmac.compare_digest(str(row[0]), fingerprint):
-            raise RuntimeError("Tombstone key does not match database key identity")
+    expected = authoritative_tombstone_key_fingerprint(connection)
+    if expected is not None and not hmac.compare_digest(expected, fingerprint):
+        raise TombstoneKeyUnavailable()
     return fingerprint
 
 

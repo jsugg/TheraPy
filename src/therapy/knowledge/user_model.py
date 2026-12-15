@@ -43,6 +43,7 @@ from therapy.knowledge.schema import (
     migrate_database,
     normalize_statement,
     read_existing_tombstone_key,
+    read_verified_tombstone_key,
     tombstone_digest,
 )
 from therapy.server.data_marker import confined_sqlite_path
@@ -421,12 +422,9 @@ class UserModel:
     def _is_tombstoned(
         self, connection: sqlite3.Connection, claim_kind: ClaimKind, signature: str
     ) -> bool:
-        from therapy.memory.store import verify_tombstone_key
-
-        key = read_existing_tombstone_key(self.data_dir, connection=connection)
+        key = read_verified_tombstone_key(self.data_dir, connection)
         if key is None:
             return False
-        verify_tombstone_key(connection, key)
         row = connection.execute(
             "SELECT 1 FROM tombstones WHERE digest = ? AND claim_kind = ?",
             (tombstone_digest(key, signature), claim_kind),
@@ -519,6 +517,8 @@ class UserModel:
                 with connection, (
                     observation_write(connection, self.data_dir) if sealed else nullcontext()
                 ):
+                    if kind == "never_store" and not sealed:
+                        connection.execute("BEGIN IMMEDIATE")
                     key = self._require_tombstone_key(connection) if kind == "never_store" else None
                     connection.execute(
                         """
@@ -827,7 +827,7 @@ class UserModel:
 
     def remove_boundary(self, kind: str, value: str) -> bool:
         """Remove one boundary."""
-        from therapy.memory.store import literal_purge_digest, verify_tombstone_key
+        from therapy.memory.store import literal_purge_digest
 
         with self._connect() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -836,10 +836,9 @@ class UserModel:
             ).rowcount > 0
             if removed and kind == "never_store":
                 self._seal_matching_user_turns(connection, value.casefold())
-                key = read_existing_tombstone_key(self.data_dir, connection=connection)
+                key = read_verified_tombstone_key(self.data_dir, connection)
                 if key is None:
                     return True
-                verify_tombstone_key(connection, key)
                 digests = {
                     literal_purge_digest(key, value),
                     tombstone_digest(key, f"boundary:{value}"),
@@ -1878,6 +1877,7 @@ class UserModel:
             return None
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 return self._upsert_node_tx(
                     connection,
                     node_type,
@@ -2099,6 +2099,7 @@ class UserModel:
             return None
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 return self._upsert_edge_tx(
                     connection,
                     src,
@@ -2736,6 +2737,7 @@ class UserModel:
         """Apply authoritative owner edit, tombstoning prior identity."""
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 row = connection.execute(
                     "SELECT * FROM nodes WHERE id = ?", (node_id,)
                 ).fetchone()
@@ -2824,6 +2826,7 @@ class UserModel:
             return False
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 row = connection.execute(
                     "SELECT * FROM edges WHERE id = ?", (edge_id,)
                 ).fetchone()
@@ -2946,6 +2949,7 @@ class UserModel:
         """Delete node/incident edges and write privacy-safe tombstones."""
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 row = connection.execute(
                     "SELECT * FROM nodes WHERE id = ?", (node_id,)
                 ).fetchone()
@@ -3407,6 +3411,7 @@ class UserModel:
         affected: set[tuple[ClaimKind, int]] = set()
         with self._connect() as connection:
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
                 rows = connection.execute(
                     """
                     SELECT id, claim_kind, claim_id FROM claim_evidence

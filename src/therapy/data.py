@@ -62,6 +62,7 @@ from therapy.memory.store import (
     PURGE_UNRESOLVED,
     PurgeEvent,
     applicable_purge_digests,
+    authoritative_tombstone_key_fingerprint,
     emotion_parent_words,
     emotion_readings_exist,
     ensure_observation_sources,
@@ -348,6 +349,40 @@ def _media_references(
             ):
                 raise _SnapshotRejection("file", "snapshot contains an invalid media reference")
             yield relative, row
+
+
+def validate_snapshot_tombstone_key(snapshot: Mapping[str, object]) -> None:
+    """Reject an unusable graph deletion key before opening the destination."""
+    raw_tables = snapshot.get("tables")
+    if not isinstance(raw_tables, dict):
+        return
+    tombstones = cast(dict[object, object], raw_tables).get("tombstones")
+    if not isinstance(tombstones, list) or not tombstones:
+        return
+    raw_files = snapshot.get("files")
+    if isinstance(raw_files, list):
+        for entry in cast(list[object], raw_files):
+            if not isinstance(entry, dict):
+                continue
+            item = cast(dict[object, object], entry)
+            if item.get("path") != TOMBSTONE_KEY_FILE:
+                continue
+            encoded = item.get("content_base64")
+            if not isinstance(encoded, str) or len(encoded) != 44:
+                raise _SnapshotRejection("file", "snapshot contains an invalid tombstone key")
+            try:
+                key = base64.b64decode(encoded, validate=True)
+            except ValueError as exc:
+                raise _SnapshotRejection("file", "snapshot contains an invalid tombstone key") from exc
+            if len(key) != 32 or item.get("size") != len(key):
+                raise _SnapshotRejection("file", "snapshot contains an invalid tombstone key")
+            if (
+                "tombstone_key_fingerprint" in snapshot
+                and snapshot["tombstone_key_fingerprint"] != tombstone_key_fingerprint(key)
+            ):
+                raise _SnapshotRejection("file", "snapshot tombstone key does not match its fingerprint")
+            return
+    raise _SnapshotRejection("file", "snapshot contains graph tombstones but omits the tombstone key")
 
 
 def _validate_owner_keys(payloads: Mapping[str, bytes]) -> None:
@@ -881,6 +916,9 @@ class DataSovereignty:
                 preferences = _export_preferences(connection)
                 key_root = owner_key_directory(self.data_dir, connection)
                 files = self._export_files(tables, key_root)
+                key_fingerprint = (
+                    authoritative_tombstone_key_fingerprint(connection) if tables["tombstones"] else None
+                )
                 if sealed and not observation_seal_current(connection, self.data_dir):
                     raise DataExportRetry()
         snapshot: dict[str, object] = {
@@ -891,6 +929,8 @@ class DataSovereignty:
             "tables": tables,
             "files": files,
         }
+        if key_fingerprint is not None:
+            snapshot["tombstone_key_fingerprint"] = key_fingerprint
         if preferences:
             snapshot["preferences"] = preferences
         snapshot["recorded_turn_ids"] = recorded_turn_ids
@@ -1157,6 +1197,7 @@ class DataSovereignty:
         self, snapshot: Mapping[str, object], *, target_restore_token: str | None = None
     ) -> Callable[[], dict[str, int | str]]:
         """Validate an archive and return the operation that applies it."""
+        validate_snapshot_tombstone_key(snapshot)
         tables, files, references, preferences = self._validate_snapshot(snapshot)
         user_turns = {
             cast(int, row["id"]): row

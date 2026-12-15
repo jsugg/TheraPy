@@ -25,7 +25,7 @@ from uuid import uuid4
 
 from therapy import write_fence
 from therapy.control_format import check_compatibility
-from therapy.database import database_path, owner_key_directory, sqlite_timeout
+from therapy.database import open_database_path, owner_key_directory, sqlite_timeout
 from therapy.server.data_marker import confined_data_path, confined_sqlite_path
 from therapy.write_fence import FencedConnection
 
@@ -87,6 +87,13 @@ CLAIM_STATUSES: tuple[str, ...] = (
 )
 
 
+class TombstoneKeyUnavailable(RuntimeError):
+    """Graph writes require the key used for existing deletion digests."""
+
+    def __init__(self) -> None:
+        super().__init__("Restore this owner's original tombstone key.")
+
+
 @dataclass(frozen=True, slots=True)
 class Migration:
     """One ordered component migration."""
@@ -110,7 +117,7 @@ def _read_tombstone_key(path: Path) -> bytes | None:
     except FileNotFoundError:
         return None
     if len(key) != 32:
-        raise RuntimeError(f"Invalid tombstone key length in {path}")
+        raise TombstoneKeyUnavailable()
     return key
 
 
@@ -123,6 +130,20 @@ def read_existing_tombstone_key(
     ))
 
 
+def read_verified_tombstone_key(data_dir: Path, connection: sqlite3.Connection) -> bytes | None:
+    """Resolve the current generation's key inside the caller's write transaction."""
+    from therapy.memory.store import verify_tombstone_key
+
+    key = read_existing_tombstone_key(data_dir, connection=connection)
+    if key is not None:
+        verify_tombstone_key(connection, key)
+    elif _table_exists(connection, "tombstones") and connection.execute(
+        "SELECT 1 FROM tombstones LIMIT 1"
+    ).fetchone() is not None:
+        raise TombstoneKeyUnavailable()
+    return key
+
+
 def _create_tombstone_key(data_dir: Path, connection: sqlite3.Connection | None) -> bytes:
     from therapy.memory.store import (
         record_tombstone_key_identity,
@@ -131,11 +152,13 @@ def _create_tombstone_key(data_dir: Path, connection: sqlite3.Connection | None)
         verify_tombstone_key,
     )
 
-    path = confined_data_path(owner_key_directory(data_dir, connection) / TOMBSTONE_KEY_FILE)
-    if (key := _read_tombstone_key(path)) is not None:
-        if connection is not None:
-            verify_tombstone_key(connection, key)
+    key = (
+        read_existing_tombstone_key(data_dir) if connection is None
+        else read_verified_tombstone_key(data_dir, connection)
+    )
+    if key is not None:
         return key
+    path = confined_data_path(owner_key_directory(data_dir, connection) / TOMBSTONE_KEY_FILE)
 
     repaired = connection is not None and repair_before_tombstone_key_creation(connection, data_dir)
     key = secrets.token_bytes(32)
@@ -162,18 +185,15 @@ def _create_tombstone_key(data_dir: Path, connection: sqlite3.Connection | None)
 
 
 def _require_tombstone_key(data_dir: Path, connection: sqlite3.Connection) -> bytes:
-    from therapy.memory.store import (
-        observation_write,
-        privacy_history_exists,
-        verify_tombstone_key,
-    )
+    from therapy.memory.store import observation_write, privacy_history_exists
 
-    key = read_existing_tombstone_key(data_dir, connection=connection)
-    if key is not None:
-        verify_tombstone_key(connection, key)
-        return key
     if connection.in_transaction:
         return _create_tombstone_key(data_dir, connection)
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        key = read_verified_tombstone_key(data_dir, connection)
+        if key is not None:
+            return key
     has_state = any(row[1] == "observation_state" for row in connection.execute("PRAGMA table_info(turns)"))
     if has_state and privacy_history_exists(connection):
         with observation_write(connection, data_dir):
@@ -190,7 +210,7 @@ def load_or_create_tombstone_key(
     check_compatibility(data_dir)
     if connection is not None:
         return _require_tombstone_key(data_dir, connection)
-    db = confined_sqlite_path(database_path(data_dir))
+    db = confined_sqlite_path(open_database_path(data_dir))
     try:
         db.stat()
     except FileNotFoundError:

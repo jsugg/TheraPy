@@ -7075,3 +7075,273 @@ def test_r25_current_writer_keeps_post_withdrawal_observation_through_restore(
     after = target.export_snapshot()
     assert _exported_notes(after, sid) == [(_R25_VIOLIN, expected_key)]
     assert after["observation_source_turns"] == snapshot["observation_source_turns"]
+
+
+_DELETED_NODE = "I collect old maps."
+_DELETED_EDGE = "Cycling helps me explore my neighborhood."
+_REPHRASED_EDGE = "I explore nearby streets by bike."
+_VISIBLE_NODE = "I play the cello."
+_KEY_RECOVERY_DETAIL = "Restore this owner's original tombstone key."
+
+
+def _shipped_graph_fixture(
+    root: Path,
+) -> tuple[dict[str, object], bytes, str, int, int, int, int]:
+    from therapy.knowledge.schema import TOMBSTONE_KEY_FILE
+
+    data = DataSovereignty(root)
+    session = data.store.create_session()
+    data.store.add_turn(session, "assistant", "text", "en", "Welcome.")
+    removed = data.model.add_user_statement("preference", _DELETED_NODE)
+    src = data.model.add_user_statement("strategy", "I ride my bike.")
+    dst = data.model.add_user_statement("goal", "I explore my neighborhood.")
+    visible = data.model.add_user_statement("preference", _VISIBLE_NODE)
+    assert removed is not None
+    assert src is not None
+    assert dst is not None
+    assert visible is not None
+    edge = data.model.add_user_edge(src, dst, "supports", _DELETED_EDGE)
+    kept_edge = data.model.add_user_edge(src, visible, "about", "Two of my hobbies.")
+    assert edge is not None
+    assert kept_edge is not None
+    assert data.model.delete_node(removed)
+    assert data.model.delete_edge(edge)
+    archive = data.export_snapshot()
+    key = (root / TOMBSTONE_KEY_FILE).read_bytes()
+
+    # Match shipped 3924bb9e's v7 database and version-2 archive shape.
+    assert archive["knowledge_schema_version"] == 7
+    assert archive["version"] == 2
+    archive = {
+        name: archive[name]
+        for name in ("format", "version", "knowledge_schema_version", "exported_at", "tables", "files")
+    }
+    with closing(_owner_db(root)) as connection, connection:
+        assert connection.execute("SELECT COUNT(*) FROM tombstones").fetchone()[0] == 3
+        connection.execute("ALTER TABLE turns DROP COLUMN observation_state")
+        connection.execute("ALTER TABLE privacy_purge_events DROP COLUMN withdrawn_at")
+        for table in (
+            "observation_seal", "tombstone_key_identity", "observation_sources",
+            "ambiguous_observation_turns", "ambiguous_observations",
+        ):
+            connection.execute(f"DROP TABLE IF EXISTS {table}")
+    data.model.invalidate_connections()
+    data.store.invalidate_connections()
+    return archive, key, session, src, dst, visible, kept_edge
+
+
+def _graph_rows(root: Path) -> dict[str, list[tuple[object, ...]]]:
+    with closing(_owner_db(root)) as connection:
+        return {
+            table: [tuple(row) for row in connection.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+            for table in (
+                "nodes", "edges", "claim_evidence", "tombstones", "boundaries", "privacy_purge_events",
+                "tombstone_key_identity",
+            )
+            if connection.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?", (table,),
+            ).fetchone() is not None
+        }
+
+
+@pytest.mark.parametrize("key_on_disk", ["missing", "mismatched", "short"])
+def test_shipped_graph_tombstones_block_writes_until_original_key_returns(
+    data_dir: Path, clean_app_singletons: None, monkeypatch: pytest.MonkeyPatch, key_on_disk: str,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from tests.conftest import (
+        _reset_app_singletons,  # pyright: ignore[reportPrivateUsage]
+    )
+    from therapy.knowledge.schema import (
+        TOMBSTONE_KEY_FILE,
+        load_or_create_tombstone_key,
+    )
+    from therapy.memory.store import record_tombstone_key_identity
+    from therapy.server import app as server_app
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    _, original, session, src, dst, visible, kept_edge = _shipped_graph_fixture(data_dir)
+    key = data_dir / TOMBSTONE_KEY_FILE
+    if key_on_disk == "missing":
+        key.unlink()
+        bad_key = None
+    else:
+        if key_on_disk == "mismatched":
+            with closing(_owner_db(data_dir)) as connection, connection:
+                record_tombstone_key_identity(connection, original)
+            bad_key = bytes([original[0] ^ 1]) + original[1:]
+        else:
+            bad_key = b"short"
+        key.write_bytes(bad_key)
+    before = _graph_rows(data_dir)
+    assert len(before["tombstones"]) == 3
+
+    for _ in range(2):
+        _reset_app_singletons()
+        with closing(TestClient(server_app.app)) as raw:
+            http = cast(HttpTestClient, raw)
+            graph = http.get("/api/graph")
+            assert graph.status_code == 200, graph.text
+            nodes = cast(list[dict[str, object]], graph.json()["nodes"])
+            assert {node["id"] for node in nodes} == {src, dst, visible}
+            assert _VISIBLE_NODE in {node["statement"] for node in nodes}
+            edges = cast(list[dict[str, object]], graph.json()["edges"])
+            assert [edge["id"] for edge in edges] == [kept_edge]
+            boundaries = http.get("/api/graph/boundaries")
+            assert boundaries.status_code == 200, boundaries.text
+            assert boundaries.json() == {"boundaries": []}
+            if bad_key is None:
+                assert not key.exists()
+
+            for response in (
+                http.post("/api/graph/boundaries", json={"kind": "never_store", "value": "cello"}),
+                http.delete(f"/api/graph/nodes/{visible}"),
+                http.delete(f"/api/graph/edges/{kept_edge}"),
+                http.patch(f"/api/graph/nodes/{visible}", json={"statement": "I play two instruments."}),
+            ):
+                assert response.status_code == 503, response.text
+                assert response.json() == {"detail": _KEY_RECOVERY_DETAIL}
+
+        from therapy.knowledge.schema import TombstoneKeyUnavailable
+
+        model = UserModel(data_dir)
+        with pytest.raises(TombstoneKeyUnavailable, match=_KEY_RECOVERY_DETAIL):
+            load_or_create_tombstone_key(data_dir)
+        with pytest.raises(TombstoneKeyUnavailable, match=_KEY_RECOVERY_DETAIL):
+            model.upsert_node("preference", _DELETED_NODE)
+        for statement in (_DELETED_EDGE, _REPHRASED_EDGE):
+            with pytest.raises(TombstoneKeyUnavailable, match=_KEY_RECOVERY_DETAIL):
+                model.upsert_edge(src, dst, "supports", statement=statement)
+        with pytest.raises(TombstoneKeyUnavailable, match=_KEY_RECOVERY_DETAIL):
+            model.apply_distillation(
+                session_id=session,
+                extractor_version="shipped-tombstone-retry",
+                candidates=[{"kind": "node", "type": "preference", "statement": _DELETED_NODE}],
+                inbox_ids=[],
+            )
+        assert _graph_rows(data_dir) == before
+        assert (key.read_bytes() if key.exists() else None) == bad_key
+        model.invalidate_connections()
+
+    key.write_bytes(original)
+    model = UserModel(data_dir)
+    assert model.upsert_node("preference", _DELETED_NODE) is None
+    assert model.upsert_edge(src, dst, "supports", statement=_DELETED_EDGE) is None
+    assert model.upsert_edge(src, dst, "supports", statement=_REPHRASED_EDGE) is None
+    _, nodes, edges = model.apply_distillation(
+        session_id=session,
+        extractor_version="shipped-tombstone-retry",
+        candidates=[{"kind": "node", "type": "preference", "statement": _DELETED_NODE}],
+        inbox_ids=[],
+    )
+    assert nodes == edges == []
+    assert _graph_rows(data_dir) == before
+
+
+def test_restore_shipped_graph_tombstones_requires_archived_key(
+    data_dir: Path, clean_app_singletons: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+
+    from fastapi.testclient import TestClient
+
+    from therapy.database import owner_key_directory
+    from therapy.knowledge.schema import TOMBSTONE_KEY_FILE
+    from therapy.server import app as server_app
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    archive, original, _, src, dst, _, _ = _shipped_graph_fixture(data_dir / "source")
+    target = DataSovereignty(data_dir)
+    assert target.model.add_user_statement("goal", "I am studying biology.") is not None
+    target_key = data_dir / TOMBSTONE_KEY_FILE
+    target_key.write_bytes(original)
+    generation = target.store.transcript_generation()
+    target.store.invalidate_connections()
+    target.model.invalidate_connections()
+    before = _graph_rows(data_dir)
+    database = target.db_path.read_bytes()
+    paths = set(data_dir.iterdir())
+    short_key = {
+        "path": TOMBSTONE_KEY_FILE, "size": 3, "content_base64": base64.b64encode(b"bad").decode(),
+    }
+
+    with closing(TestClient(server_app.app)) as raw:
+        http = cast(HttpTestClient, raw)
+        for files in ([], [short_key]):
+            response = http.post("/api/data/restore", files={
+                "file": ("shipped.json", json.dumps({**archive, "files": files}), "application/json"),
+            })
+            assert response.status_code == 422, response.text
+            assert "tombstone key" in response.text
+            assert target.db_path.read_bytes() == database
+            assert set(data_dir.iterdir()) == paths
+            assert target_key.read_bytes() == original
+
+        assert _graph_rows(data_dir) == before
+        assert target.store.transcript_generation() == generation
+        response = http.post("/api/data/restore", files={
+            "file": ("shipped.json", json.dumps(archive), "application/json"),
+        })
+        assert response.status_code == 200, response.text
+        assert http.get("/api/graph").status_code == 200
+        assert http.get("/api/graph/boundaries").status_code == 200
+
+    model = UserModel(data_dir)
+    assert (owner_key_directory(data_dir) / TOMBSTONE_KEY_FILE).read_bytes() == original
+    assert model.upsert_node("preference", _DELETED_NODE) is None
+    assert model.upsert_edge(src, dst, "supports", statement=_REPHRASED_EDGE) is None
+
+
+def test_restore_rejects_same_length_wrong_key_before_opening_destination(
+    data_dir: Path, clean_app_singletons: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+
+    from fastapi.testclient import TestClient
+
+    from therapy.knowledge.schema import TOMBSTONE_KEY_FILE
+    from therapy.server import app as server_app
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    source = DataSovereignty(data_dir / "source")
+    node = source.model.add_user_statement("preference", _DELETED_NODE)
+    assert node is not None
+    assert source.model.delete_node(node)
+    archive = source.export_snapshot()
+    original = (source.data_dir / TOMBSTONE_KEY_FILE).read_bytes()
+    wrong_key = bytes([original[0] ^ 1]) + original[1:]
+    target = data_dir / "unopened"
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(target))
+    assert isinstance(archive["tombstone_key_fingerprint"], str)
+    archive["files"] = [{
+        "path": TOMBSTONE_KEY_FILE,
+        "size": len(wrong_key),
+        "content_base64": base64.b64encode(wrong_key).decode(),
+    }]
+    with closing(TestClient(server_app.app)) as raw:
+        response = cast(HttpTestClient, raw).post("/api/data/restore", files={
+            "file": ("key-changed.json", json.dumps(archive), "application/json"),
+        })
+    assert response.status_code == 422, response.text
+    assert "tombstone key does not match" in response.text
+    assert not target.exists()
+
+
+def test_restore_keyless_fresh_graph_stays_lazy_until_first_keyed_write(tmp_path: Path) -> None:
+    from therapy.database import owner_key_directory
+    from therapy.knowledge.schema import TOMBSTONE_KEY_FILE
+
+    source = DataSovereignty(tmp_path / "source")
+    node = source.model.add_user_statement("goal", "I am learning to sail.")
+    assert node is not None
+    assert not (source.data_dir / TOMBSTONE_KEY_FILE).exists()
+    archive = source.export_snapshot()
+    assert archive["files"] == []
+    target = DataSovereignty(tmp_path / "target")
+    target.restore_snapshot(archive)
+    key = owner_key_directory(target.data_dir) / TOMBSTONE_KEY_FILE
+    assert target.model.add_user_statement("goal", "I am learning to swim.") is not None
+    assert not key.exists()
+    assert target.model.delete_node(node)
+    assert len(key.read_bytes()) == 32

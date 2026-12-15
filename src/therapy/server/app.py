@@ -33,6 +33,7 @@ from types import FrameType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Never, cast
 
 from therapy.control_format import check_compatibility
+from therapy.knowledge.schema import TombstoneKeyUnavailable
 
 if TYPE_CHECKING:
     from starlette.types import ASGIApp, ExceptionHandler, Message, Receive, Scope, Send
@@ -1647,6 +1648,15 @@ async def _report_unhandled_request_failure(
         status_code=500,
         headers=dict(browser_headers.SECURITY_HEADERS),
     )
+
+
+async def _tombstone_key_unavailable(
+    _request: Request, exc: TombstoneKeyUnavailable,
+) -> JSONResponse:
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
+app.add_exception_handler(TombstoneKeyUnavailable, cast("ExceptionHandler", _tombstone_key_unavailable))
 
 
 app.add_exception_handler(
@@ -4832,6 +4842,8 @@ def _prepare_restore(
     payload: bytes, received_digest: bytes
 ) -> Callable[[], dict[str, int | str]]:
     """Bind the spool readback to the received bytes, then validate the archive."""
+    from therapy.data import validate_snapshot_tombstone_key
+
     if sha256(payload).digest() != received_digest:
         raise HTTPException(
             status_code=422, detail="Restore archive changed while reading the upload"
@@ -4843,7 +4855,9 @@ def _prepare_restore(
         raw_snapshot = cast(dict[object, object], decoded)
         if not all(isinstance(key, str) for key in raw_snapshot):
             raise ValueError("restore snapshot field names must be strings")
-        apply = _data().prepare_restore(cast(dict[str, object], raw_snapshot))
+        snapshot = cast(dict[str, object], raw_snapshot)
+        validate_snapshot_tombstone_key(snapshot)
+        apply = _data().prepare_restore(snapshot)
     except (DataVolumeRefused, ValueError, sqlite3.IntegrityError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

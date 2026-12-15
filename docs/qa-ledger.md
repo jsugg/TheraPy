@@ -1,5 +1,14 @@
 # QA ledger
 
+## Wave 0 supported upgrade sources
+
+Wave 0 supports upgrades from shipped `main` and restores of its backups. Unreleased intermediate branch commits are outside this contract.
+
+| Defect | Regression check | Review and mutation check |
+| --- | --- | --- |
+| A missing key let graph writes bypass shipped deletion digests and create a replacement key. Restore could activate an archive with digests and no key. | `test_shipped_graph_tombstones_block_writes_until_original_key_returns` and `test_restore_shipped_graph_tombstones_requires_archived_key` cover schema v7 from `3924bb9e`. The graph remains readable, a deleted node and endpoint-stable edge stay suppressed after recovery, and invalid backup uploads preserve the destination. | Remove the missing-key guard from admission, then separately from key creation. Each mutation must fail the write or unchanged-state assertion. Bypass key validation for archives with tombstones and require the restore rejection assertion to fail. |
+| Restore could pair current deletion digests with a different 32-byte key. | `test_restore_rejects_same_length_wrong_key_before_opening_destination` flips one key byte and expects HTTP 422 before the destination is opened. `test_restore_keyless_fresh_graph_stays_lazy_until_first_keyed_write` covers fresh archives. | Skip the archive fingerprint comparison and require the same-length substitution test to fail. Older backups have no fingerprint, so their included 32-byte key is the available evidence. |
+
 ## Wave 0 R25
 
 | R24 defect and root cause | Regression check | Review check |
