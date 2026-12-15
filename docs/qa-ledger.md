@@ -130,3 +130,10 @@ Defects that reached the owner, the test added for each one, and the review chec
 
 - **Tests strengthened:** Delete sweeps an abandoned full temporary while a second process holds an empty temporary before locking it. The live upload must keep its file and return HTTP 200. The R27 in-process test checks the temporary immediately after Delete. The R28 metadata test covers leading-only and trailing-only padding separately in both formats, plus an isolated Schema.org `fileFormat` value.
 - **Missing review check:** run each boundary mutation separately and require the failure at the owner-output assertion.
+
+## 2026-12-15 Scoped context arrays and type maps swapped erased originals (R29 P1 #1 and #2)
+
+- **Cause.** Array entries lost their `@propagate` override, and type-map keys took property scope.
+- **Fix.** Process context entries in order with their own propagation settings. Apply type-map scopes with explicit types in lexical order. Version 18 refreshes v17 erasure text on upgrade and restore.
+- **Tests.** The R30 cases check the named preview, exact document IDs, and original bytes on disk and in both exports after erasure.
+- **Missing review check.** Compare equivalent object and array contexts and equivalent explicit types and type maps, including nested values and restored backups.

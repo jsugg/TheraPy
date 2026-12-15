@@ -8,7 +8,7 @@ import logging
 import os
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -356,7 +356,7 @@ class TesseractOCR:
 
 # Versions the cached erasure text (`research_original_text`). Raising it re-reads originals
 # for privacy rules and never rebuilds paragraphs.
-ERASURE_TEXT_VERSION = 17
+ERASURE_TEXT_VERSION = 18
 # Versions the generated HTML paragraphs (`research_documents.blocks_extractor_version`).
 HTML_BLOCK_PRODUCER_VERSION = 13
 _NON_HTML_MIN_ORIGINAL_TEXT_VERSION = 5
@@ -517,8 +517,8 @@ _JSON_LD_KEYWORD_RE = re.compile(r"@[A-Za-z]+")
 _JSON_LD_VALUE_KEYS = frozenset({"@value", "@list", "@set", "@none"})
 # Their values are node objects, or for `@nest` and `@reverse` a map of properties.
 _JSON_LD_NODE_KEYS = frozenset({"@graph", "@included", "@nest", "@reverse"})
-# A map under a term with one of these containers is keyed by language tag or index, not by property.
-_JSON_LD_MAP_CONTAINERS = frozenset({"@language", "@index"})
+# These containers attach metadata to their entries through the map keys.
+_JSON_LD_MAP_CONTAINERS = frozenset({"@language", "@index", "@id", "@type"})
 # A property IRI or compact IRI names the same property as its last segment.
 _JSON_LD_PREFIX_RE = re.compile(r"^.*[/#:]")
 _JSON_LD_LINK_KEYS = frozenset({
@@ -853,7 +853,7 @@ _NO_JSON_LD_CONTEXT = object()
 class _JSONLDTerm:
     iri: str
     link: bool
-    mapped: bool
+    containers: frozenset[str] = frozenset()
     scope: object = _NO_JSON_LD_CONTEXT
 
 
@@ -867,43 +867,57 @@ class _JSONLDContext:
     previous: _JSONLDContext | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _JSONLDValue:
+    key: str
+    typed: bool
+    context: _JSONLDContext
+    item: object
+    scope: object = _NO_JSON_LD_CONTEXT
+    from_map: bool = False
+    implicit_type: str | None = None
+
+
 def _json_ld_context(active: _JSONLDContext, local: object, *, propagate: bool = True) -> _JSONLDContext:
     """Apply an embedded `@context`. Remote contexts are not fetched; `null` clears the terms."""
-    if local is not None and not isinstance(local, (dict, list)):
-        return active
-    if isinstance(local, dict):
-        setting = cast(dict[str, object], local).get("@propagate")
-        if isinstance(setting, bool):
-            propagate = setting
     previous = active.previous
-    if not propagate and previous is None:
-        previous = active
     terms: dict[str, _JSONLDTerm] = dict(active.terms)
-    entries: list[object] = cast(list[object], local) if isinstance(local, list) else [local]
-    for entry in entries:
+    entries: list[object] = [local]
+    while entries:
+        entry = entries.pop()
+        if isinstance(entry, list):
+            entries.extend(reversed(cast(list[object], entry)))
+            continue
         if entry is None:
-            terms.clear()
-            if propagate:
-                previous = None
-        elif isinstance(entry, dict):
-            for term, definition in cast(dict[str, object], entry).items():
-                if term.startswith("@"):
-                    continue
-                if isinstance(definition, str):
-                    terms[term] = _JSONLDTerm(definition, link=False, mapped=False)
-                elif isinstance(definition, dict):
-                    spec = cast(dict[str, object], definition)
-                    iri = spec.get("@id", spec.get("@reverse", term))
-                    container = spec.get("@container")
-                    containers: list[object] = cast(list[object], container) if isinstance(container, list) else [container]
-                    terms[term] = _JSONLDTerm(
-                        iri if isinstance(iri, str) else term,
-                        link=spec.get("@type") in ("@id", "@vocab"),
-                        mapped=any(isinstance(item, str) and item in _JSON_LD_MAP_CONTAINERS for item in containers),
-                        scope=spec.get("@context", _NO_JSON_LD_CONTEXT),
-                    )
-                else:
-                    terms.pop(term, None)
+            previous = None if propagate else previous or _JSONLDContext(terms)
+            terms = {}
+            continue
+        if not isinstance(entry, dict):
+            continue
+        definitions = cast(dict[str, object], entry)
+        setting = definitions.get("@propagate")
+        entry_propagates = setting if isinstance(setting, bool) else propagate
+        if not entry_propagates and previous is None:
+            previous = _JSONLDContext(dict(terms))
+        for term, definition in definitions.items():
+            if term.startswith("@"):
+                continue
+            if isinstance(definition, str):
+                terms[term] = _JSONLDTerm(definition, link=False)
+            elif isinstance(definition, dict):
+                spec = cast(dict[str, object], definition)
+                iri = spec.get("@id", spec.get("@reverse", term))
+                container = spec.get("@container")
+                items = cast(list[object], container) if isinstance(container, list) else [container]
+                containers = frozenset(item for item in items if isinstance(item, str))
+                terms[term] = _JSONLDTerm(
+                    iri if isinstance(iri, str) else term,
+                    link=spec.get("@type") in ("@id", "@vocab") or "@type" in containers,
+                    containers=containers,
+                    scope=spec.get("@context", _NO_JSON_LD_CONTEXT),
+                )
+            else:
+                terms.pop(term, None)
     return _JSONLDContext(terms, previous)
 
 
@@ -921,26 +935,27 @@ def _json_ld_expand(context: _JSONLDContext, name: str) -> str:
     return iri
 
 
-def _json_ld_node_context(
-    context: _JSONLDContext, mapping: dict[str, object], scope: object, *, same_node: bool
-) -> _JSONLDContext:
-    if context.previous is not None and not same_node:
+def _json_ld_node_context(node: _JSONLDValue, mapping: dict[str, object]) -> _JSONLDContext:
+    context = node.context
+    if context.previous is not None and not node.from_map and node.key != "@nest":
         keys = {_json_ld_expand(context, name) for name in mapping}
         if "@value" not in keys and not (len(mapping) == 1 and "@id" in keys):
             context = context.previous
-    if scope is not _NO_JSON_LD_CONTEXT:
-        context = _json_ld_context(context, scope)
+    if node.scope is not _NO_JSON_LD_CONTEXT:
+        context = _json_ld_context(context, node.scope)
     if "@context" in mapping:
         context = _json_ld_context(context, mapping["@context"])
 
     before_types = context
-    for name in sorted(name for name in mapping if _json_ld_expand(before_types, name) == "@type"):
-        value = mapping[name]
-        types = cast(list[object], value) if isinstance(value, list) else [value]
-        for type_name in sorted(item for item in types if isinstance(item, str)):
-            term = before_types.terms.get(type_name)
-            if term is not None and term.scope is not _NO_JSON_LD_CONTEXT:
-                context = _json_ld_context(context, term.scope, propagate=False)
+    types: list[str] = [node.implicit_type] if node.implicit_type is not None else []
+    for name, declared in mapping.items():
+        if _json_ld_expand(before_types, name) == "@type":
+            names = cast(list[object], declared) if isinstance(declared, list) else [declared]
+            types.extend(item for item in names if isinstance(item, str))
+    for type_name in sorted(types):
+        term = before_types.terms.get(type_name)
+        if term is not None and term.scope is not _NO_JSON_LD_CONTEXT:
+            context = _json_ld_context(context, term.scope, propagate=False)
     return context
 
 
@@ -951,36 +966,44 @@ def _json_ld_strings(source: str) -> list[str]:
     except (ValueError, RecursionError):
         return []
     found: list[str] = []
-    pending: list[tuple[str, bool, _JSONLDContext, object, object]] = [
-        ("", False, _JSONLDContext(), data, _NO_JSON_LD_CONTEXT)
-    ]
+    pending: list[_JSONLDValue] = [_JSONLDValue("", False, _JSONLDContext(), data)]
     while pending:
-        key, typed, context, item, scope = pending.pop()
+        node = pending.pop()
+        key, typed, item = node.key, node.typed, node.item
         if isinstance(item, str):
             if not _json_ld_link(key, item, typed=typed):
                 found.append(item)
         elif isinstance(item, list):
-            pending.extend((key, typed, context, value, scope) for value in reversed(cast(list[object], item)))
+            pending.extend(replace(node, item=value) for value in reversed(cast(list[object], item)))
         elif isinstance(item, dict):
             mapping = cast(dict[str, object], item)
-            context = _json_ld_node_context(context, mapping, scope, same_node=key == "@nest")
-            children: list[tuple[str, bool, _JSONLDContext, object, object]] = []
+            context = _json_ld_node_context(node, mapping)
+            children: list[_JSONLDValue] = []
             for name, value in mapping.items():
                 iri = _json_ld_expand(context, name)
                 if iri in _JSON_LD_VALUE_KEYS:
-                    children.append((key, typed and iri != "@value", context, value, _NO_JSON_LD_CONTEXT))
+                    children.append(_JSONLDValue(key, typed and iri != "@value", context, value))
                 elif iri in _JSON_LD_NODE_KEYS:
-                    children.append((iri, False, context, value, _NO_JSON_LD_CONTEXT))
+                    children.append(_JSONLDValue(iri, False, context, value))
                 elif _JSON_LD_KEYWORD_RE.fullmatch(iri) is None:
                     term = context.terms.get(name)
                     prop = _JSON_LD_PREFIX_RE.sub("", iri.casefold())
                     link = term is not None and term.link
                     child_scope = term.scope if term is not None else _NO_JSON_LD_CONTEXT
-                    if term is not None and term.mapped and isinstance(value, dict):
-                        entries = cast(dict[str, object], value).values()
-                        children.extend((prop, link, context, entry, child_scope) for entry in entries)
+                    if (
+                        term is not None and isinstance(value, dict)
+                        and not term.containers.isdisjoint(_JSON_LD_MAP_CONTAINERS)
+                    ):
+                        type_map = "@type" in term.containers
+                        # Resolve type map keys outside the enclosing node's type scopes.
+                        map_context = (context.previous or context) if type_map else context
+                        for index, entry in cast(dict[str, object], value).items():
+                            implicit_type = index if type_map and _json_ld_expand(map_context, index) != "@none" else None
+                            children.append(_JSONLDValue(
+                                prop, link, map_context, entry, child_scope, from_map=True, implicit_type=implicit_type
+                            ))
                     else:
-                        children.append((prop, link, context, value, child_scope))
+                        children.append(_JSONLDValue(prop, link, context, value, child_scope))
             pending.extend(reversed(children))
     return found
 
