@@ -813,6 +813,7 @@ function clearPendingTypedEchoes() {
 }
 
 function resetTranscript(preserveConversationOwnership = false) {
+  const previousSessionId = openSessionId;
   conversationViewGeneration += 1;
   conversationInterruptedByHide = false;
   chatFollowsEnd = true;
@@ -832,6 +833,13 @@ function resetTranscript(preserveConversationOwnership = false) {
   drawQueuedMessagesForOpenSession();
   // So is a voice message still on its way.
   for (const entry of audioTurnOutbox.values()) ensurePendingAudioTurnBubble(entry);
+  if (preserveConversationOwnership && previousSessionId) {
+    for (const pending of pendingDurableAudioTurns.values()) {
+      if (pending.bubble && !pending.bubble.isConnected && pending.sessionId === previousSessionId) {
+        chat.append(pending.bubble);
+      }
+    }
+  }
   // And one released before its conversation was named, if it is this conversation's.
   for (const {bubble, owner} of waitingAudioTurnBubbles.values()) {
     if (owner === conversationOwnershipToken) chat.append(bubble);
@@ -1471,6 +1479,32 @@ function renderHistoryOnce(
       for (const entry of audioTurnOutbox.values()) {
         ensurePendingAudioTurnBubble(entry);
       }
+      const renderedVoiceTurnIds = new Set(
+        turns
+          .map((turn) => (typeof turn.client_turn_id === "string" ? turn.client_turn_id : null))
+          .filter(Boolean),
+      );
+      for (const [turnId, pending] of pendingDurableAudioTurns.entries()) {
+        if (
+          pending.bubble
+          && !pending.bubble.isConnected
+          && !renderedVoiceTurnIds.has(turnId)
+          && (!pending.sessionId || pending.sessionId === openSessionId)
+        ) {
+          chat.append(pending.bubble);
+        }
+      }
+      for (const [turnId, waiting] of waitingAudioTurnBubbles.entries()) {
+        if (
+          waiting.bubble
+          && !waiting.bubble.isConnected
+          && !renderedVoiceTurnIds.has(turnId)
+          && waiting.owner === conversationOwnershipToken
+          && (waiting.sessionId == null || waiting.sessionId === openSessionId)
+        ) {
+          chat.append(waiting.bubble);
+        }
+      }
       ensureUnsentAudioTurnDraftBubbles();
       ensureAudioTurnAdmissionNotice();
       renderKeptPublications();
@@ -1596,8 +1630,15 @@ function renderKeptPublications() {
 async function readConversation(sessionId, {keptPermit = null} = {}) {
   if (typeof sessionId !== "string" || !sessionId) return;
   const sequence = ++conversationReadSequence;
-  const place = sessionId === openSessionId ? readingPlace() : null;
-  resetTranscript();
+  const sameSession = sessionId === openSessionId;
+  const place = sameSession ? readingPlace() : null;
+  resetTranscript(sameSession);
+  if (sameSession) setOpenSession(sessionId);
+  for (const pending of pendingDurableAudioTurns.values()) {
+    if (pending.bubble && !pending.bubble.isConnected && pending.sessionId === sessionId) {
+      chat.append(pending.bubble);
+    }
+  }
   showTranscriptSkeleton();
   try {
     const detail = await api(`/api/sessions/${encodeURIComponent(sessionId)}`);
@@ -5770,11 +5811,18 @@ function holdPendingAudioTurn(turnId, needsConnection, { persist = true } = {}) 
 
 // Another conversation's recording is offered by its card, not drawn here.
 function belongsElsewhere(entry) {
-  return Boolean(entry.ledger && entry.sessionId && entry.sessionId !== openSessionId);
+  if (!entry.ledger || !entry.sessionId) return false;
+  if (entry.sessionId === openSessionId) return false;
+  if (openSessionId === null && entry.ownershipToken === conversationOwnershipToken) return false;
+  return true;
 }
 
 function ensurePendingAudioTurnBubble(entry) {
-  if (entry.pendingBubble?.isConnected) return;
+  if (entry.pendingBubble?.isConnected) {
+    startPendingClock(entry);
+    armAudioTurnResolutionBudget(entry);
+    return;
+  }
   if (belongsElsewhere(entry)) return;
   // A turn this already gave up on does not go back to promising. Every caller
   // here is putting the outbox back on screen — a transcript re-render, a
@@ -11713,7 +11761,8 @@ function isSafeToRefresh() {
   return !root.contains("therapy-covered")
     && (!window.TherapyAccountGate || window.TherapyAccountGate.settled === true)
     && !document.querySelector("[data-therapy-gate]")
-    && !peerConnectionId && !connectionAttempt && !disconnectAttempt && !hiddenPageDisconnect
+    && pushToTalk === true && !voiceInputRequested
+    && !window.Companion?.isPlaying?.() && (botAudio.paused || botAudio.ended)
     && ![CAPTURING, CAPTURED, SENDING, RECEIVED, TRANSCRIBING, ANSWERING].includes(Turn.state)
     && !captureActive && !bufferedTurnMode && !captureArmRequested
     && !captureRequested && stoppingTurns.length === 0
@@ -11734,11 +11783,11 @@ function isSafeToRefresh() {
 function isSafeToAutoRefresh() {
   const root = document.documentElement.classList;
   return hasRefreshNetwork() && isSafeToRefresh()
+    && !peerConnectionId && !connectionAttempt && !disconnectAttempt && !hiddenPageDisconnect
     && !conversationInterruptedByHide && !conversationWaitsForUnlock
     && !window.Reconnect?.recovering
-    && pushToTalk === true && micTrack === null && !voiceInputRequested
+    && micTrack === null
     && !localCaptureDemanded()
-    && !window.Companion?.isPlaying?.() && (botAudio.paused || botAudio.ended)
     && !window.Sheet?.isOpen?.() && !root.contains("sheet-open")
     && !document.querySelector("dialog[open], dialog:modal")
     && !root.contains("focus-active") && !root.contains("sessions-open") && !root.contains("memory-open")
@@ -11926,8 +11975,48 @@ async function askTurnComplete(pcm, signal) {
 }
 
 function keptRecordingSettled({id, session, outcome}) {
-  waitingAudioTurnBubbles.get(id)?.bubble.remove();
+  const waiting = waitingAudioTurnBubbles.get(id);
   waitingAudioTurnBubbles.delete(id);
+  const alreadyRendered = Boolean(
+    chat.querySelector(`.msg.user[data-client-turn-id="${CSS.escape(id)}"]:not([data-voice-pending])`),
+  );
+  const sameScreen = Boolean(
+    session
+    && (session === openSessionId
+      || (openSessionId === null
+        && (waiting?.owner === conversationOwnershipToken || resumableSessionId === session))),
+  );
+  if (
+    outcome === "accepted"
+    && sameScreen
+    && !alreadyRendered
+    && !pendingDurableAudioTurns.has(id)
+  ) {
+    if (openSessionId === null) setOpenSession(session);
+    serverHeldAudioTurns.add(id);
+    const bubble = waiting?.bubble?.isConnected
+      ? waiting.bubble
+      : addMessage("user", I18n.t("voiceMessageTranscribing"), null, null, null, { scroll: true });
+    bubble.dataset.clientTurnId = id;
+    delete bubble.dataset.voiceUndelivered;
+    delete bubble.dataset.voiceUnheard;
+    const pending = {
+      bubble,
+      sessionId: session,
+      statusTimer: null,
+      deadlineTimer: null,
+      pendingSince: waiting?.pendingSince ?? performance.now(),
+    };
+    if (!durableVoiceDeadlinePassed(pending)) {
+      setVoiceStatus(bubble, "voiceMessageTranscribing");
+      bubble.dataset.voicePending = "true";
+      bubble.dataset.voiceTranscribing = "true";
+    }
+    pendingDurableAudioTurns.set(id, pending);
+    scheduleDurableVoiceResolution(id, pending);
+  } else {
+    waiting?.bubble?.remove();
+  }
   if (outcome === "accepted" && session === openSessionId && !peerConnectionId) void readConversation(session);
 }
 
@@ -12043,12 +12132,22 @@ function applyNativeInput(graph, event) {
       } else if (type === "release") {
         Turn.endCapture();
         sendingNativeTurn = id;
-        if (openSessionId === null) {
+        if (
+          !hangUpInProgress()
+          && !waitingAudioTurnBubbles.has(id)
+          && !audioTurnOutbox.has(id)
+          && !pendingDurableAudioTurns.has(id)
+        ) {
           const bubble = addMessage("user", I18n.t("voiceMessageSending"), null, null, null, { scroll: true });
           setVoiceStatus(bubble, "voiceMessageSending");
           bubble.dataset.voicePending = "true";
           bubble.dataset.clientTurnId = id;
-          waitingAudioTurnBubbles.set(id, {bubble, owner: conversationOwnershipToken});
+          waitingAudioTurnBubbles.set(id, {
+            bubble,
+            owner: conversationOwnershipToken,
+            sessionId: openSessionId,
+            pendingSince: performance.now(),
+          });
         }
       } else if (row?.promoted && Turn.state === Turn.STATES.CAPTURING) Turn.reset();
       releaseTurnHold();
@@ -12136,6 +12235,10 @@ function applyGraphEffect(graph, effect) {
   if (["sealed", "draft", "overlap", "discarded", "not-recorded", "refused", "capture-abandoned"].includes(effect.type)) {
     for (const id of effect.ids ?? [effect.id]) {
       userSpeakingEnded(id, effect.type === "sealed" ? "endpoint" : "cancelled");
+      if (effect.type === "capture-abandoned") {
+        waitingAudioTurnBubbles.get(id)?.bubble.remove();
+        waitingAudioTurnBubbles.delete(id);
+      }
       const row = nativeRows.get(id);
       row?.micReady?.();
       nativeRows.delete(id);
@@ -12204,15 +12307,36 @@ function applyCaptureEffect(effect) {
     for (const turnId of effect.ids ?? [id]) {
       // Released, it is still being sent: the outbox delivers it, and its bubble says so until then.
       if (released) {
-        if (!waitingAudioTurnBubbles.has(turnId) && session && session === openSessionId) {
-          const bubble = addMessage("user", I18n.t("voiceMessageSending"), null);
+        const existingWaiting = waitingAudioTurnBubbles.get(turnId);
+        const outboxEntry = audioTurnOutbox.get(turnId);
+        if (existingWaiting) {
+          if (session) existingWaiting.sessionId = session;
+        } else if (outboxEntry?.pendingBubble?.isConnected) {
+          waitingAudioTurnBubbles.set(turnId, {
+            bubble: outboxEntry.pendingBubble,
+            owner: outboxEntry.ownershipToken ?? conversationOwnershipToken,
+            sessionId: session ?? outboxEntry.sessionId ?? openSessionId,
+            pendingSince: outboxEntry.pendingSince ?? performance.now(),
+          });
+        } else if (session && (session === openSessionId || openSessionId === null)) {
+          const bubble = addMessage("user", I18n.t("voiceMessageSending"), null, null, null, { scroll: true });
           setVoiceStatus(bubble, "voiceMessageSending");
           bubble.dataset.voicePending = "true";
           bubble.dataset.clientTurnId = turnId;
-          waitingAudioTurnBubbles.set(turnId, {bubble, owner: conversationOwnershipToken});
+          waitingAudioTurnBubbles.set(turnId, {
+            bubble,
+            owner: conversationOwnershipToken,
+            sessionId: session,
+            pendingSince: performance.now(),
+          });
         }
         if (turnId === sendingNativeTurn && Turn.state === Turn.STATES.SENDING) Turn.reset();
-        if (audioTurnOutbox.get(turnId)?.ledger) discardAudioTurn(turnId, {persist: false});
+        if (outboxEntry?.ledger) {
+          discardAudioTurn(turnId, {
+            persist: false,
+            preservePendingBubble: waitingAudioTurnBubbles.get(turnId)?.bubble === outboxEntry.pendingBubble,
+          });
+        }
         continue;
       }
       waitingAudioTurnBubbles.get(turnId)?.bubble.remove();
@@ -12251,21 +12375,29 @@ function applyCaptureEffect(effect) {
   } else if (["publication-ready", "publication-restored", "completed-end"].includes(type)) {
     const prepared = type === "publication-ready";
     const restored = type === "publication-restored";
-    // Published now: the outbox's own bubble takes the waiting one's place.
-    waitingAudioTurnBubbles.get(id)?.bubble.remove();
+    // Published now: adopt the waiting bubble in place so the indicator never blinks.
+    const priorWaiting = waitingAudioTurnBubbles.get(id);
     waitingAudioTurnBubbles.delete(id);
+    const sameScreen = !session || session === openSessionId
+      || (openSessionId === null && (effect.owner ?? nativeRows.get(id)?.owner) === conversationOwnershipToken);
+    const adoptedBubble = !audioTurnOutbox.has(id)
+      && priorWaiting?.bubble?.isConnected
+      && sameScreen
+      ? priorWaiting.bubble
+      : null;
+    if (!adoptedBubble) priorWaiting?.bubble?.remove();
     if (!audioTurnOutbox.has(id)) {
       audioTurnOutbox.set(id, {
         ledger: true, turnId: id, messages: [], ownershipToken: effect.owner ?? nativeRows.get(id)?.owner,
         sessionId: session, viewGeneration: conversationViewGeneration,
-        pendingBubble: null, deliveryTimer: null, ackTimer: null, resolutionTimer: null,
+        pendingBubble: adoptedBubble, deliveryTimer: null, ackTimer: null, resolutionTimer: null,
         ackChannel: null, ackResends: 0, undelivered: effect.failed === true,
         manualReplay: effect.manualReplay === true,
         createdAt: effect.createdAt ?? Date.now(), createdOrder: performance.timeOrigin + performance.now(),
-        pendingSince: pendingSinceFromWall(effect.firstRenderWallMs),
+        pendingSince: priorWaiting?.pendingSince ?? pendingSinceFromWall(effect.firstRenderWallMs),
         pendingSinceWallMs: effect.firstRenderWallMs ?? null,
       });
-      if (prepared && session === openSessionId && !hangUpInProgress()) {
+      if (prepared && sameScreen && !hangUpInProgress()) {
         holdPendingAudioTurn(id, channel?.readyState !== "open", {persist: false});
       }
       if (restored && (!openSessionId || session === openSessionId)) {
@@ -12276,7 +12408,7 @@ function applyCaptureEffect(effect) {
       const entry = audioTurnOutbox.get(id);
       clearTimeout(entry.deliveryTimer);
       entry.deliveryTimer = null;
-      if (session === openSessionId) ensurePendingAudioTurnBubble(entry);
+      if (sameScreen) ensurePendingAudioTurnBubble(entry);
       if (!effect.posted) armAudioTurnAckDeadline(id, effect.lease);
     }
   } else if (type === "accepted") {

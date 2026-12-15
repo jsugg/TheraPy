@@ -582,3 +582,56 @@ def test_a_signed_out_answer_to_the_app_leads_to_sign_in(static_page: Page) -> N
     static_page.evaluate("() => window.__load()")
 
     static_page.wait_for_url("**/signin.html?**")
+
+
+@pytest.mark.parametrize("width", [320, 360, 414, 1280])
+def test_lock_screen_places_crisis_button_at_bottom_and_focuses_unlock(
+    static_page: Page, width: int,
+) -> None:
+    """Lock screen centers Unlock as primary/focused action and anchors crisis control at bottom."""
+    static_page.set_viewport_size({"width": width, "height": 780})
+    html = (
+        '<!doctype html><title>app</title><main id="app"><button id="talk">Talk</button></main>'
+        '<dialog id="crisis-resources"><h2 id="crisis-heading">Crisis resources</h2>'
+        '<button type="button" class="dialog-close">Close</button>'
+        '<div id="crisis-fallback"><a href="https://findahelpline.com/">Find a helpline</a></div>'
+        '</dialog><script src="/ui/account-gate.js"></script>'
+    )
+    _open(static_page, FakeServer(locked=True, passkeys=1), html)
+
+    lock = static_page.locator("#therapy-lock")
+    unlock = static_page.locator("#therapy-lock-passkey")
+    crisis = static_page.locator("#therapy-lock-crisis")
+
+    expect(lock).to_be_visible()
+    expect(unlock).to_be_visible()
+    expect(crisis).to_be_visible()
+    expect(unlock).to_be_focused()
+    assert "is-quiet" in (crisis.get_attribute("class") or "").split()
+
+    boxes = static_page.evaluate(
+        """() => {
+          const rect = (sel) => {
+            const el = document.querySelector(sel);
+            const r = el.getBoundingClientRect();
+            return {top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height};
+          };
+          const sheet = document.querySelector('#therapy-lock');
+          return {
+            sheet: rect('#therapy-lock'),
+            unlock: rect('#therapy-lock-passkey'),
+            signin: rect("#therapy-lock a[href^='/signin.html']"),
+            crisis: rect('#therapy-lock-crisis'),
+            overflow: sheet.scrollWidth > sheet.clientWidth,
+          };
+        }"""
+    )
+    assert boxes["overflow"] is False, boxes
+    assert boxes["crisis"]["left"] >= boxes["sheet"]["left"]
+    assert boxes["crisis"]["right"] <= boxes["sheet"]["right"]
+    assert boxes["crisis"]["top"] >= boxes["signin"]["bottom"], boxes
+    assert boxes["crisis"]["top"] > boxes["unlock"]["bottom"], boxes
+    assert boxes["sheet"]["bottom"] - boxes["crisis"]["bottom"] <= 48, boxes
+
+    crisis.click()
+    expect(static_page.locator("#crisis-resources")).to_be_visible()

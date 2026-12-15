@@ -2,6 +2,22 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-15: voice progress bubble disappeared before upload and during transcription on Android
+
+- **Seen:** right after releasing a voice message in an open conversation, no three-dot progress bubble appeared; it then appeared briefly during upload, vanished completely while the server transcribed the recording, and finally the settled voice bubble appeared.
+- **Cause:** `applyNativeInput` in `src/therapy/server/static/capture-v62/app.js` only created the release `voiceMessageSending` bubble when `openSessionId === null`, leaving open conversations blank until capture staging completed. Then `keptRecordingSettled` deleted `waitingAudioTurnBubbles.get(id)` immediately upon HTTP `202` upload acceptance instead of transitioning it to `pendingDurableAudioTurns` (`voiceMessageTranscribing`), leaving a multi-second blank gap until Scribe transcription returned. History rebuilds (`chat.replaceChildren()`) also did not re-attach active `pendingDurableAudioTurns` or `waitingAudioTurnBubbles` placeholders.
+- **Why the tests missed it:** `test_a_waiting_turn_draws_the_pending_bubble_until_the_server_takes_it` started from an unnamed conversation (`openSessionId === null`) and asserted `[data-voice-pending]` disappeared right on HTTP `202`, encoding the gap instead of testing continuous feedback through transcription.
+- **Tests added** (`tests/suites/dom/test_capture_v62_a_released_turn_shows_sending_while_it_waits.py`): `test_an_open_conversation_keeps_the_pending_bubble_from_release_through_transcription` verifies continuous `[data-voice-pending]` from immediate release (`voiceMessageSending`), through HTTP `202` acceptance (`voiceMessageTranscribing`), across a history rebuild, until the transcribed voice bubble lands. Updated `test_a_waiting_turn_draws_the_pending_bubble_until_the_server_takes_it` to verify the same `sending -> transcribing -> transcript` handoff.
+- **Missing review check:** trace every user-visible pending indicator continuously from gesture release through upload acceptance, history redraw, and transcript arrival on both fresh and already-open conversations.
+
+## 2026-12-15: "Update ready | Refresh" failed under legacy service workers and blocked idle open conversations
+
+- **Seen:** after deploying a manifest-hashed shell over a legacy `v106` service worker, tapping `Refresh` showed `"That action did not finish. Try again."`; after unlocking an idle open conversation (no call or message in flight), tapping `Refresh` in the toast or More menu refused with `"Finish your current message or call before refreshing."`
+- **Cause:** (1) A pre-manifest `therapy-shell-vN` service worker fetched the newer manifest-hashed `/` HTML network-first, so `queryController()` saw `therapy-shell-v106 !== therapy-shell-<64-hex>` and offered a false-positive update whose `/api/version` preflight matched `pageShellVersion`. (2) `isSafeToRefresh()` in `capture-v62/app.js` and `app.js` required `!peerConnectionId && !connectionAttempt`, blocking manual refresh whenever an idle push-to-talk standby peer was connected for an open conversation.
+- **Why the tests missed it:** `test_pwa_hybrid_auto_refresh.py` only tested auto-refresh with a live peer (not manual refresh with an idle standby PTT peer), and never simulated a legacy `therapy-shell-vN` controller behind a 64-hex manifest-hashed HTML page.
+- **Tests added** (`tests/suites/dom/test_pwa_hybrid_auto_refresh.py`): `test_legacy_controller_behind_manifest_hashed_page_does_not_offer_false_update` and `test_manual_refresh_succeeds_with_idle_standby_peer_in_open_conversation` (also verifying hands-free calls still block manual refresh).
+- **Missing review check:** test manual `Refresh` from both the toast and More menu inside an idle open conversation with a connected standby peer, and test upgrading a pre-manifest `therapy-shell-vN` controller to a manifest-hashed HTML shell.
+
 ## 2026-12-14: a companion reply pulled an owner reading back through the conversation to its end
 
 - **Seen:** while the owner scrolled back through a conversation looking for something, the companion's reply arrived and the transcript jumped to the newest message, losing their place.

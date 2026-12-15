@@ -7,6 +7,8 @@
   const VERSION_REPLY_MS = 350;
   const SERVER_TIMEOUT_MS = 3000;
   const CONNECT_DEFER_MS = 5000;
+  const LEGACY_SHELL = /^therapy-shell-v\d+$/;
+  const MANIFEST_SHELL = /^therapy-shell-[a-f0-9]{64}$/;
 
   let config;
   let hadController = false;
@@ -21,6 +23,7 @@
   let checkingWorker = false;
   let preflighting = false;
   let reloading = false;
+  let legacyControllerUpdateNeeded = false;
   let notice;
   const announced = new Set();
   const guards = new Set();
@@ -91,9 +94,20 @@
         registration.addEventListener?.("updatefound", watchInstalling);
         watchInstalling();
         void queryWaiting();
+        if (legacyControllerUpdateNeeded) {
+          legacyControllerUpdateNeeded = false;
+          void registration.update?.().catch(() => {});
+        }
       },
       () => config.reportRegistration("error"),
     );
+  }
+
+  function isLegacyControllerForHashedPage(version) {
+    return typeof pageShellVersion === "string"
+      && MANIFEST_SHELL.test(pageShellVersion)
+      && typeof version === "string"
+      && LEGACY_SHELL.test(version);
   }
 
   function isAvailable() {
@@ -102,6 +116,11 @@
 
   function acceptVersion(version) {
     if (!hadController || typeof version !== "string" || !version) return;
+    if (isLegacyControllerForHashedPage(version)) {
+      if (registration?.update) void registration.update().catch(() => {});
+      else legacyControllerUpdateNeeded = true;
+      return;
+    }
     versionRevision += 1;
     if (targetVersion !== version) {
       notice?.cancel();

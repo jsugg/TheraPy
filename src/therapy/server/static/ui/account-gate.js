@@ -79,7 +79,8 @@
     "color:var(--text-mid,#a7b4b1);text-underline-offset:.2em}" +
     "#therapy-lock-message{min-height:1.4em;color:var(--warn,#d9a441)}" +
     "#therapy-lock-message:empty{display:none}" +
-    "[data-therapy-gate]>:has(+ #therapy-lock-message:empty){margin-bottom:auto}";
+    "[data-therapy-gate]:not(:has(> #therapy-lock-crisis))>:has(+ #therapy-lock-message:empty){margin-bottom:auto}" +
+    "[data-therapy-gate] #therapy-lock-crisis{margin-top:auto;margin-bottom:0;width:fit-content;padding-inline:1.25rem}";
   (document.head || document.documentElement).append(coverStyle);
   // A tap must not leave a ring on a button the sheet focused for itself.
   const focusFirst = (root) => {
@@ -342,10 +343,13 @@
   function openSheet(id, title, children, required = false) {
     const crisis = document.getElementById("crisis-resources");
     const keepCrisis = required && crisis?.matches(":modal");
+    const crisisButton = children.find((node) => node?.id === "therapy-lock-crisis");
+    const main = crisisButton ? children.filter((node) => node !== crisisButton) : children;
     const content = [
       element("h1", { id: id + "-title", text: title }),
-      ...children,
+      ...main,
       element("p", { id: "therapy-lock-message", role: "alert" }),
+      ...(crisisButton ? [crisisButton] : []),
     ];
     if (required && sheet?.matches(":modal")) {
       sheet.id = id;
@@ -412,11 +416,14 @@
     const crisis = document.getElementById("crisis-resources");
     if (!crisis) return children;
     const previousOpener = sheet?.querySelector("#therapy-lock-crisis");
-    if (previousOpener) return [previousOpener, ...children];
+    if (previousOpener) {
+      previousOpener.className = "is-quiet";
+      return [...children, previousOpener];
+    }
     const title = crisis.querySelector("#crisis-heading").textContent.trim();
-    const opener = button("therapy-lock-crisis", title, () => openLockedCrisis(crisis));
+    const opener = button("therapy-lock-crisis", title, () => openLockedCrisis(crisis), "is-quiet");
     opener.dataset.i18n = "crisisResources";
-    return [opener, ...children];
+    return [...children, opener];
   }
 
   function afterCrisis(show) {
