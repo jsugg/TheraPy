@@ -576,9 +576,9 @@ def _memory_store_for(data_dir: Path | None) -> MemoryStore:
 
 
 def analyser_from_environment(env: Mapping[str, str]) -> Analyser:
-    from therapy.perception import ser_adapter
+    from therapy.perception.ser_client import SidecarAnalyser
 
-    return ser_adapter.analyser_from_environment(env)
+    return SidecarAnalyser(env)
 
 
 def _emotion_readings_for(data_dir: Path | None) -> EmotionReadings | None:
@@ -587,7 +587,6 @@ def _emotion_readings_for(data_dir: Path | None) -> EmotionReadings | None:
     Same key as `_memory_store_for`, so a late reading lands in the store its
     message is in.
     """
-    global _owners_analyser
     if not emotion_enabled(os.environ):
         return None
     key = str(data_dir or os.environ.get("THERAPY_DATA_DIR", "./data"))
@@ -596,15 +595,7 @@ def _emotion_readings_for(data_dir: Path | None) -> EmotionReadings | None:
         from therapy.perception.ser_adapter import EmotionReadings
 
         directory = Path(key)
-        analyser: Analyser
-        if data_dir is None:
-            analyser = _owners_analyser = analyser_from_environment(os.environ)
-        else:
-            # One SER process for every account: an invited account's readings
-            # borrow the owner's analyser and write to their own store.
-            _emotion_readings_for(None)
-            assert _owners_analyser is not None
-            analyser = _BorrowedAnalyser(_owners_analyser)
+        analyser = analyser_from_environment(os.environ)
         readings = EmotionReadings(
             analyser,
             lambda anchor, record: _memory_store_for(directory).add_emotion_reading(
@@ -615,42 +606,15 @@ def _emotion_readings_for(data_dir: Path | None) -> EmotionReadings | None:
     return readings
 
 
-_owners_analyser: Analyser | None = None
-
-
-class _BorrowedAnalyser:
-    """The owner's analyser, read for another account's readings; only his closes it."""
-
-    def __init__(self, analyser: Analyser) -> None:
-        self._analyser = analyser
-        self.max_threads = analyser.max_threads
-
-    def analyze(
-        self, pcm16: bytes, sample_rate_hz: int, *, language: str | None = None
-    ) -> dict[str, object]:
-        if language is None:
-            return self._analyser.analyze(pcm16, sample_rate_hz)
-        return self._analyser.analyze(pcm16, sample_rate_hz, language=language)
-
-    def close(self) -> None:
-        return None
-
-
 def close_emotion_readings() -> None:
-    global _owners_analyser
     held = list(_emotion_readings.values())
     _emotion_readings.clear()
-    _owners_analyser = None
     for readings in held:
         readings.close()
 
 
 def start_emotion_readings() -> None:
-    """Start SER with the voice worker, in the background; never fails or waits.
-
-    The worker is ready without it: a voice message that comes before SER has
-    loaded gets the "starting" no-reading.
-    """
+    """Prepare the worker-local client for the server-owned sidecar."""
     try:
         _emotion_readings_for(None)
     except Exception:
@@ -3710,7 +3674,7 @@ class MultilingualWhisperSTTService(WhisperSTTService):
             and 0.5 < probability <= 1.0
             and label in ("", "en")
         ):
-            self._turn_buffer.on_english_recording(heard_turn, decoding_claim, pcm_int16, self.sample_rate)
+            self._turn_buffer.on_english_recording(heard_turn, decoding_claim, pcm_int16, self.sample_rate, language)
         if text:
             # The words exist now. From here the turn is between being understood
             # and being answered — the transcript stored, memory refreshed, the
@@ -7226,7 +7190,7 @@ class UserTurnBuffer:
     """
 
     def __init__(
-        self, *, on_english_recording: Callable[[str, str, bytes, int], None] | None = None,
+        self, *, on_english_recording: Callable[[str, str, bytes, int, str], None] | None = None,
     ) -> None:
         self.on_english_recording = on_english_recording
         self._texts: list[tuple[str, str, str | None, TranscriptQuality, str | None]] = []
@@ -7701,7 +7665,8 @@ class UserTurnAssembler(FrameProcessor):
                     if turn.presentation_seq is not None
                     else turn.id
                 )
-                turn_order = (boundary_epoch, 0, turn_pseq, turn.id)
+                turn_epoch = boundary_epoch if turn.presentation_seq is not None else turn.id
+                turn_order = (turn_epoch, 0, turn_pseq, turn.id)
                 if isinstance(shared, DialogueContext):
                     shared.install_words(turn.id, "user", turn.text, order_key=turn_order)
                 else:
@@ -8420,9 +8385,6 @@ class TurnRelay(FrameProcessor):
         else:
             note = reply_language_reminder(reply)
         row = request.voice_turns[0].row
-        if len(request.voice_turns) > 1:
-            later_rows = frozenset(turn.row for turn in request.voice_turns[1:])
-            context.relocate_notes(later_rows, row)
         language_note: LLMContextMessage = {"role": "system", "content": note}
         if note != language_pin_note(reply) or language_note not in context.get_messages():
             context.note_before(row, language_note)
@@ -15808,7 +15770,7 @@ async def run_bot(
         return intake_claims.get(client_turn_id) == claim
 
     def _analyse_english_recording(
-        client_turn_id: str, claim: str, decoded_pcm: bytes, sample_rate: int,
+        client_turn_id: str, claim: str, decoded_pcm: bytes, sample_rate: int, language: str,
     ) -> None:
         recording = emotion_recordings.get(claim)
         if (
@@ -15819,7 +15781,7 @@ async def run_bot(
             return
         pcm = recording.audio_from(decoded_pcm, sample_rate)
         if pcm is not None:
-            emotion_readings.start(recording, pcm, sample_rate_hz=sample_rate, language="en")
+            emotion_readings.start(recording, pcm, sample_rate_hz=sample_rate, language=language, account_id=account_id)
 
     capture_modes: OrderedDict[str, _VoiceCaptureMode] = OrderedDict()
 
@@ -17324,7 +17286,7 @@ async def run_bot(
         identity = (client_turn_id, claim)
         if not guidance or identity in delivered_unheard_claims or pipeline_tearing_down or not session_is_live():
             return
-        display = unheard_display()
+        display = answer_display_ref()
         if display is None:
             return
         delivered_unheard_claims.add(identity)
@@ -19064,8 +19026,13 @@ async def run_bot(
     display_receipts_negotiated = False
     answer_display = _OrderedAnswerDisplay(store, lambda: display_receipts_negotiated, webrtc_connection.pc_id)
     transcript_generation = answer_display.generation
-    unheard_display = ref(answer_display)
+    answer_display_ref = ref(answer_display)
     unheard_voice = ref(tts)
+
+    async def _queue_display(frame: OutputTransportMessageUrgentFrame) -> None:
+        if (display := answer_display_ref()) is not None:
+            await display.queue_frame(frame)
+
     transport_output = transport.output()
     if not recovering:
         start.resources.callback(
@@ -20706,7 +20673,7 @@ async def run_bot(
             return
         entry.waiting_cleared = True
         with suppress(Exception):
-            await answer_display.queue_frame(
+            await _queue_display(
                 OutputTransportMessageUrgentFrame(
                     message={
                         "type": "turn_waiting",
@@ -20726,7 +20693,7 @@ async def run_bot(
                 entry.waiting_cleared = True
                 with suppress(Exception):
                     pipeline_loop.create_task(
-                        answer_display.queue_frame(
+                        _queue_display(
                             OutputTransportMessageUrgentFrame(
                                 message={
                                     "type": "turn_waiting",
@@ -21188,10 +21155,10 @@ async def run_bot(
             )
             interrupted = await run_in_thread(
                 WorkloadClass.REALTIME, store.recoverable_answer_display,
-                session_id, answer_display.generation,
+                session_id, transcript_generation,
             )
-            if interrupted is not None:
-                await worker.queue_frames([answer_display.interrupted_frame(session_id, interrupted)])
+            if interrupted is not None and (display := answer_display_ref()) is not None:
+                await worker.queue_frames([display.interrupted_frame(session_id, interrupted)])
             # I already trusted the accepted turn to survive the drop; wait only
             # long enough for a genuinely new turn to supersede its reply.
             _arm_reply_obligation()
@@ -21205,11 +21172,11 @@ async def run_bot(
                 display_receipts_negotiated and message.get("session_id") == session_id
                 and type(answer_id) is int and 0 < answer_id <= 2**63 - 1
                 and isinstance(token, str) and len(token) == 32
-                and message.get("owner_generation", answer_display.generation) == answer_display.generation
+                and message.get("owner_generation", transcript_generation) == transcript_generation
             ):
                 await run_in_thread(
                     WorkloadClass.REALTIME, store.acknowledge_answer_display,
-                    session_id, answer_id, token, answer_display.generation,
+                    session_id, answer_id, token, transcript_generation,
                 )
             return
 
@@ -21356,7 +21323,7 @@ async def run_bot(
                             WorkloadClass.REALTIME, record_capture_onset,
                             store, session_id, turn_ref, epoch, float(onset),
                         )
-                        if generation is not None and generation != answer_display.generation:
+                        if generation is not None and generation != transcript_generation:
                             raise ValueError("Capture belongs to a replaced transcript")
                     except Exception as exc:
                         held_turn.refuse("invalid_session")
@@ -22280,7 +22247,7 @@ async def run_bot(
                 typed_turns_coming[-1] = max(
                     typed_turns_coming[-1], held_typed_deadline + _RECOGNITION_HOLD_S
                 )
-                await answer_display.queue_frame(
+                await _queue_display(
                     OutputTransportMessageUrgentFrame(
                         message={
                             "type": "turn_waiting",

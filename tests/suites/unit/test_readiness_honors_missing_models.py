@@ -77,3 +77,21 @@ def test_local_model_failure_is_visible_in_the_top_level_status(
     body = server.ready()
     assert cast(dict[str, str], body["checks"])["models"] == "unavailable"
     assert body["status"] == "unavailable", "a failed local warm-up must not report ready"
+
+
+@pytest.mark.usefixtures("ready_app")
+def test_ser_loss_is_visible_without_disabling_voice(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from therapy.database import database_path
+    from therapy.observability.model import Component
+
+    database_path(tmp_path).touch()
+    monkeypatch.setenv("THERAPY_SER_ENABLED", "1")
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    registry = health.HealthRegistry()
+    monkeypatch.setattr(health, "registry", lambda: registry)
+    registry.set_state(Component.SER, health.ComponentState.DEGRADED)
+    body = server.ready()
+    assert cast(dict[str, str], body["checks"])["component.ser"] == "degraded"
+    assert body["status"] == "ready"

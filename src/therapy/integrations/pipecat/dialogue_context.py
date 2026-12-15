@@ -116,32 +116,6 @@ class DialogueContext(LLMContext):
         if omitted:
             self.set_messages([item for item in self.get_messages() if id(item) not in omitted])
 
-    def relocate_notes(self, from_rows: frozenset[int], to_row: int) -> None:
-        """Move anchored notes from `from_rows` to immediately before `to_row`."""
-        if not from_rows or to_row not in self._rows:
-            return
-        moving = [
-            (row, note)
-            for row, note in self._notes
-            if row in from_rows and row != to_row
-        ]
-        if not moving:
-            return
-        moving_ids = {id(note) for _, note in moving}
-        messages = [m for m in self.get_messages() if id(m) not in moving_ids]
-        anchor = self._rows[to_row]
-        at = next((idx for idx, msg in enumerate(messages) if msg is anchor), -1)
-        if at < 0:
-            return
-        for offset, (_, note) in enumerate(moving):
-            messages.insert(at + offset, note)
-        self.set_messages(messages)
-        # Preserve original row membership in self._notes so emotion anchor
-        # discard_notes(later_row) still finds the relocated note if invalidated.
-        self._notes = [
-            (row, note) for row, note in self._notes if id(note) not in moving_ids
-        ] + moving
-
     def reorder_by_orders(self, *, force: bool = False) -> None:
         """Physically order tracked dialogue rows (with their anchored and preceding notes) by OrderKey."""
         if len(self._rows) < 2 or (not force and not self._orders):

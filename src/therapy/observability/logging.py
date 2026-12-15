@@ -492,6 +492,11 @@ class RateLimitFilter(logging.Filter):
         if not getattr(record, "rate_limited", False):
             return True
         name = getattr(record, "event_name", record.getMessage())
+        if name == "ser.sidecar_state":
+            # Loss and recovery can both happen inside one rate-limit window.
+            state = getattr(record, "outcome", None)
+            if state in ("starting", "ready", "degraded", "stopped"):
+                name = f"{name}.{state}"
         now = clock.now()
         last = self._last.get(name)
         duration = self._duration(record)
@@ -1016,14 +1021,18 @@ class BroadAttributeAllowlist(logging.Filter):
 def configure_stdout_json_logging(
     *,
     level: str = "INFO",
+    service_name: Literal["therapy", "therapy-ser"] = "therapy",
     service_version: str = "0.0.0",
     environment: str = "development",
     resource: dict[str, str] | None = None,
 ) -> None:
     """Root JSON handler on stdout + third-party policy (bootstrap only)."""
+    if service_name not in ("therapy", "therapy-ser"):
+        raise ValueError("unknown telemetry service")
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(
         BroadJsonFormatter(
+            service_name=service_name,
             service_version=service_version,
             environment=environment,
             resource=resource,

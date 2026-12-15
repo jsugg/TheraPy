@@ -15,6 +15,7 @@ from httpx import Response
 
 from tests.utils import disk_bytes
 from tests.utils.fake_ser import LABEL_SET_ID, ser_record
+from tests.utils.type_contracts import MetricCall
 from therapy.data import EXPORT_VERSION, TABLES, DataSovereignty
 from therapy.knowledge.user_model import UserModel
 from therapy.memory import MemoryStore
@@ -1067,3 +1068,54 @@ def test_overlapping_retries_of_deletes_pending_before_the_mode_column_both_fini
         thread.join(30)
     assert outcomes == {session: (True, None) for session in sessions}
     assert all(store.session_delete_pending(session) is None for session in sessions)
+
+
+def test_automatic_delivery_retry_keeps_one_reading_and_historical_reanalysis_appends(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    session = store.create_session()
+    pcm = b"\0\x10" * 16_000
+    store.accept_voice_intake(session, "retry", pcm, 16_000)
+    recording = _claim_recording(store, session, pcm)
+    written = store.add_turn_once(
+        session, "user", "voice", "en", "The same voice message.",
+        client_turn_id="retry", voice_intake_claim=recording.claim,
+        audio=pcm, emotion_recording=recording,
+    )
+    anchor = written.emotion_anchor
+    assert anchor is not None
+    first = store.add_emotion_reading(anchor, ser_record(), max_threads=2)
+    assert first is not None
+    assert store.add_emotion_reading(anchor, ser_record(), max_threads=2) == first
+    assert len(store.emotion_readings(written.turn_id)) == 1
+    assert store.add_emotion_reading(written.turn_id, ser_record(), max_threads=2) != first
+    assert len(store.emotion_readings(written.turn_id)) == 2
+
+
+def test_repeated_automatic_delivery_does_not_analyse_or_count_the_turn_again(
+    tmp_path: Path, metric_calls: list[MetricCall],
+) -> None:
+    from tests.utils.fake_ser import FakeAnalyser
+    from therapy.voice.fence import DEFAULT_ACCOUNT_ID
+
+    store = MemoryStore(tmp_path)
+    session = store.create_session()
+    pcm = b"\0\x10" * 16_000
+    store.accept_voice_intake(session, "retry", pcm, 16_000)
+    recording = _claim_recording(store, session, pcm)
+    analyser = FakeAnalyser()
+    readings = EmotionReadings(analyser, lambda anchor, record: store.add_emotion_reading(anchor, record, max_threads=2))
+    try:
+        written = store.add_turn_once(
+            session, "user", "voice", "en", "The same voice message.",
+            client_turn_id="retry", voice_intake_claim=recording.claim,
+            audio=pcm, emotion_recording=recording,
+        )
+        for _ in range(2):
+            readings.start(recording, pcm, account_id=DEFAULT_ACCOUNT_ID, language="en")
+            assert readings.wait_idle(5)
+            readings.at_boundary(recording, written.emotion_anchor)
+        assert readings.wait_idle(5)
+        assert len(analyser.calls) == 1
+        assert sum(v for n, v, _ in metric_calls if n == "therapy_ser_turns_total") == 1
+    finally:
+        readings.close()

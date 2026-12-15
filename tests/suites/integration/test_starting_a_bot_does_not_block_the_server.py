@@ -119,7 +119,7 @@ def test_a_load_handed_off_the_loop_is_seen_by_the_executor_queue_wait_metric(
 
     assert built_on != loop_thread, "the build ran on the loop, not off it"
     waits = [d for name, d in samples if name == "therapy_executor_queue_wait_seconds"]
-    assert waits == [{"workload_class": "background"}], (
+    assert waits == [{"workload_class": "background", "kind": "task"}], (
         "a model load handed off the loop queued where the executor queue-wait "
         f"metric could not see it: {samples!r}"
     )

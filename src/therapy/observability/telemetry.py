@@ -23,7 +23,7 @@ from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, cast, runtime_checkable
 
 from therapy.observability import clock
 from therapy.observability.capture_policy import active_metadata_capture
@@ -123,7 +123,7 @@ class TelemetryState:
 
 _state = TelemetryState()
 _executor_lock = threading.Lock()
-_executor_active: dict[WorkloadClass, int] = {}
+_executor_active: dict[tuple[WorkloadClass, str], int] = {}
 
 
 def state() -> TelemetryState:
@@ -159,6 +159,7 @@ def initialize(
     *,
     service_version: str,
     instrument_http: bool = True,
+    service_name: Literal["therapy", "therapy-ser"] = "therapy",
 ) -> bool:
     """Install the one owned global TracerProvider. Returns enabled state.
 
@@ -166,6 +167,8 @@ def initialize(
     FastAPI imports `therapy.server.app`, which a conversation worker never
     loads (C2 LD17).
     """
+    if service_name not in ("therapy", "therapy-ser"):
+        raise ValueError("unknown telemetry service")
     if not config.otel_enabled:
         return False
     import os
@@ -201,7 +204,7 @@ def initialize(
     os.environ.pop("OTEL_RESOURCE_ATTRIBUTES", None)
     resource = Resource(
         {
-            "service.name": "therapy",
+            "service.name": service_name,
             "service.version": service_version,
             "service.instance.id": _service_instance_id(),
             "deployment.environment": config.environment,
@@ -473,6 +476,7 @@ def record_metric(
 _EXECUTOR_SHARE: dict[WorkloadClass, tuple[int, int]] = {
     # (divisor of cpu_count, floor)
     WorkloadClass.REALTIME: (4, 2),
+    WorkloadClass.SER_HOP: (4, 1),
     WorkloadClass.BACKGROUND: (4, 2),
     WorkloadClass.BATCH: (8, 2),
     WorkloadClass.MAINTENANCE: (8, 2),
@@ -586,7 +590,8 @@ def _executor_for_model_load() -> concurrent.futures.ThreadPoolExecutor:
 async def _run_in_executor[**P, R](
     workload_class: WorkloadClass,
     executor: concurrent.futures.ThreadPoolExecutor,
-    queued_at: float,
+    queued_at: float | None,
+    kind: Literal["task", "hop", "final_tail"],
     func: Callable[P, R],
     /,
     *args: P.args,
@@ -596,18 +601,19 @@ async def _run_in_executor[**P, R](
 
     def invoke() -> R:
         started_at = clock.now()
-        dimensions = {"workload_class": workload_class.value}
+        dimensions = {"workload_class": workload_class.value, "kind": kind}
+        lane = (workload_class, kind)
         # Measured from its own reading rather than by subtracting `started_at`:
         # the wait is published, and only `measure` can tell an unmeasurable
         # interval from a short one.
-        waited = clock.measure(queued_at)
+        waited = clock.measure(queued_at) if queued_at is not None else None
         if waited is None:
             clock.record_clock_refusal()
         else:
             record_metric("therapy_executor_queue_wait_seconds", waited, dimensions)
         with _executor_lock:
-            active = _executor_active.get(workload_class, 0) + 1
-            _executor_active[workload_class] = active
+            active = _executor_active.get(lane, 0) + 1
+            _executor_active[lane] = active
         record_metric("therapy_executor_active", active, dimensions)
         outcome = "success"
         try:
@@ -626,8 +632,8 @@ async def _run_in_executor[**P, R](
         finally:
             elapsed = clock.measure(started_at)
             with _executor_lock:
-                remaining = max(0, _executor_active.get(workload_class, 1) - 1)
-                _executor_active[workload_class] = remaining
+                remaining = max(0, _executor_active.get(lane, 1) - 1)
+                _executor_active[lane] = remaining
             record_metric("therapy_executor_active", remaining, dimensions)
             record_metric(
                 "therapy_executor_completed_total",
@@ -666,7 +672,22 @@ async def run_in_thread[**P, R](
     queued_at = clock.now()
     executor = executor_for(workload_class)
     return await _run_in_executor(
-        workload_class, executor, queued_at, func, *args, **kwargs
+        workload_class, executor, queued_at, "task", func, *args, **kwargs
+    )
+
+
+async def run_ser_hop[**P, R](
+    queued_at: float | None,
+    kind: Literal["hop", "final_tail"],
+    func: Callable[P, R],
+    /,
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> R:
+    """Measure from when the PCM became runnable, including fair-queue wait."""
+    return await _run_in_executor(
+        WorkloadClass.SER_HOP, executor_for(WorkloadClass.SER_HOP), queued_at,
+        kind, func, *args, **kwargs,
     )
 
 
@@ -680,7 +701,7 @@ async def run_model_load_in_thread[**P, R](
     queued_at = clock.now()
     executor = _executor_for_model_load()
     return await _run_in_executor(
-        WorkloadClass.BACKGROUND, executor, queued_at, func, *args, **kwargs
+        WorkloadClass.BACKGROUND, executor, queued_at, "task", func, *args, **kwargs
     )
 
 

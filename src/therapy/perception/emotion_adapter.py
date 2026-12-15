@@ -81,6 +81,13 @@ def from_record(
             return TurnEmotion(turn_id, "unusable")
         raw = deepcopy(dict(record))
         status = raw.get("status")
+        schema = raw.get("schema_version")
+        if isinstance(schema, str) and schema.startswith("ser.utterance/"):
+            from therapy.perception.ser_adapter import (
+                _status,  # pyright: ignore[reportPrivateUsage]
+            )
+
+            status = _status(raw)
         if not isinstance(status, str) or status not in _STATUSES:
             return TurnEmotion(turn_id, "unusable", record=raw)
         if status != "ok":

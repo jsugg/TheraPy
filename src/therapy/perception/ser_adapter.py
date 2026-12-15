@@ -1,7 +1,7 @@
 """Speech emotion recognition (SER) for each voice message, off unless switched on.
 
-SER runs in a child process TheraPy starts and bounds (`SubprocessAnalyser`);
-TheraPy never imports it. `EmotionReadings` schedules eligible accepted
+The server owns the shared model process. Standalone re-analysis can use
+`SubprocessAnalyser` with a separate SER interpreter. `EmotionReadings` schedules eligible accepted
 recordings and stores validated records with their committed messages. A
 reply uses a reading only if it is ready at the boundary.
 """
@@ -17,7 +17,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Hashable, Mapping, Set
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -28,6 +28,9 @@ from typing import Any, Protocol, cast
 import numpy as np
 import numpy.typing as npt
 
+from therapy.memory.store import EmotionRecording
+from therapy.observability import clock, telemetry
+from therapy.observability.telemetry import broad_span
 from therapy.perception.ser_switch import SWITCH as SWITCH
 from therapy.perception.ser_switch import emotion_enabled as emotion_enabled
 
@@ -119,6 +122,13 @@ _SER_STATUSES = frozenset({"ok", *(r for r in _REASONS if r not in NO_READING_RE
 
 class AnalyserUnavailable(Exception):
     """No reading could be had from the analyser at all."""
+
+
+class AnalysisShed(AnalyserUnavailable):
+    def __init__(self, reason: str, *, path: str = "none") -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.path = path
 
 
 class AnalyserStarting(AnalyserUnavailable):
@@ -231,14 +241,41 @@ def _scores(value: object, labels: Set[str] | None) -> Mapping[str, float] | Non
     return scores
 
 
-def _valid_frames(value: object, phrases: Mapping[str, str]) -> bool:
+def _dimensions(value: object) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, dict) or value.keys() != {"valence", "arousal", "dominance"}:
+        return False
+    return all(
+        isinstance(v, int | float) and not isinstance(v, bool) and -1 <= v <= 1
+        for v in cast(dict[str, object], value).values()
+    )
+
+
+def _uncertainty(value: object) -> bool:
+    if not isinstance(value, dict) or value.keys() != {"entropy", "normalized_entropy", "top2_margin"}:
+        return False
+    fields = cast(dict[str, object], value)
+    entropy = fields["entropy"]
+    return (
+        isinstance(entropy, int | float) and not isinstance(entropy, bool) and 0 <= entropy < math.inf
+        and _probability(fields["normalized_entropy"]) and _probability(fields["top2_margin"])
+    )
+
+
+def _valid_frames(value: object, phrases: Mapping[str, str], *, v3: bool, dimensions: object) -> bool:
     if not isinstance(value, list) or not value:
         return False
     for frame in cast(list[object], value):
         if not isinstance(frame, dict):
             return False
         fields = cast(dict[str, object], frame)
-        if fields.keys() != {"start_s", "end_s", "labels"}:
+        if v3:
+            if fields.keys() != {"start_s", "end_s", "labels", "dimensions"}:
+                return False
+            if not _dimensions(fields["dimensions"]) or (fields["dimensions"] is None) != (dimensions is None):
+                return False
+        elif fields.keys() != {"start_s", "end_s", "labels"}:
             return False
         start, end = fields["start_s"], fields["end_s"]
         if (
@@ -254,7 +291,9 @@ def _status(record: object) -> str:
     if not isinstance(record, Mapping):
         return "unusable"
     fields = cast(Mapping[str, object], record)
-    if fields.get("schema_version") != "ser.utterance/v2":
+    schema = fields.get("schema_version")
+    v3 = schema == "ser.utterance/v3"
+    if not v3 and schema != "ser.utterance/v2":
         return "unusable"
     status = fields.get("status")
     if not isinstance(status, str) or status not in _SER_STATUSES:
@@ -268,14 +307,22 @@ def _status(record: object) -> str:
         return "unusable"
     phrases = _PHRASES.get(cast(str, fields["label_set_id"]))
     withheld = fields.get("unaccepted_model_output")
+    dimensions = fields.get("dimensions")
+    if v3 and ("dimensions" not in fields or "uncertainty" not in fields or not _dimensions(dimensions)):
+        return "unusable"
     if status == "ok":
         if (
             phrases is None or withheld is not None or _phrase(fields) is None
-            or not _valid_frames(fields.get("frames"), phrases)
+            or not _valid_frames(fields.get("frames"), phrases, v3=v3, dimensions=dimensions)
+            or (v3 and not _uncertainty(fields["uncertainty"]))
         ):
             return "unusable"
+        if v3:
+            return "ok"
         floor = _MIN_CONFIDENCE.get(sha256, 0.9)
         return "ok" if cast(float, fields["confidence"]) >= floor else "low_confidence"
+    if v3 and (dimensions is not None or fields["uncertainty"] is not None):
+        return "unusable"
     if any(fields.get(name) is not None for name in ("labels", "top_label", "confidence", "frames")):
         return "unusable"
     if status not in ("low_confidence", "language_unproven"):
@@ -285,8 +332,9 @@ def _status(record: object) -> str:
     output = cast(dict[str, object], withheld)
     scores = _scores(output.get("scores"), phrases.keys() if phrases is not None else None)
     confidence = output.get("confidence")
+    keys = {"scores", "confidence", "language", "dimensions"} if v3 else {"scores", "confidence", "language"}
     if (
-        output.keys() != {"scores", "confidence", "language"}
+        output.keys() != keys or (v3 and (phrases is None or not _dimensions(output.get("dimensions"))))
         or output.get("language") not in ("en", "es", "pt", None)
         or scores is None or not _probability(confidence) or not math.isclose(
             cast(float, confidence), max(scores.values()), rel_tol=0.0, abs_tol=SCORE_TOLERANCE
@@ -337,28 +385,41 @@ def _inside(path: Path, root: Path) -> bool:
     return path == root or path.is_relative_to(root)
 
 
-def analyser_from_environment(env: Mapping[str, str]) -> Analyser:
-    """The configured analyser, or one that is unavailable when the settings are unusable."""
+@dataclass(frozen=True, slots=True)
+class AnalyserSettings:
+    python: str
+    profile: str
+    model_path: str | None
+    expected_sha256: str | None
+    language: str | None
+    min_duration_s: float
+    max_duration_s: float
+    max_threads: int
+    start_timeout_s: float
+    cache_dir: str
+
+
+def analyser_settings(env: Mapping[str, str]) -> AnalyserSettings | None:
     max_threads = _count(env.get("THERAPY_SER_MAX_THREADS"), 2)
     min_s = _seconds(env.get("THERAPY_SER_MIN_S"), 0.3)
     max_s = _seconds(env.get("THERAPY_SER_MAX_S"), 120.0)
     start_timeout_s = _seconds(env.get("THERAPY_SER_START_TIMEOUT_S"), 120.0)
     python = env.get("THERAPY_SER_PYTHON", "").strip()
     if max_threads is None or min_s is None or max_s is None or start_timeout_s is None:
-        return _Unavailable(max_threads or 2)
+        return None
     if not python or start_timeout_s > _MAX_WORKER_START_TIMEOUT_S:
-        return _Unavailable(max_threads)
+        return None
     cache_dir = env.get("THERAPY_SER_CACHE_DIR") or default_cache_dir(env)
     try:
         data_dir = Path(env.get("THERAPY_DATA_DIR") or "./data").resolve()
         if _inside(Path(cache_dir).resolve(), data_dir):
-            return _Unavailable(max_threads)
+            return None
     except (OSError, RuntimeError):
-        return _Unavailable(max_threads)
+        return None
     profile = env.get("THERAPY_SER_PROFILE", "fast").strip() or "fast"
     pinned = _PINNED_MODEL_SHA256.get(profile)
     expected_sha256 = env.get("THERAPY_SER_MODEL_SHA256") or pinned
-    return SubprocessAnalyser(
+    return AnalyserSettings(
         python,
         profile=profile,
         model_path=env.get("THERAPY_SER_MODEL_PATH") or None,
@@ -369,6 +430,25 @@ def analyser_from_environment(env: Mapping[str, str]) -> Analyser:
         max_threads=max_threads,
         start_timeout_s=start_timeout_s,
         cache_dir=cache_dir,
+    )
+
+
+def analyser_from_environment(env: Mapping[str, str]) -> Analyser:
+    """Standalone batch analyser for the measurement and reanalysis tools."""
+    settings = analyser_settings(env)
+    if settings is None:
+        return _Unavailable(_count(env.get("THERAPY_SER_MAX_THREADS"), 2) or 2)
+    return SubprocessAnalyser(
+        settings.python,
+        profile=settings.profile,
+        model_path=settings.model_path,
+        expected_sha256=settings.expected_sha256,
+        language=settings.language,
+        min_duration_s=settings.min_duration_s,
+        max_duration_s=settings.max_duration_s,
+        max_threads=settings.max_threads,
+        start_timeout_s=settings.start_timeout_s,
+        cache_dir=settings.cache_dir,
     )
 
 
@@ -403,11 +483,15 @@ def _lead(scores: Mapping[str, float]) -> float:
     return first - second
 
 
-@dataclass
+@dataclass(eq=False)
 class _Job:
     pcm16: bytes
     sample_rate_hz: int
     language: str | None
+    recording: EmotionRecording | None
+    account_id: str
+    path: str = "none"
+    terminal: bool = False
     reading: Reading | None = None
     bound: bool = False
     anchor: object = None
@@ -431,11 +515,21 @@ class EmotionReadings:
         max_held: int = 64,
         max_waiting: int = MAX_WAITING,
     ) -> None:
+        from therapy.perception.ser_client import SidecarAnalyser
+
         self._analyser = analyser
+        self._claim_limit = analyser.max_concurrent_claims if isinstance(analyser, SidecarAnalyser) else 1
+        self._active = 0
+        self._clients = (
+            ThreadPoolExecutor(max_workers=self._claim_limit, thread_name_prefix="emotion-client")
+            if self._claim_limit > 1 else None
+        )
+        self._pending_state = self._client_state()
         self._store = store
         self._max_held = max_held
         self._max_waiting = max_waiting
         self._jobs: dict[Hashable, _Job] = {}
+        self._delivered: OrderedDict[tuple[str, str, str, str], None] = OrderedDict()
         self._waiting: deque[_Job] = deque()
         self._closing = False
         self._lock = threading.Lock()
@@ -454,67 +548,90 @@ class EmotionReadings:
 
     def start(
         self, key: Hashable, pcm16: bytes, *,
-        sample_rate_hz: int = SAMPLE_RATE_HZ, language: str | None = None,
+        sample_rate_hz: int = SAMPLE_RATE_HZ, language: str | None = None, account_id: str = "",
     ) -> None:
         with self._lock:
-            if key in self._jobs:
+            if self._closing or key in self._jobs:
                 return
-            job = _Job(pcm16, sample_rate_hz, language)
+            recording = key if isinstance(key, EmotionRecording) else None
+            if recording is not None and (
+                account_id, recording.session_id, recording.client_turn_id, recording.generation
+            ) in self._delivered:
+                return
+            job = _Job(pcm16, sample_rate_hz, language, recording, account_id)
             self._jobs[key] = job
             unbound = [k for k, held in self._jobs.items() if not held.bound]
             for evicted in unbound[: max(0, len(unbound) - self._max_held)]:
                 old = self._jobs.pop(evicted)
                 old.dropped = True
                 self._counts["evicted"] += 1
+                self._discard(old, "capacity")
                 if old in self._waiting:
                     self._waiting.remove(old)
                     old.pcm16 = b""
                     self._done()
-            if self._closing:
-                return
             self._busy += 1
             self._waiting.append(job)
-            while len(self._waiting) > self._max_waiting:
+            # Hand-offs to idle socket clients do not consume a waiting position.
+            available = self._claim_limit - self._active if self._clients is not None else 0
+            while len(self._waiting) > self._max_waiting + available:
                 self._give_way(self._waiting.popleft())
             self._wake.notify()
 
     def _give_way(self, job: _Job) -> None:
         """Drop a waiting analysis and its audio; the caller holds the lock."""
         job.pcm16 = b""
-        reason = self._while_waiting("busy")
+        reason = self._pending_state or "busy"
         job.reading = Reading(reason)
         self._counts[f"dropped.{reason}"] += 1
+        self._discard(job, "queue_full")
         if job.bound:
             self._jobs = {k: v for k, v in self._jobs.items() if v is not job}
         self._done()
 
-    def _while_waiting(self, ready_reason: str) -> str:
+    def _client_state(self) -> str | None:
         state = getattr(self._analyser, "availability", None)
         if state in ("starting", "unavailable"):
             return cast(str, state)
-        return ready_reason if getattr(self._analyser, "ready", True) else "starting"
+        return None if getattr(self._analyser, "ready", True) else "starting"
 
     def at_boundary(self, key: Hashable | None, anchor: object) -> Reading:
-        with self._lock:
-            job = self._jobs.get(key) if key is not None else None
-            if key is None or job is None or job.bound:
-                self._counts["boundary.not_analysed"] += 1
-                return Reading("not_analysed")
-            if anchor is None:
-                del self._jobs[key]
-                job.dropped = True
-                self._counts["boundary.unavailable"] += 1
-                return Reading("unavailable")
-            if job.reading is None:
-                job.bound, job.anchor = True, anchor
-                reason = self._while_waiting("not_ready")
-                self._counts[f"boundary.{reason}"] += 1
-                return Reading(reason)
-            del self._jobs[key]
-            reading = job.reading
-            self._counts[f"boundary.{reading.status}"] += 1
-            self._write(anchor, reading)
+        with broad_span("voice.ser_boundary", component="voice", operation="ser_lookup"):
+            started = clock.now()
+            with self._lock:
+                reading, result = self._lookup(key, anchor)
+            elapsed = clock.measure(started)
+            if elapsed is None:
+                clock.record_clock_refusal()
+            else:
+                telemetry.record_metric("therapy_ser_boundary_seconds", elapsed, {"result": result})
             return reading
+
+    def _lookup(self, key: Hashable | None, anchor: object) -> tuple[Reading, str]:
+        job = self._jobs.get(key) if key is not None else None
+        if key is None or job is None or job.bound:
+            self._counts["boundary.not_analysed"] += 1
+            return Reading("not_analysed"), "miss"
+        if anchor is None:
+            del self._jobs[key]
+            job.dropped = True
+            self._counts["boundary.unavailable"] += 1
+            self._discard(job, "stale_claim")
+            return Reading("unavailable"), "miss"
+        if (recording := job.recording) is not None:
+            self._delivered[(job.account_id, recording.session_id, recording.client_turn_id, recording.generation)] = None
+            if len(self._delivered) > self._max_held:
+                self._delivered.popitem(last=False)
+        if job.reading is None:
+            job.bound, job.anchor = True, anchor
+            reason = self._pending_state or "not_ready"
+            self._counts[f"boundary.{reason}"] += 1
+            return Reading(reason), "pending"
+        del self._jobs[key]
+        reading = job.reading
+        self._counts[f"boundary.{reading.status}"] += 1
+        self._write(anchor, reading)
+        return reading, "hit" if reading.record is not None else "miss"
 
     def wait_idle(self, timeout: float) -> bool:
         with self._idle:
@@ -528,11 +645,15 @@ class EmotionReadings:
         with self._lock:
             self._closing = True
             while self._waiting:
-                self._waiting.popleft().pcm16 = b""
+                cancelled = self._waiting.popleft()
+                self._discard(cancelled, "cancelled")
+                cancelled.pcm16 = b""
                 self._done()
             self._wake.notify_all()
         self._analyser.close()
         self._worker.join(5)
+        if self._clients is not None:
+            self._clients.shutdown(wait=True)
         self._writer.shutdown(wait=True, cancel_futures=False)
 
     def _run(self) -> None:
@@ -542,18 +663,32 @@ class EmotionReadings:
                 target=self._warm_up, args=(warm_up,), name="emotion-start", daemon=True
             ).start()
         while (job := self._next()) is not None:
-            reading = None if job.dropped else self._read(job)
-            with self._lock:
-                job.pcm16 = b""
-                if reading is None:
-                    self._done()
-                    continue
-                self._counts[f"analysed.{reading.status}"] += 1
-                job.reading = reading
-                if job.bound and not job.dropped:
-                    self._jobs = {k: v for k, v in self._jobs.items() if v is not job}
-                    self._write(job.anchor, reading)
+            if self._clients is None:
+                self._process(job)
+            else:
+                self._clients.submit(self._process, job)
+
+    def _process(self, job: _Job) -> None:
+        self._pending_state = self._client_state()
+        reading = None if job.dropped else self._read(job)
+        with self._lock:
+            self._active -= 1
+            self._wake.notify()
+            job.pcm16 = b""
+            if reading is None:
                 self._done()
+                return
+            self._counts[f"analysed.{reading.status}"] += 1
+            if not job.terminal:
+                status = reading.status if reading.status in _SER_STATUSES or reading.status == "unusable" else "unavailable"
+                self._terminal(job, status)
+                if status == "unavailable":
+                    telemetry.record_metric("therapy_ser_shed_total", 1, {"reason": "sidecar_down"})
+            job.reading = reading
+            if job.bound and not job.dropped:
+                self._jobs = {k: v for k, v in self._jobs.items() if v is not job}
+                self._write(job.anchor, reading)
+            self._done()
 
     @staticmethod
     def _warm_up(warm_up: Callable[[], object]) -> None:
@@ -564,16 +699,46 @@ class EmotionReadings:
 
     def _next(self) -> _Job | None:
         with self._wake:
-            self._wake.wait_for(lambda: self._waiting or self._closing)
-            return None if self._closing else self._waiting.popleft()
+            self._wake.wait_for(lambda: self._closing or (self._waiting and self._active < self._claim_limit))
+            if self._closing:
+                return None
+            self._active += 1
+            return self._waiting.popleft()
+
+    @staticmethod
+    def _terminal(job: _Job, status: str) -> None:
+        if not job.terminal:
+            job.terminal = True
+            telemetry.record_metric("therapy_ser_turns_total", 1, {"path": job.path, "status": status})
+
+    def _discard(self, job: _Job, reason: str) -> None:
+        self._terminal(job, "shed")
+        telemetry.record_metric("therapy_ser_shed_total", 1, {"reason": reason})
 
     def _read(self, job: _Job) -> Reading:
         try:
-            record = (
-                self._analyser.analyze(job.pcm16, job.sample_rate_hz)
-                if job.language is None
-                else self._analyser.analyze(job.pcm16, job.sample_rate_hz, language=job.language)
-            )
+            claim = getattr(self._analyser, "analyze_recording", None)
+            if job.recording is not None and callable(claim):
+                analyze = cast(Callable[[str, EmotionRecording, bytes, str | None], tuple[str, dict[str, object]]], claim)
+                job.path, record = analyze(job.account_id, job.recording, job.pcm16, job.language)
+            else:
+                job.path = "offline"
+                record = (
+                    self._analyser.analyze(job.pcm16, job.sample_rate_hz)
+                    if job.language is None
+                    else self._analyser.analyze(job.pcm16, job.sample_rate_hz, language=job.language)
+                )
+        except AnalysisShed as exc:
+            with self._lock:
+                if not job.dropped:
+                    job.path = exc.path
+                    if exc.reason == "stale_claim":
+                        # The socket owner already accepted another claim for this turn.
+                        job.terminal = True
+                        telemetry.record_metric("therapy_ser_shed_total", 1, {"reason": "stale_claim"})
+                    else:
+                        self._discard(job, exc.reason)
+            return Reading("busy" if exc.reason in ("queue_full", "capacity") else "unavailable")
         except AnalyserStarting:
             return Reading("starting")
         except Exception:
@@ -587,6 +752,7 @@ class EmotionReadings:
             return
         if self._pending_writes >= MAX_WAITING + 1:
             self._counts["dropped.store_busy"] += 1
+            telemetry.record_metric("therapy_ser_shed_total", 1, {"reason": "store_busy"})
             return
         record = dict(reading.record)
         self._pending_writes += 1
@@ -598,14 +764,19 @@ class EmotionReadings:
             self._busy -= 1
 
     def _store_one(self, anchor: object, record: dict[str, object]) -> None:
+        reason = "stale_claim"
         try:
             inserted = self._store(anchor, record)
             stored = type(inserted) is int and inserted > 0
         except Exception:
+            reason = "store_busy"
             stored = False
         with self._lock:
             if stored:
                 self._counts["stored"] += 1
+            else:
+                self._counts[f"dropped.{reason}"] += 1
+                telemetry.record_metric("therapy_ser_shed_total", 1, {"reason": reason})
             self._pending_writes -= 1
             self._done()
 

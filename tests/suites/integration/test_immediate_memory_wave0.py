@@ -838,7 +838,7 @@ def test_r2_excluded_typed_primary_never_settles_and_tone_anchors_use_identity(
     assert observed == []
     assert not any(r["answers_turn_id"] == rows[0]["id"] for r in rows)
 
-    # 2. P2: relocate_notes uses object identity (repeated words) and reorder_by_orders moves leading anchored notes.
+    # Repeated words and reordered rows keep their own tone notes.
     ctx = DialogueContext(LLMContext(messages=[{"role": "system", "content": "Persona."}]))
     for rid, role, words in [
         (1, "user", "I know"),
@@ -863,7 +863,9 @@ def test_r2_excluded_typed_primary_never_settles_and_tone_anchors_use_identity(
     relay.prepare_voice_reply(req)
     handoff = p._provider_request(req).context  # pyright: ignore[reportPrivateUsage]
     contents = [str(m.get("content")) for m in handoff.get_messages() if isinstance(m, dict)]
-    assert contents.index("What happened?") < contents.index(tone_line)
+    tone_index = contents.index(tone_line)
+    assert contents.index("What happened?") < tone_index
+    assert contents[tone_index + 1] == "It's tomorrow."
 
     ctx2 = DialogueContext(LLMContext(messages=[{"role": "system", "content": "Persona."}]))
     ctx2.install_words(1, "user", "later", order_key=(1,))
@@ -1286,6 +1288,7 @@ def test_r7_two_recordings_preserve_answer_ownership(
     from therapy.integrations.pipecat import pipeline as p
     from therapy.memory.store import MemoryStore
 
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(p, "SmallWebRTCTransport", vp._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
     v1_text = "My dog is called Thor."
@@ -1358,6 +1361,7 @@ def test_r6_exhausted_absorb_preserves_answer_ownership(
     from therapy.integrations.pipecat import pipeline as p
     from therapy.memory.store import MemoryStore, RowDict
 
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setattr(p, "SmallWebRTCTransport", vp._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
     monkeypatch.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
     v1_text = "My dog is called Thor."
@@ -1413,6 +1417,7 @@ def test_r8_takeover_commit_position_and_voice_publish_without_postcommit_read(
     from therapy.integrations.pipecat import pipeline as p
     from therapy.memory.store import MemoryStore
 
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     # 1. R8 P1 #1: Taking over an unfinished typed-batch reply retains Q2 and Q3 in the replacement request and SQLite.
     d1 = data_dir / "takeover"
     d1.mkdir()
@@ -1723,6 +1728,7 @@ def test_r8_http_pending_note_conflict_offloop_and_bounded_reads(
     sub_batch.mkdir()
     with monkeypatch.context() as mp:
         mp.setenv("THERAPY_DATA_DIR", str(sub_batch))
+        mp.setenv("THERAPY_TEST_MODE", "1")
         mp.setattr(p, "SmallWebRTCTransport", vp._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
         mp.setattr(p, "_TYPED_VOICE_HOLD_DEADLINE_S", 0.35)
         mp.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
@@ -1774,6 +1780,7 @@ def test_r8_http_pending_note_conflict_offloop_and_bounded_reads(
     sub_abs.mkdir()
     with monkeypatch.context() as mp:
         mp.setenv("THERAPY_DATA_DIR", str(sub_abs))
+        mp.setenv("THERAPY_TEST_MODE", "1")
         mp.setattr(p, "SmallWebRTCTransport", vp._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
         mp.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
         store_a = MemoryStore(sub_abs)
@@ -2128,6 +2135,7 @@ def test_r9_http_cancellation_accurate_pending_note_and_blocked_worker_bounds(
     d_scan.mkdir()
     with monkeypatch.context() as mp:
         mp.setenv("THERAPY_DATA_DIR", str(d_scan))
+        mp.setenv("THERAPY_TEST_MODE", "1")
         mp.setattr(p, "SmallWebRTCTransport", vp._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
         mp.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
         st_s = MemoryStore(d_scan)
@@ -2176,6 +2184,7 @@ def test_r9_http_cancellation_accurate_pending_note_and_blocked_worker_bounds(
         d_tp.mkdir()
         with monkeypatch.context() as mp:
             mp.setenv("THERAPY_DATA_DIR", str(d_tp))
+            mp.setenv("THERAPY_TEST_MODE", "1")
             mp.setattr(p, "SmallWebRTCTransport", vp._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
             mp.setattr(p, "_TYPED_VOICE_HOLD_DEADLINE_S", 0.35)
             mp.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
@@ -2723,6 +2732,7 @@ def test_r10_cancellation_retry_observation_snapshot_and_absorb_contracts(
     d_abs.mkdir()
     with monkeypatch.context() as mp:
         mp.setenv("THERAPY_DATA_DIR", str(d_abs))
+        mp.setenv("THERAPY_TEST_MODE", "1")
         mp.setattr(p, "SmallWebRTCTransport", vp._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
         mp.setenv("THERAPY_RECONNECT_GRACE_SECS", "0.05")
         st_a = MemoryStore(d_abs)

@@ -1,0 +1,417 @@
+"""Concurrent users drive a single model through its production socket protocol."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import threading
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
+import pytest
+
+from tests.utils.fake_ser import StreamingModel, StreamingSession, ser_record
+
+PCM = b"\x00\x80\xff\x7f" * 3000
+KEY = ("account-a", "session", "same-turn", "generation")
+PROOF: dict[str, Any] = {"rate": 16_000, "samples": len(PCM) // 2, "digest": hashlib.sha256(PCM).hexdigest()}
+
+
+def test_late_language_claim_while_hop_held_gets_only_accepted_stream(tmp_path: Path) -> None:
+    asyncio.run(_exercise_late_claim(tmp_path))
+
+
+async def _exercise_late_claim(tmp_path: Path) -> None:
+    from therapy.perception import ser_streaming as ser
+
+    model = StreamingModel()
+    key = KEY
+    async with (
+        ser.StreamingService(model, batch=model).listen(tmp_path / "ser.sock"),
+        ser.SerClient(tmp_path / "ser.sock") as ingest,
+        ser.SerClient(tmp_path / "ser.sock") as worker,
+    ):
+        assert (await ingest.request("open", key, rate=16_000))["state"] == "open"
+        await ingest.request("push_pcm", key, pcm=PCM[:134], seq=0)
+        pushing = asyncio.create_task(ingest.request("push_pcm", key, pcm=PCM[134:], seq=1))
+        try:
+            assert await asyncio.to_thread(model.entered.wait, 2)
+            answer = await asyncio.wait_for(worker.request("claim", key, language="pt", **PROOF), 1)
+            assert answer["state"] == "pending"
+            assert not pushing.done()
+            assert model.sessions[0].language is None
+        finally:
+            model.release.set()
+            await pushing
+        await ingest.request("accepted_end", key, **PROOF)
+        async with asyncio.timeout(3):
+            while (answer := await worker.request("result", key))["state"] == "pending":
+                await asyncio.sleep(0.005)
+        assert answer["record"] == ser_record()
+        assert model.sessions[0].language == "pt"
+        assert model.sessions[0].heard == (np.frombuffer(PCM, dtype="<i2") / 32768.0).tolist()
+        assert model.sessions[0].closed
+        assert model.offline_calls == 0
+
+
+def test_single_stream_enforces_one_live_utterance_and_sheds_second_with_capacity(
+    tmp_path: Path,
+) -> None:
+    from therapy.perception.ser_streaming import SerClient, StreamingService
+
+    async def run() -> None:
+        path = tmp_path / "single.sock"
+        model = StreamingModel()
+        model.release.set()
+        async with (
+            StreamingService(model).listen(path),
+            SerClient(path) as first,
+            SerClient(path) as second,
+        ):
+            key1 = ("account-0", *KEY[1:])
+            key2 = ("account-1", *KEY[1:])
+            assert (await first.request("open", key1, rate=16_000))["state"] == "open"
+            # OSS is single-stream: a second concurrent utterance sheds cleanly with capacity.
+            refused = await second.request("open", key2, rate=16_000)
+            assert refused["state"] == "shed"
+            assert refused["reason"] == "capacity"
+            assert len(model.sessions) == 1
+
+            pcm = (1).to_bytes(2, "little") * 5200
+            proof: dict[str, Any] = {
+                "samples": 5200,
+                "digest": hashlib.sha256(pcm).hexdigest(),
+                "rate": 16_000,
+            }
+            assert (await first.request("push_pcm", key1, seq=0, pcm=pcm))["state"] == "pushed"
+            assert (await first.request("accepted_end", key1, **proof))["state"] == "accepted"
+            assert (await first.request("claim", key1, language="en", **proof))["state"] == "pending"
+            async with asyncio.timeout(2):
+                while (reply := await first.request("result", key1))["state"] == "pending":
+                    await asyncio.sleep(0)
+            assert reply["record"]["status"] == "ok"
+            assert (
+                await first.request("fallback", key1, pcm=pcm, language="en", rate=16_000)
+            )["reason"] == "stale_claim"
+            assert model.sessions[0].closed
+            assert len(model.sessions[0].heard) == 5200
+
+            # Once the first utterance settles, the next utterance opens immediately.
+            assert (await second.request("open", key2, rate=16_000))["state"] == "open"
+        assert all(s.closed for s in model.sessions)
+
+    asyncio.run(run())
+
+
+def test_oss_streaming_service_rejects_multi_stream_limit_and_extension_seam_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy import extensions
+    from therapy.perception.ser_streaming import StreamingService
+    from therapy.perception.ser_switch import stream_limit
+
+    with pytest.raises(ValueError, match="one live stream"):
+        StreamingService(StreamingModel(), limit=4)
+
+    # Without an extension, OSS always returns 1 regardless of env vars.
+    assert stream_limit({"THERAPY_SER_MAX_CONCURRENT_STREAMS": "8"}) == 1
+
+    ext = extensions.Extension(ser_stream_limit=lambda _env: 6)
+    monkeypatch.setattr(extensions, "_extensions", (ext,))
+    assert stream_limit({}) == 6
+
+    bad_ext = extensions.Extension(ser_stream_limit=lambda _env: 0)
+    monkeypatch.setattr(extensions, "_extensions", (bad_ext,))
+    with pytest.raises(ValueError, match="invalid SER stream limit"):
+        stream_limit({})
+
+
+@pytest.mark.parametrize("cause", ["digest", "sequence", "disconnect", "cancel", "expiry", "native_error"])
+def test_rejected_or_disconnected_turn_releases_its_slot(tmp_path: Path, cause: str) -> None:
+    from therapy.perception.ser_streaming import SerClient, StreamingService
+
+    class BrokenSession(StreamingSession):
+        def push_pcm(self, samples: npt.NDArray[np.float32], *, sample_rate_hz: int) -> None:
+            raise RuntimeError("bad model")
+
+    class FailingModel(StreamingModel):
+        def open_stream(self, *, language: str | None) -> StreamingSession:
+            session = BrokenSession(self, language)
+            self.sessions.append(session)
+            return session
+
+    async def run() -> None:
+        path = tmp_path / "cleanup.sock"
+        model = FailingModel() if cause == "native_error" else StreamingModel()
+        model.release.set()
+        idle_s = 0.25 if cause == "expiry" else 5.0
+        async with (
+            StreamingService(model, idle_s=idle_s).listen(path),
+            SerClient(path) as ingest,
+            SerClient(path) as neighbour,
+        ):
+            assert (await ingest.request("open", KEY, rate=16_000))["state"] == "open"
+            if cause == "digest":
+                await ingest.request("push_pcm", KEY, seq=0, pcm=PCM)
+                wrong: dict[str, Any] = {**PROOF, "digest": "a" * 64}
+                assert (await ingest.request("accepted_end", KEY, **wrong))["reason"] == "digest_mismatch"
+            elif cause == "sequence":
+                assert (await ingest.request("push_pcm", KEY, seq=2, pcm=PCM))["reason"] == "not_accepted"
+            elif cause == "disconnect":
+                await ingest.aclose()
+            elif cause == "cancel":
+                assert (await neighbour.request("cancel", KEY))["reason"] == "stale_claim"
+                assert (await ingest.request("cancel", KEY))["reason"] == "cancelled"
+            elif cause == "native_error":
+                assert (await ingest.request("push_pcm", KEY, seq=0, pcm=PCM))["reason"] == "sidecar_down"
+            else:
+                await ingest.request("push_pcm", KEY, seq=0, pcm=PCM)
+                await ingest.request("accepted_end", KEY, **PROOF)
+            async with asyncio.timeout(2):
+                while not model.sessions[0].closed:
+                    await asyncio.sleep(0.005)
+            fresh = ("fresh", *KEY[1:])
+            assert (await neighbour.request("open", fresh, rate=16_000))["state"] == "open"
+            assert (await neighbour.request("claim", KEY, language="en", **PROOF))["state"] == "miss"
+        assert all(session.closed for session in model.sessions)
+
+    asyncio.run(run())
+
+
+def test_unclaimed_old_finalizer_uses_only_a_matching_opening_hint(tmp_path: Path) -> None:
+    from therapy.perception.ser_streaming import SerClient, StreamingService
+
+    class OldSession(StreamingSession):
+        def finalize(self, *, reset: bool) -> dict[str, Any]:  # pyright: ignore[reportIncompatibleMethodOverride]
+            assert self.language == "es"
+            return {"kind": "final", "record": ser_record("language_unproven")}
+
+    class OldModel(StreamingModel):
+        def open_stream(self, *, language: str | None) -> StreamingSession:
+            session = OldSession(self, language)
+            self.sessions.append(session)
+            return session
+
+    async def run() -> None:
+        path = tmp_path / "old.sock"
+        model = OldModel()
+        model.release.set()
+        async with StreamingService(model).listen(path), SerClient(path) as client:
+            for i, opening_hint in enumerate((None, "en", "es")):
+                key = (str(i), *KEY[1:])
+                await client.request("open", key, rate=16_000, language=opening_hint)
+                await client.request("push_pcm", key, seq=0, pcm=PCM)
+                await client.request("accepted_end", key, **PROOF)
+                await client.request("claim", key, **PROOF, language="es")
+                async with asyncio.timeout(2):
+                    while (reply := await client.request("result", key))["state"] == "pending":
+                        await asyncio.sleep(0)
+                if opening_hint == "es":
+                    assert reply["record"] == ser_record("language_unproven")
+                else:
+                    assert reply["reason"] == "language_unavailable"
+                assert model.sessions[-1].closed
+
+    asyncio.run(run())
+
+
+def test_post_fallback_is_bounded_across_accounts_and_queued_audio_can_be_cancelled(tmp_path: Path) -> None:
+    from contextlib import AsyncExitStack
+
+    from therapy.perception.ser_streaming import SerClient, StreamingService
+
+    class Batch:
+        def __init__(self) -> None:
+            self.languages: list[str | None] = []
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def analyze(
+            self, samples: npt.NDArray[np.float32], *, sample_rate_hz: int, language: str | None
+        ) -> dict[str, object]:
+            self.languages.append(language)
+            self.entered.set()
+            assert self.release.wait(4)
+            return ser_record("language_unproven")
+
+    async def run() -> None:
+        path = tmp_path / "batch.sock"
+        model = Batch()
+        async with (
+            StreamingService(None, batch=model, native_timeout_s=0.02, per_audio_second=0).listen(path),
+            AsyncExitStack() as stack,
+        ):
+            clients = [await stack.enter_async_context(SerClient(path)) for _ in range(5)]
+            keys = [(str(i), *KEY[1:]) for i in range(5)]
+
+            async def post(i: int) -> dict[str, Any]:
+                return await clients[i].request("fallback", keys[i], rate=16_000, language="es", pcm=PCM)
+
+            first = asyncio.create_task(post(0))
+            try:
+                assert await asyncio.to_thread(model.entered.wait, 2)
+                others = [asyncio.create_task(post(i)) for i in (1, 2)]
+                # The server processes requests in connection order. Observing
+                # both reservations avoids using a scheduling sleep as a gate.
+                async with asyncio.timeout(2):
+                    while (await clients[4].request("claim", keys[2], language="es", **PROOF)).get(
+                        "reason"
+                    ) != "stale_claim":
+                        await asyncio.sleep(0.005)
+                assert (await post(3))["reason"] == "queue_full"
+                await clients[1].aclose()
+                async with asyncio.timeout(0.5):
+                    while (await clients[4].request("claim", keys[1], language="es", **PROOF))[
+                        "state"
+                    ] != "miss":
+                        await asyncio.sleep(0.005)
+                async with asyncio.timeout(2):
+                    while (await clients[4].hello())["native_healthy"]:
+                        await asyncio.sleep(0.005)
+                assert model.languages == ["es"]
+            finally:
+                model.release.set()
+            assert (await first)["record"]["status"] == "language_unproven"
+            replies = await asyncio.gather(*others, return_exceptions=True)
+            assert isinstance(replies[0], (OSError, ValueError))
+            assert isinstance(replies[1], dict)
+            assert model.languages == ["es", "es"]
+            assert (await post(0))["reason"] == "stale_claim"
+
+    asyncio.run(run())
+
+
+def test_post_only_note_uses_the_loaded_stream_model_and_real_language_once(tmp_path: Path) -> None:
+    from therapy.perception.ser_streaming import SerClient, StreamingService
+
+    async def run() -> None:
+        model = StreamingModel()
+        model.release.set()
+        path = tmp_path / "post.sock"
+        async with StreamingService(model).listen(path), SerClient(path) as worker:
+            assert (await worker.request("claim", KEY, language="pt", **PROOF))["state"] == "miss"
+            result = await worker.request("fallback", KEY, pcm=PCM, language="pt", rate=16_000)
+            assert result["state"] == "result"
+            assert result["record"] == ser_record()
+            assert len(model.sessions) == 1
+            session = model.sessions[0]
+            assert session.closed
+            assert session.language == "pt"
+            assert session.heard == (np.frombuffer(PCM, dtype="<i2") / 32768.0).tolist()
+            assert (await worker.request("fallback", KEY, pcm=PCM, language="pt", rate=16_000))[
+                "reason"
+            ] == "stale_claim"
+
+    asyncio.run(run())
+
+
+def test_oversized_declared_push_is_refused_before_waiting_for_pcm(tmp_path: Path) -> None:
+    import json
+    import struct
+
+    from therapy.perception.ser_streaming import SerClient, StreamingService
+    from therapy.perception.ser_wire import MAX_PUSH_BYTES
+
+    async def run() -> None:
+        path = tmp_path / "size.sock"
+        async with StreamingService(StreamingModel()).listen(path):
+            reader, writer = await asyncio.open_unix_connection(path)
+            try:
+                header = json.dumps(
+                    {"op": "push_pcm", "key": KEY, "seq": 0, "payload_bytes": MAX_PUSH_BYTES + 2}
+                ).encode()
+                writer.write(struct.pack(">I", len(header)) + header)
+                await writer.drain()
+                assert await asyncio.wait_for(reader.read(1), 0.5) == b""
+                assert (await SerClient(path).hello())["native_healthy"] is True
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+    asyncio.run(run())
+
+
+def test_disconnect_during_native_hop_discards_queued_hops_before_native_returns(tmp_path: Path) -> None:
+    from therapy.perception.ser_streaming import SerClient, StreamingService
+    from therapy.perception.ser_wire import FIRST_HOP_BYTES, HOP_BYTES
+
+    async def run() -> None:
+        model = StreamingModel()
+        path = tmp_path / "queued.sock"
+        pcm = bytes(FIRST_HOP_BYTES + HOP_BYTES * 3)
+        proof: dict[str, Any] = {
+            "digest": hashlib.sha256(pcm).hexdigest(),
+            "rate": 16_000,
+            "samples": len(pcm) // 2,
+        }
+        async with StreamingService(model).listen(path), SerClient(path) as source, SerClient(path) as worker:
+            await source.request("open", KEY, rate=16_000)
+            sending = asyncio.create_task(source.request("push_pcm", KEY, seq=0, pcm=pcm))
+            try:
+                assert await asyncio.to_thread(model.entered.wait, 2)
+                assert (await worker.request("claim", KEY, language="pt", **proof))["state"] == "pending"
+                await source.aclose()
+                async with asyncio.timeout(0.5):
+                    while (reply := await worker.request("result", KEY))["state"] == "pending":
+                        await asyncio.sleep(0.005)
+                assert reply["reason"] == "cancelled"
+                assert not model.sessions[0].closed, "must serialize close with the in-flight native call"
+            finally:
+                model.release.set()
+                await asyncio.gather(sending, return_exceptions=True)
+        assert len(model.sessions[0].heard) == FIRST_HOP_BYTES // 2
+        assert model.sessions[0].closed
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stop", ["deadline", "cancel", "close"])
+def test_full_fallback_leaves_a_peer_that_never_reads_before_it_is_released(
+    tmp_path: Path, stop: str
+) -> None:
+    import socket
+
+    from therapy.perception.ser_wire import MAX_AUDIO_BYTES, SerClient
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        path = tmp_path / "unread.sock"
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            listener.setblocking(False)
+            listener.bind(str(path))
+            listener.listen()
+            client = SerClient(path, timeout_s=0.1 if stop == "deadline" else 10)
+            sending = asyncio.create_task(
+                client.request("fallback", KEY, pcm=bytes(MAX_AUDIO_BYTES), rate=16_000)
+            )
+            peer, _ = await loop.sock_accept(listener)
+            tasks: set[asyncio.Task[Any]] = {sending}
+            with peer:
+                try:
+                    # MSG_PEEK proves this peer received bytes without making any space for the sender.
+                    async with asyncio.timeout(1):
+                        while True:
+                            try:
+                                assert peer.recv(1, socket.MSG_PEEK)
+                                break
+                            except BlockingIOError:
+                                await asyncio.sleep(0)
+                    if stop == "cancel":
+                        sending.cancel()
+                    elif stop == "close":
+                        tasks.add(asyncio.create_task(client.aclose()))
+                    _, waiting = await asyncio.wait(tasks, timeout=0.7)
+                    assert not waiting, "closing tried to flush buffered PCM to the held peer"
+                    if stop == "deadline":
+                        assert isinstance(sending.exception(), TimeoutError)
+                    if stop == "cancel":
+                        assert sending.cancelled()
+                finally:
+                    peer.close()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    await client.aclose()
+
+    asyncio.run(run())
