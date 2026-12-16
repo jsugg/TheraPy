@@ -79,7 +79,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from enum import Enum
-from functools import partial, wraps
+from functools import cache, partial, wraps
 from pathlib import Path
 from time import time as _recovery_wall_time
 from types import CoroutineType, TracebackType
@@ -159,7 +159,11 @@ from pipecat.pipeline.worker import (
     PipelineParams,
     PipelineWorker,
 )
-from pipecat.processors.aggregators.llm_context import LLMContext, LLMContextMessage
+from pipecat.processors.aggregators.llm_context import (
+    LLMContext,
+    LLMContextMessage,
+    LLMSpecificMessage,
+)
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMAssistantAggregator,
     LLMUserAggregator,
@@ -395,6 +399,7 @@ if TYPE_CHECKING:
     from onnxruntime import InferenceSession
     from openai import AsyncOpenAI, AsyncStream
     from openai.types.chat import ChatCompletionChunk, ChatCompletionMessageParam
+    from pipecat.adapters.services.anthropic_adapter import AnthropicLLMAdapter
     from pipecat.adapters.services.open_ai_adapter import OpenAILLMInvocationParams
     from pipecat.services.ollama.llm import OLLamaLLMService
     from pipecat.services.openai.base_llm import BaseOpenAILLMService
@@ -14714,6 +14719,51 @@ def _streaming_route_service(route: LLMRoute, account_id: str | None) -> FramePr
     )
 
 
+def _signed_thought(message: LLMContextMessage) -> bool | None:
+    """True for a replayable thought, False for a broken one, None for anything else."""
+    if not isinstance(message, LLMSpecificMessage):
+        return None
+    payload: object = message.message
+    if not isinstance(payload, dict):
+        return None
+    thought = cast("dict[str, object]", payload)
+    if thought.get("type") != "thought":
+        return None
+    signature = thought.get("signature")
+    return isinstance(thought.get("text"), str) and isinstance(signature, str) and bool(signature)
+
+
+@cache
+def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
+    """Replay signed thinking blocks whose text is empty.
+
+    Claude's default thinking display streams thinking with empty text and a
+    real signature. Pipecat 1.5.0 converts a thought only when its text is
+    truthy, so it sent the stored thought on as a dict without a role and the
+    next turn failed with KeyError('role') before any request. A thought
+    without a signature cannot be replayed and is left out.
+    """
+    from anthropic.types.message_param import MessageParam
+    from pipecat.adapters.services.anthropic_adapter import AnthropicLLMAdapter
+
+    class SignedThoughtAdapter(AnthropicLLMAdapter):
+        def get_messages(
+            self, context: LLMContext, *, truncate_large_values: bool = False,
+        ) -> list[LLMContextMessage]:
+            messages = super().get_messages(context, truncate_large_values=truncate_large_values)
+            return [message for message in messages if _signed_thought(message) is not False]
+
+        def _from_anthropic_specific_message(self, message: LLMSpecificMessage) -> MessageParam:
+            if _signed_thought(message):
+                thought = cast("dict[str, str]", message.message)
+                return {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": thought["text"], "signature": thought["signature"]},
+                ]}
+            return super()._from_anthropic_specific_message(message)
+
+    return SignedThoughtAdapter
+
+
 def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = None) -> FrameProcessor:
     """Provider-agnostic LLM factory: claude first, swappable.
 
@@ -14763,6 +14813,8 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
         )
 
         class RoutedAnthropicLLMService(AnthropicLLMService):
+            adapter_class = _signed_thought_adapter()
+
             async def cleanup(self) -> None:
                 try:
                     await super().cleanup()
@@ -14770,12 +14822,15 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                     await client.close()
 
         thinking = route.thinking_mode if route else os.getenv("THERAPY_LLM_THINKING_MODE", "off")
-        anthropic_extra: dict[str, object] = {
-            "thinking": {"type": "adaptive" if thinking == "adaptive" else "disabled"},
-        }
-        settings = AnthropicLLMService.Settings(
-            model=model or llm_defaults.ANTHROPIC_MODEL, extra=anthropic_extra,
-        )
+        anthropic_model = model or llm_defaults.ANTHROPIC_MODEL
+        anthropic_extra: dict[str, object]
+        if llm_defaults.anthropic_thinking_always_on(anthropic_model):
+            anthropic_extra = {"thinking": {"type": "adaptive"}}
+            if thinking != "adaptive":
+                anthropic_extra["output_config"] = {"effort": "low"}
+        else:
+            anthropic_extra = {"thinking": {"type": "adaptive" if thinking == "adaptive" else "disabled"}}
+        settings = AnthropicLLMService.Settings(model=anthropic_model, extra=anthropic_extra)
         if route is not None and route.max_tokens is not None:
             settings.max_tokens = route.max_tokens
         return RoutedAnthropicLLMService(api_key=key, client=client, settings=settings)
