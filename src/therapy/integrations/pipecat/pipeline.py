@@ -6742,6 +6742,24 @@ class _ReplyRequestFrame(LLMContextFrame, UninterruptibleFrame):
     voice_turns: tuple[_VoiceReplyTurn, ...] = ()
     voice_language_base: ReplyLanguageBaseline | None = None
     voice_reply_language: str | None = None
+    #: Unkeyed voice turn row IDs whose pending-dispatch exclusion marker is
+    #: owned by this request (carried across floor-hold takeovers).
+    pending_unkeyed_turn_ids: tuple[int, ...] = ()
+
+
+def _request_unkeyed_ids(request: _ReplyRequestFrame | None) -> tuple[int, ...]:
+    """Return every row ID whose unkeyed-turn exclusion marker `request` owns."""
+    if request is None:
+        return ()
+    return tuple(
+        dict.fromkeys(
+            (
+                *request.pending_unkeyed_turn_ids,
+                *request.covered_turn_ids,
+                *(vt.row for vt in request.voice_turns),
+            )
+        )
+    )
 
 
 class _ReconnectCourtesyRequestFrame(_ReplyRequestFrame):
@@ -8159,6 +8177,11 @@ class UserTurnAssembler(FrameProcessor):
                                 *extra_typed_covered,
                                 *absorbed_covered,
                             )
+                        )
+                    )
+                    request.pending_unkeyed_turn_ids = tuple(
+                        dict.fromkeys(
+                            turn.id for cid, _, turn in committed if cid is None
                         )
                     )
                     if (
@@ -10131,6 +10154,17 @@ class _ForegroundReplyDeadline(FrameProcessor):
                 turns = {turn.row: turn for request in (*parents, frame) for turn in request.voice_turns}
                 frame.voice_turns = tuple(turns[row] for row in sorted(turns))
                 frame.voice_language_base = parents[0].voice_language_base
+        carried_unkeyed = tuple(
+            dict.fromkeys(
+                (
+                    *_request_unkeyed_ids(held),
+                    *_request_unkeyed_ids(previous),
+                    *frame.pending_unkeyed_turn_ids,
+                )
+            )
+        )
+        if carried_unkeyed:
+            frame.pending_unkeyed_turn_ids = carried_unkeyed
         if self._floor is not None:
             self._floor.amend(generation, frame)
 
@@ -10143,14 +10177,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
         ):
             generation = _reply_generation(frame)
             unkeyed_candidates = (
-                tuple(
-                    dict.fromkeys(
-                        (
-                            *frame.covered_turn_ids,
-                            *(vt.row for vt in frame.voice_turns),
-                        )
-                    )
-                )
+                _request_unkeyed_ids(frame)
                 if isinstance(frame, _ReplyRequestFrame)
                 else ()
             )
@@ -10177,8 +10204,24 @@ class _ForegroundReplyDeadline(FrameProcessor):
                             generation, lambda: self._floor_holds(generation)
                         )
                     ):
-                        self._floor_held(generation)
-                        self._carry_what_it_took_over(generation, frame)
+                        held_taken = self._finalizer.taken_from_the_floor
+                        try:
+                            self._floor_held(generation)
+                            self._carry_what_it_took_over(generation, frame)
+                        except BaseException:
+                            unkeyed_candidates = tuple(
+                                dict.fromkeys(
+                                    (
+                                        *unkeyed_candidates,
+                                        *_request_unkeyed_ids(
+                                            held_taken.request
+                                            if held_taken is not None
+                                            else None
+                                        ),
+                                    )
+                                )
+                            )
+                            raise
                         unkeyed_settled = True
                         return
                 if (
@@ -10336,8 +10379,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
                             dict.fromkeys(
                                 (
                                     *released_ids,
-                                    *taken.request.covered_turn_ids,
-                                    *(vt.row for vt in taken.request.voice_turns),
+                                    *_request_unkeyed_ids(taken.request),
                                 )
                             )
                         )
@@ -16961,7 +17003,12 @@ async def run_bot(
                 )
             except Exception:
                 _persisted("observation", "error")
-                if not accepted_intake:
+                # An unkeyed voice turn is already durable with
+                # `pending_observation=True` and has no client replay; letting
+                # the derived observation error escape before `_persist_and_confirm`
+                # would hide the user's transcript. Keep the observation pending
+                # for background/startup repair and let the committed turn publish.
+                if client_turn_id is not None and not accepted_intake:
                     raise
             else:
                 _persisted("observation", "success")
@@ -19385,18 +19432,7 @@ async def run_bot(
         held = floor_hold.take()
         if held is None:
             return
-        held_unkeyed = (
-            tuple(
-                dict.fromkeys(
-                    (
-                        *held.request.covered_turn_ids,
-                        *(vt.row for vt in held.request.voice_turns),
-                    )
-                )
-            )
-            if held.request is not None
-            else ()
-        )
+        held_unkeyed = _request_unkeyed_ids(held.request)
         if reply_ledger.obligation(held.generation) is None:
             if held_unkeyed:
                 _release_unkeyed_voice_turns(held_unkeyed, wake_reconnect=True)

@@ -1928,6 +1928,19 @@ def test_kokoro_usage_waits_for_first_nonempty_pcm_on_delegated_and_native_paths
         assert any(
             isinstance(f, TTSAudioRawFrame) and bool(f.audio) for f in frames_ok
         )
+        # 4. Generator closed immediately upon receiving the first nonempty PCM frame
+        # (barge-in / interruption at first audio) -> still emits exactly one report.
+        v_cut = _make_voice([b"", b"\x10\x00" * 16, b"\x10\x00" * 16])
+        gen = v_cut.run_tts("Cut at first audio.", f"ctx-{mode}-cut")
+        got_first_pcm = False
+        try:
+            async for frame in gen:
+                if isinstance(frame, TTSAudioRawFrame) and bool(frame.audio):
+                    got_first_pcm = True
+                    break
+        finally:
+            await gen.aclose()
+        assert got_first_pcm
         await pipeline.drain_tts_usage_reports()
 
     asyncio.run(run_cases())
@@ -1937,6 +1950,7 @@ def test_kokoro_usage_waits_for_first_nonempty_pcm_on_delegated_and_native_paths
         for r in reports
     ] == [
         ("acct-ko", "kokoro", "kokoro", "local-tts", ko_stamp, len("Real Kokoro audio.")),
+        ("acct-ko", "kokoro", "kokoro", "local-tts", ko_stamp, len("Cut at first audio.")),
     ], f"{mode} path emitted unexpected usage reports: {reports!r}"
 
 
