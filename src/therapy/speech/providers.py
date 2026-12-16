@@ -200,9 +200,7 @@ def _classify_pending_tag(pending: str, *, after_word: bool) -> _PendingClass:
         is_close = typing.group(1) is not None
         raw_name = typing.group(2).lower()
         if raw_name in _SSML_TAG_ATTRS:
-            if is_close:
-                return "drop_if_unfinished"
-            if raw_name not in _SSML_SINGLE_TAGS and not after_word:
+            if is_close or raw_name not in _SSML_SINGLE_TAGS:
                 return "drop_if_unfinished"
             return "keep_buffering"
         if any(name.startswith(raw_name) for name in _SSML_TAG_ATTRS):
@@ -218,9 +216,7 @@ def _classify_pending_tag(pending: str, *, after_word: bool) -> _PendingClass:
         return "drop_if_unfinished" if rest.strip() == "" else "release"
     stripped_rest = rest.strip()
     if stripped_rest == "":
-        if tag_name in _SSML_SINGLE_TAGS or after_word:
-            return "keep_buffering"
-        return "drop_if_unfinished"
+        return "keep_buffering" if tag_name in _SSML_SINGLE_TAGS else "drop_if_unfinished"
     if rest.lstrip() == "/":
         return "keep_buffering" if after_word and tag_name in _SSML_SINGLE_TAGS else "drop_if_unfinished"
     allowed = _SSML_TAG_ATTRS[tag_name]
@@ -312,17 +308,24 @@ class MarkupStreamSanitizer:
         out: list[str] = []
         for ch in chunk:
             if self._discarding:
+                if self._in_quote is not None:
+                    if ch == "<":
+                        self._modified = True
+                        self._emit_separator_if_needed(out)
+                        self._clear_pending()
+                        self._opened_after_word = False
+                        self._pending = ch
+                        continue
+                    if ch == self._in_quote:
+                        self._in_quote = None
+                        self._discard_last_non_ws = ch
+                    continue
                 if ch in "<＜":
                     self._modified = True
                     self._emit_separator_if_needed(out)
                     self._clear_pending()
                     self._opened_after_word = False
                     self._pending = ch
-                    continue
-                if self._in_quote is not None:
-                    if ch == self._in_quote:
-                        self._in_quote = None
-                        self._discard_last_non_ws = ch
                     continue
                 if ch in "\"'" and self._discard_last_non_ws == "=":
                     self._in_quote = ch
@@ -447,9 +450,17 @@ def neutralize_markup(text: str) -> str:
     )
     if no_brackets != stripped:
         modified = True
+        stripped = no_brackets
+    if modified:
+        for _ in range(8):
+            sanitizer.reset()
+            next_pass = sanitizer.feed(stripped) + sanitizer.flush()
+            if not sanitizer.take_modified():
+                break
+            stripped = next_pass
     if not modified:
         return text
-    collapsed = " ".join(no_brackets.split())
+    collapsed = " ".join(stripped.split())
     cleaned = _SPACE_AFTER_OPENING.sub(r"\1", _SPACE_BEFORE_CLOSING.sub(r"\1", collapsed))
     for idx, url in enumerate(urls):
         cleaned = cleaned.replace(f"\ue000{idx}\ue001", url)
