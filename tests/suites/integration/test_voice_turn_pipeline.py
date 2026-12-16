@@ -25536,6 +25536,94 @@ def test_reconnect_continuation_excludes_in_flight_unkeyed_voice_turn_before_fin
     assert targets[1] == pipeline.ReplyTarget(answers_turn_id=owed)
 
 
+def test_unkeyed_voice_turn_post_commit_observation_error_recovers_via_reconnect_continuation(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    """If `user_model.add_observation()` raises after SQLite commits an unkeyed
+    voice turn, the pending unkeyed-turn exclusion marker must be released so
+    reconnect continuation recovers and answers the committed turn instead of
+    skipping it forever."""
+    from therapy.knowledge.user_model import UserModel
+
+    del data_dir
+    store = MemoryStore()
+    session = store.create_session()
+    old_words, fresh_words = "Older unanswered question.", "Committed unkeyed voice turn."
+    _ = store.add_turn(session, "user", "text", "en", old_words)
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
+    _answers_by_name(monkeypatch)
+
+    audio, filed, stop, obs_failed = (asyncio.Event() for _ in range(4))
+    input_frame = _RecordingInput.process_frame
+    aggregator = pipeline._ReplayAwareLLMUserAggregator  # pyright: ignore[reportPrivateUsage]
+    transcription = aggregator._handle_transcription  # pyright: ignore[reportPrivateUsage]
+    real_add_observation = UserModel.add_observation
+    failed_once = [False]
+
+    async def inject(self: _RecordingInput, frame: Frame, direction: FrameDirection) -> None:
+        await input_frame(self, frame, direction)
+        if isinstance(frame, StartFrame):
+            async def supply_speech() -> None:
+                await audio.wait()
+                await self.push_frame(VADUserStartedSpeakingFrame(start_secs=0.2))
+                await self.push_frame(TranscriptionFrame(fresh_words, "owner", "2026-07-25T00:00:00Z"))
+                await stop.wait()
+                await self.push_frame(pipeline.HeldTurnFinishedFrame())
+                await self.push_frame(UserStoppedSpeakingFrame())
+
+            self.create_task(supply_speech(), "obs-failure-recovery-speech")  # pyright: ignore[reportUnknownMemberType]
+
+    async def receive(
+        self: pipeline._ReplayAwareLLMUserAggregator, frame: TranscriptionFrame,  # pyright: ignore[reportPrivateUsage]
+    ) -> None:
+        await transcription(self, frame)
+        if frame.text == fresh_words:
+            filed.set()
+
+    def failing_add_observation(
+        self: UserModel, text: str, *args: object, **kwargs: object,
+    ) -> object:
+        if text == fresh_words and not failed_once[0]:
+            failed_once[0] = True
+            obs_failed.set()
+            raise RuntimeError("injected observation failure after SQLite commit")
+        return real_add_observation(self, text, *args, **kwargs)
+
+    monkeypatch.setattr(_RecordingInput, "process_frame", inject)
+    monkeypatch.setattr(aggregator, "_handle_transcription", receive)
+    monkeypatch.setattr(UserModel, "add_observation", failing_add_observation)
+
+    async def deliver(handler: _AppMessageHandler, transport: object) -> None:
+        async with asyncio.timeout(pipeline.pending_turn_admission_budget_s()):
+            try:
+                audio.set()
+                await filed.wait()
+                await handler(transport, {"type": "client_ready"}, "test-client")
+                await _until(lambda: bool(_recorded_assistant_transcripts()), "first reply published", 5.0)
+                stop.set()
+                await asyncio.wait_for(obs_failed.wait(), timeout=5.0)
+                # Even though add_observation raised after commit, reconnect
+                # continuation must NOT skip the committed unkeyed voice turn.
+                await _until(
+                    lambda: len(_recorded_assistant_transcripts()) >= 2,
+                    "second reply published via reconnect continuation after add_observation failure",
+                    5.0,
+                )
+            finally:
+                audio.set()
+                stop.set()
+
+    _run_bot_with_delivery(
+        monkeypatch, deliver, new_session=False, resume_session_id=session,
+        resume_session_resolved=True, durable_voice=False, persona="luna",
+    )
+    assert failed_once[0] is True
+    assert len(_recorded_assistant_transcripts()) >= 2
+    assert store.owed_reconnect_reply(session) is None
+
+
 def exercise_reconnect_courtesy_yields_to_fresh_admission(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     from therapy.voice.fence import session_owner
 
