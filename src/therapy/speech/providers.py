@@ -72,21 +72,51 @@ _VOICE_SETTINGS: Final = {
     "style": 0.0,
     "use_speaker_boost": True,
 }
-_SSML_MULTI_TAG_NAMES: Final = (
-    r"(?:break|phoneme|speak|prosody|emphasis|say-as|sub|audio|voice|lang|mark|"
-    r"lexicon|metadata|desc|token|lookup)"
-)
-_SSML_SINGLE_TAG_NAMES: Final = r"(?:p|s|w)"
-SSML_SINGLE_TAGS: Final = frozenset({"p", "s", "w"})
+_SSML_TAG_ATTRS: Final[dict[str, tuple[str, ...]]] = {
+    "audio": (
+        "clipbegin", "clipend", "fetchhint", "fetchtimeout",
+        "maxage", "maxstale", "repeatcount", "repeatdur",
+        "soundlevel", "speed", "src",
+    ),
+    "break": ("strength", "time"),
+    "desc": ("xml:lang",),
+    "emphasis": ("level",),
+    "lang": ("onlangfailure", "xml:lang"),
+    "lexicon": ("fetchhint", "fetchtimeout", "id", "maxage", "maxstale", "type", "uri"),
+    "lookup": ("ref",),
+    "mark": ("name",),
+    "metadata": ("xml:lang",),
+    "p": ("xml:lang",),
+    "phoneme": ("alphabet", "ph"),
+    "prosody": ("contour", "duration", "pitch", "range", "rate", "volume"),
+    "s": ("xml:lang",),
+    "say-as": ("detail", "format", "interpret-as"),
+    "speak": ("onlangfailure", "version", "xml:lang", "xmlns"),
+    "sub": ("alias",),
+    "token": ("role", "xml:lang"),
+    "voice": (
+        "age", "gender", "languages", "name", "onvoicefailure",
+        "ordering", "required", "variant", "xml:lang",
+    ),
+    "w": ("role", "xml:lang"),
+}
+_SSML_SINGLE_TAGS: Final = frozenset({"p", "s", "w"})
+_SSML_NAMES: Final = "|".join(sorted(_SSML_TAG_ATTRS, key=len, reverse=True))
 _SSML_ATTR: Final = r"""\s+[A-Za-z_:][\w:.-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>]+)"""
-_SSML_ANY_TAG: Final = re.compile(
-    rf"</\s*(?P<close>{_SSML_MULTI_TAG_NAMES}|{_SSML_SINGLE_TAG_NAMES})\s*>"
-    rf"|<(?P<open>{_SSML_MULTI_TAG_NAMES}|{_SSML_SINGLE_TAG_NAMES})"
-    rf"(?P<attrs>(?:{_SSML_ATTR})*)\s*(?P<self>/)?>",
+_SSML_COMPLETE: Final = re.compile(
+    rf"</\s*(?:{_SSML_NAMES})\s*>|<(?:{_SSML_NAMES})(?:{_SSML_ATTR})*\s*/?>",
     re.IGNORECASE | re.ASCII,
 )
+_SSML_OPEN_HEAD: Final = re.compile(
+    rf"^[<＜](/\s*)?({_SSML_NAMES})(?=[\s/]|$)",
+    re.IGNORECASE | re.ASCII,
+)
+_SSML_NAME_TYPING: Final = re.compile(r"^[<＜](/\s*)?([A-Za-z][A-Za-z-]*)$", re.ASCII)
+_SSML_ATTR_NAME: Final = re.compile(r"[A-Za-z_:][\w:.-]*", re.ASCII)
+_GENERIC_TAG_PREFIX: Final = re.compile(r"^[<＜](?:/\s*$|/?[^\W\d_][\w'-]*\s*/?$)")
 _ANGLE_OPEN_TAG: Final = re.compile(r"(?<!\w)<([^\W\d_][\w'-]+)\s*/?>")
 _ANGLE_CLOSE_TAG: Final = re.compile(r"</([^\W\d_][\w'-]+)\s*>")
+_MARKUP_BUFFER_MAX: Final = 512
 _URL_TOKEN: Final = re.compile(r"https?://[^\s<>\"']+")
 _FULLWIDTH: Final = str.maketrans({"＜": "<", "＞": ">"})
 _SPACE_BEFORE_CLOSING: Final = re.compile(r"\s+([.,!?;:…»”’])")
@@ -154,75 +184,234 @@ def _trim_url_suffix(raw: str) -> tuple[str, str]:
     return raw[:end], raw[end:]
 
 
-def parse_ssml_tag(tag: str) -> tuple[Literal["open", "self", "close"], str, bool] | None:
-    """Classify one closed `<...>` token as an SSML open, self-closing, or close tag."""
-    match = _SSML_ANY_TAG.fullmatch(tag.translate(_FULLWIDTH))
-    if match is None:
-        return None
-    if (close_name := match.group("close")) is not None:
-        return ("close", close_name.lower(), False)
-    open_name = match.group("open")
-    assert open_name is not None
-    has_attrs = bool(match.group("attrs"))
-    kind: Literal["open", "self"] = "self" if match.group("self") is not None else "open"
-    return (kind, open_name.lower(), has_attrs)
+_PendingClass = Literal["commit_discard", "drop_if_unfinished", "keep_buffering", "release"]
 
 
-def strip_ssml(text: str) -> str:
-    """Single-pass stack-based SSML stripper.
+def _classify_pending_tag(pending: str, *, after_word: bool) -> _PendingClass:
+    """Classify an in-progress `<...` buffer before its closing `>` arrives."""
+    if pending in ("<", "＜"):
+        return "keep_buffering"
+    if _GENERIC_TAG_PREFIX.match(pending) is not None and not _SSML_OPEN_HEAD.match(pending):
+        # Covers `</`, `</ `, and generic single-token prefixes like `<don't` or `<whispering `.
+        if _SSML_NAME_TYPING.match(pending) is None:
+            return "keep_buffering"
+    typing = _SSML_NAME_TYPING.match(pending)
+    if typing is not None:
+        is_close = typing.group(1) is not None
+        raw_name = typing.group(2).lower()
+        if raw_name in _SSML_TAG_ATTRS:
+            if is_close:
+                return "drop_if_unfinished"
+            if raw_name not in _SSML_SINGLE_TAGS and not after_word:
+                return "drop_if_unfinished"
+            return "keep_buffering"
+        if any(name.startswith(raw_name) for name in _SSML_TAG_ATTRS):
+            return "keep_buffering"
+        return "keep_buffering" if not is_close or typing.group(1) == "/" else "release"
+    head = _SSML_OPEN_HEAD.match(pending)
+    if head is None:
+        return "keep_buffering" if _GENERIC_TAG_PREFIX.match(pending) is not None else "release"
+    is_close = head.group(1) is not None
+    tag_name = head.group(2).lower()
+    rest = pending[head.end() :]
+    if is_close:
+        return "drop_if_unfinished" if rest.strip() == "" else "release"
+    stripped_rest = rest.strip()
+    if stripped_rest == "":
+        if tag_name in _SSML_SINGLE_TAGS or after_word:
+            return "keep_buffering"
+        return "drop_if_unfinished"
+    if rest.lstrip() == "/":
+        return "keep_buffering" if after_word and tag_name in _SSML_SINGLE_TAGS else "drop_if_unfinished"
+    allowed = _SSML_TAG_ATTRS[tag_name]
+    pos = head.end()
+    length = len(pending)
+    while pos < length and pending[pos].isspace():
+        pos += 1
+    name_match = _SSML_ATTR_NAME.match(pending, pos)
+    if name_match is None:
+        return "release"
+    attr_lower = name_match.group(0).lower()
+    pos = name_match.end()
+    while pos < length and pending[pos].isspace():
+        pos += 1
+    if pos == length:
+        if tag_name in _SSML_SINGLE_TAGS:
+            if len(attr_lower) >= 3 and any(attr.startswith(attr_lower) for attr in allowed):
+                return "drop_if_unfinished"
+            return "keep_buffering"
+        if any(attr.startswith(attr_lower) for attr in allowed):
+            return "drop_if_unfinished"
+        return "keep_buffering"
+    if pending[pos] != "=":
+        return "release"
+    return "commit_discard"
 
-    Multi-letter SSML tags, attributed/self-closing single-letter tags, and
-    closing tags are always stripped. Bare single-letter openers (`<s>`, `<p>`,
-    `<w>`) are stripped only when matched on the stack by their closing tag,
-    preserving inline comparisons like `If x <s>z.` and
-    `If x <s>z, <s xml:lang="en-US">pause</s>.`.
+
+def _strip_complete_tag(tag: str, *, after_word: bool) -> str:
+    """Strip one completed `<...>` token (SSML tag or single-token generic angle tag)."""
+    folded = tag.translate(_FULLWIDTH)
+    if _SSML_COMPLETE.fullmatch(folded) is not None:
+        return " "
+    if not after_word and (open_match := _ANGLE_OPEN_TAG.fullmatch(folded)) is not None:
+        return f" {open_match.group(1)} "
+    if (close_match := _ANGLE_CLOSE_TAG.fullmatch(folded)) is not None:
+        return f" {close_match.group(1)} "
+    return tag
+
+
+class MarkupStreamSanitizer:
+    """Single character-level transducer shared by streaming and batch SSML sanitization.
+
+    Reserves the 19 W3C SSML 1.1 tag names (ASCII, case-insensitive, including
+    `<p>`, `<s>`, `<w>`) whenever they form complete tags. Recognizes ASCII and
+    fullwidth angle delimiters, releases non-viable prefixes immediately so
+    incomplete comparisons never stall streaming speech, and discards committed
+    attributed SSML tags in O(1) memory regardless of attribute length.
     """
-    folded = text.translate(_FULLWIDTH)
-    remove: list[tuple[int, int]] = []
-    stack: list[tuple[str, tuple[int, int] | None]] = []
-    for match in _SSML_ANY_TAG.finditer(folded):
-        if (close_name := match.group("close")) is not None:
-            tag = close_name.lower()
-            remove.append(match.span())
-            for idx in range(len(stack) - 1, -1, -1):
-                if stack[idx][0] == tag:
-                    _, deferred_span = stack.pop(idx)
-                    if deferred_span is not None:
-                        remove.append(deferred_span)
-                    break
-            continue
-        open_name = match.group("open")
-        assert open_name is not None
-        tag = open_name.lower()
-        has_attrs = bool(match.group("attrs"))
-        is_self = match.group("self") is not None
-        if tag in SSML_SINGLE_TAGS and not has_attrs and not is_self:
-            stack.append((tag, match.span()))
-        else:
-            remove.append(match.span())
-            if not is_self:
-                stack.append((tag, None))
-    if not remove:
-        return text
-    remove.sort()
-    parts: list[str] = []
-    cursor = 0
-    for start, end in remove:
-        parts.append(text[cursor:start])
-        parts.append(" ")
-        cursor = end
-    parts.append(text[cursor:])
-    return "".join(parts)
+
+    def __init__(self, *, after_word: bool = False) -> None:
+        self._pending = ""
+        self._opened_after_word = False
+        self._discarding = False
+        self._in_quote: str | None = None
+        self._discard_last_non_ws = ""
+        self._last_char = "a" if after_word else ""
+        self._modified = False
+
+    def reset(self) -> None:
+        self._clear_pending()
+        self._last_char = ""
+        self._modified = False
+
+    def take_modified(self) -> bool:
+        value = self._modified
+        self._modified = False
+        return value
+
+    def _clear_pending(self) -> None:
+        self._pending = ""
+        self._opened_after_word = False
+        self._discarding = False
+        self._in_quote = None
+        self._discard_last_non_ws = ""
+
+    def _enter_discard(self) -> None:
+        stripped = self._pending.rstrip()
+        self._discard_last_non_ws = stripped[-1] if stripped else ""
+        self._pending = ""
+        self._discarding = True
+        self._modified = True
+
+    def _emit_separator_if_needed(self, out: list[str]) -> None:
+        if self._last_char and not self._last_char.isspace():
+            out.append(" ")
+            self._last_char = " "
+
+    def feed(self, chunk: str) -> str:
+        out: list[str] = []
+        for ch in chunk:
+            if self._discarding:
+                if ch in "<＜":
+                    self._modified = True
+                    self._emit_separator_if_needed(out)
+                    self._clear_pending()
+                    self._opened_after_word = False
+                    self._pending = ch
+                    continue
+                if self._in_quote is not None:
+                    if ch == self._in_quote:
+                        self._in_quote = None
+                        self._discard_last_non_ws = ch
+                    continue
+                if ch in "\"'" and self._discard_last_non_ws == "=":
+                    self._in_quote = ch
+                    self._discard_last_non_ws = ch
+                    continue
+                if ch in ">＞":
+                    self._modified = True
+                    out.append(" ")
+                    self._last_char = ch
+                    self._clear_pending()
+                    continue
+                if not ch.isspace():
+                    self._discard_last_non_ws = ch
+                continue
+            if self._pending:
+                if ch in "<＜":
+                    kind = _classify_pending_tag(
+                        self._pending, after_word=self._opened_after_word
+                    )
+                    if kind in ("commit_discard", "drop_if_unfinished"):
+                        self._modified = True
+                        self._emit_separator_if_needed(out)
+                    else:
+                        out.append(self._pending)
+                        self._last_char = self._pending[-1]
+                    self._clear_pending()
+                    self._opened_after_word = self._last_char.isalnum() or self._last_char == "_"
+                    self._pending = ch
+                    continue
+                if ch in ">＞":
+                    self._pending += ch
+                    cleaned = _strip_complete_tag(
+                        self._pending, after_word=self._opened_after_word
+                    )
+                    if cleaned != self._pending:
+                        self._modified = True
+                    out.append(cleaned)
+                    self._last_char = ch
+                    self._clear_pending()
+                    continue
+                self._pending += ch
+                kind = _classify_pending_tag(
+                    self._pending, after_word=self._opened_after_word
+                )
+                if kind == "commit_discard":
+                    self._enter_discard()
+                elif kind == "release":
+                    out.append(self._pending)
+                    self._last_char = self._pending[-1]
+                    self._clear_pending()
+                elif len(self._pending) > _MARKUP_BUFFER_MAX:
+                    if _SSML_OPEN_HEAD.match(self._pending) is not None:
+                        self._enter_discard()
+                    else:
+                        out.append(self._pending)
+                        self._last_char = self._pending[-1]
+                        self._clear_pending()
+            elif ch in "<＜":
+                self._opened_after_word = self._last_char.isalnum() or self._last_char == "_"
+                self._pending = ch
+            else:
+                out.append(ch)
+                self._last_char = ch
+        return "".join(out)
+
+    def flush(self) -> str:
+        if self._discarding:
+            self._modified = True
+            self._clear_pending()
+            self._last_char = ""
+            return ""
+        if not self._pending:
+            self._last_char = ""
+            return ""
+        kind = _classify_pending_tag(self._pending, after_word=self._opened_after_word)
+        pending = self._pending
+        self._clear_pending()
+        self._last_char = ""
+        if kind in ("commit_discard", "drop_if_unfinished"):
+            self._modified = True
+            return ""
+        return pending
 
 
 def strip_angle_markup(text: str, *, after_word: bool = False) -> str:
-    """Strip SSML tags and standalone angle-bracket directives while keeping comparisons like x<y>z."""
-    folded = text.translate(_FULLWIDTH)
-    stripped = strip_ssml(folded)
-    if not after_word:
-        stripped = _ANGLE_OPEN_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
-    stripped = _ANGLE_CLOSE_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
-    return text if stripped == folded else stripped
+    """Strip SSML tags and standalone angle-bracket directives via MarkupStreamSanitizer."""
+    sanitizer = MarkupStreamSanitizer(after_word=after_word)
+    result = sanitizer.feed(text) + sanitizer.flush()
+    return result if sanitizer.take_modified() else text
 
 
 def clean_neutralized_spacing(text: str) -> str:
@@ -249,17 +438,18 @@ def neutralize_markup(text: str) -> str:
         return token + tail
 
     protected = _URL_TOKEN.sub(_stash_url, text)
-    folded = protected.translate(_FULLWIDTH)
-    stripped = strip_ssml(folded)
-    stripped = _ANGLE_OPEN_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
-    stripped = _ANGLE_CLOSE_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
-    stripped = "".join(
+    sanitizer = MarkupStreamSanitizer()
+    stripped = sanitizer.feed(protected) + sanitizer.flush()
+    modified = sanitizer.take_modified()
+    no_brackets = "".join(
         " " if unicodedata.category(char) in ("Ps", "Pe") else char
         for char in stripped
     )
-    if stripped == folded:
+    if no_brackets != stripped:
+        modified = True
+    if not modified:
         return text
-    collapsed = " ".join(stripped.split())
+    collapsed = " ".join(no_brackets.split())
     cleaned = _SPACE_AFTER_OPENING.sub(r"\1", _SPACE_BEFORE_CLOSING.sub(r"\1", collapsed))
     for idx, url in enumerate(urls):
         cleaned = cleaned.replace(f"\ue000{idx}\ue001", url)

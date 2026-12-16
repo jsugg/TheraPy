@@ -354,17 +354,15 @@ from therapy.perception.stt import (
 )
 from therapy.speech import espeak_copies
 from therapy.speech.providers import (
-    SSML_SINGLE_TAGS,
     ElevenLabsProvider,
     KokoroProvider,
+    MarkupStreamSanitizer,
     SpeechProvider,
     SpeechProviderError,
     clean_neutralized_spacing,
     elevenlabs_usage,
     neutralize_markup,
-    parse_ssml_tag,
     provider_for_route,
-    strip_angle_markup,
 )
 from therapy.speech.spoken_text import has_spoken_words, spoken_text
 from therapy.speech.tts import voice_for
@@ -4292,114 +4290,6 @@ def _is_standalone_tts(context_id: str | None) -> bool:
 
 
 _TTS_USAGE_REPORT_MAX_PENDING: Final = 64
-_TTS_MARKUP_BUFFER_MAX: Final = 512
-_TAG_PREFIX_START: Final = re.compile(r"^[<＜](?:$|/|/?[^\W\d_])")
-_SSML_OPEN_HEAD: Final = re.compile(
-    r"^[<＜](/\s*)?(break|phoneme|speak|prosody|emphasis|say-as|sub|audio|voice|lang|mark|"
-    r"p|s|w|lexicon|metadata|desc|token|lookup)(?=[\s/]|$)",
-    re.IGNORECASE | re.ASCII,
-)
-_SSML_ATTR_NAME: Final = re.compile(r"[A-Za-z_:][\w:.-]*", re.ASCII)
-_SSML_TAG_ATTRS: Final[dict[str, tuple[str, ...]]] = {
-    "audio": (
-        "clipbegin", "clipend", "fetchhint", "fetchtimeout",
-        "maxage", "maxstale", "repeatcount", "repeatdur",
-        "soundlevel", "speed", "src",
-    ),
-    "break": ("strength", "time"),
-    "desc": ("xml:lang",),
-    "emphasis": ("level",),
-    "lang": ("onlangfailure", "xml:lang"),
-    "lexicon": ("fetchhint", "fetchtimeout", "id", "maxage", "maxstale", "type", "uri"),
-    "lookup": ("ref",),
-    "mark": ("name",),
-    "metadata": ("xml:lang",),
-    "p": ("xml:lang",),
-    "phoneme": ("alphabet", "ph"),
-    "prosody": ("contour", "duration", "pitch", "range", "rate", "volume"),
-    "s": ("xml:lang",),
-    "say-as": ("detail", "format", "interpret-as"),
-    "speak": ("onlangfailure", "version", "xml:lang", "xmlns"),
-    "sub": ("alias",),
-    "token": ("role", "xml:lang"),
-    "voice": (
-        "age", "gender", "languages", "name", "onvoicefailure",
-        "ordering", "required", "variant", "xml:lang",
-    ),
-    "w": ("role", "xml:lang"),
-}
-
-
-def _is_unterminated_ssml(pending: str, *, after_word: bool) -> bool:
-    """True when `pending` is a truncated SSML tag rather than a comparison like `x<s then...`."""
-    head = _SSML_OPEN_HEAD.match(pending)
-    if head is None:
-        return False
-    is_close = head.group(1) is not None
-    tag_name = head.group(2).lower()
-    rest = pending[head.end() :]
-    if is_close:
-        return rest.strip() == ""
-    stripped_rest = rest.strip()
-    if stripped_rest in ("", "/"):
-        if after_word:
-            return False
-        if tag_name in SSML_SINGLE_TAGS and "/" not in stripped_rest:
-            return False
-        return True
-    allowed = _SSML_TAG_ATTRS.get(tag_name, ())
-    require_known_attr = after_word and tag_name in SSML_SINGLE_TAGS
-    pos = head.end()
-    length = len(pending)
-    attr_count = 0
-    while pos < length:
-        while pos < length and pending[pos].isspace():
-            pos += 1
-        if pos == length:
-            return attr_count > 0
-        if pending[pos] == "/":
-            return attr_count > 0 and pending[pos + 1 :].strip() == ""
-        name_match = _SSML_ATTR_NAME.match(pending, pos)
-        if name_match is None:
-            return False
-        attr_lower = name_match.group(0).lower()
-        pos = name_match.end()
-        while pos < length and pending[pos].isspace():
-            pos += 1
-        if pos == length:
-            if attr_count > 0:
-                return not require_known_attr or any(
-                    attr.startswith(attr_lower) for attr in allowed
-                )
-            if tag_name in SSML_SINGLE_TAGS:
-                return len(attr_lower) >= 3 and any(
-                    attr.startswith(attr_lower) for attr in allowed
-                )
-            return any(attr.startswith(attr_lower) for attr in allowed)
-        if pending[pos] != "=":
-            return False
-        if require_known_attr and attr_lower not in allowed:
-            return False
-        pos += 1
-        attr_count += 1
-        while pos < length and pending[pos].isspace():
-            pos += 1
-        if pos == length:
-            return True
-        if pending[pos] in "\"'":
-            close_idx = pending.find(pending[pos], pos + 1)
-            if close_idx == -1:
-                return True
-            pos = close_idx + 1
-            if pos < length and not (pending[pos].isspace() or pending[pos] == "/"):
-                return False
-        else:
-            val_start = pos
-            while pos < length and not pending[pos].isspace() and pending[pos] not in "\"'<>＜＞":
-                pos += 1
-            if pos == val_start:
-                return False
-    return attr_count > 0
 
 
 class _TTSUsageDrain:
@@ -4505,330 +4395,75 @@ async def drain_tts_usage_reports(timeout_s: float = 5.0) -> None:
 
 
 class _MarkupSanitizingTextAggregator(BaseTextAggregator):
-    """Strip SSML and standalone angle-bracket tags BEFORE sentence splitting so
-    periods, quoted `>`, or multiline attributes inside tags never split a
-    sentence into leaked attribute fragments."""
+    """Run the shared `MarkupStreamSanitizer` BEFORE sentence splitting so
+    periods, quoted `>`, or multiline attributes inside SSML tags never split
+    a sentence into leaked attribute fragments."""
 
     def __init__(self, inner: BaseTextAggregator) -> None:
         super().__init__(aggregation_type=inner.aggregation_type)
         self._inner = inner
-        self._pending_tag = ""
-        self._opened_after_word = False
-        self._in_quote: str | None = None
-        self._discarding_ssml = False
-        self._discard_last_non_ws = ""
-        self._discard_tag_name = ""
-        self._discard_is_close = False
-        self._last_char = ""
-        self._at_ssml_boundary = True
-        self._modified_current = False
-        self._ssml_stack: list[tuple[str, int | None]] = []
-        self._open_deferred: set[int] = set()
-        self._deferred_originals: dict[int, str] = {}
-        self._resolved_tokens: dict[int, tuple[str, bool]] = {}
-        self._next_token_id = 0
+        self._sanitizer = MarkupStreamSanitizer()
+        self._modified = False
 
     @property
     def text(self) -> Aggregation:
         return self._inner.text
 
-    def _clear_pending(self) -> None:
-        self._pending_tag = ""
-        self._opened_after_word = False
-        self._in_quote = None
-        self._discarding_ssml = False
-        self._discard_last_non_ws = ""
-        self._discard_tag_name = ""
-        self._discard_is_close = False
-
-    def _clear_turn_state(self) -> None:
-        self._clear_pending()
-        self._last_char = ""
-        self._at_ssml_boundary = True
-        self._modified_current = False
-        self._ssml_stack.clear()
-        self._open_deferred.clear()
-        self._deferred_originals.clear()
-        self._resolved_tokens.clear()
-
-    def _update_boundary(self, text: str) -> None:
-        for ch in text:
-            if ch in ".!?:;,\n":
-                self._at_ssml_boundary = True
-            elif not ch.isspace():
-                self._at_ssml_boundary = False
-
-    def _pop_ssml(self, tag: str) -> None:
-        for idx in range(len(self._ssml_stack) - 1, -1, -1):
-            if self._ssml_stack[idx][0] == tag:
-                _, token_id = self._ssml_stack.pop(idx)
-                if token_id is not None:
-                    self._open_deferred.discard(token_id)
-                    self._resolved_tokens[token_id] = (" ", True)
-                break
-
-    def _resolve_text(
-        self, text: str, modified: bool, *, commit_open: bool = False
-    ) -> tuple[str, bool]:
-        if "\ue002" not in text:
-            return text, modified
-        if self._resolved_tokens:
-            for tid, (replacement, stripped) in self._resolved_tokens.items():
-                marker = f"\ue002{tid}\ue003"
-                if marker in text:
-                    text = text.replace(marker, replacement)
-                    if stripped:
-                        modified = True
-        if commit_open and self._open_deferred and "\ue002" in text:
-            committed: list[int] = []
-            for tid in list(self._open_deferred):
-                marker = f"\ue002{tid}\ue003"
-                if marker in text:
-                    text = text.replace(marker, self._deferred_originals.pop(tid))
-                    self._open_deferred.remove(tid)
-                    committed.append(tid)
-            if committed:
-                committed_set = set(committed)
-                self._ssml_stack = [
-                    entry for entry in self._ssml_stack if entry[1] not in committed_set
-                ]
-        return text, modified
-
-    def _format_item(self, item: Aggregation, modified: bool) -> Aggregation | None:
+    def _format(self, item: Aggregation, modified: bool) -> Aggregation | None:
         if not modified:
             return item
         cleaned = clean_neutralized_spacing(item.text)
-        if not cleaned:
-            return None
-        return Aggregation(text=cleaned, type=item.type)
-
-    def _enter_ssml_discard(self) -> None:
-        head = _SSML_OPEN_HEAD.match(self._pending_tag)
-        self._discard_is_close = head is not None and head.group(1) is not None
-        self._discard_tag_name = head.group(2).lower() if head is not None else ""
-        stripped = self._pending_tag.rstrip()
-        self._discard_last_non_ws = stripped[-1] if stripped else ""
-        self._pending_tag = ""
-        self._discarding_ssml = True
-
-    def _consume_chunk(self, chunk: str) -> str:
-        out: list[str] = []
-        for ch in chunk:
-            if self._discarding_ssml:
-                if ch in "<＜":
-                    self._modified_current = True
-                    if self._last_char and not self._last_char.isspace():
-                        out.append(" ")
-                        self._last_char = " "
-                    self._at_ssml_boundary = True
-                    self._clear_pending()
-                    self._opened_after_word = False
-                    self._pending_tag = ch
-                    continue
-                if self._in_quote is not None:
-                    if ch == self._in_quote:
-                        self._in_quote = None
-                        self._discard_last_non_ws = ch
-                    continue
-                if ch in "\"'" and self._discard_last_non_ws == "=":
-                    self._in_quote = ch
-                    self._discard_last_non_ws = ch
-                    continue
-                if ch in ">＞":
-                    self._modified_current = True
-                    out.append(" ")
-                    self._last_char = ch
-                    self._at_ssml_boundary = True
-                    if self._discard_tag_name:
-                        if self._discard_is_close:
-                            self._pop_ssml(self._discard_tag_name)
-                        elif self._discard_last_non_ws != "/":
-                            self._ssml_stack.append((self._discard_tag_name, None))
-                    self._clear_pending()
-                    continue
-                if not ch.isspace():
-                    self._discard_last_non_ws = ch
-                continue
-            if self._pending_tag:
-                if ch in "<＜":
-                    if _is_unterminated_ssml(
-                        self._pending_tag, after_word=self._opened_after_word
-                    ):
-                        self._modified_current = True
-                        if self._last_char and not self._last_char.isspace():
-                            out.append(" ")
-                            self._last_char = " "
-                        self._at_ssml_boundary = True
-                    else:
-                        out.append(self._pending_tag)
-                        self._last_char = self._pending_tag[-1]
-                        self._update_boundary(self._pending_tag)
-                    self._clear_pending()
-                    self._opened_after_word = self._last_char.isalnum() or self._last_char == "_"
-                    self._pending_tag = ch
-                    continue
-                if self._in_quote is not None:
-                    self._pending_tag += ch
-                    if ch == self._in_quote:
-                        self._in_quote = None
-                    elif len(self._pending_tag) > _TTS_MARKUP_BUFFER_MAX:
-                        if _is_unterminated_ssml(
-                            self._pending_tag, after_word=self._opened_after_word
-                        ):
-                            self._enter_ssml_discard()
-                        else:
-                            out.append(self._pending_tag)
-                            self._last_char = self._pending_tag[-1]
-                            self._update_boundary(self._pending_tag)
-                            self._clear_pending()
-                    continue
-                if ch in "\"'" and self._pending_tag.rstrip().endswith("="):
-                    self._pending_tag += ch
-                    self._in_quote = ch
-                    continue
-                self._pending_tag += ch
-                if ch in ">＞":
-                    parsed = parse_ssml_tag(self._pending_tag)
-                    if parsed is not None:
-                        kind, tag, has_attrs = parsed
-                        if kind == "close":
-                            self._modified_current = True
-                            out.append(" ")
-                            self._at_ssml_boundary = True
-                            self._pop_ssml(tag)
-                        elif (
-                            kind == "open"
-                            and tag in SSML_SINGLE_TAGS
-                            and not has_attrs
-                            and not self._at_ssml_boundary
-                        ):
-                            token_id = self._next_token_id
-                            self._next_token_id += 1
-                            self._deferred_originals[token_id] = self._pending_tag
-                            self._open_deferred.add(token_id)
-                            self._ssml_stack.append((tag, token_id))
-                            out.append(f"\ue002{token_id}\ue003")
-                            self._at_ssml_boundary = False
-                        else:
-                            self._modified_current = True
-                            out.append(" ")
-                            self._at_ssml_boundary = True
-                            if kind == "open":
-                                self._ssml_stack.append((tag, None))
-                    else:
-                        cleaned = strip_angle_markup(
-                            self._pending_tag, after_word=self._opened_after_word
-                        )
-                        if cleaned != self._pending_tag:
-                            self._modified_current = True
-                        out.append(cleaned)
-                        self._update_boundary(cleaned)
-                    self._last_char = ch
-                    self._clear_pending()
-                elif len(self._pending_tag) > _TTS_MARKUP_BUFFER_MAX:
-                    if _is_unterminated_ssml(
-                        self._pending_tag, after_word=self._opened_after_word
-                    ):
-                        self._enter_ssml_discard()
-                    else:
-                        out.append(self._pending_tag)
-                        self._last_char = self._pending_tag[-1]
-                        self._update_boundary(self._pending_tag)
-                        self._clear_pending()
-                elif (
-                    (
-                        len(self._pending_tag) == 2
-                        and _TAG_PREFIX_START.match(self._pending_tag) is None
-                    )
-                    or (
-                        len(self._pending_tag) == 3
-                        and self._pending_tag[1] == "/"
-                        and _TAG_PREFIX_START.match(self._pending_tag) is None
-                    )
-                ):
-                    out.append(self._pending_tag)
-                    self._last_char = self._pending_tag[-1]
-                    self._update_boundary(self._pending_tag)
-                    self._clear_pending()
-            elif ch in "<＜":
-                self._opened_after_word = self._last_char.isalnum() or self._last_char == "_"
-                self._pending_tag = ch
-            else:
-                out.append(ch)
-                self._last_char = ch
-                self._update_boundary(ch)
-        return "".join(out)
+        return Aggregation(text=cleaned, type=item.type) if cleaned else None
 
     async def aggregate(self, text: str) -> AsyncIterator[Aggregation]:
-        sanitized = self._consume_chunk(text)
+        sanitized = self._sanitizer.feed(text)
+        if self._sanitizer.take_modified():
+            self._modified = True
         if not sanitized:
             return
-        sanitized, resolved_mod = self._resolve_text(sanitized, False)
-        if resolved_mod:
-            self._modified_current = True
         async for item in self._inner.aggregate(sanitized):
-            item_mod = self._modified_current
+            item_mod = self._modified
             if not self._inner.text.text:
-                self._modified_current = False
-            resolved_text, item_mod = self._resolve_text(
-                item.text, item_mod, commit_open=True
-            )
-            formatted = self._format_item(
-                Aggregation(text=resolved_text, type=item.type), item_mod
-            )
+                self._modified = False
+            formatted = self._format(item, item_mod)
             if formatted is not None:
                 yield formatted
-        if not self._open_deferred and not self._inner.text.text:
-            self._resolved_tokens.clear()
-            self._deferred_originals.clear()
 
     async def flush(self) -> Aggregation | None:
-        pending = self._pending_tag
-        was_discarding = self._discarding_ssml
-        opened_after_word = self._opened_after_word
-        self._clear_pending()
-        self._last_char = ""
+        tail = self._sanitizer.flush()
+        if self._sanitizer.take_modified():
+            self._modified = True
         completed: list[tuple[Aggregation, bool]] = []
-        if was_discarding or (
-            pending and _is_unterminated_ssml(pending, after_word=opened_after_word)
-        ):
-            self._modified_current = True
-            flushed = await self._inner.flush()
-            if flushed is not None:
-                completed.append((flushed, True))
-        elif pending:
-            async for item in self._inner.aggregate(pending):
-                item_mod = self._modified_current
+        if tail:
+            async for item in self._inner.aggregate(tail):
+                item_mod = self._modified
                 if not self._inner.text.text:
-                    self._modified_current = False
+                    self._modified = False
                 completed.append((item, item_mod))
-            flushed = await self._inner.flush()
-            if flushed is not None:
-                completed.append((flushed, self._modified_current))
-        else:
-            flushed = await self._inner.flush()
-            if flushed is not None:
-                completed.append((flushed, self._modified_current))
+        flushed = await self._inner.flush()
+        if flushed is not None:
+            completed.append((flushed, self._modified))
         rendered: list[str] = []
         last_type = self.aggregation_type
         for item, mod in completed:
-            text, item_mod = self._resolve_text(item.text, mod, commit_open=True)
-            if item_mod:
-                text = clean_neutralized_spacing(text)
-            if text:
-                rendered.append(text)
-                last_type = item.type
-        self._clear_turn_state()
+            formatted = self._format(item, mod)
+            if formatted is not None and formatted.text:
+                rendered.append(formatted.text)
+                last_type = formatted.type
+        self._sanitizer.reset()
+        self._modified = False
         if not rendered:
             return None
         return Aggregation(text=" ".join(rendered), type=last_type)
 
     async def handle_interruption(self) -> None:
-        self._clear_turn_state()
+        self._sanitizer.reset()
+        self._modified = False
         await self._inner.handle_interruption()
 
     async def reset(self) -> None:
-        self._clear_turn_state()
+        self._sanitizer.reset()
+        self._modified = False
         await self._inner.reset()
 
 

@@ -790,8 +790,10 @@ def test_only_models_that_honor_speed_say_so(model: str, honors_speed: bool) -> 
         ("<p><s></s></p>", ""),
         ("<sub alias=\"Here. Now\">slow breath</sub>", "slow breath"),
         ("x<y>z", "x<y>z"),
-        ('If x <s>z, <s xml:lang="en-US">pause</s>.', "If x <s>z, pause."),
+        ('If x <s>z, <s xml:lang="en-US">pause</s>.', "If x z, pause."),
         ('<speak>Before the break<break time="1s"/><p>First. Second.</p></speak>', "Before the break First. Second."),
+        ("If <emphasis>x</emphasis> <s>z.", "If x z."),
+        ("x<s/2", "x<s/2"),
         ("See https://example.com/a(b) now.", "See https://example.com/a(b) now."),
         ("See (https://example.com/a(b)).", "See https://example.com/a(b)."),
         ("If x < 5 and y > 3, stop.", "If x < 5 and y > 3, stop."),
@@ -1378,22 +1380,23 @@ def test_unterminated_ssml_on_turn_end_discards_incomplete_tag_and_next_turn_spe
         (["If x<s and ", "y>z."], ["If x<s and y>z."]),
         (["If x <s and ", "y>z."], ["If x <s and y>z."]),
         (["If x <y>", "z."], ["If x <y>z."]),
-        (["If x ", "<s>", "z."], ["If x <s>z."]),
-        (["If x", "<s>", "z."], ["If x<s>z."]),
+        (["If x ", "<s>", "z."], ["If x z."]),
+        (["If x", "<s>", "z."], ["If x z."]),
+        (["If <emphasis>x</emphasis> ", "<s>z."], ["If x z."]),
         (["<s>", "Hello.", "</s>"], ["Hello."]),
         (["<s >", "Hello.", "</s>"], ["Hello."]),
-        (["If x <s>z and ", "<s>real</s>."], ["If x <s>z and real."]),
+        (["If x <s>z and ", "<s>real</s>."], ["If x z and real."]),
         (
             ["If x ", "<s>", "z, ", '<s xml:lang="en-US">', "pause", "</s>."],
-            ["If x <s>z, pause."],
+            ["If x z, pause."],
         ),
         (
             ['If x <s>z, <s xml:lang="en-US">pause</s>.'],
-            ["If x <s>z, pause."],
+            ["If x z, pause."],
         ),
         (
             ["If x <s>z, ", "<s xml:lang=", " " * 515, '"en-US">pause</s>.'],
-            ["If x <s>z, pause."],
+            ["If x z, pause."],
         ),
         (
             ['<speak>Before the break<break time="1s"/><p>First. Second.</p></speak>'],
@@ -1404,16 +1407,21 @@ def test_unterminated_ssml_on_turn_end_discards_incomplete_tag_and_next_turn_spe
             ["Before the break First.", "Second."],
         ),
         (
-            ["Before the break: <p>First. ", "Second.</p>"],
-            ["Before the break: First.", "Second."],
+            ["Before the break <p>First. ", "Second. ", "Third.</p>"],
+            ["Before the break First.", "Second.", "Third."],
+        ),
+        (
+            ["Before the break <p>First. ", "Second. ", "Third."],
+            ["Before the break First.", "Second.", "Third."],
         ),
         (
             ["<speak>If x ", "<s>", "z.</speak>"],
-            ["If x <s>z."],
+            ["If x z."],
         ),
         (["<p><s>First. ", "Second.</s></p>"], ["First.", "Second."]),
         (["<p>First.", "</p><p>Second. ", "Third.</p>"], ["First.", "Second.", "Third."]),
         (["If x<s and ", "y<p."], ["If x<s and y<p."]),
+        (["If x<s/2 ", "then stop."], ["If x<s/2 then stop."]),
         (["<sub alias=UNSPOKEN", '<break time="1s"/>', "Continue."], ["Continue."]),
         (["<sub alias", '<break time="1s"/>', "Continue."], ["Continue."]),
         (["Take a breath", "<s xml:lang", '<break time="1s"/>', "Continue."], ["Take a breath Continue."]),
@@ -1435,21 +1443,24 @@ def test_unterminated_ssml_on_turn_end_discards_incomplete_tag_and_next_turn_spe
         "comparison-x<s-and-y>z",
         "spaced-comparison-x-<s-and-y>z",
         "spaced-comparison-x-<y>z",
-        "spaced-comparison-x-<s>z",
-        "compact-comparison-x<s>z",
+        "complete-bare-s-spaced-stripped",
+        "complete-bare-s-compact-stripped",
+        "emphasis-followed-by-bare-s-stripped",
         "paired-s-ssml-stripped",
         "paired-spaced-s-ssml-stripped",
-        "comparison-x-<s>-before-paired-s",
-        "comparison-x-<s>-before-attributed-s-streamed",
-        "comparison-x-<s>-before-attributed-s-single-chunk",
-        "comparison-x-<s>-before-long-attributed-s-streamed",
+        "complete-bare-s-before-paired-s-stripped",
+        "complete-bare-s-before-attributed-s-streamed",
+        "complete-bare-s-before-attributed-s-single-chunk",
+        "complete-bare-s-before-long-attributed-s-streamed",
         "speak-break-paragraph-single-chunk",
         "speak-break-paragraph-streamed",
-        "bare-paragraph-after-colon-streamed",
-        "speak-wrapped-comparison-x-<s>z",
+        "bare-paragraph-mid-sentence-closed-streamed",
+        "bare-paragraph-mid-sentence-same-prefix-unclosed",
+        "speak-wrapped-complete-bare-s-stripped",
         "nested-multi-sentence-p-s-ssml-stripped",
         "back-to-back-paragraphs-streamed",
         "two-comparisons-x<s-and-y<p",
+        "comparison-with-division-x<s/2",
         "unfinished-unquoted-ssml-before-next-tag",
         "unfinished-pre-equals-ssml-before-next-tag",
         "after-word-single-letter-ssml-before-next-tag",
@@ -1499,32 +1510,39 @@ def test_comparisons_survive_and_unfinished_ssml_before_new_tag_is_dropped_on_bo
     assert [request["text"] for request in fallback_synthesis.requests] == expected
 
 
-def test_long_streamed_paragraph_strips_p_and_literal_comparison_streams_before_flush(
+def test_long_streamed_paragraph_and_inline_s_emit_per_chunk_without_stalling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A >2,700-char `<p>...</p>` paragraph streamed sentence by sentence must
-    strip `<p>`/`</p>` without leaking them, AND a literal comparison like
-    `If x <s>z.` must emit subsequent sentences BEFORE flush() on both
-    ElevenLabs and the Kokoro fallback."""
-    # 1. 2,794-char streamed <p>...</p> paragraph
+    strip `<p>`/`</p>` and synthesize after EACH chunk (never stalling until a
+    later chunk or flush), AND `If x <s>z.` followed by two more sentences must
+    synthesize sentence-by-sentence on both ElevenLabs and the Kokoro fallback."""
+    # 1. 2,794-char streamed <p>...</p> paragraph (41 sentences, 1 per chunk)
     sentence = "Take one steady breath and let your shoulders drop slowly right now."
-    sentences = [sentence] * 41  # ~2,790+ chars total
-    paragraph_chunks = ["<p>" + sentences[0] + " ", *(f"{s} " for s in sentences[1:-1]), sentences[-1] + "</p>"]
+    sentences = [sentence] * 41
+    paragraph_chunks = [
+        "<p>" + sentences[0] + " ",
+        *(f"{s} " for s in sentences[1:-1]),
+        sentences[-1] + "</p>",
+    ]
     assert len("".join(paragraph_chunks)) > 2750
 
-    # 2. Literal comparison followed by two more sentences (must synthesize 2 before flush!)
+    # 2. Complete `<s>` followed by two more sentences (must emit on chunk 2 & 3, before flush!)
     comp_chunks = ["If x <s>z.", " A new sentence.", " A third sentence."]
 
     async def drive(
         recorder: _Recorder, chunks: list[str], ctx: str, *, fallback: bool
-    ) -> tuple[list[str], int]:
+    ) -> tuple[list[str], list[int]]:
         voice, synthesis = _live_voice(monkeypatch, recorder)
-        pre_flush = 0
+        counts_after_chunk: list[int] = []
         for chunk in chunks:
             async for agg in voice._text_aggregator.aggregate(chunk):
-                pre_flush += 1
                 async for _ in voice.run_tts(agg.text, ctx):
                     pass
+            current = (
+                len(synthesis.requests) if fallback else len(_wire(recorder))
+            )
+            counts_after_chunk.append(current)
         flushed = await voice._text_aggregator.flush()
         if flushed is not None and flushed.text:
             async for _ in voice.run_tts(flushed.text, ctx):
@@ -1536,9 +1554,9 @@ def test_long_streamed_paragraph_strips_p_and_literal_comparison_streams_before_
             if fallback
             else [str(body["text"]) for body in _wire(recorder)]
         )
-        return texts, pre_flush
+        return texts, counts_after_chunk
 
-    async def scenario() -> dict[str, tuple[list[str], int]]:
+    async def scenario() -> dict[str, tuple[list[str], list[int]]]:
         return {
             "el-para": await drive(_Recorder(_pcm(b"\x10\x00")), paragraph_chunks, "ctx-el-p", fallback=False),
             "ko-para": await drive(_Recorder(_refuse(500)), paragraph_chunks, "ctx-ko-p", fallback=True),
@@ -1548,15 +1566,72 @@ def test_long_streamed_paragraph_strips_p_and_literal_comparison_streams_before_
 
     results = asyncio.run(scenario())
 
+    # SimpleTextAggregator emits each sentence as soon as the next non-whitespace
+    # character arrives (chunk 2 emits sentence 1, ..., chunk 41 emits sentence 40).
+    expected_para_per_chunk = [0, *range(1, 41)]
     for key in ("el-para", "ko-para"):
-        texts, pre_flush = results[key]
+        texts, counts = results[key]
         assert texts == sentences
-        assert pre_flush >= 40
+        assert counts == expected_para_per_chunk
 
+    # Chunk 1 buffers "If x z.", chunk 2 emits it (count=1), chunk 3 emits "A new sentence." (count=2).
     for key in ("el-comp", "ko-comp"):
-        texts, pre_flush = results[key]
-        assert pre_flush == 2
-        assert texts == ["If x <s>z.", "A new sentence.", "A third sentence."]
+        texts, counts = results[key]
+        assert counts == [0, 1, 2]
+        assert texts == ["If x z.", "A new sentence.", "A third sentence."]
+
+
+def test_markup_stream_sanitizer_is_chunk_invariant_and_neutralize_is_idempotent() -> None:
+    """Every 2-chunk split and 1-char streaming partition of the corpus must
+    produce identical MarkupStreamSanitizer output to batch, and
+    neutralize_markup() must be idempotent."""
+    corpus = [
+        "If x<s then leave it alone.",
+        "If x <s then leave it alone.",
+        "If x<s and y>z.",
+        "If x <s and y>z.",
+        "If x <y>z.",
+        "If x<s/2 then stop.",
+        "If x <s>z, <s xml:lang=\"en-US\">pause</s>.",
+        "If <emphasis>x</emphasis> <s>z.",
+        '<speak>Before the break<break time="1s"/><p>First. Second.</p></speak>',
+        "Before the break <p>First. Second. Third.</p>",
+        "Before the break <p>First. Second. Third.",
+        "<p><s></s></p>",
+        '<sub alias="a > b. Next">slow breath</sub>',
+        '<sub alias=UNSPOKEN<break time="1s"/>Continue.',
+        '<sub alias="UNSPOKEN<break time="1s"/>Continue.',
+        "Take a breath<s xml:lang",
+        'Take a breath<s xml:lang<break time="1s"/>Continue.',
+        "<VO\u0130CE name",
+        '<\u017fub alias<break time="1s"/>Continue.',
+        "<whispering>Hi</whispering>",
+        "<don't> First sentence.",
+        "<don't rush> First sentence.",
+        "Diga [sim], (calma) por favor.",
+        "See https://example.com/a(b) now.",
+        "If x < 5 and y > 3, stop.",
+        "I <3 you.",
+    ]
+    for sample in corpus:
+        batch_san = providers.MarkupStreamSanitizer()
+        expected = batch_san.feed(sample) + batch_san.flush()
+
+        # Every single 2-chunk split index
+        for split in range(len(sample) + 1):
+            split_san = providers.MarkupStreamSanitizer()
+            actual = split_san.feed(sample[:split]) + split_san.feed(sample[split:]) + split_san.flush()
+            assert actual == expected, f"2-split@{split} mismatch for {sample!r}: {actual!r} != {expected!r}"
+
+        # 1-char-at-a-time streaming
+        char_san = providers.MarkupStreamSanitizer()
+        char_out = "".join(char_san.feed(ch) for ch in sample) + char_san.flush()
+        assert char_out == expected, f"char-stream mismatch for {sample!r}: {char_out!r} != {expected!r}"
+
+        # Batch neutralize_markup idempotency
+        once = providers.neutralize_markup(sample)
+        twice = providers.neutralize_markup(once)
+        assert twice == once, f"not idempotent for {sample!r}: {once!r} -> {twice!r}"
 
 
 def test_slow_billing_recorder_never_delays_unrelated_call_cleanup_and_closed_loops_gc(
