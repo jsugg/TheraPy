@@ -143,6 +143,7 @@ from therapy.extensions import (
     run_extensions,
     safety_action_turns,
     worker_policies,
+    worker_policy_tts_resolvers,
 )
 from therapy.inference_routing import canonical_account_id
 from therapy.lifecycle import (
@@ -6172,7 +6173,7 @@ def set_accessibility_preferences(body: AccessibilityPreferencesPatch) -> dict[s
 
 
 def _speech_speed_supported(store: MemoryStore, owner: str) -> bool:
-    if worker_policies():
+    if worker_policies() or worker_policy_tts_resolvers():
         owner = canonical_account_id(owner, store.data_dir)
     return tts_speed_supported(owner)
 

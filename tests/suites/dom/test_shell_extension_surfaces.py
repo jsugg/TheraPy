@@ -316,3 +316,33 @@ def test_voice_speed_stays_adjustable_when_the_voice_honors_it(app: AppHarness, 
     expect(row.locator(".od")).to_have_count(0)
     row.click()
     expect(page.locator('.sheet.show button[data-id="0.85"]')).to_be_visible()
+
+
+def test_open_voice_speed_picker_does_not_save_after_speed_becomes_unavailable(app: AppHarness) -> None:
+    app.api["/api/preferences"] = {"voice_speed": 1.0, "reading_comfort": "normal", "tts_speed_supported": True}
+    page = app.page
+    _reload_preferences(page, "row => row.value === I18n.t('voiceNormal') && !row.disabled")
+    page.evaluate("() => I18n.setLocale('en')")
+
+    # Track any PATCH /api/preferences requests after opening the speed picker.
+    patch_calls: list[str] = []
+    page.on(
+        "request",
+        lambda req: patch_calls.append(req.url)
+        if req.method == "PATCH" and "/api/preferences" in req.url
+        else None,
+    )
+
+    page.locator("#more").click()
+    page.locator('.sheet.show button[data-id="voice-speed"]').click()
+    slower_option = page.locator('.sheet.show button[data-id="0.85"]')
+    expect(slower_option).to_be_visible()
+
+    # While the picker is open, a preference refresh arrives saying this voice no longer honors speed.
+    page.evaluate(
+        "() => ConversationSettings.accept({ voice_speed: 1.0, reading_comfort: 'normal', tts_speed_supported: false })"
+    )
+    slower_option.click()
+    expect(page.locator(".sheet.show")).to_have_count(0)
+    page.wait_for_timeout(150)
+    assert patch_calls == [], f"Unexpected PATCH /api/preferences after speed became unavailable: {patch_calls}"

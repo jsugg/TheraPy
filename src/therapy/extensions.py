@@ -399,6 +399,7 @@ class Extension(WorkerPolicy):
 
 _extensions: tuple[Extension, ...] = ()
 _worker_policies: tuple[WorkerPolicy, ...] = ()
+_worker_tts_resolvers_cache: tuple[tuple[str, ...], tuple[Callable[[str], TTSRoute | None], ...]] | None = None
 
 
 def _modules() -> tuple[str, ...]:
@@ -453,6 +454,30 @@ def load_worker_policy_extensions() -> tuple[WorkerPolicy, ...]:
 
 def worker_policies() -> tuple[WorkerPolicy, ...]:
     return (*_extensions, *_worker_policies)
+
+
+def worker_policy_tts_resolvers() -> tuple[Callable[[str], TTSRoute | None], ...]:
+    """Read-only TTS resolvers from `create_worker_policy()` for the HTTP server
+    process when an extension registers `resolve_tts` only on its worker policy."""
+    global _worker_tts_resolvers_cache
+    names = _modules()
+    if not names:
+        return ()
+    if _worker_tts_resolvers_cache is not None and _worker_tts_resolvers_cache[0] == names:
+        return _worker_tts_resolvers_cache[1]
+    resolvers: list[Callable[[str], TTSRoute | None]] = []
+    for name in names:
+        factory = getattr(import_module(name), "create_worker_policy", None)
+        if factory is None:
+            continue
+        policy = factory()
+        if type(policy) is not WorkerPolicy:
+            raise TypeError(f"{name}.create_worker_policy must return WorkerPolicy")
+        if policy.resolve_tts is not None:
+            resolvers.append(policy.resolve_tts)
+    result = tuple(resolvers)
+    _worker_tts_resolvers_cache = (names, result)
+    return result
 
 
 @asynccontextmanager

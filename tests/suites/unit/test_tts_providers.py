@@ -82,19 +82,19 @@ class _Recorder:
         return self._answer(request)
 
 
-def _pcm(*chunks: bytes) -> Callable[[httpx.Request], httpx.Response]:
+def _pcm(*chunks: bytes, headers: dict[str, str] | None = None) -> Callable[[httpx.Request], httpx.Response]:
     async def body() -> AsyncIterator[bytes]:
         for chunk in chunks:
             yield chunk
 
-    return lambda _request: httpx.Response(200, content=body())
+    return lambda _request: httpx.Response(200, content=body(), headers=headers)
 
 
-def _sync_pcm(*chunks: bytes) -> Callable[[httpx.Request], httpx.Response]:
+def _sync_pcm(*chunks: bytes, headers: dict[str, str] | None = None) -> Callable[[httpx.Request], httpx.Response]:
     def body() -> Iterator[bytes]:
         yield from chunks
 
-    return lambda _request: httpx.Response(200, content=body())
+    return lambda _request: httpx.Response(200, content=body(), headers=headers)
 
 
 def _provider(recorder: _Recorder, **overrides: Any) -> ElevenLabsProvider:
@@ -787,6 +787,11 @@ def test_only_models_that_honor_speed_say_so(model: str, honors_speed: bool) -> 
         ("<sub alias=\"World Health\">WHO</sub> <mark name=\"a\"/><lang xml:lang=\"es\">hola</lang>.", "WHO hola."),
         ("<voice name=\"x\"><audio src=\"a.mp3\">Hi</audio></voice>", "Hi"),
         ("<whispering>Hi</whispering>", "whispering Hi whispering"),
+        ("<p><s></s></p>", ""),
+        ("<sub alias=\"Here. Now\">slow breath</sub>", "slow breath"),
+        ("x<y>z", "x<y>z"),
+        ("See https://example.com/a(b) now.", "See https://example.com/a(b) now."),
+        ("See (https://example.com/a(b)).", "See https://example.com/a(b)."),
         ("If x < 5 and y > 3, stop.", "If x < 5 and y > 3, stop."),
         ("x<5 and y>3", "x<5 and y>3"),
         ("If a < b and c > d, stop.", "If a < b and c > d, stop."),
@@ -813,7 +818,7 @@ def test_every_elevenlabs_model_receives_neutralized_text(model: str) -> None:
     ]
 
 
-@pytest.mark.parametrize("text", ["<break time=\"2s\"/>", "＜break time=\"1s\"/＞ .", "()", "（）"])
+@pytest.mark.parametrize("text", ["<break time=\"2s\"/>", "＜break time=\"1s\"/＞ .", "()", "（）", "<p><s></s></p>"])
 def test_a_markup_only_sentence_is_never_spoken_by_any_provider(
     monkeypatch: pytest.MonkeyPatch, text: str,
 ) -> None:
@@ -1064,3 +1069,170 @@ def test_every_context_teardown_forgets_its_speed_and_cutoff(monkeypatch: pytest
 
 async def _noop_cancel(self: object, frame: object) -> None:
     del self, frame
+
+
+def test_env_elevenlabs_bills_when_policy_registers_only_record_tts_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy import extensions
+    from therapy.extensions import TTSUsageReport, WorkerPolicy
+
+    _delegated_voice(monkeypatch, _AnsweringSynthesis())
+    monkeypatch.setenv("THERAPY_TTS", "elevenlabs")
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "sk-env-only")
+    monkeypatch.setenv("THERAPY_ELEVENLABS_MODEL", "eleven_v4_turbo")
+    reports: list[TTSUsageReport] = []
+    monkeypatch.setattr(extensions, "_extensions", ())
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (WorkerPolicy(record_tts_usage=reports.append),),
+    )
+
+    recorder = _Recorder(_pcm(b"\x10\x00", headers={"character-cost": "12", "request-id": "req-env"}))
+
+    def _from_env(*_args: object, **_kwargs: object) -> ElevenLabsProvider:
+        return _provider(recorder, model="eleven_v4_turbo")
+
+    monkeypatch.setattr(providers, "provider_from_environment", _from_env)
+    settings = KokoroTTSSettings(voice=voice_for("en", "luna"), language=Language.EN)
+    voice = pipeline._build_connection_voice_for_policy(settings, persona="luna", policy_account_id="acct-env-1")
+    vars(voice)["_sample_rate"] = 16_000
+
+    async def discard(context_id: str, frame: object) -> None:
+        del context_id, frame
+
+    monkeypatch.setattr(voice, "append_to_audio_context", discard)
+
+    async def scenario() -> list[Frame | None]:
+        try:
+            return [frame async for frame in voice.run_tts("Hello world.", "ctx-env-only")]
+        finally:
+            await voice.cleanup()
+
+    frames = asyncio.run(scenario())
+    assert _audio(frames) == [b"resampled:\x10\x00"]
+    assert len(reports) == 1
+    assert reports[0].account_id == "acct-env-1"
+    assert reports[0].characters == len("Hello world.")
+    assert reports[0].provider_cost_units == 12.0
+    assert reports[0].provider_request_id == "req-env"
+
+
+def test_synchronous_elevenlabs_synthesize_reports_usage_headers() -> None:
+    seen: list[tuple[int, float | None, str | None]] = []
+    sync_recorder = _Recorder(_sync_pcm(b"\x10\x00", headers={"character-cost": "19", "request-id": "req-sync"}))
+    provider = _provider(sync_recorder, model="eleven_v4_turbo")
+
+    with providers.elevenlabs_usage(lambda chars, units, req_id: seen.append((chars, units, req_id))):
+        pcm = provider.synthesize("Olá mundo.", voice=_LUNA, language="pt")
+
+    assert pcm == b"\x10\x00"
+    assert seen == [(len("Olá mundo."), 19.0, "req-sync")]
+
+
+def test_tts_usage_backlog_is_bounded_surfaces_errors_and_drains_on_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from therapy import extensions
+    from therapy.extensions import TTSUsageReport, WorkerPolicy
+
+    entered, release = threading.Event(), threading.Event()
+    recorded: list[str] = []
+    events: list[tuple[str, dict[str, object]]] = []
+
+    def blocked_then_fail(report: TTSUsageReport) -> None:
+        if report.attempt_id == "first":
+            entered.set()
+            release.wait(5)
+        if report.attempt_id == "boom":
+            raise RuntimeError("sqlite locked")
+        recorded.append(report.attempt_id)
+
+    monkeypatch.setattr(extensions, "_extensions", ())
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(record_tts_usage=blocked_then_fail),))
+    def _capture_event(name: str, **kwargs: object) -> None:
+        events.append((name, kwargs))
+
+    monkeypatch.setattr(pipeline, "emit_event", _capture_event)
+    monkeypatch.setattr("therapy.observability.logging.emit_event", _capture_event)
+
+    def _mk(attempt_id: str) -> TTSUsageReport:
+        return TTSUsageReport(
+            account_id="acct-1",
+            attempt_id=attempt_id,
+            provider="elevenlabs",
+            model="eleven_v4_turbo",
+            credential_ref="k",
+            route_id="r",
+            route_stamp="s",
+            characters=10,
+            provider_cost_units=2.0,
+            provider_request_id=None,
+        )
+
+    async def scenario() -> None:
+        cap = pipeline._TTS_USAGE_REPORT_MAX_PENDING
+        pipeline._report_tts_usage_in_background(_mk("first"))
+        await asyncio.to_thread(entered.wait, 2)
+        pipeline._report_tts_usage_in_background(_mk("boom"))
+        for i in range(cap + 10):
+            pipeline._report_tts_usage_in_background(_mk(f"item-{i}"))
+        # Pending backlog must remain bounded (never unbounded tasks) and drop overflow visibly.
+        assert any(name == "tts.usage_report" and kw.get("outcome") == "dropped" for name, kw in events)
+        release.set()
+        await pipeline.drain_tts_usage_reports(timeout_s=5.0)
+
+    asyncio.run(scenario())
+    assert "first" in recorded
+    assert any(
+        name == "tts.usage_report" and kw.get("outcome") == "error" and kw.get("error_type") == "RuntimeError"
+        for name, kw in events
+    )
+
+
+def test_streamed_ssml_attribute_does_not_split_sentences_into_fragments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Streaming `<sub alias="Here. Now">slow breath</sub>` across chunks must
+    neutralize the tag before sentence aggregation so neither ElevenLabs nor
+    Kokoro sees broken attribute fragments."""
+    from collections.abc import AsyncGenerator
+
+    recorder = _Recorder(_pcm(b"\x10\x00"))
+    voice, _synthesis = _live_voice(monkeypatch, recorder)
+
+    async def scenario() -> list[str]:
+        spoken_texts: list[str] = []
+        orig_run_tts = voice.run_tts
+
+        async def spy_run_tts(text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
+            spoken_texts.append(text)
+            async for frame in orig_run_tts(text, context_id):
+                yield frame
+
+        monkeypatch.setattr(voice, "run_tts", spy_run_tts)
+        chunks = ["<sub ", 'alias="Here.', ' Now">slow ', "breath</s", "ub>"]
+        aggregated: list[str] = []
+        for chunk in chunks:
+            async for agg in voice._text_aggregator.aggregate(chunk):
+                aggregated.append(agg.text)
+        flushed = await voice._text_aggregator.flush()
+        if flushed is not None and flushed.text:
+            aggregated.append(flushed.text)
+        for sentence in aggregated:
+            async for _ in voice.run_tts(sentence, "ctx-ssml-stream"):
+                pass
+        assert voice._speech is not None
+        await voice._speech.aclose()
+        return spoken_texts
+
+    spoken = asyncio.run(scenario())
+    assert spoken == ["slow breath"]
+    assert [body["text"] for body in _wire(recorder)] == ["slow breath"]
+    for req_text in [body["text"] for body in _wire(recorder)]:
+        assert "alias" not in str(req_text)
+        assert "Here" not in str(req_text)
+        assert "Now" not in str(req_text)

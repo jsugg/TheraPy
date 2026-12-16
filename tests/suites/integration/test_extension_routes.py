@@ -235,3 +235,37 @@ def test_preferences_read_the_environment_voice_without_a_route(
     monkeypatch.setenv("THERAPY_ELEVENLABS_MODEL", model)
 
     assert client.get("/api/preferences").json()["tts_speed_supported"] is supported
+
+
+def test_preferences_match_worker_policy_route_when_registered_only_via_create_worker_policy(
+    client: HttpTestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In split-process deployments an extension may register resolve_tts only
+    on create_worker_policy() rather than create_extension(); /api/preferences
+    must still agree with the voice worker's selected model."""
+    import sys
+    import types
+
+    from therapy import extensions
+    from therapy.extensions import Extension, TTSRoute, WorkerPolicy
+
+    mod_name = "_synthetic_worker_only_tts_ext"
+    mod = types.ModuleType(mod_name)
+
+    def create_extension() -> Extension:
+        return Extension()
+
+    def create_worker_policy() -> WorkerPolicy:
+        return WorkerPolicy(
+            resolve_tts=lambda _account: TTSRoute("elevenlabs", api_key="sk-worker", model="eleven_v4_turbo")
+        )
+
+    mod.create_extension = create_extension  # type: ignore[attr-defined]
+    mod.create_worker_policy = create_worker_policy  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, mod_name, mod)
+    monkeypatch.setenv("THERAPY_EXTENSIONS", mod_name)
+    monkeypatch.setattr(extensions, "_extensions", (create_extension(),))
+    monkeypatch.setattr(extensions, "_worker_policies", ())
+    monkeypatch.setenv("THERAPY_TTS", "kokoro")
+
+    assert client.get("/api/preferences").json()["tts_speed_supported"] is False

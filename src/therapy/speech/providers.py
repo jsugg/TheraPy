@@ -73,10 +73,13 @@ _VOICE_SETTINGS: Final = {
     "use_speaker_boost": True,
 }
 _SSML_TAG: Final = re.compile(
-    r"</?\s*(?:break|phoneme|speak|prosody|emphasis|say-as|sub|audio|voice|lang|mark)\b[^<>]*>",
+    r"</?\s*(?:break|phoneme|speak|prosody|emphasis|say-as|sub|audio|voice|lang|mark|"
+    r"p|s|w|lexicon|metadata|desc|token|lookup)\b[^<>]*>",
     re.IGNORECASE,
 )
-_ANGLE_TAG: Final = re.compile(r"</?([^\W\d_][\w\s'-]*?)\s*/?>")
+_ANGLE_OPEN_TAG: Final = re.compile(r"(?<!\w)<([^\W\d_][\w\s'-]*?)\s*/?>")
+_ANGLE_CLOSE_TAG: Final = re.compile(r"</([^\W\d_][\w\s'-]*?)\s*>")
+_URL_TOKEN: Final = re.compile(r"https?://[^\s<>\"']+")
 _FULLWIDTH: Final = str.maketrans({"＜": "<", "＞": ">"})
 _SPACE_BEFORE_CLOSING: Final = re.compile(r"\s+([.,!?;:…»”’])")
 _SPACE_AFTER_OPENING: Final = re.compile(r"([¿¡«“‘])\s+")
@@ -125,16 +128,55 @@ def _primary_language(language: str) -> str:
     return language.split("-", 1)[0].strip().lower()
 
 
+def _trim_url_suffix(raw: str) -> tuple[str, str]:
+    """Keep balanced parentheses/brackets inside URLs while detaching trailing prose punctuation."""
+    end = len(raw)
+    pairs = {")": "(", "]": "[", "}": "{"}
+    while end > 0:
+        ch = raw[end - 1]
+        if ch in ".,!?;:…»”’":
+            end -= 1
+            continue
+        if ch in pairs:
+            opener = pairs[ch]
+            if raw[:end].count(ch) > raw[:end].count(opener):
+                end -= 1
+                continue
+        break
+    return raw[:end], raw[end:]
+
+
+def strip_angle_markup(text: str) -> str:
+    """Strip SSML tags and standalone angle-bracket directives while keeping comparisons like x<y>z."""
+    folded = text.translate(_FULLWIDTH)
+    stripped = _SSML_TAG.sub(" ", folded)
+    stripped = _ANGLE_OPEN_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
+    stripped = _ANGLE_CLOSE_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
+    return text if stripped == folded else stripped
+
+
 def neutralize_markup(text: str) -> str:
     """Remove speech markup (SSML tags, bracketed/parenthesized directives), keeping its words.
 
     Live probes on eleven_v4_turbo (2026-12-16) showed that both ASCII `(...)`
     and fullwidth `（...）` execute as stage directives (e.g. `(whispering)`),
-    so all Unicode Ps/Pe opening and closing brackets are neutralized.
+    so all Unicode Ps/Pe opening and closing brackets outside URLs are neutralized.
     """
-    folded = text.translate(_FULLWIDTH)
+    urls: list[str] = []
+
+    def _stash_url(match: re.Match[str]) -> str:
+        core, tail = _trim_url_suffix(match.group(0))
+        if not core:
+            return match.group(0)
+        token = f"\ue000{len(urls)}\ue001"
+        urls.append(core)
+        return token + tail
+
+    protected = _URL_TOKEN.sub(_stash_url, text)
+    folded = protected.translate(_FULLWIDTH)
     stripped = _SSML_TAG.sub(" ", folded)
-    stripped = _ANGLE_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
+    stripped = _ANGLE_OPEN_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
+    stripped = _ANGLE_CLOSE_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
     stripped = "".join(
         " " if unicodedata.category(char) in ("Ps", "Pe") else char
         for char in stripped
@@ -142,7 +184,10 @@ def neutralize_markup(text: str) -> str:
     if stripped == folded:
         return text
     collapsed = " ".join(stripped.split())
-    return _SPACE_AFTER_OPENING.sub(r"\1", _SPACE_BEFORE_CLOSING.sub(r"\1", collapsed))
+    cleaned = _SPACE_AFTER_OPENING.sub(r"\1", _SPACE_BEFORE_CLOSING.sub(r"\1", collapsed))
+    for idx, url in enumerate(urls):
+        cleaned = cleaned.replace(f"\ue000{idx}\ue001", url)
+    return cleaned
 
 
 def elevenlabs_model_supports_speed(model: str) -> bool:
@@ -404,6 +449,14 @@ class ElevenLabsProvider:
         if (denial := denial_from_response(response)) is not None:
             report_provider_status("tts", self._credential_ref, self._credential_generation, denial)
 
+    def _emit_usage_receipt(self, body: Mapping[str, object], response: httpx.Response) -> None:
+        if (record := _tts_usage.get()) is not None:
+            record(
+                len(str(body["text"])),
+                _cost_units(response),
+                response.headers.get("request-id"),
+            )
+
     async def synthesize_stream(
         self, text: str, *, voice: str, language: str, speed: float = 1.0,
     ) -> AsyncGenerator[bytes, None]:
@@ -437,11 +490,7 @@ class ElevenLabsProvider:
                 if failure is not None:
                     await asyncio.to_thread(self._report_denial, response)
                 else:
-                    if (record := _tts_usage.get()) is not None:
-                        record(
-                            len(str(body["text"])), _cost_units(response),
-                            response.headers.get("request-id"),
-                        )
+                    self._emit_usage_receipt(body, response)
                     async for chunk in response.aiter_bytes():
                         if pcm := samples.feed(chunk):
                             yield pcm
@@ -456,6 +505,7 @@ class ElevenLabsProvider:
         samples = _WholeSamples()
         pcm = b""
         url, params, headers = self._stream_args(voice)
+        body = self._body(text, voice, language, speed)
         try:
             with (
                 httpx.Client(
@@ -470,13 +520,14 @@ class ElevenLabsProvider:
                     url,
                     params=params,
                     headers=headers,
-                    json=self._body(text, voice, language, speed),
+                    json=body,
                 ) as response,
             ):
                 failure = self._refusal(response)
                 if failure is not None:
                     self._report_denial(response)
                 else:
+                    self._emit_usage_receipt(body, response)
                     pcm = b"".join(
                         samples.feed(chunk) for chunk in response.iter_bytes()
                     )

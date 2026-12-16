@@ -194,6 +194,10 @@ from pipecat.turns.user_stop.base_user_turn_stop_strategy import (
     BaseUserTurnStopStrategy,
 )
 from pipecat.utils.env import env_truthy
+from pipecat.utils.text.base_text_aggregator import (
+    Aggregation,
+    BaseTextAggregator,
+)
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import (
     traced_tts as _pipecat_traced_tts,  # pyright: ignore[reportUnknownVariableType]
@@ -357,6 +361,7 @@ from therapy.speech.providers import (
     elevenlabs_usage,
     neutralize_markup,
     provider_for_route,
+    strip_angle_markup,
 )
 from therapy.speech.spoken_text import has_spoken_words, spoken_text
 from therapy.speech.tts import voice_for
@@ -4283,23 +4288,195 @@ def _is_standalone_tts(context_id: str | None) -> bool:
     return context_id is not None and context_id.startswith(_STANDALONE_TTS_PREFIX)
 
 
-_tts_usage_reports: set[asyncio.Task[None]] = set()
+_TTS_USAGE_REPORT_MAX_PENDING: Final = 64
+_TTS_MARKUP_BUFFER_MAX: Final = 256
+_TAG_PREFIX_START: Final = re.compile(r"^[<＜](?:$|/|/?[^\W\d_])")
 
 
-def _forget_tts_usage_report(reporting: asyncio.Task[None]) -> None:
-    _tts_usage_reports.discard(reporting)
-    if not reporting.cancelled() and (failure := reporting.exception()) is not None:
-        logger.error("tts usage report failed", exc_info=failure)
+class _TTSUsageDrain:
+    """Per-event-loop bounded queue with one sequential background drainer.
+
+    A slow or blocked recorder holds at most one background thread and bounds
+    the pending backlog instead of spawning unbounded asyncio tasks.
+    """
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        self._queue: asyncio.Queue[TTSUsageReport] = asyncio.Queue(
+            maxsize=_TTS_USAGE_REPORT_MAX_PENDING
+        )
+        self._worker: asyncio.Task[None] | None = None
+
+    def enqueue(self, report: TTSUsageReport) -> None:
+        try:
+            self._queue.put_nowait(report)
+        except asyncio.QueueFull:
+            logger.warning("tts usage report backlog full; dropping receipt")
+            emit_event(
+                "tts.usage_report",
+                severity=logging.WARNING,
+                component="tts",
+                operation="usage_report",
+                outcome="dropped",
+            )
+            return
+        if self._worker is None or self._worker.done():
+            self._worker = self._loop.create_task(
+                self._run(), name="therapy-tts-usage"
+            )
+
+    async def _run(self) -> None:
+        while True:
+            try:
+                report = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            try:
+                await run_in_thread(WorkloadClass.BACKGROUND, report_tts_usage, report)
+            except Exception as failure:
+                logger.error("tts usage report failed", exc_info=failure)
+                emit_event(
+                    "tts.usage_report",
+                    severity=logging.WARNING,
+                    component="tts",
+                    operation="usage_report",
+                    outcome="error",
+                    error_type=type(failure).__name__,
+                )
+            finally:
+                self._queue.task_done()
+
+    async def drain(self, timeout_s: float) -> None:
+        worker = self._worker
+        if worker is None or worker.done():
+            return
+        try:
+            await asyncio.wait_for(self._queue.join(), timeout=timeout_s)
+        except TimeoutError:
+            logger.warning("tts usage report drain timed out")
+        else:
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait_for(worker, timeout=max(0.1, timeout_s))
+
+
+_tts_usage_drains: WeakKeyDictionary[asyncio.AbstractEventLoop, _TTSUsageDrain] = (
+    WeakKeyDictionary()
+)
 
 
 def _report_tts_usage_in_background(report: TTSUsageReport) -> None:
-    """Held here, not by the reply, so talking over the reply cannot drop it."""
-    reporting = asyncio.get_running_loop().create_task(
-        run_in_thread(WorkloadClass.BACKGROUND, report_tts_usage, report),
-        name="therapy-tts-usage",
-    )
-    _tts_usage_reports.add(reporting)
-    reporting.add_done_callback(_forget_tts_usage_report)
+    """Held on the loop's bounded drainer, not by the reply, so barge-in cannot drop it."""
+    loop = asyncio.get_running_loop()
+    drain = _tts_usage_drains.get(loop)
+    if drain is None:
+        drain = _TTSUsageDrain(loop)
+        _tts_usage_drains[loop] = drain
+    drain.enqueue(report)
+
+
+async def drain_tts_usage_reports(timeout_s: float = 5.0) -> None:
+    """Flush queued TTS usage receipts for the running loop during shutdown."""
+    drain = _tts_usage_drains.get(asyncio.get_running_loop())
+    if drain is not None:
+        await drain.drain(timeout_s)
+
+
+class _MarkupSanitizingTextAggregator(BaseTextAggregator):
+    """Strip SSML and standalone angle-bracket tags BEFORE sentence splitting so
+    periods inside tag attributes (e.g. `<sub alias=\"Here. Now\">`) never split
+    a sentence into leaked attribute fragments."""
+
+    def __init__(self, inner: BaseTextAggregator) -> None:
+        super().__init__(aggregation_type=inner.aggregation_type)
+        self._inner = inner
+        self._pending_tag = ""
+        self._opened_after_word = False
+        self._last_char = ""
+
+    @property
+    def text(self) -> Aggregation:
+        return self._inner.text
+
+    def _consume_chunk(self, chunk: str) -> str:
+        out: list[str] = []
+        for ch in chunk:
+            if self._pending_tag:
+                if ch in "<＜":
+                    out.append(self._pending_tag)
+                    self._last_char = self._pending_tag[-1]
+                    self._opened_after_word = self._last_char.isalnum() or self._last_char == "_"
+                    self._pending_tag = ch
+                    continue
+                self._pending_tag += ch
+                if ch in ">＞":
+                    out.append(strip_angle_markup(self._pending_tag))
+                    self._last_char = ch
+                    self._pending_tag = ""
+                    self._opened_after_word = False
+                elif (
+                    ch == "\n"
+                    or len(self._pending_tag) > _TTS_MARKUP_BUFFER_MAX
+                    or (
+                        len(self._pending_tag) == 2
+                        and (
+                            (self._opened_after_word and ch != "/")
+                            or _TAG_PREFIX_START.match(self._pending_tag) is None
+                        )
+                    )
+                    or (
+                        len(self._pending_tag) == 3
+                        and self._pending_tag[1] == "/"
+                        and _TAG_PREFIX_START.match(self._pending_tag) is None
+                    )
+                ):
+                    out.append(self._pending_tag)
+                    self._last_char = self._pending_tag[-1]
+                    self._pending_tag = ""
+                    self._opened_after_word = False
+            elif ch in "<＜":
+                self._opened_after_word = self._last_char.isalnum() or self._last_char == "_"
+                self._pending_tag = ch
+            else:
+                out.append(ch)
+                self._last_char = ch
+        return "".join(out)
+
+    async def aggregate(self, text: str) -> AsyncIterator[Aggregation]:
+        sanitized = self._consume_chunk(text)
+        if not sanitized:
+            return
+        async for item in self._inner.aggregate(sanitized):
+            yield item
+
+    async def flush(self) -> Aggregation | None:
+        if self._pending_tag:
+            tail, self._pending_tag = self._pending_tag, ""
+            self._opened_after_word = False
+            self._last_char = tail[-1]
+            # Feed any unclosed trailing literal fragment into the wrapped aggregator before flushing.
+            completed: list[Aggregation] = [
+                item async for item in self._inner.aggregate(tail)
+            ]
+            flushed = await self._inner.flush()
+            if completed:
+                joined = " ".join(
+                    part.text for part in (*completed, *((flushed,) if flushed else ())) if part.text
+                )
+                return Aggregation(text=joined, type=completed[-1].type) if joined else None
+            return flushed
+        return await self._inner.flush()
+
+    async def handle_interruption(self) -> None:
+        self._pending_tag = ""
+        self._opened_after_word = False
+        self._last_char = ""
+        await self._inner.handle_interruption()
+
+    async def reset(self) -> None:
+        self._pending_tag = ""
+        self._opened_after_word = False
+        self._last_char = ""
+        await self._inner.reset()
 
 
 class _SharedVoiceKokoroTTSService(KokoroTTSService):
@@ -4334,6 +4511,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 super().__init__(  # pyright: ignore[reportUnknownMemberType]
                     settings=settings, stop_frame_timeout_s=_SYNTHESIS_GAP_S
                 )
+        self._text_aggregator = _MarkupSanitizingTextAggregator(self._text_aggregator)
         self._first_audio_metrics: dict[str, FrameProcessorMetrics] = {}
         self._first_audio_context: str | None = None
         self._first_audio_reported = False
@@ -4717,6 +4895,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         for reporting in reports:
             reporting.cancel()
         await asyncio.gather(*reports, return_exceptions=True)
+        await drain_tts_usage_reports()
 
     def note_words_shown(self, turn_id: int | None, execution_id: str) -> None:
         """A reply's words went on screen without its voice (the text hold ran out).
@@ -5095,6 +5274,37 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
     async def process_ttfa_metrics(self, frame: TTSAudioRawFrame) -> None:
         """Skip Pipecat's redundant synchronous growing-buffer TTFA scan."""
         del frame
+
+
+def _build_connection_voice_for_policy(
+    settings: KokoroTTSSettings,
+    *,
+    persona: str | None,
+    policy_account_id: str,
+) -> _SharedVoiceKokoroTTSService:
+    from therapy.inference_routing import resolve_tts
+
+    policies = extensions.worker_policies()
+    if not any(
+        policy.resolve_tts is not None or policy.admit_speech_provider is not None
+        for policy in policies
+    ):
+        usage_account = (
+            policy_account_id
+            if any(policy.record_tts_usage is not None for policy in policies)
+            else None
+        )
+        return _bind_connection_voice(settings, persona=persona, account_id=usage_account)
+    try:
+        route = resolve_tts(policy_account_id)
+    except InferenceRouteUnavailable as error:
+        return _bind_connection_voice(
+            settings, persona=persona, account_id=policy_account_id,
+            route_unavailable=True, allow_local_fallback=error.allow_local_fallback,
+        )
+    return _bind_connection_voice(
+        settings, persona=persona, account_id=policy_account_id, route=route,
+    )
 
 
 def _bind_connection_voice(
@@ -18400,24 +18610,12 @@ async def run_bot(
         builds_its_own_session = not _uses_inference_service() and not tts_is_warm()
 
         def build_the_voice() -> _SharedVoiceKokoroTTSService:
-            from therapy.inference_routing import resolve_tts
-
             settings = KokoroTTSSettings(
                 voice=voice_for(initial_language, persona), language=LANGUAGE_ENUM[initial_language],
             )
-            if not any(
-                policy.resolve_tts is not None or policy.admit_speech_provider is not None
-                for policy in extensions.worker_policies()
-            ):
-                return _bind_connection_voice(settings, persona=persona)
-            try:
-                route = resolve_tts(policy_account_id)
-            except InferenceRouteUnavailable as error:
-                return _bind_connection_voice(
-                    settings, persona=persona, account_id=policy_account_id,
-                    route_unavailable=True, allow_local_fallback=error.allow_local_fallback,
-                )
-            return _bind_connection_voice(settings, persona=persona, account_id=policy_account_id, route=route)
+            return _build_connection_voice_for_policy(
+                settings, persona=persona, policy_account_id=policy_account_id,
+            )
 
         try:
             tts = await load_off_the_event_loop(build_the_voice)

@@ -93,6 +93,7 @@
       cancelLabel: I18n.t("cancel"),
     });
     if (choice === null || choice === current) return;
+    if (field === "voice_speed" && !speedSupported) return;
     const version = ++revision;
     try {
       const value = field === "voice_speed" ? Number(choice) : choice;
