@@ -1954,6 +1954,100 @@ def test_kokoro_usage_waits_for_first_nonempty_pcm_on_delegated_and_native_paths
     ], f"{mode} path emitted unexpected usage reports: {reports!r}"
 
 
+@pytest.mark.parametrize("mode", ["delegated", "native"])
+def test_kokoro_connection_fallback_preserves_unavailable_route_stamp_on_usage_report(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """When `resolve_tts` raises `InferenceRouteUnavailable(..., allow_local_fallback=True,
+    route_stamp=...)` at connection setup (e.g., ElevenLabs credential unavailable),
+    Kokoro fallback must preserve `error.route_stamp` on its `TTSUsageReport` so
+    downstream metering attributes usage to the profile bound at connection setup."""
+    import numpy as np
+
+    from therapy import extensions
+    from therapy.extensions import (
+        InferenceRouteUnavailable,
+        TTSUsageReport,
+        WorkerPolicy,
+    )
+
+    fallback_stamp = "local-tts@juliana:1::0"
+    reports: list[TTSUsageReport] = []
+
+    def _unavailable(_acct: str) -> None:
+        raise InferenceRouteUnavailable(
+            "credential_unavailable",
+            allow_local_fallback=True,
+            route_stamp=fallback_stamp,
+        )
+
+    class _NativeStub:
+        tokenizer = object()
+
+        def get_voice_style(self, _voice_name: str) -> object:
+            return np.zeros(1, dtype=np.float32)
+
+    class _FixedResampler:
+        async def resample(
+            self, _pcm: bytes, _src_rate: int, _dst_rate: int
+        ) -> bytes:
+            return b"\x10\x00" * 16
+
+    policy = WorkerPolicy(
+        resolve_tts=_unavailable,
+        admit_speech_provider=lambda _acct, _ident: True,
+        is_route_current=lambda _acct, _slot, _stamp: True,
+        record_tts_usage=reports.append,
+    )
+    monkeypatch.setattr(extensions, "_worker_policies", (policy,))
+    monkeypatch.setattr(extensions, "_extensions", ())
+    if mode == "delegated":
+        _delegated_voice(monkeypatch, _AnsweringSynthesis())
+    else:
+        def _fake_phonemize(_tok: object, _text: str, _lang: object) -> str:
+            return "ph"
+
+        def _fake_batches(_native: object, _ph: str) -> list[str]:
+            return ["b1"]
+
+        def _fake_create_audio(
+            _native: object, _ph: str, _voice: object, _speed: float
+        ) -> tuple[Any, int]:
+            return np.full(240, 0.2, dtype=np.float32), 24_000
+
+        monkeypatch.setattr(pipeline, "_uses_inference_service", lambda: False)
+        monkeypatch.setattr(pipeline.espeak_copies, "phonemize", _fake_phonemize)
+        monkeypatch.setattr(pipeline, "_kokoro_phoneme_batches", _fake_batches)
+        monkeypatch.setattr(pipeline, "_kokoro_create_audio", _fake_create_audio)
+
+    voice = pipeline._build_connection_voice_for_policy(
+        KokoroTTSSettings(voice="af_heart", language=Language.EN),
+        persona="luna",
+        policy_account_id="acct-fallback",
+    )
+    vars(voice)["_sample_rate"] = 16_000
+    vars(voice)["_resampler"] = _FixedResampler()
+    if mode == "native":
+        vars(voice)["_kokoro"] = _NativeStub()
+
+    async def run() -> None:
+        frames = [
+            f async for f in voice.run_tts("Fallback with stamp.", f"ctx-stamp-{mode}")
+        ]
+        assert any(isinstance(f, TTSAudioRawFrame) and bool(f.audio) for f in frames)
+        await pipeline.drain_tts_usage_reports()
+
+    asyncio.run(run())
+
+    assert [
+        (r.account_id, r.provider, r.model, r.route_id, r.route_stamp, r.characters)
+        for r in reports
+    ] == [
+        ("acct-fallback", "kokoro", "kokoro", "local-tts", fallback_stamp, len("Fallback with stamp.")),
+    ]
+
+
 def test_slow_billing_recorder_never_delays_unrelated_call_cleanup_and_closed_loops_gc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
