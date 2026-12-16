@@ -14735,6 +14735,22 @@ def _streaming_route_service(route: LLMRoute, account_id: str | None) -> FramePr
 
 _MAX_TRACKED_THOUGHT_BINDINGS: Final = 256
 _THINKING_BINDING_BETA: Final = "thinking-binding-controls-2026-08-01"
+_REDACTED_THOUGHT_PREFIX: Final = "\x00redacted_thinking:"
+
+
+def _thinking_block_key(block: object) -> str | None:
+    """Stable binding key for a `thinking` or `redacted_thinking` content block."""
+    if not isinstance(block, dict):
+        return None
+    raw = cast("dict[str, object]", block)
+    block_type = raw.get("type")
+    if block_type == "thinking":
+        sig = raw.get("signature")
+        return sig if isinstance(sig, str) and sig else None
+    if block_type == "redacted_thinking":
+        data = raw.get("data")
+        return f"{_REDACTED_THOUGHT_PREFIX}{data}" if isinstance(data, str) and data else None
+    return None
 
 
 def _signed_thought(message: LLMContextMessage) -> bool | None:
@@ -14878,10 +14894,8 @@ def _message_thinking_signatures(messages: Sequence[Mapping[str, object]]) -> li
         if not isinstance(content, list):
             continue
         for block in cast("list[object]", content):
-            if _is_thinking_block(block):
-                sig = cast("dict[str, object]", block).get("signature")
-                if isinstance(sig, str) and sig:
-                    signatures.append(sig)
+            if (key := _thinking_block_key(block)) is not None:
+                signatures.append(key)
     return signatures
 
 
@@ -15000,10 +15014,33 @@ def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
         def _from_anthropic_specific_message(self, message: LLMSpecificMessage) -> MessageParam:
             if _signed_thought(message):
                 thought = cast("dict[str, str]", message.message)
+                signature = thought["signature"]
+                if signature.startswith(_REDACTED_THOUGHT_PREFIX):
+                    return {"role": "assistant", "content": [
+                        {
+                            "type": "redacted_thinking",
+                            "data": signature.removeprefix(_REDACTED_THOUGHT_PREFIX),
+                        },
+                    ]}
                 return {"role": "assistant", "content": [
-                    {"type": "thinking", "thinking": thought["text"], "signature": thought["signature"]},
+                    {"type": "thinking", "thinking": thought["text"], "signature": signature},
                 ]}
             return super()._from_anthropic_specific_message(message)
+
+        def get_messages_for_logging(self, context: LLMContext) -> list[dict[str, object]]:
+            logged = super().get_messages_for_logging(context)
+            for msg in logged:
+                content = msg.get("content")
+                if isinstance(content, list):
+                    for item in cast("list[object]", content):
+                        if (
+                            isinstance(item, dict)
+                            and cast("dict[str, object]", item).get("type")
+                            == "redacted_thinking"
+                            and cast("dict[str, object]", item).get("data")
+                        ):
+                            cast("dict[str, object]", item)["data"] = "..."
+            return logged
 
         def _from_universal_context_messages(
             self,
@@ -15039,22 +15076,17 @@ def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
                     continue
                 blocks = cast("list[object]", content)
                 thinking_sigs: list[str] = [
-                    sig
+                    key
                     for block in blocks
-                    if _is_thinking_block(block)
-                    and isinstance(
-                        sig := cast("dict[str, object]", block).get("signature"), str
-                    )
+                    if (key := _thinking_block_key(block)) is not None
                 ]
                 if not thinking_sigs:
                     validated.append(msg)
                     continue
                 prefix_fp = _anthropic_prefix_fingerprint(system, tools, validated)
-                valid = not dropped_after_kept
+                valid = True
                 expected_prev = last_kept_signature
                 for sig in thinking_sigs:
-                    if not valid:
-                        break
                     if sig in self._invalidated_signatures:
                         valid = False
                         break
@@ -15067,6 +15099,9 @@ def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
                         if expected_prev is not None and recorded_prev != expected_prev:
                             valid = False
                             break
+                    elif dropped_after_kept:
+                        valid = False
+                        break
                     expected_prev = sig
                 if valid:
                     last_kept_signature = thinking_sigs[-1]
@@ -15216,9 +15251,32 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                 last_sig: str | None = active_sigs[-1] if active_sigs else None
 
                 async def _watched_events() -> AsyncIterator[object]:
+                    from pipecat.frames.frames import (
+                        LLMThoughtEndFrame,
+                        LLMThoughtStartFrame,
+                    )
+
                     nonlocal last_sig
                     async for event in cast("AsyncIterator[object]", stream):
-                        if getattr(event, "type", None) == "content_block_delta":
+                        event_type = getattr(event, "type", None)
+                        if event_type == "content_block_start":
+                            block = getattr(event, "content_block", None)
+                            if getattr(block, "type", None) == "redacted_thinking":
+                                data = getattr(block, "data", None)
+                                if isinstance(data, str) and data:
+                                    encoded = f"{_REDACTED_THOUGHT_PREFIX}{data}"
+                                    adapter.record_thought(encoded, request_fp, last_sig)
+                                    last_sig = encoded
+                                    await self.push_frame(
+                                        LLMThoughtStartFrame(
+                                            append_to_context=True,
+                                            llm=self.get_llm_adapter().id_for_llm_specific_messages,
+                                        )
+                                    )
+                                    await self.push_frame(
+                                        LLMThoughtEndFrame(signature=encoded)
+                                    )
+                        elif event_type == "content_block_delta":
                             delta = getattr(event, "delta", None)
                             signature = getattr(delta, "signature", None)
                             if isinstance(signature, str) and signature:

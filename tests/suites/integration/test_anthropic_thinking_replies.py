@@ -398,6 +398,59 @@ def _turn_with_tool_use(model: str, signature: str, tool_id: str) -> str:
     )
 
 
+def _turn_with_redacted_thinking_and_tool_use(
+    model: str, redacted_data: str, tool_id: str
+) -> str:
+    return _sse(
+        [
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_redacted_tool",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": model,
+                    "content": [],
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 12, "output_tokens": 0},
+                },
+            },
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "redacted_thinking",
+                    "data": redacted_data,
+                },
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": tool_id,
+                    "name": "lookup_note",
+                    "input": {},
+                },
+            },
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": '{"topic":"sleep"}'},
+            },
+            {"type": "content_block_stop", "index": 1},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                "usage": {"input_tokens": 12, "output_tokens": 8},
+            },
+            {"type": "message_stop"},
+        ]
+    )
+
+
 def _strip_cache_and_thinking(value: object) -> object:
     if isinstance(value, dict):
         raw = cast("dict[object, object]", value)
@@ -471,7 +524,46 @@ def _prefix_checking_service(
             in (request.headers.get("anthropic-beta") or "")
         )
         last_seen_sig: str | None = None
-        for idx, msg in enumerate(body.get("messages", [])):
+        messages_in = body.get("messages", [])
+        if (
+            len(messages_in) >= 2
+            and messages_in[-1].get("role") == "user"
+            and isinstance(messages_in[-1].get("content"), list)
+            and any(
+                isinstance(b, dict)
+                and cast("dict[str, object]", b).get("type") == "tool_result"
+                for b in cast("list[object]", messages_in[-1]["content"])
+            )
+            and messages_in[-2].get("role") == "assistant"
+            and isinstance(messages_in[-2].get("content"), list)
+        ):
+            prev_blocks = cast("list[object]", messages_in[-2]["content"])
+            has_tool_use = any(
+                isinstance(b, dict)
+                and cast("dict[str, object]", b).get("type") == "tool_use"
+                for b in prev_blocks
+            )
+            first_is_thinking = bool(prev_blocks) and isinstance(
+                prev_blocks[0], dict
+            ) and cast("dict[str, object]", prev_blocks[0]).get("type") in (
+                "thinking",
+                "redacted_thinking",
+            )
+            if has_tool_use and not first_is_thinking:
+                return httpx.Response(
+                    400,
+                    json={
+                        "type": "error",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "message": (
+                                f"messages.{len(messages_in) - 2}.content.0: Expected `thinking` "
+                                "or `redacted_thinking`, but found `tool_use`."
+                            ),
+                        },
+                    },
+                )
+        for idx, msg in enumerate(messages_in):
             content = msg.get("content")
             if msg.get("role") != "assistant" or not isinstance(content, list):
                 continue
@@ -479,9 +571,14 @@ def _prefix_checking_service(
                 if not isinstance(raw_block, dict):
                     continue
                 block = cast("dict[str, object]", raw_block)
-                if block.get("type") != "thinking":
+                block_type = block.get("type")
+                if block_type == "thinking":
+                    sig = block.get("signature")
+                elif block_type == "redacted_thinking":
+                    data_val = block.get("data")
+                    sig = f"redacted:{data_val}" if isinstance(data_val, str) else None
+                else:
                     continue
-                sig = block.get("signature")
                 if not isinstance(sig, str) or sig not in issued:
                     if not drop_block:
                         return httpx.Response(
@@ -918,3 +1015,255 @@ def test_always_thinking_model_matcher_is_anchored(model: str, expected: bool) -
     from therapy import llm_defaults
 
     assert llm_defaults.anthropic_thinking_always_on(model) is expected
+
+
+def test_late_memory_refresh_keeps_older_thought_and_preserves_fresh_tool_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When Turn 3's memory refresh keeps Turn 1's valid thought (sig1) and
+    invalidates Turn 2's middle thought (sig2), Turn 3's fresh tool-call thought
+    (sig3, recorded with prev=sig1) MUST still be preserved on Request 4."""
+    from pipecat.adapters.schemas.function_schema import FunctionSchema
+    from pipecat.adapters.schemas.tools_schema import ToolsSchema
+
+    from therapy.integrations.pipecat.dialogue_context import DialogueContext
+    from therapy.knowledge.context import MEMORY_MARKER
+
+    sig1 = "EqQBCkYIBxgCKkBlate1"
+    sig2 = "EqQBCkYIBxgCKkBlate2"
+    sig3 = "EqQBCkYIBxgCKkBlate3"
+    sig4 = "EqQBCkYIBxgCKkBlate4"
+    service, requests, pushed = _prefix_checking_service(
+        monkeypatch,
+        "claude-opus-5-5",
+        [
+            (sig1, _turn_with_omitted_thinking("claude-opus-5-5").replace(SIGNATURE, sig1)),
+            (sig2, _turn_with_omitted_thinking("claude-opus-5-5").replace(SIGNATURE, sig2)),
+            (sig3, _turn_with_tool_use("claude-opus-5-5", sig3, "toolu_late_1")),
+            (sig4, _turn_with_omitted_thinking("claude-opus-5-5").replace(SIGNATURE, sig4)),
+        ],
+    )
+
+    async def _skip_tool_exec(_calls: object) -> None:
+        return None
+
+    monkeypatch.setattr(service, "run_function_calls", _skip_tool_exec)
+    tools = ToolsSchema(
+        standard_tools=[
+            FunctionSchema(
+                name="lookup_note",
+                description="Look up a note",
+                properties={"topic": {"type": "string"}},
+                required=["topic"],
+            )
+        ]
+    )
+    context = DialogueContext(
+        LLMContext(messages=[{"role": "system", "content": "Persona."}], tools=tools)
+    )
+    context.set_tools(tools)
+    context.install_words(1, "user", "Turno 1 sem memória.")
+
+    async def scenario() -> None:
+        # Request 1 (no memory): produces sig1
+        await service.process_frame(
+            LLMContextFrame(context=context), FrameDirection.DOWNSTREAM
+        )
+        await _store_like_the_assistant_aggregator(context, pushed)
+        pushed.clear()
+
+        # Request 2 (memory added before user 2 — sig1 stays valid!): produces sig2 (prev=sig1)
+        context.set_messages(
+            pipeline._replace_pipecat_context(  # pyright: ignore[reportPrivateUsage]
+                context.get_messages(), f"{MEMORY_MARKER}\nmemory 2"
+            )
+        )
+        context.install_words(2, "user", "Turno 2 com memória 2.")
+        context.reposition_before(2, pipeline._is_memory_note)  # pyright: ignore[reportPrivateUsage]
+        await service.process_frame(
+            LLMContextFrame(context=context), FrameDirection.DOWNSTREAM
+        )
+        await _store_like_the_assistant_aggregator(context, pushed)
+        pushed.clear()
+
+        # Request 3 (late memory refresh removes memory 2, invalidating sig2 while keeping sig1):
+        # produces sig3 (prev=sig1) + tool_use
+        context.set_messages(
+            pipeline._replace_pipecat_context(  # pyright: ignore[reportPrivateUsage]
+                context.get_messages(), f"{MEMORY_MARKER}\nmemory 3"
+            )
+        )
+        context.install_words(3, "user", "Turno 3 chama ferramenta.")
+        context.reposition_before(3, pipeline._is_memory_note)  # pyright: ignore[reportPrivateUsage]
+        await service.process_frame(
+            LLMContextFrame(context=context), FrameDirection.DOWNSTREAM
+        )
+        aggregator = LLMAssistantAggregator(context)
+        for frame in pushed:
+            if isinstance(frame, LLMThoughtStartFrame):
+                await aggregator._handle_thought_start(frame)  # pyright: ignore[reportPrivateUsage]
+            elif isinstance(frame, LLMThoughtTextFrame):
+                await aggregator._handle_thought_text(frame)  # pyright: ignore[reportPrivateUsage]
+            elif isinstance(frame, LLMThoughtEndFrame):
+                await aggregator._handle_thought_end(frame)  # pyright: ignore[reportPrivateUsage]
+        context.add_message(
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "toolu_late_1",
+                        "type": "function",
+                        "function": {
+                            "name": "lookup_note",
+                            "arguments": '{"topic":"sleep"}',
+                        },
+                    }
+                ],
+            }
+        )
+        context.add_message(
+            {
+                "role": "tool",
+                "tool_call_id": "toolu_late_1",
+                "content": "Dormiu bem.",
+            }
+        )
+        pushed.clear()
+
+        # Request 4 (tool continuation): MUST keep sig1, omit sig2, AND keep sig3!
+        await service.process_frame(
+            LLMContextFrame(context=context), FrameDirection.DOWNSTREAM
+        )
+
+    asyncio.run(scenario())
+
+    assert not [frame for frame in pushed if isinstance(frame, ErrorFrame)]
+    assert len(requests) == 4
+    req4 = requests[3]["messages"]
+    assert req4[1]["content"][0]["signature"] == sig1
+    turn2_content = req4[3]["content"]
+    if isinstance(turn2_content, list):
+        assert not any(
+            isinstance(b, dict)
+            and cast("dict[str, object]", b).get("type") == "thinking"
+            for b in cast("list[object]", turn2_content)
+        )
+    tool_assistant = req4[5]
+    assert tool_assistant["role"] == "assistant"
+    assert tool_assistant["content"][0] == {
+        "type": "thinking",
+        "thinking": "",
+        "signature": sig3,
+    }
+    assert tool_assistant["content"][1]["type"] == "tool_use"
+    assert (
+        "".join(frame.text for frame in pushed if isinstance(frame, LLMTextFrame))
+        == REPLY
+    )
+
+
+def test_redacted_thinking_is_preserved_and_replayed_on_tool_continuation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Anthropic redacted_thinking blocks streamed before tool_use must be
+    stored and replayed verbatim as redacted_thinking on the tool continuation."""
+    from pipecat.adapters.schemas.function_schema import FunctionSchema
+    from pipecat.adapters.schemas.tools_schema import ToolsSchema
+
+    redacted_data = "EmwKAhgB_opaque_redacted_payload"
+    sig_final = "EqQBCkYIBxgCKkBafterRedacted"
+    service, requests, pushed = _prefix_checking_service(
+        monkeypatch,
+        "claude-opus-5-5",
+        [
+            (
+                f"redacted:{redacted_data}",
+                _turn_with_redacted_thinking_and_tool_use(
+                    "claude-opus-5-5", redacted_data, "toolu_redacted_1"
+                ),
+            ),
+            (
+                sig_final,
+                _turn_with_omitted_thinking("claude-opus-5-5").replace(
+                    SIGNATURE, sig_final
+                ),
+            ),
+        ],
+    )
+
+    async def _skip_tool_exec(_calls: object) -> None:
+        return None
+
+    monkeypatch.setattr(service, "run_function_calls", _skip_tool_exec)
+    tools = ToolsSchema(
+        standard_tools=[
+            FunctionSchema(
+                name="lookup_note",
+                description="Look up a note",
+                properties={"topic": {"type": "string"}},
+                required=["topic"],
+            )
+        ]
+    )
+    context = LLMContext(
+        messages=[
+            {"role": "system", "content": "Persona."},
+            {"role": "user", "content": "Veja a nota."},
+        ],
+        tools=tools,
+    )
+
+    async def scenario() -> None:
+        await service.process_frame(
+            LLMContextFrame(context=context), FrameDirection.DOWNSTREAM
+        )
+        aggregator = LLMAssistantAggregator(context)
+        for frame in pushed:
+            if isinstance(frame, LLMThoughtStartFrame):
+                await aggregator._handle_thought_start(frame)  # pyright: ignore[reportPrivateUsage]
+            elif isinstance(frame, LLMThoughtTextFrame):
+                await aggregator._handle_thought_text(frame)  # pyright: ignore[reportPrivateUsage]
+            elif isinstance(frame, LLMThoughtEndFrame):
+                await aggregator._handle_thought_end(frame)  # pyright: ignore[reportPrivateUsage]
+        context.add_message(
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "toolu_redacted_1",
+                        "type": "function",
+                        "function": {
+                            "name": "lookup_note",
+                            "arguments": '{"topic":"sleep"}',
+                        },
+                    }
+                ],
+            }
+        )
+        context.add_message(
+            {
+                "role": "tool",
+                "tool_call_id": "toolu_redacted_1",
+                "content": "Nota encontrada.",
+            }
+        )
+        pushed.clear()
+        await service.process_frame(
+            LLMContextFrame(context=context), FrameDirection.DOWNSTREAM
+        )
+
+    asyncio.run(scenario())
+
+    assert not [frame for frame in pushed if isinstance(frame, ErrorFrame)]
+    assert len(requests) == 2
+    tool_assistant = requests[1]["messages"][1]
+    assert tool_assistant["role"] == "assistant"
+    assert tool_assistant["content"][0] == {
+        "type": "redacted_thinking",
+        "data": redacted_data,
+    }
+    assert tool_assistant["content"][1]["type"] == "tool_use"
+    assert (
+        "".join(frame.text for frame in pushed if isinstance(frame, LLMTextFrame))
+        == REPLY
+    )

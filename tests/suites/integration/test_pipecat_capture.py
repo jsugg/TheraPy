@@ -11,6 +11,7 @@ import json
 import logging
 from collections.abc import Coroutine, Iterator
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from pipecat.frames.frames import (
@@ -737,12 +738,28 @@ def test_provider_denial_with_spoken_fallback_is_recorded_as_error_attempt(
     spoken: list[str] = []
 
     async def scenario() -> None:
+        from pipecat.clocks.system_clock import SystemClock
+        from pipecat.frames.frames import StartFrame
+        from pipecat.pipeline.worker_observer import WorkerObserver
+        from pipecat.processors.frame_processor import FrameProcessorSetup
+        from pipecat.utils.asyncio.task_manager import TaskManager
+
         runtime = await start_capture(
             ObservabilityConfig.from_env(), build_version="test"
         )
+        # Delay journal open so WorkerObserver is still awaiting start_attempt()
+        # when the provider denial fires (reproduces the real queued-observer race).
+        base_start_attempt = runtime.service.start_attempt
+
+        async def delayed_start_attempt(*args: Any, **kwargs: Any) -> Any:
+            await asyncio.sleep(0.05)
+            return await base_start_attempt(*args, **kwargs)
+
+        monkeypatch.setattr(runtime.service, "start_attempt", delayed_start_attempt)
         http = httpx.AsyncClient(
             transport=httpx.MockTransport(respond), trust_env=False
         )
+        worker_observer: WorkerObserver | None = None
         try:
             async with AsyncAnthropic(
                 api_key="synthetic", max_retries=0, http_client=http
@@ -759,28 +776,35 @@ def test_provider_denial_with_spoken_fallback_is_recorded_as_error_attempt(
                     provider="anthropic",
                     on_provider_denied=on_denied,
                 )["observers"]
-                observer = observers[0]
-                assert isinstance(observer, InteractionCaptureObserver)
+                task_manager = TaskManager()
+                worker_observer = WorkerObserver(observers=observers)
+                await worker_observer.setup(task_manager)
+                await worker_observer.start()
 
-                async def push(
-                    frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM
-                ) -> None:
-                    if isinstance(frame, LLMTextFrame):
-                        spoken.append(frame.text)
-                    await observer.on_push_frame(
-                        FramePushed(
-                            source=service,
-                            destination=service,
-                            frame=frame,
-                            direction=direction,
-                            timestamp=0,
-                        )
-                    )
+                class _Sink(FrameProcessor):
+                    async def process_frame(
+                        self, frame: Frame, direction: FrameDirection
+                    ) -> None:
+                        await super().process_frame(frame, direction)
+                        if isinstance(frame, LLMTextFrame):
+                            spoken.append(frame.text)
 
-                monkeypatch.setattr(service, "push_frame", push)
+                sink = _Sink()
+                setup = FrameProcessorSetup(
+                    clock=SystemClock(),
+                    task_manager=task_manager,
+                    observer=worker_observer,
+                    pipeline_worker=cast(Any, None),
+                )
+                await service.setup(setup)
+                await sink.setup(setup)
+                service.link(sink)
+                await service.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
                 frame = _context_frame((CLIENT_TURN_ID,))
-                await observer.on_process_frame(_processed(frame, service))
                 await service.process_frame(frame, FrameDirection.DOWNSTREAM)
+                # Wait for WorkerObserver's queued proxy to drain the attempt end.
+                for proxy in (worker_observer._proxies or {}).values():  # pyright: ignore[reportPrivateUsage]
+                    await cast(asyncio.Queue[object], proxy.queue).join()  # pyright: ignore[reportUnknownMemberType]
             assert runtime.writer is not None
             await runtime.writer.flush()
             assert runtime.store is not None
@@ -790,6 +814,8 @@ def test_provider_denial_with_spoken_fallback_is_recorded_as_error_attempt(
             terminal = json.loads(loaded["interaction"]["terminal_json"] or "{}")
             assert terminal["error"]["http_status"] == status
         finally:
+            if worker_observer is not None:
+                await worker_observer.stop()
             await runtime.close()
 
     asyncio.run(scenario())
@@ -867,12 +893,26 @@ def test_raw_stream_timeout_after_headers_is_recorded_as_error_attempt(
         )
 
     async def scenario() -> None:
+        from pipecat.clocks.system_clock import SystemClock
+        from pipecat.frames.frames import StartFrame
+        from pipecat.pipeline.worker_observer import WorkerObserver
+        from pipecat.processors.frame_processor import FrameProcessorSetup
+        from pipecat.utils.asyncio.task_manager import TaskManager
+
         runtime = await start_capture(
             ObservabilityConfig.from_env(), build_version="test"
         )
+        base_start_attempt = runtime.service.start_attempt
+
+        async def delayed_start_attempt(*args: Any, **kwargs: Any) -> Any:
+            await asyncio.sleep(0.05)
+            return await base_start_attempt(*args, **kwargs)
+
+        monkeypatch.setattr(runtime.service, "start_attempt", delayed_start_attempt)
         http = httpx.AsyncClient(
             transport=httpx.MockTransport(respond), trust_env=False
         )
+        worker_observer: WorkerObserver | None = None
         try:
             async with AsyncAnthropic(
                 api_key="synthetic", max_retries=0, http_client=http
@@ -888,26 +928,32 @@ def test_raw_stream_timeout_after_headers_is_recorded_as_error_attempt(
                     pc_id="synthetic",
                     provider="anthropic",
                 )["observers"]
-                observer = observers[0]
-                assert isinstance(observer, InteractionCaptureObserver)
+                task_manager = TaskManager()
+                worker_observer = WorkerObserver(observers=observers)
+                await worker_observer.setup(task_manager)
+                await worker_observer.start()
 
-                async def push(
-                    frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM
-                ) -> None:
-                    await observer.on_push_frame(
-                        FramePushed(
-                            source=service,
-                            destination=service,
-                            frame=frame,
-                            direction=direction,
-                            timestamp=0,
-                        )
-                    )
+                class _Sink(FrameProcessor):
+                    async def process_frame(
+                        self, frame: Frame, direction: FrameDirection
+                    ) -> None:
+                        await super().process_frame(frame, direction)
 
-                monkeypatch.setattr(service, "push_frame", push)
+                sink = _Sink()
+                setup = FrameProcessorSetup(
+                    clock=SystemClock(),
+                    task_manager=task_manager,
+                    observer=worker_observer,
+                    pipeline_worker=cast(Any, None),
+                )
+                await service.setup(setup)
+                await sink.setup(setup)
+                service.link(sink)
+                await service.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
                 frame = _context_frame((CLIENT_TURN_ID,))
-                await observer.on_process_frame(_processed(frame, service))
                 await service.process_frame(frame, FrameDirection.DOWNSTREAM)
+                for proxy in (worker_observer._proxies or {}).values():  # pyright: ignore[reportPrivateUsage]
+                    await cast(asyncio.Queue[object], proxy.queue).join()  # pyright: ignore[reportUnknownMemberType]
             assert runtime.writer is not None
             await runtime.writer.flush()
             assert runtime.store is not None
@@ -917,6 +963,8 @@ def test_raw_stream_timeout_after_headers_is_recorded_as_error_attempt(
                 == "failed"
             )
         finally:
+            if worker_observer is not None:
+                await worker_observer.stop()
             await runtime.close()
 
     asyncio.run(scenario())
