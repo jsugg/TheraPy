@@ -113,6 +113,28 @@ def _primary_language(language: str) -> str:
     return language.split("-", 1)[0].strip().lower()
 
 
+def resolve_elevenlabs_voice(
+    voices: Mapping[str, str], language: str, persona: str | None = None,
+) -> str:
+    """The persona's voice for this language, else its voice for every one."""
+    resolved = persona_for(persona).id
+    ids = persona_read_ids(resolved)
+    for suffix in (f"_{_primary_language(language)}", ""):
+        for read_id in ids:
+            if voice := voices.get(f"{read_id}{suffix}"):
+                return voice
+    return ELEVENLABS_VOICES[resolved]
+
+
+def resolved_elevenlabs_voices(voices: Mapping[str, str]) -> frozenset[str]:
+    """Every voice `resolve_elevenlabs_voice` can pick from these voices."""
+    return frozenset(
+        resolve_elevenlabs_voice(voices, language, persona)
+        for persona in ELEVENLABS_VOICES
+        for language in tts.VOICE_BY_LANGUAGE
+    )
+
+
 class _BatchSynthesizer(Protocol):
     def bind(self, voice: str, /) -> object: ...
 
@@ -271,14 +293,7 @@ class ElevenLabsProvider:
         return time.monotonic() >= self._resting_until
 
     def voice_for(self, language: str, persona: str | None = None) -> str:
-        """The persona's voice for this language, else its voice for every one."""
-        resolved = persona_for(persona).id
-        ids = persona_read_ids(resolved)
-        for suffix in (f"_{_primary_language(language)}", ""):
-            for read_id in ids:
-                if voice := self._voices.get(f"{read_id}{suffix}"):
-                    return voice
-        return ELEVENLABS_VOICES[resolved]
+        return resolve_elevenlabs_voice(self._voices, language, persona)
 
     def _body(self, text: str, language: str, speed: float) -> dict[str, object]:
         body: dict[str, object] = {

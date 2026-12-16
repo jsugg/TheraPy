@@ -653,3 +653,49 @@ def test_denied_tts_without_local_fallback_keeps_the_reply_text_only(monkeypatch
     assert terminal.text_only
     assert recorder.requests == []
     assert synthesis.requests == []
+
+
+# --- one voice resolver -------------------------------------------------------
+
+
+_EVERY_PERSONA = (None, "luna", "nico", "alder", "rowan", "nobody")
+_EVERY_LANGUAGE = ("en", "es", "pt", "en-us", "pt-br")
+
+
+@pytest.mark.parametrize(
+    ("voices", "picks", "reachable"),
+    [
+        (
+            {"nico": "nico-voice", "alder_pt": "alder-pt", "rowan": "rowan-voice"},
+            {("pt-br", "nico"): "alder-pt", ("en", "rowan"): "nico-voice", ("es", "alder"): "nico-voice"},
+            {"nico-voice", "alder-pt", _LUNA},
+        ),
+        (
+            {"rowan": "rowan-voice", "alder_pt": "alder-pt"},
+            {("en", "nico"): "rowan-voice", ("pt", "rowan"): "alder-pt"},
+            {"rowan-voice", "alder-pt", _LUNA},
+        ),
+        ({}, {("pt", "alder"): _NICO, ("es", None): _LUNA}, {_LUNA, _NICO}),
+    ],
+)
+def test_synthesis_and_admission_read_one_voice_resolver(
+    voices: dict[str, str],
+    picks: dict[tuple[str, str | None], str],
+    reachable: set[str],
+) -> None:
+    provider = ElevenLabsProvider(_KEY, voices=voices)
+
+    for (language, persona), voice in picks.items():
+        assert providers.resolve_elevenlabs_voice(voices, language, persona) == voice
+    spoken = {
+        provider.voice_for(language, persona)
+        for language in _EVERY_LANGUAGE
+        for persona in _EVERY_PERSONA
+    }
+    assert spoken == {
+        providers.resolve_elevenlabs_voice(voices, language, persona)
+        for language in _EVERY_LANGUAGE
+        for persona in _EVERY_PERSONA
+    }
+    assert providers.resolved_elevenlabs_voices(voices) == spoken == reachable
+
