@@ -1278,17 +1278,27 @@ def test_streamed_ssml_after_word_quoted_gt_and_multiline_attributes_never_leak(
     assert [body["text"] for body in _wire(recorder)] == expected
 
 
+@pytest.mark.parametrize(
+    ("chunks", "first_sentence"),
+    [
+        (("<don't", "> First sentence. ", "Second sentence. ", "Tail"), "don't First sentence."),
+        (("<don't ", "rush> First sentence. ", "Second sentence. ", "Tail"), "<don't rush> First sentence."),
+    ],
+    ids=["single-token-apostrophe-tag", "multi-word-apostrophe-angle"],
+)
 def test_apostrophe_inside_angle_tag_does_not_stall_streamed_sentences(
     monkeypatch: pytest.MonkeyPatch,
+    chunks: tuple[str, ...],
+    first_sentence: str,
 ) -> None:
-    """An apostrophe like `<don't rush>` is not an attribute quote and must not
-    stall subsequent sentences until flush()."""
+    """An apostrophe like `<don't>` or `<don't rush>` is not an attribute quote
+    and must not stall subsequent sentences until flush()."""
     recorder = _Recorder(_pcm(b"\x10\x00"))
     voice, _synthesis = _live_voice(monkeypatch, recorder)
 
     async def scenario() -> list[str]:
         before_flush: list[str] = []
-        for chunk in ("<don't ", "rush> First sentence. ", "Second sentence. ", "Tail"):
+        for chunk in chunks:
             async for agg in voice._text_aggregator.aggregate(chunk):
                 before_flush.append(agg.text)
         assert voice._speech is not None
@@ -1297,7 +1307,7 @@ def test_apostrophe_inside_angle_tag_does_not_stall_streamed_sentences(
 
     emitted_before_flush = asyncio.run(scenario())
     assert len(emitted_before_flush) >= 2
-    assert emitted_before_flush[0] == "don't rush First sentence."
+    assert emitted_before_flush[0] == first_sentence
     assert emitted_before_flush[1] == "Second sentence."
 
 
@@ -1306,41 +1316,49 @@ def test_apostrophe_inside_angle_tag_does_not_stall_streamed_sentences(
     [
         ["Take a breath. ", '<sub alias="', "x" * 600],
         ["Take a breath. ", '<sub alias="SECRET ATTR'],
+        ["Take a breath. ", "<sub alias"],
     ],
-    ids=["long-unterminated-ssml", "short-unterminated-ssml"],
+    ids=["long-unterminated-ssml", "short-unterminated-ssml", "truncated-before-equals-ssml"],
 )
 def test_unterminated_ssml_on_turn_end_discards_incomplete_tag_and_next_turn_speaks(
     monkeypatch: pytest.MonkeyPatch,
     turn1_chunks: list[str],
 ) -> None:
-    """An unterminated SSML tag at response end (short or >512 chars) must be
-    discarded at flush() without leaking attributes AND must reset parser state
-    so the next reply speaks normally."""
+    """An unterminated SSML tag at response end (short, truncated before `=`,
+    or >512 chars) must be discarded at flush() without leaking attributes AND
+    must reset parser state so the next reply speaks normally on both ElevenLabs
+    and the Kokoro fallback."""
     recorder = _Recorder(_pcm(b"\x10\x00"))
     voice, _synthesis = _live_voice(monkeypatch, recorder)
 
-    async def speak_turn(chunks: list[str], ctx: str) -> None:
+    fallback_recorder = _Recorder(_refuse(500))
+    fallback_voice, fallback_synthesis = _live_voice(monkeypatch, fallback_recorder)
+
+    async def speak_turn(target: Any, chunks: list[str], ctx: str) -> None:
         aggregated: list[str] = []
         for chunk in chunks:
-            async for agg in voice._text_aggregator.aggregate(chunk):
+            async for agg in target._text_aggregator.aggregate(chunk):
                 aggregated.append(agg.text)
-        flushed = await voice._text_aggregator.flush()
+        flushed = await target._text_aggregator.flush()
         if flushed is not None and flushed.text:
             aggregated.append(flushed.text)
         for sentence in aggregated:
-            async for _ in voice.run_tts(sentence, ctx):
+            async for _ in target.run_tts(sentence, ctx):
                 pass
 
     async def scenario() -> None:
-        await speak_turn(turn1_chunks, "ctx-trunc-1")
-        await speak_turn(["Next turn speaks cleanly."], "ctx-trunc-2")
-        assert voice._speech is not None
-        await voice._speech.aclose()
+        for target, prefix in ((voice, "el"), (fallback_voice, "kokoro")):
+            await speak_turn(target, turn1_chunks, f"ctx-{prefix}-1")
+            await speak_turn(target, ["Next turn speaks cleanly."], f"ctx-{prefix}-2")
+            assert target._speech is not None
+            await target._speech.aclose()
 
     asyncio.run(scenario())
     sent = [str(body["text"]) for body in _wire(recorder)]
+    kokoro_sent = [request["text"] for request in fallback_synthesis.requests]
     assert sent == ["Take a breath.", "Next turn speaks cleanly."]
-    assert all("SECRET" not in text and "alias" not in text for text in sent)
+    assert kokoro_sent == ["Take a breath.", "Next turn speaks cleanly."]
+    assert all("SECRET" not in text and "alias" not in text for text in (*sent, *kokoro_sent))
 
 
 @pytest.mark.parametrize(
@@ -1349,15 +1367,18 @@ def test_unterminated_ssml_on_turn_end_discards_incomplete_tag_and_next_turn_spe
         (["If x<s ", "then leave it alone."], ["If x<s then leave it alone."]),
         (["If x <s ", "then leave it alone."], ["If x <s then leave it alone."]),
         (["If x<s and ", "y>z."], ["If x<s and y>z."]),
+        (["If x <s and ", "y>z."], ["If x <s and y>z."]),
+        (["If x <y>", "z."], ["If x <y>z."]),
         (["If x<s and ", "y<p."], ["If x<s and y<p."]),
         (["<sub alias=UNSPOKEN", '<break time="1s"/>', "Continue."], ["Continue."]),
+        (["<sub alias", '<break time="1s"/>', "Continue."], ["Continue."]),
         (['<sub alias="UNSPOKEN', '<break time="1s"/>', "Continue."], ["Continue."]),
         (
             ["First sentence.", "<sub alias=UNSPOKEN", '<break time="1s"/>', "Continue."],
             ["First sentence.", "Continue."],
         ),
         (
-            ["Take a breath. ", '<sub alias="', "x" * 600, '<break time="1s"/>', "Continue."],
+            ["Take a breath. ", '<sub alias="', "x" * 600, "<break time='1s'/>", "Continue."],
             ["Take a breath.", "Continue."],
         ),
     ],
@@ -1365,11 +1386,14 @@ def test_unterminated_ssml_on_turn_end_discards_incomplete_tag_and_next_turn_spe
         "compact-comparison-x<s",
         "spaced-comparison-x-<s",
         "comparison-x<s-and-y>z",
+        "spaced-comparison-x-<s-and-y>z",
+        "spaced-comparison-x-<y>z",
         "two-comparisons-x<s-and-y<p",
         "unfinished-unquoted-ssml-before-next-tag",
+        "unfinished-pre-equals-ssml-before-next-tag",
         "unfinished-quoted-ssml-before-next-tag",
         "sentence-boundary-unfinished-ssml-before-next-tag",
-        "long-unfinished-ssml-before-next-tag",
+        "long-unfinished-ssml-before-different-quote-next-tag",
     ],
 )
 def test_comparisons_survive_and_unfinished_ssml_before_new_tag_is_dropped_on_both_providers(

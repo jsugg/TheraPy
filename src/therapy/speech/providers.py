@@ -81,8 +81,8 @@ _SSML_TAG: Final = re.compile(
     rf"</\s*{_SSML_TAG_NAMES}\s*>|<{_SSML_TAG_NAMES}(?:{_SSML_ATTR})*\s*/?>",
     re.IGNORECASE,
 )
-_ANGLE_OPEN_TAG: Final = re.compile(r"(?<!\w)<([^\W\d_][\w\s'-]*?)\s*/?>")
-_ANGLE_CLOSE_TAG: Final = re.compile(r"</([^\W\d_][\w\s'-]*?)\s*>")
+_ANGLE_OPEN_TAG: Final = re.compile(r"(?<!\w)<([^\W\d_][\w'-]+)\s*/?>")
+_ANGLE_CLOSE_TAG: Final = re.compile(r"</([^\W\d_][\w'-]+)\s*>")
 _URL_TOKEN: Final = re.compile(r"https?://[^\s<>\"']+")
 _FULLWIDTH: Final = str.maketrans({"＜": "<", "＞": ">"})
 _SPACE_BEFORE_CLOSING: Final = re.compile(r"\s+([.,!?;:…»”’])")

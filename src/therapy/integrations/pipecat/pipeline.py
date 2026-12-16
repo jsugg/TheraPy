@@ -4299,6 +4299,34 @@ _SSML_OPEN_HEAD: Final = re.compile(
 )
 _SSML_SINGLE_TAGS: Final = frozenset({"p", "s", "w"})
 _SSML_ATTR_NAME: Final = re.compile(r"[A-Za-z_:][\w:.-]*")
+_SSML_TAG_ATTRS: Final[dict[str, tuple[str, ...]]] = {
+    "audio": (
+        "clipbegin", "clipend", "fetchhint", "fetchtimeout",
+        "maxage", "maxstale", "repeatcount", "repeatdur",
+        "soundlevel", "speed", "src",
+    ),
+    "break": ("strength", "time"),
+    "desc": ("xml:lang",),
+    "emphasis": ("level",),
+    "lang": ("onlangfailure", "xml:lang"),
+    "lexicon": ("fetchhint", "fetchtimeout", "id", "maxage", "maxstale", "type", "uri"),
+    "lookup": ("ref",),
+    "mark": ("name",),
+    "metadata": ("xml:lang",),
+    "p": ("xml:lang",),
+    "phoneme": ("alphabet", "ph"),
+    "prosody": ("contour", "duration", "pitch", "range", "rate", "volume"),
+    "s": ("xml:lang",),
+    "say-as": ("detail", "format", "interpret-as"),
+    "speak": ("onlangfailure", "version", "xml:lang", "xmlns"),
+    "sub": ("alias",),
+    "token": ("role", "xml:lang"),
+    "voice": (
+        "age", "gender", "languages", "name", "onvoicefailure",
+        "ordering", "required", "variant", "xml:lang",
+    ),
+    "w": ("role", "xml:lang"),
+}
 
 
 def _is_unterminated_ssml(pending: str, *, after_word: bool) -> bool:
@@ -4337,7 +4365,13 @@ def _is_unterminated_ssml(pending: str, *, after_word: bool) -> bool:
         while pos < length and pending[pos].isspace():
             pos += 1
         if pos == length:
-            return attr_count > 0
+            if attr_count > 0:
+                return True
+            attr_lower = name_match.group(0).lower()
+            allowed = _SSML_TAG_ATTRS[tag_name]
+            if tag_name in _SSML_SINGLE_TAGS:
+                return len(attr_lower) >= 3 and any(attr.startswith(attr_lower) for attr in allowed)
+            return any(attr.startswith(attr_lower) for attr in allowed)
         if pending[pos] != "=":
             return False
         pos += 1
