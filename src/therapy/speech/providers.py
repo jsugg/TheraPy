@@ -117,7 +117,7 @@ _GENERIC_TAG_PREFIX: Final = re.compile(r"^[<＜](?:/\s*$|/?[^\W\d_][\w'-]*\s*/?
 _ANGLE_OPEN_TAG: Final = re.compile(r"(?<!\w)<([^\W\d_][\w'-]+)\s*/?>")
 _ANGLE_CLOSE_TAG: Final = re.compile(r"</([^\W\d_][\w'-]+)\s*>")
 _MARKUP_BUFFER_MAX: Final = 512
-_URL_TOKEN: Final = re.compile(r"https?://[^\s<>\"']+")
+_URL_TOKEN: Final = re.compile(r"https?://[^\s<>＜＞\"']+")
 _FULLWIDTH: Final = str.maketrans({"＜": "<", "＞": ">"})
 _SPACE_BEFORE_CLOSING: Final = re.compile(r"\s+([.,!?;:…»”’])")
 _SPACE_AFTER_OPENING: Final = re.compile(r"([¿¡«“‘])\s+")
@@ -452,10 +452,10 @@ def neutralize_markup(text: str) -> str:
         modified = True
         stripped = no_brackets
     if modified:
-        for _ in range(8):
+        while True:
             sanitizer.reset()
             next_pass = sanitizer.feed(stripped) + sanitizer.flush()
-            if not sanitizer.take_modified():
+            if not sanitizer.take_modified() or next_pass == stripped:
                 break
             stripped = next_pass
     if not modified:

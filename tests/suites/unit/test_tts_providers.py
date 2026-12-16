@@ -798,6 +798,9 @@ def test_only_models_that_honor_speed_say_so(model: str, honors_speed: bool) -> 
         ("Take a breath<break", "Take a breath"),
         ("<s ()>Breathe now.</s>", "Breathe now."),
         ("<s <break/>>Breathe now.", "Breathe now."),
+        ("<s " * 25 + "<break/>" + ">" * 25 + "Breathe now.", "Breathe now."),
+        ("<sub alias=https://example.org/a\uff1eBreathe now.</sub>", "Breathe now."),
+        ('https://example.com/a(b)\uff1cbreak time="1s"/\uff1eNow.', "https://example.com/a(b) Now."),
         ("See https://example.com/a(b) now.", "See https://example.com/a(b) now."),
         ("See (https://example.com/a(b)).", "See https://example.com/a(b)."),
         ("If x < 5 and y > 3, stop.", "If x < 5 and y > 3, stop."),
@@ -1434,6 +1437,8 @@ def test_unterminated_ssml_on_turn_end_discards_incomplete_tag_and_next_turn_spe
         (["Take a breath", "<break", '<break time="1s"/>', "Continue."], ["Take a breath Continue."]),
         (['<sub alias="say \uff1chi\uff1e. ', 'Please wait">Breathe now.</sub>'], ["Breathe now."]),
         (["<s ()>", "Breathe now.", "</s>"], ["Breathe now."]),
+        (["<s " * 25, "<break/>", ">" * 25, "Breathe now."], ["Breathe now."]),
+        (["<sub alias=https://example.org/a\uff1e", "Breathe now.</sub>"], ["Breathe now."]),
         (["If x<s"], ["If x<s"]),
         (["<VO\u0130CE name"], ["<VO\u0130CE name"]),
         (["<\u017fub alias", '<break time="1s"/>', "Continue."], ["<\u017fub alias Continue."]),
@@ -1477,6 +1482,8 @@ def test_unterminated_ssml_on_turn_end_discards_incomplete_tag_and_next_turn_spe
         "after-word-multi-letter-ssml-before-next-tag",
         "fullwidth-angle-data-inside-quoted-ssml-attr",
         "brackets-inside-angle-never-create-tag-divergence",
+        "deeply-nested-ssml-converges-past-20-layers",
+        "url-in-fullwidth-ssml-attr-preserves-spoken-text",
         "undecided-single-letter-comparison-at-eof",
         "unicode-dotted-i-voice-no-keyerror",
         "unicode-long-s-sub-no-keyerror",
@@ -1617,6 +1624,8 @@ def test_markup_stream_sanitizer_is_chunk_invariant_and_neutralize_is_idempotent
         "Take a breath<break",
         "<s ()>Breathe now.</s>",
         "<s <break/>>Breathe now.",
+        "<s " * 25 + "<break/>" + ">" * 25 + "Breathe now.",
+        "<sub alias=https://example.org/a\uff1eBreathe now.</sub>",
         "If x<s",
         '<sub alias=UNSPOKEN<break time="1s"/>Continue.',
         '<sub alias="UNSPOKEN<break time="1s"/>Continue.',
@@ -1651,6 +1660,42 @@ def test_markup_stream_sanitizer_is_chunk_invariant_and_neutralize_is_idempotent
         once = providers.neutralize_markup(sample)
         twice = providers.neutralize_markup(once)
         assert twice == once, f"not idempotent for {sample!r}: {once!r} -> {twice!r}"
+
+
+def test_direct_synthesis_and_run_tts_match_streaming_on_deep_nesting_and_fullwidth_url_delimiter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct ElevenLabs synthesize() and direct run_tts() (ElevenLabs and
+    Kokoro fallback) must converge past 20 nested tag layers and preserve
+    spoken text after a URL terminated by fullwidth `＞`."""
+    cases = [
+        "<s " * 25 + "<break/>" + ">" * 25 + "Breathe now.",
+        "<sub alias=https://example.org/a\uff1eBreathe now.</sub>",
+    ]
+    async def _run_direct(target: Any, text: str, ctx: str) -> None:
+        async for _ in target.run_tts(text, ctx):
+            pass
+        assert target._speech is not None
+        await target._speech.aclose()
+
+    for raw in cases:
+        # 1. Direct ElevenLabsProvider.synthesize()
+        direct_rec = _Recorder(lambda _req: httpx.Response(200, content=b"\x10\x00"))
+        provider = _provider(direct_rec)
+        provider.synthesize(raw, voice=_LUNA, language="en")
+        assert [str(body["text"]) for body in _wire(direct_rec)] == ["Breathe now."]
+
+        # 2. Direct run_tts() -> ElevenLabs
+        el_rec = _Recorder(_pcm(b"\x10\x00"))
+        el_voice, _ = _live_voice(monkeypatch, el_rec)
+        asyncio.run(_run_direct(el_voice, raw, "ctx-direct-el"))
+        assert [str(body["text"]) for body in _wire(el_rec)] == ["Breathe now."]
+
+        # 3. Direct run_tts() -> Kokoro fallback
+        ko_rec = _Recorder(_refuse(500))
+        ko_voice, ko_synth = _live_voice(monkeypatch, ko_rec)
+        asyncio.run(_run_direct(ko_voice, raw, "ctx-direct-ko"))
+        assert [request["text"] for request in ko_synth.requests] == ["Breathe now."]
 
 
 def test_slow_billing_recorder_never_delays_unrelated_call_cleanup_and_closed_loops_gc(
