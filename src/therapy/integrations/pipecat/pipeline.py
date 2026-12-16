@@ -4480,9 +4480,11 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         self, *, settings: KokoroTTSSettings, persona: str | None = None,
         account_id: str | None = None, route: TTSRoute | None = None,
         route_unavailable: bool = False, allow_local_fallback: bool | None = None,
+        fallback_route_stamp: str = "",
     ) -> None:
         self._speech_route = route
         self._speech_account = account_id
+        self._fallback_route_stamp = fallback_route_stamp
         self._allow_local_fallback = (
             (not route_unavailable) if allow_local_fallback is None else allow_local_fallback
         )
@@ -5136,7 +5138,11 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                             if route is not None and route.provider == "kokoro"
                             else "local-tts"
                         ),
-                        route_stamp=route.route_stamp if route is not None else "",
+                        route_stamp=(
+                            route.route_stamp
+                            if route is not None
+                            else self._fallback_route_stamp
+                        ),
                         characters=len(text),
                     )
                 )
@@ -5329,6 +5335,7 @@ def _build_connection_voice_for_policy(
         return _bind_connection_voice(
             settings, persona=persona, account_id=policy_account_id,
             route_unavailable=True, allow_local_fallback=error.allow_local_fallback,
+            fallback_route_stamp=error.route_stamp or "",
         )
     return _bind_connection_voice(
         settings, persona=persona, account_id=policy_account_id, route=route,
@@ -5339,6 +5346,7 @@ def _bind_connection_voice(
     settings: KokoroTTSSettings, *, persona: str | None = None,
     account_id: str | None = None, route: TTSRoute | None = None,
     route_unavailable: bool = False, allow_local_fallback: bool | None = None,
+    fallback_route_stamp: str = "",
 ) -> _SharedVoiceKokoroTTSService:
     """Bind one connection's voice: the one per-connection voice build (AC-14).
 
@@ -5358,6 +5366,7 @@ def _bind_connection_voice(
         return _SharedVoiceKokoroTTSService(
             settings=settings, persona=persona, account_id=account_id, route=route,
             route_unavailable=route_unavailable, allow_local_fallback=allow_local_fallback,
+            fallback_route_stamp=fallback_route_stamp,
         )
     started = time.perf_counter()
     cpu_started = time.thread_time()
@@ -5368,6 +5377,7 @@ def _bind_connection_voice(
         service = _SharedVoiceKokoroTTSService(
             settings=settings, persona=persona, account_id=account_id, route=route,
             route_unavailable=route_unavailable, allow_local_fallback=allow_local_fallback,
+            fallback_route_stamp=fallback_route_stamp,
         )
         outcome = "success"
         return service
