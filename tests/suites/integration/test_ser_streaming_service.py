@@ -856,6 +856,7 @@ def test_stream_warmup_rejects_unscored_statuses_and_propagates_finalize_excepti
     [
         (0.5, 120.0, 8_000),
         (0.1, 0.32, 5_120),
+        (1.001, 1.001, 16_016),
     ],
 )
 def test_stream_warmup_respects_configured_duration_bounds_and_executes_encoder(

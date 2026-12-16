@@ -59,10 +59,10 @@ def _warmup_sample_count(min_duration_s: float, max_duration_s: float) -> int:
         or max_duration_s < min_duration_s
     ):
         raise ValueError("invalid SER duration bounds for warm-up")
-    min_samples = max(1, math.ceil(min_duration_s * RATE))
+    min_samples = max(1, math.floor(min_duration_s * RATE))
     while min_samples / RATE < min_duration_s:
         min_samples += 1
-    max_samples = math.floor(max_duration_s * RATE)
+    max_samples = math.ceil(max_duration_s * RATE)
     while max_samples > 0 and max_samples / RATE > max_duration_s:
         max_samples -= 1
     if max_samples < min_samples:
