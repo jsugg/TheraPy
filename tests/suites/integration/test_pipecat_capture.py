@@ -574,3 +574,115 @@ def test_sdp_never_appears_in_capture_or_broad(
     journal_bytes = (tmp_path / "interaction-journal.sqlite3").read_bytes()
     assert b"a=candidate" not in journal_bytes
     assert b"ice-ufrag" not in journal_bytes
+
+
+@pytest.mark.parametrize("failure", ["BadRequestError", "KeyError"])
+def test_a_reply_the_model_failed_is_an_error_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    broad_log: io.StringIO,
+    failure: str,
+) -> None:
+    """Pipecat's Anthropic service turns a rejected request (HTTP 400) or a local
+    adapter crash into an ErrorFrame followed by an empty end of response; that
+    attempt is an error, never a success."""
+    import httpx
+    from anthropic import AsyncAnthropic
+    from pipecat.frames.frames import ErrorFrame
+    from pipecat.processors.aggregators.llm_context import LLMSpecificMessage
+    from pipecat.services.anthropic.llm import AnthropicLLMService
+
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("THERAPY_INTERACTION_JOURNAL", raising=False)
+    requests: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        return httpx.Response(
+            400,
+            json={
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": f"rejected {COMPLETION_CANARY}",
+                },
+            },
+        )
+
+    async def scenario() -> None:
+        runtime = await start_capture(
+            ObservabilityConfig.from_env(), build_version="test"
+        )
+        http = httpx.AsyncClient(
+            transport=httpx.MockTransport(respond), trust_env=False
+        )
+        try:
+            async with AsyncAnthropic(
+                api_key="synthetic", max_retries=0, http_client=http
+            ) as client:
+                service = AnthropicLLMService(
+                    api_key="synthetic",
+                    client=client,
+                    settings=AnthropicLLMService.Settings(model="synthetic-model"),
+                )
+                observers = build_task_telemetry(
+                    service, session_id=None, pc_id="synthetic"
+                )["observers"]
+                observer = observers[0]
+                assert isinstance(observer, InteractionCaptureObserver)
+                pushed: list[Frame] = []
+
+                async def push(
+                    frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM
+                ) -> None:
+                    pushed.append(frame)
+                    await observer.on_push_frame(
+                        FramePushed(
+                            source=service,
+                            destination=service,
+                            frame=frame,
+                            direction=direction,
+                            timestamp=0,
+                        )
+                    )
+
+                monkeypatch.setattr(service, "push_frame", push)
+                frame = _context_frame((CLIENT_TURN_ID,))
+                if failure == "KeyError":
+                    frame.context.add_message(
+                        LLMSpecificMessage(
+                            llm="anthropic",
+                            message={"type": "thought", "text": "", "signature": "sig"},
+                        )
+                    )
+                await observer.on_process_frame(_processed(frame, service))
+                await service.process_frame(frame, FrameDirection.DOWNSTREAM)
+                assert [type(f) for f in pushed if isinstance(f, ErrorFrame)] == [
+                    ErrorFrame
+                ]
+                assert isinstance(pushed[-1], LLMFullResponseEndFrame)
+            assert requests == ([] if failure == "KeyError" else ["/v1/messages"])
+            assert runtime.writer is not None
+            await runtime.writer.flush()
+            assert runtime.store is not None
+            (interaction_id,) = list(runtime.store.iter_interaction_ids())
+            assert (
+                _loaded(runtime.store, interaction_id)["interaction"]["status"]
+                == "failed"
+            )
+        finally:
+            await runtime.close()
+
+    asyncio.run(scenario())
+    finished = [
+        event
+        for event in _attempt_events(broad_log)
+        if event["event.name"] == "llm.attempt"
+    ]
+    assert [(event["outcome"], event.get("error.type")) for event in finished] == [
+        ("error", failure)
+    ]
+    assert finished[0]["turn_id"] == CLIENT_TURN_ID
+    broad = broad_log.getvalue()
+    for canary in (TRANSCRIPT_CANARY, SYSTEM_CANARY, COMPLETION_CANARY):
+        assert canary not in broad, "content leaked into broad output"

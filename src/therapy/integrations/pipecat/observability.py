@@ -67,6 +67,7 @@ from therapy.inference_routing import report_llm_usage
 from therapy.observability import clock
 from therapy.observability.capture import AttemptHandle, capture_service
 from therapy.observability.interactions import (
+    InteractionError,
     InteractionRequest,
     InteractionResponse,
     JsonValue,
@@ -306,6 +307,7 @@ class InteractionCaptureObserver(BaseObserver):
         ) = None
         self._handle: AttemptHandle | None = None
         self._completion_parts: list[str] = []
+        self._failure: InteractionError | None = None
 
     async def on_process_frame(self, data: FrameProcessed) -> None:
         if (
@@ -347,9 +349,15 @@ class InteractionCaptureObserver(BaseObserver):
                     InteractionEventKind.STREAM_DELTA, {"delta": frame.text}
                 )
             elif (
+                isinstance(frame, ErrorFrame)
+                and data.source is self._llm
+                and self._handle is not None
+            ):
+                self._failure = _attempt_failure(frame)
+            elif (
                 isinstance(frame, LLMFullResponseEndFrame) and data.source is self._llm
             ):
-                await self._finish_success()
+                await self._finish()
             elif isinstance(frame, InterruptionFrame) and self._llm in (
                 data.source,
                 data.destination,
@@ -403,6 +411,7 @@ class InteractionCaptureObserver(BaseObserver):
             ),
         )
         self._completion_parts = []
+        self._failure = None
         self._handle = await service.start_attempt(
             operation=InteractionOperation.REPLY,
             provider=self._provider,
@@ -422,9 +431,20 @@ class InteractionCaptureObserver(BaseObserver):
             pc_id=self._pc_id,
         )
 
-    async def _finish_success(self) -> None:
+    async def _finish(self) -> None:
         handle, self._handle = self._handle, None
+        failure, self._failure = self._failure, None
         if handle is None:
+            return
+        if failure is not None:
+            await handle.fail(
+                failure,
+                {
+                    "capture_seam": "pipecat-frame-boundary",
+                    "delta_count": len(self._completion_parts),
+                },
+                finish_class="rate_limit" if failure.http_status == 429 else "provider_error",
+            )
             return
         completion = "".join(self._completion_parts)
         await handle.succeed(
@@ -441,6 +461,7 @@ class InteractionCaptureObserver(BaseObserver):
 
     async def _finish_incomplete(self, reason: str) -> None:
         self._pending_request = None
+        self._failure = None
         handle, self._handle = self._handle, None
         if handle is None:
             return
@@ -714,6 +735,19 @@ def _provider_denial(error: ErrorFrame) -> ProviderDenied | None:
     return None
 
 
+#: ErrorFrame metadata that keeps the failure's class and HTTP status after the
+#: exception itself is dropped for privacy.
+_ERROR_TYPE = "therapy.error_type"
+_ERROR_STATUS = "therapy.error_status"
+
+
+def _attempt_failure(error: ErrorFrame) -> InteractionError:
+    status = error.metadata.get(_ERROR_STATUS, getattr(error.exception, "status_code", None))
+    status = status if type(status) is int else None
+    error_type = error.metadata.get(_ERROR_TYPE) or type(error.exception or error).__name__
+    return InteractionError(status, error_type, str(status) if status else None, None, 0, None)
+
+
 def _sanitize_provider_errors(
     service: object,
     on_provider_denied: Callable[[ProviderDenied], Awaitable[str]] | None,
@@ -730,6 +764,9 @@ def _sanitize_provider_errors(
     async def error_frame(error: ErrorFrame) -> None:
         denial = _provider_denial(error)
         status = getattr(error.exception, "status_code", None)
+        if error.exception is not None:
+            error.metadata[_ERROR_TYPE] = type(error.exception).__name__
+        error.metadata[_ERROR_STATUS] = status
         error.error = (
             f"LLM provider returned HTTP {status}"
             if type(status) is int and 400 <= status <= 599
