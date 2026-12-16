@@ -1392,6 +1392,10 @@ def test_unterminated_ssml_on_turn_end_discards_incomplete_tag_and_next_turn_spe
             ["If x <s>z, pause."],
         ),
         (
+            ["If x <s>z, ", "<s xml:lang=", " " * 515, '"en-US">pause</s>.'],
+            ["If x <s>z, pause."],
+        ),
+        (
             ['<speak>Before the break<break time="1s"/><p>First. Second.</p></speak>'],
             ["Before the break First.", "Second."],
         ),
@@ -1400,8 +1404,8 @@ def test_unterminated_ssml_on_turn_end_discards_incomplete_tag_and_next_turn_spe
             ["Before the break First.", "Second."],
         ),
         (
-            ["Before the break <p>First. ", "Second.</p>"],
-            ["Before the break First.", "Second."],
+            ["Before the break: <p>First. ", "Second.</p>"],
+            ["Before the break: First.", "Second."],
         ),
         (
             ["<speak>If x ", "<s>", "z.</speak>"],
@@ -1438,9 +1442,10 @@ def test_unterminated_ssml_on_turn_end_discards_incomplete_tag_and_next_turn_spe
         "comparison-x-<s>-before-paired-s",
         "comparison-x-<s>-before-attributed-s-streamed",
         "comparison-x-<s>-before-attributed-s-single-chunk",
+        "comparison-x-<s>-before-long-attributed-s-streamed",
         "speak-break-paragraph-single-chunk",
         "speak-break-paragraph-streamed",
-        "bare-paragraph-mid-sentence-streamed",
+        "bare-paragraph-after-colon-streamed",
         "speak-wrapped-comparison-x-<s>z",
         "nested-multi-sentence-p-s-ssml-stripped",
         "back-to-back-paragraphs-streamed",
@@ -1492,6 +1497,66 @@ def test_comparisons_survive_and_unfinished_ssml_before_new_tag_is_dropped_on_bo
     asyncio.run(scenario())
     assert [str(body["text"]) for body in _wire(recorder)] == expected
     assert [request["text"] for request in fallback_synthesis.requests] == expected
+
+
+def test_long_streamed_paragraph_strips_p_and_literal_comparison_streams_before_flush(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A >2,700-char `<p>...</p>` paragraph streamed sentence by sentence must
+    strip `<p>`/`</p>` without leaking them, AND a literal comparison like
+    `If x <s>z.` must emit subsequent sentences BEFORE flush() on both
+    ElevenLabs and the Kokoro fallback."""
+    # 1. 2,794-char streamed <p>...</p> paragraph
+    sentence = "Take one steady breath and let your shoulders drop slowly right now."
+    sentences = [sentence] * 41  # ~2,790+ chars total
+    paragraph_chunks = ["<p>" + sentences[0] + " ", *(f"{s} " for s in sentences[1:-1]), sentences[-1] + "</p>"]
+    assert len("".join(paragraph_chunks)) > 2750
+
+    # 2. Literal comparison followed by two more sentences (must synthesize 2 before flush!)
+    comp_chunks = ["If x <s>z.", " A new sentence.", " A third sentence."]
+
+    async def drive(
+        recorder: _Recorder, chunks: list[str], ctx: str, *, fallback: bool
+    ) -> tuple[list[str], int]:
+        voice, synthesis = _live_voice(monkeypatch, recorder)
+        pre_flush = 0
+        for chunk in chunks:
+            async for agg in voice._text_aggregator.aggregate(chunk):
+                pre_flush += 1
+                async for _ in voice.run_tts(agg.text, ctx):
+                    pass
+        flushed = await voice._text_aggregator.flush()
+        if flushed is not None and flushed.text:
+            async for _ in voice.run_tts(flushed.text, ctx):
+                pass
+        assert voice._speech is not None
+        await voice._speech.aclose()
+        texts = (
+            [request["text"] for request in synthesis.requests]
+            if fallback
+            else [str(body["text"]) for body in _wire(recorder)]
+        )
+        return texts, pre_flush
+
+    async def scenario() -> dict[str, tuple[list[str], int]]:
+        return {
+            "el-para": await drive(_Recorder(_pcm(b"\x10\x00")), paragraph_chunks, "ctx-el-p", fallback=False),
+            "ko-para": await drive(_Recorder(_refuse(500)), paragraph_chunks, "ctx-ko-p", fallback=True),
+            "el-comp": await drive(_Recorder(_pcm(b"\x10\x00")), comp_chunks, "ctx-el-c", fallback=False),
+            "ko-comp": await drive(_Recorder(_refuse(500)), comp_chunks, "ctx-ko-c", fallback=True),
+        }
+
+    results = asyncio.run(scenario())
+
+    for key in ("el-para", "ko-para"):
+        texts, pre_flush = results[key]
+        assert texts == sentences
+        assert pre_flush >= 40
+
+    for key in ("el-comp", "ko-comp"):
+        texts, pre_flush = results[key]
+        assert pre_flush == 2
+        assert texts == ["If x <s>z.", "A new sentence.", "A third sentence."]
 
 
 def test_slow_billing_recorder_never_delays_unrelated_call_cleanup_and_closed_loops_gc(

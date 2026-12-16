@@ -4293,7 +4293,6 @@ def _is_standalone_tts(context_id: str | None) -> bool:
 
 _TTS_USAGE_REPORT_MAX_PENDING: Final = 64
 _TTS_MARKUP_BUFFER_MAX: Final = 512
-_TTS_DEFERRED_BUFFER_MAX: Final = 2048
 _TAG_PREFIX_START: Final = re.compile(r"^[<＜](?:$|/|/?[^\W\d_])")
 _SSML_OPEN_HEAD: Final = re.compile(
     r"^[<＜](/\s*)?(break|phoneme|speak|prosody|emphasis|say-as|sub|audio|voice|lang|mark|"
@@ -4518,13 +4517,15 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
         self._in_quote: str | None = None
         self._discarding_ssml = False
         self._discard_last_non_ws = ""
+        self._discard_tag_name = ""
+        self._discard_is_close = False
         self._last_char = ""
+        self._at_ssml_boundary = True
         self._modified_current = False
         self._ssml_stack: list[tuple[str, int | None]] = []
         self._open_deferred: set[int] = set()
         self._deferred_originals: dict[int, str] = {}
         self._resolved_tokens: dict[int, tuple[str, bool]] = {}
-        self._deferred_items: list[tuple[Aggregation, bool]] = []
         self._next_token_id = 0
 
     @property
@@ -4537,32 +4538,61 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
         self._in_quote = None
         self._discarding_ssml = False
         self._discard_last_non_ws = ""
+        self._discard_tag_name = ""
+        self._discard_is_close = False
 
     def _clear_turn_state(self) -> None:
         self._clear_pending()
         self._last_char = ""
+        self._at_ssml_boundary = True
         self._modified_current = False
         self._ssml_stack.clear()
         self._open_deferred.clear()
         self._deferred_originals.clear()
         self._resolved_tokens.clear()
-        self._deferred_items.clear()
 
-    def _resolve_text(self, text: str, modified: bool) -> tuple[str, bool]:
-        if "\ue002" not in text or not self._resolved_tokens:
+    def _update_boundary(self, text: str) -> None:
+        for ch in text:
+            if ch in ".!?:;,\n":
+                self._at_ssml_boundary = True
+            elif not ch.isspace():
+                self._at_ssml_boundary = False
+
+    def _pop_ssml(self, tag: str) -> None:
+        for idx in range(len(self._ssml_stack) - 1, -1, -1):
+            if self._ssml_stack[idx][0] == tag:
+                _, token_id = self._ssml_stack.pop(idx)
+                if token_id is not None:
+                    self._open_deferred.discard(token_id)
+                    self._resolved_tokens[token_id] = (" ", True)
+                break
+
+    def _resolve_text(
+        self, text: str, modified: bool, *, commit_open: bool = False
+    ) -> tuple[str, bool]:
+        if "\ue002" not in text:
             return text, modified
-        for tid, (replacement, stripped) in self._resolved_tokens.items():
-            marker = f"\ue002{tid}\ue003"
-            if marker in text:
-                text = text.replace(marker, replacement)
-                if stripped:
-                    modified = True
+        if self._resolved_tokens:
+            for tid, (replacement, stripped) in self._resolved_tokens.items():
+                marker = f"\ue002{tid}\ue003"
+                if marker in text:
+                    text = text.replace(marker, replacement)
+                    if stripped:
+                        modified = True
+        if commit_open and self._open_deferred and "\ue002" in text:
+            committed: list[int] = []
+            for tid in list(self._open_deferred):
+                marker = f"\ue002{tid}\ue003"
+                if marker in text:
+                    text = text.replace(marker, self._deferred_originals.pop(tid))
+                    self._open_deferred.remove(tid)
+                    committed.append(tid)
+            if committed:
+                committed_set = set(committed)
+                self._ssml_stack = [
+                    entry for entry in self._ssml_stack if entry[1] not in committed_set
+                ]
         return text, modified
-
-    def _has_open_token(self, text: str) -> bool:
-        if "\ue002" not in text or not self._open_deferred:
-            return False
-        return any(f"\ue002{tid}\ue003" in text for tid in self._open_deferred)
 
     def _format_item(self, item: Aggregation, modified: bool) -> Aggregation | None:
         if not modified:
@@ -4572,34 +4602,10 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
             return None
         return Aggregation(text=cleaned, type=item.type)
 
-    def _release_ready_deferred(self) -> list[Aggregation]:
-        ready: list[Aggregation] = []
-        while self._deferred_items:
-            head_item, head_mod = self._deferred_items[0]
-            text, mod = self._resolve_text(head_item.text, head_mod)
-            if self._has_open_token(text):
-                self._deferred_items[0] = (Aggregation(text=text, type=head_item.type), mod)
-                break
-            self._deferred_items.pop(0)
-            formatted = self._format_item(Aggregation(text=text, type=head_item.type), mod)
-            if formatted is not None:
-                ready.append(formatted)
-        return ready
-
-    def _commit_oldest_deferred_if_bounded(self) -> list[Aggregation]:
-        ready: list[Aggregation] = []
-        while (
-            self._open_deferred
-            and sum(len(item.text) for item, _ in self._deferred_items) > _TTS_DEFERRED_BUFFER_MAX
-        ):
-            oldest = min(self._open_deferred)
-            self._open_deferred.remove(oldest)
-            self._resolved_tokens[oldest] = (self._deferred_originals.pop(oldest), False)
-            self._ssml_stack = [entry for entry in self._ssml_stack if entry[1] != oldest]
-            ready.extend(self._release_ready_deferred())
-        return ready
-
     def _enter_ssml_discard(self) -> None:
+        head = _SSML_OPEN_HEAD.match(self._pending_tag)
+        self._discard_is_close = head is not None and head.group(1) is not None
+        self._discard_tag_name = head.group(2).lower() if head is not None else ""
         stripped = self._pending_tag.rstrip()
         self._discard_last_non_ws = stripped[-1] if stripped else ""
         self._pending_tag = ""
@@ -4614,6 +4620,7 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                     if self._last_char and not self._last_char.isspace():
                         out.append(" ")
                         self._last_char = " "
+                    self._at_ssml_boundary = True
                     self._clear_pending()
                     self._opened_after_word = False
                     self._pending_tag = ch
@@ -4631,6 +4638,12 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                     self._modified_current = True
                     out.append(" ")
                     self._last_char = ch
+                    self._at_ssml_boundary = True
+                    if self._discard_tag_name:
+                        if self._discard_is_close:
+                            self._pop_ssml(self._discard_tag_name)
+                        elif self._discard_last_non_ws != "/":
+                            self._ssml_stack.append((self._discard_tag_name, None))
                     self._clear_pending()
                     continue
                 if not ch.isspace():
@@ -4645,9 +4658,11 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                         if self._last_char and not self._last_char.isspace():
                             out.append(" ")
                             self._last_char = " "
+                        self._at_ssml_boundary = True
                     else:
                         out.append(self._pending_tag)
                         self._last_char = self._pending_tag[-1]
+                        self._update_boundary(self._pending_tag)
                     self._clear_pending()
                     self._opened_after_word = self._last_char.isalnum() or self._last_char == "_"
                     self._pending_tag = ch
@@ -4664,6 +4679,7 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                         else:
                             out.append(self._pending_tag)
                             self._last_char = self._pending_tag[-1]
+                            self._update_boundary(self._pending_tag)
                             self._clear_pending()
                     continue
                 if ch in "\"'" and self._pending_tag.rstrip().endswith("="):
@@ -4678,23 +4694,25 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                         if kind == "close":
                             self._modified_current = True
                             out.append(" ")
-                            for idx in range(len(self._ssml_stack) - 1, -1, -1):
-                                if self._ssml_stack[idx][0] == tag:
-                                    _, token_id = self._ssml_stack.pop(idx)
-                                    if token_id is not None:
-                                        self._open_deferred.discard(token_id)
-                                        self._resolved_tokens[token_id] = (" ", True)
-                                    break
-                        elif kind == "open" and tag in SSML_SINGLE_TAGS and not has_attrs:
+                            self._at_ssml_boundary = True
+                            self._pop_ssml(tag)
+                        elif (
+                            kind == "open"
+                            and tag in SSML_SINGLE_TAGS
+                            and not has_attrs
+                            and not self._at_ssml_boundary
+                        ):
                             token_id = self._next_token_id
                             self._next_token_id += 1
                             self._deferred_originals[token_id] = self._pending_tag
                             self._open_deferred.add(token_id)
                             self._ssml_stack.append((tag, token_id))
                             out.append(f"\ue002{token_id}\ue003")
+                            self._at_ssml_boundary = False
                         else:
                             self._modified_current = True
                             out.append(" ")
+                            self._at_ssml_boundary = True
                             if kind == "open":
                                 self._ssml_stack.append((tag, None))
                     else:
@@ -4704,6 +4722,7 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                         if cleaned != self._pending_tag:
                             self._modified_current = True
                         out.append(cleaned)
+                        self._update_boundary(cleaned)
                     self._last_char = ch
                     self._clear_pending()
                 elif len(self._pending_tag) > _TTS_MARKUP_BUFFER_MAX:
@@ -4714,6 +4733,7 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                     else:
                         out.append(self._pending_tag)
                         self._last_char = self._pending_tag[-1]
+                        self._update_boundary(self._pending_tag)
                         self._clear_pending()
                 elif (
                     (
@@ -4728,6 +4748,7 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                 ):
                     out.append(self._pending_tag)
                     self._last_char = self._pending_tag[-1]
+                    self._update_boundary(self._pending_tag)
                     self._clear_pending()
             elif ch in "<＜":
                 self._opened_after_word = self._last_char.isalnum() or self._last_char == "_"
@@ -4735,12 +4756,11 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
             else:
                 out.append(ch)
                 self._last_char = ch
+                self._update_boundary(ch)
         return "".join(out)
 
     async def aggregate(self, text: str) -> AsyncIterator[Aggregation]:
         sanitized = self._consume_chunk(text)
-        for ready in self._release_ready_deferred():
-            yield ready
         if not sanitized:
             return
         sanitized, resolved_mod = self._resolve_text(sanitized, False)
@@ -4750,17 +4770,15 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
             item_mod = self._modified_current
             if not self._inner.text.text:
                 self._modified_current = False
-            resolved_text, item_mod = self._resolve_text(item.text, item_mod)
-            resolved_item = Aggregation(text=resolved_text, type=item.type)
-            if self._deferred_items or self._has_open_token(resolved_text):
-                self._deferred_items.append((resolved_item, item_mod))
-                for ready in self._commit_oldest_deferred_if_bounded():
-                    yield ready
-            else:
-                formatted = self._format_item(resolved_item, item_mod)
-                if formatted is not None:
-                    yield formatted
-        if not self._open_deferred and not self._deferred_items and not self._inner.text.text:
+            resolved_text, item_mod = self._resolve_text(
+                item.text, item_mod, commit_open=True
+            )
+            formatted = self._format_item(
+                Aggregation(text=resolved_text, type=item.type), item_mod
+            )
+            if formatted is not None:
+                yield formatted
+        if not self._open_deferred and not self._inner.text.text:
             self._resolved_tokens.clear()
             self._deferred_originals.clear()
 
@@ -4791,12 +4809,10 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
             flushed = await self._inner.flush()
             if flushed is not None:
                 completed.append((flushed, self._modified_current))
-        for tid in self._open_deferred:
-            self._resolved_tokens[tid] = (self._deferred_originals[tid], False)
         rendered: list[str] = []
         last_type = self.aggregation_type
-        for item, mod in (*self._deferred_items, *completed):
-            text, item_mod = self._resolve_text(item.text, mod)
+        for item, mod in completed:
+            text, item_mod = self._resolve_text(item.text, mod, commit_open=True)
             if item_mod:
                 text = clean_neutralized_spacing(text)
             if text:
