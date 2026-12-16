@@ -368,3 +368,42 @@ def test_preferences_prefer_worker_policy_when_module_defines_different_server_a
     del client
 
     assert tts_speed_supported("acct-divergent") is False
+
+
+def test_preferences_ignore_server_only_tts_hook_that_voice_worker_never_loads(
+    client: HttpTestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With one module providing a server-only Kokoro resolve_tts (no
+    create_worker_policy) and another providing a worker ElevenLabs v4
+    resolve_tts, HTTP /api/preferences must match the voice worker (False)."""
+    import sys
+    import types
+
+    from therapy import extensions
+    from therapy.extensions import Extension, TTSRoute, WorkerPolicy
+
+    mod_server_only = types.ModuleType("_synthetic_server_only_kokoro_ext")
+    mod_worker_v4 = types.ModuleType("_synthetic_worker_v4_ext")
+
+    def create_ext_server_only() -> Extension:
+        return Extension(resolve_tts=lambda _account: TTSRoute("kokoro"))
+
+    def create_ext_worker_v4() -> Extension:
+        return Extension()
+
+    def create_wp_worker_v4() -> WorkerPolicy:
+        return WorkerPolicy(
+            resolve_tts=lambda _account: TTSRoute("elevenlabs", api_key="sk-v4", model="eleven_v4_turbo")
+        )
+
+    mod_server_only.create_extension = create_ext_server_only  # type: ignore[attr-defined]
+    mod_worker_v4.create_extension = create_ext_worker_v4  # type: ignore[attr-defined]
+    mod_worker_v4.create_worker_policy = create_wp_worker_v4  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, mod_server_only.__name__, mod_server_only)
+    monkeypatch.setitem(sys.modules, mod_worker_v4.__name__, mod_worker_v4)
+    monkeypatch.setenv("THERAPY_EXTENSIONS", f"{mod_server_only.__name__},{mod_worker_v4.__name__}")
+    monkeypatch.setattr(extensions, "_extensions", extensions.load_extensions())
+    monkeypatch.setattr(extensions, "_worker_policies", ())
+    monkeypatch.setenv("THERAPY_TTS", "kokoro")
+
+    assert client.get("/api/preferences").json()["tts_speed_supported"] is False

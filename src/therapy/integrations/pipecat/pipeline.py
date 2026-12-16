@@ -4532,12 +4532,17 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
             yield self._finish_aggregation(item)
 
     async def flush(self) -> Aggregation | None:
-        if self._pending_tag:
-            tail = self._pending_tag
-            self._clear_pending()
-            self._last_char = tail[-1]
+        pending = self._pending_tag
+        was_discarding = self._discarding_ssml
+        self._clear_pending()
+        self._last_char = ""
+        if was_discarding or (pending and _SSML_OPEN_PREFIX.match(pending) is not None):
+            self._modified_current = True
+            flushed = await self._inner.flush()
+            return self._finish_aggregation(flushed) if flushed is not None else None
+        if pending:
             completed: list[Aggregation] = [
-                item async for item in self._inner.aggregate(tail)
+                item async for item in self._inner.aggregate(pending)
             ]
             flushed = await self._inner.flush()
             if completed:

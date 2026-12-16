@@ -1301,6 +1301,48 @@ def test_apostrophe_inside_angle_tag_does_not_stall_streamed_sentences(
     assert emitted_before_flush[1] == "Second sentence."
 
 
+@pytest.mark.parametrize(
+    "turn1_chunks",
+    [
+        ["Take a breath. ", '<sub alias="', "x" * 600],
+        ["Take a breath. ", '<sub alias="SECRET ATTR'],
+    ],
+    ids=["long-unterminated-ssml", "short-unterminated-ssml"],
+)
+def test_unterminated_ssml_on_turn_end_discards_incomplete_tag_and_next_turn_speaks(
+    monkeypatch: pytest.MonkeyPatch,
+    turn1_chunks: list[str],
+) -> None:
+    """An unterminated SSML tag at response end (short or >512 chars) must be
+    discarded at flush() without leaking attributes AND must reset parser state
+    so the next reply speaks normally."""
+    recorder = _Recorder(_pcm(b"\x10\x00"))
+    voice, _synthesis = _live_voice(monkeypatch, recorder)
+
+    async def speak_turn(chunks: list[str], ctx: str) -> None:
+        aggregated: list[str] = []
+        for chunk in chunks:
+            async for agg in voice._text_aggregator.aggregate(chunk):
+                aggregated.append(agg.text)
+        flushed = await voice._text_aggregator.flush()
+        if flushed is not None and flushed.text:
+            aggregated.append(flushed.text)
+        for sentence in aggregated:
+            async for _ in voice.run_tts(sentence, ctx):
+                pass
+
+    async def scenario() -> None:
+        await speak_turn(turn1_chunks, "ctx-trunc-1")
+        await speak_turn(["Next turn speaks cleanly."], "ctx-trunc-2")
+        assert voice._speech is not None
+        await voice._speech.aclose()
+
+    asyncio.run(scenario())
+    sent = [str(body["text"]) for body in _wire(recorder)]
+    assert sent == ["Take a breath.", "Next turn speaks cleanly."]
+    assert all("SECRET" not in text and "alias" not in text for text in sent)
+
+
 def test_slow_billing_recorder_never_delays_unrelated_call_cleanup_and_closed_loops_gc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
