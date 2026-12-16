@@ -10200,30 +10200,29 @@ class _ForegroundReplyDeadline(FrameProcessor):
                     if (
                         frame.metadata.get(_FLOOR_LET_GO) is not True
                         and self._floor_holds(generation)
-                        and await self._finalizer.hold_unbegun(
-                            generation, lambda: self._floor_holds(generation)
-                        )
                     ):
-                        held_taken = self._finalizer.taken_from_the_floor
+                        prev_taken = self._finalizer.taken_from_the_floor
                         try:
-                            self._floor_held(generation)
-                            self._carry_what_it_took_over(generation, frame)
+                            held_now = await self._finalizer.hold_unbegun(
+                                generation, lambda: self._floor_holds(generation)
+                            )
+                            if held_now:
+                                self._floor_held(generation)
+                                self._carry_what_it_took_over(generation, frame)
+                                unkeyed_settled = True
+                                return
                         except BaseException:
-                            unkeyed_candidates = tuple(
-                                dict.fromkeys(
-                                    (
-                                        *unkeyed_candidates,
-                                        *_request_unkeyed_ids(
-                                            held_taken.request
-                                            if held_taken is not None
-                                            else None
-                                        ),
+                            held_taken = self._finalizer.taken_from_the_floor
+                            if held_taken is not None and held_taken is not prev_taken:
+                                unkeyed_candidates = tuple(
+                                    dict.fromkeys(
+                                        (
+                                            *unkeyed_candidates,
+                                            *_request_unkeyed_ids(held_taken.request),
+                                        )
                                     )
                                 )
-                            )
                             raise
-                        unkeyed_settled = True
-                        return
                 if (
                     generation is not None
                     and frame.metadata.get(_FLOOR_LET_GO) is True

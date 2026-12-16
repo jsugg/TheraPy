@@ -25752,6 +25752,69 @@ def test_floor_takeover_preserves_and_releases_unkeyed_turn_marker_when_successo
     excluding = tuple(row for row, done in pending.items() if not done.is_set())
     assert store.owed_reconnect_reply(session, excluding_turn_ids=excluding) == unkeyed_row
 
+    # Also verify takeover cleanup when `_on_replaced` raises inside `hold_unbegun`
+    # after `floor.take()` has already removed the held request.
+    unkeyed_row_2 = store.add_turn(session, "user", "voice", "en", "Held unkeyed voice turn 2.")
+    pending[unkeyed_row_2] = threading.Event()
+    wakes_before = abandoned_wakes
+
+    async def scenario_on_replaced_raises() -> None:
+        floor = pipeline.FloorHoldPark()
+
+        def failing_on_replaced(_old: int, _new: int | None) -> pipeline._ReplyReplacement:  # pyright: ignore[reportPrivateUsage]
+            raise RuntimeError("injected _on_replaced failure during hold_unbegun")
+
+        finalizer = pipeline._ForegroundReplyFinalizer(  # pyright: ignore[reportPrivateUsage]
+            FrameProcessor(),
+            lambda: "en",
+            on_replaced=failing_on_replaced,
+            floor=floor,
+            may_hold=lambda _gen: True,
+        )
+
+        async def _noop_reconcile(_frame: LLMContextFrame) -> None:
+            return None
+
+        deadline = pipeline._ForegroundReplyDeadline(  # pyright: ignore[reportPrivateUsage]
+            finalizer,
+            reconcile=_noop_reconcile,
+            floor=floor,
+            floor_holds=lambda _gen: True,
+            floor_held=lambda _gen: None,
+            on_unkeyed_turns_decided=release,
+            on_unkeyed_turns_abandoned=lambda ids: release(ids, wake_reconnect=True),
+        )
+
+        req1 = pipeline._ReplyRequestFrame(  # pyright: ignore[reportPrivateUsage]
+            context=pipeline.LLMContext(),
+            covered_turn_ids=(unkeyed_row_2,),
+        )
+        req1.metadata[pipeline._REPLY_GENERATION] = 10  # pyright: ignore[reportPrivateUsage]
+        await deadline.process_frame(req1, FrameDirection.DOWNSTREAM)
+        assert floor.held is not None
+        assert floor.held.generation == 10
+        assert not pending[unkeyed_row_2].is_set()
+
+        req2 = pipeline._ReplyRequestFrame(  # pyright: ignore[reportPrivateUsage]
+            context=pipeline.LLMContext(),
+        )
+        req2.metadata[pipeline._REPLY_GENERATION] = 11  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(RuntimeError, match="injected _on_replaced failure"):
+            await deadline.process_frame(req2, FrameDirection.DOWNSTREAM)
+        assert floor.held is None
+
+    asyncio.run(scenario_on_replaced_raises())
+
+    assert pending[unkeyed_row_2].is_set(), (
+        "_on_replaced failure inside hold_unbegun stranded unkeyed turn exclusion marker"
+    )
+    assert abandoned_wakes == wakes_before + 1
+    excluding_after = tuple(row for row, done in pending.items() if not done.is_set())
+    assert store.owed_reconnect_reply(session, excluding_turn_ids=excluding_after) in (
+        unkeyed_row,
+        unkeyed_row_2,
+    )
+
 
 def exercise_reconnect_courtesy_yields_to_fresh_admission(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     from therapy.voice.fence import session_owner
