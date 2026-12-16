@@ -1246,6 +1246,10 @@ def test_streamed_ssml_attribute_does_not_split_sentences_into_fragments(
         (["<sub ", 'alias="a > b.', ' Next">slow ', "breath</sub>"], ["slow breath"]),
         (["<sub\n ", 'alias="Here.\n', 'Now">slow ', "breath</sub>"], ["slow breath"]),
         (["x<", "y>", "z."], ["x<y>z."]),
+        (
+            ["<sub alias=\"", "x" * 600, " INTERNAL ALIAS. ", "y" * 100, '">slow ', "breath</sub>"],
+            ["slow breath"],
+        ),
     ],
 )
 def test_streamed_ssml_after_word_quoted_gt_and_multiline_attributes_never_leak(
@@ -1272,6 +1276,29 @@ def test_streamed_ssml_after_word_quoted_gt_and_multiline_attributes_never_leak(
 
     asyncio.run(scenario())
     assert [body["text"] for body in _wire(recorder)] == expected
+
+
+def test_apostrophe_inside_angle_tag_does_not_stall_streamed_sentences(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An apostrophe like `<don't rush>` is not an attribute quote and must not
+    stall subsequent sentences until flush()."""
+    recorder = _Recorder(_pcm(b"\x10\x00"))
+    voice, _synthesis = _live_voice(monkeypatch, recorder)
+
+    async def scenario() -> list[str]:
+        before_flush: list[str] = []
+        for chunk in ("<don't ", "rush> First sentence. ", "Second sentence. ", "Tail"):
+            async for agg in voice._text_aggregator.aggregate(chunk):
+                before_flush.append(agg.text)
+        assert voice._speech is not None
+        await voice._speech.aclose()
+        return before_flush
+
+    emitted_before_flush = asyncio.run(scenario())
+    assert len(emitted_before_flush) >= 2
+    assert emitted_before_flush[0] == "don't rush First sentence."
+    assert emitted_before_flush[1] == "Second sentence."
 
 
 def test_slow_billing_recorder_never_delays_unrelated_call_cleanup_and_closed_loops_gc(
@@ -1345,3 +1372,35 @@ def test_slow_billing_recorder_never_delays_unrelated_call_cleanup_and_closed_lo
         del loop
     gc.collect()
     assert [ref() for ref in loop_refs] == [None, None, None]
+
+    # P3: A timed-out drain with queued receipts must also release the closed loop on GC.
+    entered2, release2 = threading.Event(), threading.Event()
+
+    def slow_for_timeout(report: TTSUsageReport) -> None:
+        if report.attempt_id == "timeout-blocked":
+            entered2.set()
+            release2.wait(5)
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(record_tts_usage=slow_for_timeout),))
+    timed_out_loop = asyncio.new_event_loop()
+    timed_out_ref = weakref.ref(timed_out_loop)
+    try:
+        async def _timeout_scenario() -> None:
+            pipeline._report_tts_usage_in_background(_mk("timeout-blocked"))
+            await asyncio.to_thread(entered2.wait, 2)
+            pipeline._report_tts_usage_in_background(_mk("timeout-queued"))
+            await pipeline.drain_tts_usage_reports(timeout_s=0.05)
+
+        timed_out_loop.run_until_complete(_timeout_scenario())
+        # Cancel any leftover tasks as asyncio.run() does before closing.
+        pending = asyncio.all_tasks(timed_out_loop)
+        for task in pending:
+            task.cancel()
+        if pending:
+            timed_out_loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+    finally:
+        release2.set()
+        timed_out_loop.close()
+    del timed_out_loop
+    gc.collect()
+    assert timed_out_ref() is None

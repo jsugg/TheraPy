@@ -326,3 +326,45 @@ def test_preferences_agree_with_worker_across_mixed_server_and_worker_only_exten
 
     assert tts_speed_supported("acct-a") is True
     assert tts_speed_supported("acct-b") is False
+
+
+def test_preferences_prefer_worker_policy_when_module_defines_different_server_and_worker_tts(
+    client: HttpTestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When one module defines different resolve_tts hooks on create_extension()
+    vs create_worker_policy(), HTTP /api/preferences must agree with the voice
+    worker (create_worker_policy)."""
+    import sys
+    import types
+
+    from therapy import extensions
+    from therapy.extensions import Extension, TTSRoute, WorkerPolicy
+    from therapy.speech.providers import tts_speed_supported
+
+    mod = types.ModuleType("_synthetic_divergent_server_vs_worker_tts")
+
+    def server_resolve(_account: str) -> TTSRoute | None:
+        return TTSRoute("kokoro")
+
+    def worker_resolve(_account: str) -> TTSRoute | None:
+        return TTSRoute("elevenlabs", api_key="sk-worker-v4", model="eleven_v4_turbo")
+
+    server_resolve.__module__ = mod.__name__
+    worker_resolve.__module__ = mod.__name__
+
+    def create_ext() -> Extension:
+        return Extension(resolve_tts=server_resolve)
+
+    def create_wp() -> WorkerPolicy:
+        return WorkerPolicy(resolve_tts=worker_resolve)
+
+    mod.create_extension = create_ext  # type: ignore[attr-defined]
+    mod.create_worker_policy = create_wp  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    monkeypatch.setenv("THERAPY_EXTENSIONS", mod.__name__)
+    monkeypatch.setattr(extensions, "_extensions", extensions.load_extensions())
+    monkeypatch.setattr(extensions, "_worker_policies", ())
+    monkeypatch.setenv("THERAPY_TTS", "kokoro")
+    del client
+
+    assert tts_speed_supported("acct-divergent") is False

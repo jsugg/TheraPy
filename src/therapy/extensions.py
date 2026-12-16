@@ -400,7 +400,9 @@ class Extension(WorkerPolicy):
 _extensions: tuple[Extension, ...] = ()
 _extension_origins: dict[int, str] = {}
 _worker_policies: tuple[WorkerPolicy, ...] = ()
-_worker_tts_resolvers_cache: tuple[tuple[str, ...], dict[str, Callable[[str], TTSRoute | None]]] | None = None
+_worker_tts_resolvers_cache: (
+    tuple[tuple[str, ...], dict[str, Callable[[str], TTSRoute | None] | None]] | None
+) = None
 
 
 def _modules() -> tuple[str, ...]:
@@ -458,14 +460,15 @@ def worker_policies() -> tuple[WorkerPolicy, ...]:
     return (*_extensions, *_worker_policies)
 
 
-def _worker_policy_tts_by_module() -> dict[str, Callable[[str], TTSRoute | None]]:
+def _worker_policy_tts_by_module() -> dict[str, Callable[[str], TTSRoute | None] | None]:
+    """Map each configured module that defines `create_worker_policy` to its `resolve_tts` hook."""
     global _worker_tts_resolvers_cache
     names = _modules()
     if not names:
         return {}
     if _worker_tts_resolvers_cache is not None and _worker_tts_resolvers_cache[0] == names:
         return _worker_tts_resolvers_cache[1]
-    by_module: dict[str, Callable[[str], TTSRoute | None]] = {}
+    by_module: dict[str, Callable[[str], TTSRoute | None] | None] = {}
     for name in names:
         factory = getattr(import_module(name), "create_worker_policy", None)
         if factory is None:
@@ -473,8 +476,7 @@ def _worker_policy_tts_by_module() -> dict[str, Callable[[str], TTSRoute | None]
         policy = factory()
         if type(policy) is not WorkerPolicy:
             raise TypeError(f"{name}.create_worker_policy must return WorkerPolicy")
-        if policy.resolve_tts is not None:
-            by_module[name] = policy.resolve_tts
+        by_module[name] = policy.resolve_tts
     _worker_tts_resolvers_cache = (names, by_module)
     return by_module
 
@@ -482,30 +484,31 @@ def _worker_policy_tts_by_module() -> dict[str, Callable[[str], TTSRoute | None]
 def tts_route_resolvers() -> tuple[Callable[[str], TTSRoute | None], ...]:
     """Return every active TTS resolver matching what voice workers evaluate.
 
-    In a voice worker process `_worker_policies` holds every module's worker
-    policy directly. In the HTTP server process (`_worker_policies == ()`),
-    combine installed `Extension.resolve_tts` hooks with `create_worker_policy()`
-    resolvers from any configured module whose `Extension` did not already set
-    `resolve_tts`, avoiding duplicate resolution for modules that define both.
+    Voice workers load `create_worker_policy()` exclusively, so when a module in
+    `THERAPY_EXTENSIONS` defines `create_worker_policy()`, its worker-policy
+    `resolve_tts` is authoritative over `Extension.resolve_tts` for that module.
+    Modules without `create_worker_policy()` (and directly installed test
+    extensions) keep their `Extension.resolve_tts`.
     """
-    installed = [
-        hook
-        for policy in worker_policies()
-        if (hook := policy.resolve_tts) is not None
-    ]
     if _worker_policies:
-        return tuple(installed)
-    covered_modules = {
-        origin
-        for ext in _extensions
-        if ext.resolve_tts is not None
-        and (origin := _extension_origins.get(id(ext)) or getattr(ext.resolve_tts, "__module__", None))
-    }
+        return tuple(
+            hook
+            for policy in worker_policies()
+            if (hook := policy.resolve_tts) is not None
+        )
     by_module = _worker_policy_tts_by_module()
-    for name, hook in by_module.items():
-        if name not in covered_modules:
-            installed.append(hook)
-    return tuple(installed)
+    resolvers: list[Callable[[str], TTSRoute | None]] = []
+    for ext in _extensions:
+        if ext.resolve_tts is None:
+            continue
+        origin = _extension_origins.get(id(ext)) or getattr(ext.resolve_tts, "__module__", None)
+        if origin in by_module:
+            continue
+        resolvers.append(ext.resolve_tts)
+    for hook in by_module.values():
+        if hook is not None:
+            resolvers.append(hook)
+    return tuple(resolvers)
 
 
 @asynccontextmanager

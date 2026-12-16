@@ -4292,6 +4292,11 @@ def _is_standalone_tts(context_id: str | None) -> bool:
 _TTS_USAGE_REPORT_MAX_PENDING: Final = 64
 _TTS_MARKUP_BUFFER_MAX: Final = 512
 _TAG_PREFIX_START: Final = re.compile(r"^[<＜](?:$|/|/?[^\W\d_])")
+_SSML_OPEN_PREFIX: Final = re.compile(
+    r"^[<＜]/?\s*(?:break|phoneme|speak|prosody|emphasis|say-as|sub|audio|voice|lang|mark|"
+    r"p|s|w|lexicon|metadata|desc|token|lookup)(?=[\s/>＞]|$)",
+    re.IGNORECASE,
+)
 
 
 class _TTSUsageDrain:
@@ -4350,19 +4355,25 @@ class _TTSUsageDrain:
                     self._queue.task_done()
         finally:
             self._worker = None
-            if self._queue.empty():
-                loop = asyncio.get_running_loop()
-                if _tts_usage_drains.get(loop) is self:
-                    _tts_usage_drains.pop(loop, None)
+            loop = asyncio.get_running_loop()
+            if _tts_usage_drains.get(loop) is self:
+                _tts_usage_drains.pop(loop, None)
 
     async def drain(self, timeout_s: float) -> None:
         worker = self._worker
         if worker is None or worker.done():
+            loop = asyncio.get_running_loop()
+            if _tts_usage_drains.get(loop) is self:
+                _tts_usage_drains.pop(loop, None)
             return
         try:
             await asyncio.wait_for(self._queue.join(), timeout=timeout_s)
         except TimeoutError:
             logger.warning("tts usage report drain timed out")
+            loop = asyncio.get_running_loop()
+            if _tts_usage_drains.get(loop) is self:
+                _tts_usage_drains.pop(loop, None)
+            worker.cancel()
         else:
             with suppress(asyncio.CancelledError):
                 await asyncio.wait_for(worker, timeout=max(0.1, timeout_s))
@@ -4401,6 +4412,8 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
         self._pending_tag = ""
         self._opened_after_word = False
         self._in_quote: str | None = None
+        self._discarding_ssml = False
+        self._discard_last_non_ws = ""
         self._last_char = ""
         self._modified_current = False
 
@@ -4412,21 +4425,51 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
         self._pending_tag = ""
         self._opened_after_word = False
         self._in_quote = None
+        self._discarding_ssml = False
+        self._discard_last_non_ws = ""
+
+    def _enter_ssml_discard(self) -> None:
+        stripped = self._pending_tag.rstrip()
+        self._discard_last_non_ws = stripped[-1] if stripped else ""
+        self._pending_tag = ""
+        self._discarding_ssml = True
 
     def _consume_chunk(self, chunk: str) -> str:
         out: list[str] = []
         for ch in chunk:
+            if self._discarding_ssml:
+                if self._in_quote is not None:
+                    if ch == self._in_quote:
+                        self._in_quote = None
+                        self._discard_last_non_ws = ch
+                    continue
+                if ch in "\"'" and self._discard_last_non_ws == "=":
+                    self._in_quote = ch
+                    self._discard_last_non_ws = ch
+                    continue
+                if ch in ">＞":
+                    self._modified_current = True
+                    out.append(" ")
+                    self._last_char = ch
+                    self._clear_pending()
+                    continue
+                if not ch.isspace():
+                    self._discard_last_non_ws = ch
+                continue
             if self._pending_tag:
                 if self._in_quote is not None:
                     self._pending_tag += ch
                     if ch == self._in_quote:
                         self._in_quote = None
                     elif len(self._pending_tag) > _TTS_MARKUP_BUFFER_MAX:
-                        out.append(self._pending_tag)
-                        self._last_char = self._pending_tag[-1]
-                        self._clear_pending()
+                        if _SSML_OPEN_PREFIX.match(self._pending_tag):
+                            self._enter_ssml_discard()
+                        else:
+                            out.append(self._pending_tag)
+                            self._last_char = self._pending_tag[-1]
+                            self._clear_pending()
                     continue
-                if ch in "\"'":
+                if ch in "\"'" and self._pending_tag.rstrip().endswith("="):
                     self._pending_tag += ch
                     self._in_quote = ch
                     continue
@@ -4446,9 +4489,15 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                     out.append(cleaned)
                     self._last_char = ch
                     self._clear_pending()
+                elif len(self._pending_tag) > _TTS_MARKUP_BUFFER_MAX:
+                    if _SSML_OPEN_PREFIX.match(self._pending_tag):
+                        self._enter_ssml_discard()
+                    else:
+                        out.append(self._pending_tag)
+                        self._last_char = self._pending_tag[-1]
+                        self._clear_pending()
                 elif (
-                    len(self._pending_tag) > _TTS_MARKUP_BUFFER_MAX
-                    or (
+                    (
                         len(self._pending_tag) == 2
                         and _TAG_PREFIX_START.match(self._pending_tag) is None
                     )
