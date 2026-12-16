@@ -1726,6 +1726,234 @@ def test_markup_aggregator_exposes_buffered_text_and_clears_on_flush_and_interru
     asyncio.run(scenario())
 
 
+def test_kokoro_primary_and_fallback_report_tts_usage_without_false_reports_on_elevenlabs_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kokoro synthesis (both primary Kokoro routes and ElevenLabs->Kokoro
+    fallback) must emit a Kokoro TTSUsageReport once audio is produced, while
+    a subsequent recovered ElevenLabs reply emits only its ElevenLabs report."""
+    from therapy import extensions
+    from therapy.extensions import TTSRoute, TTSUsageReport, WorkerPolicy
+
+    reports: list[TTSUsageReport] = []
+    el_stamp = "juliana-tts@juliana:1:gen:0"
+    ko_stamp = "local-tts@default:1::0"
+    route_by_account = {
+        "acct-el": TTSRoute(
+            "elevenlabs",
+            api_key="synthetic-key",
+            credential_ref="elevenlabs-zdr",
+            model="eleven_v4_turbo",
+            route_id="juliana-tts",
+            route_revision="1",
+            route_stamp=el_stamp,
+        ),
+        "acct-ko": TTSRoute(
+            "kokoro",
+            retention_policy="local_only",
+            route_id="local-tts",
+            route_revision="1",
+            route_stamp=ko_stamp,
+        ),
+    }
+
+    policy = WorkerPolicy(
+        resolve_tts=lambda acct: route_by_account.get(acct),
+        admit_speech_provider=lambda _acct, _ident: True,
+        is_route_current=lambda _acct, _slot, _stamp: True,
+        record_tts_usage=reports.append,
+    )
+    monkeypatch.setattr(extensions, "_worker_policies", (policy,))
+    monkeypatch.setattr(extensions, "_extensions", ())
+
+    synthesis = _AnsweringSynthesis()
+    _delegated_voice(monkeypatch, synthesis)
+
+    # 1. ElevenLabs fails on turn 1 -> falls back to Kokoro; recovers on turn 2.
+    el_ok = _pcm(b"\x10\x00" * 32, headers={"character-cost": "10", "request-id": "req-el-ok"})
+    attempt = [0]
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        attempt[0] += 1
+        return httpx.Response(500) if attempt[0] == 1 else el_ok(request)
+
+    recorder = _Recorder(answer)
+    el_voice = pipeline._build_connection_voice_for_policy(
+        KokoroTTSSettings(voice="af_heart", language=Language.EN),
+        persona="luna",
+        policy_account_id="acct-el",
+    )
+    assert isinstance(el_voice._speech, providers.ElevenLabsProvider)
+    el_voice._speech._transport = recorder.transport
+    vars(el_voice)["_sample_rate"] = 16_000
+
+    # 2. Primary Kokoro route.
+    ko_voice = pipeline._build_connection_voice_for_policy(
+        KokoroTTSSettings(voice="af_heart", language=Language.EN),
+        persona="luna",
+        policy_account_id="acct-ko",
+    )
+    vars(ko_voice)["_sample_rate"] = 16_000
+
+    async def scenario() -> None:
+        # Turn 1 on acct-el: ElevenLabs 500 -> Kokoro fallback speaks.
+        frames1 = [f async for f in el_voice.run_tts("Fallback reply.", "ctx-fb-1")]
+        assert frames1
+        # Reset provider cooldown so turn 2 tries ElevenLabs and succeeds.
+        assert isinstance(el_voice._speech, providers.ElevenLabsProvider)
+        el_voice._speech._resting_until = 0.0
+        frames2 = [f async for f in el_voice.run_tts("Recovered reply.", "ctx-el-2")]
+        assert frames2
+        # Primary Kokoro turn on acct-ko.
+        frames3 = [f async for f in ko_voice.run_tts("Local Kokoro reply.", "ctx-ko-3")]
+        assert frames3
+        await pipeline.drain_tts_usage_reports()
+        await el_voice._speech.aclose()
+
+    asyncio.run(scenario())
+
+    assert [(r.account_id, r.provider, r.model, r.route_id, r.route_stamp, r.characters) for r in reports] == [
+        ("acct-el", "kokoro", "kokoro", "local-tts", el_stamp, len("Fallback reply.")),
+        ("acct-el", "elevenlabs", "eleven_v4_turbo", "juliana-tts", el_stamp, len("Recovered reply.")),
+        ("acct-ko", "kokoro", "kokoro", "local-tts", ko_stamp, len("Local Kokoro reply.")),
+    ]
+
+
+@pytest.mark.parametrize("mode", ["delegated", "native"])
+def test_kokoro_usage_waits_for_first_nonempty_pcm_on_delegated_and_native_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Both delegated and native Kokoro paths must report TTS usage only after
+    `_audio_frame()` produces a nonempty PCM frame, never when resampling fails
+    or returns empty bytes."""
+    import numpy as np
+
+    from therapy import extensions
+    from therapy.extensions import TTSRoute, TTSUsageReport, WorkerPolicy
+
+    ko_stamp = "local-tts@default:1::0"
+    route = TTSRoute(
+        "kokoro",
+        retention_policy="local_only",
+        route_id="local-tts",
+        route_revision="1",
+        route_stamp=ko_stamp,
+    )
+
+    class _NativeStub:
+        tokenizer = object()
+
+        def get_voice_style(self, _voice_name: str) -> object:
+            return np.zeros(1, dtype=np.float32)
+
+    class _ScriptedResampler:
+        def __init__(self, outcomes: list[bytes | Exception]) -> None:
+            self._outcomes = list(outcomes)
+
+        async def resample(
+            self, _pcm: bytes, _src_rate: int, _dst_rate: int
+        ) -> bytes:
+            outcome = self._outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+    class _MultiChunkSynthesis(_DelegatedSynthesis):
+        def __init__(self, count: int) -> None:
+            super().__init__()
+            self._count = count
+
+        def synthesize(self, text: str, **kwargs: Any) -> SynthesisStream:
+            stream = super().synthesize(text, **kwargs)
+            loop = asyncio.get_running_loop()
+            samples = np.full(240, 0.2, dtype=np.float32)
+            for idx in range(self._count):
+                loop.call_soon(stream.deliver, _service_audio(idx, samples))
+            loop.call_soon(stream.deliver, _SERVICE_DONE)
+            return stream
+
+    reports: list[TTSUsageReport] = []
+    policy = WorkerPolicy(
+        resolve_tts=lambda _acct: route,
+        admit_speech_provider=lambda _acct, _ident: True,
+        is_route_current=lambda _acct, _slot, _stamp: True,
+        record_tts_usage=reports.append,
+    )
+    monkeypatch.setattr(extensions, "_worker_policies", (policy,))
+    monkeypatch.setattr(extensions, "_extensions", ())
+    if mode == "delegated":
+        _delegated_voice(monkeypatch, _MultiChunkSynthesis(3))
+    else:
+        def _fake_phonemize(_tok: object, _text: str, _lang: object) -> str:
+            return "ph"
+
+        def _fake_batches(_native: object, _ph: str) -> list[str]:
+            return ["b1", "b2", "b3"]
+
+        def _fake_create_audio(
+            _native: object, _ph: str, _voice: object, _speed: float
+        ) -> tuple[Any, int]:
+            return np.full(240, 0.2, dtype=np.float32), 24_000
+
+        monkeypatch.setattr(pipeline, "_uses_inference_service", lambda: False)
+        monkeypatch.setattr(pipeline.espeak_copies, "phonemize", _fake_phonemize)
+        monkeypatch.setattr(pipeline, "_kokoro_phoneme_batches", _fake_batches)
+        monkeypatch.setattr(pipeline, "_kokoro_create_audio", _fake_create_audio)
+
+    def _make_voice(outcomes: list[bytes | Exception]) -> pipeline._SharedVoiceKokoroTTSService:
+        voice = pipeline._build_connection_voice_for_policy(
+            KokoroTTSSettings(voice="af_heart", language=Language.EN),
+            persona="luna",
+            policy_account_id="acct-ko",
+        )
+        vars(voice)["_sample_rate"] = 16_000
+        vars(voice)["_resampler"] = _ScriptedResampler(outcomes)
+        if mode == "native":
+            vars(voice)["_kokoro"] = _NativeStub()
+        return voice
+
+    async def run_cases() -> None:
+        # 1. Resampler raises on first chunk -> zero usage reports.
+        v_err = _make_voice([RuntimeError("resample boom")])
+        _ = [f async for f in v_err.run_tts("Fail on resample.", f"ctx-{mode}-err")]
+        # 2. Resampler yields empty bytes for every chunk -> zero usage reports.
+        v_empty = _make_voice([b"", b"", b""])
+        _ = [f async for f in v_empty.run_tts("Empty pcm only.", f"ctx-{mode}-empty")]
+        # 3. Empty first chunk, then two nonempty chunks -> exactly one usage report.
+        v_ok = _make_voice([b"", b"\x10\x00" * 16, b"\x10\x00" * 16])
+        frames_ok = [
+            f async for f in v_ok.run_tts("Real Kokoro audio.", f"ctx-{mode}-ok")
+        ]
+        assert any(
+            isinstance(f, TTSAudioRawFrame) and bool(f.audio) for f in frames_ok
+        )
+        # 4. Generator closed immediately upon receiving the first nonempty PCM frame
+        # (barge-in / interruption at first audio) -> still emits exactly one report.
+        v_cut = _make_voice([b"", b"\x10\x00" * 16, b"\x10\x00" * 16])
+        gen = v_cut.run_tts("Cut at first audio.", f"ctx-{mode}-cut")
+        got_first_pcm = False
+        try:
+            async for frame in gen:
+                if isinstance(frame, TTSAudioRawFrame) and bool(frame.audio):
+                    got_first_pcm = True
+                    break
+        finally:
+            await gen.aclose()
+        assert got_first_pcm
+        await pipeline.drain_tts_usage_reports()
+
+    asyncio.run(run_cases())
+
+    assert [
+        (r.account_id, r.provider, r.model, r.route_id, r.route_stamp, r.characters)
+        for r in reports
+    ] == [
+        ("acct-ko", "kokoro", "kokoro", "local-tts", ko_stamp, len("Real Kokoro audio.")),
+        ("acct-ko", "kokoro", "kokoro", "local-tts", ko_stamp, len("Cut at first audio.")),
+    ], f"{mode} path emitted unexpected usage reports: {reports!r}"
+
+
 def test_slow_billing_recorder_never_delays_unrelated_call_cleanup_and_closed_loops_gc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

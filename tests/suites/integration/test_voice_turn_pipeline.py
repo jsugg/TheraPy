@@ -25405,6 +25405,417 @@ def test_reconnect_courtesy_leaves_fresh_speech_its_own_reply(
     exercise_reconnect_courtesy_speech_ownership(monkeypatch, case)
 
 
+def test_reconnect_continuation_excludes_in_flight_unkeyed_voice_turn_before_finalizer(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    """If a live unkeyed voice turn is persisted in SQLite while a reconnect
+    continuation scan runs BEFORE that turn's LLMContextFrame reaches
+    `_ForegroundReplyFinalizer.begin()`, the continuation scan must exclude the
+    in-flight unkeyed turn instead of registering a duplicate reconnect courtesy."""
+    del data_dir
+    store = MemoryStore()
+    session = store.create_session()
+    old_words, fresh_words = "This was my unanswered question.", "This is my new spoken question."
+    owed = store.add_turn(session, "user", "text", "en", old_words)
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
+    _answers_by_name(monkeypatch)
+
+    audio, filed, stop, unkeyed_persisted, continuation_scanned, release_unkeyed = (
+        asyncio.Event() for _ in range(6)
+    )
+    targets: dict[int, pipeline.ReplyTarget] = {}
+    writes: list[int] = []
+
+    input_frame = _RecordingInput.process_frame
+    aggregator = pipeline._ReplayAwareLLMUserAggregator  # pyright: ignore[reportPrivateUsage]
+    transcription = aggregator._handle_transcription  # pyright: ignore[reportPrivateUsage]
+    persist = pipeline.UserTurnAssembler._persist_and_confirm  # pyright: ignore[reportPrivateUsage]
+    push_frame = pipeline.UserTurnAssembler.push_frame
+    register = pipeline._ReplyLedger.register  # pyright: ignore[reportPrivateUsage]
+    thread = pipeline.run_in_thread
+
+    async def inject(self: _RecordingInput, frame: Frame, direction: FrameDirection) -> None:
+        await input_frame(self, frame, direction)
+        if isinstance(frame, StartFrame):
+            async def supply_speech() -> None:
+                await audio.wait()
+                await self.push_frame(VADUserStartedSpeakingFrame(start_secs=0.2))
+                await self.push_frame(TranscriptionFrame(fresh_words, "owner", "2026-07-25T00:00:00Z"))
+                await stop.wait()
+                await self.push_frame(pipeline.HeldTurnFinishedFrame())
+                await self.push_frame(UserStoppedSpeakingFrame())
+
+            self.create_task(supply_speech(), "courtesy-continuation-race-speech")  # pyright: ignore[reportUnknownMemberType]
+
+    async def receive(
+        self: pipeline._ReplayAwareLLMUserAggregator, frame: TranscriptionFrame,  # pyright: ignore[reportPrivateUsage]
+    ) -> None:
+        await transcription(self, frame)
+        if frame.text == fresh_words:
+            filed.set()
+
+    async def write(
+        self: pipeline.UserTurnAssembler, pcm: bytes, text: str, language: str,
+        name: str | None, claim: str | None, message: dict[str, object],
+    ) -> pipeline.PersistedVoiceTurn | None:
+        result = await persist(self, pcm, text, language, name, claim, message)
+        if result is not None and name is None:
+            writes.append(result.id)
+            unkeyed_persisted.set()
+        return result
+
+    async def assembler_push(
+        self: pipeline.UserTurnAssembler, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM,
+    ) -> None:
+        if (
+            isinstance(frame, LLMContextFrame)
+            and direction == FrameDirection.DOWNSTREAM
+            and pipeline._reply_generation(frame) is None  # pyright: ignore[reportPrivateUsage]
+            and writes
+        ):
+            # Hold the live unkeyed voice frame right before downstream dispatch until
+            # the reconnect continuation scan has executed against SQLite.
+            await release_unkeyed.wait()
+        await push_frame(self, frame, direction)
+
+    def registering(
+        self: pipeline._ReplyLedger, target: pipeline.ReplyTarget, *, note_for: str | None = None,  # pyright: ignore[reportPrivateUsage]
+    ) -> int:
+        generation = register(self, target, note_for=note_for)
+        targets[generation] = target
+        return generation
+
+    async def enter_thread[**P, R](
+        lane: pipeline.WorkloadClass, fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs,
+    ) -> R:
+        if getattr(fn, "__qualname__", "").endswith("run_bot.<locals>.owed_reconnect_reply"):
+            # Wait BEFORE acquiring session_write_lock so record_user_voice persists the
+            # unkeyed voice turn first, reproducing the exact CI race without deadlock.
+            await unkeyed_persisted.wait()
+            result = await thread(lane, fn, *args, **kwargs)
+            continuation_scanned.set()
+            return result
+        return await thread(lane, fn, *args, **kwargs)
+
+    monkeypatch.setattr(_RecordingInput, "process_frame", inject)
+    monkeypatch.setattr(aggregator, "_handle_transcription", receive)
+    monkeypatch.setattr(pipeline.UserTurnAssembler, "_persist_and_confirm", write)
+    monkeypatch.setattr(pipeline.UserTurnAssembler, "push_frame", assembler_push)
+    monkeypatch.setattr(pipeline._ReplyLedger, "register", registering)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(pipeline, "run_in_thread", enter_thread)
+
+    async def deliver(handler: _AppMessageHandler, transport: object) -> None:
+        async with asyncio.timeout(pipeline.pending_turn_admission_budget_s()):
+            try:
+                audio.set()
+                await filed.wait()
+                await handler(transport, {"type": "client_ready"}, "test-client")
+                await _until(lambda: bool(_recorded_assistant_transcripts()), "first reply published", 5.0)
+                stop.set()
+                await unkeyed_persisted.wait()
+                await continuation_scanned.wait()
+                # Let the continuation coroutine finish queuing any courtesy before releasing.
+                await asyncio.sleep(0.05)
+                release_unkeyed.set()
+                await _until(lambda: len(_recorded_assistant_transcripts()) >= 2, "second reply published", 5.0)
+            finally:
+                audio.set()
+                stop.set()
+                unkeyed_persisted.set()
+                release_unkeyed.set()
+
+    _run_bot_with_delivery(
+        monkeypatch, deliver, new_session=False, resume_session_id=session,
+        resume_session_resolved=True, durable_voice=False, persona="luna",
+    )
+    assert len(writes) == 1
+    assert continuation_scanned.is_set()
+    assert list(targets.keys()) == [1], f"unexpected reconnect continuation registered for live unkeyed turn: {targets!r}"
+    assert targets[1] == pipeline.ReplyTarget(answers_turn_id=owed)
+
+
+def test_unkeyed_voice_turn_post_commit_observation_error_recovers_via_reconnect_continuation(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    """If `user_model.add_observation()` raises after SQLite commits an unkeyed
+    voice turn, the committed turn must still publish its user transcript
+    exactly once before its reply, keep its observation pending for repair, and
+    receive its answer."""
+    from therapy.knowledge.user_model import UserModel
+
+    del data_dir
+    store = MemoryStore()
+    session = store.create_session()
+    old_words, fresh_words = "Older unanswered question.", "Committed unkeyed voice turn."
+    _ = store.add_turn(session, "user", "text", "en", old_words)
+
+    monkeypatch.setenv("THERAPY_TEST_MODE", "1")
+    monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _RecordingTransport)
+    _answers_by_name(monkeypatch)
+
+    audio, filed, stop, obs_failed = (asyncio.Event() for _ in range(4))
+    delivery_loop: list[asyncio.AbstractEventLoop] = []
+    input_frame = _RecordingInput.process_frame
+    aggregator = pipeline._ReplayAwareLLMUserAggregator  # pyright: ignore[reportPrivateUsage]
+    transcription = aggregator._handle_transcription  # pyright: ignore[reportPrivateUsage]
+    real_add_observation = UserModel.add_observation
+    failed_once = [False]
+
+    async def inject(self: _RecordingInput, frame: Frame, direction: FrameDirection) -> None:
+        await input_frame(self, frame, direction)
+        if isinstance(frame, StartFrame):
+            async def supply_speech() -> None:
+                await audio.wait()
+                await self.push_frame(VADUserStartedSpeakingFrame(start_secs=0.2))
+                await self.push_frame(TranscriptionFrame(fresh_words, "owner", "2026-07-25T00:00:00Z"))
+                await stop.wait()
+                await self.push_frame(pipeline.HeldTurnFinishedFrame())
+                await self.push_frame(UserStoppedSpeakingFrame())
+
+            self.create_task(supply_speech(), "obs-failure-recovery-speech")  # pyright: ignore[reportUnknownMemberType]
+
+    async def receive(
+        self: pipeline._ReplayAwareLLMUserAggregator, frame: TranscriptionFrame,  # pyright: ignore[reportPrivateUsage]
+    ) -> None:
+        await transcription(self, frame)
+        if frame.text == fresh_words:
+            filed.set()
+
+    def failing_add_observation(
+        self: UserModel, text: str, *args: object, **kwargs: object,
+    ) -> object:
+        if text == fresh_words and not failed_once[0]:
+            failed_once[0] = True
+            if delivery_loop:
+                delivery_loop[0].call_soon_threadsafe(obs_failed.set)
+            raise RuntimeError("injected observation failure after SQLite commit")
+        return real_add_observation(self, text, *args, **kwargs)
+
+    monkeypatch.setattr(_RecordingInput, "process_frame", inject)
+    monkeypatch.setattr(aggregator, "_handle_transcription", receive)
+    monkeypatch.setattr(UserModel, "add_observation", failing_add_observation)
+
+    async def deliver(handler: _AppMessageHandler, transport: object) -> None:
+        delivery_loop.append(asyncio.get_running_loop())
+        async with asyncio.timeout(pipeline.pending_turn_admission_budget_s()):
+            try:
+                audio.set()
+                await filed.wait()
+                await handler(transport, {"type": "client_ready"}, "test-client")
+                await _until(lambda: bool(_recorded_assistant_transcripts()), "first reply published", 5.0)
+                stop.set()
+                await asyncio.wait_for(obs_failed.wait(), timeout=5.0)
+                await _until(
+                    lambda: len(_recorded_assistant_transcripts()) >= 2,
+                    "second reply published after add_observation failure",
+                    5.0,
+                )
+            finally:
+                audio.set()
+                stop.set()
+
+    _run_bot_with_delivery(
+        monkeypatch, deliver, new_session=False, resume_session_id=session,
+        resume_session_resolved=True, durable_voice=False, persona="luna",
+    )
+    assert failed_once[0] is True
+    assert store.owed_reconnect_reply(session) is None
+
+    # User transcript must appear exactly once and BEFORE its assistant reply.
+    transport = _RecordingTransport.current
+    assert transport is not None
+    transcripts = [
+        cast(Mapping[object, object], m)
+        for m in transport.output_processor.messages
+        if isinstance(m, Mapping)
+        and cast(Mapping[object, object], m).get("type") == "transcript"
+    ]
+    user_indices = [
+        idx
+        for idx, msg in enumerate(transcripts)
+        if msg.get("role") == "user" and msg.get("text") == fresh_words
+    ]
+    assistant_indices = [
+        idx for idx, msg in enumerate(transcripts) if msg.get("role") == "assistant"
+    ]
+    assert len(user_indices) == 1, f"expected fresh user transcript once, got {transcripts!r}"
+    assert len(assistant_indices) >= 2
+    assert user_indices[0] < assistant_indices[-1], (
+        f"user transcript must precede its reply: {transcripts!r}"
+    )
+
+    # Observation stays pending in SQLite for background/startup repair.
+    with closing(sqlite3.connect(_owner_database())) as conn:
+        row = conn.execute(
+            "SELECT observation_state FROM turns WHERE session_id = ? AND role = 'user' AND text = ?",
+            (session, fresh_words),
+        ).fetchone()
+    assert row == ("pending",)
+
+
+def test_floor_takeover_preserves_and_releases_unkeyed_turn_marker_when_successor_abandons(
+    data_dir: Path,
+) -> None:
+    """An unkeyed voice turn carried only in `covered_turn_ids` on a floor-held
+    request must retain its exclusion marker across floor takeovers and release
+    it (waking reconnect continuation) if the successor abandons before
+    admission."""
+    del data_dir
+    store = MemoryStore()
+    session = store.create_session()
+    unkeyed_row = store.add_turn(session, "user", "voice", "en", "Held unkeyed voice turn.")
+    pending: dict[int, threading.Event] = {unkeyed_row: threading.Event()}
+    abandoned_wakes = 0
+
+    def release(turn_ids: tuple[int, ...], *, wake_reconnect: bool = False) -> None:
+        nonlocal abandoned_wakes
+        released = False
+        for row_id in turn_ids:
+            if (done := pending.get(row_id)) is not None and not done.is_set():
+                done.set()
+                released = True
+        if wake_reconnect and released:
+            abandoned_wakes += 1
+
+    async def scenario() -> None:
+        floor = pipeline.FloorHoldPark()
+        finalizer = pipeline._ForegroundReplyFinalizer(  # pyright: ignore[reportPrivateUsage]
+            FrameProcessor(),
+            lambda: "en",
+            floor=floor,
+            may_hold=lambda _gen: True,
+        )
+        async def _noop_reconcile(_frame: LLMContextFrame) -> None:
+            return None
+
+        deadline = pipeline._ForegroundReplyDeadline(  # pyright: ignore[reportPrivateUsage]
+            finalizer,
+            reconcile=_noop_reconcile,
+            floor=floor,
+            floor_holds=lambda _gen: True,
+            floor_held=lambda _gen: None,
+            on_unkeyed_turns_decided=release,
+            on_unkeyed_turns_abandoned=lambda ids: release(ids, wake_reconnect=True),
+        )
+
+        # Request 1 carries `unkeyed_row` ONLY in `covered_turn_ids` (no `voice_turns`).
+        req1 = pipeline._ReplyRequestFrame(  # pyright: ignore[reportPrivateUsage]
+            context=pipeline.LLMContext(),
+            covered_turn_ids=(unkeyed_row,),
+        )
+        req1.metadata[pipeline._REPLY_GENERATION] = 1  # pyright: ignore[reportPrivateUsage]
+        await deadline.process_frame(req1, FrameDirection.DOWNSTREAM)
+        assert floor.held is not None
+        assert floor.held.generation == 1
+        assert not pending[unkeyed_row].is_set()
+
+        # Request 2 (typed successor: empty covered_turn_ids and voice_turns) takes over Request 1.
+        req2 = pipeline._ReplyRequestFrame(  # pyright: ignore[reportPrivateUsage]
+            context=pipeline.LLMContext(),
+        )
+        req2.metadata[pipeline._REPLY_GENERATION] = 2  # pyright: ignore[reportPrivateUsage]
+        await deadline.process_frame(req2, FrameDirection.DOWNSTREAM)
+        assert floor.held is not None
+        assert floor.held.generation == 2
+        assert not pending[unkeyed_row].is_set()
+
+        # Request 3 takes over Request 2 (multi-hop floor takeover).
+        req3 = pipeline._ReplyRequestFrame(  # pyright: ignore[reportPrivateUsage]
+            context=pipeline.LLMContext(),
+        )
+        req3.metadata[pipeline._REPLY_GENERATION] = 3  # pyright: ignore[reportPrivateUsage]
+        await deadline.process_frame(req3, FrameDirection.DOWNSTREAM)
+        assert floor.held is not None
+        assert floor.held.generation == 3
+        assert not pending[unkeyed_row].is_set()
+
+        # Floor lets Request 3 go, and Request 3 fails/abandons before admission.
+        held = floor.take()
+        assert held is not None
+        assert held.request is not None
+        replayed = pipeline._snapshot_request(held.request)  # pyright: ignore[reportPrivateUsage]
+        replayed.metadata[pipeline._FLOOR_LET_GO] = True  # pyright: ignore[reportPrivateUsage]
+
+        async def fail_before_admission(*_args: object, **_kwargs: object) -> bool:
+            raise RuntimeError("injected failure before admission")
+
+        finalizer.yield_to_a_newer_request = fail_before_admission
+        with pytest.raises(RuntimeError, match="injected failure before admission"):
+            await deadline.process_frame(replayed, FrameDirection.DOWNSTREAM)
+
+    asyncio.run(scenario())
+
+    assert pending[unkeyed_row].is_set(), "floor takeover stranded unkeyed turn exclusion marker"
+    assert abandoned_wakes == 1
+    excluding = tuple(row for row, done in pending.items() if not done.is_set())
+    assert store.owed_reconnect_reply(session, excluding_turn_ids=excluding) == unkeyed_row
+
+    # Also verify takeover cleanup when `_on_replaced` raises inside `hold_unbegun`
+    # after `floor.take()` has already removed the held request.
+    unkeyed_row_2 = store.add_turn(session, "user", "voice", "en", "Held unkeyed voice turn 2.")
+    pending[unkeyed_row_2] = threading.Event()
+    wakes_before = abandoned_wakes
+
+    async def scenario_on_replaced_raises() -> None:
+        floor = pipeline.FloorHoldPark()
+
+        def failing_on_replaced(_old: int, _new: int | None) -> pipeline._ReplyReplacement:  # pyright: ignore[reportPrivateUsage]
+            raise RuntimeError("injected _on_replaced failure during hold_unbegun")
+
+        finalizer = pipeline._ForegroundReplyFinalizer(  # pyright: ignore[reportPrivateUsage]
+            FrameProcessor(),
+            lambda: "en",
+            on_replaced=failing_on_replaced,
+            floor=floor,
+            may_hold=lambda _gen: True,
+        )
+
+        async def _noop_reconcile(_frame: LLMContextFrame) -> None:
+            return None
+
+        deadline = pipeline._ForegroundReplyDeadline(  # pyright: ignore[reportPrivateUsage]
+            finalizer,
+            reconcile=_noop_reconcile,
+            floor=floor,
+            floor_holds=lambda _gen: True,
+            floor_held=lambda _gen: None,
+            on_unkeyed_turns_decided=release,
+            on_unkeyed_turns_abandoned=lambda ids: release(ids, wake_reconnect=True),
+        )
+
+        req1 = pipeline._ReplyRequestFrame(  # pyright: ignore[reportPrivateUsage]
+            context=pipeline.LLMContext(),
+            covered_turn_ids=(unkeyed_row_2,),
+        )
+        req1.metadata[pipeline._REPLY_GENERATION] = 10  # pyright: ignore[reportPrivateUsage]
+        await deadline.process_frame(req1, FrameDirection.DOWNSTREAM)
+        assert floor.held is not None
+        assert floor.held.generation == 10
+        assert not pending[unkeyed_row_2].is_set()
+
+        req2 = pipeline._ReplyRequestFrame(  # pyright: ignore[reportPrivateUsage]
+            context=pipeline.LLMContext(),
+        )
+        req2.metadata[pipeline._REPLY_GENERATION] = 11  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(RuntimeError, match="injected _on_replaced failure"):
+            await deadline.process_frame(req2, FrameDirection.DOWNSTREAM)
+        assert floor.held is None
+
+    asyncio.run(scenario_on_replaced_raises())
+
+    assert pending[unkeyed_row_2].is_set(), (
+        "_on_replaced failure inside hold_unbegun stranded unkeyed turn exclusion marker"
+    )
+    assert abandoned_wakes == wakes_before + 1
+    excluding_after = tuple(row for row, done in pending.items() if not done.is_set())
+    assert store.owed_reconnect_reply(session, excluding_turn_ids=excluding_after) in (
+        unkeyed_row,
+        unkeyed_row_2,
+    )
+
+
 def exercise_reconnect_courtesy_yields_to_fresh_admission(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     from therapy.voice.fence import session_owner
 

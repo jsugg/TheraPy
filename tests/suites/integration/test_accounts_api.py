@@ -549,3 +549,81 @@ def test_an_invited_account_finalizes_and_deletes_only_its_own_conversations(
     assert deleted.status_code == 200, deleted.text
     assert not member_store.has_session(session)
     assert owner_store.has_session(owner_session)
+
+
+def test_delete_settles_finalizer_after_ended_at_commits_while_refusing_in_flight_writes(
+    test_mode: None, data_dir: Path, accounts: Accounts, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DELETE /api/sessions/{id} must still return 409 while finalization has not
+    yet closed the session (`ended_at IS NULL`), but must succeed (200) once
+    `store.end_session()` has committed `ended_at` even if the finalizer task's
+    post-commit callback has not yet cleared `_finalizers`."""
+    import threading
+
+    from therapy.memory import finalizer as finalizer_mod
+
+    del test_mode
+    member = accounts.member
+    member_store = MemoryStore(accounts.member_root)
+
+    # 1. While finalization is still writing (ended_at IS NULL), DELETE must return 409.
+    active_session = member.post(
+        "/api/turn", json={"text": "Still finalizing words", "language": "en"}
+    ).json()["session_id"]
+    in_title = threading.Event()
+    allow_title = threading.Event()
+    original_set_title = MemoryStore.set_auto_title
+
+    def slow_title(
+        self: MemoryStore, session_id: str, title: str, *, lease_g: int | None = None
+    ) -> None:
+        if session_id == active_session:
+            in_title.set()
+            allow_title.wait(timeout=5)
+        original_set_title(self, session_id, title, lease_g=lease_g)
+
+    monkeypatch.setattr(MemoryStore, "set_auto_title", slow_title)
+    try:
+        assert member.post(f"/api/sessions/{active_session}/finalize").status_code == 202
+        assert in_title.wait(timeout=5), "finalizer never entered set_auto_title"
+        refused = member.delete(f"/api/sessions/{active_session}")
+        assert refused.status_code == 409, refused.text
+    finally:
+        allow_title.set()
+    assert _ended(member_store, active_session)
+    assert member.delete(f"/api/sessions/{active_session}").status_code == 200
+
+    # 2. Once store.end_session() has committed ended_at, DELETE must not 409 even
+    #    if the finalizer task has not yet finished its post-commit cleanup tick.
+    closed_session = member.post(
+        "/api/turn", json={"text": "Closed before callback", "language": "en"}
+    ).json()["session_id"]
+    after_end_commit = threading.Event()
+    allow_post_end = threading.Event()
+    original_end_session = MemoryStore.end_session
+
+    def delayed_return_after_commit(
+        self: MemoryStore,
+        session_id: str,
+        summary: str | None = None,
+        *,
+        lease_g: int | None = None,
+    ) -> bool:
+        result = original_end_session(self, session_id, summary, lease_g=lease_g)
+        if session_id == closed_session and result:
+            after_end_commit.set()
+            # Keep the worker thread returning for 120 ms after SQLite commit
+            # so DELETE hits `_session_is_in_use` while `session_finalizing()` is True.
+            allow_post_end.wait(timeout=0.12)
+        return result
+
+    monkeypatch.setattr(MemoryStore, "end_session", delayed_return_after_commit)
+    assert member.post(f"/api/sessions/{closed_session}/finalize").status_code == 202
+    assert after_end_commit.wait(timeout=5), "end_session never committed"
+    assert _ended(member_store, closed_session)
+    assert finalizer_mod.session_finalizing(closed_session) is True
+
+    deleted = member.delete(f"/api/sessions/{closed_session}")
+    allow_post_end.set()
+    assert deleted.status_code == 200, deleted.text
+    assert not member_store.has_session(closed_session)
