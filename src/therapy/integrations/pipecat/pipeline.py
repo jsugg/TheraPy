@@ -363,6 +363,7 @@ from therapy.speech.providers import (
     neutralize_markup,
     provider_for_route,
     strip_angle_markup,
+    strip_single_ssml,
 )
 from therapy.speech.spoken_text import has_spoken_words, spoken_text
 from therapy.speech.tts import voice_for
@@ -4295,10 +4296,14 @@ _TAG_PREFIX_START: Final = re.compile(r"^[<＜](?:$|/|/?[^\W\d_])")
 _SSML_OPEN_HEAD: Final = re.compile(
     r"^[<＜](/\s*)?(break|phoneme|speak|prosody|emphasis|say-as|sub|audio|voice|lang|mark|"
     r"p|s|w|lexicon|metadata|desc|token|lookup)(?=[\s/]|$)",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
+)
+_BARE_SINGLE_SSML: Final = re.compile(
+    r"^[<＜](?:/\s*)?[psw]\s*[>＞]$",
+    re.IGNORECASE | re.ASCII,
 )
 _SSML_SINGLE_TAGS: Final = frozenset({"p", "s", "w"})
-_SSML_ATTR_NAME: Final = re.compile(r"[A-Za-z_:][\w:.-]*")
+_SSML_ATTR_NAME: Final = re.compile(r"[A-Za-z_:][\w:.-]*", re.ASCII)
 _SSML_TAG_ATTRS: Final[dict[str, tuple[str, ...]]] = {
     "audio": (
         "clipbegin", "clipend", "fetchhint", "fetchtimeout",
@@ -4346,8 +4351,8 @@ def _is_unterminated_ssml(pending: str, *, after_word: bool) -> bool:
         if tag_name in _SSML_SINGLE_TAGS and "/" not in stripped_rest:
             return False
         return True
-    if after_word and tag_name in _SSML_SINGLE_TAGS:
-        return False
+    allowed = _SSML_TAG_ATTRS.get(tag_name, ())
+    require_known_attr = after_word and tag_name in _SSML_SINGLE_TAGS
     pos = head.end()
     length = len(pending)
     attr_count = 0
@@ -4361,18 +4366,23 @@ def _is_unterminated_ssml(pending: str, *, after_word: bool) -> bool:
         name_match = _SSML_ATTR_NAME.match(pending, pos)
         if name_match is None:
             return False
+        attr_lower = name_match.group(0).lower()
         pos = name_match.end()
         while pos < length and pending[pos].isspace():
             pos += 1
         if pos == length:
             if attr_count > 0:
-                return True
-            attr_lower = name_match.group(0).lower()
-            allowed = _SSML_TAG_ATTRS[tag_name]
+                return not require_known_attr or any(
+                    attr.startswith(attr_lower) for attr in allowed
+                )
             if tag_name in _SSML_SINGLE_TAGS:
-                return len(attr_lower) >= 3 and any(attr.startswith(attr_lower) for attr in allowed)
+                return len(attr_lower) >= 3 and any(
+                    attr.startswith(attr_lower) for attr in allowed
+                )
             return any(attr.startswith(attr_lower) for attr in allowed)
         if pending[pos] != "=":
+            return False
+        if require_known_attr and attr_lower not in allowed:
             return False
         pos += 1
         attr_count += 1
@@ -4513,6 +4523,7 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
         self._discard_last_non_ws = ""
         self._last_char = ""
         self._modified_current = False
+        self._has_single_ssml = False
 
     @property
     def text(self) -> Aggregation:
@@ -4598,12 +4609,16 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                     continue
                 self._pending_tag += ch
                 if ch in ">＞":
-                    cleaned = strip_angle_markup(
-                        self._pending_tag, after_word=self._opened_after_word
-                    )
-                    if cleaned != self._pending_tag:
-                        self._modified_current = True
-                    out.append(cleaned)
+                    if _BARE_SINGLE_SSML.match(self._pending_tag) is not None:
+                        self._has_single_ssml = True
+                        out.append(self._pending_tag)
+                    else:
+                        cleaned = strip_angle_markup(
+                            self._pending_tag, after_word=self._opened_after_word
+                        )
+                        if cleaned != self._pending_tag:
+                            self._modified_current = True
+                        out.append(cleaned)
                     self._last_char = ch
                     self._clear_pending()
                 elif len(self._pending_tag) > _TTS_MARKUP_BUFFER_MAX:
@@ -4638,11 +4653,19 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
         return "".join(out)
 
     def _finish_aggregation(self, item: Aggregation) -> Aggregation:
-        if not self._modified_current:
-            return item
+        text = item.text
+        modified = self._modified_current
+        if self._has_single_ssml:
+            stripped = strip_single_ssml(text)
+            if stripped != text:
+                text = stripped
+                modified = True
         if not self._inner.text.text:
             self._modified_current = False
-        return Aggregation(text=clean_neutralized_spacing(item.text), type=item.type)
+            self._has_single_ssml = False
+        if not modified:
+            return item
+        return Aggregation(text=clean_neutralized_spacing(text), type=item.type)
 
     async def aggregate(self, text: str) -> AsyncIterator[Aggregation]:
         sanitized = self._consume_chunk(text)
@@ -4664,6 +4687,7 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
             flushed = await self._inner.flush()
             if flushed is None:
                 self._modified_current = False
+                self._has_single_ssml = False
                 return None
             return self._finish_aggregation(flushed)
         if pending:
@@ -4677,15 +4701,18 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                 )
                 if not joined:
                     self._modified_current = False
+                    self._has_single_ssml = False
                     return None
                 return self._finish_aggregation(Aggregation(text=joined, type=completed[-1].type))
             if flushed is None:
                 self._modified_current = False
+                self._has_single_ssml = False
                 return None
             return self._finish_aggregation(flushed)
         flushed = await self._inner.flush()
         if flushed is None:
             self._modified_current = False
+            self._has_single_ssml = False
             return None
         return self._finish_aggregation(flushed)
 
@@ -4693,12 +4720,14 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
         self._clear_pending()
         self._last_char = ""
         self._modified_current = False
+        self._has_single_ssml = False
         await self._inner.handle_interruption()
 
     async def reset(self) -> None:
         self._clear_pending()
         self._last_char = ""
         self._modified_current = False
+        self._has_single_ssml = False
         await self._inner.reset()
 
 

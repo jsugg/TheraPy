@@ -72,14 +72,30 @@ _VOICE_SETTINGS: Final = {
     "style": 0.0,
     "use_speaker_boost": True,
 }
-_SSML_TAG_NAMES: Final = (
+_SSML_MULTI_TAG_NAMES: Final = (
     r"(?:break|phoneme|speak|prosody|emphasis|say-as|sub|audio|voice|lang|mark|"
-    r"p|s|w|lexicon|metadata|desc|token|lookup)"
+    r"lexicon|metadata|desc|token|lookup)"
 )
+_SSML_SINGLE_TAG_NAMES: Final = r"(?:p|s|w)"
 _SSML_ATTR: Final = r"""\s+[A-Za-z_:][\w:.-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>]+)"""
 _SSML_TAG: Final = re.compile(
-    rf"</\s*{_SSML_TAG_NAMES}\s*>|<{_SSML_TAG_NAMES}(?:{_SSML_ATTR})*\s*/?>",
-    re.IGNORECASE,
+    rf"</\s*{_SSML_MULTI_TAG_NAMES}\s*>"
+    rf"|<{_SSML_MULTI_TAG_NAMES}(?:{_SSML_ATTR})*\s*/?>"
+    rf"|<{_SSML_SINGLE_TAG_NAMES}(?:{_SSML_ATTR})+\s*/?>"
+    rf"|<{_SSML_SINGLE_TAG_NAMES}\s*/>",
+    re.IGNORECASE | re.ASCII,
+)
+_SSML_PAIRED_SINGLE: Final = re.compile(
+    rf"<({_SSML_SINGLE_TAG_NAMES})\s*>((?:(?!<\1\s*>).)*?)</\s*\1\s*>",
+    re.IGNORECASE | re.ASCII | re.DOTALL,
+)
+_SSML_CLOSE_SINGLE: Final = re.compile(
+    rf"</\s*{_SSML_SINGLE_TAG_NAMES}\s*>",
+    re.IGNORECASE | re.ASCII,
+)
+_SSML_LEADING_SINGLE: Final = re.compile(
+    rf"(^|(?<=[.!?])\s+)(?:<{_SSML_SINGLE_TAG_NAMES}\s*>\s*)+",
+    re.IGNORECASE | re.ASCII,
 )
 _ANGLE_OPEN_TAG: Final = re.compile(r"(?<!\w)<([^\W\d_][\w'-]+)\s*/?>")
 _ANGLE_CLOSE_TAG: Final = re.compile(r"</([^\W\d_][\w'-]+)\s*>")
@@ -150,6 +166,21 @@ def _trim_url_suffix(raw: str) -> tuple[str, str]:
     return raw[:end], raw[end:]
 
 
+def strip_single_ssml(text: str) -> str:
+    """Strip paired, closing, or sentence-leading bare `<s>`/`<p>`/`<w>` SSML tags
+    while keeping inline comparisons like `If x <s>z.` and `If x<s>z.` intact."""
+    folded = text.translate(_FULLWIDTH)
+    stripped = folded
+    while True:
+        updated = _SSML_PAIRED_SINGLE.sub(r" \2 ", stripped)
+        if updated == stripped:
+            break
+        stripped = updated
+    stripped = _SSML_CLOSE_SINGLE.sub(" ", stripped)
+    stripped = _SSML_LEADING_SINGLE.sub(r"\1 ", stripped)
+    return text if stripped == folded else stripped
+
+
 def strip_angle_markup(text: str, *, after_word: bool = False) -> str:
     """Strip SSML tags and standalone angle-bracket directives while keeping comparisons like x<y>z."""
     folded = text.translate(_FULLWIDTH)
@@ -186,6 +217,7 @@ def neutralize_markup(text: str) -> str:
     protected = _URL_TOKEN.sub(_stash_url, text)
     folded = protected.translate(_FULLWIDTH)
     stripped = _SSML_TAG.sub(" ", folded)
+    stripped = strip_single_ssml(stripped)
     stripped = _ANGLE_OPEN_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
     stripped = _ANGLE_CLOSE_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
     stripped = "".join(

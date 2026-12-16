@@ -1312,17 +1312,24 @@ def test_apostrophe_inside_angle_tag_does_not_stall_streamed_sentences(
 
 
 @pytest.mark.parametrize(
-    "turn1_chunks",
+    ("turn1_chunks", "expected_first"),
     [
-        ["Take a breath. ", '<sub alias="', "x" * 600],
-        ["Take a breath. ", '<sub alias="SECRET ATTR'],
-        ["Take a breath. ", "<sub alias"],
+        (["Take a breath. ", '<sub alias="', "x" * 600], "Take a breath."),
+        (["Take a breath. ", '<sub alias="SECRET ATTR'], "Take a breath."),
+        (["Take a breath. ", "<sub alias"], "Take a breath."),
+        (["Take a breath", "<s xml:lang"], "Take a breath"),
     ],
-    ids=["long-unterminated-ssml", "short-unterminated-ssml", "truncated-before-equals-ssml"],
+    ids=[
+        "long-unterminated-ssml",
+        "short-unterminated-ssml",
+        "truncated-before-equals-ssml",
+        "after-word-single-letter-ssml-attr",
+    ],
 )
 def test_unterminated_ssml_on_turn_end_discards_incomplete_tag_and_next_turn_speaks(
     monkeypatch: pytest.MonkeyPatch,
     turn1_chunks: list[str],
+    expected_first: str,
 ) -> None:
     """An unterminated SSML tag at response end (short, truncated before `=`,
     or >512 chars) must be discarded at flush() without leaking attributes AND
@@ -1356,9 +1363,9 @@ def test_unterminated_ssml_on_turn_end_discards_incomplete_tag_and_next_turn_spe
     asyncio.run(scenario())
     sent = [str(body["text"]) for body in _wire(recorder)]
     kokoro_sent = [request["text"] for request in fallback_synthesis.requests]
-    assert sent == ["Take a breath.", "Next turn speaks cleanly."]
-    assert kokoro_sent == ["Take a breath.", "Next turn speaks cleanly."]
-    assert all("SECRET" not in text and "alias" not in text for text in (*sent, *kokoro_sent))
+    assert sent == [expected_first, "Next turn speaks cleanly."]
+    assert kokoro_sent == [expected_first, "Next turn speaks cleanly."]
+    assert all("SECRET" not in text and "alias" not in text and "xml:lang" not in text for text in (*sent, *kokoro_sent))
 
 
 @pytest.mark.parametrize(
@@ -1369,9 +1376,18 @@ def test_unterminated_ssml_on_turn_end_discards_incomplete_tag_and_next_turn_spe
         (["If x<s and ", "y>z."], ["If x<s and y>z."]),
         (["If x <s and ", "y>z."], ["If x <s and y>z."]),
         (["If x <y>", "z."], ["If x <y>z."]),
+        (["If x ", "<s>", "z."], ["If x <s>z."]),
+        (["If x", "<s>", "z."], ["If x<s>z."]),
+        (["<s>", "Hello.", "</s>"], ["Hello."]),
+        (["<s >", "Hello.", "</s>"], ["Hello."]),
+        (["If x <s>z and ", "<s>real</s>."], ["If x <s>z and real."]),
+        (["<p><s>First. ", "Second.</s></p>"], ["First.", "Second."]),
         (["If x<s and ", "y<p."], ["If x<s and y<p."]),
         (["<sub alias=UNSPOKEN", '<break time="1s"/>', "Continue."], ["Continue."]),
         (["<sub alias", '<break time="1s"/>', "Continue."], ["Continue."]),
+        (["Take a breath", "<s xml:lang", '<break time="1s"/>', "Continue."], ["Take a breath Continue."]),
+        (["<VO\u0130CE name"], ["<VO\u0130CE name"]),
+        (["<\u017fub alias", '<break time="1s"/>', "Continue."], ["<\u017fub alias Continue."]),
         (['<sub alias="UNSPOKEN', '<break time="1s"/>', "Continue."], ["Continue."]),
         (
             ["First sentence.", "<sub alias=UNSPOKEN", '<break time="1s"/>', "Continue."],
@@ -1388,9 +1404,18 @@ def test_unterminated_ssml_on_turn_end_discards_incomplete_tag_and_next_turn_spe
         "comparison-x<s-and-y>z",
         "spaced-comparison-x-<s-and-y>z",
         "spaced-comparison-x-<y>z",
+        "spaced-comparison-x-<s>z",
+        "compact-comparison-x<s>z",
+        "paired-s-ssml-stripped",
+        "paired-spaced-s-ssml-stripped",
+        "comparison-x-<s>-before-paired-s",
+        "nested-multi-sentence-p-s-ssml-stripped",
         "two-comparisons-x<s-and-y<p",
         "unfinished-unquoted-ssml-before-next-tag",
         "unfinished-pre-equals-ssml-before-next-tag",
+        "after-word-single-letter-ssml-before-next-tag",
+        "unicode-dotted-i-voice-no-keyerror",
+        "unicode-long-s-sub-no-keyerror",
         "unfinished-quoted-ssml-before-next-tag",
         "sentence-boundary-unfinished-ssml-before-next-tag",
         "long-unfinished-ssml-before-different-quote-next-tag",
