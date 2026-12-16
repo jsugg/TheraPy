@@ -28,8 +28,12 @@ class _Session:
     def __init__(self, analyzer: StreamingAnalyzer, language: str | None) -> None:
         self.analyzer = analyzer
         self.language = language
+        self._has_signal = False
 
     def push_pcm(self, samples: npt.NDArray[np.float32], *, sample_rate_hz: int) -> None:
+        del sample_rate_hz
+        if samples.size and float(np.max(np.abs(samples))) > 0.0:
+            self._has_signal = True
         self.analyzer.pushes += 1
         block = os.environ.get("FAKE_SER_BLOCK")
         if self.analyzer.pushes > 1 and block and Path(block).exists():
@@ -41,7 +45,9 @@ class _Session:
             graph.run(None, {"X": inputs})
 
     def finalize(self, *, reset: bool, language: str | None = None) -> dict[str, Any]:
-        return {"record": {"status": "silent", "schema_version": "ser.utterance/v3"}}
+        del reset, language
+        status = "ok" if self._has_signal else "silent"
+        return {"record": {"status": status, "schema_version": "ser.utterance/v3"}}
 
     def cancel(self) -> None:
         pass

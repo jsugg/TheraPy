@@ -47,23 +47,50 @@ MAX_WAITING = 2
 WARMUP_SAMPLES = 5_200  # 325 ms at 16 kHz (one first streaming hop)
 _WARMUP_HZ = 440.0
 _WARMUP_AMPLITUDE = float(10.0 ** (-35.0 / 20.0))  # -35 dBFS active-level tone
+_WARMUP_SCORED_STATUSES = frozenset({"ok", "low_confidence", "language_unproven"})
 CLAIM_WAIT_S = 25.0
 
 
-def _warmup_sine() -> npt.NDArray[np.float32]:
-    t = np.arange(WARMUP_SAMPLES, dtype=np.float32) / np.float32(RATE)
+def _warmup_sample_count(min_duration_s: float, max_duration_s: float) -> int:
+    if (
+        not math.isfinite(min_duration_s)
+        or not math.isfinite(max_duration_s)
+        or min_duration_s <= 0.0
+        or max_duration_s < min_duration_s
+    ):
+        raise ValueError("invalid SER duration bounds for warm-up")
+    min_samples = max(1, math.ceil(min_duration_s * RATE))
+    while min_samples / RATE < min_duration_s:
+        min_samples += 1
+    max_samples = math.floor(max_duration_s * RATE)
+    while max_samples > 0 and max_samples / RATE > max_duration_s:
+        max_samples -= 1
+    if max_samples < min_samples:
+        raise ValueError("invalid SER duration bounds for warm-up")
+    return min(max(WARMUP_SAMPLES, min_samples), max_samples)
+
+
+def _warmup_sine(samples: int = WARMUP_SAMPLES) -> npt.NDArray[np.float32]:
+    t = np.arange(samples, dtype=np.float32) / np.float32(RATE)
     return (_WARMUP_AMPLITUDE * np.sin(np.float32(2.0 * math.pi * _WARMUP_HZ) * t)).astype(np.float32)
 
 
-def warm_up_stream_model(model: StreamModel) -> None:
+def warm_up_stream_model(
+    model: StreamModel,
+    *,
+    min_duration_s: float = 0.3,
+    max_duration_s: float = 120.0,
+) -> None:
     """Exercise frontend, step, and head graphs once before announcing serving."""
+    probe = _warmup_sine(_warmup_sample_count(min_duration_s, max_duration_s))
     session = model.open_stream(language=None)
     try:
         try:
-            session.push_pcm(_warmup_sine(), sample_rate_hz=RATE)
+            session.push_pcm(probe, sample_rate_hz=RATE)
             record = _final_record(session, None, None)
-            if record.get("status") == "model_error":
-                raise RuntimeError("SER streaming warm-up returned model_error")
+            status = record.get("status")
+            if not isinstance(status, str) or status not in _WARMUP_SCORED_STATUSES:
+                raise RuntimeError(f"SER streaming warm-up did not reach scoring ({status!r})")
         except BaseException:
             session.cancel()
             raise
@@ -668,7 +695,11 @@ def load_ser_analyzers(
                 raise
         else:
             try:
-                warm_up_stream_model(analyzer)
+                warm_up_stream_model(
+                    analyzer,
+                    min_duration_s=float(common["min_duration_s"]),
+                    max_duration_s=float(common["max_duration_s"]),
+                )
             except BaseException:
                 analyzer.close()
                 raise

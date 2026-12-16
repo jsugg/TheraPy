@@ -780,12 +780,16 @@ def test_loader_preserves_batch_startup_for_pathless_and_implicit_fast_installs_
         })
 
 
-@pytest.mark.parametrize("failure_mode", ["model_error", "finalize_exception"])
-def test_stream_warmup_rejects_model_error_and_propagates_finalize_exception_closing_analyzer(
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["model_error", "too_short", "too_long", "silent", "finalize_exception"],
+)
+def test_stream_warmup_rejects_unscored_statuses_and_propagates_finalize_exception_closing_analyzer(
     monkeypatch: pytest.MonkeyPatch,
     failure_mode: str,
 ) -> None:
-    """Warm-up must never report a broken stream ready: model_error or a finalize
+    """Warm-up must require final scoring (ok / low_confidence / language_unproven):
+    unscored statuses (model_error, too_short, too_long, silent) or a finalize
     exception must cancel and close the session, close the analyzer, and propagate."""
     import types
 
@@ -803,7 +807,7 @@ def test_stream_warmup_rejects_model_error_and_propagates_finalize_exception_clo
             events.append("finalize")
             if failure_mode == "finalize_exception":
                 raise RuntimeError("onnx finalize boom")
-            return {"record": {"status": "model_error", "schema_version": "ser.utterance/v3"}}
+            return {"record": {"status": failure_mode, "schema_version": "ser.utterance/v3"}}
 
         def cancel(self) -> None:
             events.append("cancel")
@@ -845,3 +849,98 @@ def test_stream_warmup_rejects_model_error_and_propagates_finalize_exception_clo
         ser._load({"profile": "medium", "model_path": "/models/nemotron.ser"})  # pyright: ignore[reportPrivateUsage]
 
     assert events == ["open", "push", "finalize", "cancel", "session_close", "analyzer_close"]
+
+
+@pytest.mark.parametrize(
+    ("min_s", "max_s", "expected_samples"),
+    [
+        (0.5, 120.0, 8_000),
+        (0.1, 0.32, 5_120),
+    ],
+)
+def test_stream_warmup_respects_configured_duration_bounds_and_executes_encoder(
+    monkeypatch: pytest.MonkeyPatch,
+    min_s: float,
+    max_s: float,
+    expected_samples: int,
+) -> None:
+    """Warm-up probe duration must fall inside [min_duration_s, max_duration_s]
+    so strict SER min/max duration bounds still exercise the encoder and reach
+    final scoring (never short-circuiting with too_short or too_long)."""
+    import types
+
+    from therapy.perception import ser_streaming as ser
+
+    seen_samples: list[int] = []
+    encoder_calls = [0]
+
+    class BoundsCheckedSession:
+        def __init__(self, cfg: dict[str, float]) -> None:
+            self._cfg = cfg
+            self._samples = 0
+            self._too_long = False
+
+        def push_pcm(self, samples: npt.NDArray[np.float32], *, sample_rate_hz: int) -> None:
+            self._samples += int(samples.size)
+            seen_samples.append(int(samples.size))
+            if self._samples / float(sample_rate_hz) > self._cfg["max_duration_s"]:
+                self._too_long = True
+                return
+            encoder_calls[0] += 1
+
+        def finalize(self, *, reset: bool = False, language: str | None = None) -> dict[str, object]:
+            del reset, language
+            if self._too_long:
+                return {"record": {"status": "too_long", "schema_version": "ser.utterance/v3"}}
+            if self._samples / 16_000.0 < self._cfg["min_duration_s"]:
+                return {"record": {"status": "too_short", "schema_version": "ser.utterance/v3"}}
+            return {"record": {"status": "language_unproven", "schema_version": "ser.utterance/v3"}}
+
+        def cancel(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class BoundsCheckedAnalyzer:
+        def __init__(self, cfg: dict[str, float]) -> None:
+            self._cfg = cfg
+
+        def open_stream(self, *, language: str | None) -> BoundsCheckedSession:
+            del language
+            return BoundsCheckedSession(self._cfg)
+
+        def close(self) -> None:
+            pass
+
+    class FakeStreamingAnalyzer:
+        @staticmethod
+        def load(*, config: dict[str, float], **_kwargs: object) -> BoundsCheckedAnalyzer:
+            return BoundsCheckedAnalyzer(config)
+
+    def make_stream_config(**kw: object) -> dict[str, object]:
+        return dict(kw)
+
+    fake_api = types.SimpleNamespace(
+        StreamingAnalyzer=FakeStreamingAnalyzer,
+        StreamConfig=make_stream_config,
+    )
+
+    def import_fake(name: str) -> object:
+        return fake_api if name == "ser.api" else None
+
+    monkeypatch.setattr(ser.importlib, "import_module", import_fake)
+    monkeypatch.setattr(
+        "therapy.observability.inference_loads.install_inference_session_observer", lambda: None,
+    )
+
+    service, close_fn = ser._load({  # pyright: ignore[reportPrivateUsage]
+        "profile": "medium",
+        "model_path": "/models/nemotron.ser",
+        "min_duration_s": min_s,
+        "max_duration_s": max_s,
+    })
+    assert service.model is not None
+    assert seen_samples == [expected_samples]
+    assert encoder_calls[0] == 1
+    close_fn()
