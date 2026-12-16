@@ -1157,6 +1157,17 @@ def schedule_idle_session_finalization(
     return "finalizing"
 
 
+async def settle_closed_session_finalizer(session_id: str, timeout: float = 2.0) -> None:
+    """Wait boundedly for a finalizer whose store write already closed `session_id`."""
+    tasks = tuple(
+        task for task in _finalizers.get(session_id, {}).values() if not task.done()
+    )
+    if not tasks:
+        return
+    await asyncio.wait(tasks, timeout=timeout)
+    await asyncio.sleep(0)
+
+
 async def drain_session_finalizers(timeout: float) -> None:
     """Wait boundedly for all session-finalization writes to finish."""
     tasks = tuple(task for pending in _finalizers.values() for task in pending.values())

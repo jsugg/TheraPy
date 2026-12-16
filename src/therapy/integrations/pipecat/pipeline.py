@@ -5112,6 +5112,35 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 yield _SynthesisTruncatedFrame(context_id=context_id, text_only=True)
                 return
 
+            kokoro_reported = False
+
+            def _report_kokoro_usage_once() -> None:
+                nonlocal kokoro_reported
+                if kokoro_reported or self._speech_account is None:
+                    return
+                if not any(
+                    policy.record_tts_usage is not None
+                    for policy in extensions.worker_policies()
+                ):
+                    return
+                kokoro_reported = True
+                _report_tts_usage_in_background(
+                    TTSUsageReport(
+                        account_id=self._speech_account,
+                        attempt_id=uuid.uuid4().hex,
+                        provider="kokoro",
+                        model="kokoro",
+                        credential_ref="",
+                        route_id=(
+                            route.route_id
+                            if route is not None and route.provider == "kokoro"
+                            else "local-tts"
+                        ),
+                        route_stamp=route.route_stamp if route is not None else "",
+                        characters=len(text),
+                    )
+                )
+
             if _uses_inference_service():
                 from therapy.inference.client import (
                     InferenceUnavailable,
@@ -5147,6 +5176,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 try:
                     async with aclosing(stream):
                         async for samples, sample_rate in stream:
+                            _report_kokoro_usage_once()
                             runway.delivered(
                                 time.monotonic(), samples.size / sample_rate
                             )
@@ -5186,6 +5216,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                     if isinstance(item, Exception):
                         raise item
                     samples, sample_rate = item
+                    _report_kokoro_usage_once()
                     yield await self._audio_frame(samples, sample_rate, context_id)
             finally:
                 if not producer.done():
@@ -7837,6 +7868,7 @@ class UserTurnAssembler(FrameProcessor):
             [int, int], Awaitable[tuple[list[_HeldTypedEntry], bool]]
         ] | None = None,
         on_covered_turns: Callable[[int, tuple[int, ...]], None] | None = None,
+        on_unkeyed_turns_dropped: Callable[[tuple[int, ...]], None] | None = None,
     ) -> None:
         _initialize_frame_processor(self)
         self._turn_clock = clock or TurnClock()
@@ -7845,6 +7877,7 @@ class UserTurnAssembler(FrameProcessor):
         self._captured_audio = captured_audio
         self._absorb_held_typed = absorb_held_typed
         self._on_covered_turns = on_covered_turns
+        self._on_unkeyed_turns_dropped = on_unkeyed_turns_dropped
         #: Voice-tone readings, one context line per message; None while switched off.
         self._emotion = emotion
         #: Whether a reading may reach the reply as a note; it is claimed and
@@ -7979,6 +8012,12 @@ class UserTurnAssembler(FrameProcessor):
                 boundary_orders.append(turn_order)
                 through = turn.id if through is None else max(through, turn.id)
             if generation is _NoRequest.WITHDRAWN or (speech and through is None):
+                if self._on_unkeyed_turns_dropped is not None and committed:
+                    dropped_unkeyed = tuple(
+                        turn.id for cid, _, turn in committed if cid is None
+                    )
+                    if dropped_unkeyed:
+                        self._on_unkeyed_turns_dropped(dropped_unkeyed)
                 return
             absorbed_typed: list[_HeldTypedEntry] = []
             if (
@@ -10006,6 +10045,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
         is_generation_open: Callable[[int], bool] = lambda _generation: False,
         has_pending_delivery: Callable[[], bool] = lambda: False,
         active_later_http_turns: Callable[[int], Awaitable[tuple[int, ...]]] | None = None,
+        on_unkeyed_turns_decided: Callable[[tuple[int, ...]], None] | None = None,
     ) -> None:
         _initialize_frame_processor(self)
         self._typed_request_arrived = typed_request_arrived
@@ -10015,6 +10055,7 @@ class _ForegroundReplyDeadline(FrameProcessor):
         self._is_generation_open = is_generation_open
         self._has_pending_delivery = has_pending_delivery
         self._active_later_http_turns = active_later_http_turns
+        self._on_unkeyed_turns_decided = on_unkeyed_turns_decided
         self._floor = floor
         self._floor_holds = floor_holds
         self._floor_held = floor_held
@@ -10234,6 +10275,8 @@ class _ForegroundReplyDeadline(FrameProcessor):
             finally:
                 if callable(stage_pending):
                     stage_pending(None, None)
+                if initial_covered and self._on_unkeyed_turns_decided is not None:
+                    self._on_unkeyed_turns_decided(initial_covered)
             if not admitted:
                 if generation is not None and self._on_dropped is not None:
                     deferred = (
@@ -16704,6 +16747,14 @@ async def run_bot(
         held = intake_claims.get(client_turn_id)
         return held != claim if claim is not None else held is not None
 
+    pending_unkeyed_voice_turns: dict[int, threading.Event] = {}
+
+    def _release_unkeyed_voice_turns(turn_ids: Iterable[int]) -> None:
+        pending = pending_unkeyed_voice_turns
+        for row_id in turn_ids:
+            if (done := pending.get(row_id)) is not None:
+                done.set()
+
     def record_user_voice(
         audio: bytes,
         text: str,
@@ -16714,6 +16765,7 @@ async def run_bot(
         """Store a turn's words under the claim its decode ran under (`claim_token`),
         while that is still the turn's: work under a claim that ended here writes
         nothing (C3 R3 follow-through 5 §1)."""
+        nonlocal pending_unkeyed_voice_turns
         if not writes_permitted():
             # Main is gone (C2 §3): accepted or not, the turn stays owed in its
             # intake, which main's next boot recovers. Nothing is written here.
@@ -16751,6 +16803,13 @@ async def run_bot(
                     inserted = write.inserted
                     stored_turn_id = write.turn_id
                     stored_pseq = write.presentation_seq
+                    updated_unkeyed = {
+                        row_id: done
+                        for row_id, done in pending_unkeyed_voice_turns.items()
+                        if not done.is_set()
+                    }
+                    updated_unkeyed[stored_turn_id] = threading.Event()
+                    pending_unkeyed_voice_turns = updated_unkeyed
                 else:
                     if voice_claim is not None:
                         recording = emotion_recordings.pop(voice_claim, None)
@@ -19906,6 +19965,7 @@ async def run_bot(
             generation, min_pseq
         ),
         on_covered_turns=reply_ledger.retain_admitted_overlap,
+        on_unkeyed_turns_dropped=_release_unkeyed_voice_turns,
     )
     display_receipts_negotiated = False
     answer_display = _OrderedAnswerDisplay(store, lambda: display_receipts_negotiated, webrtc_connection.pc_id)
@@ -20115,6 +20175,7 @@ async def run_bot(
                 dispatch_with_memory_guard=_dispatch_with_voice_memory_guard,
                 dispatch_reconnect=reply_ledger.dispatch_reconnect,
                 on_dropped=_let_go_of_a_dropped_request,
+                on_unkeyed_turns_decided=_release_unkeyed_voice_turns,
                 floor=floor_hold,
                 floor_holds=_hold_a_request_for_the_floor,
                 floor_held=_held_for_the_floor,
@@ -20526,11 +20587,25 @@ async def run_bot(
 
     def owed_reconnect_reply() -> int | None:
         with session_write_lock:
+            excluding = tuple(
+                dict.fromkeys(
+                    (
+                        *(
+                            row_id
+                            for row_id, done in pending_typed_dispatches.items()
+                            if not done.is_set()
+                        ),
+                        *(
+                            row_id
+                            for row_id, done in pending_unkeyed_voice_turns.items()
+                            if not done.is_set()
+                        ),
+                    )
+                )
+            )
             return store.owed_reconnect_reply(
                 session_id,
-                excluding_turn_ids=tuple(
-                    row_id for row_id, done in pending_typed_dispatches.items() if not done.is_set()
-                ),
+                excluding_turn_ids=excluding,
             )
 
     async def _queue_reconnect_continuation() -> None:

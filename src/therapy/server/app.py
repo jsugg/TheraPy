@@ -3913,13 +3913,29 @@ def _session_is_closing(session_id: str) -> bool:
 async def _session_is_in_use(session_id: str) -> bool:
     """§6.5 for one session. A dependency, so async: a threadpool route gets the
     answer read on the loop (R11), and `live` has none for a hosted conversation."""
-    from therapy.memory.finalizer import session_finalizing
-
-    return (
-        _session_is_hosted(session_id)
-        or _session_is_closing(session_id)
-        or session_finalizing(session_id)
+    from therapy.memory.finalizer import (
+        session_finalizing,
+        settle_closed_session_finalizer,
     )
+
+    if _session_is_hosted(session_id) or _session_is_closing(session_id):
+        return True
+    if not session_finalizing(session_id):
+        return False
+    # `store.end_session()` commits `ended_at` on a worker thread before the
+    # finalizer task's event-loop done-callback removes it from `_finalizers`.
+    # When the session is already closed in the store, wait briefly for that
+    # finishing task to settle instead of rejecting DELETE with 409.
+    store = _store()
+    standing = await asyncio.to_thread(store.session_standing, session_id)
+    if not standing.is_open:
+        await settle_closed_session_finalizer(session_id)
+        return (
+            _session_is_hosted(session_id)
+            or _session_is_closing(session_id)
+            or session_finalizing(session_id)
+        )
+    return True
 
 
 @app.delete("/api/sessions/{session_id}", response_model=dict[str, object])

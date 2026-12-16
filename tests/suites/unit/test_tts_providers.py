@@ -1726,6 +1726,99 @@ def test_markup_aggregator_exposes_buffered_text_and_clears_on_flush_and_interru
     asyncio.run(scenario())
 
 
+def test_kokoro_primary_and_fallback_report_tts_usage_without_false_reports_on_elevenlabs_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kokoro synthesis (both primary Kokoro routes and ElevenLabs->Kokoro
+    fallback) must emit a Kokoro TTSUsageReport once audio is produced, while
+    a subsequent recovered ElevenLabs reply emits only its ElevenLabs report."""
+    from therapy import extensions
+    from therapy.extensions import TTSRoute, TTSUsageReport, WorkerPolicy
+
+    reports: list[TTSUsageReport] = []
+    el_stamp = "juliana-tts@juliana:1:gen:0"
+    ko_stamp = "local-tts@default:1::0"
+    route_by_account = {
+        "acct-el": TTSRoute(
+            "elevenlabs",
+            api_key="synthetic-key",
+            credential_ref="elevenlabs-zdr",
+            model="eleven_v4_turbo",
+            route_id="juliana-tts",
+            route_revision="1",
+            route_stamp=el_stamp,
+        ),
+        "acct-ko": TTSRoute(
+            "kokoro",
+            retention_policy="local_only",
+            route_id="local-tts",
+            route_revision="1",
+            route_stamp=ko_stamp,
+        ),
+    }
+
+    policy = WorkerPolicy(
+        resolve_tts=lambda acct: route_by_account.get(acct),
+        admit_speech_provider=lambda _acct, _ident: True,
+        is_route_current=lambda _acct, _slot, _stamp: True,
+        record_tts_usage=reports.append,
+    )
+    monkeypatch.setattr(extensions, "_worker_policies", (policy,))
+    monkeypatch.setattr(extensions, "_extensions", ())
+
+    synthesis = _AnsweringSynthesis()
+    _delegated_voice(monkeypatch, synthesis)
+
+    # 1. ElevenLabs fails on turn 1 -> falls back to Kokoro; recovers on turn 2.
+    el_ok = _pcm(b"\x10\x00" * 32, headers={"character-cost": "10", "request-id": "req-el-ok"})
+    attempt = [0]
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        attempt[0] += 1
+        return httpx.Response(500) if attempt[0] == 1 else el_ok(request)
+
+    recorder = _Recorder(answer)
+    el_voice = pipeline._build_connection_voice_for_policy(
+        KokoroTTSSettings(voice="af_heart", language=Language.EN),
+        persona="luna",
+        policy_account_id="acct-el",
+    )
+    assert isinstance(el_voice._speech, providers.ElevenLabsProvider)
+    el_voice._speech._transport = recorder.transport
+    vars(el_voice)["_sample_rate"] = 16_000
+
+    # 2. Primary Kokoro route.
+    ko_voice = pipeline._build_connection_voice_for_policy(
+        KokoroTTSSettings(voice="af_heart", language=Language.EN),
+        persona="luna",
+        policy_account_id="acct-ko",
+    )
+    vars(ko_voice)["_sample_rate"] = 16_000
+
+    async def scenario() -> None:
+        # Turn 1 on acct-el: ElevenLabs 500 -> Kokoro fallback speaks.
+        frames1 = [f async for f in el_voice.run_tts("Fallback reply.", "ctx-fb-1")]
+        assert frames1
+        # Reset provider cooldown so turn 2 tries ElevenLabs and succeeds.
+        assert isinstance(el_voice._speech, providers.ElevenLabsProvider)
+        el_voice._speech._resting_until = 0.0
+        frames2 = [f async for f in el_voice.run_tts("Recovered reply.", "ctx-el-2")]
+        assert frames2
+        # Primary Kokoro turn on acct-ko.
+        frames3 = [f async for f in ko_voice.run_tts("Local Kokoro reply.", "ctx-ko-3")]
+        assert frames3
+        await pipeline.drain_tts_usage_reports()
+        await el_voice._speech.aclose()
+
+    asyncio.run(scenario())
+
+    assert [(r.account_id, r.provider, r.model, r.route_id, r.route_stamp, r.characters) for r in reports] == [
+        ("acct-el", "kokoro", "kokoro", "local-tts", el_stamp, len("Fallback reply.")),
+        ("acct-el", "elevenlabs", "eleven_v4_turbo", "juliana-tts", el_stamp, len("Recovered reply.")),
+        ("acct-ko", "kokoro", "kokoro", "local-tts", ko_stamp, len("Local Kokoro reply.")),
+    ]
+
+
 def test_slow_billing_recorder_never_delays_unrelated_call_cleanup_and_closed_loops_gc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
