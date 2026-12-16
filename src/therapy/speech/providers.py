@@ -18,13 +18,16 @@ only an HTTP status or an exception class name, and are raised outside the
 from __future__ import annotations
 
 import asyncio
+import math
 import os
+import re
 import time
+import unicodedata
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 import httpx
 import numpy as np
@@ -41,6 +44,7 @@ from therapy.inference_routing import (
     extension_manages_cooldowns,
     report_provider_status,
     require_credential,
+    resolve_tts,
 )
 from therapy.speech import tts
 
@@ -68,6 +72,55 @@ _VOICE_SETTINGS: Final = {
     "style": 0.0,
     "use_speaker_boost": True,
 }
+_SSML_TAG_ATTRS: Final[dict[str, tuple[str, ...]]] = {
+    "audio": (
+        "clipbegin", "clipend", "fetchhint", "fetchtimeout",
+        "maxage", "maxstale", "repeatcount", "repeatdur",
+        "soundlevel", "speed", "src",
+    ),
+    "break": ("strength", "time"),
+    "desc": ("xml:lang",),
+    "emphasis": ("level",),
+    "lang": ("onlangfailure", "xml:lang"),
+    "lexicon": ("fetchhint", "fetchtimeout", "id", "maxage", "maxstale", "type", "uri"),
+    "lookup": ("ref",),
+    "mark": ("name",),
+    "metadata": ("xml:lang",),
+    "p": ("xml:lang",),
+    "phoneme": ("alphabet", "ph"),
+    "prosody": ("contour", "duration", "pitch", "range", "rate", "volume"),
+    "s": ("xml:lang",),
+    "say-as": ("detail", "format", "interpret-as"),
+    "speak": ("onlangfailure", "version", "xml:lang", "xmlns"),
+    "sub": ("alias",),
+    "token": ("role", "xml:lang"),
+    "voice": (
+        "age", "gender", "languages", "name", "onvoicefailure",
+        "ordering", "required", "variant", "xml:lang",
+    ),
+    "w": ("role", "xml:lang"),
+}
+_SSML_SINGLE_TAGS: Final = frozenset({"p", "s", "w"})
+_SSML_NAMES: Final = "|".join(sorted(_SSML_TAG_ATTRS, key=len, reverse=True))
+_SSML_ATTR: Final = r"""\s+[A-Za-z_:][\w:.-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>]+)"""
+_SSML_COMPLETE: Final = re.compile(
+    rf"</\s*(?:{_SSML_NAMES})\s*>|<(?:{_SSML_NAMES})(?:{_SSML_ATTR})*\s*/?>",
+    re.IGNORECASE | re.ASCII,
+)
+_SSML_OPEN_HEAD: Final = re.compile(
+    rf"^[<＜](/\s*)?({_SSML_NAMES})(?=[\s/]|$)",
+    re.IGNORECASE | re.ASCII,
+)
+_SSML_NAME_TYPING: Final = re.compile(r"^[<＜](/\s*)?([A-Za-z][A-Za-z-]*)$", re.ASCII)
+_SSML_ATTR_NAME: Final = re.compile(r"[A-Za-z_:][\w:.-]*", re.ASCII)
+_GENERIC_TAG_PREFIX: Final = re.compile(r"^[<＜](?:/\s*$|/?[^\W\d_][\w'-]*\s*/?$)")
+_ANGLE_OPEN_TAG: Final = re.compile(r"(?<!\w)<([^\W\d_][\w'-]+)\s*/?>")
+_ANGLE_CLOSE_TAG: Final = re.compile(r"</([^\W\d_][\w'-]+)\s*>")
+_MARKUP_BUFFER_MAX: Final = 512
+_URL_TOKEN: Final = re.compile(r"https?://[^\s<>＜＞\"']+")
+_FULLWIDTH: Final = str.maketrans({"＜": "<", "＞": ">"})
+_SPACE_BEFORE_CLOSING: Final = re.compile(r"\s+([.,!?;:…»”’])")
+_SPACE_AFTER_OPENING: Final = re.compile(r"([¿¡«“‘])\s+")
 
 
 class SpeechProviderError(Exception):
@@ -111,6 +164,338 @@ class SpeechProvider(Protocol):
 
 def _primary_language(language: str) -> str:
     return language.split("-", 1)[0].strip().lower()
+
+
+def _trim_url_suffix(raw: str) -> tuple[str, str]:
+    """Keep balanced parentheses/brackets inside URLs while detaching trailing prose punctuation."""
+    end = len(raw)
+    pairs = {")": "(", "]": "[", "}": "{"}
+    while end > 0:
+        ch = raw[end - 1]
+        if ch in ".,!?;:…»”’":
+            end -= 1
+            continue
+        if ch in pairs:
+            opener = pairs[ch]
+            if raw[:end].count(ch) > raw[:end].count(opener):
+                end -= 1
+                continue
+        break
+    return raw[:end], raw[end:]
+
+
+_PendingClass = Literal["commit_discard", "drop_if_unfinished", "keep_buffering", "release"]
+
+
+def _classify_pending_tag(pending: str, *, after_word: bool) -> _PendingClass:
+    """Classify an in-progress `<...` buffer before its closing `>` arrives."""
+    if pending in ("<", "＜"):
+        return "keep_buffering"
+    if _GENERIC_TAG_PREFIX.match(pending) is not None and not _SSML_OPEN_HEAD.match(pending):
+        # Covers `</`, `</ `, and generic single-token prefixes like `<don't` or `<whispering `.
+        if _SSML_NAME_TYPING.match(pending) is None:
+            return "keep_buffering"
+    typing = _SSML_NAME_TYPING.match(pending)
+    if typing is not None:
+        is_close = typing.group(1) is not None
+        raw_name = typing.group(2).lower()
+        if raw_name in _SSML_TAG_ATTRS:
+            if is_close or raw_name not in _SSML_SINGLE_TAGS:
+                return "drop_if_unfinished"
+            return "keep_buffering"
+        if any(name.startswith(raw_name) for name in _SSML_TAG_ATTRS):
+            return "keep_buffering"
+        return "keep_buffering" if not is_close or typing.group(1) == "/" else "release"
+    head = _SSML_OPEN_HEAD.match(pending)
+    if head is None:
+        return "keep_buffering" if _GENERIC_TAG_PREFIX.match(pending) is not None else "release"
+    is_close = head.group(1) is not None
+    tag_name = head.group(2).lower()
+    rest = pending[head.end() :]
+    if is_close:
+        return "drop_if_unfinished" if rest.strip() == "" else "release"
+    stripped_rest = rest.strip()
+    if stripped_rest == "":
+        return "keep_buffering" if tag_name in _SSML_SINGLE_TAGS else "drop_if_unfinished"
+    if rest.lstrip() == "/":
+        return "keep_buffering" if after_word and tag_name in _SSML_SINGLE_TAGS else "drop_if_unfinished"
+    allowed = _SSML_TAG_ATTRS[tag_name]
+    pos = head.end()
+    length = len(pending)
+    while pos < length and pending[pos].isspace():
+        pos += 1
+    name_match = _SSML_ATTR_NAME.match(pending, pos)
+    if name_match is None:
+        return "release"
+    attr_lower = name_match.group(0).lower()
+    pos = name_match.end()
+    while pos < length and pending[pos].isspace():
+        pos += 1
+    if pos == length:
+        if tag_name in _SSML_SINGLE_TAGS:
+            if len(attr_lower) >= 3 and any(attr.startswith(attr_lower) for attr in allowed):
+                return "drop_if_unfinished"
+            return "keep_buffering"
+        if any(attr.startswith(attr_lower) for attr in allowed):
+            return "drop_if_unfinished"
+        return "keep_buffering"
+    if pending[pos] != "=":
+        return "release"
+    return "commit_discard"
+
+
+def _strip_complete_tag(tag: str, *, after_word: bool) -> str:
+    """Strip one completed `<...>` token (SSML tag or single-token generic angle tag)."""
+    folded = tag.translate(_FULLWIDTH)
+    if _SSML_COMPLETE.fullmatch(folded) is not None:
+        return " "
+    if not after_word and (open_match := _ANGLE_OPEN_TAG.fullmatch(folded)) is not None:
+        return f" {open_match.group(1)} "
+    if (close_match := _ANGLE_CLOSE_TAG.fullmatch(folded)) is not None:
+        return f" {close_match.group(1)} "
+    return tag
+
+
+class MarkupStreamSanitizer:
+    """Single character-level transducer shared by streaming and batch SSML sanitization.
+
+    Reserves the 19 W3C SSML 1.1 tag names (ASCII, case-insensitive, including
+    `<p>`, `<s>`, `<w>`) whenever they form complete tags. Recognizes ASCII and
+    fullwidth angle delimiters, releases non-viable prefixes immediately so
+    incomplete comparisons never stall streaming speech, and discards committed
+    attributed SSML tags in O(1) memory regardless of attribute length.
+    """
+
+    def __init__(self, *, after_word: bool = False) -> None:
+        self._pending = ""
+        self._opened_after_word = False
+        self._discarding = False
+        self._in_quote: str | None = None
+        self._discard_last_non_ws = ""
+        self._last_char = "a" if after_word else ""
+        self._modified = False
+
+    @property
+    def buffered_text(self) -> str:
+        return self._pending
+
+    def reset(self) -> None:
+        self._clear_pending()
+        self._last_char = ""
+        self._modified = False
+
+    def take_modified(self) -> bool:
+        value = self._modified
+        self._modified = False
+        return value
+
+    def _clear_pending(self) -> None:
+        self._pending = ""
+        self._opened_after_word = False
+        self._discarding = False
+        self._in_quote = None
+        self._discard_last_non_ws = ""
+
+    def _enter_discard(self) -> None:
+        stripped = self._pending.rstrip()
+        self._discard_last_non_ws = stripped[-1] if stripped else ""
+        self._pending = ""
+        self._discarding = True
+        self._modified = True
+
+    def _emit_separator_if_needed(self, out: list[str]) -> None:
+        if self._last_char and not self._last_char.isspace():
+            out.append(" ")
+            self._last_char = " "
+
+    def feed(self, chunk: str) -> str:
+        out: list[str] = []
+        for ch in chunk:
+            if self._discarding:
+                if self._in_quote is not None:
+                    if ch == "<":
+                        self._modified = True
+                        self._emit_separator_if_needed(out)
+                        self._clear_pending()
+                        self._opened_after_word = False
+                        self._pending = ch
+                        continue
+                    if ch == self._in_quote:
+                        self._in_quote = None
+                        self._discard_last_non_ws = ch
+                    continue
+                if ch in "<＜":
+                    self._modified = True
+                    self._emit_separator_if_needed(out)
+                    self._clear_pending()
+                    self._opened_after_word = False
+                    self._pending = ch
+                    continue
+                if ch in "\"'" and self._discard_last_non_ws == "=":
+                    self._in_quote = ch
+                    self._discard_last_non_ws = ch
+                    continue
+                if ch in ">＞":
+                    self._modified = True
+                    out.append(" ")
+                    self._last_char = ch
+                    self._clear_pending()
+                    continue
+                if not ch.isspace():
+                    self._discard_last_non_ws = ch
+                continue
+            if self._pending:
+                if ch in "<＜":
+                    kind = _classify_pending_tag(
+                        self._pending, after_word=self._opened_after_word
+                    )
+                    if kind in ("commit_discard", "drop_if_unfinished"):
+                        self._modified = True
+                        self._emit_separator_if_needed(out)
+                    else:
+                        out.append(self._pending)
+                        self._last_char = self._pending[-1]
+                    self._clear_pending()
+                    self._opened_after_word = self._last_char.isalnum() or self._last_char == "_"
+                    self._pending = ch
+                    continue
+                if ch in ">＞":
+                    self._pending += ch
+                    cleaned = _strip_complete_tag(
+                        self._pending, after_word=self._opened_after_word
+                    )
+                    if cleaned != self._pending:
+                        self._modified = True
+                    out.append(cleaned)
+                    self._last_char = ch
+                    self._clear_pending()
+                    continue
+                self._pending += ch
+                kind = _classify_pending_tag(
+                    self._pending, after_word=self._opened_after_word
+                )
+                if kind == "commit_discard":
+                    self._enter_discard()
+                elif kind == "release":
+                    out.append(self._pending)
+                    self._last_char = self._pending[-1]
+                    self._clear_pending()
+                elif len(self._pending) > _MARKUP_BUFFER_MAX:
+                    if _SSML_OPEN_HEAD.match(self._pending) is not None:
+                        self._enter_discard()
+                    else:
+                        out.append(self._pending)
+                        self._last_char = self._pending[-1]
+                        self._clear_pending()
+            elif ch in "<＜":
+                self._opened_after_word = self._last_char.isalnum() or self._last_char == "_"
+                self._pending = ch
+            else:
+                out.append(ch)
+                self._last_char = ch
+        return "".join(out)
+
+    def flush(self) -> str:
+        if self._discarding:
+            self._modified = True
+            self._clear_pending()
+            self._last_char = ""
+            return ""
+        if not self._pending:
+            self._last_char = ""
+            return ""
+        kind = _classify_pending_tag(self._pending, after_word=self._opened_after_word)
+        pending = self._pending
+        self._clear_pending()
+        self._last_char = ""
+        if kind in ("commit_discard", "drop_if_unfinished"):
+            self._modified = True
+            return ""
+        return pending
+
+
+def strip_angle_markup(text: str, *, after_word: bool = False) -> str:
+    """Strip SSML tags and standalone angle-bracket directives via MarkupStreamSanitizer."""
+    sanitizer = MarkupStreamSanitizer(after_word=after_word)
+    result = sanitizer.feed(text) + sanitizer.flush()
+    return result if sanitizer.take_modified() else text
+
+
+def clean_neutralized_spacing(text: str) -> str:
+    """Collapse whitespace left by stripped markup and tighten space around punctuation."""
+    collapsed = " ".join(text.split())
+    return _SPACE_AFTER_OPENING.sub(r"\1", _SPACE_BEFORE_CLOSING.sub(r"\1", collapsed))
+
+
+def neutralize_markup(text: str) -> str:
+    """Remove speech markup (SSML tags, bracketed/parenthesized directives), keeping its words.
+
+    Live probes on eleven_v4_turbo (2026-12-16) showed that both ASCII `(...)`
+    and fullwidth `（...）` execute as stage directives (e.g. `(whispering)`),
+    so all Unicode Ps/Pe opening and closing brackets outside URLs are neutralized.
+    """
+    urls: list[str] = []
+
+    def _stash_url(match: re.Match[str]) -> str:
+        core, tail = _trim_url_suffix(match.group(0))
+        if not core:
+            return match.group(0)
+        token = f"\ue000{len(urls)}\ue001"
+        urls.append(core)
+        return token + tail
+
+    protected = _URL_TOKEN.sub(_stash_url, text)
+    sanitizer = MarkupStreamSanitizer()
+    stripped = sanitizer.feed(protected) + sanitizer.flush()
+    modified = sanitizer.take_modified()
+    no_brackets = "".join(
+        " " if unicodedata.category(char) in ("Ps", "Pe") else char
+        for char in stripped
+    )
+    if no_brackets != stripped:
+        modified = True
+        stripped = no_brackets
+    if modified:
+        while True:
+            sanitizer.reset()
+            next_pass = sanitizer.feed(stripped) + sanitizer.flush()
+            if not sanitizer.take_modified() or next_pass == stripped:
+                break
+            stripped = next_pass
+    if not modified:
+        return text
+    collapsed = " ".join(stripped.split())
+    cleaned = _SPACE_AFTER_OPENING.sub(r"\1", _SPACE_BEFORE_CLOSING.sub(r"\1", collapsed))
+    for idx, url in enumerate(urls):
+        cleaned = cleaned.replace(f"\ue000{idx}\ue001", url)
+    return cleaned
+
+
+def elevenlabs_model_supports_speed(model: str) -> bool:
+    """False for models that accept `speed` but speak at their natural pace."""
+    return not model.startswith(("eleven_v3", "eleven_v4"))
+
+
+def resolve_elevenlabs_voice(
+    voices: Mapping[str, str], language: str, persona: str | None = None,
+) -> str:
+    """The persona's voice for this language, else its voice for every one."""
+    resolved = persona_for(persona).id
+    ids = persona_read_ids(resolved)
+    for suffix in (f"_{_primary_language(language)}", ""):
+        for read_id in ids:
+            if voice := voices.get(f"{read_id}{suffix}"):
+                return voice
+    return ELEVENLABS_VOICES[resolved]
+
+
+def resolved_elevenlabs_voices(voices: Mapping[str, str]) -> frozenset[str]:
+    """Every voice `resolve_elevenlabs_voice` can pick from these voices."""
+    return frozenset(
+        resolve_elevenlabs_voice(voices, language, persona)
+        for persona in ELEVENLABS_VOICES
+        for language in tts.VOICE_BY_LANGUAGE
+    )
 
 
 class _BatchSynthesizer(Protocol):
@@ -216,6 +601,31 @@ async def _run_tts_before_request(_request: httpx.Request) -> None:
         await hook()
 
 
+_tts_usage: ContextVar[Callable[[int, float | None, str | None], None] | None] = ContextVar(
+    "tts_usage", default=None,
+)
+
+
+@contextmanager
+def elevenlabs_usage(
+    record: Callable[[int, float | None, str | None], None] | None,
+) -> Generator[None]:
+    """Call `record(characters, cost_units, request_id)` once per accepted request."""
+    token = _tts_usage.set(record)
+    try:
+        yield
+    finally:
+        _tts_usage.reset(token)
+
+
+def _cost_units(response: httpx.Response) -> float | None:
+    try:
+        cost = float(response.headers.get("character-cost", ""))
+    except ValueError:
+        return None
+    return cost if math.isfinite(cost) and cost >= 0 else None
+
+
 class ElevenLabsProvider:
     """ElevenLabs streaming text-to-speech as raw 24 kHz PCM."""
 
@@ -231,6 +641,7 @@ class ElevenLabsProvider:
         credential_ref: str | None = None,
         credential_generation: str = "",
         zero_retention_params: Mapping[str, str | bool] | None = None,
+        voice_settings: Mapping[str, Mapping[str, float]] | None = None,
     ) -> None:
         self._api_key = api_key
         self._model = model
@@ -243,6 +654,7 @@ class ElevenLabsProvider:
         self._credential_ref = credential_ref
         self._credential_generation = credential_generation
         self._zero_retention_params = dict(zero_retention_params or {})
+        self._voice_settings = voice_settings or {}
 
     def __repr__(self) -> str:
         return f"ElevenLabsProvider(model={self._model!r})"
@@ -271,20 +683,18 @@ class ElevenLabsProvider:
         return time.monotonic() >= self._resting_until
 
     def voice_for(self, language: str, persona: str | None = None) -> str:
-        """The persona's voice for this language, else its voice for every one."""
-        resolved = persona_for(persona).id
-        ids = persona_read_ids(resolved)
-        for suffix in (f"_{_primary_language(language)}", ""):
-            for read_id in ids:
-                if voice := self._voices.get(f"{read_id}{suffix}"):
-                    return voice
-        return ELEVENLABS_VOICES[resolved]
+        return resolve_elevenlabs_voice(self._voices, language, persona)
 
-    def _body(self, text: str, language: str, speed: float) -> dict[str, object]:
+    def _body(self, text: str, voice: str, language: str, speed: float) -> dict[str, object]:
         body: dict[str, object] = {
-            "text": text,
+            "text": neutralize_markup(text),
             "model_id": self._model,
-            "voice_settings": {**_VOICE_SETTINGS, **({"speed": speed} if speed != 1.0 else {})},
+            "voice_settings": {
+                **_VOICE_SETTINGS,
+                **self._voice_settings.get("default", {}),
+                **self._voice_settings.get(voice, {}),
+                **({"speed": speed} if speed != 1.0 else {}),
+            },
         }
         if self._model not in _NO_LANGUAGE_CODE:
             body["language_code"] = _primary_language(language)
@@ -320,6 +730,14 @@ class ElevenLabsProvider:
         if (denial := denial_from_response(response)) is not None:
             report_provider_status("tts", self._credential_ref, self._credential_generation, denial)
 
+    def _emit_usage_receipt(self, body: Mapping[str, object], response: httpx.Response) -> None:
+        if (record := _tts_usage.get()) is not None:
+            record(
+                len(str(body["text"])),
+                _cost_units(response),
+                response.headers.get("request-id"),
+            )
+
     async def synthesize_stream(
         self, text: str, *, voice: str, language: str, speed: float = 1.0,
     ) -> AsyncGenerator[bytes, None]:
@@ -340,18 +758,20 @@ class ElevenLabsProvider:
         failure: SpeechProviderError | None = None
         samples = _WholeSamples()
         url, params, headers = self._stream_args(voice)
+        body = self._body(text, voice, language, speed)
         try:
             async with self._client.stream(
                 "POST",
                 url,
                 params=params,
                 headers=headers,
-                json=self._body(text, language, speed),
+                json=body,
             ) as response:
                 failure = self._refusal(response)
                 if failure is not None:
                     await asyncio.to_thread(self._report_denial, response)
                 else:
+                    self._emit_usage_receipt(body, response)
                     async for chunk in response.aiter_bytes():
                         if pcm := samples.feed(chunk):
                             yield pcm
@@ -366,6 +786,7 @@ class ElevenLabsProvider:
         samples = _WholeSamples()
         pcm = b""
         url, params, headers = self._stream_args(voice)
+        body = self._body(text, voice, language, speed)
         try:
             with (
                 httpx.Client(
@@ -380,13 +801,14 @@ class ElevenLabsProvider:
                     url,
                     params=params,
                     headers=headers,
-                    json=self._body(text, language, speed),
+                    json=body,
                 ) as response,
             ):
                 failure = self._refusal(response)
                 if failure is not None:
                     self._report_denial(response)
                 else:
+                    self._emit_usage_receipt(body, response)
                     pcm = b"".join(
                         samples.feed(chunk) for chunk in response.iter_bytes()
                     )
@@ -484,7 +906,17 @@ def provider_for_route(route: TTSRoute | None) -> SpeechProvider:
         voices=route.voices or ELEVENLABS_VOICES,
         credential_ref=route.credential_ref, credential_generation=route.credential_generation,
         zero_retention_params=route.zero_retention_params,
+        voice_settings=route.voice_settings,
     )
+
+
+def tts_speed_supported(account_id: str) -> bool:
+    """Whether the voice this account is spoken in honors a speed other than 1.0."""
+    try:
+        provider = provider_for_route(resolve_tts(account_id))
+    except InferenceRouteUnavailable:
+        return True
+    return not isinstance(provider, ElevenLabsProvider) or elevenlabs_model_supports_speed(provider.model)
 
 
 def disables_retention(params: Mapping[str, str | bool]) -> bool:

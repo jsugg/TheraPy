@@ -249,3 +249,100 @@ def test_assistant_bubbles_render_safety_action_from_live_and_stored_replies(
     }""")
     assert page.locator("#chat .msg.assistant[data-safety-action='1']").count() == 5
     assert page.locator("#chat .msg.user[data-safety-action]").count() == 0
+
+
+def _reload_preferences(page: Page, ready: str) -> None:
+    """Read preferences again the way the app does when it is uncovered."""
+    page.evaluate("() => document.dispatchEvent(new Event('therapy:uncovered'))")
+    page.wait_for_function(
+        f"() => ({ready})(ConversationSettings.rows('').find(row => row.id === 'voice-speed'))",
+    )
+
+
+_NATURAL_PACE = {
+    "en": ("Voice speed", "Normal", "This voice keeps its natural pace, so its speed can't be changed."),
+    "es": ("Velocidad de voz", "Normal", "Esta voz mantiene su ritmo natural, así que su velocidad no se puede cambiar."),
+    "pt": ("Velocidade da voz", "Normal", "Esta voz mantém o seu ritmo natural, então a velocidade não pode ser alterada."),
+}
+
+
+@pytest.mark.parametrize("width", [320, 360, 375, 414])
+@pytest.mark.parametrize("locale", ["en", "es", "pt"])
+def test_voice_speed_is_unavailable_while_the_voice_keeps_its_natural_pace(
+    app: AppHarness, width: int, locale: str,
+) -> None:
+    app.api["/api/preferences"] = {"voice_speed": 0.85, "reading_comfort": "normal", "tts_speed_supported": False}
+    page = app.page
+    _reload_preferences(page, "row => row.disabled === true")
+    page.set_viewport_size({"width": width, "height": 844})
+    page.evaluate("""(locale) => {
+      I18n.setLocale(locale);
+      document.documentElement.style.fontSize = '125%';
+    }""", locale)
+    label, value, note = _NATURAL_PACE[locale]
+
+    page.locator("#more").click()
+    row = page.locator('.sheet.show button[data-id="voice-speed"]')
+    expect(row).to_be_visible()
+    expect(row).to_be_disabled()
+    expect(row.locator(".ot")).to_have_text(label)
+    expect(row.locator(".ov")).to_have_text(value)
+    expect(row.locator(".od")).to_have_text(note)
+    assert not _overflow(app, 'button[data-id="voice-speed"]')
+    row.click(force=True)
+    row.press("Enter")
+    expect(page.locator('.sheet.show button[data-id="0.85"]')).to_have_count(0)
+    expect(row).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(page.locator(".sheet.show")).to_have_count(0)
+    page.evaluate("() => { void ConversationSettings.choose('voice-speed', () => Promise.resolve({})); }")
+    expect(page.locator(".sheet.show")).to_have_count(0)
+
+
+@pytest.mark.parametrize("supported", [True, None])
+def test_voice_speed_stays_adjustable_when_the_voice_honors_it(app: AppHarness, supported: bool | None) -> None:
+    preferences: dict[str, object] = {"voice_speed": 0.85, "reading_comfort": "normal"}
+    if supported is not None:
+        preferences["tts_speed_supported"] = supported
+    app.api["/api/preferences"] = preferences
+    page = app.page
+    _reload_preferences(page, "row => row.value === I18n.t('voiceSlow') && !row.disabled")
+    page.evaluate("() => I18n.setLocale('en')")
+
+    page.locator("#more").click()
+    row = page.locator('.sheet.show button[data-id="voice-speed"]')
+    expect(row).to_be_enabled()
+    expect(row.locator(".ov")).to_have_text("Slower")
+    expect(row.locator(".od")).to_have_count(0)
+    row.click()
+    expect(page.locator('.sheet.show button[data-id="0.85"]')).to_be_visible()
+
+
+def test_open_voice_speed_picker_does_not_save_after_speed_becomes_unavailable(app: AppHarness) -> None:
+    app.api["/api/preferences"] = {"voice_speed": 1.0, "reading_comfort": "normal", "tts_speed_supported": True}
+    page = app.page
+    _reload_preferences(page, "row => row.value === I18n.t('voiceNormal') && !row.disabled")
+    page.evaluate("() => I18n.setLocale('en')")
+
+    # Track any PATCH /api/preferences requests after opening the speed picker.
+    patch_calls: list[str] = []
+    page.on(
+        "request",
+        lambda req: patch_calls.append(req.url)
+        if req.method == "PATCH" and "/api/preferences" in req.url
+        else None,
+    )
+
+    page.locator("#more").click()
+    page.locator('.sheet.show button[data-id="voice-speed"]').click()
+    slower_option = page.locator('.sheet.show button[data-id="0.85"]')
+    expect(slower_option).to_be_visible()
+
+    # While the picker is open, a preference refresh arrives saying this voice no longer honors speed.
+    page.evaluate(
+        "() => ConversationSettings.accept({ voice_speed: 1.0, reading_comfort: 'normal', tts_speed_supported: false })"
+    )
+    slower_option.click()
+    expect(page.locator(".sheet.show")).to_have_count(0)
+    page.wait_for_timeout(150)
+    assert patch_calls == [], f"Unexpected PATCH /api/preferences after speed became unavailable: {patch_calls}"

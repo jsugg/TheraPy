@@ -195,6 +195,9 @@
       if (Object.hasOwn(option, "selected") && typeof option.selected !== "boolean") {
         throw new TypeError("Invalid sheet option selection");
       }
+      if (Object.hasOwn(option, "disabled") && typeof option.disabled !== "boolean") {
+        throw new TypeError("Invalid sheet option state");
+      }
     }
   }
 
@@ -310,6 +313,7 @@
     button.type = "button";
     button.className = "opt";
     button.dataset.id = option.id;
+    if (option.disabled === true) button.setAttribute("aria-disabled", "true");
 
     if (option.tone === "danger") button.classList.add("danger");
     if (option.tone === "danger-hard") button.classList.add("danger", "hard");
@@ -353,7 +357,9 @@
     }
     if (option.selected === true) button.appendChild(buildCheck());
 
-    button.addEventListener("click", () => settle(option.id));
+    button.addEventListener("click", () => {
+      if (option.disabled !== true) settle(option.id);
+    });
     return button;
   }
 
@@ -461,7 +467,7 @@
 
   function firstOption() {
     return elements.sheet.querySelector('button.opt[aria-checked="true"]')
-      || elements.sheet.querySelector("button.opt:not(.ghost)");
+      || elements.sheet.querySelector('button.opt:not(.ghost):not([aria-disabled="true"])');
   }
 
   function restoreFocus(target) {

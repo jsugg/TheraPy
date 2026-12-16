@@ -82,19 +82,19 @@ class _Recorder:
         return self._answer(request)
 
 
-def _pcm(*chunks: bytes) -> Callable[[httpx.Request], httpx.Response]:
+def _pcm(*chunks: bytes, headers: dict[str, str] | None = None) -> Callable[[httpx.Request], httpx.Response]:
     async def body() -> AsyncIterator[bytes]:
         for chunk in chunks:
             yield chunk
 
-    return lambda _request: httpx.Response(200, content=body())
+    return lambda _request: httpx.Response(200, content=body(), headers=headers)
 
 
-def _sync_pcm(*chunks: bytes) -> Callable[[httpx.Request], httpx.Response]:
+def _sync_pcm(*chunks: bytes, headers: dict[str, str] | None = None) -> Callable[[httpx.Request], httpx.Response]:
     def body() -> Iterator[bytes]:
         yield from chunks
 
-    return lambda _request: httpx.Response(200, content=body())
+    return lambda _request: httpx.Response(200, content=body(), headers=headers)
 
 
 def _provider(recorder: _Recorder, **overrides: Any) -> ElevenLabsProvider:
@@ -653,3 +653,1179 @@ def test_denied_tts_without_local_fallback_keeps_the_reply_text_only(monkeypatch
     assert terminal.text_only
     assert recorder.requests == []
     assert synthesis.requests == []
+
+
+# --- one voice resolver -------------------------------------------------------
+
+
+_EVERY_PERSONA = (None, "luna", "nico", "alder", "rowan", "nobody")
+_EVERY_LANGUAGE = ("en", "es", "pt", "en-us", "pt-br")
+
+
+@pytest.mark.parametrize(
+    ("voices", "picks", "reachable"),
+    [
+        (
+            {"nico": "nico-voice", "alder_pt": "alder-pt", "rowan": "rowan-voice"},
+            {("pt-br", "nico"): "alder-pt", ("en", "rowan"): "nico-voice", ("es", "alder"): "nico-voice"},
+            {"nico-voice", "alder-pt", _LUNA},
+        ),
+        (
+            {"rowan": "rowan-voice", "alder_pt": "alder-pt"},
+            {("en", "nico"): "rowan-voice", ("pt", "rowan"): "alder-pt"},
+            {"rowan-voice", "alder-pt", _LUNA},
+        ),
+        ({}, {("pt", "alder"): _NICO, ("es", None): _LUNA}, {_LUNA, _NICO}),
+    ],
+)
+def test_synthesis_and_admission_read_one_voice_resolver(
+    voices: dict[str, str],
+    picks: dict[tuple[str, str | None], str],
+    reachable: set[str],
+) -> None:
+    provider = ElevenLabsProvider(_KEY, voices=voices)
+
+    for (language, persona), voice in picks.items():
+        assert providers.resolve_elevenlabs_voice(voices, language, persona) == voice
+    spoken = {
+        provider.voice_for(language, persona)
+        for language in _EVERY_LANGUAGE
+        for persona in _EVERY_PERSONA
+    }
+    assert spoken == {
+        providers.resolve_elevenlabs_voice(voices, language, persona)
+        for language in _EVERY_LANGUAGE
+        for persona in _EVERY_PERSONA
+    }
+    assert providers.resolved_elevenlabs_voices(voices) == spoken == reachable
+
+
+# --- voice settings, speed and markup ----------------------------------------
+
+
+def _wire(recorder: _Recorder) -> list[dict[str, Any]]:
+    return [json.loads(request.content) for request in recorder.requests]
+
+
+def test_route_voice_settings_merge_over_defaults_per_voice_and_under_the_owners_speed() -> None:
+    from therapy.extensions import TTSRoute
+    from therapy.speech.providers import provider_for_route
+
+    recorder = _Recorder(_pcm(b"\x01\x00"))
+    route = TTSRoute(
+        "elevenlabs", api_key=_KEY,
+        voice_settings={
+            "default": {"stability": 0.75},
+            "voice-b": {"similarity_boost": 0.9, "stability": 0.6, "speed": 1.1},
+        },
+    )
+    provider = provider_for_route(route)
+    assert isinstance(provider, ElevenLabsProvider)
+    provider._transport = recorder.transport
+
+    async def speak() -> None:
+        try:
+            for voice, speed in (("voice-a", 1.0), ("voice-b", 1.0), ("voice-b", 0.85)):
+                [_ async for _ in provider.synthesize_stream("Hi.", voice=voice, language="en", speed=speed)]
+        finally:
+            await provider.aclose()
+
+    asyncio.run(speak())
+
+    base = {"stability": 0.5, "similarity_boost": 0.75, "style": 0.0, "use_speaker_boost": True}
+    assert [body["voice_settings"] for body in _wire(recorder)] == [
+        {**base, "stability": 0.75},
+        {**base, "stability": 0.6, "similarity_boost": 0.9, "speed": 1.1},
+        {**base, "stability": 0.6, "similarity_boost": 0.9, "speed": 0.85},
+    ]
+
+
+def test_a_route_without_voice_settings_sends_the_stock_settings() -> None:
+    recorder = _Recorder(_pcm(b"\x01\x00"))
+    asyncio.run(_collect(_provider(recorder), "Hi.", voice=_LUNA, language="en"))
+
+    [body] = _wire(recorder)
+    assert body["voice_settings"] == {
+        "stability": 0.5, "similarity_boost": 0.75, "style": 0.0, "use_speaker_boost": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("model", "honors_speed"),
+    [
+        ("eleven_v4_turbo", False),
+        ("eleven_v4", False),
+        ("eleven_v3", False),
+        ("eleven_flash_v2_5", True),
+        ("eleven_turbo_v2_5", True),
+        ("eleven_multilingual_v2", True),
+    ],
+)
+def test_only_models_that_honor_speed_say_so(model: str, honors_speed: bool) -> None:
+    assert providers.elevenlabs_model_supports_speed(model) is honors_speed
+
+
+@pytest.mark.parametrize(
+    ("text", "spoken"),
+    [
+        ("Diga [sim], por favor.", "Diga sim, por favor."),
+        ("¿［Sí］?", "¿Sí?"),
+        ("[whispering] I hear you.", "whispering I hear you."),
+        ("(whispering) I hear you.", "whispering I hear you."),
+        ("（whispering） Olá.", "whispering Olá."),
+        ("¿（Sí）?", "¿Sí?"),
+        ("Respira (bem devagar), tá?", "Respira bem devagar, tá?"),
+        ("【Nota】 Hola.", "Nota Hola."),
+        ("{laughs} Okay (really).", "laughs Okay really."),
+        ("«[Hola]»", "«Hola»"),
+        ("<break time=\"2s\"/>", ""),
+        ("＜break time=\"1s\"/＞ Oi.", "Oi."),
+        ("Respira. <break time=\"1.5s\" /> Agora solta.", "Respira. Agora solta."),
+        ("<speak><prosody rate=\"slow\">Calma</prosody></speak>.", "Calma."),
+        ("Say <PHONEME alphabet=\"ipa\" ph=\"təˈmeɪtoʊ\">tomato</PHONEME>.", "Say tomato."),
+        ("<emphasis level=\"strong\">Now</emphasis>, <say-as interpret-as=\"date\">today</say-as>.", "Now, today."),
+        ("<sub alias=\"World Health\">WHO</sub> <mark name=\"a\"/><lang xml:lang=\"es\">hola</lang>.", "WHO hola."),
+        ("<voice name=\"x\"><audio src=\"a.mp3\">Hi</audio></voice>", "Hi"),
+        ("<whispering>Hi</whispering>", "whispering Hi whispering"),
+        ("<p><s></s></p>", ""),
+        ("<sub alias=\"Here. Now\">slow breath</sub>", "slow breath"),
+        ("x<y>z", "x<y>z"),
+        ('If x <s>z, <s xml:lang="en-US">pause</s>.', "If x z, pause."),
+        ('<speak>Before the break<break time="1s"/><p>First. Second.</p></speak>', "Before the break First. Second."),
+        ("If <emphasis>x</emphasis> <s>z.", "If x z."),
+        ("x<s/2", "x<s/2"),
+        ('<sub alias="say \uff1chi\uff1e. Please wait">Breathe now.</sub>', "Breathe now."),
+        ("Take a breath<break", "Take a breath"),
+        ("<s ()>Breathe now.</s>", "Breathe now."),
+        ("<s <break/>>Breathe now.", "Breathe now."),
+        ("<s " * 25 + "<break/>" + ">" * 25 + "Breathe now.", "Breathe now."),
+        ("<sub alias=https://example.org/a\uff1eBreathe now.</sub>", "Breathe now."),
+        ('https://example.com/a(b)\uff1cbreak time="1s"/\uff1eNow.', "https://example.com/a(b) Now."),
+        ("See https://example.com/a(b) now.", "See https://example.com/a(b) now."),
+        ("See (https://example.com/a(b)).", "See https://example.com/a(b)."),
+        ("If x < 5 and y > 3, stop.", "If x < 5 and y > 3, stop."),
+        ("x<5 and y>3", "x<5 and y>3"),
+        ("If a < b and c > d, stop.", "If a < b and c > d, stop."),
+        ("I <3 you.", "I <3 you."),
+        ("Hello  there.", "Hello  there."),
+    ],
+)
+def test_markup_is_neutralized_and_its_words_kept(text: str, spoken: str) -> None:
+    assert providers.neutralize_markup(text) == spoken
+
+
+@pytest.mark.parametrize("model", ["eleven_v4_turbo", "eleven_flash_v2_5"])
+def test_every_elevenlabs_model_receives_neutralized_text(model: str) -> None:
+    recorder = _Recorder(_pcm(b"\x01\x00"))
+    asyncio.run(_collect(
+        _provider(recorder, model=model),
+        "Diga [sim], <break time=\"3s\"/> por favor.", voice=_LUNA, language="pt",
+    ))
+    sync = _Recorder(_sync_pcm(b"\x01\x00"))
+    _provider(sync, model=model).synthesize("[warmly] Olá.", voice=_LUNA, language="pt")
+
+    assert [body["text"] for body in _wire(recorder) + _wire(sync)] == [
+        "Diga sim, por favor.", "warmly Olá.",
+    ]
+
+
+@pytest.mark.parametrize("text", ["<break time=\"2s\"/>", "＜break time=\"1s\"/＞ .", "()", "（）", "<p><s></s></p>"])
+def test_a_markup_only_sentence_is_never_spoken_by_any_provider(
+    monkeypatch: pytest.MonkeyPatch, text: str,
+) -> None:
+    recorder = _Recorder(_pcm(b"\x10\x00"))
+    voice, synthesis = _live_voice(monkeypatch, recorder)
+
+    [frames] = _speak(voice, text)
+
+    assert recorder.requests == []
+    assert synthesis.requests == []
+    assert _audio(frames) == []
+
+
+@pytest.mark.parametrize("answer", [_refuse(500), _raise(httpx.ReadTimeout)])
+def test_the_local_fallback_hears_the_same_words_elevenlabs_was_sent(
+    monkeypatch: pytest.MonkeyPatch, answer: Callable[[httpx.Request], httpx.Response],
+) -> None:
+    recorder = _Recorder(answer)
+    voice, synthesis = _live_voice(monkeypatch, recorder)
+
+    _speak(voice, "Respira. <break time=\"1s\"/> [calmly] Agora.")
+
+    assert [body["text"] for body in _wire(recorder)] == ["Respira. calmly Agora."]
+    assert [request["text"] for request in synthesis.requests] == ["Respira. calmly Agora."]
+
+
+# --- usage receipts -----------------------------------------------------------
+
+
+def _held_body(
+    request_seen: asyncio.Event, release: asyncio.Event, headers: dict[str, str],
+) -> Callable[[httpx.Request], httpx.Response]:
+    async def body() -> AsyncIterator[bytes]:
+        request_seen.set()
+        await release.wait()
+        yield b"\x01\x00"
+
+    return lambda _request: httpx.Response(200, headers=headers, content=body())
+
+
+@pytest.mark.parametrize(
+    ("headers", "cost", "request_id"),
+    [
+        ({"character-cost": "28", "request-id": "req-1"}, 28.0, "req-1"),
+        ({"character-cost": "nan"}, None, None),
+        ({"character-cost": "-1"}, None, None),
+        ({"character-cost": "inf"}, None, None),
+        ({"character-cost": "lots"}, None, None),
+        ({}, None, None),
+    ],
+)
+def test_usage_is_reported_on_the_status_line_before_any_audio_and_survives_a_barge_in(
+    headers: dict[str, str], cost: float | None, request_id: str | None,
+) -> None:
+    receipts: list[tuple[int, float | None, str | None]] = []
+
+    def record(characters: int, cost_units: float | None, request_id: str | None) -> None:
+        receipts.append((characters, cost_units, request_id))
+
+    async def scenario() -> None:
+        request_seen, release = asyncio.Event(), asyncio.Event()
+        provider = _provider(_Recorder(_held_body(request_seen, release, headers)))
+
+        async def listen() -> None:
+            with providers.elevenlabs_usage(record):
+                async for _chunk in provider.synthesize_stream(
+                    "Diga [sim], por favor.", voice=_LUNA, language="pt",
+                ):
+                    pytest.fail("no audio was released")
+
+        listening = asyncio.create_task(listen())
+        await asyncio.wait_for(request_seen.wait(), timeout=2)
+        assert receipts == [(len("Diga sim, por favor."), cost, request_id)]
+        listening.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await listening
+        await provider.aclose()
+
+    asyncio.run(scenario())
+    assert len(receipts) == 1
+
+
+@pytest.mark.parametrize("answer", [_refuse(401), _refuse(500), _raise(httpx.ConnectError)])
+def test_a_refused_request_reports_no_usage(answer: Callable[[httpx.Request], httpx.Response]) -> None:
+    receipts: list[int] = []
+
+    def record(characters: int, cost_units: float | None, request_id: str | None) -> None:
+        del cost_units, request_id
+        receipts.append(characters)
+
+    async def scenario() -> None:
+        with providers.elevenlabs_usage(record):
+            await _collect(_provider(_Recorder(answer)), "Hello.", voice=_LUNA, language="en")
+
+    with pytest.raises(SpeechProviderError):
+        asyncio.run(scenario())
+    assert receipts == []
+
+
+def _billed_voice(
+    monkeypatch: pytest.MonkeyPatch, recorder: _Recorder, reports: list[object],
+) -> pipeline._SharedVoiceKokoroTTSService:
+    from therapy import extensions
+    from therapy.extensions import TTSRoute, WorkerPolicy
+
+    _delegated_voice(monkeypatch, _AnsweringSynthesis())
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        is_route_current=lambda _account, _slot, _stamp: True,
+        record_tts_usage=reports.append,
+    ),))
+    route = TTSRoute(
+        "elevenlabs", api_key=_KEY, model="eleven_v4_turbo", credential_ref="tts-key",
+        route_id="voice-route", route_stamp="voice:7:1:1",
+    )
+    voice = pipeline._bind_connection_voice(
+        KokoroTTSSettings(voice="af_heart", language=Language.EN), account_id="account-1", route=route,
+    )
+    vars(voice)["_sample_rate"] = 16_000
+
+    async def discard(context_id: str, frame: object) -> None:
+        del context_id, frame
+
+    monkeypatch.setattr(voice, "append_to_audio_context", discard)
+    speech = voice._speech
+    assert isinstance(speech, ElevenLabsProvider)
+    speech._transport = recorder.transport
+    return voice
+
+
+def test_a_reply_the_owner_talks_over_is_still_billed_off_the_audio_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.extensions import TTSUsageReport
+    from therapy.observability.model import WorkloadClass
+
+    reports: list[object] = []
+    backlog: list[asyncio.Event] = []
+    run_in_thread = pipeline.run_in_thread
+
+    async def behind_a_backlog(workload: WorkloadClass, func: Callable[..., Any], *args: Any) -> Any:
+        if workload is WorkloadClass.BACKGROUND:
+            await backlog[0].wait()
+        return await run_in_thread(workload, func, *args)
+
+    monkeypatch.setattr(pipeline, "run_in_thread", behind_a_backlog)
+
+    async def scenario() -> None:
+        backlog.append(asyncio.Event())
+        request_seen, release = asyncio.Event(), asyncio.Event()
+        recorder = _Recorder(_held_body(
+            request_seen, release, {"character-cost": "28", "request-id": "req-9"},
+        ))
+        voice = _billed_voice(monkeypatch, recorder, reports)
+
+        async def speak() -> None:
+            async for _frame in voice.run_tts("[softly] I hear you.", "context-barge"):
+                pytest.fail("no audio was released")
+
+        speaking = asyncio.create_task(speak())
+        await asyncio.wait_for(request_seen.wait(), timeout=2)
+        speaking.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await speaking
+        assert reports == []
+        backlog[0].set()
+        for _ in range(200):
+            if reports:
+                break
+            await asyncio.sleep(0.01)
+        assert voice._speech is not None
+        await voice._speech.aclose()
+
+    asyncio.run(scenario())
+
+    [report] = reports
+    assert isinstance(report, TTSUsageReport)
+    assert report.attempt_id
+    assert report == TTSUsageReport(
+        account_id="account-1", attempt_id=report.attempt_id, provider="elevenlabs",
+        model="eleven_v4_turbo", credential_ref="tts-key", route_id="voice-route",
+        route_stamp="voice:7:1:1", characters=len("softly I hear you."),
+        provider_cost_units=28.0, provider_request_id="req-9",
+    )
+
+
+def test_a_slow_usage_recorder_never_holds_the_audio(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+    reports: list[object] = []
+
+    def slow_record(report: object) -> None:
+        entered.set()
+        release.wait(5)
+        reports.append(report)
+
+    recorder = _Recorder(_pcm(b"\x10\x00", b"\x20\x00"))
+    voice = _billed_voice(monkeypatch, recorder, reports)
+    from therapy import extensions
+    from therapy.extensions import WorkerPolicy
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        is_route_current=lambda _account, _slot, _stamp: True, record_tts_usage=slow_record,
+    ),))
+
+    async def scenario() -> list[Frame | None]:
+        try:
+            frames = [frame async for frame in voice.run_tts("Hello there.", "context-slow")]
+            assert entered.wait(2)
+            assert reports == []
+            return frames
+        finally:
+            release.set()
+            assert voice._speech is not None
+            await voice._speech.aclose()
+
+    frames = asyncio.run(scenario())
+    assert _audio(frames) == [b"resampled:\x10\x00", b"resampled:\x20\x00"]
+
+
+def test_every_context_teardown_forgets_its_speed_and_cutoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pipecat.frames.frames import CancelFrame
+
+    voice, _synthesis = _live_voice(monkeypatch, _Recorder(_pcm(b"\x10\x00")))
+
+    def remember(*contexts: str) -> None:
+        for context_id in contexts:
+            voice._context_speeds[context_id] = 0.85
+            voice._speech_cutoffs.add(context_id)
+
+    async def scenario() -> None:
+        remember("interrupted", "kept")
+        await voice.on_audio_context_interrupted("interrupted")
+        assert voice._context_speeds == {"kept": 0.85}
+        assert voice._speech_cutoffs == {"kept"}
+        remember("aborted")
+        await voice.reset_tts_path_state("abort", CancelFrame(), pipeline.FrameDirection.DOWNSTREAM)
+        assert voice._context_speeds == {}
+        assert voice._speech_cutoffs == set()
+        remember("cancelled")
+        monkeypatch.setattr(pipeline.KokoroTTSService, "cancel", _noop_cancel)
+        await voice.cancel(CancelFrame())
+        assert voice._context_speeds == {}
+        assert voice._speech_cutoffs == set()
+
+    asyncio.run(scenario())
+
+
+async def _noop_cancel(self: object, frame: object) -> None:
+    del self, frame
+
+
+def test_env_elevenlabs_bills_when_policy_registers_only_record_tts_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy import extensions
+    from therapy.extensions import TTSUsageReport, WorkerPolicy
+
+    _delegated_voice(monkeypatch, _AnsweringSynthesis())
+    monkeypatch.setenv("THERAPY_TTS", "elevenlabs")
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "sk-env-only")
+    monkeypatch.setenv("THERAPY_ELEVENLABS_MODEL", "eleven_v4_turbo")
+    reports: list[TTSUsageReport] = []
+    monkeypatch.setattr(extensions, "_extensions", ())
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (WorkerPolicy(record_tts_usage=reports.append),),
+    )
+
+    recorder = _Recorder(_pcm(b"\x10\x00", headers={"character-cost": "12", "request-id": "req-env"}))
+
+    def _from_env(*_args: object, **_kwargs: object) -> ElevenLabsProvider:
+        return _provider(recorder, model="eleven_v4_turbo")
+
+    monkeypatch.setattr(providers, "provider_from_environment", _from_env)
+    settings = KokoroTTSSettings(voice=voice_for("en", "luna"), language=Language.EN)
+    voice = pipeline._build_connection_voice_for_policy(settings, persona="luna", policy_account_id="acct-env-1")
+    vars(voice)["_sample_rate"] = 16_000
+
+    async def discard(context_id: str, frame: object) -> None:
+        del context_id, frame
+
+    monkeypatch.setattr(voice, "append_to_audio_context", discard)
+
+    async def scenario() -> list[Frame | None]:
+        try:
+            return [frame async for frame in voice.run_tts("Hello world.", "ctx-env-only")]
+        finally:
+            await voice.cleanup()
+            await pipeline.drain_tts_usage_reports(timeout_s=5.0)
+
+    frames = asyncio.run(scenario())
+    assert _audio(frames) == [b"resampled:\x10\x00"]
+    assert len(reports) == 1
+    assert reports[0].account_id == "acct-env-1"
+    assert reports[0].characters == len("Hello world.")
+    assert reports[0].provider_cost_units == 12.0
+    assert reports[0].provider_request_id == "req-env"
+
+
+def test_synchronous_elevenlabs_synthesize_reports_usage_headers() -> None:
+    seen: list[tuple[int, float | None, str | None]] = []
+    sync_recorder = _Recorder(_sync_pcm(b"\x10\x00", headers={"character-cost": "19", "request-id": "req-sync"}))
+    provider = _provider(sync_recorder, model="eleven_v4_turbo")
+
+    with providers.elevenlabs_usage(lambda chars, units, req_id: seen.append((chars, units, req_id))):
+        pcm = provider.synthesize("Olá mundo.", voice=_LUNA, language="pt")
+
+    assert pcm == b"\x10\x00"
+    assert seen == [(len("Olá mundo."), 19.0, "req-sync")]
+
+
+def test_tts_usage_backlog_is_bounded_surfaces_errors_and_drains_on_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from therapy import extensions
+    from therapy.extensions import TTSUsageReport, WorkerPolicy
+
+    entered, release = threading.Event(), threading.Event()
+    recorded: list[str] = []
+    events: list[tuple[str, dict[str, object]]] = []
+
+    def blocked_then_fail(report: TTSUsageReport) -> None:
+        if report.attempt_id == "first":
+            entered.set()
+            release.wait(5)
+        if report.attempt_id == "boom":
+            raise RuntimeError("sqlite locked")
+        recorded.append(report.attempt_id)
+
+    monkeypatch.setattr(extensions, "_extensions", ())
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(record_tts_usage=blocked_then_fail),))
+    def _capture_event(name: str, **kwargs: object) -> None:
+        events.append((name, kwargs))
+
+    monkeypatch.setattr(pipeline, "emit_event", _capture_event)
+    monkeypatch.setattr("therapy.observability.logging.emit_event", _capture_event)
+
+    def _mk(attempt_id: str) -> TTSUsageReport:
+        return TTSUsageReport(
+            account_id="acct-1",
+            attempt_id=attempt_id,
+            provider="elevenlabs",
+            model="eleven_v4_turbo",
+            credential_ref="k",
+            route_id="r",
+            route_stamp="s",
+            characters=10,
+            provider_cost_units=2.0,
+            provider_request_id=None,
+        )
+
+    async def scenario() -> None:
+        cap = pipeline._TTS_USAGE_REPORT_MAX_PENDING
+        pipeline._report_tts_usage_in_background(_mk("first"))
+        await asyncio.to_thread(entered.wait, 2)
+        pipeline._report_tts_usage_in_background(_mk("boom"))
+        for i in range(cap + 10):
+            pipeline._report_tts_usage_in_background(_mk(f"item-{i}"))
+        # Pending backlog must remain bounded (never unbounded tasks) and drop overflow visibly.
+        assert any(name == "tts.usage_report" and kw.get("outcome") == "dropped" for name, kw in events)
+        release.set()
+        await pipeline.drain_tts_usage_reports(timeout_s=5.0)
+
+    asyncio.run(scenario())
+    assert "first" in recorded
+    assert any(
+        name == "tts.usage_report" and kw.get("outcome") == "error" and kw.get("error_type") == "RuntimeError"
+        for name, kw in events
+    )
+
+
+def test_streamed_ssml_attribute_does_not_split_sentences_into_fragments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Streaming `<sub alias="Here. Now">slow breath</sub>` across chunks must
+    neutralize the tag before sentence aggregation so neither ElevenLabs nor
+    Kokoro sees broken attribute fragments."""
+    from collections.abc import AsyncGenerator
+
+    recorder = _Recorder(_pcm(b"\x10\x00"))
+    voice, _synthesis = _live_voice(monkeypatch, recorder)
+
+    async def scenario() -> list[str]:
+        spoken_texts: list[str] = []
+        orig_run_tts = voice.run_tts
+
+        async def spy_run_tts(text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
+            spoken_texts.append(text)
+            async for frame in orig_run_tts(text, context_id):
+                yield frame
+
+        monkeypatch.setattr(voice, "run_tts", spy_run_tts)
+        chunks = ["<sub ", 'alias="Here.', ' Now">slow ', "breath</s", "ub>"]
+        aggregated: list[str] = []
+        for chunk in chunks:
+            async for agg in voice._text_aggregator.aggregate(chunk):
+                aggregated.append(agg.text)
+        flushed = await voice._text_aggregator.flush()
+        if flushed is not None and flushed.text:
+            aggregated.append(flushed.text)
+        for sentence in aggregated:
+            async for _ in voice.run_tts(sentence, "ctx-ssml-stream"):
+                pass
+        assert voice._speech is not None
+        await voice._speech.aclose()
+        return spoken_texts
+
+    spoken = asyncio.run(scenario())
+    assert spoken == ["slow breath"]
+    assert [body["text"] for body in _wire(recorder)] == ["slow breath"]
+    for req_text in [body["text"] for body in _wire(recorder)]:
+        assert "alias" not in str(req_text)
+        assert "Here" not in str(req_text)
+        assert "Now" not in str(req_text)
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        (["Take<sub ", 'alias="Here.', ' Now"> a ', "breath</s", "ub>."], ["Take a breath."]),
+        (["<sub ", 'alias="a > b.', ' Next">slow ', "breath</sub>"], ["slow breath"]),
+        (["<sub\n ", 'alias="Here.\n', 'Now">slow ', "breath</sub>"], ["slow breath"]),
+        (["x<", "y>", "z."], ["x<y>z."]),
+        (
+            ["<sub alias=\"", "x" * 600, " INTERNAL ALIAS. ", "y" * 100, '">slow ', "breath</sub>"],
+            ["slow breath"],
+        ),
+    ],
+)
+def test_streamed_ssml_after_word_quoted_gt_and_multiline_attributes_never_leak(
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: list[str],
+    expected: list[str],
+) -> None:
+    recorder = _Recorder(_pcm(b"\x10\x00"))
+    voice, _synthesis = _live_voice(monkeypatch, recorder)
+
+    async def scenario() -> None:
+        aggregated: list[str] = []
+        for chunk in chunks:
+            async for agg in voice._text_aggregator.aggregate(chunk):
+                aggregated.append(agg.text)
+        flushed = await voice._text_aggregator.flush()
+        if flushed is not None and flushed.text:
+            aggregated.append(flushed.text)
+        for sentence in aggregated:
+            async for _ in voice.run_tts(sentence, "ctx-ssml-edge"):
+                pass
+        assert voice._speech is not None
+        await voice._speech.aclose()
+
+    asyncio.run(scenario())
+    assert [body["text"] for body in _wire(recorder)] == expected
+
+
+@pytest.mark.parametrize(
+    ("chunks", "first_sentence"),
+    [
+        (("<don't", "> First sentence. ", "Second sentence. ", "Tail"), "don't First sentence."),
+        (("<don't ", "rush> First sentence. ", "Second sentence. ", "Tail"), "<don't rush> First sentence."),
+    ],
+    ids=["single-token-apostrophe-tag", "multi-word-apostrophe-angle"],
+)
+def test_apostrophe_inside_angle_tag_does_not_stall_streamed_sentences(
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: tuple[str, ...],
+    first_sentence: str,
+) -> None:
+    """An apostrophe like `<don't>` or `<don't rush>` is not an attribute quote
+    and must not stall subsequent sentences until flush()."""
+    recorder = _Recorder(_pcm(b"\x10\x00"))
+    voice, _synthesis = _live_voice(monkeypatch, recorder)
+
+    async def scenario() -> list[str]:
+        before_flush: list[str] = []
+        for chunk in chunks:
+            async for agg in voice._text_aggregator.aggregate(chunk):
+                before_flush.append(agg.text)
+        assert voice._speech is not None
+        await voice._speech.aclose()
+        return before_flush
+
+    emitted_before_flush = asyncio.run(scenario())
+    assert len(emitted_before_flush) >= 2
+    assert emitted_before_flush[0] == first_sentence
+    assert emitted_before_flush[1] == "Second sentence."
+
+
+@pytest.mark.parametrize(
+    ("turn1_chunks", "expected_first"),
+    [
+        (["Take a breath. ", '<sub alias="', "x" * 600], "Take a breath."),
+        (["Take a breath. ", '<sub alias="SECRET ATTR'], "Take a breath."),
+        (["Take a breath. ", "<sub alias"], "Take a breath."),
+        (["Take a breath", "<break"], "Take a breath"),
+        (["Take a breath", "<s xml:lang"], "Take a breath"),
+    ],
+    ids=[
+        "long-unterminated-ssml",
+        "short-unterminated-ssml",
+        "truncated-before-equals-ssml",
+        "after-word-multi-letter-ssml-head",
+        "after-word-single-letter-ssml-attr",
+    ],
+)
+def test_unterminated_ssml_on_turn_end_discards_incomplete_tag_and_next_turn_speaks(
+    monkeypatch: pytest.MonkeyPatch,
+    turn1_chunks: list[str],
+    expected_first: str,
+) -> None:
+    """An unterminated SSML tag at response end (short, truncated before `=`,
+    or >512 chars) must be discarded at flush() without leaking attributes AND
+    must reset parser state so the next reply speaks normally on both ElevenLabs
+    and the Kokoro fallback."""
+    recorder = _Recorder(_pcm(b"\x10\x00"))
+    voice, _synthesis = _live_voice(monkeypatch, recorder)
+
+    fallback_recorder = _Recorder(_refuse(500))
+    fallback_voice, fallback_synthesis = _live_voice(monkeypatch, fallback_recorder)
+
+    async def speak_turn(target: Any, chunks: list[str], ctx: str) -> None:
+        aggregated: list[str] = []
+        for chunk in chunks:
+            async for agg in target._text_aggregator.aggregate(chunk):
+                aggregated.append(agg.text)
+        flushed = await target._text_aggregator.flush()
+        if flushed is not None and flushed.text:
+            aggregated.append(flushed.text)
+        for sentence in aggregated:
+            async for _ in target.run_tts(sentence, ctx):
+                pass
+
+    async def scenario() -> None:
+        for target, prefix in ((voice, "el"), (fallback_voice, "kokoro")):
+            await speak_turn(target, turn1_chunks, f"ctx-{prefix}-1")
+            await speak_turn(target, ["Next turn speaks cleanly."], f"ctx-{prefix}-2")
+            assert target._speech is not None
+            await target._speech.aclose()
+
+    asyncio.run(scenario())
+    sent = [str(body["text"]) for body in _wire(recorder)]
+    kokoro_sent = [request["text"] for request in fallback_synthesis.requests]
+    assert sent == [expected_first, "Next turn speaks cleanly."]
+    assert kokoro_sent == [expected_first, "Next turn speaks cleanly."]
+    assert all("SECRET" not in text and "alias" not in text and "xml:lang" not in text for text in (*sent, *kokoro_sent))
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        (["If x<s ", "then leave it alone."], ["If x<s then leave it alone."]),
+        (["If x <s ", "then leave it alone."], ["If x <s then leave it alone."]),
+        (["If x<s and ", "y>z."], ["If x<s and y>z."]),
+        (["If x <s and ", "y>z."], ["If x <s and y>z."]),
+        (["If x <y>", "z."], ["If x <y>z."]),
+        (["If x ", "<s>", "z."], ["If x z."]),
+        (["If x", "<s>", "z."], ["If x z."]),
+        (["If <emphasis>x</emphasis> ", "<s>z."], ["If x z."]),
+        (["<s>", "Hello.", "</s>"], ["Hello."]),
+        (["<s >", "Hello.", "</s>"], ["Hello."]),
+        (["If x <s>z and ", "<s>real</s>."], ["If x z and real."]),
+        (
+            ["If x ", "<s>", "z, ", '<s xml:lang="en-US">', "pause", "</s>."],
+            ["If x z, pause."],
+        ),
+        (
+            ['If x <s>z, <s xml:lang="en-US">pause</s>.'],
+            ["If x z, pause."],
+        ),
+        (
+            ["If x <s>z, ", "<s xml:lang=", " " * 515, '"en-US">pause</s>.'],
+            ["If x z, pause."],
+        ),
+        (
+            ['<speak>Before the break<break time="1s"/><p>First. Second.</p></speak>'],
+            ["Before the break First.", "Second."],
+        ),
+        (
+            ["<speak>Before the break", '<break time="1s"/>', "<p>First. ", "Second.</p></speak>"],
+            ["Before the break First.", "Second."],
+        ),
+        (
+            ["Before the break <p>First. ", "Second. ", "Third.</p>"],
+            ["Before the break First.", "Second.", "Third."],
+        ),
+        (
+            ["Before the break <p>First. ", "Second. ", "Third."],
+            ["Before the break First.", "Second.", "Third."],
+        ),
+        (
+            ["<speak>If x ", "<s>", "z.</speak>"],
+            ["If x z."],
+        ),
+        (["<p><s>First. ", "Second.</s></p>"], ["First.", "Second."]),
+        (["<p>First.", "</p><p>Second. ", "Third.</p>"], ["First.", "Second.", "Third."]),
+        (["If x<s and ", "y<p."], ["If x<s and y<p."]),
+        (["If x<s/2 ", "then stop."], ["If x<s/2 then stop."]),
+        (["<sub alias=UNSPOKEN", '<break time="1s"/>', "Continue."], ["Continue."]),
+        (["<sub alias", '<break time="1s"/>', "Continue."], ["Continue."]),
+        (["Take a breath", "<s xml:lang", '<break time="1s"/>', "Continue."], ["Take a breath Continue."]),
+        (["Take a breath", "<break", '<break time="1s"/>', "Continue."], ["Take a breath Continue."]),
+        (['<sub alias="say \uff1chi\uff1e. ', 'Please wait">Breathe now.</sub>'], ["Breathe now."]),
+        (["<s ()>", "Breathe now.", "</s>"], ["Breathe now."]),
+        (["<s " * 25, "<break/>", ">" * 25, "Breathe now."], ["Breathe now."]),
+        (["<sub alias=https://example.org/a\uff1e", "Breathe now.</sub>"], ["Breathe now."]),
+        (["If x<s"], ["If x<s"]),
+        (["<VO\u0130CE name"], ["<VO\u0130CE name"]),
+        (["<\u017fub alias", '<break time="1s"/>', "Continue."], ["<\u017fub alias Continue."]),
+        (['<sub alias="UNSPOKEN', '<break time="1s"/>', "Continue."], ["Continue."]),
+        (
+            ["First sentence.", "<sub alias=UNSPOKEN", '<break time="1s"/>', "Continue."],
+            ["First sentence.", "Continue."],
+        ),
+        (
+            ["Take a breath. ", '<sub alias="', "x" * 600, "<break time='1s'/>", "Continue."],
+            ["Take a breath.", "Continue."],
+        ),
+    ],
+    ids=[
+        "compact-comparison-x<s",
+        "spaced-comparison-x-<s",
+        "comparison-x<s-and-y>z",
+        "spaced-comparison-x-<s-and-y>z",
+        "spaced-comparison-x-<y>z",
+        "complete-bare-s-spaced-stripped",
+        "complete-bare-s-compact-stripped",
+        "emphasis-followed-by-bare-s-stripped",
+        "paired-s-ssml-stripped",
+        "paired-spaced-s-ssml-stripped",
+        "complete-bare-s-before-paired-s-stripped",
+        "complete-bare-s-before-attributed-s-streamed",
+        "complete-bare-s-before-attributed-s-single-chunk",
+        "complete-bare-s-before-long-attributed-s-streamed",
+        "speak-break-paragraph-single-chunk",
+        "speak-break-paragraph-streamed",
+        "bare-paragraph-mid-sentence-closed-streamed",
+        "bare-paragraph-mid-sentence-same-prefix-unclosed",
+        "speak-wrapped-complete-bare-s-stripped",
+        "nested-multi-sentence-p-s-ssml-stripped",
+        "back-to-back-paragraphs-streamed",
+        "two-comparisons-x<s-and-y<p",
+        "comparison-with-division-x<s/2",
+        "unfinished-unquoted-ssml-before-next-tag",
+        "unfinished-pre-equals-ssml-before-next-tag",
+        "after-word-single-letter-ssml-before-next-tag",
+        "after-word-multi-letter-ssml-before-next-tag",
+        "fullwidth-angle-data-inside-quoted-ssml-attr",
+        "brackets-inside-angle-never-create-tag-divergence",
+        "deeply-nested-ssml-converges-past-20-layers",
+        "url-in-fullwidth-ssml-attr-preserves-spoken-text",
+        "undecided-single-letter-comparison-at-eof",
+        "unicode-dotted-i-voice-no-keyerror",
+        "unicode-long-s-sub-no-keyerror",
+        "unfinished-quoted-ssml-before-next-tag",
+        "sentence-boundary-unfinished-ssml-before-next-tag",
+        "long-unfinished-ssml-before-different-quote-next-tag",
+    ],
+)
+def test_comparisons_survive_and_unfinished_ssml_before_new_tag_is_dropped_on_both_providers(
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: list[str],
+    expected: list[str],
+) -> None:
+    """Compact comparisons like `If x<s then leave it alone.` must reach
+    synthesis intact, while an unfinished SSML opener followed by another `<`
+    must be discarded on both ElevenLabs and the Kokoro fallback."""
+    # 1. ElevenLabs path
+    recorder = _Recorder(_pcm(b"\x10\x00"))
+    voice, _synthesis = _live_voice(monkeypatch, recorder)
+
+    # 2. Kokoro fallback path (ElevenLabs fails with 500 -> Kokoro speaks)
+    fallback_recorder = _Recorder(_refuse(500))
+    fallback_voice, fallback_synthesis = _live_voice(monkeypatch, fallback_recorder)
+
+    async def drive(target: Any, ctx: str) -> None:
+        aggregated: list[str] = []
+        for chunk in chunks:
+            async for agg in target._text_aggregator.aggregate(chunk):
+                aggregated.append(agg.text)
+        flushed = await target._text_aggregator.flush()
+        if flushed is not None and flushed.text:
+            aggregated.append(flushed.text)
+        for sentence in aggregated:
+            async for _ in target.run_tts(sentence, ctx):
+                pass
+        assert target._speech is not None
+        await target._speech.aclose()
+
+    async def scenario() -> None:
+        await drive(voice, "ctx-el")
+        await drive(fallback_voice, "ctx-kokoro")
+
+    asyncio.run(scenario())
+    assert [str(body["text"]) for body in _wire(recorder)] == expected
+    assert [request["text"] for request in fallback_synthesis.requests] == expected
+
+
+def test_long_streamed_paragraph_and_inline_s_emit_per_chunk_without_stalling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A >2,700-char `<p>...</p>` paragraph streamed sentence by sentence must
+    strip `<p>`/`</p>` and synthesize after EACH chunk (never stalling until a
+    later chunk or flush), AND `If x <s>z.` followed by two more sentences must
+    synthesize sentence-by-sentence on both ElevenLabs and the Kokoro fallback."""
+    # 1. 2,794-char streamed <p>...</p> paragraph (41 sentences, 1 per chunk)
+    sentence = "Take one steady breath and let your shoulders drop slowly right now."
+    sentences = [sentence] * 41
+    paragraph_chunks = [
+        "<p>" + sentences[0] + " ",
+        *(f"{s} " for s in sentences[1:-1]),
+        sentences[-1] + "</p>",
+    ]
+    assert len("".join(paragraph_chunks)) > 2750
+
+    # 2. Complete `<s>` followed by two more sentences (must emit on chunk 2 & 3, before flush!)
+    comp_chunks = ["If x <s>z.", " A new sentence.", " A third sentence."]
+
+    async def drive(
+        recorder: _Recorder, chunks: list[str], ctx: str, *, fallback: bool
+    ) -> tuple[list[str], list[int]]:
+        voice, synthesis = _live_voice(monkeypatch, recorder)
+        counts_after_chunk: list[int] = []
+        for chunk in chunks:
+            async for agg in voice._text_aggregator.aggregate(chunk):
+                async for _ in voice.run_tts(agg.text, ctx):
+                    pass
+            current = (
+                len(synthesis.requests) if fallback else len(_wire(recorder))
+            )
+            counts_after_chunk.append(current)
+        flushed = await voice._text_aggregator.flush()
+        if flushed is not None and flushed.text:
+            async for _ in voice.run_tts(flushed.text, ctx):
+                pass
+        assert voice._speech is not None
+        await voice._speech.aclose()
+        texts = (
+            [request["text"] for request in synthesis.requests]
+            if fallback
+            else [str(body["text"]) for body in _wire(recorder)]
+        )
+        return texts, counts_after_chunk
+
+    async def scenario() -> dict[str, tuple[list[str], list[int]]]:
+        return {
+            "el-para": await drive(_Recorder(_pcm(b"\x10\x00")), paragraph_chunks, "ctx-el-p", fallback=False),
+            "ko-para": await drive(_Recorder(_refuse(500)), paragraph_chunks, "ctx-ko-p", fallback=True),
+            "el-comp": await drive(_Recorder(_pcm(b"\x10\x00")), comp_chunks, "ctx-el-c", fallback=False),
+            "ko-comp": await drive(_Recorder(_refuse(500)), comp_chunks, "ctx-ko-c", fallback=True),
+        }
+
+    results = asyncio.run(scenario())
+
+    # SimpleTextAggregator emits each sentence as soon as the next non-whitespace
+    # character arrives (chunk 2 emits sentence 1, ..., chunk 41 emits sentence 40).
+    expected_para_per_chunk = [0, *range(1, 41)]
+    for key in ("el-para", "ko-para"):
+        texts, counts = results[key]
+        assert texts == sentences
+        assert counts == expected_para_per_chunk
+
+    # Chunk 1 buffers "If x z.", chunk 2 emits it (count=1), chunk 3 emits "A new sentence." (count=2).
+    for key in ("el-comp", "ko-comp"):
+        texts, counts = results[key]
+        assert counts == [0, 1, 2]
+        assert texts == ["If x z.", "A new sentence.", "A third sentence."]
+
+
+def test_markup_stream_sanitizer_is_chunk_invariant_and_neutralize_is_idempotent() -> None:
+    """Every 2-chunk split and 1-char streaming partition of the corpus must
+    produce identical MarkupStreamSanitizer output to batch, and
+    neutralize_markup() must be idempotent."""
+    corpus = [
+        "If x<s then leave it alone.",
+        "If x <s then leave it alone.",
+        "If x<s and y>z.",
+        "If x <s and y>z.",
+        "If x <y>z.",
+        "If x<s/2 then stop.",
+        "If x <s>z, <s xml:lang=\"en-US\">pause</s>.",
+        "If <emphasis>x</emphasis> <s>z.",
+        '<speak>Before the break<break time="1s"/><p>First. Second.</p></speak>',
+        "Before the break <p>First. Second. Third.</p>",
+        "Before the break <p>First. Second. Third.",
+        "<p><s></s></p>",
+        '<sub alias="a > b. Next">slow breath</sub>',
+        '<sub alias="say \uff1chi\uff1e. Please wait">Breathe now.</sub>',
+        "Take a breath<break",
+        "<s ()>Breathe now.</s>",
+        "<s <break/>>Breathe now.",
+        "<s " * 25 + "<break/>" + ">" * 25 + "Breathe now.",
+        "<sub alias=https://example.org/a\uff1eBreathe now.</sub>",
+        "If x<s",
+        '<sub alias=UNSPOKEN<break time="1s"/>Continue.',
+        '<sub alias="UNSPOKEN<break time="1s"/>Continue.',
+        "Take a breath<s xml:lang",
+        'Take a breath<s xml:lang<break time="1s"/>Continue.',
+        "<VO\u0130CE name",
+        '<\u017fub alias<break time="1s"/>Continue.',
+        "<whispering>Hi</whispering>",
+        "<don't> First sentence.",
+        "<don't rush> First sentence.",
+        "Diga [sim], (calma) por favor.",
+        "See https://example.com/a(b) now.",
+        "If x < 5 and y > 3, stop.",
+        "I <3 you.",
+    ]
+    for sample in corpus:
+        batch_san = providers.MarkupStreamSanitizer()
+        expected = batch_san.feed(sample) + batch_san.flush()
+
+        # Every single 2-chunk split index
+        for split in range(len(sample) + 1):
+            split_san = providers.MarkupStreamSanitizer()
+            actual = split_san.feed(sample[:split]) + split_san.feed(sample[split:]) + split_san.flush()
+            assert actual == expected, f"2-split@{split} mismatch for {sample!r}: {actual!r} != {expected!r}"
+
+        # 1-char-at-a-time streaming
+        char_san = providers.MarkupStreamSanitizer()
+        char_out = "".join(char_san.feed(ch) for ch in sample) + char_san.flush()
+        assert char_out == expected, f"char-stream mismatch for {sample!r}: {char_out!r} != {expected!r}"
+
+        # Batch neutralize_markup idempotency
+        once = providers.neutralize_markup(sample)
+        twice = providers.neutralize_markup(once)
+        assert twice == once, f"not idempotent for {sample!r}: {once!r} -> {twice!r}"
+
+
+def test_direct_synthesis_and_run_tts_match_streaming_on_deep_nesting_and_fullwidth_url_delimiter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct ElevenLabs synthesize() and direct run_tts() (ElevenLabs and
+    Kokoro fallback) must converge past 20 nested tag layers and preserve
+    spoken text after a URL terminated by fullwidth `＞`."""
+    cases = [
+        "<s " * 25 + "<break/>" + ">" * 25 + "Breathe now.",
+        "<sub alias=https://example.org/a\uff1eBreathe now.</sub>",
+    ]
+    async def _run_direct(target: Any, text: str, ctx: str) -> None:
+        async for _ in target.run_tts(text, ctx):
+            pass
+        assert target._speech is not None
+        await target._speech.aclose()
+
+    for raw in cases:
+        # 1. Direct ElevenLabsProvider.synthesize()
+        direct_rec = _Recorder(lambda _req: httpx.Response(200, content=b"\x10\x00"))
+        provider = _provider(direct_rec)
+        provider.synthesize(raw, voice=_LUNA, language="en")
+        assert [str(body["text"]) for body in _wire(direct_rec)] == ["Breathe now."]
+
+        # 2. Direct run_tts() -> ElevenLabs
+        el_rec = _Recorder(_pcm(b"\x10\x00"))
+        el_voice, _ = _live_voice(monkeypatch, el_rec)
+        asyncio.run(_run_direct(el_voice, raw, "ctx-direct-el"))
+        assert [str(body["text"]) for body in _wire(el_rec)] == ["Breathe now."]
+
+        # 3. Direct run_tts() -> Kokoro fallback
+        ko_rec = _Recorder(_refuse(500))
+        ko_voice, ko_synth = _live_voice(monkeypatch, ko_rec)
+        asyncio.run(_run_direct(ko_voice, raw, "ctx-direct-ko"))
+        assert [request["text"] for request in ko_synth.requests] == ["Breathe now."]
+
+
+def test_markup_aggregator_exposes_buffered_text_and_clears_on_flush_and_interruption(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Muted-reply leak guards read `voice._text_aggregator._text`; it must
+    reflect both inner and sanitizer buffered text and clear to empty on
+    flush() and handle_interruption()."""
+    recorder = _Recorder(_pcm(b"\x10\x00"))
+    voice, _ = _live_voice(monkeypatch, recorder)
+
+    async def scenario() -> None:
+        agg = voice._text_aggregator
+        assert agg._text == ""
+        _ = [item async for item in agg.aggregate("Hello <sub")]
+        assert agg._text == "Hello <sub"
+        await agg.handle_interruption()
+        assert agg._text == ""
+        _ = [item async for item in agg.aggregate("Second <break")]
+        assert agg._text == "Second <break"
+        flushed = await agg.flush()
+        assert flushed is not None
+        assert flushed.text == "Second"
+        assert agg._text == ""
+        assert voice._speech is not None
+        await voice._speech.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_slow_billing_recorder_never_delays_unrelated_call_cleanup_and_closed_loops_gc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gc
+    import threading
+    import weakref
+
+    from therapy import extensions
+    from therapy.extensions import TTSUsageReport, WorkerPolicy
+
+    entered, release = threading.Event(), threading.Event()
+    recorded: list[str] = []
+
+    def slow_record(report: TTSUsageReport) -> None:
+        if report.attempt_id == "blocked-call-a":
+            entered.set()
+            release.wait(5)
+        recorded.append(report.attempt_id)
+
+    monkeypatch.setattr(extensions, "_extensions", ())
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(record_tts_usage=slow_record),))
+
+    def _mk(attempt_id: str) -> TTSUsageReport:
+        return TTSUsageReport(
+            account_id="acct-a",
+            attempt_id=attempt_id,
+            provider="elevenlabs",
+            model="eleven_v4_turbo",
+            credential_ref="k",
+            route_id="r",
+            route_stamp="s",
+            characters=5,
+            provider_cost_units=1.0,
+            provider_request_id=None,
+        )
+
+    voice_b, _synthesis = _live_voice(monkeypatch, _Recorder(_pcm(b"\x10\x00")))
+
+    async def teardown_while_blocked() -> None:
+        pipeline._report_tts_usage_in_background(_mk("blocked-call-a"))
+        await asyncio.to_thread(entered.wait, 2)
+        try:
+            # Unrelated call B cleanup must NOT wait for call A's blocked receipt!
+            await asyncio.wait_for(voice_b.cleanup(), timeout=0.5)
+        finally:
+            release.set()
+            await pipeline.drain_tts_usage_reports(timeout_s=5.0)
+
+    asyncio.run(teardown_while_blocked())
+    assert "blocked-call-a" in recorded
+
+    # P3: Closed event loops must not be retained by _tts_usage_drains after draining.
+    def _record_id(report: TTSUsageReport) -> None:
+        recorded.append(report.attempt_id)
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(record_tts_usage=_record_id),))
+    loop_refs: list[weakref.ReferenceType[asyncio.AbstractEventLoop]] = []
+    for idx in range(3):
+        loop = asyncio.new_event_loop()
+        loop_refs.append(weakref.ref(loop))
+        try:
+            async def _one(tag: str = f"gc-{idx}") -> None:
+                pipeline._report_tts_usage_in_background(_mk(tag))
+                await pipeline.drain_tts_usage_reports(timeout_s=5.0)
+
+            loop.run_until_complete(_one())
+        finally:
+            loop.close()
+        del loop
+    gc.collect()
+    assert [ref() for ref in loop_refs] == [None, None, None]
+
+    # P3: A timed-out drain with queued receipts must also release the closed loop on GC.
+    entered2, release2 = threading.Event(), threading.Event()
+
+    def slow_for_timeout(report: TTSUsageReport) -> None:
+        if report.attempt_id == "timeout-blocked":
+            entered2.set()
+            release2.wait(5)
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(record_tts_usage=slow_for_timeout),))
+    timed_out_loop = asyncio.new_event_loop()
+    timed_out_ref = weakref.ref(timed_out_loop)
+    try:
+        async def _timeout_scenario() -> None:
+            pipeline._report_tts_usage_in_background(_mk("timeout-blocked"))
+            await asyncio.to_thread(entered2.wait, 2)
+            pipeline._report_tts_usage_in_background(_mk("timeout-queued"))
+            await pipeline.drain_tts_usage_reports(timeout_s=0.05)
+
+        timed_out_loop.run_until_complete(_timeout_scenario())
+        # Cancel any leftover tasks as asyncio.run() does before closing.
+        pending = asyncio.all_tasks(timed_out_loop)
+        for task in pending:
+            task.cancel()
+        if pending:
+            timed_out_loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+    finally:
+        release2.set()
+        timed_out_loop.close()
+    del timed_out_loop
+    gc.collect()
+    assert timed_out_ref() is None

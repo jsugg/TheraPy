@@ -3231,6 +3231,14 @@ html[data-ios-time-overlay] .workspace .channel-settings label.time-field > inpu
 }
 .sheet .opt-group .opt:is([data-id="end"], [data-id="sign-out"], [data-id="update"])::after { display: none; }
 .sheet .opt-group .opt .ov:not(.badge) { color: var(--text-hi); }
+/* A row that cannot change now opens nothing: no chevron, no hover, a quieter value. */
+.sheet .opt[aria-disabled="true"] { cursor: default; }
+.sheet .opt-group .opt[aria-disabled="true"]::after { display: none; }
+.sheet .opt-group .opt[aria-disabled="true"] .ov:not(.badge) { color: var(--text-mid); }
+@media (hover: hover) {
+  .sheet .opt[aria-disabled="true"]:hover { background: var(--ink-200); }
+  .sheet .opt[aria-disabled="true"]:hover .od { color: var(--text-low); }
+}
 
 .push-head h4 { flex: 1 1 auto; min-width: 0; }
 .push-head .state-pill { padding-inline: .5rem; }

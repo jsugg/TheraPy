@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 import os
 import socket
 import stat
@@ -28,6 +29,7 @@ from therapy.extensions import (
     SpeechSlot,
     STTRoute,
     TTSRoute,
+    TTSUsageReport,
 )
 
 
@@ -122,10 +124,13 @@ def resolve_llm(account_id: str, purpose: InferencePurpose) -> LLMRoute | None:
     return route
 
 
+_LOGGER = logging.getLogger(__name__)
+
+
 def resolve_tts(account_id: str) -> TTSRoute | None:
     return _resolve(
         lambda hook=hook: hook(account_id)
-        for policy in extensions.worker_policies() if (hook := policy.resolve_tts) is not None
+        for hook in extensions.tts_route_resolvers()
     )
 
 
@@ -264,6 +269,26 @@ def report_llm_usage(report: LLMUsageReport) -> None:
                 policy.record_llm_usage(report)
         except Exception:
             continue
+
+
+def report_tts_usage(report: TTSUsageReport) -> None:
+    from therapy.observability.logging import emit_event
+
+    for policy in extensions.worker_policies():
+        if policy.record_tts_usage is None:
+            continue
+        try:
+            policy.record_tts_usage(report)
+        except Exception as exc:
+            _LOGGER.warning("tts usage report failed (%s)", type(exc).__name__)
+            emit_event(
+                "tts.usage_report",
+                severity=logging.WARNING,
+                component="tts",
+                operation="usage_report",
+                outcome="error",
+                error_type=type(exc).__name__,
+            )
 
 
 def _secret_file(path: Path) -> str:

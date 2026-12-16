@@ -195,6 +195,23 @@ class TTSRoute:
     route_id: str = ""
     route_revision: str = ""
     route_stamp: str = ""
+    voice_settings: Mapping[str, Mapping[str, float]] | None = field(default=None, kw_only=True)
+
+
+@dataclass(frozen=True, slots=True)
+class TTSUsageReport:
+    """One accepted text-to-speech request, reported when its status line arrives."""
+
+    account_id: str
+    attempt_id: str
+    provider: str
+    model: str
+    credential_ref: str
+    route_id: str
+    route_stamp: str
+    characters: int
+    provider_cost_units: float | None = None
+    provider_request_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,6 +301,7 @@ class WorkerPolicy:
         default=None, kw_only=True,
     )
     record_llm_usage: Callable[[LLMUsageReport], None] | None = field(default=None, kw_only=True)
+    record_tts_usage: Callable[[TTSUsageReport], None] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,6 +399,9 @@ class Extension(WorkerPolicy):
 
 _extensions: tuple[Extension, ...] = ()
 _worker_policies: tuple[WorkerPolicy, ...] = ()
+_worker_tts_resolvers_cache: (
+    tuple[tuple[str, ...], dict[str, Callable[[str], TTSRoute | None] | None]] | None
+) = None
 
 
 def _modules() -> tuple[str, ...]:
@@ -435,6 +456,58 @@ def load_worker_policy_extensions() -> tuple[WorkerPolicy, ...]:
 
 def worker_policies() -> tuple[WorkerPolicy, ...]:
     return (*_extensions, *_worker_policies)
+
+
+def _worker_policy_tts_by_module() -> dict[str, Callable[[str], TTSRoute | None] | None]:
+    """Map each configured module that defines `create_worker_policy` to its `resolve_tts` hook."""
+    global _worker_tts_resolvers_cache
+    names = _modules()
+    if not names:
+        return {}
+    if _worker_tts_resolvers_cache is not None and _worker_tts_resolvers_cache[0] == names:
+        return _worker_tts_resolvers_cache[1]
+    by_module: dict[str, Callable[[str], TTSRoute | None] | None] = {}
+    for name in names:
+        factory = getattr(import_module(name), "create_worker_policy", None)
+        if factory is None:
+            continue
+        policy = factory()
+        if type(policy) is not WorkerPolicy:
+            raise TypeError(f"{name}.create_worker_policy must return WorkerPolicy")
+        by_module[name] = policy.resolve_tts
+    _worker_tts_resolvers_cache = (names, by_module)
+    return by_module
+
+
+def tts_route_resolvers() -> tuple[Callable[[str], TTSRoute | None], ...]:
+    """Return the exact TTS resolver set the voice worker evaluates.
+
+    Voice workers load `create_worker_policy()` exclusively from
+    `THERAPY_EXTENSIONS`. When `_worker_policies` is populated (voice worker or
+    worker-policy test), read `worker_policies()`. In the HTTP server process
+    with `THERAPY_EXTENSIONS` configured, read exclusively from
+    `create_worker_policy()` so a server-only `Extension.resolve_tts` that the
+    voice worker never loads cannot override or collide with worker routes.
+    Without `THERAPY_EXTENSIONS` (in-process tests installing `Extension`
+    directly), fall back to installed `worker_policies()`.
+    """
+    if _worker_policies:
+        return tuple(
+            hook
+            for policy in worker_policies()
+            if (hook := policy.resolve_tts) is not None
+        )
+    if _modules():
+        return tuple(
+            hook
+            for hook in _worker_policy_tts_by_module().values()
+            if hook is not None
+        )
+    return tuple(
+        hook
+        for policy in worker_policies()
+        if (hook := policy.resolve_tts) is not None
+    )
 
 
 @asynccontextmanager
