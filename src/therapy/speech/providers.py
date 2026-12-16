@@ -18,6 +18,7 @@ only an HTTP status or an exception class name, and are raised outside the
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import re
 import time
@@ -269,6 +270,31 @@ async def _run_tts_before_request(_request: httpx.Request) -> None:
         await hook()
 
 
+_tts_usage: ContextVar[Callable[[int, float | None, str | None], None] | None] = ContextVar(
+    "tts_usage", default=None,
+)
+
+
+@contextmanager
+def elevenlabs_usage(
+    record: Callable[[int, float | None, str | None], None] | None,
+) -> Generator[None]:
+    """Call `record(characters, cost_units, request_id)` once per accepted request."""
+    token = _tts_usage.set(record)
+    try:
+        yield
+    finally:
+        _tts_usage.reset(token)
+
+
+def _cost_units(response: httpx.Response) -> float | None:
+    try:
+        cost = float(response.headers.get("character-cost", ""))
+    except ValueError:
+        return None
+    return cost if math.isfinite(cost) and cost >= 0 else None
+
+
 class ElevenLabsProvider:
     """ElevenLabs streaming text-to-speech as raw 24 kHz PCM."""
 
@@ -393,18 +419,24 @@ class ElevenLabsProvider:
         failure: SpeechProviderError | None = None
         samples = _WholeSamples()
         url, params, headers = self._stream_args(voice)
+        body = self._body(text, voice, language, speed)
         try:
             async with self._client.stream(
                 "POST",
                 url,
                 params=params,
                 headers=headers,
-                json=self._body(text, voice, language, speed),
+                json=body,
             ) as response:
                 failure = self._refusal(response)
                 if failure is not None:
                     await asyncio.to_thread(self._report_denial, response)
                 else:
+                    if (record := _tts_usage.get()) is not None:
+                        record(
+                            len(str(body["text"])), _cost_units(response),
+                            response.headers.get("request-id"),
+                        )
                     async for chunk in response.aiter_bytes():
                         if pcm := samples.feed(chunk):
                             yield pcm

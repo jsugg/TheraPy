@@ -199,6 +199,22 @@ class TTSRoute:
 
 
 @dataclass(frozen=True, slots=True)
+class TTSUsageReport:
+    """One accepted text-to-speech request, reported when its status line arrives."""
+
+    account_id: str
+    attempt_id: str
+    provider: str
+    model: str
+    credential_ref: str
+    route_id: str
+    route_stamp: str
+    characters: int
+    provider_cost_units: float | None = None
+    provider_request_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class STTRoute:
     provider: Literal["local", "elevenlabs"]
     api_key: str | None = field(default=None, repr=False)
@@ -285,6 +301,7 @@ class WorkerPolicy:
         default=None, kw_only=True,
     )
     record_llm_usage: Callable[[LLMUsageReport], None] | None = field(default=None, kw_only=True)
+    record_tts_usage: Callable[[TTSUsageReport], None] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)

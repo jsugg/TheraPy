@@ -28,6 +28,7 @@ from therapy.extensions import (
     SpeechSlot,
     STTRoute,
     TTSRoute,
+    TTSUsageReport,
 )
 
 
@@ -262,6 +263,15 @@ def report_llm_usage(report: LLMUsageReport) -> None:
         try:
             if policy.record_llm_usage is not None:
                 policy.record_llm_usage(report)
+        except Exception:
+            continue
+
+
+def report_tts_usage(report: TTSUsageReport) -> None:
+    for policy in extensions.worker_policies():
+        try:
+            if policy.record_tts_usage is not None:
+                policy.record_tts_usage(report)
         except Exception:
             continue
 

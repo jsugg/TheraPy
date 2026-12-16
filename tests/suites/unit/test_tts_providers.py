@@ -835,3 +835,228 @@ def test_the_local_fallback_hears_the_same_words_elevenlabs_was_sent(
     assert [body["text"] for body in _wire(recorder)] == ["Respira. calmly Agora."]
     assert [request["text"] for request in synthesis.requests] == ["Respira. calmly Agora."]
 
+
+# --- usage receipts -----------------------------------------------------------
+
+
+def _held_body(
+    request_seen: asyncio.Event, release: asyncio.Event, headers: dict[str, str],
+) -> Callable[[httpx.Request], httpx.Response]:
+    async def body() -> AsyncIterator[bytes]:
+        request_seen.set()
+        await release.wait()
+        yield b"\x01\x00"
+
+    return lambda _request: httpx.Response(200, headers=headers, content=body())
+
+
+@pytest.mark.parametrize(
+    ("headers", "cost", "request_id"),
+    [
+        ({"character-cost": "28", "request-id": "req-1"}, 28.0, "req-1"),
+        ({"character-cost": "nan"}, None, None),
+        ({"character-cost": "-1"}, None, None),
+        ({"character-cost": "inf"}, None, None),
+        ({"character-cost": "lots"}, None, None),
+        ({}, None, None),
+    ],
+)
+def test_usage_is_reported_on_the_status_line_before_any_audio_and_survives_a_barge_in(
+    headers: dict[str, str], cost: float | None, request_id: str | None,
+) -> None:
+    receipts: list[tuple[int, float | None, str | None]] = []
+
+    def record(characters: int, cost_units: float | None, request_id: str | None) -> None:
+        receipts.append((characters, cost_units, request_id))
+
+    async def scenario() -> None:
+        request_seen, release = asyncio.Event(), asyncio.Event()
+        provider = _provider(_Recorder(_held_body(request_seen, release, headers)))
+
+        async def listen() -> None:
+            with providers.elevenlabs_usage(record):
+                async for _chunk in provider.synthesize_stream(
+                    "Diga [sim], por favor.", voice=_LUNA, language="pt",
+                ):
+                    pytest.fail("no audio was released")
+
+        listening = asyncio.create_task(listen())
+        await asyncio.wait_for(request_seen.wait(), timeout=2)
+        assert receipts == [(len("Diga sim, por favor."), cost, request_id)]
+        listening.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await listening
+        await provider.aclose()
+
+    asyncio.run(scenario())
+    assert len(receipts) == 1
+
+
+@pytest.mark.parametrize("answer", [_refuse(401), _refuse(500), _raise(httpx.ConnectError)])
+def test_a_refused_request_reports_no_usage(answer: Callable[[httpx.Request], httpx.Response]) -> None:
+    receipts: list[int] = []
+
+    def record(characters: int, cost_units: float | None, request_id: str | None) -> None:
+        del cost_units, request_id
+        receipts.append(characters)
+
+    async def scenario() -> None:
+        with providers.elevenlabs_usage(record):
+            await _collect(_provider(_Recorder(answer)), "Hello.", voice=_LUNA, language="en")
+
+    with pytest.raises(SpeechProviderError):
+        asyncio.run(scenario())
+    assert receipts == []
+
+
+def _billed_voice(
+    monkeypatch: pytest.MonkeyPatch, recorder: _Recorder, reports: list[object],
+) -> pipeline._SharedVoiceKokoroTTSService:
+    from therapy import extensions
+    from therapy.extensions import TTSRoute, WorkerPolicy
+
+    _delegated_voice(monkeypatch, _AnsweringSynthesis())
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        is_route_current=lambda _account, _slot, _stamp: True,
+        record_tts_usage=reports.append,
+    ),))
+    route = TTSRoute(
+        "elevenlabs", api_key=_KEY, model="eleven_v4_turbo", credential_ref="tts-key",
+        route_id="voice-route", route_stamp="voice:7:1:1",
+    )
+    voice = pipeline._bind_connection_voice(
+        KokoroTTSSettings(voice="af_heart", language=Language.EN), account_id="account-1", route=route,
+    )
+    vars(voice)["_sample_rate"] = 16_000
+
+    async def discard(context_id: str, frame: object) -> None:
+        del context_id, frame
+
+    monkeypatch.setattr(voice, "append_to_audio_context", discard)
+    speech = voice._speech
+    assert isinstance(speech, ElevenLabsProvider)
+    speech._transport = recorder.transport
+    return voice
+
+
+def test_a_reply_the_owner_talks_over_is_still_billed_off_the_audio_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.extensions import TTSUsageReport
+    from therapy.observability.model import WorkloadClass
+
+    reports: list[object] = []
+    backlog: list[asyncio.Event] = []
+    run_in_thread = pipeline.run_in_thread
+
+    async def behind_a_backlog(workload: WorkloadClass, func: Callable[..., Any], *args: Any) -> Any:
+        if workload is WorkloadClass.BACKGROUND:
+            await backlog[0].wait()
+        return await run_in_thread(workload, func, *args)
+
+    monkeypatch.setattr(pipeline, "run_in_thread", behind_a_backlog)
+
+    async def scenario() -> None:
+        backlog.append(asyncio.Event())
+        request_seen, release = asyncio.Event(), asyncio.Event()
+        recorder = _Recorder(_held_body(
+            request_seen, release, {"character-cost": "28", "request-id": "req-9"},
+        ))
+        voice = _billed_voice(monkeypatch, recorder, reports)
+
+        async def speak() -> None:
+            async for _frame in voice.run_tts("[softly] I hear you.", "context-barge"):
+                pytest.fail("no audio was released")
+
+        speaking = asyncio.create_task(speak())
+        await asyncio.wait_for(request_seen.wait(), timeout=2)
+        speaking.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await speaking
+        assert reports == []
+        backlog[0].set()
+        for _ in range(200):
+            if reports:
+                break
+            await asyncio.sleep(0.01)
+        assert voice._speech is not None
+        await voice._speech.aclose()
+
+    asyncio.run(scenario())
+
+    [report] = reports
+    assert isinstance(report, TTSUsageReport)
+    assert report.attempt_id
+    assert report == TTSUsageReport(
+        account_id="account-1", attempt_id=report.attempt_id, provider="elevenlabs",
+        model="eleven_v4_turbo", credential_ref="tts-key", route_id="voice-route",
+        route_stamp="voice:7:1:1", characters=len("softly I hear you."),
+        provider_cost_units=28.0, provider_request_id="req-9",
+    )
+
+
+def test_a_slow_usage_recorder_never_holds_the_audio(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+    reports: list[object] = []
+
+    def slow_record(report: object) -> None:
+        entered.set()
+        release.wait(5)
+        reports.append(report)
+
+    recorder = _Recorder(_pcm(b"\x10\x00", b"\x20\x00"))
+    voice = _billed_voice(monkeypatch, recorder, reports)
+    from therapy import extensions
+    from therapy.extensions import WorkerPolicy
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(
+        is_route_current=lambda _account, _slot, _stamp: True, record_tts_usage=slow_record,
+    ),))
+
+    async def scenario() -> list[Frame | None]:
+        try:
+            frames = [frame async for frame in voice.run_tts("Hello there.", "context-slow")]
+            assert entered.wait(2)
+            assert reports == []
+            return frames
+        finally:
+            release.set()
+            assert voice._speech is not None
+            await voice._speech.aclose()
+
+    frames = asyncio.run(scenario())
+    assert _audio(frames) == [b"resampled:\x10\x00", b"resampled:\x20\x00"]
+
+
+def test_every_context_teardown_forgets_its_speed_and_cutoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pipecat.frames.frames import CancelFrame
+
+    voice, _synthesis = _live_voice(monkeypatch, _Recorder(_pcm(b"\x10\x00")))
+
+    def remember(*contexts: str) -> None:
+        for context_id in contexts:
+            voice._context_speeds[context_id] = 0.85
+            voice._speech_cutoffs.add(context_id)
+
+    async def scenario() -> None:
+        remember("interrupted", "kept")
+        await voice.on_audio_context_interrupted("interrupted")
+        assert voice._context_speeds == {"kept": 0.85}
+        assert voice._speech_cutoffs == {"kept"}
+        remember("aborted")
+        await voice.reset_tts_path_state("abort", CancelFrame(), pipeline.FrameDirection.DOWNSTREAM)
+        assert voice._context_speeds == {}
+        assert voice._speech_cutoffs == set()
+        remember("cancelled")
+        monkeypatch.setattr(pipeline.KokoroTTSService, "cancel", _noop_cancel)
+        await voice.cancel(CancelFrame())
+        assert voice._context_speeds == {}
+        assert voice._speech_cutoffs == set()
+
+    asyncio.run(scenario())
+
+
+async def _noop_cancel(self: object, frame: object) -> None:
+    del self, frame

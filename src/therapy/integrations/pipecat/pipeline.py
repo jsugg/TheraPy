@@ -239,6 +239,7 @@ from therapy.extensions import (
     ProviderQuotaOrAuthError,
     ReplyPolicyContext,
     TTSRoute,
+    TTSUsageReport,
     UnheardCapture,
     VoiceTiming,
 )
@@ -254,6 +255,7 @@ from therapy.inference_routing import (
     default_credential_ref,
     llm_key,
     report_provider_status,
+    report_tts_usage,
     require_credential,
     require_route_current,
     resolve_chat_route,
@@ -352,6 +354,7 @@ from therapy.speech.providers import (
     KokoroProvider,
     SpeechProvider,
     SpeechProviderError,
+    elevenlabs_usage,
     neutralize_markup,
     provider_for_route,
 )
@@ -4280,6 +4283,25 @@ def _is_standalone_tts(context_id: str | None) -> bool:
     return context_id is not None and context_id.startswith(_STANDALONE_TTS_PREFIX)
 
 
+_tts_usage_reports: set[asyncio.Task[None]] = set()
+
+
+def _forget_tts_usage_report(reporting: asyncio.Task[None]) -> None:
+    _tts_usage_reports.discard(reporting)
+    if not reporting.cancelled() and (failure := reporting.exception()) is not None:
+        logger.error("tts usage report failed", exc_info=failure)
+
+
+def _report_tts_usage_in_background(report: TTSUsageReport) -> None:
+    """Held here, not by the reply, so talking over the reply cannot drop it."""
+    reporting = asyncio.get_running_loop().create_task(
+        run_in_thread(WorkloadClass.BACKGROUND, report_tts_usage, report),
+        name="therapy-tts-usage",
+    )
+    _tts_usage_reports.add(reporting)
+    reporting.add_done_callback(_forget_tts_usage_report)
+
+
 class _SharedVoiceKokoroTTSService(KokoroTTSService):
     """A Kokoro voice that borrows the process-wide ONNX session."""
 
@@ -4405,11 +4427,15 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
 
     async def on_audio_context_interrupted(self, context_id: str) -> None:
         self._discard_context_ttfb_metrics(context_id)
+        self._context_speeds.pop(context_id, None)
+        self._speech_cutoffs.discard(context_id)
         await super().on_audio_context_interrupted(context_id)
 
     async def cancel(self, frame: CancelFrame) -> None:
         self._first_audio_metrics.clear()
         self._first_audio_context = None
+        self._context_speeds.clear()
+        self._speech_cutoffs.clear()
         await super().cancel(frame)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
@@ -4519,6 +4545,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             self._abandoned_contexts.clear()
             self._context_runways.clear()
             self._execution_turns.clear()
+            self._context_speeds.clear()
+            self._speech_cutoffs.clear()
 
     def _drop_queued(self, execution_id: str) -> bool:
         """Forget a queued execution not yet bound to a context; whether it was."""
@@ -4837,6 +4865,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 try:
                     voice = speech.voice_for(language, self._persona)
                     _authorize_tts: Callable[[], Awaitable[None]] | None = None
+                    _record_usage: Callable[[int, float | None, str | None], None] | None = None
                     if self._speech_account is not None and isinstance(speech, ElevenLabsProvider):
                         from therapy.inference_routing import (
                             require_credential,
@@ -4857,9 +4886,25 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                             await asyncio.to_thread(_check_tts)
 
                         _authorize_tts = _authorize_tts_async
+                        if any(policy.record_tts_usage is not None for policy in extensions.worker_policies()):
+                            tts_model = speech.model
+                            tts_route_id = route.route_id if route is not None else ""
+
+                            def _record_usage_off_the_audio_path(
+                                characters: int, cost_units: float | None, request_id: str | None,
+                            ) -> None:
+                                _report_tts_usage_in_background(TTSUsageReport(
+                                    account_id=tts_account, attempt_id=uuid.uuid4().hex,
+                                    provider="elevenlabs", model=tts_model,
+                                    credential_ref=tts_identity.credential_ref or "",
+                                    route_id=tts_route_id, route_stamp=tts_stamp, characters=characters,
+                                    provider_cost_units=cost_units, provider_request_id=request_id,
+                                ))
+
+                            _record_usage = _record_usage_off_the_audio_path
                     from therapy.speech.providers import elevenlabs_before_request
 
-                    with elevenlabs_before_request(_authorize_tts):
+                    with elevenlabs_before_request(_authorize_tts), elevenlabs_usage(_record_usage):
                         async with aclosing(
                             speech.synthesize_stream(
                                 text, voice=voice, language=language,
