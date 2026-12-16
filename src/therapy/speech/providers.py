@@ -77,9 +77,9 @@ _SSML_TAG: Final = re.compile(
     re.IGNORECASE,
 )
 _ANGLE_TAG: Final = re.compile(r"</?([^\W\d_][\w\s'-]*?)\s*/?>")
-_FULLWIDTH: Final = str.maketrans({"＜": "<", "＞": ">", "（": "(", "）": ")"})
-_SPACE_BEFORE_CLOSING: Final = re.compile(r"\s+([.,!?;:…)»”’])")
-_SPACE_AFTER_OPENING: Final = re.compile(r"([¿¡(«“‘])\s+")
+_FULLWIDTH: Final = str.maketrans({"＜": "<", "＞": ">"})
+_SPACE_BEFORE_CLOSING: Final = re.compile(r"\s+([.,!?;:…»”’])")
+_SPACE_AFTER_OPENING: Final = re.compile(r"([¿¡«“‘])\s+")
 
 
 class SpeechProviderError(Exception):
@@ -126,12 +126,17 @@ def _primary_language(language: str) -> str:
 
 
 def neutralize_markup(text: str) -> str:
-    """Remove speech markup (SSML tags, bracketed directives), keeping its words."""
+    """Remove speech markup (SSML tags, bracketed/parenthesized directives), keeping its words.
+
+    Live probes on eleven_v4_turbo (2026-12-16) showed that both ASCII `(...)`
+    and fullwidth `（...）` execute as stage directives (e.g. `(whispering)`),
+    so all Unicode Ps/Pe opening and closing brackets are neutralized.
+    """
     folded = text.translate(_FULLWIDTH)
     stripped = _SSML_TAG.sub(" ", folded)
     stripped = _ANGLE_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
     stripped = "".join(
-        " " if unicodedata.category(char) in ("Ps", "Pe") and char not in "()" else char
+        " " if unicodedata.category(char) in ("Ps", "Pe") else char
         for char in stripped
     )
     if stripped == folded:

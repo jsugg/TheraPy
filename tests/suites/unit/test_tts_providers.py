@@ -771,8 +771,12 @@ def test_only_models_that_honor_speed_say_so(model: str, honors_speed: bool) -> 
         ("Diga [sim], por favor.", "Diga sim, por favor."),
         ("¿［Sí］?", "¿Sí?"),
         ("[whispering] I hear you.", "whispering I hear you."),
+        ("(whispering) I hear you.", "whispering I hear you."),
+        ("（whispering） Olá.", "whispering Olá."),
+        ("¿（Sí）?", "¿Sí?"),
+        ("Respira (bem devagar), tá?", "Respira bem devagar, tá?"),
         ("【Nota】 Hola.", "Nota Hola."),
-        ("{laughs} Okay (really).", "laughs Okay (really)."),
+        ("{laughs} Okay (really).", "laughs Okay really."),
         ("«[Hola]»", "«Hola»"),
         ("<break time=\"2s\"/>", ""),
         ("＜break time=\"1s\"/＞ Oi.", "Oi."),
@@ -809,7 +813,7 @@ def test_every_elevenlabs_model_receives_neutralized_text(model: str) -> None:
     ]
 
 
-@pytest.mark.parametrize("text", ["<break time=\"2s\"/>", "＜break time=\"1s\"/＞ ."])
+@pytest.mark.parametrize("text", ["<break time=\"2s\"/>", "＜break time=\"1s\"/＞ .", "()", "（）"])
 def test_a_markup_only_sentence_is_never_spoken_by_any_provider(
     monkeypatch: pytest.MonkeyPatch, text: str,
 ) -> None:
