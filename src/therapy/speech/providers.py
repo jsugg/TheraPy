@@ -72,10 +72,13 @@ _VOICE_SETTINGS: Final = {
     "style": 0.0,
     "use_speaker_boost": True,
 }
-_SSML_ATTR_BODY: Final = r'(?:"[^"]*"|\'[^\']*\'|[^<>"\'])*'
+_SSML_TAG_NAMES: Final = (
+    r"(?:break|phoneme|speak|prosody|emphasis|say-as|sub|audio|voice|lang|mark|"
+    r"p|s|w|lexicon|metadata|desc|token|lookup)"
+)
+_SSML_ATTR: Final = r"""\s+[A-Za-z_:][\w:.-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>]+)"""
 _SSML_TAG: Final = re.compile(
-    r"</?\s*(?:break|phoneme|speak|prosody|emphasis|say-as|sub|audio|voice|lang|mark|"
-    r"p|s|w|lexicon|metadata|desc|token|lookup)\b" + _SSML_ATTR_BODY + r">",
+    rf"</\s*{_SSML_TAG_NAMES}\s*>|<{_SSML_TAG_NAMES}(?:{_SSML_ATTR})*\s*/?>",
     re.IGNORECASE,
 )
 _ANGLE_OPEN_TAG: Final = re.compile(r"(?<!\w)<([^\W\d_][\w\s'-]*?)\s*/?>")

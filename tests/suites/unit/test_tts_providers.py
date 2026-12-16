@@ -1343,6 +1343,74 @@ def test_unterminated_ssml_on_turn_end_discards_incomplete_tag_and_next_turn_spe
     assert all("SECRET" not in text and "alias" not in text for text in sent)
 
 
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        (["If x<s ", "then leave it alone."], ["If x<s then leave it alone."]),
+        (["If x <s ", "then leave it alone."], ["If x <s then leave it alone."]),
+        (["If x<s and ", "y>z."], ["If x<s and y>z."]),
+        (["If x<s and ", "y<p."], ["If x<s and y<p."]),
+        (["<sub alias=UNSPOKEN", '<break time="1s"/>', "Continue."], ["Continue."]),
+        (['<sub alias="UNSPOKEN', '<break time="1s"/>', "Continue."], ["Continue."]),
+        (
+            ["First sentence.", "<sub alias=UNSPOKEN", '<break time="1s"/>', "Continue."],
+            ["First sentence.", "Continue."],
+        ),
+        (
+            ["Take a breath. ", '<sub alias="', "x" * 600, '<break time="1s"/>', "Continue."],
+            ["Take a breath.", "Continue."],
+        ),
+    ],
+    ids=[
+        "compact-comparison-x<s",
+        "spaced-comparison-x-<s",
+        "comparison-x<s-and-y>z",
+        "two-comparisons-x<s-and-y<p",
+        "unfinished-unquoted-ssml-before-next-tag",
+        "unfinished-quoted-ssml-before-next-tag",
+        "sentence-boundary-unfinished-ssml-before-next-tag",
+        "long-unfinished-ssml-before-next-tag",
+    ],
+)
+def test_comparisons_survive_and_unfinished_ssml_before_new_tag_is_dropped_on_both_providers(
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: list[str],
+    expected: list[str],
+) -> None:
+    """Compact comparisons like `If x<s then leave it alone.` must reach
+    synthesis intact, while an unfinished SSML opener followed by another `<`
+    must be discarded on both ElevenLabs and the Kokoro fallback."""
+    # 1. ElevenLabs path
+    recorder = _Recorder(_pcm(b"\x10\x00"))
+    voice, _synthesis = _live_voice(monkeypatch, recorder)
+
+    # 2. Kokoro fallback path (ElevenLabs fails with 500 -> Kokoro speaks)
+    fallback_recorder = _Recorder(_refuse(500))
+    fallback_voice, fallback_synthesis = _live_voice(monkeypatch, fallback_recorder)
+
+    async def drive(target: Any, ctx: str) -> None:
+        aggregated: list[str] = []
+        for chunk in chunks:
+            async for agg in target._text_aggregator.aggregate(chunk):
+                aggregated.append(agg.text)
+        flushed = await target._text_aggregator.flush()
+        if flushed is not None and flushed.text:
+            aggregated.append(flushed.text)
+        for sentence in aggregated:
+            async for _ in target.run_tts(sentence, ctx):
+                pass
+        assert target._speech is not None
+        await target._speech.aclose()
+
+    async def scenario() -> None:
+        await drive(voice, "ctx-el")
+        await drive(fallback_voice, "ctx-kokoro")
+
+    asyncio.run(scenario())
+    assert [str(body["text"]) for body in _wire(recorder)] == expected
+    assert [request["text"] for request in fallback_synthesis.requests] == expected
+
+
 def test_slow_billing_recorder_never_delays_unrelated_call_cleanup_and_closed_loops_gc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -4292,11 +4292,74 @@ def _is_standalone_tts(context_id: str | None) -> bool:
 _TTS_USAGE_REPORT_MAX_PENDING: Final = 64
 _TTS_MARKUP_BUFFER_MAX: Final = 512
 _TAG_PREFIX_START: Final = re.compile(r"^[<＜](?:$|/|/?[^\W\d_])")
-_SSML_OPEN_PREFIX: Final = re.compile(
-    r"^[<＜]/?\s*(?:break|phoneme|speak|prosody|emphasis|say-as|sub|audio|voice|lang|mark|"
-    r"p|s|w|lexicon|metadata|desc|token|lookup)(?=[\s/>＞]|$)",
+_SSML_OPEN_HEAD: Final = re.compile(
+    r"^[<＜](/\s*)?(break|phoneme|speak|prosody|emphasis|say-as|sub|audio|voice|lang|mark|"
+    r"p|s|w|lexicon|metadata|desc|token|lookup)(?=[\s/]|$)",
     re.IGNORECASE,
 )
+_SSML_SINGLE_TAGS: Final = frozenset({"p", "s", "w"})
+_SSML_ATTR_NAME: Final = re.compile(r"[A-Za-z_:][\w:.-]*")
+
+
+def _is_unterminated_ssml(pending: str, *, after_word: bool) -> bool:
+    """True when `pending` is a truncated SSML tag rather than a comparison like `x<s then...`."""
+    head = _SSML_OPEN_HEAD.match(pending)
+    if head is None:
+        return False
+    is_close = head.group(1) is not None
+    tag_name = head.group(2).lower()
+    rest = pending[head.end() :]
+    if is_close:
+        return rest.strip() == ""
+    stripped_rest = rest.strip()
+    if stripped_rest in ("", "/"):
+        if after_word:
+            return False
+        if tag_name in _SSML_SINGLE_TAGS and "/" not in stripped_rest:
+            return False
+        return True
+    if after_word and tag_name in _SSML_SINGLE_TAGS:
+        return False
+    pos = head.end()
+    length = len(pending)
+    attr_count = 0
+    while pos < length:
+        while pos < length and pending[pos].isspace():
+            pos += 1
+        if pos == length:
+            return attr_count > 0
+        if pending[pos] == "/":
+            return attr_count > 0 and pending[pos + 1 :].strip() == ""
+        name_match = _SSML_ATTR_NAME.match(pending, pos)
+        if name_match is None:
+            return False
+        pos = name_match.end()
+        while pos < length and pending[pos].isspace():
+            pos += 1
+        if pos == length:
+            return attr_count > 0
+        if pending[pos] != "=":
+            return False
+        pos += 1
+        attr_count += 1
+        while pos < length and pending[pos].isspace():
+            pos += 1
+        if pos == length:
+            return True
+        if pending[pos] in "\"'":
+            close_idx = pending.find(pending[pos], pos + 1)
+            if close_idx == -1:
+                return True
+            pos = close_idx + 1
+            if pos < length and not (pending[pos].isspace() or pending[pos] == "/"):
+                return False
+        else:
+            val_start = pos
+            while pos < length and not pending[pos].isspace() and pending[pos] not in "\"'<>＜＞":
+                pos += 1
+            if pos == val_start:
+                return False
+    return attr_count > 0
 
 
 class _TTSUsageDrain:
@@ -4438,6 +4501,15 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
         out: list[str] = []
         for ch in chunk:
             if self._discarding_ssml:
+                if ch in "<＜":
+                    self._modified_current = True
+                    if self._last_char and not self._last_char.isspace():
+                        out.append(" ")
+                        self._last_char = " "
+                    self._clear_pending()
+                    self._opened_after_word = False
+                    self._pending_tag = ch
+                    continue
                 if self._in_quote is not None:
                     if ch == self._in_quote:
                         self._in_quote = None
@@ -4457,12 +4529,29 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                     self._discard_last_non_ws = ch
                 continue
             if self._pending_tag:
+                if ch in "<＜":
+                    if _is_unterminated_ssml(
+                        self._pending_tag, after_word=self._opened_after_word
+                    ):
+                        self._modified_current = True
+                        if self._last_char and not self._last_char.isspace():
+                            out.append(" ")
+                            self._last_char = " "
+                    else:
+                        out.append(self._pending_tag)
+                        self._last_char = self._pending_tag[-1]
+                    self._clear_pending()
+                    self._opened_after_word = self._last_char.isalnum() or self._last_char == "_"
+                    self._pending_tag = ch
+                    continue
                 if self._in_quote is not None:
                     self._pending_tag += ch
                     if ch == self._in_quote:
                         self._in_quote = None
                     elif len(self._pending_tag) > _TTS_MARKUP_BUFFER_MAX:
-                        if _SSML_OPEN_PREFIX.match(self._pending_tag):
+                        if _is_unterminated_ssml(
+                            self._pending_tag, after_word=self._opened_after_word
+                        ):
                             self._enter_ssml_discard()
                         else:
                             out.append(self._pending_tag)
@@ -4472,12 +4561,6 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                 if ch in "\"'" and self._pending_tag.rstrip().endswith("="):
                     self._pending_tag += ch
                     self._in_quote = ch
-                    continue
-                if ch in "<＜":
-                    out.append(self._pending_tag)
-                    self._last_char = self._pending_tag[-1]
-                    self._opened_after_word = self._last_char.isalnum() or self._last_char == "_"
-                    self._pending_tag = ch
                     continue
                 self._pending_tag += ch
                 if ch in ">＞":
@@ -4490,7 +4573,9 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                     self._last_char = ch
                     self._clear_pending()
                 elif len(self._pending_tag) > _TTS_MARKUP_BUFFER_MAX:
-                    if _SSML_OPEN_PREFIX.match(self._pending_tag):
+                    if _is_unterminated_ssml(
+                        self._pending_tag, after_word=self._opened_after_word
+                    ):
                         self._enter_ssml_discard()
                     else:
                         out.append(self._pending_tag)
@@ -4521,7 +4606,8 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
     def _finish_aggregation(self, item: Aggregation) -> Aggregation:
         if not self._modified_current:
             return item
-        self._modified_current = False
+        if not self._inner.text.text:
+            self._modified_current = False
         return Aggregation(text=clean_neutralized_spacing(item.text), type=item.type)
 
     async def aggregate(self, text: str) -> AsyncIterator[Aggregation]:
@@ -4534,12 +4620,18 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
     async def flush(self) -> Aggregation | None:
         pending = self._pending_tag
         was_discarding = self._discarding_ssml
+        opened_after_word = self._opened_after_word
         self._clear_pending()
         self._last_char = ""
-        if was_discarding or (pending and _SSML_OPEN_PREFIX.match(pending) is not None):
+        if was_discarding or (
+            pending and _is_unterminated_ssml(pending, after_word=opened_after_word)
+        ):
             self._modified_current = True
             flushed = await self._inner.flush()
-            return self._finish_aggregation(flushed) if flushed is not None else None
+            if flushed is None:
+                self._modified_current = False
+                return None
+            return self._finish_aggregation(flushed)
         if pending:
             completed: list[Aggregation] = [
                 item async for item in self._inner.aggregate(pending)
@@ -4553,9 +4645,15 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                     self._modified_current = False
                     return None
                 return self._finish_aggregation(Aggregation(text=joined, type=completed[-1].type))
-            return self._finish_aggregation(flushed) if flushed is not None else None
+            if flushed is None:
+                self._modified_current = False
+                return None
+            return self._finish_aggregation(flushed)
         flushed = await self._inner.flush()
-        return self._finish_aggregation(flushed) if flushed is not None else None
+        if flushed is None:
+            self._modified_current = False
+            return None
+        return self._finish_aggregation(flushed)
 
     async def handle_interruption(self) -> None:
         self._clear_pending()
