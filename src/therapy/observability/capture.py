@@ -252,6 +252,7 @@ class AttemptHandle:
                 retry_count=error.retry_attempt if error else 0,
                 status_class=_status_class(error.http_status if error else 200),
                 client_turn_id=self.client_turn_id,
+                error_type=error.provider_type if error else None,
             )
 
     def _duration_ms(self) -> float | None:
@@ -484,6 +485,7 @@ class CaptureService:
         retry_count: int = 0,
         status_class: str = "2xx",
         client_turn_id: str | None = None,
+        error_type: str | None = None,
     ) -> None:
         """Content-free broad twin + O2 instruments."""
         emit_event(
@@ -493,6 +495,7 @@ class CaptureService:
             operation=record.operation.value,
             outcome=outcome.value,
             duration_ms=duration_ms,
+            error_type=error_type,
             retry_count=retry_count,
             turn_id=client_turn_id,
             trace_context=TraceContext(record.trace_id, record.span_id),

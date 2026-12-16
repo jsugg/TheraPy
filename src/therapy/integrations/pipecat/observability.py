@@ -67,6 +67,7 @@ from therapy.inference_routing import report_llm_usage
 from therapy.observability import clock
 from therapy.observability.capture import AttemptHandle, capture_service
 from therapy.observability.interactions import (
+    InteractionError,
     InteractionRequest,
     InteractionResponse,
     JsonValue,
@@ -306,6 +307,7 @@ class InteractionCaptureObserver(BaseObserver):
         ) = None
         self._handle: AttemptHandle | None = None
         self._completion_parts: list[str] = []
+        self._failure: InteractionError | None = None
 
     async def on_process_frame(self, data: FrameProcessed) -> None:
         if (
@@ -347,9 +349,15 @@ class InteractionCaptureObserver(BaseObserver):
                     InteractionEventKind.STREAM_DELTA, {"delta": frame.text}
                 )
             elif (
+                isinstance(frame, ErrorFrame)
+                and data.source is self._llm
+                and self._handle is not None
+            ):
+                self._failure = _attempt_failure(frame)
+            elif (
                 isinstance(frame, LLMFullResponseEndFrame) and data.source is self._llm
             ):
-                await self._finish_success()
+                await self._finish()
             elif isinstance(frame, InterruptionFrame) and self._llm in (
                 data.source,
                 data.destination,
@@ -403,6 +411,7 @@ class InteractionCaptureObserver(BaseObserver):
             ),
         )
         self._completion_parts = []
+        self._failure = None
         self._handle = await service.start_attempt(
             operation=InteractionOperation.REPLY,
             provider=self._provider,
@@ -422,9 +431,20 @@ class InteractionCaptureObserver(BaseObserver):
             pc_id=self._pc_id,
         )
 
-    async def _finish_success(self) -> None:
+    async def _finish(self) -> None:
         handle, self._handle = self._handle, None
+        failure, self._failure = self._failure, None
         if handle is None:
+            return
+        if failure is not None:
+            await handle.fail(
+                failure,
+                {
+                    "capture_seam": "pipecat-frame-boundary",
+                    "delta_count": len(self._completion_parts),
+                },
+                finish_class="rate_limit" if failure.http_status == 429 else "provider_error",
+            )
             return
         completion = "".join(self._completion_parts)
         await handle.succeed(
@@ -441,6 +461,7 @@ class InteractionCaptureObserver(BaseObserver):
 
     async def _finish_incomplete(self, reason: str) -> None:
         self._pending_request = None
+        self._failure = None
         handle, self._handle = self._handle, None
         if handle is None:
             return
@@ -714,22 +735,70 @@ def _provider_denial(error: ErrorFrame) -> ProviderDenied | None:
     return None
 
 
+#: ErrorFrame metadata that keeps the failure's class and HTTP status after the
+#: exception itself is dropped for privacy.
+_ERROR_TYPE = "therapy.error_type"
+_ERROR_STATUS = "therapy.error_status"
+
+
+def _attempt_failure(error: ErrorFrame) -> InteractionError:
+    status = error.metadata.get(_ERROR_STATUS, getattr(error.exception, "status_code", None))
+    status = status if type(status) is int else None
+    error_type = error.metadata.get(_ERROR_TYPE) or type(error.exception or error).__name__
+    return InteractionError(status, error_type, str(status) if status else None, None, 0, None)
+
+
+async def _observe_provider_failure(
+    service: object,
+    observer: InteractionCaptureObserver,
+    error: ErrorFrame,
+) -> None:
+    """Deliver a sanitized ErrorFrame through the same ordered observer queue
+    (`WorkerObserver`) as `LLMFullResponseStartFrame` and `LLMFullResponseEndFrame`
+    so a slow journal open never races past failure recording."""
+    target_observer = getattr(service, "_observer", None)
+    if target_observer is None or not callable(getattr(target_observer, "on_push_frame", None)):
+        target_observer = observer
+    clock_obj = getattr(service, "_clock", None)
+    get_time = getattr(clock_obj, "get_time", None)
+    raw_ts = get_time() if callable(get_time) else 0
+    timestamp = raw_ts if isinstance(raw_ts, int) else 0
+    await cast(BaseObserver, target_observer).on_push_frame(
+        FramePushed(
+            source=cast(Any, service),
+            destination=cast(Any, service),
+            frame=error,
+            direction=FrameDirection.UPSTREAM,
+            timestamp=timestamp,
+        )
+    )
+
+
 def _sanitize_provider_errors(
     service: object,
     on_provider_denied: Callable[[ProviderDenied], Awaitable[str]] | None,
+    *,
+    on_error: Callable[[ErrorFrame], Awaitable[None]] | None = None,
 ) -> None:
     emit = getattr(service, "push_error_frame", None)
     push = getattr(service, "push_frame", None)
     if not callable(emit) or not callable(push):
         return
     emit_error = cast(Callable[[ErrorFrame], Awaitable[None]], emit)
-    push_frame = cast(Callable[[Frame], Awaitable[None]], push)
     handled: ContextVar[bool] = ContextVar("provider_denial_handled", default=False)
     process = getattr(service, "process_frame", None)
+    target = cast(Any, service)
 
     async def error_frame(error: ErrorFrame) -> None:
         denial = _provider_denial(error)
         status = getattr(error.exception, "status_code", None)
+        if type(status) is not int and isinstance(denial, ProviderQuotaOrAuthError):
+            status = denial.status
+        if error.exception is not None:
+            error.metadata[_ERROR_TYPE] = type(error.exception).__name__
+        elif denial is not None:
+            error.metadata[_ERROR_TYPE] = type(denial).__name__
+        error.metadata[_ERROR_STATUS] = status
         error.error = (
             f"LLM provider returned HTTP {status}"
             if type(status) is int and 400 <= status <= 599
@@ -740,12 +809,13 @@ def _sanitize_provider_errors(
             if not handled.get():
                 handled.set(True)
                 text = await on_provider_denied(denial)
-                await push_frame(LLMFullResponseStartFrame())
-                await push_frame(LLMTextFrame(text))
+                await target.push_frame(LLMFullResponseStartFrame())
+                if on_error is not None:
+                    await on_error(error)
+                await target.push_frame(LLMTextFrame(text))
             return
         await emit_error(error)
 
-    target = cast(Any, service)
     target.push_error_frame = error_frame
     if callable(process):
         handle = cast(Callable[[Frame, FrameDirection], Awaitable[None]], process)
@@ -758,6 +828,31 @@ def _sanitize_provider_errors(
                 handled.reset(token)
 
         target.process_frame = process_frame
+
+
+def _record_completion_timeouts(
+    service: object, on_error: Callable[[ErrorFrame], Awaitable[None]]
+) -> None:
+    """Pipecat catches httpx.TimeoutException on LLM streams and invokes
+    `on_completion_timeout` (async task, no ErrorFrame) right before pushing
+    `LLMFullResponseEndFrame`; enqueue the failure on the ordered observer queue
+    before `LLMFullResponseEndFrame` so the attempt fails instead of journaling
+    as a success."""
+    call_handler = getattr(service, "_call_event_handler", None)
+    if not callable(call_handler):
+        return
+    base_call = cast(Callable[..., Awaitable[None]], call_handler)
+
+    async def call_event_handler(
+        event_name: str, *args: Any, **kwargs: Any
+    ) -> None:
+        if event_name == "on_completion_timeout":
+            frame = ErrorFrame(error="LLM provider request timed out")
+            frame.metadata[_ERROR_TYPE] = "TimeoutException"
+            await on_error(frame)
+        await base_call(event_name, *args, **kwargs)
+
+    cast(Any, service)._call_event_handler = call_event_handler
 
 
 def _exclude_request_notes_from_provider_telemetry(llm_service: object) -> None:
@@ -858,8 +953,14 @@ def build_task_telemetry(
         route_id=route_id,
         requested_model=requested_model,
     )
+    async def observe_error(error: ErrorFrame) -> None:
+        await _observe_provider_failure(llm_service, observer, error)
+
     _exclude_request_notes_from_provider_telemetry(llm_service)
-    _sanitize_provider_errors(llm_service, on_provider_denied)
+    _sanitize_provider_errors(
+        llm_service, on_provider_denied, on_error=observe_error
+    )
+    _record_completion_timeouts(llm_service, observe_error)
     tracing = state().enabled
     return {
         "enable_tracing": tracing,
