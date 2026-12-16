@@ -27,7 +27,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapp
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 import httpx
 import numpy as np
@@ -77,24 +77,12 @@ _SSML_MULTI_TAG_NAMES: Final = (
     r"lexicon|metadata|desc|token|lookup)"
 )
 _SSML_SINGLE_TAG_NAMES: Final = r"(?:p|s|w)"
+SSML_SINGLE_TAGS: Final = frozenset({"p", "s", "w"})
 _SSML_ATTR: Final = r"""\s+[A-Za-z_:][\w:.-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>]+)"""
-_SSML_TAG: Final = re.compile(
-    rf"</\s*{_SSML_MULTI_TAG_NAMES}\s*>"
-    rf"|<{_SSML_MULTI_TAG_NAMES}(?:{_SSML_ATTR})*\s*/?>"
-    rf"|<{_SSML_SINGLE_TAG_NAMES}(?:{_SSML_ATTR})+\s*/?>"
-    rf"|<{_SSML_SINGLE_TAG_NAMES}\s*/>",
-    re.IGNORECASE | re.ASCII,
-)
-_SSML_PAIRED_SINGLE: Final = re.compile(
-    rf"<({_SSML_SINGLE_TAG_NAMES})\s*>((?:(?!<\1\s*>).)*?)</\s*\1\s*>",
-    re.IGNORECASE | re.ASCII | re.DOTALL,
-)
-_SSML_CLOSE_SINGLE: Final = re.compile(
-    rf"</\s*{_SSML_SINGLE_TAG_NAMES}\s*>",
-    re.IGNORECASE | re.ASCII,
-)
-_SSML_LEADING_SINGLE: Final = re.compile(
-    rf"(^|(?<=[.!?])\s+)(?:<{_SSML_SINGLE_TAG_NAMES}\s*>\s*)+",
+_SSML_ANY_TAG: Final = re.compile(
+    rf"</\s*(?P<close>{_SSML_MULTI_TAG_NAMES}|{_SSML_SINGLE_TAG_NAMES})\s*>"
+    rf"|<(?P<open>{_SSML_MULTI_TAG_NAMES}|{_SSML_SINGLE_TAG_NAMES})"
+    rf"(?P<attrs>(?:{_SSML_ATTR})*)\s*(?P<self>/)?>",
     re.IGNORECASE | re.ASCII,
 )
 _ANGLE_OPEN_TAG: Final = re.compile(r"(?<!\w)<([^\W\d_][\w'-]+)\s*/?>")
@@ -166,25 +154,71 @@ def _trim_url_suffix(raw: str) -> tuple[str, str]:
     return raw[:end], raw[end:]
 
 
-def strip_single_ssml(text: str) -> str:
-    """Strip paired, closing, or sentence-leading bare `<s>`/`<p>`/`<w>` SSML tags
-    while keeping inline comparisons like `If x <s>z.` and `If x<s>z.` intact."""
+def parse_ssml_tag(tag: str) -> tuple[Literal["open", "self", "close"], str, bool] | None:
+    """Classify one closed `<...>` token as an SSML open, self-closing, or close tag."""
+    match = _SSML_ANY_TAG.fullmatch(tag.translate(_FULLWIDTH))
+    if match is None:
+        return None
+    if (close_name := match.group("close")) is not None:
+        return ("close", close_name.lower(), False)
+    open_name = match.group("open")
+    assert open_name is not None
+    has_attrs = bool(match.group("attrs"))
+    kind: Literal["open", "self"] = "self" if match.group("self") is not None else "open"
+    return (kind, open_name.lower(), has_attrs)
+
+
+def strip_ssml(text: str) -> str:
+    """Single-pass stack-based SSML stripper.
+
+    Multi-letter SSML tags, attributed/self-closing single-letter tags, and
+    closing tags are always stripped. Bare single-letter openers (`<s>`, `<p>`,
+    `<w>`) are stripped only when matched on the stack by their closing tag,
+    preserving inline comparisons like `If x <s>z.` and
+    `If x <s>z, <s xml:lang="en-US">pause</s>.`.
+    """
     folded = text.translate(_FULLWIDTH)
-    stripped = folded
-    while True:
-        updated = _SSML_PAIRED_SINGLE.sub(r" \2 ", stripped)
-        if updated == stripped:
-            break
-        stripped = updated
-    stripped = _SSML_CLOSE_SINGLE.sub(" ", stripped)
-    stripped = _SSML_LEADING_SINGLE.sub(r"\1 ", stripped)
-    return text if stripped == folded else stripped
+    remove: list[tuple[int, int]] = []
+    stack: list[tuple[str, tuple[int, int] | None]] = []
+    for match in _SSML_ANY_TAG.finditer(folded):
+        if (close_name := match.group("close")) is not None:
+            tag = close_name.lower()
+            remove.append(match.span())
+            for idx in range(len(stack) - 1, -1, -1):
+                if stack[idx][0] == tag:
+                    _, deferred_span = stack.pop(idx)
+                    if deferred_span is not None:
+                        remove.append(deferred_span)
+                    break
+            continue
+        open_name = match.group("open")
+        assert open_name is not None
+        tag = open_name.lower()
+        has_attrs = bool(match.group("attrs"))
+        is_self = match.group("self") is not None
+        if tag in SSML_SINGLE_TAGS and not has_attrs and not is_self:
+            stack.append((tag, match.span()))
+        else:
+            remove.append(match.span())
+            if not is_self:
+                stack.append((tag, None))
+    if not remove:
+        return text
+    remove.sort()
+    parts: list[str] = []
+    cursor = 0
+    for start, end in remove:
+        parts.append(text[cursor:start])
+        parts.append(" ")
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def strip_angle_markup(text: str, *, after_word: bool = False) -> str:
     """Strip SSML tags and standalone angle-bracket directives while keeping comparisons like x<y>z."""
     folded = text.translate(_FULLWIDTH)
-    stripped = _SSML_TAG.sub(" ", folded)
+    stripped = strip_ssml(folded)
     if not after_word:
         stripped = _ANGLE_OPEN_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
     stripped = _ANGLE_CLOSE_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
@@ -216,8 +250,7 @@ def neutralize_markup(text: str) -> str:
 
     protected = _URL_TOKEN.sub(_stash_url, text)
     folded = protected.translate(_FULLWIDTH)
-    stripped = _SSML_TAG.sub(" ", folded)
-    stripped = strip_single_ssml(stripped)
+    stripped = strip_ssml(folded)
     stripped = _ANGLE_OPEN_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
     stripped = _ANGLE_CLOSE_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
     stripped = "".join(
