@@ -14956,6 +14956,10 @@ class _ThoughtTrackingAdapter(Protocol):
 
     def invalidate_signatures(self, signatures: Iterable[str]) -> None: ...
 
+    def set_adaptive_thinking(self, enabled: bool) -> None: ...
+
+    def consume_drop_block(self) -> bool: ...
+
 
 @cache
 def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
@@ -14984,6 +14988,16 @@ def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
             super().__init__()
             self._thought_bindings: OrderedDict[str, tuple[str, str | None]] = OrderedDict()
             self._invalidated_signatures: OrderedDict[str, None] = OrderedDict()
+            self._adaptive_thinking = False
+            self._needs_drop_block = False
+
+        def set_adaptive_thinking(self, enabled: bool) -> None:
+            self._adaptive_thinking = enabled
+
+        def consume_drop_block(self) -> bool:
+            needed = self._needs_drop_block
+            self._needs_drop_block = False
+            return needed
 
         def record_thought(
             self, signature: str, prefix_fp: str, prev_signature: str | None
@@ -15065,11 +15079,18 @@ def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
             tools: object,
             messages: list[MessageParam],
         ) -> list[MessageParam]:
+            self._needs_drop_block = False
             validated: list[dict[str, object]] = []
             last_kept_signature: str | None = None
             dropped_after_kept = False
-            for raw_msg in messages:
-                msg = deepcopy(dict(raw_msg))
+            raw_dicts: list[dict[str, object]] = [dict(m) for m in messages]
+            open_tool_idx = (
+                len(raw_dicts) - 2
+                if self._adaptive_thinking and _has_open_tool_continuation(raw_dicts)
+                else -1
+            )
+            for idx, raw_dict in enumerate(raw_dicts):
+                msg = deepcopy(raw_dict)
                 content = msg.get("content")
                 if msg.get("role") != "assistant" or not isinstance(content, list):
                     validated.append(msg)
@@ -15105,6 +15126,12 @@ def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
                     expected_prev = sig
                 if valid:
                     last_kept_signature = thinking_sigs[-1]
+                    validated.append(msg)
+                elif idx == open_tool_idx:
+                    # Active tool exchange with adaptive thinking requires its
+                    # thinking block; keep it and ask Anthropic to drop_block
+                    # instead of stripping it locally into an invalid tool_use turn.
+                    self._needs_drop_block = True
                     validated.append(msg)
                 else:
                     if last_kept_signature is not None:
@@ -15174,6 +15201,9 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
         assert key is not None
         import httpx
         from anthropic import AsyncAnthropic
+        from pipecat.adapters.services.anthropic_adapter import (
+            AnthropicLLMInvocationParams,
+        )
         from pipecat.services.anthropic.llm import AnthropicLLMService
 
         from therapy.dialogue.policy_completion import anthropic_messages_endpoint
@@ -15196,6 +15226,18 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
         class RoutedAnthropicLLMService(AnthropicLLMService):
             adapter_class = _signed_thought_adapter()
 
+            def _get_llm_invocation_params(
+                self, context: LLMContext
+            ) -> AnthropicLLMInvocationParams:
+                adapter = cast("_ThoughtTrackingAdapter", self.get_llm_adapter())
+                thinking_cfg: object = self._settings.extra.get("thinking")
+                is_adaptive = (
+                    isinstance(thinking_cfg, dict)
+                    and cast("dict[str, object]", thinking_cfg).get("type") == "adaptive"
+                )
+                adapter.set_adaptive_thinking(is_adaptive)
+                return super()._get_llm_invocation_params(context)
+
             async def _create_message_stream(
                 self, api_call: Callable[..., Awaitable[object]], params: dict[str, object]
             ) -> object:
@@ -15204,16 +15246,31 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                     "Callable[[Callable[..., Awaitable[object]], dict[str, object]], Awaitable[object]]",
                     super()._create_message_stream,  # pyright: ignore[reportUnknownMemberType]
                 )
-                active_params = params
+                active_params = dict(params)
+                used_drop_block = False
+                if adapter.consume_drop_block():
+                    thinking_cfg = active_params.get("thinking")
+                    if (
+                        isinstance(thinking_cfg, dict)
+                        and cast("dict[str, object]", thinking_cfg).get("type") == "adaptive"
+                    ):
+                        used_drop_block = True
+                        active_params["thinking"] = {
+                            **cast("dict[str, object]", thinking_cfg),
+                            "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+                        }
+                        betas = list(cast("Iterable[str]", active_params.get("betas") or ()))
+                        if _THINKING_BINDING_BETA not in betas:
+                            betas.append(_THINKING_BINDING_BETA)
+                        active_params["betas"] = betas
                 sent_messages = cast(
                     "list[Mapping[str, object]]", active_params.get("messages") or []
                 )
                 sent_sigs = _message_thinking_signatures(sent_messages)
-                used_drop_block = False
                 try:
                     stream = await create_stream(api_call, active_params)
                 except Exception as exc:
-                    if not (sent_sigs and _is_prefix_mismatch_400(exc)):
+                    if not (sent_sigs and _is_prefix_mismatch_400(exc)) or used_drop_block:
                         raise
                     adapter.invalidate_signatures(sent_sigs)
                     retry_params = dict(active_params)
@@ -15245,10 +15302,17 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
                     active_params.get("tools"),
                     active_messages,
                 )
-                active_sigs = (
-                    [] if used_drop_block else _message_thinking_signatures(active_messages)
-                )
-                last_sig: str | None = active_sigs[-1] if active_sigs else None
+                if used_drop_block:
+                    prior_sigs = (
+                        _message_thinking_signatures(active_messages[:-2])
+                        if _has_open_tool_continuation(active_messages)
+                        and len(active_messages) >= 2
+                        else []
+                    )
+                    last_sig: str | None = prior_sigs[-1] if prior_sigs else None
+                else:
+                    active_sigs = _message_thinking_signatures(active_messages)
+                    last_sig = active_sigs[-1] if active_sigs else None
 
                 async def _watched_events() -> AsyncIterator[object]:
                     from pipecat.frames.frames import (

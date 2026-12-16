@@ -1267,3 +1267,157 @@ def test_redacted_thinking_is_preserved_and_replayed_on_tool_continuation(
         "".join(frame.text for frame in pushed if isinstance(frame, LLMTextFrame))
         == REPLY
     )
+
+
+def test_memory_edit_between_tool_use_and_tool_result_recovers_active_tool_exchange(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If memory changes AFTER Claude emits thinking + tool_use and BEFORE
+    tool_result is dispatched, the active tool exchange must NOT strip its
+    required thinking block and fail with HTTP 400; instead it must send the
+    block with prefix_mismatch_behavior='drop_block' + beta header, and the
+    following turn must stay valid without drop_block."""
+    from pipecat.adapters.schemas.function_schema import FunctionSchema
+    from pipecat.adapters.schemas.tools_schema import ToolsSchema
+
+    from therapy.integrations.pipecat.dialogue_context import DialogueContext
+    from therapy.knowledge.context import MEMORY_MARKER
+
+    sig_tool = "EqQBCkYIBxgCKkBmidTool1"
+    sig_after = "EqQBCkYIBxgCKkBmidTool2"
+    sig_next = "EqQBCkYIBxgCKkBmidTool3"
+    service, requests, pushed = _prefix_checking_service(
+        monkeypatch,
+        "claude-opus-5-5",
+        [
+            (sig_tool, _turn_with_tool_use("claude-opus-5-5", sig_tool, "toolu_mid_1")),
+            (
+                sig_after,
+                _turn_with_omitted_thinking("claude-opus-5-5").replace(
+                    SIGNATURE, sig_after
+                ),
+            ),
+            (
+                sig_next,
+                _turn_with_omitted_thinking("claude-opus-5-5").replace(
+                    SIGNATURE, sig_next
+                ),
+            ),
+        ],
+    )
+
+    async def _skip_tool_exec(_calls: object) -> None:
+        return None
+
+    monkeypatch.setattr(service, "run_function_calls", _skip_tool_exec)
+    tools = ToolsSchema(
+        standard_tools=[
+            FunctionSchema(
+                name="lookup_note",
+                description="Look up a note",
+                properties={"topic": {"type": "string"}},
+                required=["topic"],
+            )
+        ]
+    )
+    context = DialogueContext(
+        LLMContext(
+            messages=[
+                {"role": "system", "content": "Persona."},
+                {"role": "system", "content": f"{MEMORY_MARKER}\nmemory before tool"},
+            ],
+            tools=tools,
+        )
+    )
+    context.set_tools(tools)
+    context.install_words(1, "user", "Veja minha nota.")
+
+    async def scenario() -> None:
+        # Request 1: emits sig_tool + tool_use
+        await service.process_frame(
+            LLMContextFrame(context=context), FrameDirection.DOWNSTREAM
+        )
+        aggregator = LLMAssistantAggregator(context)
+        for frame in pushed:
+            if isinstance(frame, LLMThoughtStartFrame):
+                await aggregator._handle_thought_start(frame)  # pyright: ignore[reportPrivateUsage]
+            elif isinstance(frame, LLMThoughtTextFrame):
+                await aggregator._handle_thought_text(frame)  # pyright: ignore[reportPrivateUsage]
+            elif isinstance(frame, LLMThoughtEndFrame):
+                await aggregator._handle_thought_end(frame)  # pyright: ignore[reportPrivateUsage]
+        context.add_message(
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "toolu_mid_1",
+                        "type": "function",
+                        "function": {
+                            "name": "lookup_note",
+                            "arguments": '{"topic":"sleep"}',
+                        },
+                    }
+                ],
+            }
+        )
+        # Memory edit occurs BETWEEN tool_use and tool_result, invalidating sig_tool's prefix!
+        context.set_messages(
+            pipeline._replace_pipecat_context(  # pyright: ignore[reportPrivateUsage]
+                context.get_messages(), f"{MEMORY_MARKER}\nmemory changed mid-tool"
+            )
+        )
+        context.add_message(
+            {
+                "role": "tool",
+                "tool_call_id": "toolu_mid_1",
+                "content": "Dormiu 8 horas.",
+            }
+        )
+        pushed.clear()
+
+        # Request 2 (tool continuation): MUST succeed using drop_block without stripping thinking
+        await service.process_frame(
+            LLMContextFrame(context=context), FrameDirection.DOWNSTREAM
+        )
+        assert not [frame for frame in pushed if isinstance(frame, ErrorFrame)]
+        assert (
+            "".join(frame.text for frame in pushed if isinstance(frame, LLMTextFrame))
+            == REPLY
+        )
+        await _store_like_the_assistant_aggregator(context, pushed)
+        pushed.clear()
+
+        # Request 3 (normal next user turn): sig_tool is now stripped locally and sig_after replays cleanly
+        context.install_words(2, "user", "Obrigado.")
+        await service.process_frame(
+            LLMContextFrame(context=context), FrameDirection.DOWNSTREAM
+        )
+
+    asyncio.run(scenario())
+
+    assert not [frame for frame in pushed if isinstance(frame, ErrorFrame)]
+    assert len(requests) == 3
+    # Request 2 kept the thinking block for the open tool exchange and sent drop_block
+    req2 = requests[1]
+    assert req2["thinking"].get("block_binding") == {
+        "prefix_mismatch_behavior": "drop_block"
+    }
+    assert req2["messages"][1]["content"][0] == {
+        "type": "thinking",
+        "thinking": "",
+        "signature": sig_tool,
+    }
+    assert req2["messages"][1]["content"][1]["type"] == "tool_use"
+    # Request 3 did NOT need drop_block and preserved sig_after while stripping stale sig_tool
+    req3 = requests[2]
+    assert "block_binding" not in req3["thinking"]
+    assert req3["messages"][1]["content"][0]["type"] == "tool_use"
+    assert req3["messages"][3]["content"][0] == {
+        "type": "thinking",
+        "thinking": "",
+        "signature": sig_after,
+    }
+    assert (
+        "".join(frame.text for frame in pushed if isinstance(frame, LLMTextFrame))
+        == REPLY
+    )
