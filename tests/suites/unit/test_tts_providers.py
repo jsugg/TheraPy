@@ -1698,6 +1698,34 @@ def test_direct_synthesis_and_run_tts_match_streaming_on_deep_nesting_and_fullwi
         assert [request["text"] for request in ko_synth.requests] == ["Breathe now."]
 
 
+def test_markup_aggregator_exposes_buffered_text_and_clears_on_flush_and_interruption(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Muted-reply leak guards read `voice._text_aggregator._text`; it must
+    reflect both inner and sanitizer buffered text and clear to empty on
+    flush() and handle_interruption()."""
+    recorder = _Recorder(_pcm(b"\x10\x00"))
+    voice, _ = _live_voice(monkeypatch, recorder)
+
+    async def scenario() -> None:
+        agg = voice._text_aggregator
+        assert agg._text == ""
+        _ = [item async for item in agg.aggregate("Hello <sub")]
+        assert agg._text == "Hello <sub"
+        await agg.handle_interruption()
+        assert agg._text == ""
+        _ = [item async for item in agg.aggregate("Second <break")]
+        assert agg._text == "Second <break"
+        flushed = await agg.flush()
+        assert flushed is not None
+        assert flushed.text == "Second"
+        assert agg._text == ""
+        assert voice._speech is not None
+        await voice._speech.aclose()
+
+    asyncio.run(scenario())
+
+
 def test_slow_billing_recorder_never_delays_unrelated_call_cleanup_and_closed_loops_gc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

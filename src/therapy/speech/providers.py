@@ -275,6 +275,10 @@ class MarkupStreamSanitizer:
         self._last_char = "a" if after_word else ""
         self._modified = False
 
+    @property
+    def buffered_text(self) -> str:
+        return self._pending
+
     def reset(self) -> None:
         self._clear_pending()
         self._last_char = ""

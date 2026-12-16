@@ -4409,6 +4409,12 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
     def text(self) -> Aggregation:
         return self._inner.text
 
+    @property
+    def _text(self) -> str:
+        inner_text = getattr(self._inner, "_text", None)
+        base = inner_text if isinstance(inner_text, str) else self._inner.text.text
+        return base + self._sanitizer.buffered_text
+
     def _format(self, item: Aggregation, modified: bool) -> Aggregation | None:
         if not modified:
             return item
