@@ -358,6 +358,7 @@ from therapy.speech.providers import (
     KokoroProvider,
     SpeechProvider,
     SpeechProviderError,
+    clean_neutralized_spacing,
     elevenlabs_usage,
     neutralize_markup,
     provider_for_route,
@@ -4289,7 +4290,7 @@ def _is_standalone_tts(context_id: str | None) -> bool:
 
 
 _TTS_USAGE_REPORT_MAX_PENDING: Final = 64
-_TTS_MARKUP_BUFFER_MAX: Final = 256
+_TTS_MARKUP_BUFFER_MAX: Final = 512
 _TAG_PREFIX_START: Final = re.compile(r"^[<＜](?:$|/|/?[^\W\d_])")
 
 
@@ -4297,11 +4298,12 @@ class _TTSUsageDrain:
     """Per-event-loop bounded queue with one sequential background drainer.
 
     A slow or blocked recorder holds at most one background thread and bounds
-    the pending backlog instead of spawning unbounded asyncio tasks.
+    the pending backlog instead of spawning unbounded asyncio tasks. Holds no
+    strong reference to the event loop and removes itself when idle so closed
+    loops are never retained.
     """
 
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
-        self._loop = loop
+    def __init__(self) -> None:
         self._queue: asyncio.Queue[TTSUsageReport] = asyncio.Queue(
             maxsize=_TTS_USAGE_REPORT_MAX_PENDING
         )
@@ -4321,30 +4323,37 @@ class _TTSUsageDrain:
             )
             return
         if self._worker is None or self._worker.done():
-            self._worker = self._loop.create_task(
+            self._worker = asyncio.get_running_loop().create_task(
                 self._run(), name="therapy-tts-usage"
             )
 
     async def _run(self) -> None:
-        while True:
-            try:
-                report = self._queue.get_nowait()
-            except asyncio.QueueEmpty:
-                return
-            try:
-                await run_in_thread(WorkloadClass.BACKGROUND, report_tts_usage, report)
-            except Exception as failure:
-                logger.error("tts usage report failed", exc_info=failure)
-                emit_event(
-                    "tts.usage_report",
-                    severity=logging.WARNING,
-                    component="tts",
-                    operation="usage_report",
-                    outcome="error",
-                    error_type=type(failure).__name__,
-                )
-            finally:
-                self._queue.task_done()
+        try:
+            while True:
+                try:
+                    report = self._queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                try:
+                    await run_in_thread(WorkloadClass.BACKGROUND, report_tts_usage, report)
+                except Exception as failure:
+                    logger.error("tts usage report failed", exc_info=failure)
+                    emit_event(
+                        "tts.usage_report",
+                        severity=logging.WARNING,
+                        component="tts",
+                        operation="usage_report",
+                        outcome="error",
+                        error_type=type(failure).__name__,
+                    )
+                finally:
+                    self._queue.task_done()
+        finally:
+            self._worker = None
+            if self._queue.empty():
+                loop = asyncio.get_running_loop()
+                if _tts_usage_drains.get(loop) is self:
+                    _tts_usage_drains.pop(loop, None)
 
     async def drain(self, timeout_s: float) -> None:
         worker = self._worker
@@ -4369,7 +4378,7 @@ def _report_tts_usage_in_background(report: TTSUsageReport) -> None:
     loop = asyncio.get_running_loop()
     drain = _tts_usage_drains.get(loop)
     if drain is None:
-        drain = _TTSUsageDrain(loop)
+        drain = _TTSUsageDrain()
         _tts_usage_drains[loop] = drain
     drain.enqueue(report)
 
@@ -4383,24 +4392,44 @@ async def drain_tts_usage_reports(timeout_s: float = 5.0) -> None:
 
 class _MarkupSanitizingTextAggregator(BaseTextAggregator):
     """Strip SSML and standalone angle-bracket tags BEFORE sentence splitting so
-    periods inside tag attributes (e.g. `<sub alias=\"Here. Now\">`) never split
-    a sentence into leaked attribute fragments."""
+    periods, quoted `>`, or multiline attributes inside tags never split a
+    sentence into leaked attribute fragments."""
 
     def __init__(self, inner: BaseTextAggregator) -> None:
         super().__init__(aggregation_type=inner.aggregation_type)
         self._inner = inner
         self._pending_tag = ""
         self._opened_after_word = False
+        self._in_quote: str | None = None
         self._last_char = ""
+        self._modified_current = False
 
     @property
     def text(self) -> Aggregation:
         return self._inner.text
 
+    def _clear_pending(self) -> None:
+        self._pending_tag = ""
+        self._opened_after_word = False
+        self._in_quote = None
+
     def _consume_chunk(self, chunk: str) -> str:
         out: list[str] = []
         for ch in chunk:
             if self._pending_tag:
+                if self._in_quote is not None:
+                    self._pending_tag += ch
+                    if ch == self._in_quote:
+                        self._in_quote = None
+                    elif len(self._pending_tag) > _TTS_MARKUP_BUFFER_MAX:
+                        out.append(self._pending_tag)
+                        self._last_char = self._pending_tag[-1]
+                        self._clear_pending()
+                    continue
+                if ch in "\"'":
+                    self._pending_tag += ch
+                    self._in_quote = ch
+                    continue
                 if ch in "<＜":
                     out.append(self._pending_tag)
                     self._last_char = self._pending_tag[-1]
@@ -4409,19 +4438,19 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                     continue
                 self._pending_tag += ch
                 if ch in ">＞":
-                    out.append(strip_angle_markup(self._pending_tag))
+                    cleaned = strip_angle_markup(
+                        self._pending_tag, after_word=self._opened_after_word
+                    )
+                    if cleaned != self._pending_tag:
+                        self._modified_current = True
+                    out.append(cleaned)
                     self._last_char = ch
-                    self._pending_tag = ""
-                    self._opened_after_word = False
+                    self._clear_pending()
                 elif (
-                    ch == "\n"
-                    or len(self._pending_tag) > _TTS_MARKUP_BUFFER_MAX
+                    len(self._pending_tag) > _TTS_MARKUP_BUFFER_MAX
                     or (
                         len(self._pending_tag) == 2
-                        and (
-                            (self._opened_after_word and ch != "/")
-                            or _TAG_PREFIX_START.match(self._pending_tag) is None
-                        )
+                        and _TAG_PREFIX_START.match(self._pending_tag) is None
                     )
                     or (
                         len(self._pending_tag) == 3
@@ -4431,8 +4460,7 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                 ):
                     out.append(self._pending_tag)
                     self._last_char = self._pending_tag[-1]
-                    self._pending_tag = ""
-                    self._opened_after_word = False
+                    self._clear_pending()
             elif ch in "<＜":
                 self._opened_after_word = self._last_char.isalnum() or self._last_char == "_"
                 self._pending_tag = ch
@@ -4441,19 +4469,24 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                 self._last_char = ch
         return "".join(out)
 
+    def _finish_aggregation(self, item: Aggregation) -> Aggregation:
+        if not self._modified_current:
+            return item
+        self._modified_current = False
+        return Aggregation(text=clean_neutralized_spacing(item.text), type=item.type)
+
     async def aggregate(self, text: str) -> AsyncIterator[Aggregation]:
         sanitized = self._consume_chunk(text)
         if not sanitized:
             return
         async for item in self._inner.aggregate(sanitized):
-            yield item
+            yield self._finish_aggregation(item)
 
     async def flush(self) -> Aggregation | None:
         if self._pending_tag:
-            tail, self._pending_tag = self._pending_tag, ""
-            self._opened_after_word = False
+            tail = self._pending_tag
+            self._clear_pending()
             self._last_char = tail[-1]
-            # Feed any unclosed trailing literal fragment into the wrapped aggregator before flushing.
             completed: list[Aggregation] = [
                 item async for item in self._inner.aggregate(tail)
             ]
@@ -4462,20 +4495,24 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
                 joined = " ".join(
                     part.text for part in (*completed, *((flushed,) if flushed else ())) if part.text
                 )
-                return Aggregation(text=joined, type=completed[-1].type) if joined else None
-            return flushed
-        return await self._inner.flush()
+                if not joined:
+                    self._modified_current = False
+                    return None
+                return self._finish_aggregation(Aggregation(text=joined, type=completed[-1].type))
+            return self._finish_aggregation(flushed) if flushed is not None else None
+        flushed = await self._inner.flush()
+        return self._finish_aggregation(flushed) if flushed is not None else None
 
     async def handle_interruption(self) -> None:
-        self._pending_tag = ""
-        self._opened_after_word = False
+        self._clear_pending()
         self._last_char = ""
+        self._modified_current = False
         await self._inner.handle_interruption()
 
     async def reset(self) -> None:
-        self._pending_tag = ""
-        self._opened_after_word = False
+        self._clear_pending()
         self._last_char = ""
+        self._modified_current = False
         await self._inner.reset()
 
 
@@ -4895,7 +4932,6 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         for reporting in reports:
             reporting.cancel()
         await asyncio.gather(*reports, return_exceptions=True)
-        await drain_tts_usage_reports()
 
     def note_words_shown(self, turn_id: int | None, execution_id: str) -> None:
         """A reply's words went on screen without its voice (the text hold ran out).

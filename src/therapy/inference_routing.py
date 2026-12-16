@@ -128,14 +128,10 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def resolve_tts(account_id: str) -> TTSRoute | None:
-    hooks = tuple(
-        hook
-        for policy in extensions.worker_policies()
-        if (hook := policy.resolve_tts) is not None
+    return _resolve(
+        lambda hook=hook: hook(account_id)
+        for hook in extensions.tts_route_resolvers()
     )
-    if not hooks:
-        hooks = extensions.worker_policy_tts_resolvers()
-    return _resolve(lambda hook=hook: hook(account_id) for hook in hooks)
 
 
 def resolve_stt(account_id: str) -> STTRoute | None:

@@ -269,3 +269,60 @@ def test_preferences_match_worker_policy_route_when_registered_only_via_create_w
     monkeypatch.setenv("THERAPY_TTS", "kokoro")
 
     assert client.get("/api/preferences").json()["tts_speed_supported"] is False
+
+
+def test_preferences_agree_with_worker_across_mixed_server_and_worker_only_extensions(
+    client: HttpTestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When extension A registers a server-side resolve_tts (returning None for
+    account B) and extension B registers a worker-only eleven_v4_turbo resolver
+    for account B, HTTP preferences must still report False for account B."""
+    import sys
+    import types
+
+    from therapy import extensions
+    from therapy.extensions import Extension, TTSRoute, WorkerPolicy
+    from therapy.speech.providers import tts_speed_supported
+
+    mod_a = types.ModuleType("_synthetic_ext_a_server_tts")
+    mod_b = types.ModuleType("_synthetic_ext_b_worker_tts")
+
+    def resolve_a(account: str) -> TTSRoute | None:
+        return TTSRoute("kokoro") if account == "acct-a" else None
+
+    def resolve_b(account: str) -> TTSRoute | None:
+        return (
+            TTSRoute("elevenlabs", api_key="sk-worker-b", model="eleven_v4_turbo")
+            if account == "acct-b"
+            else None
+        )
+
+    resolve_a.__module__ = mod_a.__name__
+    resolve_b.__module__ = mod_b.__name__
+
+    def create_ext_a() -> Extension:
+        return Extension(resolve_tts=resolve_a)
+
+    def create_ext_b() -> Extension:
+        return Extension()
+
+    def create_wp_a() -> WorkerPolicy:
+        return WorkerPolicy(resolve_tts=resolve_a)
+
+    def create_wp_b() -> WorkerPolicy:
+        return WorkerPolicy(resolve_tts=resolve_b)
+
+    mod_a.create_extension = create_ext_a  # type: ignore[attr-defined]
+    mod_a.create_worker_policy = create_wp_a  # type: ignore[attr-defined]
+    mod_b.create_extension = create_ext_b  # type: ignore[attr-defined]
+    mod_b.create_worker_policy = create_wp_b  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, mod_a.__name__, mod_a)
+    monkeypatch.setitem(sys.modules, mod_b.__name__, mod_b)
+    monkeypatch.setenv("THERAPY_EXTENSIONS", f"{mod_a.__name__},{mod_b.__name__}")
+    monkeypatch.setattr(extensions, "_extensions", extensions.load_extensions())
+    monkeypatch.setattr(extensions, "_worker_policies", ())
+    monkeypatch.setenv("THERAPY_TTS", "kokoro")
+    del client
+
+    assert tts_speed_supported("acct-a") is True
+    assert tts_speed_supported("acct-b") is False

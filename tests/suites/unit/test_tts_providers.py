@@ -1109,6 +1109,7 @@ def test_env_elevenlabs_bills_when_policy_registers_only_record_tts_usage(
             return [frame async for frame in voice.run_tts("Hello world.", "ctx-env-only")]
         finally:
             await voice.cleanup()
+            await pipeline.drain_tts_usage_reports(timeout_s=5.0)
 
     frames = asyncio.run(scenario())
     assert _audio(frames) == [b"resampled:\x10\x00"]
@@ -1236,3 +1237,111 @@ def test_streamed_ssml_attribute_does_not_split_sentences_into_fragments(
         assert "alias" not in str(req_text)
         assert "Here" not in str(req_text)
         assert "Now" not in str(req_text)
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        (["Take<sub ", 'alias="Here.', ' Now"> a ', "breath</s", "ub>."], ["Take a breath."]),
+        (["<sub ", 'alias="a > b.', ' Next">slow ', "breath</sub>"], ["slow breath"]),
+        (["<sub\n ", 'alias="Here.\n', 'Now">slow ', "breath</sub>"], ["slow breath"]),
+        (["x<", "y>", "z."], ["x<y>z."]),
+    ],
+)
+def test_streamed_ssml_after_word_quoted_gt_and_multiline_attributes_never_leak(
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: list[str],
+    expected: list[str],
+) -> None:
+    recorder = _Recorder(_pcm(b"\x10\x00"))
+    voice, _synthesis = _live_voice(monkeypatch, recorder)
+
+    async def scenario() -> None:
+        aggregated: list[str] = []
+        for chunk in chunks:
+            async for agg in voice._text_aggregator.aggregate(chunk):
+                aggregated.append(agg.text)
+        flushed = await voice._text_aggregator.flush()
+        if flushed is not None and flushed.text:
+            aggregated.append(flushed.text)
+        for sentence in aggregated:
+            async for _ in voice.run_tts(sentence, "ctx-ssml-edge"):
+                pass
+        assert voice._speech is not None
+        await voice._speech.aclose()
+
+    asyncio.run(scenario())
+    assert [body["text"] for body in _wire(recorder)] == expected
+
+
+def test_slow_billing_recorder_never_delays_unrelated_call_cleanup_and_closed_loops_gc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gc
+    import threading
+    import weakref
+
+    from therapy import extensions
+    from therapy.extensions import TTSUsageReport, WorkerPolicy
+
+    entered, release = threading.Event(), threading.Event()
+    recorded: list[str] = []
+
+    def slow_record(report: TTSUsageReport) -> None:
+        if report.attempt_id == "blocked-call-a":
+            entered.set()
+            release.wait(5)
+        recorded.append(report.attempt_id)
+
+    monkeypatch.setattr(extensions, "_extensions", ())
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(record_tts_usage=slow_record),))
+
+    def _mk(attempt_id: str) -> TTSUsageReport:
+        return TTSUsageReport(
+            account_id="acct-a",
+            attempt_id=attempt_id,
+            provider="elevenlabs",
+            model="eleven_v4_turbo",
+            credential_ref="k",
+            route_id="r",
+            route_stamp="s",
+            characters=5,
+            provider_cost_units=1.0,
+            provider_request_id=None,
+        )
+
+    voice_b, _synthesis = _live_voice(monkeypatch, _Recorder(_pcm(b"\x10\x00")))
+
+    async def teardown_while_blocked() -> None:
+        pipeline._report_tts_usage_in_background(_mk("blocked-call-a"))
+        await asyncio.to_thread(entered.wait, 2)
+        try:
+            # Unrelated call B cleanup must NOT wait for call A's blocked receipt!
+            await asyncio.wait_for(voice_b.cleanup(), timeout=0.5)
+        finally:
+            release.set()
+            await pipeline.drain_tts_usage_reports(timeout_s=5.0)
+
+    asyncio.run(teardown_while_blocked())
+    assert "blocked-call-a" in recorded
+
+    # P3: Closed event loops must not be retained by _tts_usage_drains after draining.
+    def _record_id(report: TTSUsageReport) -> None:
+        recorded.append(report.attempt_id)
+
+    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(record_tts_usage=_record_id),))
+    loop_refs: list[weakref.ReferenceType[asyncio.AbstractEventLoop]] = []
+    for idx in range(3):
+        loop = asyncio.new_event_loop()
+        loop_refs.append(weakref.ref(loop))
+        try:
+            async def _one(tag: str = f"gc-{idx}") -> None:
+                pipeline._report_tts_usage_in_background(_mk(tag))
+                await pipeline.drain_tts_usage_reports(timeout_s=5.0)
+
+            loop.run_until_complete(_one())
+        finally:
+            loop.close()
+        del loop
+    gc.collect()
+    assert [ref() for ref in loop_refs] == [None, None, None]

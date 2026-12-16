@@ -72,9 +72,10 @@ _VOICE_SETTINGS: Final = {
     "style": 0.0,
     "use_speaker_boost": True,
 }
+_SSML_ATTR_BODY: Final = r'(?:"[^"]*"|\'[^\']*\'|[^<>"\'])*'
 _SSML_TAG: Final = re.compile(
     r"</?\s*(?:break|phoneme|speak|prosody|emphasis|say-as|sub|audio|voice|lang|mark|"
-    r"p|s|w|lexicon|metadata|desc|token|lookup)\b[^<>]*>",
+    r"p|s|w|lexicon|metadata|desc|token|lookup)\b" + _SSML_ATTR_BODY + r">",
     re.IGNORECASE,
 )
 _ANGLE_OPEN_TAG: Final = re.compile(r"(?<!\w)<([^\W\d_][\w\s'-]*?)\s*/?>")
@@ -146,13 +147,20 @@ def _trim_url_suffix(raw: str) -> tuple[str, str]:
     return raw[:end], raw[end:]
 
 
-def strip_angle_markup(text: str) -> str:
+def strip_angle_markup(text: str, *, after_word: bool = False) -> str:
     """Strip SSML tags and standalone angle-bracket directives while keeping comparisons like x<y>z."""
     folded = text.translate(_FULLWIDTH)
     stripped = _SSML_TAG.sub(" ", folded)
-    stripped = _ANGLE_OPEN_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
+    if not after_word:
+        stripped = _ANGLE_OPEN_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
     stripped = _ANGLE_CLOSE_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
     return text if stripped == folded else stripped
+
+
+def clean_neutralized_spacing(text: str) -> str:
+    """Collapse whitespace left by stripped markup and tighten space around punctuation."""
+    collapsed = " ".join(text.split())
+    return _SPACE_AFTER_OPENING.sub(r"\1", _SPACE_BEFORE_CLOSING.sub(r"\1", collapsed))
 
 
 def neutralize_markup(text: str) -> str:

@@ -142,8 +142,8 @@ from therapy.extensions import (
     load_extensions,
     run_extensions,
     safety_action_turns,
+    tts_route_resolvers,
     worker_policies,
-    worker_policy_tts_resolvers,
 )
 from therapy.inference_routing import canonical_account_id
 from therapy.lifecycle import (
@@ -1284,6 +1284,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             try:
                 await close_llm_clients()
             finally:
+                pipeline_mod = sys.modules.get("therapy.integrations.pipecat.pipeline")
+                drain_tts = getattr(pipeline_mod, "drain_tts_usage_reports", None)
+                if callable(drain_tts):
+                    await cast(Callable[[], Awaitable[None]], drain_tts)()
                 await reader.close()
         finally:
             _let_go_of_the_data_dir()
@@ -6173,7 +6177,7 @@ def set_accessibility_preferences(body: AccessibilityPreferencesPatch) -> dict[s
 
 
 def _speech_speed_supported(store: MemoryStore, owner: str) -> bool:
-    if worker_policies() or worker_policy_tts_resolvers():
+    if worker_policies() or tts_route_resolvers():
         owner = canonical_account_id(owner, store.data_dir)
     return tts_speed_supported(owner)
 
