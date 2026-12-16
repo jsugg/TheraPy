@@ -59,11 +59,14 @@ def warm_up_stream_model(model: StreamModel) -> None:
     """Exercise frontend, step, and head graphs once before announcing serving."""
     session = model.open_stream(language=None)
     try:
-        session.push_pcm(_warmup_sine(), sample_rate_hz=RATE)
         try:
-            _final_record(session, None, None)
-        except Exception:
+            session.push_pcm(_warmup_sine(), sample_rate_hz=RATE)
+            record = _final_record(session, None, None)
+            if record.get("status") == "model_error":
+                raise RuntimeError("SER streaming warm-up returned model_error")
+        except BaseException:
             session.cancel()
+            raise
     finally:
         session.close()
 
@@ -587,6 +590,16 @@ def _is_non_streaming_artifact_error(api: Any, exc: BaseException) -> bool:
     return isinstance(exc, load_error) and "requires a streaming model artifact" in str(exc)
 
 
+def _is_profile_mismatch_error(api: Any, exc: BaseException) -> bool:
+    load_error = getattr(api, "AnalysisModelLoadError", None)
+    if not isinstance(load_error, type) or not issubclass(load_error, BaseException):
+        return False
+    return isinstance(exc, load_error) and (
+        type(exc).__name__ == "ModelProfileMismatch"
+        or "does not match the requested profile" in str(exc)
+    )
+
+
 def load_ser_analyzers(
     options: Mapping[str, Any], *, limit: int = 1
 ) -> tuple[StreamModel | None, BatchModel | None, Callable[[], None]]:
@@ -599,41 +612,66 @@ def load_ser_analyzers(
     api = importlib.import_module("ser.api")
     stream = getattr(api, "StreamingAnalyzer", None)
     config = getattr(api, "StreamConfig", None)
-    profile = options.get("profile", "medium")
+    profile_configured = bool(options.get("profile_configured", "profile" in options))
+    batch_profile = options.get("profile", "medium")
+    model_path = options.get("model_path")
     common = {
         "min_duration_s": options.get("min_duration_s", 0.3),
         "max_duration_s": options.get("max_duration_s", 120.0),
         "max_threads": options.get("max_threads", 2),
         "isolation": "inline",
     }
-    if stream is not None and not options.get("profile_configured", "profile" in options):
-        profile = "medium"
     batch_args = {
-        "profile": profile,
-        "model_path": options.get("model_path"),
+        "profile": batch_profile,
+        "model_path": model_path,
         "expected_sha256": options.get("expected_sha256"),
     }
-    if stream is not None and config is not None and profile == "medium":
+    has_batch = getattr(api, "UtteranceAnalyzer", None) is not None
+    stream_configured = _stream_onnx_env_configured()
+    try_stream = (
+        stream is not None
+        and config is not None
+        and (not profile_configured or batch_profile == "medium")
+    )
+    if try_stream and model_path is None:
+        if stream_configured:
+            raise ValueError(
+                "THERAPY_SER_MODEL_PATH is required when streaming SER ONNX paths are configured"
+            )
+        if has_batch:
+            try_stream = False
+    if try_stream:
+        assert stream is not None
+        assert config is not None
         # The batch profile's default digest belongs to the old v2 artifact.
         # An explicit deployment pin still verifies the streaming artifact.
         stream_args = {
-            **batch_args,
+            "profile": "medium",
+            "model_path": model_path,
             "expected_sha256": os.environ.get("THERAPY_SER_MODEL_SHA256")
             or options.get("stream_expected_sha256"),
         }
         try:
-            analyzer = stream.load(**stream_args, config=config(**common, max_concurrent_streams=limit))
+            analyzer = stream.load(
+                **stream_args, config=config(**common, max_concurrent_streams=limit)
+            )
         except Exception as exc:
-            if (
-                not _stream_onnx_env_configured()
-                and _is_non_streaming_artifact_error(api, exc)
-                and getattr(api, "UtteranceAnalyzer", None) is not None
-            ):
-                pass
-            else:
+            allow_fallback = (
+                not stream_configured
+                and has_batch
+                and (
+                    _is_non_streaming_artifact_error(api, exc)
+                    or (not profile_configured and _is_profile_mismatch_error(api, exc))
+                )
+            )
+            if not allow_fallback:
                 raise
         else:
-            warm_up_stream_model(analyzer)
+            try:
+                warm_up_stream_model(analyzer)
+            except BaseException:
+                analyzer.close()
+                raise
             return analyzer, None, analyzer.close
     analysis_kwargs: dict[str, Any] = {
         **common,

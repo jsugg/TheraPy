@@ -642,3 +642,206 @@ def test_loader_falls_back_to_v3_batch_for_offline_medium_artifact_and_fails_clo
     stream_error[0] = FakeModelLoadError("Streaming ONNX graph digest does not match the model manifest pin.")
     with pytest.raises(FakeModelLoadError, match="digest does not match"):
         ser._load({"profile": "medium", "model_path": "/models/nemotron.ser"})  # pyright: ignore[reportPrivateUsage]
+
+
+def test_loader_preserves_batch_startup_for_pathless_and_implicit_fast_installs_and_rejects_pathless_streaming(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Upgrading to ser 1.7.0 must preserve existing batch installs:
+    - Pathless startup (implicit fast OR explicit medium, no SER_STREAM_*) loads UtteranceAnalyzer
+      without calling StreamingAnalyzer.load(model_path=None).
+    - Implicit-profile fast artifact with its fast SHA preserves profile='fast' and expected_sha256.
+    - Explicit SER_STREAM_*_ONNX_PATH without model_path fails closed with a clear ValueError.
+    - Explicit profile='medium' with a fast artifact (ModelProfileMismatch) fails closed."""
+    import types
+
+    from therapy.perception import ser_streaming as ser
+
+    class FakeModelLoadError(Exception):
+        pass
+
+    class ModelProfileMismatch(FakeModelLoadError):
+        pass
+
+    stream_calls: list[dict[str, object]] = []
+    batch_calls: list[dict[str, object]] = []
+
+    class FakeBatch:
+        def analyze(self, *_args: object, **_kwargs: object) -> dict[str, object]:
+            return ser_record()
+
+        def close(self) -> None:
+            pass
+
+    class FakeUtteranceAnalyzer:
+        @staticmethod
+        def load(**kwargs: object) -> FakeBatch:
+            batch_calls.append(dict(kwargs))
+            return FakeBatch()
+
+    class FakeStreamingAnalyzer:
+        @staticmethod
+        def load(**kwargs: object) -> object:
+            stream_calls.append(dict(kwargs))
+            if kwargs.get("model_path") is None:
+                raise TypeError("expected str, bytes or os.PathLike object, not NoneType")
+            raise ModelProfileMismatch("The model does not match the requested profile.")
+
+    def make_analysis_config(**kw: object) -> dict[str, object]:
+        return dict(kw)
+
+    def make_stream_config(**kw: object) -> dict[str, object]:
+        return dict(kw)
+
+    fake_api = types.SimpleNamespace(
+        AnalysisModelLoadError=FakeModelLoadError,
+        StreamingAnalyzer=FakeStreamingAnalyzer,
+        StreamConfig=make_stream_config,
+        UtteranceAnalyzer=FakeUtteranceAnalyzer,
+        AnalysisConfig=make_analysis_config,
+    )
+
+    def import_fake(name: str) -> object:
+        return fake_api if name == "ser.api" else None
+
+    monkeypatch.setattr(ser.importlib, "import_module", import_fake)
+    monkeypatch.setattr(
+        "therapy.observability.inference_loads.install_inference_session_observer", lambda: None,
+    )
+    monkeypatch.delenv("SER_STREAM_FRONTEND_ONNX_PATH", raising=False)
+    monkeypatch.delenv("SER_STREAM_STEP_ONNX_PATH", raising=False)
+    monkeypatch.delenv("THERAPY_SER_MODEL_SHA256", raising=False)
+
+    # 1. Pathless implicit-profile (default fast) startup -> batch fast, never calls StreamingAnalyzer.
+    fast_sha = "f" * 64
+    svc1, close1 = ser._load({  # pyright: ignore[reportPrivateUsage]
+        "profile": "fast",
+        "profile_configured": False,
+        "model_path": None,
+        "expected_sha256": fast_sha,
+    })
+    assert svc1.model is None
+    assert svc1.batch is not None
+    assert stream_calls == []
+    assert batch_calls[-1] == {
+        "profile": "fast",
+        "model_path": None,
+        "expected_sha256": fast_sha,
+        "config": batch_calls[-1]["config"],
+    }
+    close1()
+
+    # 2. Pathless explicit medium startup without SER_STREAM_* -> batch medium, never calls StreamingAnalyzer.
+    med_sha = "m" * 64
+    svc2, close2 = ser._load({  # pyright: ignore[reportPrivateUsage]
+        "profile": "medium",
+        "profile_configured": True,
+        "model_path": None,
+        "expected_sha256": med_sha,
+    })
+    assert svc2.model is None
+    assert svc2.batch is not None
+    assert stream_calls == []
+    assert batch_calls[-1]["profile"] == "medium"
+    assert batch_calls[-1]["model_path"] is None
+    assert batch_calls[-1]["expected_sha256"] == med_sha
+    close2()
+
+    # 3. Implicit-profile fast artifact with its fast SHA -> preserves profile='fast' and fast SHA.
+    svc3, close3 = ser._load({  # pyright: ignore[reportPrivateUsage]
+        "profile": "fast",
+        "profile_configured": False,
+        "model_path": "/models/fast.ser",
+        "expected_sha256": fast_sha,
+    })
+    assert svc3.model is None
+    assert svc3.batch is not None
+    assert batch_calls[-1]["profile"] == "fast"
+    assert batch_calls[-1]["model_path"] == "/models/fast.ser"
+    assert batch_calls[-1]["expected_sha256"] == fast_sha
+    close3()
+
+    # 4. Explicit profile='medium' with a fast artifact -> ModelProfileMismatch MUST fail closed.
+    with pytest.raises(ModelProfileMismatch):
+        ser._load({  # pyright: ignore[reportPrivateUsage]
+            "profile": "medium",
+            "profile_configured": True,
+            "model_path": "/models/fast.ser",
+            "expected_sha256": med_sha,
+        })
+
+    # 5. Explicit SER_STREAM_FRONTEND_ONNX_PATH without model_path -> clear ValueError (not TypeError).
+    monkeypatch.setenv("SER_STREAM_FRONTEND_ONNX_PATH", "/models/frontend.onnx")
+    with pytest.raises(ValueError, match="THERAPY_SER_MODEL_PATH"):
+        ser._load({  # pyright: ignore[reportPrivateUsage]
+            "profile": "medium",
+            "profile_configured": True,
+            "model_path": None,
+        })
+
+
+@pytest.mark.parametrize("failure_mode", ["model_error", "finalize_exception"])
+def test_stream_warmup_rejects_model_error_and_propagates_finalize_exception_closing_analyzer(
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    """Warm-up must never report a broken stream ready: model_error or a finalize
+    exception must cancel and close the session, close the analyzer, and propagate."""
+    import types
+
+    from therapy.perception import ser_streaming as ser
+
+    events: list[str] = []
+
+    class BrokenSession:
+        def push_pcm(self, _samples: npt.NDArray[np.float32], *, sample_rate_hz: int) -> None:
+            del sample_rate_hz
+            events.append("push")
+
+        def finalize(self, *, reset: bool = False, language: str | None = None) -> dict[str, object]:
+            del reset, language
+            events.append("finalize")
+            if failure_mode == "finalize_exception":
+                raise RuntimeError("onnx finalize boom")
+            return {"record": {"status": "model_error", "schema_version": "ser.utterance/v3"}}
+
+        def cancel(self) -> None:
+            events.append("cancel")
+
+        def close(self) -> None:
+            events.append("session_close")
+
+    class BrokenAnalyzer:
+        def open_stream(self, *, language: str | None) -> BrokenSession:
+            del language
+            events.append("open")
+            return BrokenSession()
+
+        def close(self) -> None:
+            events.append("analyzer_close")
+
+    class FakeStreamingAnalyzer:
+        @staticmethod
+        def load(**_kwargs: object) -> BrokenAnalyzer:
+            return BrokenAnalyzer()
+
+    def make_stream_config(**kw: object) -> dict[str, object]:
+        return dict(kw)
+
+    fake_api = types.SimpleNamespace(
+        StreamingAnalyzer=FakeStreamingAnalyzer,
+        StreamConfig=make_stream_config,
+    )
+
+    def import_fake(name: str) -> object:
+        return fake_api if name == "ser.api" else None
+
+    monkeypatch.setattr(ser.importlib, "import_module", import_fake)
+    monkeypatch.setattr(
+        "therapy.observability.inference_loads.install_inference_session_observer", lambda: None,
+    )
+
+    with pytest.raises(RuntimeError):
+        ser._load({"profile": "medium", "model_path": "/models/nemotron.ser"})  # pyright: ignore[reportPrivateUsage]
+
+    assert events == ["open", "push", "finalize", "cancel", "session_close", "analyzer_close"]
