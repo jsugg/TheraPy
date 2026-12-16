@@ -2,6 +2,14 @@
 
 Defects that reached the owner, the test added for each one, and the review check that was missing (see AGENTS.md).
 
+## 2026-12-16: every Claude Opus 5.5 reply was "I lost my words", and logs called it a success
+
+- **Seen:** on netcup2 with `claude-opus-5-5`, replies were the canned empty-reply line. With thinking off, every turn failed. With adaptive thinking, the first turn answered and every later turn failed. `llm.attempt` logged `outcome="success"` in about 14 ms, and no alert fired.
+- **Cause:** (1) `make_llm_service` sent `thinking={"type": "disabled"}` for thinking modes `default` and `off`, and Opus 5.5 rejects that with HTTP 400. (2) Opus 5.5 streams thinking blocks with empty text and a signature. Pipecat 1.5.0's `AnthropicLLMAdapter` converts a stored thought only when its text is truthy, so turn 2 sent a message without a role and failed locally with `KeyError('role')`. (3) Pipecat reports both failures as an `ErrorFrame` followed by an empty `LLMFullResponseEndFrame`, and `InteractionCaptureObserver` journaled that as a success.
+- **Why the tests missed it:** no test sent a request for a model that cannot disable thinking, no test replayed a thought that the model itself streamed, and every capture test ended a reply without an `ErrorFrame`.
+- **Tests added:** `tests/suites/integration/test_anthropic_thinking_replies.py` runs two turns through the routed service: turn 1's signed empty thought goes through the real assistant aggregator, and the test checks the exact turn-2 request. It also checks the thinking and effort sent for each model and thinking mode, that unsigned thoughts are dropped, and the payload for background completions. `tests/suites/integration/test_pipecat_capture.py::test_a_reply_the_model_failed_is_an_error_attempt` covers an HTTP 400 and a local `KeyError`: the journal row is `failed`, `llm.attempt` has `outcome="error"` and the exception class, and no content reaches the broad log.
+- **Missing review check:** when a provider model changes, send one real multi-turn conversation per thinking mode, read the request each turn sends, and make a provider failure happen on purpose to check that `llm.attempt` reports an error.
+
 ## 2026-12-15: voice progress bubble disappeared before upload and during transcription on Android
 
 - **Seen:** right after releasing a voice message in an open conversation, no three-dot progress bubble appeared; it then appeared briefly during upload, vanished completely while the server transcribed the recording, and finally the settled voice bubble appeared.
