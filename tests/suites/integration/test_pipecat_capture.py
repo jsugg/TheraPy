@@ -686,3 +686,254 @@ def test_a_reply_the_model_failed_is_an_error_attempt(
     broad = broad_log.getvalue()
     for canary in (TRANSCRIPT_CANARY, SYSTEM_CANARY, COMPLETION_CANARY):
         assert canary not in broad, "content leaked into broad output"
+
+
+@pytest.mark.parametrize("status", [401, 402, 403, 429])
+def test_provider_denial_with_spoken_fallback_is_recorded_as_error_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    broad_log: io.StringIO,
+    status: int,
+) -> None:
+    """In production, on_provider_denied replaces 401/402/403/429 ErrorFrames
+    with a spoken fallback line. The attempt must STILL be journaled as failed
+    and increment outcome='error' (never 'success'), while speaking the fallback."""
+    import httpx
+    from anthropic import AsyncAnthropic
+    from pipecat.services.anthropic.llm import AnthropicLLMService
+
+    from therapy.observability import telemetry
+
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("THERAPY_INTERACTION_JOURNAL", raising=False)
+    metric_calls: list[tuple[str, float | int, dict[str, str] | None]] = []
+
+    def _record_metric(
+        name: str, value: float | int, attributes: dict[str, str] | None = None
+    ) -> None:
+        metric_calls.append(
+            (name, value, dict(attributes) if attributes is not None else None)
+        )
+
+    monkeypatch.setattr(telemetry, "record_metric", _record_metric)
+
+    async def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status,
+            json={
+                "type": "error",
+                "error": {
+                    "type": "rate_limit_error" if status == 429 else "authentication_error",
+                    "message": f"denied {COMPLETION_CANARY}",
+                },
+            },
+        )
+
+    fallback_line = "Precisei pausar um instante."
+
+    async def on_denied(_denial: object) -> str:
+        return fallback_line
+
+    spoken: list[str] = []
+
+    async def scenario() -> None:
+        runtime = await start_capture(
+            ObservabilityConfig.from_env(), build_version="test"
+        )
+        http = httpx.AsyncClient(
+            transport=httpx.MockTransport(respond), trust_env=False
+        )
+        try:
+            async with AsyncAnthropic(
+                api_key="synthetic", max_retries=0, http_client=http
+            ) as client:
+                service = AnthropicLLMService(
+                    api_key="synthetic",
+                    client=client,
+                    settings=AnthropicLLMService.Settings(model="synthetic-model"),
+                )
+                observers = build_task_telemetry(
+                    service,
+                    session_id=None,
+                    pc_id="synthetic",
+                    provider="anthropic",
+                    on_provider_denied=on_denied,
+                )["observers"]
+                observer = observers[0]
+                assert isinstance(observer, InteractionCaptureObserver)
+
+                async def push(
+                    frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM
+                ) -> None:
+                    if isinstance(frame, LLMTextFrame):
+                        spoken.append(frame.text)
+                    await observer.on_push_frame(
+                        FramePushed(
+                            source=service,
+                            destination=service,
+                            frame=frame,
+                            direction=direction,
+                            timestamp=0,
+                        )
+                    )
+
+                monkeypatch.setattr(service, "push_frame", push)
+                frame = _context_frame((CLIENT_TURN_ID,))
+                await observer.on_process_frame(_processed(frame, service))
+                await service.process_frame(frame, FrameDirection.DOWNSTREAM)
+            assert runtime.writer is not None
+            await runtime.writer.flush()
+            assert runtime.store is not None
+            (interaction_id,) = list(runtime.store.iter_interaction_ids())
+            loaded = _loaded(runtime.store, interaction_id)
+            assert loaded["interaction"]["status"] == "failed"
+            terminal = json.loads(loaded["interaction"]["terminal_json"] or "{}")
+            assert terminal["error"]["http_status"] == status
+        finally:
+            await runtime.close()
+
+    asyncio.run(scenario())
+    assert spoken == [fallback_line]
+    finished = [
+        event
+        for event in _attempt_events(broad_log)
+        if event["event.name"] == "llm.attempt"
+    ]
+    assert len(finished) == 1
+    assert finished[0]["outcome"] == "error"
+    assert (
+        "therapy_llm_requests_total",
+        1,
+        {"provider": "anthropic", "operation": "reply", "outcome": "error"},
+    ) in metric_calls
+    assert (
+        "therapy_llm_requests_total",
+        1,
+        {"provider": "anthropic", "operation": "reply", "outcome": "success"},
+    ) not in metric_calls
+    if status == 429:
+        assert (
+            "therapy_llm_rate_limits_total",
+            1,
+            {"provider": "anthropic", "operation": "reply"},
+        ) in metric_calls
+    broad = broad_log.getvalue()
+    for canary in (TRANSCRIPT_CANARY, SYSTEM_CANARY, COMPLETION_CANARY):
+        assert canary not in broad, "content leaked into broad output"
+
+
+def test_raw_stream_timeout_after_headers_is_recorded_as_error_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    broad_log: io.StringIO,
+) -> None:
+    """Pipecat catches httpx.TimeoutException during SSE reading and fires
+    on_completion_timeout without pushing an ErrorFrame; the attempt must still
+    fail and increment outcome='error'."""
+    import httpx
+    from anthropic import AsyncAnthropic
+    from pipecat.services.anthropic.llm import AnthropicLLMService
+
+    from therapy.observability import telemetry
+
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("THERAPY_INTERACTION_JOURNAL", raising=False)
+    metric_calls: list[tuple[str, float | int, dict[str, str] | None]] = []
+
+    def _record_metric(
+        name: str, value: float | int, attributes: dict[str, str] | None = None
+    ) -> None:
+        metric_calls.append(
+            (name, value, dict(attributes) if attributes is not None else None)
+        )
+
+    monkeypatch.setattr(telemetry, "record_metric", _record_metric)
+
+    class _TimingOutStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield (
+                b'event: message_start\ndata: {"type":"message_start","message":'
+                b'{"id":"msg_1","type":"message","role":"assistant","model":"synthetic-model",'
+                b'"content":[],"stop_reason":null,"stop_sequence":null,'
+                b'"usage":{"input_tokens":5,"output_tokens":0}}}\n\n'
+            )
+            raise httpx.ReadTimeout("stream timed out")
+
+    async def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_TimingOutStream(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async def scenario() -> None:
+        runtime = await start_capture(
+            ObservabilityConfig.from_env(), build_version="test"
+        )
+        http = httpx.AsyncClient(
+            transport=httpx.MockTransport(respond), trust_env=False
+        )
+        try:
+            async with AsyncAnthropic(
+                api_key="synthetic", max_retries=0, http_client=http
+            ) as client:
+                service = AnthropicLLMService(
+                    api_key="synthetic",
+                    client=client,
+                    settings=AnthropicLLMService.Settings(model="synthetic-model"),
+                )
+                observers = build_task_telemetry(
+                    service,
+                    session_id=None,
+                    pc_id="synthetic",
+                    provider="anthropic",
+                )["observers"]
+                observer = observers[0]
+                assert isinstance(observer, InteractionCaptureObserver)
+
+                async def push(
+                    frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM
+                ) -> None:
+                    await observer.on_push_frame(
+                        FramePushed(
+                            source=service,
+                            destination=service,
+                            frame=frame,
+                            direction=direction,
+                            timestamp=0,
+                        )
+                    )
+
+                monkeypatch.setattr(service, "push_frame", push)
+                frame = _context_frame((CLIENT_TURN_ID,))
+                await observer.on_process_frame(_processed(frame, service))
+                await service.process_frame(frame, FrameDirection.DOWNSTREAM)
+            assert runtime.writer is not None
+            await runtime.writer.flush()
+            assert runtime.store is not None
+            (interaction_id,) = list(runtime.store.iter_interaction_ids())
+            assert (
+                _loaded(runtime.store, interaction_id)["interaction"]["status"]
+                == "failed"
+            )
+        finally:
+            await runtime.close()
+
+    asyncio.run(scenario())
+    finished = [
+        event
+        for event in _attempt_events(broad_log)
+        if event["event.name"] == "llm.attempt"
+    ]
+    assert len(finished) == 1
+    assert finished[0]["outcome"] == "error"
+    assert (
+        "therapy_llm_requests_total",
+        1,
+        {"provider": "anthropic", "operation": "reply", "outcome": "error"},
+    ) in metric_calls
+    assert (
+        "therapy_llm_requests_total",
+        1,
+        {"provider": "anthropic", "operation": "reply", "outcome": "success"},
+    ) not in metric_calls

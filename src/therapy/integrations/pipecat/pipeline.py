@@ -46,6 +46,7 @@ import binascii
 import hashlib
 import inspect
 import itertools
+import json
 import logging
 import math
 import os
@@ -1433,16 +1434,29 @@ def _replace_pipecat_context(
     messages: list[LLMContextMessage], note: str | None
 ) -> list[LLMContextMessage]:
     """Adapt owned message dictionaries back to Pipecat's typed union."""
+    specifics: dict[int, LLMSpecificMessage] = {}
+    owned_messages: list[dict[str, JsonValue]] = []
     for message in messages:
-        require_json_object(message, "pipecat.context.message")
-    owned_messages = cast(list[dict[str, JsonValue]], messages)
+        if isinstance(message, LLMSpecificMessage):
+            proxy: dict[str, JsonValue] = {"role": "assistant", "content": ""}
+            specifics[id(proxy)] = message
+            owned_messages.append(proxy)
+        else:
+            require_json_object(message, "pipecat.context.message")
+            owned_messages.append(cast(dict[str, JsonValue], message))
     replaced = replace_longitudinal_context(owned_messages, note)
-    if not all(
-        isinstance(message.get("role"), str) and "content" in message
-        for message in replaced
-    ):
-        raise TypeError("longitudinal context produced an invalid message")
-    return cast(list[LLMContextMessage], replaced)
+    result: list[LLMContextMessage] = []
+    for message in replaced:
+        if (specific := specifics.get(id(message))) is not None:
+            result.append(specific)
+            continue
+        if not (
+            isinstance(message.get("role"), str)
+            and ("content" in message or "tool_calls" in message)
+        ):
+            raise TypeError("longitudinal context produced an invalid message")
+        result.append(cast(LLMContextMessage, message))
+    return result
 
 
 def _with_opening_note(
@@ -14719,6 +14733,10 @@ def _streaming_route_service(route: LLMRoute, account_id: str | None) -> FramePr
     )
 
 
+_MAX_TRACKED_THOUGHT_BINDINGS: Final = 256
+_THINKING_BINDING_BETA: Final = "thinking-binding-controls-2026-08-01"
+
+
 def _signed_thought(message: LLMContextMessage) -> bool | None:
     """True for a replayable thought, False for a broken one, None for anything else."""
     if not isinstance(message, LLMSpecificMessage):
@@ -14733,25 +14751,251 @@ def _signed_thought(message: LLMContextMessage) -> bool | None:
     return isinstance(thought.get("text"), str) and isinstance(signature, str) and bool(signature)
 
 
+def _valid_anthropic_specific_message(message: LLMContextMessage) -> bool:
+    """Keep replayable thoughts and structurally valid Anthropic MessageParams; drop malformed payloads."""
+    if not isinstance(message, LLMSpecificMessage):
+        return True
+    thought_status = _signed_thought(message)
+    if thought_status is not None:
+        return thought_status
+    payload: object = message.message
+    if not isinstance(payload, dict):
+        return False
+    raw = cast("dict[str, object]", payload)
+    return isinstance(raw.get("role"), str) and isinstance(raw.get("content"), (str, list))
+
+
+def _is_thinking_block(block: object) -> bool:
+    return isinstance(block, dict) and cast("dict[str, object]", block).get("type") in (
+        "thinking",
+        "redacted_thinking",
+    )
+
+
+def _strip_cache_and_thinking(value: object) -> object:
+    if isinstance(value, dict):
+        raw = cast("dict[object, object]", value)
+        return {
+            str(key): _strip_cache_and_thinking(item)
+            for key, item in raw.items()
+            if key != "cache_control"
+        }
+    if isinstance(value, list):
+        items = cast("list[object]", value)
+        return [
+            _strip_cache_and_thinking(item)
+            for item in items
+            if not _is_thinking_block(item)
+        ]
+    return value
+
+
+def _anthropic_prefix_fingerprint(
+    system: object,
+    tools: object,
+    messages: Sequence[Mapping[str, object]],
+) -> str:
+    """Canonical fingerprint of Anthropic's thinking-block prefix: system, tools,
+    and preceding non-thinking content (ignoring cache_control markers)."""
+    from anthropic import NotGiven
+
+    norm_system = None if isinstance(system, NotGiven) else _strip_cache_and_thinking(system)
+    norm_tools = _strip_cache_and_thinking(tools if tools is not None else [])
+    norm_messages: list[dict[str, object]] = []
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, str):
+            norm_content: object = [{"type": "text", "text": content}]
+        else:
+            norm_content = _strip_cache_and_thinking(content)
+        norm_messages.append({"role": msg.get("role"), "content": norm_content})
+    blob = json.dumps(
+        {"system": norm_system, "tools": norm_tools, "messages": norm_messages},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _merge_anthropic_messages(messages: list[dict[str, object]]) -> list[dict[str, object]]:
+    merged: list[dict[str, object]] = []
+    for message in messages:
+        item: dict[str, object] = dict(message)
+        if merged and merged[-1].get("role") == item.get("role"):
+            prev = merged[-1]
+            prev_content = prev.get("content")
+            if isinstance(prev_content, str):
+                prev_blocks: list[object] = [{"type": "text", "text": prev_content}]
+            elif isinstance(prev_content, list):
+                prev_blocks = list(cast("list[object]", prev_content))
+            else:
+                prev_blocks = []
+            next_content = item.get("content")
+            if isinstance(next_content, str):
+                next_blocks: list[object] = [{"type": "text", "text": next_content}]
+            elif isinstance(next_content, list):
+                next_blocks = list(cast("list[object]", next_content))
+            else:
+                next_blocks = []
+            prev["content"] = [*prev_blocks, *next_blocks]
+        else:
+            merged.append(item)
+    return merged
+
+
+def _clean_anthropic_messages(messages: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Strip empty text blocks merged onto assistant turns and drop dangling
+    thinking-only assistant turns (e.g. interrupted before speaking), then
+    re-merge adjacent same-role messages."""
+    cleaned: list[dict[str, object]] = []
+    for message in messages:
+        item = dict(message)
+        content = item.get("content")
+        if item.get("role") == "assistant" and isinstance(content, list):
+            blocks: list[object] = [
+                block
+                for block in cast("list[object]", content)
+                if not (
+                    isinstance(block, dict)
+                    and cast("dict[str, object]", block).get("type") == "text"
+                    and cast("dict[str, object]", block).get("text") == ""
+                )
+            ]
+            if not any(not _is_thinking_block(block) for block in blocks):
+                continue
+            item["content"] = blocks
+        cleaned.append(item)
+    return _merge_anthropic_messages(cleaned)
+
+
+def _message_thinking_signatures(messages: Sequence[Mapping[str, object]]) -> list[str]:
+    signatures: list[str] = []
+    for msg in messages:
+        if msg.get("role") != "assistant":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in cast("list[object]", content):
+            if _is_thinking_block(block):
+                sig = cast("dict[str, object]", block).get("signature")
+                if isinstance(sig, str) and sig:
+                    signatures.append(sig)
+    return signatures
+
+
+def _strip_all_thinking_blocks(messages: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    stripped: list[dict[str, object]] = []
+    for msg in messages:
+        item = deepcopy(dict(msg))
+        content = item.get("content")
+        if item.get("role") == "assistant" and isinstance(content, list):
+            remaining = [
+                block
+                for block in cast("list[object]", content)
+                if not _is_thinking_block(block)
+            ]
+            if not remaining:
+                continue
+            item["content"] = remaining
+        stripped.append(item)
+    return _merge_anthropic_messages(stripped)
+
+
+def _has_open_tool_continuation(messages: Sequence[Mapping[str, object]]) -> bool:
+    if len(messages) < 2:
+        return False
+    last, prev = messages[-1], messages[-2]
+    if last.get("role") != "user" or prev.get("role") != "assistant":
+        return False
+    last_content = last.get("content")
+    prev_content = prev.get("content")
+    if not isinstance(last_content, list) or not isinstance(prev_content, list):
+        return False
+    has_result = any(
+        isinstance(block, dict)
+        and cast("dict[str, object]", block).get("type") == "tool_result"
+        for block in cast("list[object]", last_content)
+    )
+    has_use = any(
+        isinstance(block, dict)
+        and cast("dict[str, object]", block).get("type") == "tool_use"
+        for block in cast("list[object]", prev_content)
+    )
+    return has_result and has_use
+
+
+def _is_prefix_mismatch_400(exc: BaseException) -> bool:
+    if getattr(exc, "status_code", None) != 400:
+        return False
+    text = str(exc).casefold()
+    return "bound to a different conversation" in text or (
+        "thinking" in text and "signature" in text
+    )
+
+
+class _ThoughtTrackingAdapter(Protocol):
+    def record_thought(
+        self, signature: str, prefix_fp: str, prev_signature: str | None
+    ) -> None: ...
+
+    def invalidate_signatures(self, signatures: Iterable[str]) -> None: ...
+
+
 @cache
 def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
-    """Replay signed thinking blocks whose text is empty.
+    """Replay valid signed thinking blocks (including empty text) and strip
+    invalidated blocks when earlier history changes.
 
     Claude's default thinking display streams thinking with empty text and a
-    real signature. Pipecat 1.5.0 converts a thought only when its text is
-    truthy, so it sent the stored thought on as a dict without a role and the
-    next turn failed with KeyError('role') before any request. A thought
-    without a signature cannot be replayed and is left out.
+    real signature. Pipecat 1.5.0 converted a thought only when its text was
+    truthy, dropped empty-string normalization on merge, and passed malformed
+    provider-specific dicts straight through. Anthropic's preserved-thinking
+    models also reject replayed thinking blocks whose prefix changed (e.g.
+    memory refresh or note repositioning). This adapter keeps valid signed
+    thoughts (including tool continuations) while dropping unsigned, malformed,
+    thinking-only, or prefix-invalidated blocks cleanly.
     """
+    from anthropic import NOT_GIVEN
     from anthropic.types.message_param import MessageParam
-    from pipecat.adapters.services.anthropic_adapter import AnthropicLLMAdapter
+    from pipecat.adapters.services.anthropic_adapter import (
+        AnthropicLLMAdapter,
+        AnthropicLLMInvocationParams,
+        is_given,
+    )
 
     class SignedThoughtAdapter(AnthropicLLMAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self._thought_bindings: OrderedDict[str, tuple[str, str | None]] = OrderedDict()
+            self._invalidated_signatures: OrderedDict[str, None] = OrderedDict()
+
+        def record_thought(
+            self, signature: str, prefix_fp: str, prev_signature: str | None
+        ) -> None:
+            if not signature:
+                return
+            self._thought_bindings[signature] = (prefix_fp, prev_signature)
+            self._thought_bindings.move_to_end(signature)
+            while len(self._thought_bindings) > _MAX_TRACKED_THOUGHT_BINDINGS:
+                self._thought_bindings.popitem(last=False)
+
+        def invalidate_signatures(self, signatures: Iterable[str]) -> None:
+            for sig in signatures:
+                if not sig:
+                    continue
+                self._invalidated_signatures[sig] = None
+                self._invalidated_signatures.move_to_end(sig)
+                self._thought_bindings.pop(sig, None)
+            while len(self._invalidated_signatures) > _MAX_TRACKED_THOUGHT_BINDINGS:
+                self._invalidated_signatures.popitem(last=False)
+
         def get_messages(
             self, context: LLMContext, *, truncate_large_values: bool = False,
         ) -> list[LLMContextMessage]:
             messages = super().get_messages(context, truncate_large_values=truncate_large_values)
-            return [message for message in messages if _signed_thought(message) is not False]
+            return [message for message in messages if _valid_anthropic_specific_message(message)]
 
         def _from_anthropic_specific_message(self, message: LLMSpecificMessage) -> MessageParam:
             if _signed_thought(message):
@@ -14760,6 +15004,108 @@ def _signed_thought_adapter() -> type[AnthropicLLMAdapter]:
                     {"type": "thinking", "thinking": thought["text"], "signature": thought["signature"]},
                 ]}
             return super()._from_anthropic_specific_message(message)
+
+        def _from_universal_context_messages(
+            self,
+            universal_context_messages: list[LLMContextMessage],
+            *,
+            system_instruction: str | None = None,
+        ) -> AnthropicLLMAdapter.ConvertedMessages:
+            converted = super()._from_universal_context_messages(
+                universal_context_messages, system_instruction=system_instruction
+            )
+            cleaned = _clean_anthropic_messages(
+                [dict(msg) for msg in converted.messages]
+            )
+            return self.ConvertedMessages(
+                messages=cast("list[MessageParam]", cleaned),
+                system=converted.system,
+            )
+
+        def _validate_thinking_blocks(
+            self,
+            system: object,
+            tools: object,
+            messages: list[MessageParam],
+        ) -> list[MessageParam]:
+            validated: list[dict[str, object]] = []
+            last_kept_signature: str | None = None
+            dropped_after_kept = False
+            for raw_msg in messages:
+                msg = deepcopy(dict(raw_msg))
+                content = msg.get("content")
+                if msg.get("role") != "assistant" or not isinstance(content, list):
+                    validated.append(msg)
+                    continue
+                blocks = cast("list[object]", content)
+                thinking_sigs: list[str] = [
+                    sig
+                    for block in blocks
+                    if _is_thinking_block(block)
+                    and isinstance(
+                        sig := cast("dict[str, object]", block).get("signature"), str
+                    )
+                ]
+                if not thinking_sigs:
+                    validated.append(msg)
+                    continue
+                prefix_fp = _anthropic_prefix_fingerprint(system, tools, validated)
+                valid = not dropped_after_kept
+                expected_prev = last_kept_signature
+                for sig in thinking_sigs:
+                    if not valid:
+                        break
+                    if sig in self._invalidated_signatures:
+                        valid = False
+                        break
+                    binding = self._thought_bindings.get(sig)
+                    if binding is not None:
+                        recorded_fp, recorded_prev = binding
+                        if recorded_fp != prefix_fp:
+                            valid = False
+                            break
+                        if expected_prev is not None and recorded_prev != expected_prev:
+                            valid = False
+                            break
+                    expected_prev = sig
+                if valid:
+                    last_kept_signature = thinking_sigs[-1]
+                    validated.append(msg)
+                else:
+                    if last_kept_signature is not None:
+                        dropped_after_kept = True
+                    remaining = [block for block in blocks if not _is_thinking_block(block)]
+                    if remaining:
+                        msg["content"] = remaining
+                        validated.append(msg)
+            cleaned = _clean_anthropic_messages(validated)
+            return cast("list[MessageParam]", cleaned)
+
+        def get_llm_invocation_params(
+            self,
+            context: LLMContext,
+            enable_prompt_caching: bool,
+            system_instruction: str | None = None,
+        ) -> AnthropicLLMInvocationParams:
+            converted = self._from_universal_context_messages(
+                self.get_messages(context), system_instruction=system_instruction
+            )
+            system = self._resolve_system_instruction(
+                converted.system if is_given(converted.system) else None,
+                system_instruction,
+                discard_context_system=True,
+            )
+            tools = self.from_standard_tools(context.tools) or []
+            validated = self._validate_thinking_blocks(system, tools, converted.messages)
+            return {
+                "system": system if system is not None else NOT_GIVEN,
+                "messages": (
+                    self._with_cache_control_markers(validated)
+                    if enable_prompt_caching
+                    else validated
+                ),
+                "tools": tools,
+            }
 
     return SignedThoughtAdapter
 
@@ -14814,6 +15160,73 @@ def make_llm_service(route: LLMRoute | None = None, *, account_id: str | None = 
 
         class RoutedAnthropicLLMService(AnthropicLLMService):
             adapter_class = _signed_thought_adapter()
+
+            async def _create_message_stream(
+                self, api_call: Callable[..., Awaitable[object]], params: dict[str, object]
+            ) -> object:
+                adapter = cast("_ThoughtTrackingAdapter", self.get_llm_adapter())
+                create_stream = cast(
+                    "Callable[[Callable[..., Awaitable[object]], dict[str, object]], Awaitable[object]]",
+                    super()._create_message_stream,  # pyright: ignore[reportUnknownMemberType]
+                )
+                active_params = params
+                sent_messages = cast(
+                    "list[Mapping[str, object]]", active_params.get("messages") or []
+                )
+                sent_sigs = _message_thinking_signatures(sent_messages)
+                used_drop_block = False
+                try:
+                    stream = await create_stream(api_call, active_params)
+                except Exception as exc:
+                    if not (sent_sigs and _is_prefix_mismatch_400(exc)):
+                        raise
+                    adapter.invalidate_signatures(sent_sigs)
+                    retry_params = dict(active_params)
+                    thinking_cfg = retry_params.get("thinking")
+                    if (
+                        _has_open_tool_continuation(sent_messages)
+                        and isinstance(thinking_cfg, dict)
+                        and cast("dict[str, object]", thinking_cfg).get("type") == "adaptive"
+                    ):
+                        used_drop_block = True
+                        retry_params["thinking"] = {
+                            **cast("dict[str, object]", thinking_cfg),
+                            "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+                        }
+                        betas = list(cast("Iterable[str]", retry_params.get("betas") or ()))
+                        if _THINKING_BINDING_BETA not in betas:
+                            betas.append(_THINKING_BINDING_BETA)
+                        retry_params["betas"] = betas
+                    else:
+                        retry_params["messages"] = _strip_all_thinking_blocks(sent_messages)
+                    active_params = retry_params
+                    stream = await create_stream(api_call, active_params)
+
+                active_messages = cast(
+                    "list[Mapping[str, object]]", active_params.get("messages") or []
+                )
+                request_fp = _anthropic_prefix_fingerprint(
+                    active_params.get("system"),
+                    active_params.get("tools"),
+                    active_messages,
+                )
+                active_sigs = (
+                    [] if used_drop_block else _message_thinking_signatures(active_messages)
+                )
+                last_sig: str | None = active_sigs[-1] if active_sigs else None
+
+                async def _watched_events() -> AsyncIterator[object]:
+                    nonlocal last_sig
+                    async for event in cast("AsyncIterator[object]", stream):
+                        if getattr(event, "type", None) == "content_block_delta":
+                            delta = getattr(event, "delta", None)
+                            signature = getattr(delta, "signature", None)
+                            if isinstance(signature, str) and signature:
+                                adapter.record_thought(signature, request_fp, last_sig)
+                                last_sig = signature
+                        yield event
+
+                return _watched_events()
 
             async def cleanup(self) -> None:
                 try:

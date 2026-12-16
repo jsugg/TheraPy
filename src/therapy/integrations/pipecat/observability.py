@@ -371,6 +371,11 @@ class InteractionCaptureObserver(BaseObserver):
         except Exception as exc:
             self._handle_capture_error(exc)
 
+    def record_failure(self, error: ErrorFrame) -> None:
+        """Record a sanitized provider failure even when a fallback consumes the ErrorFrame."""
+        if self._handle is not None:
+            self._failure = _attempt_failure(error)
+
     def _handle_capture_error(self, exc: Exception) -> None:
         """Surface runtime gaps, but propagate capture-unavailable/evaluation errors."""
         from therapy.observability.capture import CaptureUnavailable
@@ -751,21 +756,27 @@ def _attempt_failure(error: ErrorFrame) -> InteractionError:
 def _sanitize_provider_errors(
     service: object,
     on_provider_denied: Callable[[ProviderDenied], Awaitable[str]] | None,
+    *,
+    on_error: Callable[[ErrorFrame], None] | None = None,
 ) -> None:
     emit = getattr(service, "push_error_frame", None)
     push = getattr(service, "push_frame", None)
     if not callable(emit) or not callable(push):
         return
     emit_error = cast(Callable[[ErrorFrame], Awaitable[None]], emit)
-    push_frame = cast(Callable[[Frame], Awaitable[None]], push)
     handled: ContextVar[bool] = ContextVar("provider_denial_handled", default=False)
     process = getattr(service, "process_frame", None)
+    target = cast(Any, service)
 
     async def error_frame(error: ErrorFrame) -> None:
         denial = _provider_denial(error)
         status = getattr(error.exception, "status_code", None)
+        if type(status) is not int and isinstance(denial, ProviderQuotaOrAuthError):
+            status = denial.status
         if error.exception is not None:
             error.metadata[_ERROR_TYPE] = type(error.exception).__name__
+        elif denial is not None:
+            error.metadata[_ERROR_TYPE] = type(denial).__name__
         error.metadata[_ERROR_STATUS] = status
         error.error = (
             f"LLM provider returned HTTP {status}"
@@ -777,12 +788,13 @@ def _sanitize_provider_errors(
             if not handled.get():
                 handled.set(True)
                 text = await on_provider_denied(denial)
-                await push_frame(LLMFullResponseStartFrame())
-                await push_frame(LLMTextFrame(text))
+                await target.push_frame(LLMFullResponseStartFrame())
+                if on_error is not None:
+                    on_error(error)
+                await target.push_frame(LLMTextFrame(text))
             return
         await emit_error(error)
 
-    target = cast(Any, service)
     target.push_error_frame = error_frame
     if callable(process):
         handle = cast(Callable[[Frame, FrameDirection], Awaitable[None]], process)
@@ -795,6 +807,30 @@ def _sanitize_provider_errors(
                 handled.reset(token)
 
         target.process_frame = process_frame
+
+
+def _record_completion_timeouts(
+    service: object, on_error: Callable[[ErrorFrame], None]
+) -> None:
+    """Pipecat catches httpx.TimeoutException on LLM streams and invokes
+    `on_completion_timeout` (async task, no ErrorFrame) right before pushing
+    `LLMFullResponseEndFrame`; record the failure synchronously so the attempt
+    fails instead of journaling as a success."""
+    call_handler = getattr(service, "_call_event_handler", None)
+    if not callable(call_handler):
+        return
+    base_call = cast(Callable[..., Awaitable[None]], call_handler)
+
+    async def call_event_handler(
+        event_name: str, *args: Any, **kwargs: Any
+    ) -> None:
+        if event_name == "on_completion_timeout":
+            frame = ErrorFrame(error="LLM provider request timed out")
+            frame.metadata[_ERROR_TYPE] = "TimeoutException"
+            on_error(frame)
+        await base_call(event_name, *args, **kwargs)
+
+    cast(Any, service)._call_event_handler = call_event_handler
 
 
 def _exclude_request_notes_from_provider_telemetry(llm_service: object) -> None:
@@ -896,7 +932,10 @@ def build_task_telemetry(
         requested_model=requested_model,
     )
     _exclude_request_notes_from_provider_telemetry(llm_service)
-    _sanitize_provider_errors(llm_service, on_provider_denied)
+    _sanitize_provider_errors(
+        llm_service, on_provider_denied, on_error=observer.record_failure
+    )
+    _record_completion_timeouts(llm_service, observer.record_failure)
     tracing = state().enabled
     return {
         "enable_tracing": tracing,
