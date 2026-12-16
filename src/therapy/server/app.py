@@ -142,7 +142,9 @@ from therapy.extensions import (
     load_extensions,
     run_extensions,
     safety_action_turns,
+    worker_policies,
 )
+from therapy.inference_routing import canonical_account_id
 from therapy.lifecycle import (
     account_erase_operation,
     begin_operation,
@@ -227,7 +229,7 @@ from therapy.server.supervision import (
     env_worker_budget,
 )
 from therapy.speech import scribe
-from therapy.speech.providers import provider_from_environment
+from therapy.speech.providers import provider_from_environment, tts_speed_supported
 from therapy.voice import live_scribe, peer_admission, stream_ingest, streaming_stt
 from therapy.voice.contracts import (
     MAX_OFFER_CLIENT_ID_CHARS,
@@ -6169,14 +6171,20 @@ def set_accessibility_preferences(body: AccessibilityPreferencesPatch) -> dict[s
     return preferences()
 
 
+def _speech_speed_supported(store: MemoryStore, owner: str) -> bool:
+    if worker_policies():
+        owner = canonical_account_id(owner, store.data_dir)
+    return tts_speed_supported(owner)
+
+
 @app.get("/api/preferences")
 def preferences() -> dict[str, object]:
     hooks = tuple(ext.default_preferences for ext in get_extensions() if ext.default_preferences is not None)
-    if not hooks:
-        return _preferences()
     store = _store()
     account = current_account.get()
     owner = account.account_id if account else DEFAULT_ACCOUNT_ID
+    if not hooks:
+        return {**_preferences(store), "tts_speed_supported": _speech_speed_supported(store, owner)}
     with store.read_snapshot():
         result = _preferences(store)
         saved = store.saved_preference_keys()
@@ -6186,14 +6194,18 @@ def preferences() -> dict[str, object]:
             key: value for key, value in defaults.items()
             if key not in saved and key not in {"styles", "conversation_style_user_set"}
         })
+    result["tts_speed_supported"] = _speech_speed_supported(store, owner)
     return result
 
 
 @app.put("/api/preferences/conversation-style")
 def set_conversation_style(body: ConversationStylePut) -> dict[str, object]:
     """The only writer of the style; a live call learns of it over its channel."""
-    _store().set_conversation_style(body.style)
-    return _preferences()
+    store = _store()
+    store.set_conversation_style(body.style)
+    account = current_account.get()
+    owner = account.account_id if account else DEFAULT_ACCOUNT_ID
+    return {**_preferences(store), "tts_speed_supported": _speech_speed_supported(store, owner)}
 
 
 @app.get("/api/crisis-resources")

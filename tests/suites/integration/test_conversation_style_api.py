@@ -57,7 +57,8 @@ def test_get_answers_standard_until_a_style_is_chosen(client: HttpTestClient) ->
     response = client.get("/api/preferences")
     assert response.status_code == 200
     assert response.json() == {"conversation_style": "standard", "conversation_style_user_set": False, "styles": STYLES,
-                               "voice_timing": "normal", "voice_speed": 1.0, "reading_comfort": "normal"}
+                               "voice_timing": "normal", "voice_speed": 1.0, "reading_comfort": "normal",
+                               "tts_speed_supported": True}
 
 
 @pytest.mark.parametrize("style", STYLES)
@@ -67,7 +68,8 @@ def test_put_stores_the_style_and_answers_the_same_shape(
     response = client.put("/api/preferences/conversation-style", json={"style": style})
     assert response.status_code == 200, response.text
     assert response.json() == {"conversation_style": style, "conversation_style_user_set": True, "styles": STYLES,
-                               "voice_timing": "normal", "voice_speed": 1.0, "reading_comfort": "normal"}
+                               "voice_timing": "normal", "voice_speed": 1.0, "reading_comfort": "normal",
+                               "tts_speed_supported": True}
     assert client.get("/api/preferences").json()["conversation_style"] == style
     assert MemoryStore(data_dir).get_conversation_style() == style
 

@@ -190,3 +190,48 @@ def test_accessibility_patch_keeps_inherited_defaults(client: HttpTestClient, mo
     assert {key: patched.json()[key] for key in (*defaults, "voice_speed")} == {
         **defaults, "voice_speed": 0.85,
     }
+
+
+@pytest.mark.parametrize(
+    ("route", "supported"),
+    [
+        (None, True),
+        ("kokoro", True),
+        ("eleven_flash_v2_5", True),
+        ("eleven_v4_turbo", False),
+        ("unavailable", True),
+    ],
+)
+def test_preferences_say_whether_the_owners_voice_honors_speed(
+    client: HttpTestClient, monkeypatch: pytest.MonkeyPatch, route: str | None, supported: bool,
+) -> None:
+    from therapy import extensions
+    from therapy.extensions import InferenceRouteUnavailable, TTSRoute
+
+    accounts: list[str] = []
+
+    def resolve(account: str) -> TTSRoute | None:
+        accounts.append(account)
+        if route == "unavailable":
+            raise InferenceRouteUnavailable("route_revoked")
+        if route == "kokoro":
+            return TTSRoute("kokoro")
+        return TTSRoute("elevenlabs", api_key="sk-route", model=route)
+
+    if route is not None:
+        monkeypatch.setattr(extensions, "_extensions", (extensions.Extension(resolve_tts=resolve),))
+
+    assert client.get("/api/preferences").json()["tts_speed_supported"] is supported
+    assert client.patch("/api/preferences", json={"voice_speed": 0.85}).json()["tts_speed_supported"] is supported
+    assert all(accounts)
+
+
+@pytest.mark.parametrize(("model", "supported"), [("", True), ("eleven_v4_turbo", False), ("eleven_v3", False)])
+def test_preferences_read_the_environment_voice_without_a_route(
+    client: HttpTestClient, monkeypatch: pytest.MonkeyPatch, model: str, supported: bool,
+) -> None:
+    monkeypatch.setenv("THERAPY_TTS", "elevenlabs")
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "sk-environment")
+    monkeypatch.setenv("THERAPY_ELEVENLABS_MODEL", model)
+
+    assert client.get("/api/preferences").json()["tts_speed_supported"] is supported

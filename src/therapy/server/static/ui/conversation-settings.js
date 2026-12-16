@@ -13,6 +13,7 @@
   ];
   const extensions = new Map();
   let preferences = { voice_speed: 1, reading_comfort: "normal" };
+  let speedSupported = true;
   let revision = 0;
 
   function accept(data, version = revision) {
@@ -20,6 +21,7 @@
     for (const [field, labels] of Object.entries(LABELS)) {
       if (Object.hasOwn(labels, data[field])) preferences[field] = data[field];
     }
+    if (typeof data.tts_speed_supported === "boolean") speedSupported = data.tts_speed_supported;
     if (preferences.voice_timing && window.VoiceDock?.endpoint() !== preferences.voice_timing) {
       window.VoiceDock?.setEndpoint(preferences.voice_timing);
     }
@@ -38,11 +40,19 @@
   }
 
   function rows(group) {
-    return controls.map(({ id, field, label, description }) => ({
-      id, group, label: I18n.t(label),
-      ...(description ? { description: I18n.t(description) } : {}),
-      value: I18n.t(LABELS[field][selected(field)]),
-    }));
+    return controls.map(({ id, field, label, description }) => {
+      if (field === "voice_speed" && !speedSupported) {
+        return {
+          id, group, label: I18n.t(label), description: I18n.t("voiceSpeedUnavailable"),
+          value: I18n.t("voiceNormal"), disabled: true,
+        };
+      }
+      return {
+        id, group, label: I18n.t(label),
+        ...(description ? { description: I18n.t(description) } : {}),
+        value: I18n.t(LABELS[field][selected(field)]),
+      };
+    });
   }
 
   function registerMoreItem({ id, label, description, group, available, onSelect }) {
@@ -71,6 +81,7 @@
     const control = controls.find((entry) => entry.id === id);
     if (!control) return;
     const { field, label, description } = control;
+    if (field === "voice_speed" && !speedSupported) return;
     const current = String(selected(field));
     const choice = await Sheet.open({
       title: I18n.t(label),

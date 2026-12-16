@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import time
+import unicodedata
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -41,6 +43,7 @@ from therapy.inference_routing import (
     extension_manages_cooldowns,
     report_provider_status,
     require_credential,
+    resolve_tts,
 )
 from therapy.speech import tts
 
@@ -68,6 +71,14 @@ _VOICE_SETTINGS: Final = {
     "style": 0.0,
     "use_speaker_boost": True,
 }
+_SSML_TAG: Final = re.compile(
+    r"</?\s*(?:break|phoneme|speak|prosody|emphasis|say-as|sub|audio|voice|lang|mark)\b[^<>]*>",
+    re.IGNORECASE,
+)
+_ANGLE_TAG: Final = re.compile(r"</?([^\W\d_][\w\s'-]*?)\s*/?>")
+_FULLWIDTH: Final = str.maketrans({"＜": "<", "＞": ">", "（": "(", "）": ")"})
+_SPACE_BEFORE_CLOSING: Final = re.compile(r"\s+([.,!?;:…)»”’])")
+_SPACE_AFTER_OPENING: Final = re.compile(r"([¿¡(«“‘])\s+")
 
 
 class SpeechProviderError(Exception):
@@ -111,6 +122,26 @@ class SpeechProvider(Protocol):
 
 def _primary_language(language: str) -> str:
     return language.split("-", 1)[0].strip().lower()
+
+
+def neutralize_markup(text: str) -> str:
+    """Remove speech markup (SSML tags, bracketed directives), keeping its words."""
+    folded = text.translate(_FULLWIDTH)
+    stripped = _SSML_TAG.sub(" ", folded)
+    stripped = _ANGLE_TAG.sub(lambda match: f" {match.group(1)} ", stripped)
+    stripped = "".join(
+        " " if unicodedata.category(char) in ("Ps", "Pe") and char not in "()" else char
+        for char in stripped
+    )
+    if stripped == folded:
+        return text
+    collapsed = " ".join(stripped.split())
+    return _SPACE_AFTER_OPENING.sub(r"\1", _SPACE_BEFORE_CLOSING.sub(r"\1", collapsed))
+
+
+def elevenlabs_model_supports_speed(model: str) -> bool:
+    """False for models that accept `speed` but speak at their natural pace."""
+    return not model.startswith(("eleven_v3", "eleven_v4"))
 
 
 def resolve_elevenlabs_voice(
@@ -253,6 +284,7 @@ class ElevenLabsProvider:
         credential_ref: str | None = None,
         credential_generation: str = "",
         zero_retention_params: Mapping[str, str | bool] | None = None,
+        voice_settings: Mapping[str, Mapping[str, float]] | None = None,
     ) -> None:
         self._api_key = api_key
         self._model = model
@@ -265,6 +297,7 @@ class ElevenLabsProvider:
         self._credential_ref = credential_ref
         self._credential_generation = credential_generation
         self._zero_retention_params = dict(zero_retention_params or {})
+        self._voice_settings = voice_settings or {}
 
     def __repr__(self) -> str:
         return f"ElevenLabsProvider(model={self._model!r})"
@@ -295,11 +328,16 @@ class ElevenLabsProvider:
     def voice_for(self, language: str, persona: str | None = None) -> str:
         return resolve_elevenlabs_voice(self._voices, language, persona)
 
-    def _body(self, text: str, language: str, speed: float) -> dict[str, object]:
+    def _body(self, text: str, voice: str, language: str, speed: float) -> dict[str, object]:
         body: dict[str, object] = {
-            "text": text,
+            "text": neutralize_markup(text),
             "model_id": self._model,
-            "voice_settings": {**_VOICE_SETTINGS, **({"speed": speed} if speed != 1.0 else {})},
+            "voice_settings": {
+                **_VOICE_SETTINGS,
+                **self._voice_settings.get("default", {}),
+                **self._voice_settings.get(voice, {}),
+                **({"speed": speed} if speed != 1.0 else {}),
+            },
         }
         if self._model not in _NO_LANGUAGE_CODE:
             body["language_code"] = _primary_language(language)
@@ -361,7 +399,7 @@ class ElevenLabsProvider:
                 url,
                 params=params,
                 headers=headers,
-                json=self._body(text, language, speed),
+                json=self._body(text, voice, language, speed),
             ) as response:
                 failure = self._refusal(response)
                 if failure is not None:
@@ -395,7 +433,7 @@ class ElevenLabsProvider:
                     url,
                     params=params,
                     headers=headers,
-                    json=self._body(text, language, speed),
+                    json=self._body(text, voice, language, speed),
                 ) as response,
             ):
                 failure = self._refusal(response)
@@ -499,7 +537,17 @@ def provider_for_route(route: TTSRoute | None) -> SpeechProvider:
         voices=route.voices or ELEVENLABS_VOICES,
         credential_ref=route.credential_ref, credential_generation=route.credential_generation,
         zero_retention_params=route.zero_retention_params,
+        voice_settings=route.voice_settings,
     )
+
+
+def tts_speed_supported(account_id: str) -> bool:
+    """Whether the voice this account is spoken in honors a speed other than 1.0."""
+    try:
+        provider = provider_for_route(resolve_tts(account_id))
+    except InferenceRouteUnavailable:
+        return True
+    return not isinstance(provider, ElevenLabsProvider) or elevenlabs_model_supports_speed(provider.model)
 
 
 def disables_retention(params: Mapping[str, str | bool]) -> bool:

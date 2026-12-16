@@ -195,6 +195,7 @@ class TTSRoute:
     route_id: str = ""
     route_revision: str = ""
     route_stamp: str = ""
+    voice_settings: Mapping[str, Mapping[str, float]] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)

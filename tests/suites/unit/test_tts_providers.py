@@ -699,3 +699,139 @@ def test_synthesis_and_admission_read_one_voice_resolver(
     }
     assert providers.resolved_elevenlabs_voices(voices) == spoken == reachable
 
+
+# --- voice settings, speed and markup ----------------------------------------
+
+
+def _wire(recorder: _Recorder) -> list[dict[str, Any]]:
+    return [json.loads(request.content) for request in recorder.requests]
+
+
+def test_route_voice_settings_merge_over_defaults_per_voice_and_under_the_owners_speed() -> None:
+    from therapy.extensions import TTSRoute
+    from therapy.speech.providers import provider_for_route
+
+    recorder = _Recorder(_pcm(b"\x01\x00"))
+    route = TTSRoute(
+        "elevenlabs", api_key=_KEY,
+        voice_settings={
+            "default": {"stability": 0.75},
+            "voice-b": {"similarity_boost": 0.9, "stability": 0.6, "speed": 1.1},
+        },
+    )
+    provider = provider_for_route(route)
+    assert isinstance(provider, ElevenLabsProvider)
+    provider._transport = recorder.transport
+
+    async def speak() -> None:
+        try:
+            for voice, speed in (("voice-a", 1.0), ("voice-b", 1.0), ("voice-b", 0.85)):
+                [_ async for _ in provider.synthesize_stream("Hi.", voice=voice, language="en", speed=speed)]
+        finally:
+            await provider.aclose()
+
+    asyncio.run(speak())
+
+    base = {"stability": 0.5, "similarity_boost": 0.75, "style": 0.0, "use_speaker_boost": True}
+    assert [body["voice_settings"] for body in _wire(recorder)] == [
+        {**base, "stability": 0.75},
+        {**base, "stability": 0.6, "similarity_boost": 0.9, "speed": 1.1},
+        {**base, "stability": 0.6, "similarity_boost": 0.9, "speed": 0.85},
+    ]
+
+
+def test_a_route_without_voice_settings_sends_the_stock_settings() -> None:
+    recorder = _Recorder(_pcm(b"\x01\x00"))
+    asyncio.run(_collect(_provider(recorder), "Hi.", voice=_LUNA, language="en"))
+
+    [body] = _wire(recorder)
+    assert body["voice_settings"] == {
+        "stability": 0.5, "similarity_boost": 0.75, "style": 0.0, "use_speaker_boost": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("model", "honors_speed"),
+    [
+        ("eleven_v4_turbo", False),
+        ("eleven_v4", False),
+        ("eleven_v3", False),
+        ("eleven_flash_v2_5", True),
+        ("eleven_turbo_v2_5", True),
+        ("eleven_multilingual_v2", True),
+    ],
+)
+def test_only_models_that_honor_speed_say_so(model: str, honors_speed: bool) -> None:
+    assert providers.elevenlabs_model_supports_speed(model) is honors_speed
+
+
+@pytest.mark.parametrize(
+    ("text", "spoken"),
+    [
+        ("Diga [sim], por favor.", "Diga sim, por favor."),
+        ("¿［Sí］?", "¿Sí?"),
+        ("[whispering] I hear you.", "whispering I hear you."),
+        ("【Nota】 Hola.", "Nota Hola."),
+        ("{laughs} Okay (really).", "laughs Okay (really)."),
+        ("«[Hola]»", "«Hola»"),
+        ("<break time=\"2s\"/>", ""),
+        ("＜break time=\"1s\"/＞ Oi.", "Oi."),
+        ("Respira. <break time=\"1.5s\" /> Agora solta.", "Respira. Agora solta."),
+        ("<speak><prosody rate=\"slow\">Calma</prosody></speak>.", "Calma."),
+        ("Say <PHONEME alphabet=\"ipa\" ph=\"təˈmeɪtoʊ\">tomato</PHONEME>.", "Say tomato."),
+        ("<emphasis level=\"strong\">Now</emphasis>, <say-as interpret-as=\"date\">today</say-as>.", "Now, today."),
+        ("<sub alias=\"World Health\">WHO</sub> <mark name=\"a\"/><lang xml:lang=\"es\">hola</lang>.", "WHO hola."),
+        ("<voice name=\"x\"><audio src=\"a.mp3\">Hi</audio></voice>", "Hi"),
+        ("<whispering>Hi</whispering>", "whispering Hi whispering"),
+        ("If x < 5 and y > 3, stop.", "If x < 5 and y > 3, stop."),
+        ("x<5 and y>3", "x<5 and y>3"),
+        ("If a < b and c > d, stop.", "If a < b and c > d, stop."),
+        ("I <3 you.", "I <3 you."),
+        ("Hello  there.", "Hello  there."),
+    ],
+)
+def test_markup_is_neutralized_and_its_words_kept(text: str, spoken: str) -> None:
+    assert providers.neutralize_markup(text) == spoken
+
+
+@pytest.mark.parametrize("model", ["eleven_v4_turbo", "eleven_flash_v2_5"])
+def test_every_elevenlabs_model_receives_neutralized_text(model: str) -> None:
+    recorder = _Recorder(_pcm(b"\x01\x00"))
+    asyncio.run(_collect(
+        _provider(recorder, model=model),
+        "Diga [sim], <break time=\"3s\"/> por favor.", voice=_LUNA, language="pt",
+    ))
+    sync = _Recorder(_sync_pcm(b"\x01\x00"))
+    _provider(sync, model=model).synthesize("[warmly] Olá.", voice=_LUNA, language="pt")
+
+    assert [body["text"] for body in _wire(recorder) + _wire(sync)] == [
+        "Diga sim, por favor.", "warmly Olá.",
+    ]
+
+
+@pytest.mark.parametrize("text", ["<break time=\"2s\"/>", "＜break time=\"1s\"/＞ ."])
+def test_a_markup_only_sentence_is_never_spoken_by_any_provider(
+    monkeypatch: pytest.MonkeyPatch, text: str,
+) -> None:
+    recorder = _Recorder(_pcm(b"\x10\x00"))
+    voice, synthesis = _live_voice(monkeypatch, recorder)
+
+    [frames] = _speak(voice, text)
+
+    assert recorder.requests == []
+    assert synthesis.requests == []
+    assert _audio(frames) == []
+
+
+@pytest.mark.parametrize("answer", [_refuse(500), _raise(httpx.ReadTimeout)])
+def test_the_local_fallback_hears_the_same_words_elevenlabs_was_sent(
+    monkeypatch: pytest.MonkeyPatch, answer: Callable[[httpx.Request], httpx.Response],
+) -> None:
+    recorder = _Recorder(answer)
+    voice, synthesis = _live_voice(monkeypatch, recorder)
+
+    _speak(voice, "Respira. <break time=\"1s\"/> [calmly] Agora.")
+
+    assert [body["text"] for body in _wire(recorder)] == ["Respira. calmly Agora."]
+    assert [request["text"] for request in synthesis.requests] == ["Respira. calmly Agora."]
+

@@ -199,10 +199,12 @@ def test_every_spoken_reply_path_reaches_the_shared_synthesis_seam() -> None:
     )
 
 
+@pytest.mark.parametrize("silent_reply", ["🎉🎉", '<break time="2s"/>'])
 @pytest.mark.usefixtures("fixed_session_artifacts")
 def test_silent_voice_reply_is_complete_and_is_not_revoiced_after_restart(
     monkeypatch: pytest.MonkeyPatch,
     data_dir: Path,
+    silent_reply: str,
 ) -> None:
     del data_dir
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
@@ -219,7 +221,7 @@ def test_silent_voice_reply_is_complete_and_is_not_revoiced_after_restart(
                 await super().process_frame(frame, direction)
                 return
             await FrameProcessor.process_frame(self, frame, direction)
-            text = "🎉🎉" if not replies else "Next answer."
+            text = silent_reply if not replies else "Next answer."
             replies.append(text)
             await self.push_frame(LLMFullResponseStartFrame())
             await self.push_frame(LLMTextFrame(text=text))
@@ -257,7 +259,7 @@ def test_silent_voice_reply_is_complete_and_is_not_revoiced_after_restart(
         for row in store.session_turns(session_id)
         if row["id"] == intake.assistant_turn_id
     ]
-    assert silent["text"] == "🎉🎉"
+    assert silent["text"] == silent_reply
     assert silent["modality"] == "text"
     assert len(store.voice_reply_publications(session_id)) == 1
 
@@ -284,7 +286,7 @@ def test_silent_voice_reply_is_complete_and_is_not_revoiced_after_restart(
         )
 
     assert scenario._stored_assistant_turn_texts(session_id) == [
-        "🎉🎉",
+        silent_reply,
         "Next answer.",
         "Next answer.",
     ]

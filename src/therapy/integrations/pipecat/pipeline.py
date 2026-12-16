@@ -352,6 +352,7 @@ from therapy.speech.providers import (
     KokoroProvider,
     SpeechProvider,
     SpeechProviderError,
+    neutralize_markup,
     provider_for_route,
 )
 from therapy.speech.spoken_text import has_spoken_words, spoken_text
@@ -4794,6 +4795,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
     ) -> AsyncGenerator[Frame | None, None]:
         """Synthesize with a service-owned producer for this context."""
         text = spoken_text(text)
+        text = neutralize_markup(text)
         if context_id in self._speech_cutoffs or not has_spoken_words(text):
             return
         try:
@@ -17334,7 +17336,7 @@ async def run_bot(
             modality_name = (
                 VOICE
                 if (recovery is not None or modality.speak)
-                and has_spoken_words(spoken_text(text))
+                and has_spoken_words(neutralize_markup(spoken_text(text)))
                 else TEXT
             )
             resolved_modality = modality_name
