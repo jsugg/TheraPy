@@ -55,7 +55,7 @@ def _warmup_sine() -> npt.NDArray[np.float32]:
     return (_WARMUP_AMPLITUDE * np.sin(np.float32(2.0 * math.pi * _WARMUP_HZ) * t)).astype(np.float32)
 
 
-def _warm_up_stream_model(model: StreamModel) -> None:
+def warm_up_stream_model(model: StreamModel) -> None:
     """Exercise frontend, step, and head graphs once before announcing serving."""
     session = model.open_stream(language=None)
     try:
@@ -66,6 +66,9 @@ def _warm_up_stream_model(model: StreamModel) -> None:
             session.cancel()
     finally:
         session.close()
+
+
+_warm_up_stream_model = warm_up_stream_model
 
 
 class NativeSession(Protocol):
@@ -570,7 +573,24 @@ class StreamingService:
                         await asyncio.gather(*self._tasks, return_exceptions=True)
 
 
-def _load(options: Mapping[str, Any]) -> tuple[StreamingService, Callable[[], None]]:
+def _stream_onnx_env_configured() -> bool:
+    return bool(
+        os.environ.get("SER_STREAM_FRONTEND_ONNX_PATH", "").strip()
+        or os.environ.get("SER_STREAM_STEP_ONNX_PATH", "").strip()
+    )
+
+
+def _is_non_streaming_artifact_error(api: Any, exc: BaseException) -> bool:
+    load_error = getattr(api, "AnalysisModelLoadError", None)
+    if not isinstance(load_error, type) or not issubclass(load_error, BaseException):
+        return False
+    return isinstance(exc, load_error) and "requires a streaming model artifact" in str(exc)
+
+
+def load_ser_analyzers(
+    options: Mapping[str, Any], *, limit: int = 1
+) -> tuple[StreamModel | None, BatchModel | None, Callable[[], None]]:
+    """Load SER's streaming or batch analyzer with warm-up and v3 schema support."""
     from therapy.observability.inference_loads import install_inference_session_observer
 
     # The observer imports ORT first, so apply SER's first-import policy here.
@@ -586,40 +606,59 @@ def _load(options: Mapping[str, Any]) -> tuple[StreamingService, Callable[[], No
         "max_threads": options.get("max_threads", 2),
         "isolation": "inline",
     }
-    limit = 1
-    args = {
+    if stream is not None and not options.get("profile_configured", "profile" in options):
+        profile = "medium"
+    batch_args = {
         "profile": profile,
         "model_path": options.get("model_path"),
         "expected_sha256": options.get("expected_sha256"),
     }
-    native = options.get("native_deadline_s")
-    timeout = float(native or options.get("timeout_floor_s", 10.0))
-    per_second = 0.0 if native else float(options.get("timeout_per_audio_second", 2.0))
-    if stream is not None and not options.get("profile_configured", "profile" in options):
-        args["profile"] = profile = "medium"
     if stream is not None and config is not None and profile == "medium":
         # The batch profile's default digest belongs to the old v2 artifact.
         # An explicit deployment pin still verifies the streaming artifact.
-        args["expected_sha256"] = os.environ.get("THERAPY_SER_MODEL_SHA256") or options.get(
-            "stream_expected_sha256"
-        )
-        analyzer = stream.load(**args, config=config(**common, max_concurrent_streams=limit))
-        _warm_up_stream_model(analyzer)
-        return StreamingService(
-            analyzer, limit=limit, native_timeout_s=timeout, per_audio_second=per_second
-        ), analyzer.close
+        stream_args = {
+            **batch_args,
+            "expected_sha256": os.environ.get("THERAPY_SER_MODEL_SHA256")
+            or options.get("stream_expected_sha256"),
+        }
+        try:
+            analyzer = stream.load(**stream_args, config=config(**common, max_concurrent_streams=limit))
+        except Exception as exc:
+            if (
+                not _stream_onnx_env_configured()
+                and _is_non_streaming_artifact_error(api, exc)
+                and getattr(api, "UtteranceAnalyzer", None) is not None
+            ):
+                pass
+            else:
+                raise
+        else:
+            warm_up_stream_model(analyzer)
+            return analyzer, None, analyzer.close
+    analysis_kwargs: dict[str, Any] = {
+        **common,
+        "timeout_floor_s": options.get("timeout_floor_s", 10.0),
+        "timeout_per_audio_second": options.get("timeout_per_audio_second", 2.0),
+        "worker_start_timeout_s": options.get("start_timeout_s", 120.0),
+    }
+    if "schema_version" in inspect.signature(api.AnalysisConfig).parameters:
+        analysis_kwargs["schema_version"] = "ser.utterance/v3"
     batch = api.UtteranceAnalyzer.load(
-        **args,
-        config=api.AnalysisConfig(
-            **common,
-            timeout_floor_s=options.get("timeout_floor_s", 10.0),
-            timeout_per_audio_second=options.get("timeout_per_audio_second", 2.0),
-            worker_start_timeout_s=options.get("start_timeout_s", 120.0),
-        ),
+        **batch_args,
+        config=api.AnalysisConfig(**analysis_kwargs),
     )
+    return None, batch, batch.close
+
+
+def _load(options: Mapping[str, Any]) -> tuple[StreamingService, Callable[[], None]]:
+    limit = 1
+    native = options.get("native_deadline_s")
+    timeout = float(native or options.get("timeout_floor_s", 10.0))
+    per_second = 0.0 if native else float(options.get("timeout_per_audio_second", 2.0))
+    model, batch, close = load_ser_analyzers(options, limit=limit)
     return StreamingService(
-        None, batch=batch, limit=limit, native_timeout_s=timeout, per_audio_second=per_second
-    ), batch.close
+        model, batch=batch, limit=limit, native_timeout_s=timeout, per_audio_second=per_second
+    ), close
 
 
 async def run_sidecar(socket_path: Path, options: Mapping[str, Any]) -> None:

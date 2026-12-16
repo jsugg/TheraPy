@@ -22,11 +22,13 @@ loads at the same priority as the first.
 import base64
 import ctypes
 import fcntl
+import inspect
 import json
 import os
 import signal
 import sys
 from collections.abc import Callable
+from typing import Any
 
 _PR_SET_PDEATHSIG = 1
 
@@ -121,21 +123,23 @@ def main() -> int:
         send({"ready": False, "error": "missing_dependency"})
         return 3
     try:
-
+        config_kwargs: dict[str, Any] = {
+            "min_duration_s": options["min_duration_s"],
+            "max_duration_s": options["max_duration_s"],
+            "timeout_floor_s": options["timeout_floor_s"],
+            "timeout_per_audio_second": options["timeout_per_audio_second"],
+            "isolation": "worker",
+            "max_threads": options["max_threads"],
+            "worker_nice": 0,
+            "worker_start_timeout_s": options["start_timeout_s"],
+        }
+        if "schema_version" in inspect.signature(AnalysisConfig).parameters:
+            config_kwargs["schema_version"] = "ser.utterance/v3"
         analyzer = UtteranceAnalyzer.load(
             profile=options["profile"],
             model_path=options.get("model_path"),
             expected_sha256=options.get("expected_sha256"),
-            config=AnalysisConfig(
-                min_duration_s=options["min_duration_s"],
-                max_duration_s=options["max_duration_s"],
-                timeout_floor_s=options["timeout_floor_s"],
-                timeout_per_audio_second=options["timeout_per_audio_second"],
-                isolation="worker",
-                max_threads=options["max_threads"],
-                worker_nice=0,
-                worker_start_timeout_s=options["start_timeout_s"],
-            ),
+            config=AnalysisConfig(**config_kwargs),
         )
     except AnalysisModelUnavailableError:
         send({"ready": False, "error": "model_unavailable"})

@@ -530,3 +530,115 @@ def test_cancel_with_matching_proof_frees_unclaimed_accepted_stream_immediately(
             assert (await next_turn.request("open", key2, rate=16_000))["state"] == "open"
 
     asyncio.run(run())
+
+
+def test_loader_falls_back_to_v3_batch_for_offline_medium_artifact_and_fails_closed_when_stream_onnx_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With ser v1.7.0 installed, an offline medium .ser artifact falls back to
+    UtteranceAnalyzer with schema_version='ser.utterance/v3' (preserving the
+    batch expected_sha256), while explicit SER_STREAM_*_ONNX_PATH env vars or
+    streaming ONNX graph errors fail closed."""
+    import types
+
+    from therapy.perception import ser_streaming as ser
+
+    class FakeModelLoadError(Exception):
+        pass
+
+    batch_calls: list[dict[str, object]] = []
+    batch_configs: list[dict[str, object]] = []
+
+    class FakeBatch:
+        def analyze(self, *_args: object, **_kwargs: object) -> dict[str, object]:
+            return ser_record()
+
+        def close(self) -> None:
+            pass
+
+    class FakeUtteranceAnalyzer:
+        @staticmethod
+        def load(**kwargs: object) -> FakeBatch:
+            batch_calls.append(dict(kwargs))
+            return FakeBatch()
+
+    def make_analysis_config(
+        *,
+        min_duration_s: float = 0.3,
+        max_duration_s: float = 120.0,
+        max_threads: int = 2,
+        isolation: str = "inline",
+        timeout_floor_s: float = 10.0,
+        timeout_per_audio_second: float = 2.0,
+        worker_start_timeout_s: float = 120.0,
+        schema_version: str = "ser.utterance/v2",
+    ) -> dict[str, object]:
+        cfg: dict[str, object] = {
+            "min_duration_s": min_duration_s,
+            "max_duration_s": max_duration_s,
+            "max_threads": max_threads,
+            "isolation": isolation,
+            "timeout_floor_s": timeout_floor_s,
+            "timeout_per_audio_second": timeout_per_audio_second,
+            "worker_start_timeout_s": worker_start_timeout_s,
+            "schema_version": schema_version,
+        }
+        batch_configs.append(cfg)
+        return cfg
+
+    def make_stream_config(**kw: object) -> dict[str, object]:
+        return dict(kw)
+
+    stream_error = [
+        FakeModelLoadError(
+            "StreamingAnalyzer requires a streaming model artifact (encoder_runtime.kind='onnx-stream-int8')."
+        )
+    ]
+
+    class FakeStreamingAnalyzer:
+        @staticmethod
+        def load(**_kwargs: object) -> object:
+            raise stream_error[0]
+
+    fake_api = types.SimpleNamespace(
+        AnalysisModelLoadError=FakeModelLoadError,
+        StreamingAnalyzer=FakeStreamingAnalyzer,
+        StreamConfig=make_stream_config,
+        UtteranceAnalyzer=FakeUtteranceAnalyzer,
+        AnalysisConfig=make_analysis_config,
+    )
+
+    def import_fake(name: str) -> object:
+        return fake_api if name == "ser.api" else None
+
+    monkeypatch.setattr(ser.importlib, "import_module", import_fake)
+    monkeypatch.setattr(
+        "therapy.observability.inference_loads.install_inference_session_observer", lambda: None,
+    )
+    monkeypatch.delenv("SER_STREAM_FRONTEND_ONNX_PATH", raising=False)
+    monkeypatch.delenv("SER_STREAM_STEP_ONNX_PATH", raising=False)
+    monkeypatch.delenv("THERAPY_SER_MODEL_SHA256", raising=False)
+
+    # 1. Offline medium .ser without SER_STREAM_* env -> cleanly falls back to batch v3 preserving batch SHA.
+    service, close_fn = ser._load({  # pyright: ignore[reportPrivateUsage]
+        "profile": "medium",
+        "model_path": "/models/parakeet.ser",
+        "expected_sha256": "a" * 64,
+    })
+    assert service.model is None
+    assert service.batch is not None
+    assert len(batch_calls) == 1
+    assert batch_calls[0]["expected_sha256"] == "a" * 64
+    assert batch_configs[-1]["schema_version"] == "ser.utterance/v3"
+    close_fn()
+
+    # 2. Explicit SER_STREAM_FRONTEND_ONNX_PATH set -> non-streaming .ser MUST fail closed.
+    monkeypatch.setenv("SER_STREAM_FRONTEND_ONNX_PATH", "/models/frontend.onnx")
+    with pytest.raises(FakeModelLoadError, match="requires a streaming model artifact"):
+        ser._load({"profile": "medium", "model_path": "/models/parakeet.ser"})  # pyright: ignore[reportPrivateUsage]
+
+    # 3. Genuine streaming ONNX graph error -> MUST fail closed even without SER_STREAM_* env.
+    monkeypatch.delenv("SER_STREAM_FRONTEND_ONNX_PATH", raising=False)
+    stream_error[0] = FakeModelLoadError("Streaming ONNX graph digest does not match the model manifest pin.")
+    with pytest.raises(FakeModelLoadError, match="digest does not match"):
+        ser._load({"profile": "medium", "model_path": "/models/nemotron.ser"})  # pyright: ignore[reportPrivateUsage]
