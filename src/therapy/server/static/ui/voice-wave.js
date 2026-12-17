@@ -22,6 +22,7 @@
     axisLocked: null,
     ratio: 0,
     previousRatio: 0,
+    deferredKeyTarget: null,
     windowBound: false,
   };
   const seekHandlers = new WeakMap();
@@ -30,7 +31,7 @@
 
   window.VoiceWave = Object.freeze({
     create, update, setMediaDuration, setPlayback, setLive, endLive, resetProgress,
-    paintProgress, clearPendingProgress, isScrubbing,
+    paintProgress, clearPendingProgress, isScrubbing, cancelScrubFor,
   });
 
   function create({ peaks, transcript = "", durationMs, onSeek, onScrubCancel } = {}) {
@@ -378,6 +379,7 @@
     scrub.startX = 0;
     scrub.startY = 0;
     scrub.axisLocked = null;
+    scrub.deferredKeyTarget = null;
     unbindWindowScrub();
     if (seek) {
       seek.removeAttribute("data-scrubbing");
@@ -398,6 +400,13 @@
       return false;
     }
     return button ? scrub.button === button : true;
+  }
+
+  function cancelScrubFor(button) {
+    if (scrub.pointerId === null) return false;
+    if (button && scrub.button !== button) return false;
+    cancelScrub();
+    return true;
   }
 
   function cancelScrub() {
@@ -440,6 +449,7 @@
     scrub.axisLocked = null;
     scrub.ratio = ratio;
     scrub.previousRatio = progressByWave.get(root) ?? 0;
+    scrub.deferredKeyTarget = null;
 
     bindWindowScrub();
     if (!isTouch) {
@@ -466,6 +476,7 @@
     }
     if (event.cancelable) event.preventDefault();
     scrub.ratio = pointerRatio(event, seek);
+    scrub.deferredKeyTarget = null;
     paintProgress(scrub.button, scrub.ratio);
   }
 
@@ -488,9 +499,14 @@
     }
     const button = scrub.button;
     const previousRatio = scrub.previousRatio;
+    const deferredKeyTarget = scrub.deferredKeyTarget;
     const ratio = Number.isFinite(event.clientX) ? pointerRatio(event, seek) : scrub.ratio;
     clearScrubState();
     if (!button?.isConnected) return;
+    if (deferredKeyTarget) {
+      commitSeek(seek, button, { ...deferredKeyTarget, previousRatio });
+      return;
+    }
     commitSeek(seek, button, { ratio, previousRatio });
   }
 
@@ -532,6 +548,15 @@
     const target = seekTarget(seek);
     if (!target && typeof handler !== "function") return;
     event.preventDefault();
+    const deferForScrub = isScrubbing(button);
+    const apply = (nextTarget) => {
+      if (deferForScrub) {
+        scrub.deferredKeyTarget = nextTarget;
+        if (scrub.axisLocked === "x") paintProgress(button, clampRatio(nextTarget?.ratio));
+        return;
+      }
+      commitSeek(seek, button, nextTarget);
+    };
 
     if (target) {
       const { audio } = target;
@@ -540,28 +565,33 @@
       else if (event.key === "End") seconds = audio.duration;
       else {
         const delta = event.key === "ArrowRight" ? 5 : -5;
-        seconds = Math.min(audio.duration, Math.max(0, audio.currentTime + delta));
+        const baseSeconds = deferForScrub && Number.isFinite(scrub.deferredKeyTarget?.seconds)
+          ? scrub.deferredKeyTarget.seconds
+          : audio.currentTime;
+        seconds = Math.min(audio.duration, Math.max(0, baseSeconds + delta));
       }
-      commitSeek(seek, button, { ratio: seconds / audio.duration, seconds });
+      apply({ ratio: seconds / audio.duration, seconds });
       return;
     }
 
     const durationSeconds = knownDurationSeconds(seek);
     if (event.key === "Home") {
-      commitSeek(seek, button, { ratio: 0, seconds: 0 });
+      apply({ ratio: 0, seconds: 0 });
     } else if (event.key === "End") {
-      commitSeek(seek, button, { ratio: 1 });
+      apply({ ratio: 1 });
     } else {
       const root = seek.closest(".voice-wave");
-      const currentRatio = progressByWave.get(root) ?? 0;
+      const currentRatio = deferForScrub && Number.isFinite(scrub.deferredKeyTarget?.ratio)
+        ? scrub.deferredKeyTarget.ratio
+        : (progressByWave.get(root) ?? 0);
       const delta = event.key === "ArrowRight" ? 5 : -5;
       if (Number.isFinite(durationSeconds) && durationSeconds > 0) {
         const seconds = Math.min(durationSeconds, Math.max(0, currentRatio * durationSeconds + delta));
-        commitSeek(seek, button, { ratio: seconds / durationSeconds, seconds });
+        apply({ ratio: seconds / durationSeconds, seconds });
       } else {
         const seconds = Math.max(0, delta);
         const ratio = clampRatio(currentRatio + (event.key === "ArrowRight" ? 0.1 : -0.1));
-        commitSeek(seek, button, { ratio, seconds });
+        apply({ ratio, seconds });
       }
     }
   }

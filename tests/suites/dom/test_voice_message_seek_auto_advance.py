@@ -1303,3 +1303,480 @@ def test_replacing_stalled_seek_restores_previous_waveform_progress(app: AppHarn
                 route.abort()
             except Exception:
                 pass
+
+
+def test_play_before_buffered_bytes_arrive_preserves_pending_paused_seek(
+    app: AppHarness,
+) -> None:
+    """Pausing while buffering, tapping 65% to arm a pending paused seek, and pressing Play
+    before bytes arrive must resume from ~65% (~6.5s) instead of restarting at 0s, while
+    keeping normal auto-advance and preserving autoAdvanceEnabled=false opt-out.
+    """
+    turns = [
+        _turn(1, "user", "Stalled normal clip", duration_ms=10_000),
+        _turn(2, "assistant", "Next normal clip", duration_ms=500),
+        _turn(3, "assistant", "Barrier", has_audio=False),
+        _turn(4, "assistant", "Stalled opt-out clip", duration_ms=10_000),
+        _turn(5, "assistant", "Must not auto-advance", duration_ms=500),
+        _turn(6, "assistant", "Barrier 2", has_audio=False),
+        _turn(7, "user", "Stalled auto-advance clip", duration_ms=10_000),
+        _turn(8, "assistant", "Auto-advance target", duration_ms=500),
+    ]
+    wav_long = _make_wav(10.0)
+    wav_short = _make_wav(0.5)
+    held: dict[int, list[Route]] = {1: [], 4: [], 7: []}
+    released: set[int] = set()
+
+    def handle(route: Route) -> None:
+        url = route.request.url
+        for tid in (1, 4, 7):
+            if f"/turns/{tid}/audio" in url:
+                if tid in released:
+                    _serve_ranged(route, wav_long)
+                else:
+                    held[tid].append(route)
+                return
+        for tid in (2, 5, 8):
+            if f"/turns/{tid}/audio" in url:
+                _serve_ranged(route, wav_short)
+                return
+        route.fulfill(status=404, content_type="text/plain", body="missing")
+
+    def release(tid: int) -> None:
+        released.add(tid)
+        while held[tid]:
+            route = held[tid].pop(0)
+            try:
+                _serve_ranged(route, wav_long)
+            except Exception:
+                pass
+
+    app.page.route(f"**/api/sessions/{SESSION}/turns/*/audio", handle)
+    _install_recorders(app)
+    _open_session(app, turns, 390)
+
+    page = app.page
+    msg1, msg4, msg7 = _msg(app, 1), _msg(app, 4), _msg(app, 7)
+    bars1, bars4, bars7 = (
+        msg1.locator(".wave-bars"),
+        msg4.locator(".wave-bars"),
+        msg7.locator(".wave-bars"),
+    )
+
+    try:
+        # 1. Start clip 1 while stalled, pause, tap 65%, then press Play BEFORE bytes arrive.
+        msg1.locator(".play-button").click()
+        for _ in range(60):
+            if held[1]:
+                break
+            page.wait_for_timeout(50)
+        assert held[1], "expected clip 1 initial request to be held"
+        assert (
+            page.evaluate(
+                "() => { const a = document.querySelector('audio[hidden]'); return Boolean(a && a.readyState <= HTMLMediaElement.HAVE_METADATA); }"
+            )
+            is True
+        )
+
+        msg1.locator(".play-button").click()
+        page.wait_for_function("() => document.querySelector('audio[hidden]').paused", timeout=8_000)
+        expect(msg1.locator(".play-button")).to_have_attribute("aria-label", "Play message audio")
+
+        _tap_wave(bars1, 0.65)
+        aria_before = int(bars1.get_attribute("aria-valuenow") or "0")
+        assert 56 <= aria_before <= 74, f"pending 65% target not painted before Play: {aria_before}"
+
+        # Press Play while bytes are still stalled (HAVE_NOTHING / <= HAVE_METADATA).
+        msg1.locator(".play-button").click()
+        expect(msg1.locator(".play-button")).to_have_attribute("aria-label", "Pause message audio")
+        aria_after_play = int(bars1.get_attribute("aria-valuenow") or "0")
+        assert 56 <= aria_after_play <= 74, (
+            f"pressing Play while buffering dropped pending 65% visual progress: {aria_after_play}"
+        )
+
+        release(1)
+        page.wait_for_function(
+            """() => {
+                const a = document.querySelector('audio[hidden]');
+                return a && a.src.includes('/turns/1/audio')
+                    && !a.paused && !a.seeking
+                    && a.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+            }""",
+            timeout=8_000,
+        )
+        page.wait_for_timeout(200)
+        state1 = cast(
+            dict[str, object],
+            page.evaluate(
+                """() => {
+                    const a = document.querySelector('audio[hidden]');
+                    return {
+                        paused: a.paused,
+                        ended: a.ended,
+                        currentTime: a.currentTime,
+                        readyState: a.readyState,
+                    };
+                }"""
+            ),
+        )
+        assert state1["paused"] is False, f"clip 1 failed to play after bytes arrived: {state1}"
+        assert 5.5 <= cast(float, state1["currentTime"]) <= 8.2, (
+            f"pressing Play before bytes arrived dropped 65% pending seek (got {state1})"
+        )
+        msg1.locator(".play-button").click()
+        page.wait_for_function("() => document.querySelector('audio[hidden]').paused", timeout=8_000)
+
+        # 2. Same sequence with autoAdvanceEnabled: false opt-out tapped at 92% -> stays opted out.
+        page.evaluate("() => { window.__playbackLog = []; }")
+        page.evaluate(
+            """() => {
+                void window.Companion.playMessage(
+                    document.querySelector('#chat .msg[data-turn-id="4"]'),
+                    { autoAdvanceEnabled: false }
+                );
+            }"""
+        )
+        for _ in range(60):
+            if held[4]:
+                break
+            page.wait_for_timeout(50)
+        assert held[4], "expected clip 4 initial request to be held"
+        msg4.locator(".play-button").click()
+        page.wait_for_function("() => document.querySelector('audio[hidden]').paused", timeout=8_000)
+        _tap_wave(bars4, 0.92)
+        msg4.locator(".play-button").click()
+        release(4)
+        page.wait_for_function(
+            """() => {
+                const a = document.querySelector('audio[hidden]');
+                return a && a.src.includes('/turns/4/audio') && !a.paused && !a.seeking
+                    && a.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+            }""",
+            timeout=8_000,
+        )
+        started_at_4 = cast(float, page.evaluate("() => document.querySelector('audio[hidden]').currentTime"))
+        assert started_at_4 >= 8.0, f"clip 4 dropped pending 92% seek: {started_at_4}s"
+        page.wait_for_function(
+            """() => {
+                const a = document.querySelector('audio[hidden]');
+                return a && ((a.ended && a.src.includes('/turns/4/audio')) || a.src.includes('/turns/5/audio'));
+            }""",
+            timeout=8_000,
+        )
+        page.wait_for_timeout(300)
+        assert _played_runs(app) == [4], f"clip 4 lost autoAdvanceEnabled=false opt-out: {_played_runs(app)}"
+
+        # 3. Normal clip tapped at 92% while paused+buffering, then Play before bytes arrive ->
+        # starts near 9.2s and DOES restore autoAdvanceEnabled to advance into clip 8.
+        page.evaluate("() => { window.__playbackLog = []; }")
+        msg7.locator(".play-button").click()
+        for _ in range(60):
+            if held[7]:
+                break
+            page.wait_for_timeout(50)
+        assert held[7], "expected clip 7 initial request to be held"
+        msg7.locator(".play-button").click()
+        page.wait_for_function("() => document.querySelector('audio[hidden]').paused", timeout=8_000)
+        _tap_wave(bars7, 0.92)
+        msg7.locator(".play-button").click()
+        release(7)
+        page.wait_for_function(
+            """() => {
+                const a = document.querySelector('audio[hidden]');
+                return a && a.ended && a.src.includes('/turns/8/audio');
+            }""",
+            timeout=8_000,
+        )
+        assert _played_runs(app) == [7, 8], (
+            f"resumed normal clip after paused buffering seek failed to auto-advance: {_played_runs(app)}"
+        )
+        _expect_reset_idle(msg7)
+        _expect_reset_idle(_msg(app, 8))
+        _assert_containment(page, 390, "after-buffering-play-resume")
+    finally:
+        for tid in (1, 4, 7):
+            released.add(tid)
+            for route in held[tid]:
+                try:
+                    route.abort()
+                except Exception:
+                    pass
+
+
+def test_rebuilding_waveform_after_deferred_end_clears_stale_scrub_state(
+    app: AppHarness,
+) -> None:
+    """When clip 1 hits natural ended while scrubbed (deferred) and its waveform DOM is rebuilt
+    and rebound via addPlayButton, the stale deferred end and scrub state must be cleared cleanly
+    so a subsequent tap on the rebuilt ended waveform stays paused instead of starting playback.
+    """
+    turns = [
+        _turn(1, "user", "Rebuild me (no next)", duration_ms=600),
+        _turn(2, "assistant", "Text barrier", has_audio=False),
+        _turn(3, "user", "Rebuild me (source changed)", duration_ms=600),
+        _turn(4, "assistant", "Next clip", duration_ms=500),
+        _turn(5, "assistant", "Barrier 2", has_audio=False),
+        _turn(6, "user", "Rebuild me (in-place next)", duration_ms=600),
+        _turn(7, "assistant", "Auto-advance after rebuild", duration_ms=500),
+    ]
+    _route_audio(app, {1: 0.6, 3: 0.6, 4: 0.5, 6: 0.6, 7: 0.5})
+    _install_recorders(app)
+    _open_session(app, turns, 390)
+
+    page = app.page
+    msg1, msg3, msg4 = _msg(app, 1), _msg(app, 3), _msg(app, 4)
+
+    # 1. Play clip 1, hold drag across natural end (deferred), rebuild the same .voice-wave in place.
+    bars1 = msg1.locator(".wave-bars")
+    msg1.locator(".play-button").click()
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.currentTime > 0.05; }",
+        timeout=8_000,
+    )
+    box1 = _wave_box(bars1)
+    y1 = box1["y"] + box1["height"] / 2
+    page.mouse.move(box1["x"] + box1["width"] * 0.20, y1)
+    page.mouse.down()
+    expect(bars1).to_have_attribute("data-scrubbing", "true")
+    page.mouse.move(box1["x"] + box1["width"] * 0.50, y1, steps=3)
+
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/1/audio'); }",
+        timeout=8_000,
+    )
+    page.wait_for_timeout(150)
+
+    # Remove old .voice-wave and immediately call addPlayButton with the same URL (before pointerup).
+    page.evaluate(
+        """() => {
+            const msg = document.querySelector('#chat .msg[data-turn-id="1"]');
+            const url = msg.dataset.audioUrl;
+            const peaks = msg.dataset.peaks || null;
+            const durationMs = Number(msg.dataset.audioDurationMs);
+            msg.querySelector(':scope > .voice-wave')?.remove();
+            window.Companion.addPlayButton(msg, url, { peaks, durationMs, transcript: 'Rebuild me (no next)' });
+        }"""
+    )
+    page.mouse.up()
+    page.wait_for_timeout(150)
+
+    rebuilt_bars1 = msg1.locator(".wave-bars")
+    expect(rebuilt_bars1).not_to_have_attribute("data-scrubbing", "true")
+    expect(msg1.locator(".play-button")).to_have_attribute("aria-label", "Play message audio")
+    assert page.evaluate("() => window.VoiceWave.isScrubbing()") is False
+    assert page.evaluate("() => window.__completedReceipts") == [1]
+
+    # Subsequent tap at 40% on the rebuilt ended waveform MUST seek and stay paused (not auto-play).
+    play_calls_before = cast(int, page.evaluate("() => window.__playbackLog.length"))
+    _tap_wave(rebuilt_bars1, 0.40)
+    page.wait_for_function(
+        """() => {
+            const a = document.querySelector('audio[hidden]');
+            return a && a.src.includes('/turns/1/audio') && !a.seeking
+                && a.currentTime >= 0.12 && a.currentTime <= 0.36;
+        }""",
+        timeout=8_000,
+    )
+    page.wait_for_timeout(300)
+    after_tap = cast(
+        dict[str, object],
+        page.evaluate(
+            """() => {
+                const a = document.querySelector('audio[hidden]');
+                return { paused: a.paused, currentTime: a.currentTime, playCalls: window.__playbackLog.length };
+            }"""
+        ),
+    )
+    assert after_tap["paused"] is True, f"tap on rebuilt waveform unexpectedly played: {after_tap}"
+    assert after_tap["playCalls"] == play_calls_before, (
+        f"tap on rebuilt waveform called audio.play(): {after_tap} (before={play_calls_before})"
+    )
+    expect(msg1.locator(".play-button")).to_have_attribute("aria-label", "Play message audio")
+
+    # 2. Same waveform replaced with a DIFFERENT URL via addPlayButton after deferred end:
+    # must NOT falsely auto-advance to clip 4.
+    page.evaluate("() => { window.__playbackLog = []; }")
+    bars3 = msg3.locator(".wave-bars")
+    msg3.locator(".play-button").click()
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.src.includes('/turns/3/audio') && a.currentTime > 0.05; }",
+        timeout=8_000,
+    )
+    box3 = _wave_box(bars3)
+    y3 = box3["y"] + box3["height"] / 2
+    page.mouse.move(box3["x"] + box3["width"] * 0.20, y3)
+    page.mouse.down()
+    expect(bars3).to_have_attribute("data-scrubbing", "true")
+    page.mouse.move(box3["x"] + box3["width"] * 0.45, y3, steps=3)
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/3/audio'); }",
+        timeout=8_000,
+    )
+    page.evaluate(
+        """() => {
+            const msg = document.querySelector('#chat .msg[data-turn-id="3"]');
+            const newUrl = msg.dataset.audioUrl.replace('/turns/3/audio', '/turns/4/audio');
+            window.Companion.addPlayButton(msg, newUrl, { peaks: msg.dataset.peaks || null, durationMs: 500 });
+        }"""
+    )
+    page.mouse.up()
+    page.wait_for_timeout(300)
+    assert _played_runs(app) == [3], f"source change during deferred end auto-advanced: {_played_runs(app)}"
+    expect(msg4.locator(".play-button")).to_have_attribute("aria-label", "Play message audio")
+
+    # 3. Same waveform rebuilt in place while followed by clip 7: resolves deferred end and
+    # advances once to clip 7, without leaving clip 6's Play icon or scrub state stuck.
+    page.evaluate("() => { window.__playbackLog = []; }")
+    msg6, msg7 = _msg(app, 6), _msg(app, 7)
+    bars6 = msg6.locator(".wave-bars")
+    msg6.locator(".play-button").click()
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.src.includes('/turns/6/audio') && a.currentTime > 0.05; }",
+        timeout=8_000,
+    )
+    box6 = _wave_box(bars6)
+    y6 = box6["y"] + box6["height"] / 2
+    page.mouse.move(box6["x"] + box6["width"] * 0.20, y6)
+    page.mouse.down()
+    expect(bars6).to_have_attribute("data-scrubbing", "true")
+    page.mouse.move(box6["x"] + box6["width"] * 0.45, y6, steps=3)
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/6/audio'); }",
+        timeout=8_000,
+    )
+    page.evaluate(
+        """() => {
+            const msg = document.querySelector('#chat .msg[data-turn-id="6"]');
+            const url = msg.dataset.audioUrl;
+            const peaks = msg.dataset.peaks || null;
+            const durationMs = Number(msg.dataset.audioDurationMs);
+            msg.querySelector(':scope > .voice-wave')?.remove();
+            window.Companion.addPlayButton(msg, url, { peaks, durationMs, transcript: 'Rebuild me (in-place next)' });
+        }"""
+    )
+    page.mouse.up()
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/7/audio'); }",
+        timeout=8_000,
+    )
+    assert _played_runs(app) == [6, 7], f"rebuild after deferred end failed to advance once: {_played_runs(app)}"
+    _expect_reset_idle(msg6)
+    _expect_reset_idle(msg7)
+    _assert_containment(page, 390, "after-waveform-rebuild-deferred-end")
+
+
+def test_keyboard_seek_while_pointer_scrub_held_does_not_start_next_clip(
+    app: AppHarness,
+) -> None:
+    """Pressing End (or ArrowRight/Home) on a focused waveform while holding a pointer scrub
+    across clip 1's natural end must NOT commit a seek or start clip 2 while the pointer is held;
+    releasing the pointer afterward resolves the deferred scrub cleanly.
+    """
+    turns = [
+        _turn(1, "user", "Clip 1 held end", duration_ms=600),
+        _turn(2, "assistant", "Clip 2 must wait", duration_ms=500),
+        _turn(3, "assistant", "Barrier", has_audio=False),
+        _turn(4, "user", "Clip 4 drag override", duration_ms=600),
+        _turn(5, "assistant", "Clip 5 after resume", duration_ms=500),
+    ]
+    _route_audio(app, {1: 0.6, 2: 0.5, 4: 0.6, 5: 0.5})
+    _install_recorders(app)
+    _open_session(app, turns, 390)
+
+    page = app.page
+    msg1, msg2, msg4 = _msg(app, 1), _msg(app, 2), _msg(app, 4)
+
+    # 1. Focus waveform 1, play clip 1, hold pointer drag across natural end, press End while held.
+    bars1 = msg1.locator(".wave-bars")
+    msg1.locator(".play-button").click()
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.currentTime > 0.05; }",
+        timeout=8_000,
+    )
+    bars1.focus()
+    box1 = _wave_box(bars1)
+    y1 = box1["y"] + box1["height"] / 2
+    page.mouse.move(box1["x"] + box1["width"] * 0.25, y1)
+    page.mouse.down()
+    expect(bars1).to_have_attribute("data-scrubbing", "true")
+    page.mouse.move(box1["x"] + box1["width"] * 0.40, y1, steps=3)
+
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/1/audio'); }",
+        timeout=8_000,
+    )
+    page.wait_for_timeout(150)
+
+    # Press End while the pointer is still held: clip 2 MUST NOT start yet.
+    default_prevented = cast(
+        bool,
+        page.evaluate(
+            """() => {
+                const bars = document.querySelector('#chat .msg[data-turn-id="1"] .wave-bars');
+                bars.focus();
+                const ev = new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true });
+                bars.dispatchEvent(ev);
+                return ev.defaultPrevented;
+            }"""
+        ),
+    )
+    assert default_prevented is True
+    page.wait_for_timeout(300)
+    assert _played_runs(app) == [1], (
+        f"pressing End while pointer scrub was held started clip 2 early: {_played_runs(app)}"
+    )
+    expect(bars1).to_have_attribute("data-scrubbing", "true")
+    expect(msg2.locator(".play-button")).to_have_attribute("aria-label", "Play message audio")
+
+    # Release pointer without moving further -> resolves cleanly and plays clip 2 once.
+    page.mouse.up()
+    expect(bars1).not_to_have_attribute("data-scrubbing", "true")
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/2/audio'); }",
+        timeout=8_000,
+    )
+    assert _played_runs(app) == [1, 2], f"release after End-while-held failed: {_played_runs(app)}"
+    _expect_reset_idle(msg1)
+    _expect_reset_idle(msg2)
+
+    # 2. Also verify pointer drag at 40% + ArrowRight/End while held still never starts clip 5
+    # while held, and dragging to 35% + releasing resumes clip 4 (not stuck).
+    page.evaluate("() => { window.__playbackLog = []; }")
+    bars4 = msg4.locator(".wave-bars")
+    msg4.locator(".play-button").click()
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.src.includes('/turns/4/audio') && a.currentTime > 0.05; }",
+        timeout=8_000,
+    )
+    bars4.focus()
+    box4 = _wave_box(bars4)
+    y4 = box4["y"] + box4["height"] / 2
+    page.mouse.move(box4["x"] + box4["width"] * 0.25, y4)
+    page.mouse.down()
+    expect(bars4).to_have_attribute("data-scrubbing", "true")
+    page.mouse.move(box4["x"] + box4["width"] * 0.40, y4, steps=3)
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/4/audio'); }",
+        timeout=8_000,
+    )
+    page.keyboard.press("End")
+    page.keyboard.press("ArrowRight")
+    page.wait_for_timeout(250)
+    assert _played_runs(app) == [4], (
+        f"End/ArrowRight while pointer scrub held started clip 5: {_played_runs(app)}"
+    )
+    page.mouse.move(box4["x"] + box4["width"] * 0.35, y4, steps=2)
+    log_before_up = cast(int, page.evaluate("() => window.__playbackLog.length"))
+    page.mouse.up()
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/5/audio'); }",
+        timeout=8_000,
+    )
+    after_up = cast(
+        list[dict[str, object]],
+        page.evaluate("(n) => window.__playbackLog.slice(n)", log_before_up),
+    )
+    assert "/turns/4/audio" in str(after_up[0]["src"]), (
+        f"moving pointer to 35% after End-while-held did not resume clip 4: {after_up}"
+    )
+    assert _played_runs(app) == [4, 5]
