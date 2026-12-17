@@ -12336,12 +12336,17 @@ class BotTextRelay(FrameProcessor):
         )
         return actual, mismatch
 
-    def _may_stream_reply(self, start: LLMFullResponseStartFrame) -> bool:
+    def _may_stream_reply(self, start: LLMFullResponseStartFrame | None) -> bool:
         """Whether this reply may be voiced as it is written. A re-voice, a safety
-        action, a guarded or held reply, and one never voiced, are held whole."""
-        if not self._may_stream() or start.skip_tts is True:
+        action, a guarded or held reply, and one never voiced, are held whole. A reply
+        with no start frame is judged on the rules that do not need one."""
+        if not self._may_stream() or self._reply_recovery is not None:
             return False
-        if _canonical_reply_recovery(start) is not None:
+        if self._reply_streams is None and self._recorder is not None:
+            return False
+        if start is None:
+            return self._may_stream_capture(None)
+        if start.skip_tts is True:
             return False
         metadata = start.metadata
         if (
@@ -12349,8 +12354,6 @@ class BotTextRelay(FrameProcessor):
             or metadata.get(_GUARDED_REPLY_KEY) is not None
             or metadata.get(_FLOOR_LET_GO) is True
         ):
-            return False
-        if self._reply_streams is None and self._recorder is not None:
             return False
         capture = metadata.get(_REPLY_CAPTURE_MODE)
         return self._may_stream_capture(capture if isinstance(capture, str) else None)
@@ -13090,7 +13093,8 @@ class BotTextRelay(FrameProcessor):
             )
             if self._canonical_is_interrupted(canonical_key) or self._dropping:
                 return
-            if not self._reply_in_flight:
+            opens_reply = not self._reply_in_flight
+            if opens_reply:
                 self._reply_sequence += 1
             if not self._timed_first_word:
                 # Our own time to first token: measured from the request this
@@ -13102,6 +13106,9 @@ class BotTextRelay(FrameProcessor):
             self._reply_in_flight = True
             if self._reply_recovery is None:
                 self._reply_recovery = _canonical_reply_recovery(frame)
+            if opens_reply:
+                # A reply with no start frame begins here.
+                self._streams_this_reply = self._may_stream_reply(None)
             self._parts.append(frame.text)
             # Some Pipecat providers omit FullResponseStart; never let an
             # unvalidated chunk reach TTS in that framing variant.
@@ -13109,12 +13116,7 @@ class BotTextRelay(FrameProcessor):
             if self._speaking or self._stream is not None:
                 await self._voice_onward(direction)
                 return
-            if (
-                self._streams_this_reply
-                and not self._withheld
-                and not self._stream_declined
-                and self._buffered_start is not None
-            ):
+            if self._streams_this_reply and not self._withheld and not self._stream_declined:
                 await self._release_opening(direction)
             return
         elif isinstance(frame, LLMFullResponseEndFrame):

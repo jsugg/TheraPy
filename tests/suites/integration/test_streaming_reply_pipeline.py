@@ -519,6 +519,60 @@ def test_a_reply_that_must_be_whole_never_streams_even_when_on(tmp_path: Path, k
     assert reserved == []
 
 
+@pytest.mark.parametrize(
+    ("how", "early"),
+    [("unreserved", True), ("streamed", True), ("off", False), ("on_unknown_capture", False)],
+)
+def test_a_reply_with_no_start_frame_is_released_as_one_with_a_start(
+    tmp_path: Path, how: str, early: bool,
+) -> None:
+    """Some providers send a reply's words with no `LLMFullResponseStartFrame`. Such a
+    reply opens early wherever one with a start would: unreserved (no store, no
+    recorder) and streamed; it is held whole with streaming off, and under `on` where
+    its capture is unknown. Either way it is voiced once, whole, in order. Reddening
+    value: a start frame required to release the opening."""
+    rig = _rig(
+        tmp_path, may_stream=how != "off",
+        capture_streams=(
+            (lambda c: pipeline.reply_streams_for("on", c))
+            if how == "on_unknown_capture" else (lambda _c: True)
+        ),
+    )
+    if how == "unreserved":
+        rig.relay = pipeline.BotTextRelay(get_language=lambda: "en", pc_id="pc-stream")
+    heard_early: list[bool] = []
+
+    async def drive(worker: PipelineWorker) -> None:
+        await worker.queue_frames([LLMTextFrame(text=S1)])
+        # With nothing recorded, the archiver keeps no unreserved audio: what this
+        # relay released is what reached the voice.
+        voiced = rig.voice.voiced
+        with suppress(AssertionError):
+            await _until(lambda: bool(voiced), "the opening voiced", within_s=0.8)
+        heard_early.append(bool(voiced))
+        if how == "streamed":
+            await _until(rig.heard.first_audio.is_set, "the opening heard before the end")
+        await worker.queue_frames([LLMTextFrame(text=S2), LLMFullResponseEndFrame()])
+        await _until(
+            lambda: any(isinstance(f, LLMFullResponseEndFrame) for _, f in rig.heard.frames),
+            "the reply's end",
+        )
+
+    asyncio.run(_run(_processors(rig), drive))
+    assert heard_early == [early]
+    assert rig.voice.voiced == ([S1, S2] if early else [(S1 + S2).strip()])
+    if how != "unreserved":
+        assert rig.heard.audio() == (
+            _pcm_for(S1) + _pcm_for(S2) if early else _pcm_for((S1 + S2).strip())
+        )
+        turns = _assistant_turns(rig.store, rig.session_id)
+        assert [(t["text"], t["interrupted_reason"]) for t in turns] == [
+            ((S1 + S2).strip(), None)
+        ]
+        assert len(rig.cancelled) == (1 if how == "streamed" else 0)
+        assert _open_streams(rig.store) == 0
+
+
 def test_a_revoice_is_never_streamed_and_enters_no_context_again(tmp_path: Path) -> None:
     """A stored reply voiced again is held whole, never reserves a stream, and its words
     already in the context are not added a second time."""
@@ -859,6 +913,7 @@ def _streaming_scene(
     user_words: str = "Tell me about my week.",
     hold_opening: bool = False,
     later_words: list[str] | None = None,
+    start_frame: bool = True,
 ) -> list[float]:
     """Run test mode with `THERAPY_REPLY_STREAMING=mode`; the model writes `words[0]`,
     waits on the scene's gate, then the rest. Returns when each LLM frame was sent."""
@@ -884,7 +939,8 @@ def _streaming_scene(
                 if isinstance(message, dict)
             ])
             written = words if len(requests) == 1 or later_words is None else later_words
-            await self.push_frame(LLMFullResponseStartFrame())
+            if start_frame:
+                await self.push_frame(LLMFullResponseStartFrame())
             if opening is not None:
                 await opening.wait()
             await self.push_frame(LLMTextFrame(text=written[0]))
@@ -953,6 +1009,38 @@ def test_the_running_pipeline_streams_as_its_flag_says(
     assert len(scenario._recorded_assistant_transcripts()) == 1  # pyright: ignore[reportPrivateUsage]
     voiced = "".join(_StreamingTestTTS.instances[0].voiced)
     assert voiced.strip() == (S1 + S2).strip()
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+@pytest.mark.parametrize(("mode", "capture"), [("off", "manual"), ("on", "hands_free")])
+def test_the_running_pipeline_holds_a_reply_with_no_start_frame_whole(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, mode: str, capture: str,
+) -> None:
+    """A model that sends no start frame: its reply carries neither capture nor
+    generation, so the running pipeline holds it whole under every flag, as it did
+    before streaming. Reddening value: its opening voiced before the end."""
+    del data_dir
+    heard_early: list[bool] = []
+    turn = f"stream-{uuid.uuid4().hex}"
+
+    async def script(scene: _Scene) -> None:
+        await scenario._deliver_audio_turn(  # pyright: ignore[reportPrivateUsage]
+            scene.handler, scene.transport, turn, capture_mode=capture,
+        )
+        await scenario._until(lambda: bool(scene.voice), "the voice built", 5.0)  # pyright: ignore[reportPrivateUsage]
+        await asyncio.sleep(1.0)
+        heard_early.append(_voice(scene).first_audio_at is not None)
+        scene.gate.set()
+        await scenario._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: len(scenario._recorded_assistant_transcripts()) == 1, "the reply shown", 10.0,  # pyright: ignore[reportPrivateUsage]
+        )
+        await asyncio.sleep(0.3)
+
+    _streaming_scene(monkeypatch, mode, script, words=[S1, S2], start_frame=False)
+    assert heard_early == [False]
+    turns = _stored_assistant(turn)
+    assert [(t["text"], t["interrupted_reason"]) for t in turns] == [((S1 + S2).strip(), None)]
+    assert "".join(_StreamingTestTTS.instances[0].voiced).strip() == (S1 + S2).strip()
 
 
 @pytest.mark.usefixtures("fixed_session_artifacts")
