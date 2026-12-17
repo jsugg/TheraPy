@@ -612,6 +612,7 @@ class EgressHoldbackGate:
         self._on_disposition = on_speculative_disposition
         self._disposition_callback_timeout_s = disposition_callback_timeout_s
         self._active_slots: list[_SpeculativeSlot] = []
+        self._pending_dispositions: list[SpeculativeBinding] = []
         self._turn_safety_action: bool = False
         self._turn_requires_qualification: bool = False
         self._turn_had_qualifier: bool = False
@@ -662,8 +663,9 @@ class EgressHoldbackGate:
         binding: SpeculativeBinding | None,
         reason: str,
     ) -> DiscardSpeculative | None:
-        if binding is None:
+        if binding is None or binding not in self._pending_dispositions:
             return None
+        self._pending_dispositions.remove(binding)
         await self._notify_disposition_safe(binding, "speculative_discarded")
         return DiscardSpeculative(binding=binding, reason=reason)
 
@@ -721,6 +723,9 @@ class EgressHoldbackGate:
         bindings: list[SpeculativeBinding] | tuple[SpeculativeBinding, ...],
         disposition: Literal["speculative_delivered", "speculative_discarded"],
     ) -> None:
+        for binding in bindings:
+            while binding in self._pending_dispositions:
+                self._pending_dispositions.remove(binding)
         if self._on_disposition is None or not bindings:
             return
         pending: list[Awaitable[None]] = []
@@ -773,6 +778,9 @@ class EgressHoldbackGate:
                     self._active_slots.remove(slot)
                 _request_cancel_once(cast("asyncio.Task[object]", slot.task))
                 discarded_bindings.append(slot.binding)
+            elif slot.binding in self._pending_dispositions:
+                self._pending_dispositions.remove(slot.binding)
+                discarded_bindings.append(slot.binding)
         for task in extra_tasks:
             if task is not None:
                 _request_cancel_once(task)
@@ -782,7 +790,7 @@ class EgressHoldbackGate:
             await self._notify_dispositions_safe(discarded_bindings, "speculative_discarded")
 
     async def _discard_slot_on_cancel(self, slot: _SpeculativeSlot | None) -> None:
-        if slot is None or slot.settled:
+        if slot is None or (slot.settled and slot.binding not in self._pending_dispositions):
             return
         await self._settle_and_drain((slot,))
 
@@ -847,8 +855,10 @@ class EgressHoldbackGate:
     async def _discard_slot(
         self, slot: _SpeculativeSlot | None, reason: str,
     ) -> DiscardSpeculative | None:
-        if slot is None or slot.settled:
+        if slot is None:
             return None
+        if slot.settled:
+            return await self._discard_resolved_binding(slot.binding, reason)
         slot.settled = True
         if slot in self._active_slots:
             self._active_slots.remove(slot)
@@ -904,6 +914,7 @@ class EgressHoldbackGate:
                 slot.settled = True
                 if slot in self._active_slots:
                     self._active_slots.remove(slot)
+                self._pending_dispositions.append(slot.binding)
                 return _ResolvedSlot(
                     pcm, slot.binding.attempt_id, None, True, refreshed, runtime, slot.binding,
                 )
@@ -1325,10 +1336,19 @@ class EgressHoldbackGate:
                                 )
                                 outcome.done = True
                                 return
-                            if abort_draft_prefix(active_dispatch, full_text) or (
-                                s1_text != full_text
-                                and abort_draft_prefix(active_dispatch, s1_text)
-                            ):
+                            try:
+                                aborted_whole = abort_draft_prefix(active_dispatch, full_text) or (
+                                    s1_text != full_text
+                                    and abort_draft_prefix(active_dispatch, s1_text)
+                                )
+                            except Exception:
+                                discard_err = await self._discard_resolved_binding(
+                                    resolved.delivered_binding, "gate_failed",
+                                )
+                                if discard_err is not None:
+                                    yield discard_err
+                                raise
+                            if aborted_whole:
                                 discard_res = await self._discard_resolved_binding(
                                     resolved.delivered_binding, "prefix_aborted",
                                 )
@@ -1749,7 +1769,9 @@ class EgressHoldbackGate:
                 dispatch = outcome.next_dispatch
                 safety_action = outcome.safety_action
             finally:
-                if spec_slot is not None and not spec_slot.settled:
+                if spec_slot is not None and (
+                    not spec_slot.settled or spec_slot.binding in self._pending_dispositions
+                ):
                     await self._discard_slot_on_cancel(spec_slot)
 
         yield FallbackReply(
@@ -2186,7 +2208,16 @@ class EgressHoldbackGate:
                 )
                 return
 
-            if abort_draft_prefix(refreshed, s1_text):
+            try:
+                aborted_s1 = abort_draft_prefix(refreshed, s1_text)
+            except Exception:
+                discard_err = await self._discard_resolved_binding(
+                    s1_delivered_binding, "gate_failed",
+                )
+                if discard_err is not None:
+                    yield discard_err
+                raise
+            if aborted_s1:
                 try:
                     await _cancel_task(cast("asyncio.Task[object]", pump_task))
                 finally:
@@ -2373,9 +2404,11 @@ class EgressHoldbackGate:
                 else:
                     whole_result = ReplyQualification(True)
                 self._turn_safety_action |= whole_result.safety_action
+                whole_safety = s1_safety or self._turn_safety_action
                 stable_post, refreshed_post, runtime_post = await self._policy_is_stable(
                     dispatch, 1,
                 )
+                whole_safety |= self._turn_safety_action
                 if (
                     not stable_post
                     or refreshed_post is None
@@ -2390,12 +2423,14 @@ class EgressHoldbackGate:
                         attempt=1,
                         truncated=True,
                         reason="policy_changed",
-                        safety_action=s1_safety,
+                        safety_action=whole_safety,
                     )
                     return
-                if whole_result.approved:
+                if whole_result.replacement and whole_result.replacement.strip():
+                    if abort_draft_prefix(refreshed_post, whole_result.replacement):
+                        tail_lexical_abort = True
+                if whole_result.approved and not tail_lexical_abort:
                     whole_approved = True
-                    whole_safety = s1_safety or whole_result.safety_action
 
             if whole_approved:
                 s2_stable = True
@@ -2431,7 +2466,7 @@ class EgressHoldbackGate:
                                 attempt=1,
                                 truncated=True,
                                 reason="policy_changed",
-                                safety_action=s1_safety,
+                                safety_action=whole_safety or self._turn_safety_action,
                             )
                             return
                         if (
@@ -2542,7 +2577,7 @@ class EgressHoldbackGate:
                             attempt=1,
                             truncated=True,
                             reason="policy_changed",
-                            safety_action=s1_safety,
+                            safety_action=whole_safety or self._turn_safety_action,
                         )
                         return
                     if abort_draft_prefix(s2_dispatch, full_draft) or (
@@ -2601,7 +2636,7 @@ class EgressHoldbackGate:
                     reason="provider_unavailable"
                     if isinstance(exc, (InferenceRouteUnavailable, ProviderQuotaOrAuthError))
                     else "tail_failed",
-                    safety_action=s1_safety,
+                    safety_action=s1_safety or self._turn_safety_action,
                 )
                 return
             raise
@@ -2621,7 +2656,7 @@ class EgressHoldbackGate:
         tail_attempt_token: str,
         regen_deadline: float,
     ) -> list[EgressEvent]:
-        tail_safety = s1_safety
+        tail_safety = s1_safety or self._turn_safety_action
         tail_dispatch = await self._refresh_tail_dispatch(s1_text)
         if tail_dispatch is not None:
             tail_safety |= tail_dispatch.override.safety_action
@@ -2776,6 +2811,18 @@ class EgressHoldbackGate:
                 )
             ]
 
+        if tail_qual.replacement and tail_qual.replacement.strip():
+            if abort_draft_prefix(final_dispatch, tail_qual.replacement):
+                return [
+                    ReleaseComplete(
+                        text=s1_text,
+                        attempt=1,
+                        truncated=True,
+                        reason="tail_regen_aborted",
+                        safety_action=tail_safety or self._turn_safety_action,
+                    )
+                ]
+
         if tail_qual.approved:
             return [
                 ReleaseSegment(
@@ -2820,7 +2867,7 @@ class EgressHoldbackGate:
                 attempt=1,
                 truncated=True,
                 reason="tail_regen_unavailable",
-                safety_action=s1_safety,
+                safety_action=s1_safety or self._turn_safety_action,
             )
             return
 
@@ -2836,7 +2883,7 @@ class EgressHoldbackGate:
                 attempt=1,
                 truncated=True,
                 reason="tail_regen_timeout",
-                safety_action=s1_safety,
+                safety_action=s1_safety or self._turn_safety_action,
             )
             return
 
@@ -2924,6 +2971,7 @@ class EgressHoldbackGate:
         self._turn_requires_qualification = False
         self._turn_had_qualifier = False
         self._turn_seen_aborters = []
+        self._pending_dispositions = []
         self._latch_qualification_requirement(dispatch)
         released_any = False
         released_text = ""
@@ -3002,6 +3050,10 @@ class EgressHoldbackGate:
                 remaining = tuple(self._active_slots)
                 self._active_slots.clear()
                 await self._settle_and_drain(remaining)
+            if self._pending_dispositions:
+                leftover = tuple(self._pending_dispositions)
+                self._pending_dispositions.clear()
+                await self._notify_dispositions_safe(leftover, "speculative_discarded")
 
 
 __all__ = [

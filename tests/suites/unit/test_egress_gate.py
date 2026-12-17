@@ -5155,3 +5155,173 @@ def test_round6_tail_regen_later_refreshes_latch_policy_state(
     assert gate._turn_safety_action is True  # pyright: ignore[reportPrivateUsage]
     seen_aborters = getattr(gate, "_turn_seen_aborters", ())
     assert aborter_new in seen_aborters
+
+
+def test_round7_stage2_and_tail_regen_veto_replacements_and_carry_safety_action() -> None:
+    """Stage 2 and tail regeneration must pass qualifier replacement text to the active
+    lexical aborter and carry Stage 2's latched `safety_action=True` through retry and
+    completion."""
+    seen_prefixes: list[str] = []
+
+    def aborter(_ctx: ReplyPolicyContext, prefix: str) -> bool:
+        seen_prefixes.append(prefix)
+        return "FORBIDDEN_REPL" in prefix
+
+    async def approve_prefix(_draft: ReplyDraft) -> ReplyQualification:
+        return ReplyQualification(True)
+
+    async def qualify_whole(draft: ReplyDraft) -> ReplyQualification:
+        if draft.attempt == 1:
+            return ReplyQualification(
+                approved=False,
+                replacement="Stage 2 FORBIDDEN_REPL_1 replacement.",
+                safety_action=True,
+            )
+        return ReplyQualification(
+            approved=False,
+            replacement="Tail FORBIDDEN_REPL_2 replacement.",
+            safety_action=False,
+        )
+
+    policy = WorkerPolicy(
+        abort_draft_prefix=aborter,
+        qualify_reply_prefix=approve_prefix,
+        qualify_reply=qualify_whole,
+    )
+
+    def make_dispatch(
+        attempt: Literal[1, 2] = 1, continuation_prefix: str | None = None
+    ) -> ReplyDispatch:
+        return ReplyDispatch(
+            _ctx(attempt=attempt, continuation_prefix=continuation_prefix),
+            ReplyPolicyOverride(
+                policy_revision="rev-1",
+                egress_gate_mode="prefix_g2",
+                requires_draft_qualification=True,
+                allow_speculative_tts=False,
+            ),
+            (policy,),
+        )
+
+    async def run() -> list[EgressEvent]:
+        gate = EgressHoldbackGate(
+            dispatch=make_dispatch(1),
+            stream_attempt=lambda _d: _async_chunks(["Safe opening sentence.", " Second sentence."]),
+            refresh=lambda attempt=1, continuation_prefix=None: make_dispatch(
+                attempt, continuation_prefix
+            ),
+            check_runtime=lambda: _runtime(policy_revision="rev-1"),
+            generate_tail=lambda _d: asyncio.sleep(0, result="Regenerated tail."),
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return await _collect(gate.run())
+
+    events = asyncio.run(run())
+    [complete] = [e for e in events if isinstance(e, ReleaseComplete)]
+    assert "Stage 2 FORBIDDEN_REPL_1 replacement." in seen_prefixes, (
+        f"Stage 2 replacement bypassed aborter: {seen_prefixes!r}"
+    )
+    assert "Tail FORBIDDEN_REPL_2 replacement." in seen_prefixes, (
+        f"Tail regen replacement bypassed aborter: {seen_prefixes!r}"
+    )
+    assert complete.truncated is True
+    assert complete.reason == "tail_regen_aborted"
+    assert complete.safety_action is True, (
+        f"Stage 2 latched safety_action=True was lost on completion: {complete!r}"
+    )
+
+
+@pytest.mark.parametrize("mode", ["whole", "prefix_g2_s1", "prefix_g2_s2"])
+def test_round7_raising_aborter_after_resolved_speculative_pcm_emits_discard(
+    mode: Literal["whole", "prefix_g2_s1", "prefix_g2_s2"],
+) -> None:
+    """When an aborter raises after speculative PCM has already resolved (before
+    `ReleaseSegment` is yielded), the gate must emit `speculative_discarded` instead
+    of stranding the resolved binding."""
+    dispositions: list[tuple[str, str]] = []
+    slot_resolved = False
+
+    def aborter(_ctx: ReplyPolicyContext, prefix: str) -> bool:
+        if slot_resolved and "Safe" in prefix:
+            raise RuntimeError("aborter boom after resolve")
+        return False
+
+    async def synth(_req: SpeculativeTTSRequest) -> bytes:
+        await asyncio.sleep(0)
+        return b"\x01\x02" * 40
+
+    async def approve(_draft: ReplyDraft) -> ReplyQualification:
+        return ReplyQualification(True)
+
+    policy = WorkerPolicy(
+        abort_draft_prefix=aborter,
+        qualify_reply_prefix=approve,
+        qualify_reply=approve,
+    )
+    egress_mode: Literal["whole", "prefix_g2"] = "whole" if mode == "whole" else "prefix_g2"
+
+    def make_dispatch(
+        attempt: Literal[1, 2] = 1, continuation_prefix: str | None = None
+    ) -> ReplyDispatch:
+        return ReplyDispatch(
+            _ctx(attempt=attempt, continuation_prefix=continuation_prefix),
+            ReplyPolicyOverride(
+                policy_revision="rev-1",
+                egress_gate_mode=egress_mode,
+                requires_draft_qualification=True,
+                allow_speculative_tts=True,
+            ),
+            (policy,),
+        )
+
+    chunks = (
+        ["Safe opening."]
+        if mode == "whole"
+        else ["Safe opening.", " Second sentence.", " Third sentence."]
+    )
+
+    async def run() -> list[EgressEvent]:
+        gate = EgressHoldbackGate(
+            dispatch=make_dispatch(1),
+            stream_attempt=lambda _d: _async_chunks(chunks),
+            refresh=lambda attempt=1, continuation_prefix=None: make_dispatch(
+                attempt, continuation_prefix
+            ),
+            check_runtime=lambda: _runtime(policy_revision="rev-1"),
+            synthesize_speculative=synth,
+            tts_is_zdr_or_local=True,
+            on_speculative_disposition=lambda binding, disp: dispositions.append(
+                (binding.attempt_id, disp)
+            ),
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        orig_resolve = gate._resolve_slot  # pyright: ignore[reportPrivateUsage]
+        resolve_count = 0
+
+        async def wrapped_resolve(*args: object, **kwargs: object) -> object:
+            nonlocal resolve_count, slot_resolved
+            res = await orig_resolve(*args, **kwargs)  # type: ignore[arg-type]
+            resolve_count += 1
+            if (mode != "prefix_g2_s2" and resolve_count == 1) or (
+                mode == "prefix_g2_s2" and resolve_count == 2
+            ):
+                slot_resolved = True
+            return res
+
+        gate._resolve_slot = wrapped_resolve  # type: ignore[method-assign]
+        return await _collect(gate.run())
+
+    events = asyncio.run(run())
+    if mode in ("whole", "prefix_g2_s1"):
+        [fallback] = [e for e in events if isinstance(e, FallbackReply)]
+        assert fallback.reason == "gate_failed"
+        assert [d for _, d in dispositions] == ["speculative_discarded"], dispositions
+        assert any(isinstance(e, DiscardSpeculative) for e in events), events
+    else:
+        [complete] = [e for e in events if isinstance(e, ReleaseComplete)]
+        assert complete.truncated is True
+        assert complete.reason == "tail_failed"
+        assert [d for _, d in dispositions] == [
+            "speculative_delivered",
+            "speculative_discarded",
+        ], dispositions

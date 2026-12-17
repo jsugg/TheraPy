@@ -112,6 +112,7 @@ async def _await_shielded_close[T](
     awaitable: Awaitable[T],
     *,
     grace_s: float | None = None,
+    close_deadline: list[float | None] | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> T | None:
     """Finish an async close within a bounded grace period before re-raising cancellation."""
@@ -128,7 +129,20 @@ async def _await_shielded_close[T](
     close_task: asyncio.Task[T] = loop.create_task(_run_close(), context=ctx)
     _SHIELDED_CLOSE_TASKS.add(cast("asyncio.Task[object]", close_task))
     cancelled = False
-    grace_deadline = loop.time() + effective_grace
+    if close_deadline is not None and close_deadline[0] is not None:
+        grace_deadline = close_deadline[0]
+    else:
+        grace_deadline = loop.time() + effective_grace
+        if close_deadline is not None:
+            close_deadline[0] = grace_deadline
+    if loop.time() >= grace_deadline and not close_task.done():
+        # Shared deadline already expired on an earlier nested close; allow the
+        # outer close coroutine to enter and finish immediately if non-blocking
+        # without spending a second grace period.
+        try:
+            await asyncio.wait({close_task}, timeout=_CANCEL_SETTLE_GRACE_S)
+        except asyncio.CancelledError:
+            cancelled = True
     while not close_task.done():
         try:
             if loop.time() >= grace_deadline:
@@ -173,11 +187,13 @@ async def _await_shielded_close[T](
 async def _close_http_client(
     http: httpx.AsyncClient,
     close_awaitable: Awaitable[object],
+    *,
+    close_deadline: list[float | None] | None = None,
 ) -> None:
     pending = tuple(_CLIENT_PENDING_STREAM_CLOSES.get(http, ()))
     active = tuple(task for task in pending if not task.done())
     if not active:
-        await _await_shielded_close(close_awaitable)
+        await _await_shielded_close(close_awaitable, close_deadline=close_deadline)
         return
     loop = asyncio.get_running_loop()
     current = asyncio.current_task()
@@ -203,6 +219,7 @@ async def _shielded_async_context[T](
     cm: AbstractAsyncContextManager[T],
     *,
     grace_s: float | None = None,
+    close_deadline: list[float | None] | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> AsyncGenerator[T]:
     resource = await cm.__aenter__()
@@ -212,6 +229,7 @@ async def _shielded_async_context[T](
         suppressed = await _await_shielded_close(
             cm.__aexit__(type(exc), exc, exc.__traceback__),
             grace_s=grace_s,
+            close_deadline=close_deadline,
             client=client,
         )
         if not suppressed:
@@ -220,6 +238,7 @@ async def _shielded_async_context[T](
         await _await_shielded_close(
             cm.__aexit__(None, None, None),
             grace_s=grace_s,
+            close_deadline=close_deadline,
             client=client,
         )
 
@@ -231,16 +250,22 @@ class _ShieldedAsyncByteStream(httpx.AsyncByteStream):
         self,
         inner: httpx.AsyncByteStream,
         *,
+        close_deadline: list[float | None] | None = None,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self._inner = inner
+        self._close_deadline = close_deadline
         self._client = client
 
     def __aiter__(self) -> AsyncIterator[bytes]:
         return self._inner.__aiter__()
 
     async def aclose(self) -> None:
-        await _await_shielded_close(self._inner.aclose(), client=self._client)
+        await _await_shielded_close(
+            self._inner.aclose(),
+            close_deadline=self._close_deadline,
+            client=self._client,
+        )
 
 
 @asynccontextmanager
@@ -251,16 +276,22 @@ async def _shielded_stream(
     *,
     json: dict[str, object],
     headers: dict[str, str] | None,
+    close_deadline: list[float | None] | None = None,
 ) -> AsyncGenerator[httpx.Response]:
     async with _shielded_async_context(
         http.stream(method, url, json=json, headers=headers),
+        close_deadline=close_deadline,
         client=http,
     ) as response:
         raw_stream = getattr(response, "stream", None)
         if isinstance(raw_stream, httpx.AsyncByteStream) and not isinstance(
             raw_stream, _ShieldedAsyncByteStream
         ):
-            response.stream = _ShieldedAsyncByteStream(raw_stream, client=http)
+            response.stream = _ShieldedAsyncByteStream(
+                raw_stream,
+                close_deadline=close_deadline,
+                client=http,
+            )
         yield response
 
 
@@ -271,7 +302,12 @@ def _new_client() -> httpx.AsyncClient:
 
 
 @asynccontextmanager
-async def _http_client(route: LLMRoute | None, endpoint: str) -> AsyncGenerator[httpx.AsyncClient]:
+async def _http_client(
+    route: LLMRoute | None,
+    endpoint: str,
+    *,
+    close_deadline: list[float | None] | None = None,
+) -> AsyncGenerator[httpx.AsyncClient]:
     global _client_loop
     loop = asyncio.get_running_loop()
     if route is None or not (route.credential_ref and route.credential_generation):
@@ -280,10 +316,14 @@ async def _http_client(route: LLMRoute | None, endpoint: str) -> AsyncGenerator[
         try:
             yield http
         except BaseException as exc:
-            await _close_http_client(http, http.__aexit__(type(exc), exc, exc.__traceback__))
+            await _close_http_client(
+                http, http.__aexit__(type(exc), exc, exc.__traceback__), close_deadline=close_deadline
+            )
             raise
         else:
-            await _close_http_client(http, http.__aexit__(None, None, None))
+            await _close_http_client(
+                http, http.__aexit__(None, None, None), close_deadline=close_deadline
+            )
         return
     if _client_loop is None:
         _client_loop = loop
@@ -293,10 +333,14 @@ async def _http_client(route: LLMRoute | None, endpoint: str) -> AsyncGenerator[
         try:
             yield http
         except BaseException as exc:
-            await _close_http_client(http, http.__aexit__(type(exc), exc, exc.__traceback__))
+            await _close_http_client(
+                http, http.__aexit__(type(exc), exc, exc.__traceback__), close_deadline=close_deadline
+            )
             raise
         else:
-            await _close_http_client(http, http.__aexit__(None, None, None))
+            await _close_http_client(
+                http, http.__aexit__(None, None, None), close_deadline=close_deadline
+            )
         return
     key = (route.provider, origin(endpoint), route.credential_ref, route.credential_generation)
     client = _clients.get(key)
@@ -315,7 +359,9 @@ async def _http_client(route: LLMRoute | None, endpoint: str) -> AsyncGenerator[
     finally:
         client.uses -= 1
         if client.retired and not client.uses:
-            await _close_http_client(client.http, client.http.aclose())
+            await _close_http_client(
+                client.http, client.http.aclose(), close_deadline=close_deadline
+            )
 
 
 async def close_llm_clients() -> None:
@@ -525,11 +571,18 @@ async def open_completion_stream(
             )
 
     request_payload = dict(payload)
-    async with _http_client(route, endpoint) as http:
+    close_deadline: list[float | None] = [None]
+    async with _http_client(route, endpoint, close_deadline=close_deadline) as http:
         for attempt in range(2):
+            close_deadline[0] = None
             await before_send()
             async with _shielded_stream(
-                http, "POST", endpoint, json=request_payload, headers=headers
+                http,
+                "POST",
+                endpoint,
+                json=request_payload,
+                headers=headers,
+                close_deadline=close_deadline,
             ) as response:
                 if ollama_compat and response.status_code == 400:
                     await response.aread()
@@ -538,7 +591,12 @@ async def open_completion_stream(
                         fallback_payload.pop("reasoning_effort", None)
                         await before_send()
                         async with _shielded_stream(
-                            http, "POST", endpoint, json=fallback_payload, headers=headers
+                            http,
+                            "POST",
+                            endpoint,
+                            json=fallback_payload,
+                            headers=headers,
+                            close_deadline=close_deadline,
                         ) as retry_response:
                             retry_denial = denial_from_response(retry_response)
                             if retry_denial is not None:

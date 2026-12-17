@@ -4173,3 +4173,102 @@ def test_round6_explicit_http_stream_aclose_bounded_without_caller_cancel(
     elapsed = asyncio.run(run())
     assert elapsed >= 0.04
     assert elapsed < 0.35
+
+
+def test_round7_explicit_aclose_shares_single_grace_across_response_and_unpooled_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit `stream_policy_reply().aclose()` must share one grace deadline across
+    a stalled response close and a stalled unpooled client close instead of spending
+    two consecutive grace periods, while keeping response-before-client close order."""
+    from types import TracebackType
+
+    from therapy.dialogue import llm_transport as llm_transport_mod
+
+    grace_s = 0.10
+    monkeypatch.setattr(llm_transport_mod, "_STREAM_CLOSE_GRACE_S", grace_s, raising=False)
+    monkeypatch.setattr(llm_transport_mod, "outbound_tls_context", lambda: False)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    close_order: list[str] = []
+    client_cancelled = False
+
+    class _StalledResponseStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield _sse_data({"choices": [{"delta": {"content": "Hi"}}]})
+            await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                close_order.append("response")
+                raise
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request,
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_StalledResponseStream(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async def stalled_client_aexit(
+        _transport: httpx.AsyncHTTPTransport,
+        _exc_type: type[BaseException] | None = None,
+        _exc_value: BaseException | None = None,
+        _traceback: TracebackType | None = None,
+    ) -> None:
+        nonlocal client_cancelled
+        assert close_order == ["response"], f"client closed before response: {close_order}"
+        close_order.append("client_start")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            client_cancelled = True
+            close_order.append("client_cancelled")
+            raise
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "__aexit__", stalled_client_aexit)
+
+    route = LLMRoute(
+        provider="openai_compatible",
+        model="compat-model",
+        model_revision="compat-model",
+        api_key="compat-key",
+        base_url="https://compat.invalid/v1",
+        credential_ref=None,
+        credential_generation="",
+        retention_policy="zero_retention",
+    )
+    dispatch = ReplyDispatch(
+        _context(),
+        ReplyPolicyOverride(
+            capture_policy=CapturePolicy(metadata_only=True, template_id="compat"),
+            policy_revision="r1",
+            requires_draft_qualification=False,
+        ),
+        (WorkerPolicy(admit_provider=lambda _ctx, _ident: True),),
+    )
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+
+    async def run() -> float:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            stream = stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hi"}], route,
+            )
+            assert await anext(stream) == "Hi"
+            started = asyncio.get_running_loop().time()
+            await asyncio.wait_for(stream.aclose(), timeout=1.0)
+            return asyncio.get_running_loop().time() - started
+
+    elapsed = asyncio.run(run())
+    assert elapsed >= 0.08
+    assert elapsed < 0.17, (
+        f"stream.aclose() spent {elapsed:.3f}s (two grace periods instead of one {grace_s:.2f}s deadline)"
+    )
+    assert close_order[0] == "response"
+    assert "client_start" in close_order
+    assert client_cancelled is True
