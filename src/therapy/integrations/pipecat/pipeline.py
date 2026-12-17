@@ -15498,6 +15498,8 @@ class _StreamPlayout:
 
     #: Each segment's word count, in the order voiced.
     segment_words: list[int] = field(default_factory=list[int])
+    #: The samples of each segment the output finished.
+    segment_lengths: list[int] = field(default_factory=list[int])
     played_segments: int = 0
     played_samples: int = 0
     segment_samples: int = 0
@@ -15508,17 +15510,23 @@ class _StreamPlayout:
 
     def heard(self, now: float) -> tuple[int, int]:
         """How long the owner has heard it, and how many of its words: the audio still
-        in the playout behind the output is not heard yet."""
+        in the playout behind the output is not heard yet, a finished segment's end
+        included."""
         if not self.sample_rate:
             return 0, 0
         behind_ms = max(0, _BARGE_IN_PLAYOUT_LAG_MS - int((now - self.played_at) * 1000))
         heard_ms = max(0, self.played_samples * 1000 // self.sample_rate - behind_ms)
-        into_ms = max(0, self.segment_samples * 1000 // self.sample_rate - behind_ms)
-        words = sum(self.segment_words[: self.played_segments])
-        into = into_ms // _BARGE_IN_MS_PER_WORD
-        if self.played_segments < len(self.segment_words):
-            into = min(into, self.segment_words[self.played_segments])
-        return heard_ms, words + into
+        left_ms, words = heard_ms, 0
+        for index, count in enumerate(self.segment_words):
+            if index < len(self.segment_lengths):
+                length_ms = self.segment_lengths[index] * 1000 // self.sample_rate
+                if left_ms >= length_ms:
+                    left_ms -= length_ms
+                    words += count
+                    continue
+            words += min(count, left_ms // _BARGE_IN_MS_PER_WORD)
+            break
+        return heard_ms, words
 
 
 #: Streamed replies whose playout is kept for a barge-in to read.
@@ -15742,6 +15750,7 @@ class AssistantVoiceArchiver(FrameProcessor):
             playing.played_at = time.monotonic()
         elif _is_spoken_text(frame):
             playing.played_segments += 1
+            playing.segment_lengths.append(playing.segment_samples)
             playing.segment_samples = 0
         elif isinstance(frame, (TTSStoppedFrame, InterruptionFrame, CancelFrame, EndFrame)):
             self._playing_stream = None

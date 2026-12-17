@@ -2099,17 +2099,42 @@ def test_a_streamed_reply_is_heard_as_far_as_its_output_played_it() -> None:
     words of an unplayed segment credited to a slow one."""
     rate = 24_000
     played = pipeline._StreamPlayout(  # pyright: ignore[reportPrivateUsage]
-        segment_words=[6, 3], played_segments=1, played_samples=rate * 21 // 10,
-        segment_samples=0, sample_rate=rate, played_at=100.0,
+        segment_words=[6, 3], segment_lengths=[rate * 21 // 10], played_segments=1,
+        played_samples=rate * 21 // 10, segment_samples=0, sample_rate=rate, played_at=100.0,
     )
     assert played.heard(101.0) == (2_100, 6)
-    assert played.heard(100.0) == (1_800, 6)
-    slow = pipeline._StreamPlayout(  # pyright: ignore[reportPrivateUsage]
-        segment_words=[6, 3, 5], played_segments=1, played_samples=rate * 5,
-        segment_samples=rate * 3, sample_rate=rate, played_at=100.0,
+    assert played.heard(100.0) == (1_800, 4)
+    slow =pipeline._StreamPlayout(  # pyright: ignore[reportPrivateUsage]
+        segment_words=[6, 3, 5], segment_lengths=[rate * 2], played_segments=1,
+        played_samples=rate * 5, segment_samples=rate * 3, sample_rate=rate, played_at=100.0,
     )
     assert slow.heard(101.0) == (5_000, 9)
     assert pipeline._StreamPlayout().heard(101.0) == (0, 0)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_the_end_of_a_segment_still_in_the_playout_is_not_yet_heard() -> None:
+    """A segment the output has just finished writing still has its last 300 ms on the
+    way to the owner: its last words are not heard until they play, as with audio
+    mid-segment. Reddening value: a segment credited whole the moment its words follow
+    its audio out."""
+    archiver = pipeline.AssistantVoiceArchiver(persist=lambda _turn, _claim, _pcm, _rate: True)
+    execution = pipeline._SynthesisExecutionFrame(  # pyright: ignore[reportPrivateUsage]
+        turn_id=None, claim_token="claim", execution_id="stream:one", stream_id="one",
+    )
+    archiver._voice_stream("voice-1", execution)  # pyright: ignore[reportPrivateUsage]
+    playout = archiver._stream_playouts["stream:one"]  # pyright: ignore[reportPrivateUsage]
+    playout.segment_words.extend([len(S1.split()), len(S2.split())])
+    output = [
+        TTSStartedFrame(context_id="voice-1"),
+        TTSAudioRawFrame(audio=b"\x01\x02" * (_RATE * 32 // 10), sample_rate=_RATE, num_channels=1),
+        LLMTextFrame(text=S1),
+    ]
+    for frame in output:
+        archiver._observe_stream_playout(frame)  # pyright: ignore[reportPrivateUsage]
+    playout.played_at = 100.0
+    assert playout.heard(100.0) == (2_900, 7)
+    assert playout.heard(100.25) == (3_150, 7)
+    assert playout.heard(100.5) == (3_200, 10)
 
 
 def test_a_barge_in_noted_for_one_stream_is_never_credited_to_another() -> None:
