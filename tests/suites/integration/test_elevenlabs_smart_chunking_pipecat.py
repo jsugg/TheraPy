@@ -2283,6 +2283,302 @@ def test_interruption_overtaking_queued_canonical_start_blocks_stale_synthesis(
     assert watcher.audio == [pcm_b]
 
 
+@pytest.mark.parametrize(
+    ("mode", "may_stream", "persisted"),
+    [
+        ("buffered", False, False),
+        ("buffered_persisted", False, True),
+        ("streaming", True, False),
+    ],
+)
+def test_interruption_overtaking_canonical_reply_inside_bot_text_relay_blocks_stale_synthesis_and_execution(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    may_stream: bool,
+    persisted: bool,
+) -> None:
+    """When `InterruptionFrame` overtakes a canonical reply suspended inside
+    `BotTextRelay` (e.g. during `_record` or `_set_tts_language`), TTS must send
+    0 ElevenLabs requests and 0 stale audio for the interrupted reply, and
+    `AssistantVoiceArchiver` must archive the next reply's exact PCM under the
+    next reply's own turn/claim — never under the interrupted reply's turn/claim."""
+    del mode
+    from therapy.memory.store import VoiceReplyRecovery
+
+    reply_a = "Primeira resposta canônica pausada dentro do BotTextRelay."
+    reply_b = "Segunda resposta canônica gravada depois da interrupção."
+    pcm_a = _tone_pcm(0.06, amplitude=1600)
+    pcm_b = _tone_pcm(0.08, amplitude=2500)
+    reports: list[TTSUsageReport] = []
+
+    def answer(request: httpx.Request, idx: int) -> httpx.Response:
+        body = json.loads(request.content)
+        pcm = pcm_a if reply_a in body["text"] else pcm_b
+        return _pcm_response(
+            pcm,
+            packet_bytes=len(pcm),
+            headers={"character-cost": str(len(body["text"])), "request-id": f"req-rel-ov-{idx}"},
+        )
+
+    recorder = _TimedRecorder(answer)
+    voice, synthesis = _elevenlabs_service(monkeypatch, recorder, reports=reports)
+    suspended_in_relay = asyncio.Event()
+    release_relay = asyncio.Event()
+    interruption_passed_tts = asyncio.Event()
+    archived: list[tuple[int, str | None, bytes, int]] = []
+    archived_event = asyncio.Event()
+
+    real_voice_process = voice.process_frame
+
+    async def watching_voice_process(frame: Frame, direction: FrameDirection) -> None:
+        await real_voice_process(frame, direction)
+        if direction == FrameDirection.DOWNSTREAM and isinstance(frame, InterruptionFrame):
+            interruption_passed_tts.set()
+
+    monkeypatch.setattr(voice, "process_frame", watching_voice_process)
+
+    def persist_reply(
+        text: str,
+        recovery: VoiceReplyRecovery | None,
+        _generation: int | None,
+        _covered: tuple[int, ...],
+        _safety: bool,
+    ) -> pipeline.RecordedReply:
+        assert recovery is not None
+        return pipeline.PersistedVoiceTurn(
+            id=recovery.assistant_turn_id,
+            session_id=recovery.session_id,
+            expects_audio=True,
+            text=text,
+            language=recovery.language,
+            audio_claim=recovery.claim_token,
+            synthesis_id=f"synth-rel-{recovery.assistant_turn_id}",
+        )
+
+    paused_once = False
+
+    async def pause_before_record(
+        recovery: VoiceReplyRecovery | None, _generation: int | None
+    ) -> None:
+        nonlocal paused_once
+        if not paused_once and recovery is not None and recovery.assistant_turn_id == 97:
+            paused_once = True
+            suspended_in_relay.set()
+            await release_relay.wait()
+
+    class _SuspendingRelay(pipeline.BotTextRelay):
+        def __init__(self) -> None:
+            super().__init__(
+                get_language=lambda: "pt",
+                recorder=persist_reply if persisted else None,
+                may_stream=lambda: may_stream,
+                before_record=pause_before_record if persisted else None,
+            )
+            self._paused_lang = False
+
+        async def _set_tts_language(self, language: str, direction: FrameDirection) -> None:
+            if not persisted and not self._paused_lang:
+                self._paused_lang = True
+                suspended_in_relay.set()
+                await release_relay.wait()
+            await super()._set_tts_language(language, direction)
+
+    def _archive_persist(
+        turn_id: int, claim_token: str | None, pcm: bytes, sample_rate: int
+    ) -> bool:
+        archived.append((turn_id, claim_token, pcm, sample_rate))
+        archived_event.set()
+        return True
+
+    archiver = pipeline.AssistantVoiceArchiver(persist=_archive_persist)
+
+    class _Watcher(FrameProcessor):
+        def __init__(self) -> None:
+            pipeline._initialize_frame_processor(self)
+            self.audio: list[bytes] = []
+
+        async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+            await super().process_frame(frame, direction)
+            if isinstance(frame, TTSAudioRawFrame) and frame.audio:
+                self.audio.append(frame.audio)
+            await self.push_frame(frame, direction)
+
+    relay = _SuspendingRelay()
+    watcher = _Watcher()
+    rec_a = VoiceReplyRecovery(
+        assistant_turn_id=97,
+        session_id="sess-relay-overtake",
+        client_turn_ids=("c-97",),
+        claim_token="claim-a",
+        synthesis_attempts=1,
+        language="pt",
+        text=reply_a,
+    )
+    rec_b = VoiceReplyRecovery(
+        assistant_turn_id=98,
+        session_id="sess-relay-overtake",
+        client_turn_ids=("c-98",),
+        claim_token="claim-b",
+        synthesis_attempts=1,
+        language="pt",
+        text=reply_b,
+    )
+
+    async def run() -> None:
+        async def drive(worker: PipelineWorker) -> None:
+            try:
+                await worker.queue_frames(
+                    list(pipeline._canonical_reply_response_frames(rec_a))
+                )
+                await asyncio.wait_for(suspended_in_relay.wait(), timeout=2.0)
+                await worker.queue_frame(InterruptionFrame())
+                await asyncio.wait_for(interruption_passed_tts.wait(), timeout=2.0)
+                release_relay.set()
+                await asyncio.sleep(0.08)
+                assert recorder.requests == [], (
+                    f"Interrupted relay canonical reply posted: {recorder.bodies()!r}"
+                )
+                assert watcher.audio == [], (
+                    f"Interrupted relay canonical reply emitted audio: {len(watcher.audio)}"
+                )
+                await worker.queue_frames(
+                    [*pipeline._canonical_reply_response_frames(rec_b), EndFrame()]
+                )
+                if persisted:
+                    await asyncio.wait_for(archived_event.wait(), timeout=2.0)
+            except BaseException:
+                release_relay.set()
+                raise
+
+        await _run_pipeline([relay, voice, watcher, archiver], drive, timeout_s=5.0)
+        await pipeline.drain_tts_usage_reports(timeout_s=5.0)
+
+    asyncio.run(run())
+    assert [b["text"] for b in recorder.bodies()] == [reply_b]
+    assert [r.characters for r in reports] == [len(reply_b)]
+    assert synthesis.requests == []
+    assert watcher.audio == [pcm_b]
+    if persisted:
+        assert archived == [(98, "claim-b", pcm_b, 24_000)]
+
+
+def test_interruption_overtaking_execution_and_canonical_start_does_not_misattribute_next_reply_archive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When `InterruptionFrame` overtakes both `_SynthesisExecutionFrame` and
+    `_CanonicalReplyStartFrame` at TTS, TTS must invalidate the execution together
+    with its canonical reply so `AssistantVoiceArchiver` never archives reply 98's
+    PCM under interrupted turn 97 and `claim-a`."""
+    from therapy.memory.store import VoiceReplyRecovery
+
+    reply_a = "Primeira resposta com execução enfileirada antes da interrupção."
+    reply_b = "Segunda resposta que deve ser arquivada sob o próprio turno."
+    pcm_a = _tone_pcm(0.06, amplitude=1500)
+    pcm_b = _tone_pcm(0.08, amplitude=2600)
+    reports: list[TTSUsageReport] = []
+
+    def answer(request: httpx.Request, idx: int) -> httpx.Response:
+        body = json.loads(request.content)
+        pcm = pcm_a if reply_a in body["text"] else pcm_b
+        return _pcm_response(
+            pcm,
+            packet_bytes=len(pcm),
+            headers={"character-cost": str(len(body["text"])), "request-id": f"req-exec-{idx}"},
+        )
+
+    recorder = _TimedRecorder(answer)
+    voice, synthesis = _elevenlabs_service(monkeypatch, recorder, reports=reports)
+    start_reached = asyncio.Event()
+    release_start = asyncio.Event()
+    interruption_done = asyncio.Event()
+    archived: list[tuple[int, str | None, bytes, int]] = []
+    archived_event = asyncio.Event()
+
+    real_voice_process = voice.process_frame
+    paused_once = False
+
+    async def pausing_voice_process(frame: Frame, direction: FrameDirection) -> None:
+        nonlocal paused_once
+        if (
+            not paused_once
+            and direction == FrameDirection.DOWNSTREAM
+            and isinstance(frame, pipeline._CanonicalReplyStartFrame)
+        ):
+            paused_once = True
+            start_reached.set()
+            await release_start.wait()
+        await real_voice_process(frame, direction)
+        if direction == FrameDirection.DOWNSTREAM and isinstance(frame, InterruptionFrame):
+            interruption_done.set()
+
+    monkeypatch.setattr(voice, "process_frame", pausing_voice_process)
+
+    def _archive_persist(
+        turn_id: int, claim_token: str | None, pcm: bytes, sample_rate: int
+    ) -> bool:
+        archived.append((turn_id, claim_token, pcm, sample_rate))
+        archived_event.set()
+        return True
+
+    archiver = pipeline.AssistantVoiceArchiver(persist=_archive_persist)
+
+    rec_a = VoiceReplyRecovery(
+        assistant_turn_id=97,
+        session_id="sess-exec-overtake",
+        client_turn_ids=("c-97",),
+        claim_token="claim-a",
+        synthesis_attempts=1,
+        language="pt",
+        text=reply_a,
+    )
+    rec_b = VoiceReplyRecovery(
+        assistant_turn_id=98,
+        session_id="sess-exec-overtake",
+        client_turn_ids=("c-98",),
+        claim_token="claim-b",
+        synthesis_attempts=1,
+        language="pt",
+        text=reply_b,
+    )
+    exec_a = pipeline._SynthesisExecutionFrame(
+        turn_id=97, claim_token="claim-a", execution_id="exec-97"
+    )
+    exec_b = pipeline._SynthesisExecutionFrame(
+        turn_id=98, claim_token="claim-b", execution_id="exec-98"
+    )
+
+    async def run() -> None:
+        async def drive(worker: PipelineWorker) -> None:
+            try:
+                start_a, text_a, end_a = pipeline._canonical_reply_response_frames(rec_a)
+                await worker.queue_frame(start_a)
+                await asyncio.wait_for(start_reached.wait(), timeout=2.0)
+                await worker.queue_frame(InterruptionFrame())
+                await asyncio.wait_for(interruption_done.wait(), timeout=2.0)
+                release_start.set()
+                await worker.queue_frames([exec_a, text_a, end_a])
+                await asyncio.sleep(0.08)
+                assert recorder.requests == [], (
+                    f"Interrupted canonical reply posted: {recorder.bodies()!r}"
+                )
+                await worker.queue_frames(
+                    [exec_b, *pipeline._canonical_reply_response_frames(rec_b), EndFrame()]
+                )
+                await asyncio.wait_for(archived_event.wait(), timeout=2.0)
+            except BaseException:
+                release_start.set()
+                raise
+
+        await _run_pipeline([voice, archiver], drive, timeout_s=5.0)
+        await pipeline.drain_tts_usage_reports(timeout_s=5.0)
+
+    asyncio.run(run())
+    assert [b["text"] for b in recorder.bodies()] == [reply_b]
+    assert [r.characters for r in reports] == [len(reply_b)]
+    assert synthesis.requests == []
+    assert archived == [(98, "claim-b", pcm_b, 24_000)]
+
+
 @pytest.mark.parametrize("slow_stage", ["http_response", "stream_read", "admission"])
 def test_slow_second_chunk_error_does_not_archive_partial_audio_as_complete(
     monkeypatch: pytest.MonkeyPatch,

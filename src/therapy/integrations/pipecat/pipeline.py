@@ -4641,6 +4641,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         self._interrupted_contexts = _CancelledExecutions()
         self._interrupted_canonical_keys = _CancelledExecutions()
         self._canonical_reply_epochs: dict[str, int] = {}
+        self._queued_execution_epochs: dict[str, int] = {}
+        self._interrupted_execution_ids = _CancelledExecutions()
         self._canonical_epoch = 0
         self._seen_canonical_interruptions: set[int] = set()
         self._interruption_epoch = 0
@@ -4758,6 +4760,23 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             if epoch < self._canonical_epoch:
                 self._interrupted_canonical_keys.add(key)
                 self._canonical_reply_epochs.pop(key, None)
+        for exec_id, epoch in list(self._queued_execution_epochs.items()):
+            if epoch < self._canonical_epoch:
+                self._interrupted_execution_ids.add(exec_id)
+                self._queued_execution_epochs.pop(exec_id, None)
+
+    def _drop_queued_canonical_executions(self, canonical_key: str) -> list[str]:
+        kept: deque[_SynthesisExecutionFrame] = deque()
+        dropped_ids: list[str] = []
+        for execution in self._execution_queue:
+            if _canonical_reply_key(execution) == canonical_key:
+                self._interrupted_execution_ids.add(execution.execution_id)
+                self._queued_execution_epochs.pop(execution.execution_id, None)
+                dropped_ids.append(execution.execution_id)
+            else:
+                kept.append(execution)
+        self._execution_queue = kept
+        return dropped_ids
 
     def _abort_active_speech_contexts(self, interruption: Frame | None = None) -> None:
         self._interruption_epoch += 1
@@ -4779,7 +4798,12 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 self._advance_canonical_epoch()
                 self._seen_canonical_interruptions.add(id(frame))
             else:
-                canonical_key = self._canonical_frame_key(frame)
+                if isinstance(frame, _SynthesisExecutionFrame):
+                    if frame.execution_id not in self._interrupted_execution_ids:
+                        self._queued_execution_epochs.setdefault(
+                            frame.execution_id, self._canonical_epoch
+                        )
+                canonical_key = _canonical_reply_key(frame)
                 if (
                     canonical_key is not None
                     and canonical_key not in self._interrupted_canonical_keys
@@ -4793,7 +4817,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         recovery = _canonical_reply_recovery(frame)
         if recovery is None:
             return None
-        return f"{recovery.assistant_turn_id}:{recovery.claim_token}"
+        return _canonical_key_for_recovery(recovery)
 
     def _speech_context_is_aborted(
         self, context_id: str, abort: asyncio.Event | None = None
@@ -4883,7 +4907,9 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         self._canonical_epoch += 1
         self._interrupted_contexts.forget_at(frame)
         self._interrupted_canonical_keys.forget_at(frame)
+        self._interrupted_execution_ids.forget_at(frame)
         self._canonical_reply_epochs.clear()
+        self._queued_execution_epochs.clear()
         self._seen_canonical_interruptions.clear()
         for abort in self._speech_aborts.values():
             abort.set()
@@ -4912,9 +4938,31 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                     _standalone_tts.reset(standalone)
                 return
             if isinstance(frame, _SynthesisExecutionFrame):
+                exec_epoch = self._queued_execution_epochs.pop(frame.execution_id, None)
+                exec_canonical_key = _canonical_reply_key(frame)
                 if frame.execution_id in self._cancelled_executions:
                     # Cancelled on its way here: its response is not spoken.
                     self._response_cancelled = True
+                    return
+                if (
+                    frame.metadata.get(_CANONICAL_INTERRUPTED) is True
+                    or frame.execution_id in self._interrupted_execution_ids
+                    or (exec_epoch is not None and exec_epoch != self._canonical_epoch)
+                    or (
+                        exec_canonical_key is not None
+                        and (
+                            exec_canonical_key in self._interrupted_canonical_keys
+                            or (
+                                exec_canonical_key in self._canonical_reply_epochs
+                                and self._canonical_reply_epochs[exec_canonical_key]
+                                != self._canonical_epoch
+                            )
+                        )
+                    )
+                ):
+                    # Interrupted before TTS processed it: drop here so neither
+                    # TTS nor downstream supervisor/archiver queues a stale
+                    # execution for the next reply.
                     return
                 self._execution_queue.append(frame)
             elif isinstance(frame, _CancelSynthesisFrame):
@@ -4976,10 +5024,21 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         if direction == FrameDirection.DOWNSTREAM:
             canonical_key = self._canonical_frame_key(frame)
             if canonical_key is not None:
-                if canonical_key in self._interrupted_canonical_keys or (
-                    canonical_key in self._canonical_reply_epochs
-                    and self._canonical_reply_epochs[canonical_key] != self._canonical_epoch
+                if (
+                    frame.metadata.get(_CANONICAL_INTERRUPTED) is True
+                    or canonical_key in self._interrupted_canonical_keys
+                    or (
+                        canonical_key in self._canonical_reply_epochs
+                        and self._canonical_reply_epochs[canonical_key] != self._canonical_epoch
+                    )
                 ):
+                    for dropped_exec_id in self._drop_queued_canonical_executions(
+                        canonical_key
+                    ):
+                        await self.push_frame(
+                            _CancelSynthesisFrame(execution_id=dropped_exec_id),
+                            direction,
+                        )
                     if isinstance(frame, _CanonicalReplyEndFrame):
                         self._canonical_reply_epochs.pop(canonical_key, None)
                     await self.push_frame(frame, direction)
@@ -5029,8 +5088,10 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             self._cancelled_executions.forget_at(frame)
             self._interrupted_contexts.forget_at(frame)
             self._interrupted_canonical_keys.forget_at(frame)
+            self._interrupted_execution_ids.forget_at(frame)
             if isinstance(frame, (CancelFrame, EndFrame)):
                 self._canonical_reply_epochs.clear()
+                self._queued_execution_epochs.clear()
                 self._seen_canonical_interruptions.clear()
             producers = [
                 producer
@@ -7964,6 +8025,9 @@ def _canonical_reply_response_frames(
     )
 
 
+_CANONICAL_INTERRUPTED: Final = "therapy.canonical_interrupted"
+
+
 def _canonical_reply_recovery(frame: Frame) -> VoiceReplyRecovery | None:
     """Read a validated canonical recovery identity from a response frame."""
     if isinstance(
@@ -7971,6 +8035,26 @@ def _canonical_reply_recovery(frame: Frame) -> VoiceReplyRecovery | None:
         (_CanonicalReplyStartFrame, _CanonicalReplyTextFrame, _CanonicalReplyEndFrame),
     ):
         return frame.recovery
+    return None
+
+
+def _canonical_key_for_recovery(recovery: VoiceReplyRecovery | None) -> str | None:
+    if recovery is None:
+        return None
+    return f"{recovery.assistant_turn_id}:{recovery.claim_token}"
+
+
+def _canonical_reply_key(frame: Frame) -> str | None:
+    """Map canonical reply frames and their persisted synthesis executions to one key."""
+    recovery = _canonical_reply_recovery(frame)
+    if recovery is not None:
+        return _canonical_key_for_recovery(recovery)
+    if (
+        isinstance(frame, _SynthesisExecutionFrame)
+        and frame.turn_id is not None
+        and frame.claim_token is not None
+    ):
+        return f"{frame.turn_id}:{frame.claim_token}"
     return None
 
 
@@ -11256,6 +11340,10 @@ class BotTextRelay(FrameProcessor):
         self._reply_language: str | None = None
         #: See `_begin_reply`, which is the only other place this is set.
         self._timed_first_word = False
+        self._canonical_epoch = 0
+        self._canonical_reply_epochs: dict[str, int] = {}
+        self._interrupted_canonical_keys = _CancelledExecutions()
+        self._seen_canonical_interruptions: set[int] = set()
 
     @property
     def reply_in_flight(self) -> bool:
@@ -11281,6 +11369,33 @@ class BotTextRelay(FrameProcessor):
         ahead of its record (`may_stream` false)."""
         return not self._may_stream()
 
+    def _advance_canonical_epoch(self, interruption: Frame | None = None) -> None:
+        if (
+            interruption is not None
+            and id(interruption) in self._seen_canonical_interruptions
+        ):
+            self._seen_canonical_interruptions.discard(id(interruption))
+            return
+        self._canonical_epoch += 1
+        for key, epoch in list(self._canonical_reply_epochs.items()):
+            if epoch < self._canonical_epoch:
+                self._interrupted_canonical_keys.add(key)
+                self._canonical_reply_epochs.pop(key, None)
+
+    def _bind_canonical_key(self, frame: Frame) -> str | None:
+        key = _canonical_reply_key(frame)
+        if key is not None and key not in self._interrupted_canonical_keys:
+            self._canonical_reply_epochs.setdefault(key, self._canonical_epoch)
+        return key
+
+    def _canonical_is_interrupted(self, key: str | None) -> bool:
+        if key is None:
+            return False
+        return key in self._interrupted_canonical_keys or (
+            key in self._canonical_reply_epochs
+            and self._canonical_reply_epochs[key] != self._canonical_epoch
+        )
+
     async def queue_frame(
         self,
         frame: Frame,
@@ -11292,11 +11407,15 @@ class BotTextRelay(FrameProcessor):
         if direction == FrameDirection.DOWNSTREAM:
             if isinstance(frame, InterruptionFrame):
                 self._ends_ahead_of[id(frame)] = tuple(self._ends_queued)
-            elif (
-                isinstance(frame, LLMFullResponseEndFrame)
-                and (generation := _reply_generation(frame)) is not None
-            ):
-                self._ends_queued.append(generation)
+                self._advance_canonical_epoch()
+                self._seen_canonical_interruptions.add(id(frame))
+            else:
+                self._bind_canonical_key(frame)
+                if (
+                    isinstance(frame, LLMFullResponseEndFrame)
+                    and (generation := _reply_generation(frame)) is not None
+                ):
+                    self._ends_queued.append(generation)
         await super().queue_frame(frame, direction, callback)
 
     def _report_flushed_ends(self, interruption: InterruptionFrame) -> None:
@@ -11414,15 +11533,24 @@ class BotTextRelay(FrameProcessor):
             self._withheld = True
             return
         self._reply_language = actual
+        buffered_start = self._buffered_start
         recovery = self._reply_recovery or (
-            _canonical_reply_recovery(self._buffered_start)
-            if self._buffered_start is not None
+            _canonical_reply_recovery(buffered_start)
+            if buffered_start is not None
             else None
         )
+        canonical_key = _canonical_key_for_recovery(recovery)
+        if self._canonical_is_interrupted(canonical_key):
+            return
         await self._set_tts_language(actual, direction)
-        if self._buffered_start is not None:
-            await self.push_frame(self._buffered_start, direction)
-            self._buffered_start = None
+        if self._canonical_is_interrupted(canonical_key):
+            return
+        if buffered_start is not None:
+            if self._buffered_start is buffered_start:
+                self._buffered_start = None
+            await self.push_frame(buffered_start, direction)
+        if self._canonical_is_interrupted(canonical_key):
+            return
         await self.push_frame(self._text_frame(opening, recovery), direction)
         # The hold is over: everything since the model's first word was this
         # relay waiting for a sentence long enough to read the language off.
@@ -11449,6 +11577,9 @@ class BotTextRelay(FrameProcessor):
         recovery: VoiceReplyRecovery | None = None,
     ) -> bool:
         """Send on the part of the reply that has arrived but not gone out."""
+        canonical_key = _canonical_key_for_recovery(recovery or self._reply_recovery)
+        if self._canonical_is_interrupted(canonical_key):
+            return False
         pending = "".join(self._parts)
         unsaid = pending[self._spoken_chars :]
         self._spoken_chars = len(pending)
@@ -11497,9 +11628,29 @@ class BotTextRelay(FrameProcessor):
                 "outcome": "success" if text else "incomplete",
             },
         )
+        recovery = _canonical_reply_recovery(frame) or self._reply_recovery
+        canonical_key = _canonical_key_for_recovery(recovery)
+        if self._canonical_is_interrupted(canonical_key):
+            frame.skip_tts = True
+            frame.metadata[_CANONICAL_INTERRUPTED] = True
+            if canonical_key is not None:
+                self._canonical_reply_epochs.pop(canonical_key, None)
+            await self.push_frame(frame, direction)
+            self._tts_started_at = None
+            self._begin_reply()
+            return
         persisted = await self._record(text, frame)
         # TTS may still have text to synthesize when the end frame flushes it.
         await self._set_tts_language(spoken_language, direction)
+        if self._canonical_is_interrupted(canonical_key):
+            frame.skip_tts = True
+            frame.metadata[_CANONICAL_INTERRUPTED] = True
+            if canonical_key is not None:
+                self._canonical_reply_epochs.pop(canonical_key, None)
+            await self.push_frame(frame, direction)
+            self._tts_started_at = None
+            self._begin_reply()
+            return
         if isinstance(persisted, SupersededReply):
             # Another answer to the turn is the one stored: say no more of this one,
             # and give the page that answer in its place.
@@ -11598,9 +11749,15 @@ class BotTextRelay(FrameProcessor):
             isinstance(frame, InterruptionFrame)
             and direction == FrameDirection.DOWNSTREAM
         ):
+            self._advance_canonical_epoch(frame)
             self._report_flushed_ends(frame)
             if self._interrupted is not None:
                 self._interrupted(id(frame))
+        elif isinstance(frame, (CancelFrame, EndFrame)):
+            self._canonical_epoch += 1
+            self._canonical_reply_epochs.clear()
+            self._seen_canonical_interruptions.clear()
+            self._interrupted_canonical_keys.forget_at(frame)
         # An error belongs here with the three that stop a reply, because it
         # stops one too: the model's connection drops, this frame comes down the
         # pipeline, and without it the reply is in flight for the rest of the
@@ -11679,6 +11836,9 @@ class BotTextRelay(FrameProcessor):
             return
 
         if isinstance(frame, LLMFullResponseStartFrame):
+            canonical_key = self._bind_canonical_key(frame)
+            if self._canonical_is_interrupted(canonical_key):
+                return
             self._reply_sequence += 1
             self._reply_in_flight = True
             self._begin_reply()
@@ -11686,6 +11846,11 @@ class BotTextRelay(FrameProcessor):
             self._reply_recovery = _canonical_reply_recovery(frame)
             return
         elif isinstance(frame, LLMTextFrame):
+            canonical_key = self._bind_canonical_key(frame) or _canonical_key_for_recovery(
+                self._reply_recovery
+            )
+            if self._canonical_is_interrupted(canonical_key):
+                return
             if not self._reply_in_flight:
                 self._reply_sequence += 1
             if not self._timed_first_word:
@@ -11718,11 +11883,36 @@ class BotTextRelay(FrameProcessor):
                 await self._start_speaking_if_ready(direction)
             return
         elif isinstance(frame, LLMFullResponseEndFrame):
+            buffered_start = self._buffered_start
+            recovery = (
+                _canonical_reply_recovery(frame)
+                or (
+                    _canonical_reply_recovery(buffered_start)
+                    if buffered_start is not None
+                    else None
+                )
+                or self._reply_recovery
+            )
+            canonical_key = self._bind_canonical_key(frame) or _canonical_key_for_recovery(
+                recovery
+            )
             self._reply_in_flight = False
             # The answer is written. Speaking it is the voice's work and not
             # the model's, so anything held back for the owner's sake has the
             # machine again from here.
             attention.the_owner_was_answered()
+            if self._canonical_is_interrupted(canonical_key):
+                frame.skip_tts = True
+                frame.metadata[_CANONICAL_INTERRUPTED] = True
+                if canonical_key is not None:
+                    self._canonical_reply_epochs.pop(canonical_key, None)
+                self._parts = []
+                self._buffering = False
+                self._buffered_start = None
+                self._reply_recovery = None
+                self._speaking = False
+                await self.push_frame(frame, direction)
+                return
             text = "".join(self._parts).strip()
             if self._speaking:
                 await self._finish_spoken_reply(text, frame, direction)
@@ -11852,9 +12042,29 @@ class BotTextRelay(FrameProcessor):
             ):
                 frame.metadata.pop(_PARTIAL_DEADLINE, None)
             frame.skip_tts = not expects_audio
-            if self._buffered_start is not None:
-                self._buffered_start.skip_tts = frame.skip_tts
+            if buffered_start is not None:
+                buffered_start.skip_tts = frame.skip_tts
+            if self._canonical_is_interrupted(canonical_key):
+                frame.skip_tts = True
+                frame.metadata[_CANONICAL_INTERRUPTED] = True
+                if canonical_key is not None:
+                    self._canonical_reply_epochs.pop(canonical_key, None)
+                self._buffering = False
+                self._buffered_start = None
+                self._reply_recovery = None
+                await self.push_frame(frame, direction)
+                return
             await self._set_tts_language(reply_language, direction)
+            if self._canonical_is_interrupted(canonical_key):
+                frame.skip_tts = True
+                frame.metadata[_CANONICAL_INTERRUPTED] = True
+                if canonical_key is not None:
+                    self._canonical_reply_epochs.pop(canonical_key, None)
+                self._buffering = False
+                self._buffered_start = None
+                self._reply_recovery = None
+                await self.push_frame(frame, direction)
+                return
             if output_text:
                 message: dict[str, object] = {
                     "type": "transcript",
@@ -11893,6 +12103,25 @@ class BotTextRelay(FrameProcessor):
                 _count_data_channel("transcript", "sent")
                 _record_reply_words_sent(output_text)
             if self._buffering:
+                if self._canonical_is_interrupted(canonical_key):
+                    if (
+                        persisted is not None
+                        and persisted.expects_audio
+                        and persisted.synthesis_id is not None
+                    ):
+                        await self.push_frame(
+                            _CancelSynthesisFrame(execution_id=persisted.synthesis_id),
+                            direction,
+                        )
+                    frame.skip_tts = True
+                    frame.metadata[_CANONICAL_INTERRUPTED] = True
+                    if canonical_key is not None:
+                        self._canonical_reply_epochs.pop(canonical_key, None)
+                    self._buffering = False
+                    self._buffered_start = None
+                    self._reply_recovery = None
+                    await self.push_frame(frame, direction)
+                    return
                 execution: _SynthesisExecutionFrame | None = None
                 if (
                     persisted is not None
@@ -11919,27 +12148,50 @@ class BotTextRelay(FrameProcessor):
                     )
                     if self._synthesis_handed_on is not None:
                         self._synthesis_handed_on(execution)
-                buffered_start = self._buffered_start
-                recovery = (
-                    _canonical_reply_recovery(frame)
-                    or (
-                        _canonical_reply_recovery(buffered_start)
-                        if buffered_start is not None
-                        else None
-                    )
-                    or self._reply_recovery
-                )
+                if self._canonical_is_interrupted(canonical_key):
+                    if execution is not None:
+                        await self.push_frame(
+                            _CancelSynthesisFrame(execution_id=execution.execution_id),
+                            direction,
+                        )
+                    frame.skip_tts = True
+                    frame.metadata[_CANONICAL_INTERRUPTED] = True
+                    if canonical_key is not None:
+                        self._canonical_reply_epochs.pop(canonical_key, None)
+                    self._buffering = False
+                    self._buffered_start = None
+                    self._reply_recovery = None
+                    await self.push_frame(frame, direction)
+                    return
                 if buffered_start is not None:
                     await self.push_frame(buffered_start, direction)
+                if self._canonical_is_interrupted(canonical_key):
+                    if execution is not None:
+                        await self.push_frame(
+                            _CancelSynthesisFrame(execution_id=execution.execution_id),
+                            direction,
+                        )
+                    frame.skip_tts = True
+                    frame.metadata[_CANONICAL_INTERRUPTED] = True
+                    if canonical_key is not None:
+                        self._canonical_reply_epochs.pop(canonical_key, None)
+                    self._buffering = False
+                    self._buffered_start = None
+                    self._reply_recovery = None
+                    await self.push_frame(frame, direction)
+                    return
                 if output_text:
                     text_frame = self._text_frame(output_text, recovery)
                     text_frame.skip_tts = frame.skip_tts
                     if frame.metadata.get(_PARTIAL_DEADLINE) is True:
                         text_frame.append_to_context = False
                     await self.push_frame(text_frame, direction)
+                if canonical_key is not None:
+                    self._canonical_reply_epochs.pop(canonical_key, None)
                 await self.push_frame(frame, direction)
                 self._buffering = False
                 self._buffered_start = None
+                self._reply_recovery = None
                 return
         await self.push_frame(frame, direction)
 
