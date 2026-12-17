@@ -11809,26 +11809,31 @@ class _ForegroundReplyDeadline(FrameProcessor):
 
 class _StreamedBargeIns:
     """What the owner heard of each streamed reply they talked over, by the execution
-    that voiced it: credited to that reply's commit alone, never to another's."""
+    that voiced it: credited to that reply's commit alone, never to another's. Noted
+    on the loop, taken on the commit's store thread."""
 
     _LIMIT: Final = 8
 
     def __init__(self) -> None:
         self._notes: OrderedDict[str, tuple[str, int]] = OrderedDict()
+        self._lock = threading.Lock()
 
     def __len__(self) -> int:
-        return len(self._notes)
+        with self._lock:
+            return len(self._notes)
 
     def note(self, execution_id: str, turn_id: str, heard_ms: int) -> None:
-        self._notes[execution_id] = (turn_id, heard_ms)
-        self._notes.move_to_end(execution_id)
-        while len(self._notes) > self._LIMIT:
-            self._notes.popitem(last=False)
+        with self._lock:
+            self._notes[execution_id] = (turn_id, heard_ms)
+            self._notes.move_to_end(execution_id)
+            while len(self._notes) > self._LIMIT:
+                self._notes.popitem(last=False)
 
     def take(self, execution_id: str, *, barged_in: bool) -> tuple[str, int] | None:
         """The note for `execution_id`'s reply, gone either way; None unless it was
         cut by the barge-in noted."""
-        noted = self._notes.pop(execution_id, None)
+        with self._lock:
+            noted = self._notes.pop(execution_id, None)
         return noted if barged_in else None
 
 

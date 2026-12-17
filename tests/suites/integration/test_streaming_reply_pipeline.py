@@ -16,6 +16,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
@@ -1759,6 +1760,36 @@ def test_a_barge_in_noted_for_one_stream_is_never_credited_to_another() -> None:
     for index in range(40):
         notes.note(f"stream:{index}", "turn-3", index)
     assert len(notes) <= 8
+
+
+def test_a_barge_in_noted_on_the_loop_while_a_commit_takes_it_is_never_lost() -> None:
+    """The loop notes what the owner heard of a streamed reply while its commit, on a
+    store thread, takes the note for that reply: the note is neither lost nor broken
+    by the other half. Reddening value: the commit's take landing inside the note,
+    which then fails with a KeyError and the reply's barge-in is never credited."""
+    notes = pipeline._StreamedBargeIns()  # pyright: ignore[reportPrivateUsage]
+    inside, taken = threading.Event(), threading.Event()
+
+    class Racing(OrderedDict[str, tuple[str, int]]):
+        def __setitem__(self, key: str, value: tuple[str, int]) -> None:
+            super().__setitem__(key, value)
+            inside.set()
+            taken.wait(0.3)
+
+    notes._notes = Racing()  # pyright: ignore[reportPrivateUsage]
+    took: list[tuple[str, int] | None] = []
+
+    def commit() -> None:
+        assert inside.wait(5.0)
+        took.append(notes.take("stream:a", barged_in=True))
+        taken.set()
+
+    committing = threading.Thread(target=commit)
+    committing.start()
+    notes.note("stream:a", "turn-1", 600)
+    committing.join(5.0)
+    assert took == [("turn-1", 600)]
+    assert len(notes) == 0
 
 
 def test_a_slow_healthy_stream_keeps_the_voice_open_between_its_sentences(
