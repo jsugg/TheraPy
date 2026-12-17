@@ -108,10 +108,23 @@ def wake_user_commit(data_dir: Path, session_id: str, turn_id: int, generation: 
 
 
 
-def wake_assistant_commit(commit: AssistantTurnCommit) -> None:
+def deliver_assistant_commit(commit: AssistantTurnCommit) -> None:
+    """Deliver a durable assistant-turn commit to every policy; raise on failure."""
+    first_error: Exception | None = None
     for policy in extensions.worker_policies():
         if policy.on_assistant_turn_committed is not None:
             try:
                 policy.on_assistant_turn_committed(commit)
             except Exception as exc:
                 _LOG.warning("Extension assistant-turn wake failed (%s)", type(exc).__name__)
+                if first_error is None:
+                    first_error = exc
+    if first_error is not None:
+        raise first_error
+
+
+def wake_assistant_commit(commit: AssistantTurnCommit) -> None:
+    try:
+        deliver_assistant_commit(commit)
+    except Exception:
+        return

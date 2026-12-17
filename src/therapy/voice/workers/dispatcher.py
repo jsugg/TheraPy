@@ -28,10 +28,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import threading
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Coroutine,
+    Generator,
+    Iterable,
+    Mapping,
+    Sequence,
+)
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
@@ -334,8 +343,11 @@ class WorkerDispatcher:
         self._attach_within_s = (
             _attach_within_s() if attach_within_s is None else attach_within_s
         )
+        self._hosting_lock = threading.RLock()
         self._state = DispatchState(
-            worker_count=worker_count, resume_grace_s=resume_grace_s
+            worker_count=worker_count,
+            resume_grace_s=resume_grace_s,
+            hosting_lock=self._hosting_lock,
         )
         self._closings = SessionClosings(
             grace_s=resume_grace_s,
@@ -1105,10 +1117,16 @@ class WorkerDispatcher:
             self._bound.pop(SessionId(session_id), None)
 
     def hosts_session(self, account_id: str, session_id: str) -> bool:
-        """§6.5's "live": any slot of it, RESERVED through DEPARTING. On the loop (R11)."""
+        """§6.5's "live": any slot of it, RESERVED through DEPARTING."""
         return bool(
             self._state.session_slots(AccountId(account_id), SessionId(session_id))
         )
+
+    @contextmanager
+    def hosting_lock(self) -> Generator[None]:
+        """Serialize off-loop deferral decisions with slot hosting transitions."""
+        with self._state.hosting_lock():
+            yield
 
     def closes_session(self, account_id: str, session_id: str) -> bool:
         """§6.5's "finalizing": armed or granted, in main's schedule. On the loop."""

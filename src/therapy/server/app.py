@@ -22,7 +22,12 @@ from collections.abc import (
     Generator,
     Sequence,
 )
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import (
+    AbstractContextManager,
+    asynccontextmanager,
+    contextmanager,
+    suppress,
+)
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache, partial, wraps
@@ -30,7 +35,17 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from types import FrameType
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Never, cast
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Final,
+    Literal,
+    Never,
+    Protocol,
+    cast,
+    runtime_checkable,
+)
 
 from therapy.control_format import check_compatibility
 from therapy.knowledge.schema import TombstoneKeyUnavailable
@@ -279,6 +294,9 @@ MAX_API_BODY_BYTES = 1024 * 1024
 _voice_gateway: VoiceGateway | None = None
 #: Held while the gateway is built, so it is built once whoever asks.
 _voice_gateway_built = threading.Lock()
+#: Held only around publishing/clearing `_voice_gateway` and entering its hosting lock
+#: (never around SQLite or gateway construction).
+_voice_gateway_publish_lock = threading.RLock()
 #: This main's hold on its data directory, from startup to the end (R31).
 _data_dir_ownership: "DataDirOwnership | None" = None
 
@@ -740,7 +758,8 @@ def _build_the_voice_gateway() -> None:
     )
     if SUPERVISION.on_residency_change is not None:
         gateway.set_on_residency_change(SUPERVISION.on_residency_change)
-    _voice_gateway = gateway
+    with _voice_gateway_publish_lock:
+        _voice_gateway = gateway
     built_in = clock.measure(started)
     if built_in is None:
         clock.record_clock_refusal()
@@ -797,11 +816,37 @@ def _member_finalizer(account_id: str) -> "FinalizerHome":
     )
 
 
-def _account_hosts(account_id: str, session_id: str) -> bool:
-    gateway = _voice_gateway
-    return isinstance(gateway, ReportsSlots) and gateway.hosts_session(
-        account_id, session_id
-    )
+@runtime_checkable
+class _GuardsHosting(Protocol):
+    def hosting_lock(self) -> AbstractContextManager[object]: ...
+
+
+@contextmanager
+def _account_hosting_lock() -> Generator[None]:
+    """Serialize off-loop deferral decisions with gateway slot registration."""
+    with _voice_gateway_publish_lock:
+        gateway = _voice_gateway
+        if isinstance(gateway, _GuardsHosting):
+            with gateway.hosting_lock():
+                yield
+            return
+        yield
+
+
+class _AccountHostsLookup:
+    """Hosting predicate exposing the active voice gateway's serialization guard."""
+
+    def __call__(self, account_id: str, session_id: str) -> bool:
+        gateway = _voice_gateway
+        return isinstance(gateway, ReportsSlots) and gateway.hosts_session(
+            account_id, session_id
+        )
+
+    def hosting_lock(self) -> AbstractContextManager[None]:
+        return _account_hosting_lock()
+
+
+_account_hosts = _AccountHostsLookup()
 
 
 def _notify_member_answer_ready(account_id: str, session_id: str) -> int:
@@ -1593,7 +1638,8 @@ async def _serving(app: FastAPI) -> AsyncGenerator[None]:
         # service they speak through are still there.
         from therapy.voice import foreground
 
-        gateway, _voice_gateway = _voice_gateway, None
+        with _voice_gateway_publish_lock:
+            gateway, _voice_gateway = _voice_gateway, None
         try:
             if gateway is not None:
                 from therapy.voice.workers.dispatcher import CLOSE_WITHIN_S
@@ -2350,9 +2396,13 @@ def _text_turn_service(data_dir: Path | None) -> "TextTurnService":
             context=agent.context,
             responder=None,
             is_session_hosted=_account_hosts,
+            hosting_guard=_account_hosting_lock,
         )
     return TextTurnService(
-        store=_store(), model=_model(), is_session_hosted=_account_hosts
+        store=_store(),
+        model=_model(),
+        is_session_hosted=_account_hosts,
+        hosting_guard=_account_hosting_lock,
     )
 
 
