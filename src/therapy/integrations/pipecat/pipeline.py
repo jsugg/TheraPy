@@ -22062,14 +22062,7 @@ async def run_bot(
             if user_floor.lapsed():
                 _count_app_message("user_speaking", "expired")
             if user_floor.active and user_floor.held_for() >= USER_FLOOR_CONFIRMED_S:
-                speaking = user_floor.turn_id
-                if bot_text_relay.streaming_released and speaking is not None:
-                    # Released before the floor was theirs: past holding, it is cut.
-                    if speaking not in barging_turns and (
-                        barge_in := _a_barge_in(speaking, None)
-                    ) is not None:
-                        await worker.queue_frames([barge_in])
-                elif foreground_reply_finalizer.reply_in_flight:
+                if foreground_reply_finalizer.reply_in_flight:
                     parked = await foreground_reply_finalizer.park_for_floor_hold()
                     if parked is not None:
                         _held_for_the_floor(parked)
