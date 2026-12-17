@@ -4278,13 +4278,15 @@ def test_round8_ollama_fallback_retry_gets_fresh_shared_close_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When Ollama compat retries after a 400 rejecting `reasoning_effort`, closing
-    the 400 body during `aread()` must not consume the retry's close grace deadline;
-    the retry response and eventual unpooled client close must share a fresh deadline."""
+    the 400 body during `aread()` must not consume the retry close grace deadline,
+    and the retry response and eventual unpooled client close must share one exact
+    fresh deadline (not two independent grace periods)."""
     from types import TracebackType
 
     from therapy.dialogue import llm_transport as llm_transport_mod
 
-    grace_s = 0.08
+    grace_s = 0.12
+    retry_close_s = 0.06
     monkeypatch.setattr(llm_transport_mod, "_STREAM_CLOSE_GRACE_S", grace_s, raising=False)
     monkeypatch.setattr(llm_transport_mod, "outbound_tls_context", lambda: False)
     monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
@@ -4293,6 +4295,32 @@ def test_round8_ollama_fallback_retry_gets_fresh_shared_close_deadline(
     retry_close_completed = False
     retry_close_cancelled = False
     close_order: list[str] = []
+    client_wait_s = -1.0
+    recorded_deadlines: list[tuple[bool, float | None]] = []
+
+    orig_await_close = llm_transport_mod._await_shielded_close  # pyright: ignore[reportPrivateUsage]
+
+    async def spy_await_close(
+        awaitable: object,
+        *,
+        grace_s: float | None = None,
+        close_deadline: list[float | None] | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> object:
+        is_client_close = client is None
+        try:
+            return await orig_await_close(
+                awaitable,  # type: ignore[arg-type]
+                grace_s=grace_s,
+                close_deadline=close_deadline,
+                client=client,
+            )
+        finally:
+            recorded_deadlines.append(
+                (is_client_close, None if close_deadline is None else close_deadline[0])
+            )
+
+    monkeypatch.setattr(llm_transport_mod, "_await_shielded_close", spy_await_close)
 
     class _RetryStream(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
@@ -4301,7 +4329,7 @@ def test_round8_ollama_fallback_retry_gets_fresh_shared_close_deadline(
         async def aclose(self) -> None:
             nonlocal retry_close_completed, retry_close_cancelled
             try:
-                await asyncio.sleep(0.025)
+                await asyncio.sleep(retry_close_s)
                 retry_close_completed = True
                 close_order.append("retry_response")
             except asyncio.CancelledError:
@@ -4316,7 +4344,7 @@ def test_round8_ollama_fallback_retry_gets_fresh_shared_close_deadline(
         if calls == 1:
             class _ErrStream(httpx.AsyncByteStream):
                 async def __aiter__(self) -> AsyncIterator[bytes]:
-                    yield b"{\"error\": {\"message\": \"unknown field: reasoning_effort\"}}"
+                    yield b'{"error": {"message": "unknown field: reasoning_effort"}}'
 
                 async def aclose(self) -> None:
                     await asyncio.sleep(0)
@@ -4338,9 +4366,14 @@ def test_round8_ollama_fallback_retry_gets_fresh_shared_close_deadline(
         exc_value: BaseException | None = None,
         traceback: TracebackType | None = None,
     ) -> None:
-        close_order.append("client")
+        nonlocal client_wait_s
         del transport, exc_type, exc_value, traceback
-        await asyncio.Event().wait()
+        close_order.append("client")
+        entered = asyncio.get_running_loop().time()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            client_wait_s = asyncio.get_running_loop().time() - entered
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "__aexit__", tracked_aexit)
@@ -4364,20 +4397,35 @@ def test_round8_ollama_fallback_retry_gets_fresh_shared_close_deadline(
                 route=route,
                 ollama_compat=True,
             ) as response:
-                # Stream longer than the original 400's grace window.
-                await asyncio.sleep(0.11)
+                # Stream longer than the original 400 close grace window.
+                await asyncio.sleep(0.15)
+                close_started = asyncio.get_running_loop().time()
                 data = await response.aread()
                 assert b"Ok" in data
-                close_started = asyncio.get_running_loop().time()
             return asyncio.get_running_loop().time() - close_started
 
-    elapsed_after_stream = asyncio.run(run())
+    total_close_elapsed = asyncio.run(run())
     assert calls == 2
     assert retry_close_completed is True, (
-        f"retry 25ms close was cancelled (cancelled={retry_close_cancelled})"
+        f"retry close was cancelled (cancelled={retry_close_cancelled})"
     )
     assert retry_close_cancelled is False
     assert close_order == ["retry_response", "client"]
-    assert elapsed_after_stream < 0.14, (
-        f"retry + unpooled client close exceeded single {grace_s:.2f}s grace: {elapsed_after_stream:.3f}s"
+    # Initial 400 close established an earlier deadline; retry stream + client close
+    # must share one strictly newer deadline.
+    initial_deadline = recorded_deadlines[0][1]
+    assert initial_deadline is not None
+    client_deadlines = [dl for is_client, dl in recorded_deadlines if is_client]
+    assert len(client_deadlines) == 1
+    client_deadline = client_deadlines[0]
+    assert client_deadline is not None
+    assert client_deadline > initial_deadline
+    retry_deadlines = [dl for is_client, dl in recorded_deadlines[1:] if not is_client]
+    assert retry_deadlines
+    assert all(dl == client_deadline for dl in retry_deadlines), recorded_deadlines
+    assert 0.0 <= client_wait_s < 0.10, (
+        f"unpooled client close got independent grace: {client_wait_s:.3f}s (grace={grace_s:.2f}s)"
+    )
+    assert total_close_elapsed < 0.165, (
+        f"retry + unpooled client close exceeded single {grace_s:.2f}s grace: {total_close_elapsed:.3f}s"
     )
