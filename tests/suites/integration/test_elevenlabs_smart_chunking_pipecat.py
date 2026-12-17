@@ -1919,6 +1919,97 @@ def test_canonical_reply_paused_before_run_tts_does_not_post_after_barge_in(
     assert watcher.audio == [pcm_b]
 
 
+def test_canonical_reply_paused_between_start_and_text_does_not_post_after_interruption_and_append_skips_aborted_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pausing after forwarding _CanonicalReplyStartFrame until InterruptionFrame completes
+    must block the remaining _CanonicalReplyTextFrame/_CanonicalReplyEndFrame from posting,
+    and appending to an aborted turn context when create_audio_context returned early must not raise KeyError."""
+    from therapy.memory.store import VoiceReplyRecovery
+
+    reply_a = "Primeira resposta canônica interrompida entre início e texto."
+    reply_b = "Segunda resposta canônica depois da interrupção completa."
+    pcm_b = _tone_pcm(0.08, amplitude=2400)
+    reports: list[TTSUsageReport] = []
+
+    def answer(request: httpx.Request, idx: int) -> httpx.Response:
+        body = json.loads(request.content)
+        return _pcm_response(
+            pcm_b,
+            packet_bytes=len(pcm_b),
+            headers={"character-cost": str(len(body["text"])), "request-id": f"req-split-{idx}"},
+        )
+
+    recorder = _TimedRecorder(answer)
+    voice, synthesis = _elevenlabs_service(monkeypatch, recorder, reports=reports)
+    reply_b_audio = asyncio.Event()
+
+    class _Watcher(FrameProcessor):
+        def __init__(self) -> None:
+            pipeline._initialize_frame_processor(self)
+            self.audio: list[bytes] = []
+
+        async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+            await super().process_frame(frame, direction)
+            if isinstance(frame, TTSAudioRawFrame) and frame.audio:
+                self.audio.append(frame.audio)
+                if frame.audio == pcm_b:
+                    reply_b_audio.set()
+            await self.push_frame(frame, direction)
+
+    watcher = _Watcher()
+    rec_a = VoiceReplyRecovery(
+        assistant_turn_id=91,
+        session_id="sess-split-canonical",
+        client_turn_ids=("c-91",),
+        claim_token="claim-91",
+        synthesis_attempts=1,
+        language="pt",
+        text=reply_a,
+    )
+    rec_b = VoiceReplyRecovery(
+        assistant_turn_id=92,
+        session_id="sess-split-canonical",
+        client_turn_ids=("c-92",),
+        claim_token="claim-92",
+        synthesis_attempts=1,
+        language="pt",
+        text=reply_b,
+    )
+
+    async def run() -> None:
+        # 1. P2 check: append_to_audio_context when context is aborted & absent while _turn_context_id matches.
+        stale_ctx = "aborted-turn-ctx"
+        voice._turn_context_id = stale_ctx
+        voice._interrupted_contexts.add(stale_ctx)
+        await voice.append_to_audio_context(stale_ctx, TTSAudioRawFrame(audio=pcm_b, sample_rate=24000, num_channels=1))
+        assert not voice.audio_context_available(stale_ctx)
+        voice._turn_context_id = None
+
+        # 2. P1 check: StartFrame forwarded -> InterruptionFrame completes -> TextFrame + EndFrame arrive.
+        start_a, text_a, end_a = pipeline._canonical_reply_response_frames(rec_a)
+
+        async def drive(worker: PipelineWorker) -> None:
+            await worker.queue_frame(start_a)
+            await asyncio.sleep(0.05)
+            await worker.queue_frame(InterruptionFrame())
+            await asyncio.sleep(0.05)
+            await worker.queue_frames([text_a, end_a])
+            await asyncio.sleep(0.05)
+            assert recorder.requests == [], f"Interrupted split canonical reply posted: {recorder.bodies()!r}"
+            await worker.queue_frames([*pipeline._canonical_reply_response_frames(rec_b), EndFrame()])
+            await asyncio.wait_for(reply_b_audio.wait(), timeout=2.0)
+
+        await _run_pipeline([voice, watcher], drive, timeout_s=5.0)
+        await pipeline.drain_tts_usage_reports(timeout_s=5.0)
+
+    asyncio.run(run())
+    assert [b["text"] for b in recorder.bodies()] == [reply_b]
+    assert [r.characters for r in reports] == [len(reply_b)]
+    assert synthesis.requests == []
+    assert watcher.audio == [pcm_b]
+
+
 @pytest.mark.parametrize("slow_stage", ["http_response", "stream_read", "admission"])
 def test_slow_second_chunk_error_does_not_archive_partial_audio_as_complete(
     monkeypatch: pytest.MonkeyPatch,
