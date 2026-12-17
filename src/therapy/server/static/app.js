@@ -1340,9 +1340,11 @@ function setWorkspaceVisible(open) {
   if (open) loadWorkspace().catch((err) => setStatus(`error: ${err.message}`));
 }
 
+let pauseSilencesReply = false;
+
 function applySpeaker() {
   const on = speakerOverride;
-  botAudio.muted = !on;
+  botAudio.muted = !on || pauseSilencesReply;
   const button = $("speaker");
   button.setAttribute("aria-pressed", String(on));
   button.querySelector("use")?.setAttribute("href", on ? "#i-speaker" : "#i-mute");
@@ -9897,6 +9899,10 @@ if (window.Companion) {
   Companion.onHoldEnd = () => {
     voiceInputRequested = false;
     applyMicMode();
+  };
+  Companion.onReplySilenced = (silenced) => {
+    pauseSilencesReply = silenced;
+    applySpeaker();
   };
 }
 

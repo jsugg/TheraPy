@@ -422,6 +422,8 @@ def app(
     serves_vad = _serves_vad(request)
 
     def handle(route: Route) -> None:
+        # WebKit forwards in-page `blob:` worklet URLs into `**/*` route handlers;
+        # Chromium resolves them locally, so let them pass through here too.
         if route.request.url.startswith("blob:"):
             route.continue_()
             return

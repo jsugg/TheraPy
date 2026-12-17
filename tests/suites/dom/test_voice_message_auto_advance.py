@@ -1153,10 +1153,11 @@ def test_slow_session_switch_disarms_auto_advance_before_old_transcript_unmounts
     held_disconnect: list[Route] = []
     app.page.route("**/api/voice/disconnect**", lambda r: held_disconnect.append(r))
 
-    # 1. Start clip 1, then open another conversation while disconnect hangs (old transcript stays mounted!).
+    # 1. Start clip 1 (wait until playback actually begins so it is no longer awaitingLoad),
+    # then open another conversation while disconnect hangs (old transcript stays mounted!).
     app.page.locator('#chat .msg[data-turn-id="1"] .play-button').click()
     app.page.wait_for_function(
-        "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.src.includes('/turns/1/audio'); }",
+        "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.readyState >= 2 && a.currentTime > 0 && a.src.includes('/turns/1/audio'); }",
         timeout=8_000,
     )
     app.page.evaluate(
