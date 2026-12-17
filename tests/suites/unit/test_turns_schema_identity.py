@@ -48,7 +48,14 @@ def _without_observation_state(data: DataSovereignty) -> None:
     _close(data)
     with sqlite3.connect(data.db_path) as writer:
         writer.execute("DROP TABLE IF EXISTS observation_sources")
+        writer.execute("ALTER TABLE turns DROP COLUMN interrupted_reason")
         writer.execute("ALTER TABLE turns DROP COLUMN observation_state")
+
+
+def _without_interrupted_reason(data: DataSovereignty) -> None:
+    _close(data)
+    with sqlite3.connect(data.db_path) as writer:
+        writer.execute("ALTER TABLE turns DROP COLUMN interrupted_reason")
 
 
 def _stored(root: Path, *, upgraded: bool) -> DataSovereignty:
@@ -70,7 +77,7 @@ def test_new_and_upgraded_databases_have_the_pinned_turns_identity(tmp_path: Pat
     fresh = _stored(tmp_path / "fresh", upgraded=False)
     upgraded = _stored(tmp_path / "upgraded", upgraded=True)
     assert _columns(fresh.db_path) == _columns(upgraded.db_path)
-    assert _columns(fresh.db_path)[-1] == "observation_state"
+    assert _columns(fresh.db_path)[-2:] == ["observation_state", "interrupted_reason"]
     assert _identity(fresh.db_path) == _identity(upgraded.db_path) == PINNED
     assert PINNED not in EARLIER
 
@@ -86,6 +93,24 @@ def test_a_database_the_store_has_not_opened_since_the_column_enrolls(tmp_path: 
     data = _stored(tmp_path, upgraded=False)
     _without_observation_state(data)
     assert _identity(data.db_path) in EARLIER
+    state = operations.DataOperations(tmp_path).initialize(ownership, boot_id=BOOT)  # type: ignore[arg-type]
+    assert state.phase == "BOOT"
+
+
+def test_a_database_without_interrupted_reason_enrolls(tmp_path: Path, ownership: object) -> None:
+    data = _stored(tmp_path, upgraded=False)
+    _without_interrupted_reason(data)
+    assert _identity(data.db_path) in EARLIER
+    state = operations.DataOperations(tmp_path).initialize(ownership, boot_id=BOOT)  # type: ignore[arg-type]
+    assert state.phase == "BOOT"
+
+
+def test_a_database_upgraded_with_interrupted_reason_enrolls(tmp_path: Path, ownership: object) -> None:
+    data = _stored(tmp_path, upgraded=False)
+    _without_interrupted_reason(data)
+    reopened = DataSovereignty(tmp_path)
+    _close(reopened)
+    assert _identity(reopened.db_path) == PINNED
     state = operations.DataOperations(tmp_path).initialize(ownership, boot_id=BOOT)  # type: ignore[arg-type]
     assert state.phase == "BOOT"
 

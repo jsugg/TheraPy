@@ -1434,6 +1434,9 @@ class DataSovereignty:
                         connection.execute(f"DELETE FROM {EMOTION_READINGS}")
                     if _table_exists(connection, "session_artifact_state"):
                         connection.execute("DELETE FROM session_artifact_state")
+                    for ephemeral in ("active_reply_streams", "assistant_commit_outbox"):
+                        if _table_exists(connection, ephemeral):
+                            connection.execute(f"DELETE FROM {ephemeral}")
                     for table in reversed(TABLES):
                         connection.execute(f"DELETE FROM {table}")
                     self._insert_snapshot_rows(connection, tables)
@@ -2251,6 +2254,9 @@ class DataSovereignty:
                         connection.execute(f"DELETE FROM {EMOTION_READINGS}")
                     if _table_exists(connection, "session_artifact_state"):
                         connection.execute("DELETE FROM session_artifact_state")
+                    for ephemeral in ("active_reply_streams", "assistant_commit_outbox"):
+                        if _table_exists(connection, ephemeral):
+                            connection.execute(f"DELETE FROM {ephemeral}")
                     for table in reversed(TABLES):
                         connection.execute(f"DELETE FROM {table}")
                 self._insert_snapshot_rows(connection, retained_tables)
