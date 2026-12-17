@@ -24,6 +24,10 @@ _PARAGRAPH_BREAK: Final = re.compile(r"\n[ \t]*\n+")
 _TERMINAL_PUNCT: Final = frozenset(".?!…")
 _MULTI_DOT_ABBREV: Final = re.compile(r"(?:[A-Za-zÀ-ÖØ-öø-ÿ]{1,3}\.){2,}")
 _TOKEN_BOUNDARY_CHARS: Final = frozenset(" \t\n\r\"'“”‘’«»()[]{}¿¡—–-/")
+_DQ_OPEN_BEFORE: Final = frozenset(" \t\n\r([{—–-¿¡/:'")
+_DQ_CLOSE_AFTER: Final = frozenset(" \t\n\r.,!?;:…)]}—–-/'")
+_DQ_OPEN_FORBID_AFTER: Final = frozenset(".,!?;:…)]}")
+_DQ_CLOSE_FORBID_BEFORE: Final = frozenset("([{¿¡")
 
 #: Common EN/PT/ES abbreviations whose trailing period must not end a sentence.
 _ABBREVIATIONS: Final = frozenset(
@@ -139,7 +143,9 @@ def _match_paired_delimiters(
     paren_stack: list[int] = []
     curly_stack: list[int] = []
     guil_stack: list[int] = []
-    dquotes: list[int] = []
+    dq_open: set[int] = set()
+    dq_close: set[int] = set()
+    dq_stack: list[int] = []
     length = len(text)
 
     for idx, ch in enumerate(text):
@@ -159,18 +165,33 @@ def _match_paired_delimiters(
             guil_open.add(guil_stack.pop())
             guil_close.add(idx)
         elif ch == '"':
-            if (
-                len(dquotes) % 2 == 0
-                and idx > 0
-                and text[idx - 1].isdigit()
-                and (idx + 1 == length or text[idx + 1] in " ,.;:)")
-            ):
-                continue
-            dquotes.append(idx)
+            prev_ch = text[idx - 1] if idx > 0 else ""
+            next_ch = text[idx + 1] if idx + 1 < length else ""
+            can_open = (
+                (idx == 0 or prev_ch in _DQ_OPEN_BEFORE)
+                and idx + 1 < length
+                and not next_ch.isspace()
+                and next_ch not in _DQ_OPEN_FORBID_AFTER
+            )
+            can_close = (
+                idx > 0
+                and not prev_ch.isspace()
+                and prev_ch not in _DQ_CLOSE_FORBID_BEFORE
+                and (idx + 1 == length or next_ch in _DQ_CLOSE_AFTER)
+            )
+            if can_open and not can_close:
+                dq_stack.append(idx)
+            elif can_close and not can_open:
+                if dq_stack:
+                    dq_open.add(dq_stack.pop())
+                    dq_close.add(idx)
+            elif can_open and can_close:
+                if dq_stack:
+                    dq_open.add(dq_stack.pop())
+                    dq_close.add(idx)
+                else:
+                    dq_stack.append(idx)
 
-    paired_dq_count = len(dquotes) - (len(dquotes) % 2)
-    dq_open = set(dquotes[0:paired_dq_count:2])
-    dq_close = set(dquotes[1:paired_dq_count:2])
     return (
         paren_open,
         paren_close,
@@ -330,14 +351,23 @@ def _hard_cap_split(text: str, *, hard_cap_chars: int, min_tail_chars: int) -> t
     space_left = text.rfind(" ", 0, target + 1)
     if space_left >= min_tail_chars and len(text) - space_left - 1 >= min_tail_chars:
         return text[:space_left].strip(), text[space_left:].strip()
-    if space_left > 0:
-        return text[:space_left].strip(), text[space_left:].strip()
 
+    # Accept a whitespace boundary to the right of `target` only when it stays
+    # within `hard_cap_chars` and keeps both sides at least `min_tail_chars`.
     space_right = text.find(" ", target)
-    if space_right > 0 and space_right < len(text) - 1:
+    if (
+        0 < space_right <= hard_cap_chars
+        and space_right >= min_tail_chars
+        and len(text) - space_right - 1 >= min_tail_chars
+    ):
         return text[:space_right].strip(), text[space_right:].strip()
 
-    # Single unbroken token with no spaces anywhere: hard slice without dropping chars.
+    # Single unbroken token with no usable space inside `hard_cap_chars`:
+    # hard slice without dropping chars so no chunk exceeds `hard_cap_chars`.
+    head = text[:target].rstrip()
+    tail = text[target:].lstrip()
+    if head and tail:
+        return head, tail
     return text[:target], text[target:]
 
 

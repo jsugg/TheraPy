@@ -564,6 +564,73 @@ def test_clean_neutralized_spacing_preserves_paragraphs_and_drops_empty_ones() -
     assert clean_neutralized_spacing("  \n\n  ") == ""
 
 
+def test_clean_neutralized_spacing_and_neutralize_markup_normalize_crlf() -> None:
+    assert neutralize_markup("Hello (tonight)\r\nWorld") == "Hello tonight World"
+    assert neutralize_markup("Hello (tonight)\r\n\r\nWorld") == "Hello tonight\n\nWorld"
+    assert clean_neutralized_spacing("Hello\r\nWorld") == "Hello World"
+    assert clean_neutralized_spacing("Hello\rWorld") == "Hello World"
+    assert clean_neutralized_spacing("Hello\r\n\r\nWorld") == "Hello\n\nWorld"
+    assert clean_neutralized_spacing("Hello\r\n \t \r\nWorld") == "Hello\n\nWorld"
+    assert clean_neutralized_spacing("Hello\r\rWorld") == "Hello\n\nWorld"
+
+
+@pytest.mark.parametrize(
+    "lead_prefix",
+    [
+        'Naquela tarde alguém deixou uma "aspas perdida sem fechar antes do resto.',
+        'Naquela tarde alguém deixou uma aspas" perdida antes do resto da conversa.',
+    ],
+    ids=["stray-opener", "stray-closer"],
+)
+def test_fallback_stray_straight_quote_before_balanced_quote_keeps_sentence_boundaries(
+    lead_prefix: str,
+) -> None:
+    s1 = (
+        f"{lead_prefix} Ainda assim cada frase seguinte precisava seguir o seu "
+        "ritmo normal sem ficar presa dentro de uma citação inexistente."
+    )
+    s2 = (
+        "Depois respiramos com bastante calma e olhamos para o que realmente "
+        "importava naquele instante difícil do trabalho durante a tarde."
+    )
+    s3 = (
+        "Mais tarde a conversa ficou mais leve e ninguém precisou correr para "
+        "encontrar uma resposta perfeita naquela mesma hora."
+    )
+    balanced = '"Tudo bem ir devagar agora! Você não está sozinho."'
+    s4 = f"No final ela sorriu e disse {balanced} antes de seguir adiante."
+    para = f"{s1} {s2} {s3} {s4}"
+    assert len(para) > MAX_CHUNK_CHARS
+    chunks = chunk_elevenlabs_text(para)
+    assert len(chunks) >= 2
+    assert all(len(c) <= MAX_CHUNK_CHARS for c in chunks), chunks
+    assert chunks[0].endswith(("inexistente.", "tarde."))
+    assert any(balanced in chunk for chunk in chunks), chunks
+    assert _rejoined_words(chunks) == _words(para)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "suffix"),
+    [
+        ("", "some trailing words."),
+        ("", " ".join(f"prose{i}" for i in range(40))),
+        ("hi", "ok"),
+    ],
+    ids=["short-tail", "long-tail", "short-prefix-and-tail"],
+)
+def test_fallback_giant_url_followed_by_prose_respects_hard_cap(
+    prefix: str, suffix: str
+) -> None:
+    url = "https://example.com/" + "a" * 921
+    assert len(url) == 941
+    para = f"{prefix} {url} {suffix}".strip()
+    chunks = chunk_elevenlabs_text(para)
+    assert len(chunks) >= 2
+    assert all(len(c) <= HARD_CAP_CHARS for c in chunks), [len(c) for c in chunks]
+    assert all(len(c) >= MIN_TAIL_CHARS for c in chunks), [len(c) for c in chunks]
+    assert "".join(chunk.replace(" ", "") for chunk in chunks) == para.replace(" ", "")
+
+
 # --- ElevenLabsProvider previous_text & next_text ----------------------------
 
 
@@ -678,8 +745,9 @@ def test_elevenlabs_caps_huge_previous_and_next_text_windows_cleanly() -> None:
 
     asyncio.run(run())
     body = json.loads(recorder.requests[0].content)
-    assert len(body["previous_text"]) <= providers.ELEVENLABS_CONTEXT_MAX_CHARS
-    assert len(body["next_text"]) <= providers.ELEVENLABS_CONTEXT_MAX_CHARS
+    assert providers.ELEVENLABS_CONTEXT_MAX_CHARS == 400
+    assert len(body["previous_text"]) <= 400
+    assert len(body["next_text"]) <= 400
     # previous_text keeps the TAIL (nearest context); next_text keeps the HEAD.
     assert body["previous_text"].endswith("prev0299")
     assert body["next_text"].startswith("next0000")

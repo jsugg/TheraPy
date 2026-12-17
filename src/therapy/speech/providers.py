@@ -121,8 +121,8 @@ _URL_TOKEN: Final = re.compile(r"https?://[^\s<>＜＞\"']+")
 _FULLWIDTH: Final = str.maketrans({"＜": "<", "＞": ">"})
 _SPACE_BEFORE_CLOSING: Final = re.compile(r"\s+([.,!?;:…»”’])")
 _SPACE_AFTER_OPENING: Final = re.compile(r"([¿¡«“‘])\s+")
-_PARAGRAPH_BREAK: Final = re.compile(r"(?:\r\n|\r|\n)(?:[ \t]*(?:\r\n|\r|\n))+")
-ELEVENLABS_CONTEXT_MAX_CHARS: Final = 1000
+_PARAGRAPH_BREAK: Final = re.compile(r"\n[ \t]*\n+")
+ELEVENLABS_CONTEXT_MAX_CHARS: Final = 400
 
 
 class SpeechProviderError(Exception):
@@ -441,8 +441,9 @@ def strip_angle_markup(text: str, *, after_word: bool = False) -> str:
 
 def clean_neutralized_spacing(text: str) -> str:
     """Collapse intra-paragraph whitespace left by stripped markup while keeping `\\n\\n` breaks."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     paragraphs: list[str] = []
-    for raw_para in _PARAGRAPH_BREAK.split(text):
+    for raw_para in _PARAGRAPH_BREAK.split(normalized):
         collapsed = " ".join(raw_para.split())
         cleaned = _SPACE_AFTER_OPENING.sub(
             r"\1", _SPACE_BEFORE_CLOSING.sub(r"\1", collapsed)
