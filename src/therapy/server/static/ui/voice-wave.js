@@ -179,8 +179,12 @@
       const target = pending.button;
       const previousRatio = pending.previousRatio;
       pending.button = null;
-      if (restore && target?.isConnected) paintProgress(target, previousRatio);
+      if (restore && target?.isConnected) {
+        paintProgress(target, previousRatio);
+        return true;
+      }
     }
+    return false;
   }
 
   // Luna is speaking this bubble over the live downlink: there is no archived
@@ -245,6 +249,7 @@
 
   function resetProgress(button) {
     if (!(button instanceof HTMLButtonElement)) return;
+    clearPendingProgress(button);
     paintProgress(button, 0);
   }
 

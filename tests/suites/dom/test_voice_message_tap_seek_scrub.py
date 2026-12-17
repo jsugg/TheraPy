@@ -1192,8 +1192,12 @@ def test_second_tap_during_stalled_seek_applies_latest_target_and_invalid_wav_re
     page = app.page
     wav = _make_wav(120.0)
     held: list[Route] = []
+    released = False
 
     def handle_981(route: Route) -> None:
+        if released:
+            _serve_ranged(route, wav)
+            return
         rng = route.request.headers.get("range", "")
         if not rng or rng.startswith("bytes=0-"):
             end = min(327_679, len(wav) - 1)
@@ -1249,10 +1253,10 @@ def test_second_tap_during_stalled_seek_applies_latest_target_and_invalid_wav_re
 
     # Second tap to 40% while first seek is stalled (after loadeddata already fired, readyState may drop to HAVE_METADATA).
     _tap_wave(page, bars1, 0.40)
-    # Switch to serving full ranged responses and release held requests.
-    page.unroute("**/turns/981/audio")
-    page.route("**/turns/981/audio", lambda r: _serve_ranged(r, wav))
-    for route in held:
+    # Switch to serving full ranged responses atomically (avoiding an unroute/route 404 gap) and release held requests.
+    released = True
+    while held:
+        route = held.pop(0)
         try:
             _serve_ranged(route, wav)
         except Exception:
