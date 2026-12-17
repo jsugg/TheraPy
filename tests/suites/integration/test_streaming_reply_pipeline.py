@@ -33,6 +33,7 @@ pytest.importorskip("pipecat")
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    CancelFrame,
     EndFrame,
     ErrorFrame,
     Frame,
@@ -819,6 +820,37 @@ def test_a_pipeline_ending_mid_stream_leaves_its_turn_owed(tmp_path: Path) -> No
     assert intake is not None
     assert (intake.state, intake.claim_token) == ("transcribed", rig.claim)
     assert ended == [(1, False)]
+    assert rig.heard.messages("transcript") == []
+    assert rig.archived == []
+
+
+def test_a_pipeline_cancelled_while_its_opening_is_reserved_leaves_its_turn_owed(
+    tmp_path: Path,
+) -> None:
+    """The pipeline is cancelled (the connection lost) while the store holds S1's
+    reservation and its thread is not yet back: once it is, the stream is dropped with
+    none of it committed or voiced, and the turn stays owed under its claim, as for a
+    pipeline ending later in the reply. Reddening value: the reservation committed as
+    a cut-short answer."""
+    gate = threading.Event()
+    rig = _rig(tmp_path, reserved_gate=gate)
+
+    async def drive(worker: PipelineWorker) -> None:
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
+        await _until(lambda: _open_streams(rig.store) == 1, "the stream reserved")
+        threading.Timer(0.5, gate.set).start()
+        await worker.queue_frame(CancelFrame())
+        await _until(lambda: _open_streams(rig.store) == 0, "the stream dropped")
+
+    asyncio.run(_run(_processors(rig), drive))
+    assert rig.cancelled[0].is_set()
+    assert _open_streams(rig.store) == 0
+    assert _rows(rig.store, "SELECT * FROM active_reply_stream_members") == []
+    assert _assistant_turns(rig.store, rig.session_id) == []
+    intake = rig.store.voice_intake("c-stream-1", include_pcm=False)
+    assert intake is not None
+    assert (intake.state, intake.claim_token) == ("transcribed", rig.claim)
+    assert rig.voice.voiced == []
     assert rig.heard.messages("transcript") == []
     assert rig.archived == []
 
