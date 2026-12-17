@@ -51,6 +51,7 @@ from therapy.memory.store import (
     allocate_presentation_seq,
     track_display_delivery,
 )
+from therapy.voice.contracts import OfferOrderingToken, PageRef
 from therapy.voice.fence import DEFAULT_ACCOUNT_ID
 from therapy.voice.push import PushLedger
 from therapy.voice.recovery_policy import VOICE_RECOVERY_ATTEMPTS
@@ -3465,7 +3466,7 @@ def test_defer_orphaned_promoted_display_serializes_with_dispatcher_slot_registr
             account=AccountId(DEFAULT_ACCOUNT_ID),
             session=None,
             pc_id=None,
-            ordering=None,
+            ordering=OfferOrderingToken("page-unbound", 1),
             shows_ack=False,
             now=0.0,
         )
@@ -3535,17 +3536,6 @@ def test_defer_orphaned_promoted_display_serializes_with_dispatcher_slot_registr
         ("committed", lambda: state3.committed(unbound.slot, 4)),
         ("intake_dispatched", lambda: state3.intake_dispatched(unbound.slot, ("t-1",))),
         ("turns_answered", lambda: state3.turns_answered(unbound.slot, ("t-1",))),
-        ("owner_left_softly", lambda: state3.owner_left_softly(unbound.slot, 5)),
-        ("departure_started", lambda: state3.departure_started(unbound.slot, 6)),
-        (
-            "owner_left",
-            lambda: state3.owner_left(
-                AccountId(DEFAULT_ACCOUNT_ID),
-                page=None,
-                pc_id=PcId("pc-unbound"),
-                named_turn_ids=(),
-            ),
-        ),
     )
     for label, action in step_actions:
         step_done = threading.Event()
@@ -3558,6 +3548,58 @@ def test_defer_orphaned_promoted_display_serializes_with_dispatcher_slot_registr
 
         with discovered_guard():
             step_thread = threading.Thread(target=_run_step, daemon=True)
+            step_thread.start()
+            assert not step_done.wait(0.1), f"{label} ran while hosting_lock was held"
+        step_thread.join(timeout=2.0)
+        assert step_done.is_set(), f"{label} never finished after releasing hosting_lock"
+
+    # Exercise `owner_left` with a known page while the slot is LIVE so neither
+    # `committed_slot()` nor `cancel_attempt()` acquires a nested lock; removing
+    # `owner_left`'s outer `with self._hosting_lock:` flips `page_left` while held.
+    live_before = state3.slot(unbound.slot)
+    assert live_before is not None
+    assert live_before.state.name == "LIVE"
+    assert live_before.page_left is False
+    owner_left_done = threading.Event()
+    with discovered_guard():
+        owner_left_thread = threading.Thread(
+            target=lambda: (
+                state3.owner_left(
+                    AccountId(DEFAULT_ACCOUNT_ID),
+                    page=PageRef("page-unbound", 1),
+                    pc_id=PcId("pc-unbound"),
+                    named_turn_ids=(),
+                ),
+                owner_left_done.set(),
+            ),
+            daemon=True,
+        )
+        owner_left_thread.start()
+        assert not owner_left_done.wait(0.15), "owner_left ran while hosting_lock was held"
+        live_during = state3.slot(unbound.slot)
+        assert live_during is not None
+        assert live_during.page_left is False
+    owner_left_thread.join(timeout=2.0)
+    assert owner_left_done.is_set()
+    live_after = state3.slot(unbound.slot)
+    assert live_after is not None
+    assert live_after.page_left is True
+
+    tail_actions: tuple[tuple[str, Callable[[], object]], ...] = (
+        ("owner_left_softly", lambda: state3.owner_left_softly(unbound.slot, 5)),
+        ("departure_started", lambda: state3.departure_started(unbound.slot, 6)),
+    )
+    for label, action in tail_actions:
+        step_done = threading.Event()
+
+        def _run_tail(
+            fn: Callable[[], object] = action, ev: threading.Event = step_done
+        ) -> None:
+            fn()
+            ev.set()
+
+        with discovered_guard():
+            step_thread = threading.Thread(target=_run_tail, daemon=True)
             step_thread.start()
             assert not step_done.wait(0.1), f"{label} ran while hosting_lock was held"
         step_thread.join(timeout=2.0)
