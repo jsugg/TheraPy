@@ -10,7 +10,7 @@
   const selected = { button: null, audio: null };
   const live = { button: null, frame: null, startedAt: 0, durationMs: NaN, progress: 0 };
   // Visual progress held while a seek is loading or seeking so rAF never flashes back to 0.
-  const pending = { button: null, ratio: 0 };
+  const pending = { button: null, ratio: 0, previousRatio: 0 };
   // Active pointer drag/scrub state across .wave-bars.
   const scrub = {
     seek: null,
@@ -174,8 +174,13 @@
     frame();
   }
 
-  function clearPendingProgress(button) {
-    if (!button || pending.button === button) pending.button = null;
+  function clearPendingProgress(button, { restore = false } = {}) {
+    if (!button || pending.button === button) {
+      const target = pending.button;
+      const previousRatio = pending.previousRatio;
+      pending.button = null;
+      if (restore && target?.isConnected) paintProgress(target, previousRatio);
+    }
   }
 
   // Luna is speaking this bubble over the live downlink: there is no archived
@@ -464,10 +469,11 @@
       if (event.cancelable) event.preventDefault();
     }
     const button = scrub.button;
+    const previousRatio = scrub.previousRatio;
     const ratio = Number.isFinite(event.clientX) ? pointerRatio(event, seek) : scrub.ratio;
     clearScrubState();
     if (!button?.isConnected) return;
-    commitSeek(seek, button, { ratio });
+    commitSeek(seek, button, { ratio, previousRatio });
   }
 
   function cancelScrubEvent(event, seek) {
@@ -479,6 +485,11 @@
     const ratio = clampRatio(target?.ratio);
     const handler = seekHandlers.get(seek);
     if (typeof handler === "function") {
+      if (pending.button !== button) {
+        pending.previousRatio = Number.isFinite(target?.previousRatio)
+          ? clampRatio(target.previousRatio)
+          : (progressByWave.get(seek.closest(".voice-wave")) ?? 0);
+      }
       pending.button = button;
       pending.ratio = ratio;
       paintProgress(button, ratio);

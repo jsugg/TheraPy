@@ -1055,3 +1055,108 @@ def test_short_140ms_clip_midpoint_seek_not_clamped_to_zero(app: AppHarness) -> 
     page.wait_for_function("() => window.__seekTimes.length > 0")
     sought = cast(list[float], page.evaluate("() => window.__seekTimes"))
     assert 0.04 <= sought[-1] <= 0.11, f"initial midpoint seek on 140ms clip was clamped: {sought}"
+
+
+def test_seek_waiting_for_target_byte_range_cancelled_on_session_switch_and_restores_progress(
+    app: AppHarness,
+) -> None:
+    """Serve initial range (bytes=0-...), hold target range for 90%, switch away & back, release."""
+    page = app.page
+    wav = _make_wav(60.0)
+    held_target: list[Route] = []
+
+    def handle_961(route: Route) -> None:
+        rng = route.request.headers.get("range", "")
+        if rng and not rng.startswith("bytes=0-"):
+            held_target.append(route)
+            return
+        # Serve only the first 4096 bytes so seeking to 90% (~54s) requires a second byte-range request.
+        end = min(4095, len(wav) - 1)
+        route.fulfill(
+            status=206,
+            content_type="audio/wav",
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes 0-{end}/{len(wav)}",
+                "Content-Length": str(end + 1),
+            },
+            body=wav[: end + 1],
+        )
+
+    page.route("**/turns/961/audio", handle_961)
+    _open_session(app, [_voice_turn(961, duration_ms=60_000, text="Ranged clip")])
+
+    bars = _bubble_turn(page, 961).locator(".wave-bars")
+    _tap_wave(page, bars, 0.90)
+    page.wait_for_function("() => { const a = document.querySelector('audio[hidden]'); return Boolean(a && a.src); }")
+    page.wait_for_timeout(200)
+
+    other_sid = "seek-ranged-other"
+    app.api[f"/api/sessions/{other_sid}"] = {"session": {"id": other_sid, "title": "Other"}, "turns": []}
+    page.evaluate(
+        "sid => document.dispatchEvent(new CustomEvent('therapy:session-open', {detail: {sessionId: sid}}))",
+        other_sid,
+    )
+    expect(page.locator("#chat .msg")).to_have_count(0)
+    # Switch back to the original session while target range is still held.
+    page.evaluate(
+        "sid => document.dispatchEvent(new CustomEvent('therapy:session-open', {detail: {sessionId: sid}}))",
+        SESSION,
+    )
+    expect(_bubble_turn(page, 961)).to_have_count(1)
+    for route in held_target:
+        try:
+            _serve_ranged(route, wav)
+        except Exception:
+            pass
+    page.wait_for_timeout(350)
+    state = _audio_state(page)
+    assert state.get("paused", True) is True, f"held target-range seek started after switch: {state}"
+    expect(_bubble_turn(page, 961).locator(".wave-bars")).to_have_attribute("aria-valuenow", "0")
+
+
+def test_native_bot_audio_playing_cancels_queued_seek_even_when_server_presence_latched(
+    app: AppHarness,
+) -> None:
+    """Audible downlink startup cancels a queued seek and restores waveform progress even when presence is listening."""
+    _live_conversation(app)
+    page = app.page
+    wav = _make_wav(20.0)
+    held: list[Route] = []
+    page.route("**/api/sessions/test-session/turns/971/audio", lambda r: held.append(r))
+    # Pause bot-audio first while server presence is latched to listening.
+    page.evaluate("() => { const b = document.getElementById('bot-audio'); b.pause(); }")
+    app.receive({"type": "presence", "state": "listening"})
+
+    reply: dict[str, object] = {
+        "type": "transcript",
+        "role": "assistant",
+        "id": 971,
+        "session_id": "test-session",
+        "text": "Untouched archived reply.",
+        "language": "en",
+    }
+    app.receive(reply)
+    app.receive({**reply, "type": "transcript_audio", "has_audio": True, "audio_duration_ms": 20_000})
+    bubble = _bubble_turn(page, 971)
+    expect(bubble.locator(".wave-bars")).to_have_count(1)
+    _wait_layout_settled(page)
+
+    _tap_wave(page, bubble.locator(".wave-bars"), 0.60)
+    assert int(bubble.locator(".wave-bars").get_attribute("aria-valuenow") or "0") >= 50
+    page.wait_for_timeout(150)
+
+    # Start bot-audio natively WITHOUT sending presence: speaking.
+    page.evaluate("async () => { await document.getElementById('bot-audio').play(); }")
+    page.wait_for_timeout(100)
+    for route in held:
+        try:
+            _serve_ranged(route, wav)
+        except Exception:
+            pass
+    page.wait_for_timeout(300)
+    state = _audio_state(page)
+    assert state.get("paused", True) is True, f"archive played over native unmuted downlink: {state}"
+    # Waveform progress must restore to 0% (prior position), not stay stuck at 60%.
+    expect(bubble.locator(".wave-bars")).to_have_attribute("aria-valuenow", "0")
+    expect(bubble.locator(".wave-bar.played")).to_have_count(0)

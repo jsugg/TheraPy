@@ -1304,7 +1304,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     }, (error) => {
       console.debug("message audio did not start", error?.name, playbackDiagnostics(audio));
       if (state.playbackSelection === selection) {
-        window.VoiceWave?.clearPendingProgress?.(selection.button);
+        window.VoiceWave?.clearPendingProgress?.(selection.button, { restore: true });
         setPlayButton(selection.button, false);
       }
       return false;
@@ -1318,7 +1318,7 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     if (!anySession && sessionId !== null && selection.sessionId && selection.sessionId === sessionId) return;
     selection.awaitingLoad = false;
     selection.pendingSeekToken = (selection.pendingSeekToken || 0) + 1;
-    window.VoiceWave?.clearPendingProgress?.(selection.button);
+    window.VoiceWave?.clearPendingProgress?.(selection.button, { restore: true });
     setPlayButton(selection.button, false);
     state.playbackSelection = null;
     if (state.activePlayButton === selection.button) state.activePlayButton = null;
@@ -1386,6 +1386,15 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     const settle = () => {
       if (state.playbackSelection !== selection) return;
       if (options.token !== undefined && selection.pendingSeekToken !== options.token) return;
+      if (!selection.button.isConnected) {
+        if (selection.awaitingLoad) cancelQueuedPlayback({ anySession: true, force: true });
+        return;
+      }
+      if (selection.awaitingLoad && audio.currentSrc === selection.url
+          && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !audio.seeking) {
+        selection.awaitingLoad = false;
+      }
+      selection.pendingSeekToken = null;
       window.VoiceWave?.clearPendingProgress?.(selection.button);
       if (Number.isFinite(end) && end > 0) {
         window.VoiceWave?.paintProgress?.(selection.button, audio.currentTime / end);
@@ -1415,7 +1424,6 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
         if (selection.awaitingLoad) cancelQueuedPlayback({ anySession: true, force: true });
         return;
       }
-      selection.awaitingLoad = false;
       applySeek(audio, selection, target, { ...options, token });
     };
     if (audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && audio.currentSrc === selection.url) seek();
@@ -1485,7 +1493,11 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     };
     audio.addEventListener("playing", () => {
       const selection = state.playbackSelection;
-      if (selection && selection.url === audio.currentSrc) selection.awaitingLoad = false;
+      if (selection && selection.awaitingLoad && selection.url === audio.currentSrc
+          && !selection.pendingSeekToken && !audio.seeking
+          && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+        selection.awaitingLoad = false;
+      }
     });
     audio.addEventListener("loadedmetadata", readDuration);
     audio.addEventListener("durationchange", readDuration);
@@ -1510,8 +1522,22 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
   function setupAudioPresence() {
     const audio = byId("bot-audio");
     if (!audio) return;
-    audio.addEventListener("playing", () => setPresence("speaking"));
-    audio.addEventListener("play", () => setPresence("speaking"));
+    const cancelIfAudibleDownlink = () => {
+      if (!audio.muted && audio.volume > 0 && state.silencedStretch === null) {
+        cancelQueuedPlayback({ anySession: true });
+      }
+    };
+    audio.addEventListener("playing", () => {
+      cancelIfAudibleDownlink();
+      setPresence("speaking");
+    });
+    audio.addEventListener("play", () => {
+      cancelIfAudibleDownlink();
+      setPresence("speaking");
+    });
+    audio.addEventListener("volumechange", () => {
+      if (!audio.paused && !audio.ended) cancelIfAudibleDownlink();
+    });
     audio.addEventListener("pause", () => setPresence(baseConnectedPresence()));
     audio.addEventListener("ended", () => setPresence(baseConnectedPresence()));
     audio.addEventListener("emptied", () => setPresence(baseConnectedPresence()));
