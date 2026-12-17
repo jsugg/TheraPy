@@ -47,25 +47,58 @@ MAX_WAITING = 2
 WARMUP_SAMPLES = 5_200  # 325 ms at 16 kHz (one first streaming hop)
 _WARMUP_HZ = 440.0
 _WARMUP_AMPLITUDE = float(10.0 ** (-35.0 / 20.0))  # -35 dBFS active-level tone
+_WARMUP_SCORED_STATUSES = frozenset({"ok", "low_confidence", "language_unproven"})
 CLAIM_WAIT_S = 25.0
 
 
-def _warmup_sine() -> npt.NDArray[np.float32]:
-    t = np.arange(WARMUP_SAMPLES, dtype=np.float32) / np.float32(RATE)
+def _warmup_sample_count(min_duration_s: float, max_duration_s: float) -> int:
+    if (
+        not math.isfinite(min_duration_s)
+        or not math.isfinite(max_duration_s)
+        or min_duration_s <= 0.0
+        or max_duration_s < min_duration_s
+    ):
+        raise ValueError("invalid SER duration bounds for warm-up")
+    min_samples = max(1, math.floor(min_duration_s * RATE))
+    while min_samples / RATE < min_duration_s:
+        min_samples += 1
+    max_samples = math.ceil(max_duration_s * RATE)
+    while max_samples > 0 and max_samples / RATE > max_duration_s:
+        max_samples -= 1
+    if max_samples < min_samples:
+        raise ValueError("invalid SER duration bounds for warm-up")
+    return min(max(WARMUP_SAMPLES, min_samples), max_samples)
+
+
+def _warmup_sine(samples: int = WARMUP_SAMPLES) -> npt.NDArray[np.float32]:
+    t = np.arange(samples, dtype=np.float32) / np.float32(RATE)
     return (_WARMUP_AMPLITUDE * np.sin(np.float32(2.0 * math.pi * _WARMUP_HZ) * t)).astype(np.float32)
 
 
-def _warm_up_stream_model(model: StreamModel) -> None:
+def warm_up_stream_model(
+    model: StreamModel,
+    *,
+    min_duration_s: float = 0.3,
+    max_duration_s: float = 120.0,
+) -> None:
     """Exercise frontend, step, and head graphs once before announcing serving."""
+    probe = _warmup_sine(_warmup_sample_count(min_duration_s, max_duration_s))
     session = model.open_stream(language=None)
     try:
-        session.push_pcm(_warmup_sine(), sample_rate_hz=RATE)
         try:
-            _final_record(session, None, None)
-        except Exception:
+            session.push_pcm(probe, sample_rate_hz=RATE)
+            record = _final_record(session, None, None)
+            status = record.get("status")
+            if not isinstance(status, str) or status not in _WARMUP_SCORED_STATUSES:
+                raise RuntimeError(f"SER streaming warm-up did not reach scoring ({status!r})")
+        except BaseException:
             session.cancel()
+            raise
     finally:
         session.close()
+
+
+_warm_up_stream_model = warm_up_stream_model
 
 
 class NativeSession(Protocol):
@@ -570,7 +603,34 @@ class StreamingService:
                         await asyncio.gather(*self._tasks, return_exceptions=True)
 
 
-def _load(options: Mapping[str, Any]) -> tuple[StreamingService, Callable[[], None]]:
+def _stream_onnx_env_configured() -> bool:
+    return bool(
+        os.environ.get("SER_STREAM_FRONTEND_ONNX_PATH", "").strip()
+        or os.environ.get("SER_STREAM_STEP_ONNX_PATH", "").strip()
+    )
+
+
+def _is_non_streaming_artifact_error(api: Any, exc: BaseException) -> bool:
+    load_error = getattr(api, "AnalysisModelLoadError", None)
+    if not isinstance(load_error, type) or not issubclass(load_error, BaseException):
+        return False
+    return isinstance(exc, load_error) and "requires a streaming model artifact" in str(exc)
+
+
+def _is_profile_mismatch_error(api: Any, exc: BaseException) -> bool:
+    load_error = getattr(api, "AnalysisModelLoadError", None)
+    if not isinstance(load_error, type) or not issubclass(load_error, BaseException):
+        return False
+    return isinstance(exc, load_error) and (
+        type(exc).__name__ == "ModelProfileMismatch"
+        or "does not match the requested profile" in str(exc)
+    )
+
+
+def load_ser_analyzers(
+    options: Mapping[str, Any], *, limit: int = 1
+) -> tuple[StreamModel | None, BatchModel | None, Callable[[], None]]:
+    """Load SER's streaming or batch analyzer with warm-up and v3 schema support."""
     from therapy.observability.inference_loads import install_inference_session_observer
 
     # The observer imports ORT first, so apply SER's first-import policy here.
@@ -579,47 +639,95 @@ def _load(options: Mapping[str, Any]) -> tuple[StreamingService, Callable[[], No
     api = importlib.import_module("ser.api")
     stream = getattr(api, "StreamingAnalyzer", None)
     config = getattr(api, "StreamConfig", None)
-    profile = options.get("profile", "medium")
+    profile_configured = bool(options.get("profile_configured", "profile" in options))
+    batch_profile = options.get("profile", "medium")
+    model_path = options.get("model_path")
     common = {
         "min_duration_s": options.get("min_duration_s", 0.3),
         "max_duration_s": options.get("max_duration_s", 120.0),
         "max_threads": options.get("max_threads", 2),
         "isolation": "inline",
     }
-    limit = 1
-    args = {
-        "profile": profile,
-        "model_path": options.get("model_path"),
+    batch_args = {
+        "profile": batch_profile,
+        "model_path": model_path,
         "expected_sha256": options.get("expected_sha256"),
     }
+    has_batch = getattr(api, "UtteranceAnalyzer", None) is not None
+    stream_configured = _stream_onnx_env_configured()
+    try_stream = (
+        stream is not None
+        and config is not None
+        and (not profile_configured or batch_profile == "medium")
+    )
+    if try_stream and model_path is None:
+        if stream_configured:
+            raise ValueError(
+                "THERAPY_SER_MODEL_PATH is required when streaming SER ONNX paths are configured"
+            )
+        if has_batch:
+            try_stream = False
+    if try_stream:
+        assert stream is not None
+        assert config is not None
+        # The batch profile's default digest belongs to the old v2 artifact.
+        # An explicit deployment pin still verifies the streaming artifact.
+        stream_args = {
+            "profile": "medium",
+            "model_path": model_path,
+            "expected_sha256": os.environ.get("THERAPY_SER_MODEL_SHA256")
+            or options.get("stream_expected_sha256"),
+        }
+        try:
+            analyzer = stream.load(
+                **stream_args, config=config(**common, max_concurrent_streams=limit)
+            )
+        except Exception as exc:
+            allow_fallback = (
+                not stream_configured
+                and has_batch
+                and (
+                    _is_non_streaming_artifact_error(api, exc)
+                    or (not profile_configured and _is_profile_mismatch_error(api, exc))
+                )
+            )
+            if not allow_fallback:
+                raise
+        else:
+            try:
+                warm_up_stream_model(
+                    analyzer,
+                    min_duration_s=float(common["min_duration_s"]),
+                    max_duration_s=float(common["max_duration_s"]),
+                )
+            except BaseException:
+                analyzer.close()
+                raise
+            return analyzer, None, analyzer.close
+    analysis_kwargs: dict[str, Any] = {
+        **common,
+        "timeout_floor_s": options.get("timeout_floor_s", 10.0),
+        "timeout_per_audio_second": options.get("timeout_per_audio_second", 2.0),
+        "worker_start_timeout_s": options.get("start_timeout_s", 120.0),
+    }
+    if "schema_version" in inspect.signature(api.AnalysisConfig).parameters:
+        analysis_kwargs["schema_version"] = "ser.utterance/v3"
+    batch = api.UtteranceAnalyzer.load(
+        **batch_args,
+        config=api.AnalysisConfig(**analysis_kwargs),
+    )
+    return None, batch, batch.close
+
+
+def _load(options: Mapping[str, Any]) -> tuple[StreamingService, Callable[[], None]]:
+    limit = 1
     native = options.get("native_deadline_s")
     timeout = float(native or options.get("timeout_floor_s", 10.0))
     per_second = 0.0 if native else float(options.get("timeout_per_audio_second", 2.0))
-    if stream is not None and not options.get("profile_configured", "profile" in options):
-        args["profile"] = profile = "medium"
-    if stream is not None and config is not None and profile == "medium":
-        # The batch profile's default digest belongs to the old v2 artifact.
-        # An explicit deployment pin still verifies the streaming artifact.
-        args["expected_sha256"] = os.environ.get("THERAPY_SER_MODEL_SHA256") or options.get(
-            "stream_expected_sha256"
-        )
-        analyzer = stream.load(**args, config=config(**common, max_concurrent_streams=limit))
-        _warm_up_stream_model(analyzer)
-        return StreamingService(
-            analyzer, limit=limit, native_timeout_s=timeout, per_audio_second=per_second
-        ), analyzer.close
-    batch = api.UtteranceAnalyzer.load(
-        **args,
-        config=api.AnalysisConfig(
-            **common,
-            timeout_floor_s=options.get("timeout_floor_s", 10.0),
-            timeout_per_audio_second=options.get("timeout_per_audio_second", 2.0),
-            worker_start_timeout_s=options.get("start_timeout_s", 120.0),
-        ),
-    )
+    model, batch, close = load_ser_analyzers(options, limit=limit)
     return StreamingService(
-        None, batch=batch, limit=limit, native_timeout_s=timeout, per_audio_second=per_second
-    ), batch.close
+        model, batch=batch, limit=limit, native_timeout_s=timeout, per_audio_second=per_second
+    ), close
 
 
 async def run_sidecar(socket_path: Path, options: Mapping[str, Any]) -> None:

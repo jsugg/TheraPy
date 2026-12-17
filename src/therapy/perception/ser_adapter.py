@@ -327,13 +327,15 @@ def _status(record: object) -> str:
     if v3 and ("dimensions" not in fields or "uncertainty" not in fields or not _dimensions(dimensions)):
         return "unusable"
     if status == "ok":
+        confidence_floor = fields.get("confidence_floor")
         if (
             phrases is None or withheld is not None or _phrase(fields) is None
             or not _valid_frames(fields.get("frames"), phrases, v3=v3, dimensions=dimensions)
             or (v3 and not _uncertainty(fields["uncertainty"]))
+            or (v3 and confidence_floor is not None and not _probability(confidence_floor))
         ):
             return "unusable"
-        if v3:
+        if v3 and confidence_floor is not None:
             return "ok"
         floor = _MIN_CONFIDENCE.get(sha256, 0.9)
         return "ok" if cast(float, fields["confidence"]) >= floor else "low_confidence"

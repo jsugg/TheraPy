@@ -69,3 +69,20 @@ def test_product_projection_rejects_a_malformed_v3_frame_without_rewriting_it() 
     assert result.status == "unusable"
     assert result.frame is None
     assert result.record == raw
+
+
+def test_v3_record_without_embedded_confidence_floor_still_applies_adapter_floor() -> None:
+    """An uncalibrated v3 record with confidence_floor=None must not bypass the 0.9 fallback floor,
+    and a malformed non-None confidence_floor is rejected as unusable."""
+    uncalibrated = native("ok")
+    uncalibrated["confidence_floor"] = None
+    assert _status(uncalibrated) == "low_confidence"
+
+    calibrated = native("ok")
+    calibrated["confidence_floor"] = 0.3
+    assert _status(calibrated) == "ok"
+
+    for bad_floor in (True, -0.1, 1.1, float("nan"), "0.3"):
+        malformed = native("ok")
+        malformed["confidence_floor"] = bad_floor
+        assert _status(malformed) == "unusable"

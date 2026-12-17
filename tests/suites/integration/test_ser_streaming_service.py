@@ -530,3 +530,418 @@ def test_cancel_with_matching_proof_frees_unclaimed_accepted_stream_immediately(
             assert (await next_turn.request("open", key2, rate=16_000))["state"] == "open"
 
     asyncio.run(run())
+
+
+def test_loader_falls_back_to_v3_batch_for_offline_medium_artifact_and_fails_closed_when_stream_onnx_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With ser v1.7.0 installed, an offline medium .ser artifact falls back to
+    UtteranceAnalyzer with schema_version='ser.utterance/v3' (preserving the
+    batch expected_sha256), while explicit SER_STREAM_*_ONNX_PATH env vars or
+    streaming ONNX graph errors fail closed."""
+    import types
+
+    from therapy.perception import ser_streaming as ser
+
+    class FakeModelLoadError(Exception):
+        pass
+
+    batch_calls: list[dict[str, object]] = []
+    batch_configs: list[dict[str, object]] = []
+
+    class FakeBatch:
+        def analyze(self, *_args: object, **_kwargs: object) -> dict[str, object]:
+            return ser_record()
+
+        def close(self) -> None:
+            pass
+
+    class FakeUtteranceAnalyzer:
+        @staticmethod
+        def load(**kwargs: object) -> FakeBatch:
+            batch_calls.append(dict(kwargs))
+            return FakeBatch()
+
+    def make_analysis_config(
+        *,
+        min_duration_s: float = 0.3,
+        max_duration_s: float = 120.0,
+        max_threads: int = 2,
+        isolation: str = "inline",
+        timeout_floor_s: float = 10.0,
+        timeout_per_audio_second: float = 2.0,
+        worker_start_timeout_s: float = 120.0,
+        schema_version: str = "ser.utterance/v2",
+    ) -> dict[str, object]:
+        cfg: dict[str, object] = {
+            "min_duration_s": min_duration_s,
+            "max_duration_s": max_duration_s,
+            "max_threads": max_threads,
+            "isolation": isolation,
+            "timeout_floor_s": timeout_floor_s,
+            "timeout_per_audio_second": timeout_per_audio_second,
+            "worker_start_timeout_s": worker_start_timeout_s,
+            "schema_version": schema_version,
+        }
+        batch_configs.append(cfg)
+        return cfg
+
+    def make_stream_config(**kw: object) -> dict[str, object]:
+        return dict(kw)
+
+    stream_error = [
+        FakeModelLoadError(
+            "StreamingAnalyzer requires a streaming model artifact (encoder_runtime.kind='onnx-stream-int8')."
+        )
+    ]
+
+    class FakeStreamingAnalyzer:
+        @staticmethod
+        def load(**_kwargs: object) -> object:
+            raise stream_error[0]
+
+    fake_api = types.SimpleNamespace(
+        AnalysisModelLoadError=FakeModelLoadError,
+        StreamingAnalyzer=FakeStreamingAnalyzer,
+        StreamConfig=make_stream_config,
+        UtteranceAnalyzer=FakeUtteranceAnalyzer,
+        AnalysisConfig=make_analysis_config,
+    )
+
+    def import_fake(name: str) -> object:
+        return fake_api if name == "ser.api" else None
+
+    monkeypatch.setattr(ser.importlib, "import_module", import_fake)
+    monkeypatch.setattr(
+        "therapy.observability.inference_loads.install_inference_session_observer", lambda: None,
+    )
+    monkeypatch.delenv("SER_STREAM_FRONTEND_ONNX_PATH", raising=False)
+    monkeypatch.delenv("SER_STREAM_STEP_ONNX_PATH", raising=False)
+    monkeypatch.delenv("THERAPY_SER_MODEL_SHA256", raising=False)
+
+    # 1. Offline medium .ser without SER_STREAM_* env -> cleanly falls back to batch v3 preserving batch SHA.
+    service, close_fn = ser._load({  # pyright: ignore[reportPrivateUsage]
+        "profile": "medium",
+        "model_path": "/models/parakeet.ser",
+        "expected_sha256": "a" * 64,
+    })
+    assert service.model is None
+    assert service.batch is not None
+    assert len(batch_calls) == 1
+    assert batch_calls[0]["expected_sha256"] == "a" * 64
+    assert batch_configs[-1]["schema_version"] == "ser.utterance/v3"
+    close_fn()
+
+    # 2. Explicit SER_STREAM_FRONTEND_ONNX_PATH set -> non-streaming .ser MUST fail closed.
+    monkeypatch.setenv("SER_STREAM_FRONTEND_ONNX_PATH", "/models/frontend.onnx")
+    with pytest.raises(FakeModelLoadError, match="requires a streaming model artifact"):
+        ser._load({"profile": "medium", "model_path": "/models/parakeet.ser"})  # pyright: ignore[reportPrivateUsage]
+
+    # 3. Genuine streaming ONNX graph error -> MUST fail closed even without SER_STREAM_* env.
+    monkeypatch.delenv("SER_STREAM_FRONTEND_ONNX_PATH", raising=False)
+    stream_error[0] = FakeModelLoadError("Streaming ONNX graph digest does not match the model manifest pin.")
+    with pytest.raises(FakeModelLoadError, match="digest does not match"):
+        ser._load({"profile": "medium", "model_path": "/models/nemotron.ser"})  # pyright: ignore[reportPrivateUsage]
+
+
+def test_loader_preserves_batch_startup_for_pathless_and_implicit_fast_installs_and_rejects_pathless_streaming(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Upgrading to ser 1.7.0 must preserve existing batch installs:
+    - Pathless startup (implicit fast OR explicit medium, no SER_STREAM_*) loads UtteranceAnalyzer
+      without calling StreamingAnalyzer.load(model_path=None).
+    - Implicit-profile fast artifact with its fast SHA preserves profile='fast' and expected_sha256.
+    - Explicit SER_STREAM_*_ONNX_PATH without model_path fails closed with a clear ValueError.
+    - Explicit profile='medium' with a fast artifact (ModelProfileMismatch) fails closed."""
+    import types
+
+    from therapy.perception import ser_streaming as ser
+
+    class FakeModelLoadError(Exception):
+        pass
+
+    class ModelProfileMismatch(FakeModelLoadError):
+        pass
+
+    stream_calls: list[dict[str, object]] = []
+    batch_calls: list[dict[str, object]] = []
+
+    class FakeBatch:
+        def analyze(self, *_args: object, **_kwargs: object) -> dict[str, object]:
+            return ser_record()
+
+        def close(self) -> None:
+            pass
+
+    class FakeUtteranceAnalyzer:
+        @staticmethod
+        def load(**kwargs: object) -> FakeBatch:
+            batch_calls.append(dict(kwargs))
+            return FakeBatch()
+
+    class FakeStreamingAnalyzer:
+        @staticmethod
+        def load(**kwargs: object) -> object:
+            stream_calls.append(dict(kwargs))
+            if kwargs.get("model_path") is None:
+                raise TypeError("expected str, bytes or os.PathLike object, not NoneType")
+            raise ModelProfileMismatch("The model does not match the requested profile.")
+
+    def make_analysis_config(**kw: object) -> dict[str, object]:
+        return dict(kw)
+
+    def make_stream_config(**kw: object) -> dict[str, object]:
+        return dict(kw)
+
+    fake_api = types.SimpleNamespace(
+        AnalysisModelLoadError=FakeModelLoadError,
+        StreamingAnalyzer=FakeStreamingAnalyzer,
+        StreamConfig=make_stream_config,
+        UtteranceAnalyzer=FakeUtteranceAnalyzer,
+        AnalysisConfig=make_analysis_config,
+    )
+
+    def import_fake(name: str) -> object:
+        return fake_api if name == "ser.api" else None
+
+    monkeypatch.setattr(ser.importlib, "import_module", import_fake)
+    monkeypatch.setattr(
+        "therapy.observability.inference_loads.install_inference_session_observer", lambda: None,
+    )
+    monkeypatch.delenv("SER_STREAM_FRONTEND_ONNX_PATH", raising=False)
+    monkeypatch.delenv("SER_STREAM_STEP_ONNX_PATH", raising=False)
+    monkeypatch.delenv("THERAPY_SER_MODEL_SHA256", raising=False)
+
+    # 1. Pathless implicit-profile (default fast) startup -> batch fast, never calls StreamingAnalyzer.
+    fast_sha = "f" * 64
+    svc1, close1 = ser._load({  # pyright: ignore[reportPrivateUsage]
+        "profile": "fast",
+        "profile_configured": False,
+        "model_path": None,
+        "expected_sha256": fast_sha,
+    })
+    assert svc1.model is None
+    assert svc1.batch is not None
+    assert stream_calls == []
+    assert batch_calls[-1] == {
+        "profile": "fast",
+        "model_path": None,
+        "expected_sha256": fast_sha,
+        "config": batch_calls[-1]["config"],
+    }
+    close1()
+
+    # 2. Pathless explicit medium startup without SER_STREAM_* -> batch medium, never calls StreamingAnalyzer.
+    med_sha = "m" * 64
+    svc2, close2 = ser._load({  # pyright: ignore[reportPrivateUsage]
+        "profile": "medium",
+        "profile_configured": True,
+        "model_path": None,
+        "expected_sha256": med_sha,
+    })
+    assert svc2.model is None
+    assert svc2.batch is not None
+    assert stream_calls == []
+    assert batch_calls[-1]["profile"] == "medium"
+    assert batch_calls[-1]["model_path"] is None
+    assert batch_calls[-1]["expected_sha256"] == med_sha
+    close2()
+
+    # 3. Implicit-profile fast artifact with its fast SHA -> preserves profile='fast' and fast SHA.
+    svc3, close3 = ser._load({  # pyright: ignore[reportPrivateUsage]
+        "profile": "fast",
+        "profile_configured": False,
+        "model_path": "/models/fast.ser",
+        "expected_sha256": fast_sha,
+    })
+    assert svc3.model is None
+    assert svc3.batch is not None
+    assert batch_calls[-1]["profile"] == "fast"
+    assert batch_calls[-1]["model_path"] == "/models/fast.ser"
+    assert batch_calls[-1]["expected_sha256"] == fast_sha
+    close3()
+
+    # 4. Explicit profile='medium' with a fast artifact -> ModelProfileMismatch MUST fail closed.
+    with pytest.raises(ModelProfileMismatch):
+        ser._load({  # pyright: ignore[reportPrivateUsage]
+            "profile": "medium",
+            "profile_configured": True,
+            "model_path": "/models/fast.ser",
+            "expected_sha256": med_sha,
+        })
+
+    # 5. Explicit SER_STREAM_FRONTEND_ONNX_PATH without model_path -> clear ValueError (not TypeError).
+    monkeypatch.setenv("SER_STREAM_FRONTEND_ONNX_PATH", "/models/frontend.onnx")
+    with pytest.raises(ValueError, match="THERAPY_SER_MODEL_PATH"):
+        ser._load({  # pyright: ignore[reportPrivateUsage]
+            "profile": "medium",
+            "profile_configured": True,
+            "model_path": None,
+        })
+
+
+@pytest.mark.parametrize(
+    "failure_mode",
+    ["model_error", "too_short", "too_long", "silent", "finalize_exception"],
+)
+def test_stream_warmup_rejects_unscored_statuses_and_propagates_finalize_exception_closing_analyzer(
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    """Warm-up must require final scoring (ok / low_confidence / language_unproven):
+    unscored statuses (model_error, too_short, too_long, silent) or a finalize
+    exception must cancel and close the session, close the analyzer, and propagate."""
+    import types
+
+    from therapy.perception import ser_streaming as ser
+
+    events: list[str] = []
+
+    class BrokenSession:
+        def push_pcm(self, _samples: npt.NDArray[np.float32], *, sample_rate_hz: int) -> None:
+            del sample_rate_hz
+            events.append("push")
+
+        def finalize(self, *, reset: bool = False, language: str | None = None) -> dict[str, object]:
+            del reset, language
+            events.append("finalize")
+            if failure_mode == "finalize_exception":
+                raise RuntimeError("onnx finalize boom")
+            return {"record": {"status": failure_mode, "schema_version": "ser.utterance/v3"}}
+
+        def cancel(self) -> None:
+            events.append("cancel")
+
+        def close(self) -> None:
+            events.append("session_close")
+
+    class BrokenAnalyzer:
+        def open_stream(self, *, language: str | None) -> BrokenSession:
+            del language
+            events.append("open")
+            return BrokenSession()
+
+        def close(self) -> None:
+            events.append("analyzer_close")
+
+    class FakeStreamingAnalyzer:
+        @staticmethod
+        def load(**_kwargs: object) -> BrokenAnalyzer:
+            return BrokenAnalyzer()
+
+    def make_stream_config(**kw: object) -> dict[str, object]:
+        return dict(kw)
+
+    fake_api = types.SimpleNamespace(
+        StreamingAnalyzer=FakeStreamingAnalyzer,
+        StreamConfig=make_stream_config,
+    )
+
+    def import_fake(name: str) -> object:
+        return fake_api if name == "ser.api" else None
+
+    monkeypatch.setattr(ser.importlib, "import_module", import_fake)
+    monkeypatch.setattr(
+        "therapy.observability.inference_loads.install_inference_session_observer", lambda: None,
+    )
+
+    with pytest.raises(RuntimeError):
+        ser._load({"profile": "medium", "model_path": "/models/nemotron.ser"})  # pyright: ignore[reportPrivateUsage]
+
+    assert events == ["open", "push", "finalize", "cancel", "session_close", "analyzer_close"]
+
+
+@pytest.mark.parametrize(
+    ("min_s", "max_s", "expected_samples"),
+    [
+        (0.5, 120.0, 8_000),
+        (0.1, 0.32, 5_120),
+        (1.001, 1.001, 16_016),
+    ],
+)
+def test_stream_warmup_respects_configured_duration_bounds_and_executes_encoder(
+    monkeypatch: pytest.MonkeyPatch,
+    min_s: float,
+    max_s: float,
+    expected_samples: int,
+) -> None:
+    """Warm-up probe duration must fall inside [min_duration_s, max_duration_s]
+    so strict SER min/max duration bounds still exercise the encoder and reach
+    final scoring (never short-circuiting with too_short or too_long)."""
+    import types
+
+    from therapy.perception import ser_streaming as ser
+
+    seen_samples: list[int] = []
+    encoder_calls = [0]
+
+    class BoundsCheckedSession:
+        def __init__(self, cfg: dict[str, float]) -> None:
+            self._cfg = cfg
+            self._samples = 0
+            self._too_long = False
+
+        def push_pcm(self, samples: npt.NDArray[np.float32], *, sample_rate_hz: int) -> None:
+            self._samples += int(samples.size)
+            seen_samples.append(int(samples.size))
+            if self._samples / float(sample_rate_hz) > self._cfg["max_duration_s"]:
+                self._too_long = True
+                return
+            encoder_calls[0] += 1
+
+        def finalize(self, *, reset: bool = False, language: str | None = None) -> dict[str, object]:
+            del reset, language
+            if self._too_long:
+                return {"record": {"status": "too_long", "schema_version": "ser.utterance/v3"}}
+            if self._samples / 16_000.0 < self._cfg["min_duration_s"]:
+                return {"record": {"status": "too_short", "schema_version": "ser.utterance/v3"}}
+            return {"record": {"status": "language_unproven", "schema_version": "ser.utterance/v3"}}
+
+        def cancel(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class BoundsCheckedAnalyzer:
+        def __init__(self, cfg: dict[str, float]) -> None:
+            self._cfg = cfg
+
+        def open_stream(self, *, language: str | None) -> BoundsCheckedSession:
+            del language
+            return BoundsCheckedSession(self._cfg)
+
+        def close(self) -> None:
+            pass
+
+    class FakeStreamingAnalyzer:
+        @staticmethod
+        def load(*, config: dict[str, float], **_kwargs: object) -> BoundsCheckedAnalyzer:
+            return BoundsCheckedAnalyzer(config)
+
+    def make_stream_config(**kw: object) -> dict[str, object]:
+        return dict(kw)
+
+    fake_api = types.SimpleNamespace(
+        StreamingAnalyzer=FakeStreamingAnalyzer,
+        StreamConfig=make_stream_config,
+    )
+
+    def import_fake(name: str) -> object:
+        return fake_api if name == "ser.api" else None
+
+    monkeypatch.setattr(ser.importlib, "import_module", import_fake)
+    monkeypatch.setattr(
+        "therapy.observability.inference_loads.install_inference_session_observer", lambda: None,
+    )
+
+    service, close_fn = ser._load({  # pyright: ignore[reportPrivateUsage]
+        "profile": "medium",
+        "model_path": "/models/nemotron.ser",
+        "min_duration_s": min_s,
+        "max_duration_s": max_s,
+    })
+    assert service.model is not None
+    assert seen_samples == [expected_samples]
+    assert encoder_calls[0] == 1
+    close_fn()

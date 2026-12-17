@@ -2875,8 +2875,8 @@ wheels = [
 
 [[package]]
 name = "ser"
-version = "1.5.1"
-source = { git = "https://github.com/jsugg/ser.git?rev=c754d6d31548feacdf8446869b2858904cb7dd72#c754d6d31548feacdf8446869b2858904cb7dd72" }
+version = "1.7.0"
+source = { git = "https://github.com/jsugg/ser.git?rev=8a3326170edd85bb89094cfc162339d5313c09cc#8a3326170edd85bb89094cfc162339d5313c09cc" }
 dependencies = [
     { name = "colored" },
     { name = "librosa" },
@@ -3124,7 +3124,7 @@ requires-dist = [
     { name = "pytesseract", specifier = ">=0.3.13,<1.0" },
     { name = "python-multipart", specifier = ">=0.0.20,<1.0" },
     { name = "pywebpush", specifier = ">=2.3,<3.0" },
-    { name = "ser", extras = ["medium-onnx"], marker = "extra == 'emotion'", git = "https://github.com/jsugg/ser.git?rev=c754d6d31548feacdf8446869b2858904cb7dd72" },
+    { name = "ser", extras = ["medium-onnx"], marker = "extra == 'emotion'", git = "https://github.com/jsugg/ser.git?rev=8a3326170edd85bb89094cfc162339d5313c09cc" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30,<1.0" },
 ]
 provides-extras = ["emotion", "parakeet"]
