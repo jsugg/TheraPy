@@ -716,8 +716,25 @@ class TextTurnService:
             account = current_account.get()
             owner = account.account_id if account else DEFAULT_ACCOUNT_ID
             safety_action = answer.turn_id in safety_action_turns(owner, active)
+        async def _reconcile_unhosted_promoted() -> None:
+            if not self._is_session_hosted(owner_for_release, active):
+                with suppress(OSError, sqlite3.Error):
+                    await run_in_thread(
+                        WorkloadClass.REALTIME,
+                        self.store.defer_orphaned_promoted_displays,
+                        active,
+                        before_answer_id=answer.turn_id,
+                        expected_generation=generation,
+                    )
+
+        await _reconcile_unhosted_promoted()
         state, token = await reserve_display(
-            self.store, active, answer.turn_id, generation, http_receipts=http_receipts,
+            self.store,
+            active,
+            answer.turn_id,
+            generation,
+            recover_head=_reconcile_unhosted_promoted,
+            http_receipts=http_receipts,
         )
         if state == "reserved":
             if receipt_after_response:

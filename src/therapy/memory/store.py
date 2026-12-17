@@ -6184,6 +6184,94 @@ class MemoryStore:
                 return None
             return _stored_answer(connection, cast(int, row["answer_id"]), inserted=False, verdict="lost")
 
+    def defer_orphaned_promoted_displays(
+        self,
+        session_id: str,
+        *,
+        before_answer_id: int | None = None,
+        expected_generation: str | None = None,
+    ) -> int:
+        """Defer pending crash-promoted display entries when no host can recover them.
+
+        Only reconciles unreserved (`token IS NULL`) stream-takeover rows
+        (`interrupted_reason IN ('publisher_lost', 'lease_expired')`) whose
+        stamped `publisher_owner` is dead, leaving live-publisher rows and
+        non-promoted replies untouched.
+        """
+        with self._connect() as connection, _voice_write(connection):
+            if (
+                expected_generation is not None
+                and expected_generation != owner_generation(connection)
+            ):
+                return 0
+            before_seq: int | None = None
+            if before_answer_id is not None:
+                before_row = connection.execute(
+                    "SELECT presentation_seq FROM turns WHERE session_id = ? AND id = ?",
+                    (session_id, before_answer_id),
+                ).fetchone()
+                if before_row is not None:
+                    before_seq = cast(int | None, before_row["presentation_seq"])
+            before_seq_null = 1 if before_seq is None else 0
+            rows = connection.execute(
+                """
+                SELECT outbox.answer_id, outbox.publisher_owner
+                FROM answer_display_outbox AS outbox
+                JOIN turns AS outbox_turn ON outbox_turn.id = outbox.answer_id
+                WHERE outbox.session_id = ?
+                  AND outbox.state = 'pending'
+                  AND outbox.token IS NULL
+                  AND outbox.publisher_owner IS NOT NULL
+                  AND outbox_turn.interrupted_reason IN ('publisher_lost', 'lease_expired')
+                  AND (
+                      ? IS NULL
+                      OR (
+                          (outbox_turn.presentation_seq IS NULL) < ?
+                          OR (
+                              (outbox_turn.presentation_seq IS NULL) = ?
+                              AND (
+                                  (? = 0 AND outbox_turn.presentation_seq < ?)
+                                  OR (
+                                      (? = 1 OR outbox_turn.presentation_seq = ?)
+                                      AND outbox.answer_id < ?
+                                  )
+                              )
+                          )
+                      )
+                  )
+                """,
+                (
+                    session_id,
+                    before_answer_id,
+                    before_seq_null,
+                    before_seq_null,
+                    before_seq_null,
+                    before_seq,
+                    before_seq_null,
+                    before_seq,
+                    before_answer_id,
+                ),
+            ).fetchall()
+            orphaned_ids = [
+                cast(int, row["answer_id"])
+                for row in rows
+                if not publisher_alive(self.data_dir, cast(str, row["publisher_owner"]))
+            ]
+            if not orphaned_ids:
+                return 0
+            placeholders = ", ".join("?" for _ in orphaned_ids)
+            updated = connection.execute(
+                f"""
+                UPDATE answer_display_outbox
+                SET state = 'deferred', token = NULL,
+                    publisher_owner = NULL, publisher_expires = NULL
+                WHERE session_id = ? AND state = 'pending' AND token IS NULL
+                  AND answer_id IN ({placeholders})
+                """,  # noqa: S608 - placeholders match bounded orphaned answer ids
+                (session_id, *orphaned_ids),
+            )
+            return updated.rowcount
+
     def conversation_marks(self, session_id: str) -> tuple[int, int]:
         """The newest turn id and intake ordinal of a session, 0 for none."""
         with self._connect() as connection:
@@ -6925,14 +7013,12 @@ class MemoryStore:
                     members_by_stream.setdefault(cast(str, mrow["stream_id"]), set()).add(
                         cast(int, mrow["turn_id"])
                     )
-                next_synthetic_id = max(existing_ids, default=before_turn_id) + 1
-                missing_user_cover: dict[int, int] = {}
-                projected: list[dict[str, object]] = []
+                all_real_ids = set(existing_ids)
+                all_real_ids.add(before_turn_id)
+                covered_by_stream: dict[str, set[int]] = {}
                 for srow in live_streams:
-                    ans_tid = cast(int, srow["answers_turn_id"])
-                    if ans_tid in existing_answered:
-                        continue
                     sid_key = cast(str, srow["stream_id"])
+                    ans_tid = cast(int, srow["answers_turn_id"])
                     covered_raw = cast(
                         list[int], json.loads(cast(str, srow["covered_turn_ids_json"]))
                     )
@@ -6941,8 +7027,19 @@ class MemoryStore:
                         *(int(cid) for cid in covered_raw),
                         *members_by_stream.get(sid_key, ()),
                     }
-                    synthetic_id = max(next_synthetic_id, max(covered_ids) + 1)
-                    next_synthetic_id = synthetic_id + 1
+                    covered_by_stream[sid_key] = covered_ids
+                    all_real_ids.update(covered_ids)
+                next_synthetic_id = max(all_real_ids) + 1
+                missing_user_cover: dict[int, int] = {}
+                projected: list[dict[str, object]] = []
+                for srow in live_streams:
+                    ans_tid = cast(int, srow["answers_turn_id"])
+                    if ans_tid in existing_answered:
+                        continue
+                    sid_key = cast(str, srow["stream_id"])
+                    covered_ids = covered_by_stream[sid_key]
+                    synthetic_id = next_synthetic_id
+                    next_synthetic_id += 1
                     for cid in covered_ids:
                         if cid not in existing_ids:
                             missing_user_cover[cid] = synthetic_id
@@ -7107,7 +7204,9 @@ class MemoryStore:
             movable_ids.sort()
             for target_pseq, move_tid in movable_ids:
                 cur_idx = next(
-                    idx for idx, item in enumerate(raw) if item.get("id") == move_tid
+                    idx
+                    for idx, item in enumerate(raw)
+                    if item.get("role") == "assistant" and item.get("id") == move_tid
                 )
                 covered_indices = [
                     idx

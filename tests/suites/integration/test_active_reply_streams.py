@@ -2890,3 +2890,201 @@ def test_hosting_flip_to_unhosted_before_worker_reap_does_not_queue_display(
     a1_b = store.reconnect_answer(sid2, u1_b)
     assert a1_b is not None
     assert _count_rows(store, "answer_display_outbox", "answer_id = ?", (a1_b.turn_id,)) == 0
+
+
+def test_orphaned_promoted_display_after_late_host_loss_does_not_stall_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the session loses its host AFTER the retirement worker samples hosting
+    as True (so A1 still lands in answer_display_outbox with a dead publisher_owner),
+    HTTP must reconcile the orphaned promoted entry instead of blocking for the
+    full 60-second display deadline — while keeping hosted recovery intact."""
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    gen = store.transcript_generation()
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-late-host-u1", "Spoken U1")
+    proc, owner = _spawn_live_publisher(tmp_path)
+    hosted = True
+    sampled_true_then_lost_host = False
+    try:
+        stream = store.reserve_reply_stream(
+            sid,
+            u1,
+            committed_text="A1 partial promoted just before host dropped.",
+            language="en",
+            client_turn_ids=["c-late-host-u1"],
+            claim_token=tok1,
+            publisher_owner=owner,
+            lease_ttl_s=30.0,
+        )
+        assert stream is not None
+        _sid_out, u2_write, _, _ = store.accept_http_turn(
+            sid, "Exhausted U2", "en", submission_id="sub-late-host-u2", expected_generation=gen
+        )
+        with closing(sqlite3.connect(store.db_path)) as conn, conn:
+            conn.execute(
+                "UPDATE turns SET reconnect_attempt_count = ?, reconnect_attempt_token = NULL, "
+                "reconnect_attempt_expires = NULL WHERE id = ?",
+                (VOICE_RECOVERY_ATTEMPTS, u2_write.turn_id),
+            )
+        _kill_publisher(proc)
+
+        def _hosting_flips_after_sampling(_owner: str, _sid: str) -> bool:
+            nonlocal hosted, sampled_true_then_lost_host
+            current = hosted
+            if current and not sampled_true_then_lost_host:
+                # Worker samples True inside _materialize_reply_stream, then host drops
+                # before the promoted row is even committed to answer_display_outbox.
+                sampled_true_then_lost_host = True
+                hosted = False
+            return current
+
+        monkeypatch.setattr(text_turn_mod, "recognized_reply_observation_s", lambda: 1.0)
+        service = _make_text_service(
+            tmp_path, store, _SpyResponder(), hosted=_hosting_flips_after_sampling
+        )
+        result = asyncio.run(
+            asyncio.wait_for(
+                service.turn("Exhausted U2", "en", session_id=sid, submission_id="sub-late-host-u2"),
+                timeout=3.0,
+            )
+        )
+    finally:
+        _kill_publisher(proc)
+
+    assert sampled_true_then_lost_host
+    assert result.processing_failed is True
+    assert result.deferred is False
+    assert "couldn't be processed" in result.reply
+    a1 = store.reconnect_answer(sid, u1)
+    assert a1 is not None
+    assert (
+        _count_rows(
+            store,
+            "answer_display_outbox",
+            "answer_id = ? AND state = 'deferred'",
+            (a1.turn_id,),
+        )
+        == 1
+    )
+    assert (
+        _count_rows(
+            store,
+            "answer_display_outbox",
+            "answer_id = ? AND state = 'delivered'",
+            (result.answer_id,),
+        )
+        == 1
+    )
+
+    # Positive control: when the session IS hosted, a crash-promoted entry stays
+    # pending for the live host to recover (never deferred prematurely).
+    sid_hosted = store.create_session()
+    gen_h = store.transcript_generation()
+    u1_h, tok1_h, _ = _seed_transcribed_voice_turn(store, sid_hosted, "c-hosted-u1", "Hosted U1")
+    dead_owner = uuid.uuid4().hex
+    stream_h = store.reserve_reply_stream(
+        sid_hosted,
+        u1_h,
+        committed_text="Hosted A1 partial.",
+        language="en",
+        client_turn_ids=["c-hosted-u1"],
+        claim_token=tok1_h,
+        publisher_owner=dead_owner,
+        lease_ttl_s=30.0,
+    )
+    assert stream_h is not None
+    promoted_h = store.reap_dead_reply_streams(session_id=sid_hosted, queue_display=True)
+    assert len(promoted_h) == 1
+    recoverable = store.recoverable_answer_display(sid_hosted, gen_h)
+    assert recoverable is not None
+    assert recoverable.turn_id == promoted_h[0].turn_id
+
+
+def test_two_live_streams_synthetic_ids_do_not_collide_with_real_turn_ids(
+    tmp_path: Path,
+) -> None:
+    """With two live streams (A1 covering U1, A2 covering U2) after an earlier
+    settled turn U0/A0, projected synthetic IDs must stay strictly above every real
+    turn ID so U1, A1, U2, A2 order identically both live and after finalization."""
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+    gen = store.transcript_generation()
+    proc, owner = _spawn_live_publisher(tmp_path)
+    try:
+        # Settled U0 -> A0 ensures existing_ids is non-empty (smaller than U2's real id).
+        u0 = store.add_turn(sid, "user", "text", "en", "Turn U0")
+        tok0 = uuid.uuid4().hex
+        assert store.admit_reconnect_answer(
+            sid, u0, tok0, hold_seconds=30.0, expected_generation=gen
+        )
+        store.commit_answer(sid, u0, "text", "en", "Reply A0", reconnect_token=tok0, expected_generation=gen)
+
+        u1 = store.add_turn(sid, "user", "text", "en", "Turn U1")
+        s1 = store.reserve_reply_stream(
+            sid,
+            u1,
+            committed_text="Live A1",
+            language="en",
+            modality="text",
+            publisher_owner=owner,
+            lease_ttl_s=60.0,
+        )
+        assert s1 is not None
+
+        u2 = store.add_turn(sid, "user", "text", "en", "Turn U2")
+        s2 = store.reserve_reply_stream(
+            sid,
+            u2,
+            committed_text="Live A2",
+            language="en",
+            modality="text",
+            publisher_owner=owner,
+            lease_ttl_s=60.0,
+        )
+        assert s2 is not None
+
+        u3 = store.add_turn(sid, "user", "text", "en", "Turn U3")
+
+        live_turns, _ = store.resolved_http_history_with_pending_voice(
+            sid, u3, reap_queue_display=False
+        )
+        assert [(t["role"], t["text"]) for t in live_turns] == [
+            ("user", "Turn U0"),
+            ("assistant", "Reply A0"),
+            ("user", "Turn U1"),
+            ("assistant", "Live A1"),
+            ("user", "Turn U2"),
+            ("assistant", "Live A2"),
+        ]
+
+        assert store.finalize_reply_stream(
+            s1.stream_id,
+            final_text="Live A1",
+            publisher_owner=owner,
+            lease_epoch=s1.lease_epoch,
+            owner_generation=gen,
+            queue_display=False,
+        ) is not None
+        assert store.finalize_reply_stream(
+            s2.stream_id,
+            final_text="Live A2",
+            publisher_owner=owner,
+            lease_epoch=s2.lease_epoch,
+            owner_generation=gen,
+            queue_display=False,
+        ) is not None
+
+        final_turns, _ = store.resolved_http_history_with_pending_voice(
+            sid, u3, reap_queue_display=False
+        )
+        assert [(t["role"], t["text"]) for t in final_turns] == [
+            ("user", "Turn U0"),
+            ("assistant", "Reply A0"),
+            ("user", "Turn U1"),
+            ("assistant", "Live A1"),
+            ("user", "Turn U2"),
+            ("assistant", "Live A2"),
+        ]
+    finally:
+        _kill_publisher(proc)
