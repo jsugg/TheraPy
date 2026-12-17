@@ -7,7 +7,8 @@ commands it causes come back as data, in order, for the dispatcher to send.
 Every method is one critical section (I8): it runs to completion with no await,
 which is what keeps a lane, shared by whichever accounts want it, reserved once.
 So this is confined to main's event loop (R11): a thread reaches it through the
-loop, and nothing here takes a lock.
+loop, and this module creates no lock of its own (`WorkerDispatcher` supplies a
+reentrant `hosting_lock` to serialize off-loop hosting checks with slot updates).
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from typing import Final, Literal, NewType
+from typing import Any, Final, Literal, NewType, Protocol
 
 from therapy.voice.contracts import OfferOrderingToken, PageRef
 
@@ -401,6 +402,39 @@ class _Ledger:
     turns: dict[str, TurnOwner] = field(default_factory=dict[str, TurnOwner])
 
 
+class HostingLock(Protocol):
+    """Reentrant mutual-exclusion guard injected by `WorkerDispatcher`."""
+
+    def __enter__(self) -> object: ...
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: Any,
+        /,
+    ) -> bool | None: ...
+
+
+class _NoLock:
+    """Single-threaded no-op guard keeping standalone `DispatchState` lock-free."""
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: Any,
+        /,
+    ) -> None:
+        return None
+
+
+_NO_LOCK: Final[HostingLock] = _NoLock()
+
+
 class DispatchState:
     """Slots, lanes, routes and per-account attempts, for `worker_count` workers.
 
@@ -409,9 +443,19 @@ class DispatchState:
     a slot that has gone, or that has moved past them, change nothing.
     """
 
-    def __init__(self, *, worker_count: int, resume_grace_s: float) -> None:
+    def __init__(
+        self,
+        *,
+        worker_count: int,
+        resume_grace_s: float,
+        hosting_lock: HostingLock | None = None,
+    ) -> None:
         self._worker_count = worker_count
         self._resume_grace_s = resume_grace_s
+        self._hosting_lock: HostingLock = (
+            _NO_LOCK if hosting_lock is None else hosting_lock
+        )
+        self._has_hosting_lock = hosting_lock is not None
         self._warm: dict[WorkerIndex, Incarnation] = {}
         #: Each worker's incarnation that takes no new slot; what it hosts goes on.
         self._retiring: dict[WorkerIndex, Incarnation] = {}
@@ -419,6 +463,19 @@ class DispatchState:
         self._ledgers: dict[AccountId, _Ledger] = {}
         self._minted = 0
         self._closed = False
+
+    def hosting_lock(self) -> HostingLock:
+        """Return the reentrant guard serializing slot hosting transitions.
+
+        `WorkerDispatcher` supplies a `threading.RLock`. Standalone pure
+        instances omit it and raise here rather than silently skipping
+        mutual exclusion.
+        """
+        if not self._has_hosting_lock:
+            raise RuntimeError(
+                "DispatchState requires a hosting_lock for cross-thread guards"
+            )
+        return self._hosting_lock
 
     # Queries.
 
@@ -454,11 +511,12 @@ class DispatchState:
 
     def session_slots(self, account: AccountId, session: SessionId) -> tuple[Slot, ...]:
         """Every non-terminal slot of a session, oldest first."""
-        return tuple(
-            slot
-            for slot in self._slots.copy().values()
-            if slot.account == account and slot.session == session
-        )
+        with self._hosting_lock:
+            return tuple(
+                slot
+                for slot in self._slots.copy().values()
+                if slot.account == account and slot.session == session
+            )
 
     def account_slots(self, account: AccountId) -> tuple[Slot, ...]:
         """Every non-terminal slot of an account, oldest first."""
@@ -531,51 +589,55 @@ class DispatchState:
 
     def worker_dead(self, worker: WorkerIndex, incarnation: Incarnation) -> WorkerDied:
         """T14, for the metadata: the slots that died, as DEAD, and §5.5's wakes."""
-        if self._warm.get(worker) != incarnation:
-            return WorkerDied((), ())
-        del self._warm[worker]
-        dead = [slot for slot in self._slots.values() if slot.worker == worker]
-        effects = [effect for slot in dead for effect in self._drop(slot)]
-        return WorkerDied(
-            tuple(replace(slot, state=SlotState.DEAD) for slot in dead), tuple(effects)
-        )
+        with self._hosting_lock:
+            if self._warm.get(worker) != incarnation:
+                return WorkerDied((), ())
+            del self._warm[worker]
+            dead = [slot for slot in self._slots.values() if slot.worker == worker]
+            effects = [effect for slot in dead for effect in self._drop(slot)]
+            return WorkerDied(
+                tuple(replace(slot, state=SlotState.DEAD) for slot in dead),
+                tuple(effects),
+            )
 
     def shut_down(self) -> None:
-        self._closed = True
+        with self._hosting_lock:
+            self._closed = True
 
     # T1.
 
     def offer(self, offer: Offer) -> OfferOutcome:
         """T1, steps 1-9 of §4, in order."""
-        if self._closed:
-            return Refused(Refusal.SHUTTING_DOWN)
-        ledger = self._ledger(offer.account)
-        named = self._named_slot(ledger, offer.pc_id)
-        # Unresolved covers a retired peer for good: rule 1 never falls through (R15).
-        if offer.pc_id is not None and (named is None or named.state in _CLOSING):
-            return Refused(Refusal.PEER_CLOSED)
-        if not _admit_sequence(ledger, offer.ordering):
-            return Refused(Refusal.STALE_ATTEMPT)
-        if named is not None:
-            return NamedPeer(slot=named.id, worker=named.worker)
-        placement = self._assign(ledger, offer)
-        if placement is None:
-            return Refused(Refusal.WARMING)
-        worker, rule = placement
-        slot = self._mint(offer, worker)
-        replaced_held = self._replace_held_attempt(ledger)
-        effects = self._supersede(ledger, slot)
-        if self._commit_outstanding(worker):
-            self._slots[slot.id] = replace(slot, negotiate_held=True)
-        else:
-            effects.append(self._negotiate(slot))
-        return Reserved(
-            slot=slot.id,
-            worker=worker,
-            rule=rule,
-            effects=tuple(effects),
-            replaced_held=replaced_held,
-        )
+        with self._hosting_lock:
+            if self._closed:
+                return Refused(Refusal.SHUTTING_DOWN)
+            ledger = self._ledger(offer.account)
+            named = self._named_slot(ledger, offer.pc_id)
+            # Unresolved covers a retired peer for good: rule 1 never falls through (R15).
+            if offer.pc_id is not None and (named is None or named.state in _CLOSING):
+                return Refused(Refusal.PEER_CLOSED)
+            if not _admit_sequence(ledger, offer.ordering):
+                return Refused(Refusal.STALE_ATTEMPT)
+            if named is not None:
+                return NamedPeer(slot=named.id, worker=named.worker)
+            placement = self._assign(ledger, offer)
+            if placement is None:
+                return Refused(Refusal.WARMING)
+            worker, rule = placement
+            slot = self._mint(offer, worker)
+            replaced_held = self._replace_held_attempt(ledger)
+            effects = self._supersede(ledger, slot)
+            if self._commit_outstanding(worker):
+                self._slots[slot.id] = replace(slot, negotiate_held=True)
+            else:
+                effects.append(self._negotiate(slot))
+            return Reserved(
+                slot=slot.id,
+                worker=worker,
+                rule=rule,
+                effects=tuple(effects),
+                replaced_held=replaced_held,
+            )
 
     def recovery_started(
         self,
@@ -591,22 +653,23 @@ class DispatchState:
         attending it, whose claims are `claimant`'s, released at its end like a peer's.
         `v` is the version its worker gives it, so main's commands to it are current.
         """
-        incarnation = self._warm.get(worker)
-        if self._closed or incarnation is None or self._is_retiring(worker):
-            return None
-        self._minted += 1
-        slot = Slot(
-            id=SlotId(self._minted),
-            account=account,
-            session=session,
-            worker=worker,
-            incarnation=incarnation,
-            state=SlotState.DEPARTING,
-            v=v,
-            pc_id=claimant,
-        )
-        self._slots[slot.id] = slot
-        return slot
+        with self._hosting_lock:
+            incarnation = self._warm.get(worker)
+            if self._closed or incarnation is None or self._is_retiring(worker):
+                return None
+            self._minted += 1
+            slot = Slot(
+                id=SlotId(self._minted),
+                account=account,
+                session=session,
+                worker=worker,
+                incarnation=incarnation,
+                state=SlotState.DEPARTING,
+                v=v,
+                pc_id=claimant,
+            )
+            self._slots[slot.id] = slot
+            return slot
 
     # T2-T5b.
 
@@ -715,12 +778,13 @@ class DispatchState:
 
     def session_bound(self, slot_id: SlotId, session: SessionId) -> None:
         """The worker named a new conversation's session, possibly after T5b."""
-        slot = self._slots.get(slot_id)
-        if slot is None:
-            return
-        self._slots[slot_id] = replace(slot, session=session)
-        if slot.state in _COMMITTED:
-            self._ledger(slot.account).owners[session] = slot_id
+        with self._hosting_lock:
+            slot = self._slots.get(slot_id)
+            if slot is None:
+                return
+            self._slots[slot_id] = replace(slot, session=session)
+            if slot.state in _COMMITTED:
+                self._ledger(slot.account).owners[session] = slot_id
 
     def adopt(self, slot_id: SlotId, *, v: int, session: SessionId | None) -> None:
         """§3, Resync: the version its worker reports, and its session if main had none.
@@ -728,29 +792,31 @@ class DispatchState:
         State is not adopted here: only a departure frees capacity, and that is
         `departure_started`'s; a slot the worker no longer holds is `retired`.
         """
-        slot = self._slots.get(slot_id)
-        if slot is None:
-            return
-        self._slots[slot_id] = replace(slot, v=max(slot.v, v))
-        if session is not None and slot.session is None:
-            self.session_bound(slot_id, session)
+        with self._hosting_lock:
+            slot = self._slots.get(slot_id)
+            if slot is None:
+                return
+            self._slots[slot_id] = replace(slot, v=max(slot.v, v))
+            if session is not None and slot.session is None:
+                self.session_bound(slot_id, session)
 
     # T3, T6-T9, T13.
 
     def cancel_attempt(self, slot_id: SlotId) -> tuple[Effect, ...]:
         """T3/T6: free the attempt; a cancel may have to wait for a reply (I9)."""
-        slot = self._slots.get(slot_id)
-        if slot is None or slot.state not in _ATTEMPT:
-            return ()
-        if slot.negotiate_held:
-            return self._drop(slot)
-        ledger = self._ledger(slot.account)
-        if ledger.current_attempt == slot_id:
-            ledger.current_attempt = None
-        cancelled = self._begin_cancel(slot)
-        if cancelled.cancel is CancelProgress.HELD:
-            return ()
-        return (Cancel(cancelled.address),)
+        with self._hosting_lock:
+            slot = self._slots.get(slot_id)
+            if slot is None or slot.state not in _ATTEMPT:
+                return ()
+            if slot.negotiate_held:
+                return self._drop(slot)
+            ledger = self._ledger(slot.account)
+            if ledger.current_attempt == slot_id:
+                ledger.current_attempt = None
+            cancelled = self._begin_cancel(slot)
+            if cancelled.cancel is CancelProgress.HELD:
+                return ()
+            return (Cancel(cancelled.address),)
 
     def promote_failed(self, slot_id: SlotId, *, g: int) -> tuple[Effect, ...]:
         """T6. It may answer an outstanding `commit`, so no cancel waits any more."""
@@ -784,18 +850,19 @@ class DispatchState:
         named_turn_ids: tuple[str, ...] = (),
     ) -> tuple[Effect, ...]:
         """T8, T10: main ends a committed slot; one already RETIRING coalesces (I9)."""
-        slot = self._slots.get(slot_id)
-        if slot is None or slot.state not in _COMMITTED:
-            return ()
-        self._slots[slot_id] = replace(slot, state=SlotState.RETIRING)
-        return (
-            Retire(
-                slot.address,
-                cause=cause,
-                replaced_by_pc_id=None,
-                named_turn_ids=named_turn_ids,
-            ),
-        )
+        with self._hosting_lock:
+            slot = self._slots.get(slot_id)
+            if slot is None or slot.state not in _COMMITTED:
+                return ()
+            self._slots[slot_id] = replace(slot, state=SlotState.RETIRING)
+            return (
+                Retire(
+                    slot.address,
+                    cause=cause,
+                    replaced_by_pc_id=None,
+                    named_turn_ids=named_turn_ids,
+                ),
+            )
 
     def owner_left(
         self,
@@ -881,15 +948,16 @@ class DispatchState:
 
     def retired(self, slot_id: SlotId, *, now: float) -> tuple[Effect, ...]:
         """T3, T6, T7, T13: absorbing; its session may return here within grace."""
-        slot = self._slots.get(slot_id)
-        if slot is None:
-            return ()
-        moved_on = self._drop(slot)
-        if slot.session is not None:
-            self._ledger(slot.account).retired.put(
-                slot.session, _Retired(slot.worker, slot.incarnation, now)
-            )
-        return (*moved_on, *self._release_held_negotiate(slot.worker))
+        with self._hosting_lock:
+            slot = self._slots.get(slot_id)
+            if slot is None:
+                return ()
+            moved_on = self._drop(slot)
+            if slot.session is not None:
+                self._ledger(slot.account).retired.put(
+                    slot.session, _Retired(slot.worker, slot.incarnation, now)
+                )
+            return (*moved_on, *self._release_held_negotiate(slot.worker))
 
     # Internals.
 

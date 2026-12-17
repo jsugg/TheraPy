@@ -15,8 +15,9 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass
+from typing import cast
 
 from therapy import extensions
 from therapy.accounts.scope import current_account
@@ -325,6 +326,23 @@ class _ProviderAttemptFailed(Exception):
     """A counted HTTP provider attempt ended without usable words."""
 
 
+def _resolve_hosting_guard(
+    is_session_hosted: Callable[[str, str], bool] | None,
+    hosting_guard: Callable[[], AbstractContextManager[object]] | None,
+) -> Callable[[], AbstractContextManager[object]] | None:
+    """Discover a reentrant hosting guard matching `is_session_hosted` when omitted."""
+    if hosting_guard is not None or is_session_hosted is None:
+        return hosting_guard
+    direct = getattr(is_session_hosted, "hosting_lock", None)
+    if callable(direct):
+        return cast("Callable[[], AbstractContextManager[object]]", direct)
+    owner = getattr(is_session_hosted, "__self__", None)
+    owned = getattr(owner, "hosting_lock", None)
+    if callable(owned):
+        return cast("Callable[[], AbstractContextManager[object]]", owned)
+    return None
+
+
 class TextTurnService:
     """Run one text turn against the shared store, model and assembled memory."""
 
@@ -336,12 +354,14 @@ class TextTurnService:
         context: ContextAssembler | None = None,
         responder: TextResponder | None = None,
         is_session_hosted: Callable[[str, str], bool] | None = None,
+        hosting_guard: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> None:
         self.model = model or UserModel()
         self.store = store or MemoryStore(self.model.data_dir)
         self.context = context or ContextAssembler(self.model, self.store)
         self.responder = responder
         self._is_session_hosted = is_session_hosted or _hosted_nowhere
+        self._hosting_guard = _resolve_hosting_guard(is_session_hosted, hosting_guard)
 
     async def turn(
         self,
@@ -728,6 +748,7 @@ class TextTurnService:
                         should_defer=lambda: not self._is_session_hosted(
                             owner_for_release, active
                         ),
+                        hosting_guard=self._hosting_guard,
                     )
 
         await _reconcile_unhosted_promoted()

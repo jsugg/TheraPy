@@ -20,8 +20,8 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +29,7 @@ import pytest
 
 from tests.suites.unit.test_data_operations import BOOT
 from tests.suites.unit.test_data_operations import ownership as ownership
+from tests.utils.hosted_session import NoFinalizer
 from therapy import data_operations as operations
 from therapy import extensions
 from therapy.data import DataSovereignty
@@ -38,6 +39,7 @@ from therapy.extensions import AssistantTurnCommit, WorkerPolicy
 from therapy.knowledge.context import ContextAssembler
 from therapy.knowledge.user_model import UserModel
 from therapy.memory.display_lease import publisher_alive, publisher_identity
+from therapy.memory.lease import LeaseClock
 from therapy.memory.store import (
     ACTIVE_REPLY_STREAM_LEASE_S,
     AnswerMembershipConflict,
@@ -49,7 +51,21 @@ from therapy.memory.store import (
     allocate_presentation_seq,
     track_display_delivery,
 )
+from therapy.voice.fence import DEFAULT_ACCOUNT_ID
+from therapy.voice.push import PushLedger
 from therapy.voice.recovery_policy import VOICE_RECOVERY_ATTEMPTS
+from therapy.voice.workers.dispatch_state import (
+    AccountId,
+    DispatchState,
+    Incarnation,
+    Offer,
+    OfferOutcome,
+    PcId,
+    Reserved,
+    SessionId,
+    WorkerIndex,
+)
+from therapy.voice.workers.dispatcher import WorkerDispatcher
 
 pytestmark = pytest.mark.integration
 
@@ -3152,3 +3168,340 @@ def test_two_live_streams_synthetic_ids_do_not_collide_with_real_turn_ids(
         ]
     finally:
         _kill_publisher(proc)
+
+
+def _make_warm_dispatcher() -> WorkerDispatcher:
+    dispatcher = WorkerDispatcher(
+        worker_count=1,
+        leases=LeaseClock(1),
+        ledger=PushLedger(lambda _sid: 0),
+        resume_grace_s=0.0,
+        release_claims=lambda _pc_id: (),
+        owes_work=lambda _sid: frozenset(),
+        owing_sessions=lambda _since, _after, _limit: [],
+        close_attempts=lambda _incarnation: 0,
+        finalizer=NoFinalizer(),
+    )
+    dispatcher._state.worker_warm(WorkerIndex(1), Incarnation("w1"))  # pyright: ignore[reportPrivateUsage]
+    return dispatcher
+
+
+def _seed_promoted_orphan(store: MemoryStore, label: str) -> tuple[str, str, int]:
+    sid = store.create_session()
+    gen = store.transcript_generation()
+    u1, tok1, _ = _seed_transcribed_voice_turn(
+        store, sid, f"c-{label}-u1", f"{label} U1"
+    )
+    stream = store.reserve_reply_stream(
+        sid,
+        u1,
+        committed_text=f"{label} A1 partial.",
+        language="en",
+        client_turn_ids=[f"c-{label}-u1"],
+        claim_token=tok1,
+        publisher_owner=uuid.uuid4().hex,
+        lease_ttl_s=30.0,
+    )
+    assert stream is not None
+    promoted = store.reap_dead_reply_streams(session_id=sid, queue_display=True)
+    assert len(promoted) == 1
+    return sid, gen, promoted[0].turn_id
+
+
+def test_defer_orphaned_promoted_display_serializes_with_dispatcher_slot_registration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reserving a real dispatcher slot cannot interleave between `should_defer`
+    returning True and SQLite committing `state = 'deferred'`.
+
+    Mutation: removing `hosting_guard` lets `state.offer` reserve the slot right
+    before `UPDATE answer_display_outbox` while A1 still becomes `deferred` and
+    `recoverable_answer_display()` returns None -> RED. Removing the explicit
+    `connection.commit()` inside `hosting_guard` lets the resumed host observe
+    A1 still `pending` right after `state.offer` returns -> RED.
+    """
+    store = MemoryStore(tmp_path)
+    db_path = store._db_path  # pyright: ignore[reportPrivateUsage]
+
+    def _read_outbox_state(answer_id: int) -> str | None:
+        with closing(sqlite3.connect(db_path, timeout=5.0)) as conn:
+            row = conn.execute(
+                "SELECT state FROM answer_display_outbox WHERE answer_id = ?",
+                (answer_id,),
+            ).fetchone()
+        return None if row is None else str(row[0])
+
+    # Case 1: Offer arrives after the final hosting check, right before SQLite
+    # applies the UPDATE. The dispatcher's hosting lock must block `state.offer`
+    # until the deferral UPDATE has committed durably.
+    dispatcher = _make_warm_dispatcher()
+    state = dispatcher._state  # pyright: ignore[reportPrivateUsage]
+    sid_mid, gen_mid, a1_mid = _seed_promoted_orphan(store, "race-mid")
+
+    before_update_entered = threading.Event()
+    offer_started = threading.Event()
+    offer_done = threading.Event()
+    offer_checked_db = threading.Event()
+    reserved_before_update = False
+    offer_outcome: OfferOutcome | None = None
+    state_at_offer_return: str | None = None
+    recoverable_at_offer_return: object = "unset"
+    saw_hosting_guard = False
+
+    def _offer_mid() -> None:
+        nonlocal offer_outcome, state_at_offer_return, recoverable_at_offer_return
+        assert before_update_entered.wait(5.0)
+        offer_started.set()
+        offer_outcome = state.offer(
+            Offer(
+                account=AccountId(DEFAULT_ACCOUNT_ID),
+                session=SessionId(sid_mid),
+                pc_id=None,
+                ordering=None,
+                shows_ack=False,
+                now=0.0,
+            )
+        )
+        offer_done.set()
+        state_at_offer_return = _read_outbox_state(a1_mid)
+        recoverable_at_offer_return = store.recoverable_answer_display(sid_mid, gen_mid)
+        offer_checked_db.set()
+
+    orig_connect = store._connect  # pyright: ignore[reportPrivateUsage]
+    armed_mid = True
+
+    def _trace_mid(sql: str) -> None:
+        nonlocal armed_mid, reserved_before_update
+        if armed_mid and "UPDATE answer_display_outbox" in sql and "'deferred'" in sql:
+            armed_mid = False
+            before_update_entered.set()
+            reserved_before_update = offer_done.wait(0.25)
+
+    @contextmanager
+    def _traced_connect() -> Generator[sqlite3.Connection, None, None]:
+        with orig_connect() as conn:
+            conn.set_trace_callback(_trace_mid)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+
+    orig_defer = store.defer_orphaned_promoted_displays
+
+    def _wrapped_defer(*args: Any, **kwargs: Any) -> int:
+        nonlocal saw_hosting_guard
+        raw_guard = kwargs.get("hosting_guard")
+        if raw_guard is not None and args and args[0] == sid_mid:
+            saw_hosting_guard = True
+            inner_guard_factory: Callable[[], AbstractContextManager[object]] = raw_guard
+
+            @contextmanager
+            def _pause_after_release() -> Generator[None]:
+                with inner_guard_factory():
+                    yield
+                # Still inside `_voice_write` (before `connection.__exit__`):
+                # wait for the newly attached host thread to inspect SQLite so an
+                # uncommitted UPDATE is caught immediately.
+                assert offer_checked_db.wait(2.0)
+
+            kwargs = {**kwargs, "hosting_guard": _pause_after_release}
+        return orig_defer(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_connect", _traced_connect)
+    monkeypatch.setattr(store, "defer_orphaned_promoted_displays", _wrapped_defer)
+
+    offer_thread = threading.Thread(target=_offer_mid, daemon=True)
+    offer_thread.start()
+    try:
+        service = _make_text_service(
+            tmp_path,
+            store,
+            _SpyResponder("Reply after serialized defer"),
+            hosted=dispatcher.hosts_session,
+        )
+        res = asyncio.run(
+            asyncio.wait_for(
+                service.turn("Follow-up during race", "en", session_id=sid_mid),
+                timeout=5.0,
+            )
+        )
+    finally:
+        before_update_entered.set()
+        offer_checked_db.set()
+        offer_thread.join(timeout=5.0)
+        assert not offer_thread.is_alive()
+
+    assert before_update_entered.is_set()
+    assert offer_started.is_set()
+    assert isinstance(offer_outcome, Reserved)
+    assert not reserved_before_update, (
+        f"slot reserved before UPDATE ran while A1 ended {_read_outbox_state(a1_mid)!r} "
+        f"and recoverable_answer_display()={store.recoverable_answer_display(sid_mid, gen_mid)!r}"
+    )
+    assert saw_hosting_guard
+    assert state_at_offer_return == "deferred"
+    assert recoverable_at_offer_return is None
+    assert res.deferred is False
+    assert res.reply == "Reply after serialized defer"
+    assert _read_outbox_state(a1_mid) == "deferred"
+
+    # Case 2: Offer arrives while deferral already holds SQLite's write lock and
+    # reads candidates, before entering `hosting_guard`. Slot registration must
+    # succeed immediately (no lock inversion), and A1 must stay pending and
+    # recoverable for the newly attached host.
+    dispatcher2 = _make_warm_dispatcher()
+    state2 = dispatcher2._state  # pyright: ignore[reportPrivateUsage]
+    sid_early, gen_early, a1_early = _seed_promoted_orphan(store, "race-early")
+    armed_early = True
+    early_outcome: OfferOutcome | None = None
+    early_defer_count: int | None = None
+    early_recoverable_id: int | None = None
+
+    def _trace_early(sql: str) -> None:
+        nonlocal armed_early, early_outcome
+        if armed_early and "SELECT outbox.answer_id, outbox.publisher_owner" in sql:
+            armed_early = False
+            holder: list[OfferOutcome] = []
+
+            def _run_offer() -> None:
+                holder.append(
+                    state2.offer(
+                        Offer(
+                            account=AccountId(DEFAULT_ACCOUNT_ID),
+                            session=SessionId(sid_early),
+                            pc_id=None,
+                            ordering=None,
+                            shows_ack=False,
+                            now=0.0,
+                        )
+                    )
+                )
+
+            t = threading.Thread(target=_run_offer, daemon=True)
+            t.start()
+            t.join(timeout=2.0)
+            assert not t.is_alive(), "state.offer blocked while reading candidate rows"
+            early_outcome = holder[0]
+
+    @contextmanager
+    def _traced_connect_early() -> Generator[sqlite3.Connection, None, None]:
+        with orig_connect() as conn:
+            conn.set_trace_callback(_trace_early)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+
+    def _defer_and_recover_early(*args: Any, **kwargs: Any) -> int:
+        nonlocal early_defer_count, early_recoverable_id
+        count = orig_defer(*args, **kwargs)
+        if args and args[0] == sid_early and early_defer_count is None:
+            early_defer_count = count
+            rec = store.recoverable_answer_display(sid_early, gen_early)
+            early_recoverable_id = None if rec is None else rec.turn_id
+            if rec is not None:
+                tok = uuid.uuid4().hex
+                assert (
+                    store.reserve_answer_display(sid_early, rec.turn_id, tok, gen_early)
+                    == "reserved"
+                )
+                assert store.acknowledge_answer_display(
+                    sid_early, rec.turn_id, tok, gen_early
+                )
+        return count
+
+    monkeypatch.setattr(store, "_connect", _traced_connect_early)
+    monkeypatch.setattr(
+        store, "defer_orphaned_promoted_displays", _defer_and_recover_early
+    )
+    service2 = _make_text_service(
+        tmp_path,
+        store,
+        _SpyResponder("Reply after early offer"),
+        hosted=dispatcher2.hosts_session,
+    )
+    res2 = asyncio.run(
+        asyncio.wait_for(
+            service2.turn("Follow-up after early offer", "en", session_id=sid_early),
+            timeout=5.0,
+        )
+    )
+    assert isinstance(early_outcome, Reserved)
+    assert early_defer_count == 0
+    assert early_recoverable_id == a1_early
+    assert _read_outbox_state(a1_early) == "delivered"
+    assert res2.deferred is False
+    assert res2.reply == "Reply after early offer"
+
+    # Case 3: `app._account_hosts` / `app._account_hosting_lock` auto-discovery
+    # and serialization of `recovery_started` and `session_bound`, plus fail-loud
+    # `hosting_lock()` on an unlocked standalone `DispatchState`.
+    from therapy.server import app as app_mod
+
+    monkeypatch.setattr(store, "_connect", orig_connect)
+    monkeypatch.setattr(store, "defer_orphaned_promoted_displays", orig_defer)
+    with pytest.raises(RuntimeError, match="hosting_lock"):
+        DispatchState(worker_count=1, resume_grace_s=0.0).hosting_lock()
+
+    monkeypatch.setattr(app_mod, "_voice_gateway", None)
+    with app_mod._account_hosting_lock():  # pyright: ignore[reportPrivateUsage]
+        assert not app_mod._account_hosts(DEFAULT_ACCOUNT_ID, "missing")  # pyright: ignore[reportPrivateUsage]
+
+    dispatcher3 = _make_warm_dispatcher()
+    state3 = dispatcher3._state  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(app_mod, "_voice_gateway", dispatcher3)
+    app_service = _make_text_service(
+        tmp_path,
+        store,
+        _SpyResponder("Reply via app predicate"),
+        hosted=app_mod._account_hosts,  # pyright: ignore[reportPrivateUsage]
+    )
+    discovered_guard = app_service._hosting_guard  # pyright: ignore[reportPrivateUsage]
+    assert discovered_guard is not None
+
+    unbound = state3.offer(
+        Offer(
+            account=AccountId(DEFAULT_ACCOUNT_ID),
+            session=None,
+            pc_id=None,
+            ordering=None,
+            shows_ack=False,
+            now=0.0,
+        )
+    )
+    assert isinstance(unbound, Reserved)
+
+    bind_done = threading.Event()
+    recovery_done = threading.Event()
+    with discovered_guard():
+        bind_thread = threading.Thread(
+            target=lambda: (
+                state3.session_bound(unbound.slot, SessionId("bound-session")),
+                bind_done.set(),
+            ),
+            daemon=True,
+        )
+        recovery_thread = threading.Thread(
+            target=lambda: (
+                state3.recovery_started(
+                    AccountId(DEFAULT_ACCOUNT_ID),
+                    SessionId("recovered-session"),
+                    WorkerIndex(1),
+                    PcId("recovery-claimant"),
+                    v=0,
+                ),
+                recovery_done.set(),
+            ),
+            daemon=True,
+        )
+        bind_thread.start()
+        recovery_thread.start()
+        assert not bind_done.wait(0.15)
+        assert not recovery_done.wait(0.15)
+    bind_thread.join(timeout=2.0)
+    recovery_thread.join(timeout=2.0)
+    assert bind_done.is_set()
+    assert recovery_done.is_set()
+    assert app_mod._account_hosts(DEFAULT_ACCOUNT_ID, "bound-session")  # pyright: ignore[reportPrivateUsage]
+    assert app_mod._account_hosts(DEFAULT_ACCOUNT_ID, "recovered-session")  # pyright: ignore[reportPrivateUsage]

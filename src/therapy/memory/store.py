@@ -30,7 +30,13 @@ import weakref
 from array import array
 from bisect import bisect_right
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from contextlib import (
+    AbstractContextManager,
+    ExitStack,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -6191,23 +6197,24 @@ class MemoryStore:
         before_answer_id: int | None = None,
         expected_generation: str | None = None,
         should_defer: Callable[[], bool] | None = None,
+        hosting_guard: Callable[[], AbstractContextManager[object]] | None = None,
     ) -> int:
         """Defer pending crash-promoted display entries when no host can recover them.
 
         Only reconciles unreserved (`token IS NULL`) stream-takeover rows
         (`interrupted_reason IN ('publisher_lost', 'lease_expired')`) whose
         stamped `publisher_owner` is dead, leaving live-publisher rows and
-        non-promoted replies untouched. When `should_defer` is provided, it is
-        re-evaluated inside `_voice_write` immediately before updating so a host
-        attaching in flight preserves recovery of pending promoted entries.
+        non-promoted replies untouched. When `hosting_guard` is provided, it is
+        entered strictly after acquiring `_voice_write` and locating orphaned
+        rows, and held across `should_defer()`, the `UPDATE`, and the explicit
+        `connection.commit()` so a host cannot register between the deferral
+        decision and durable visibility.
         """
         with self._connect() as connection, _voice_write(connection):
             if (
                 expected_generation is not None
                 and expected_generation != owner_generation(connection)
             ):
-                return 0
-            if should_defer is not None and not should_defer():
                 return 0
             before_seq: int | None = None
             if before_answer_id is not None:
@@ -6264,20 +6271,27 @@ class MemoryStore:
             ]
             if not orphaned_ids:
                 return 0
-            if should_defer is not None and not should_defer():
-                return 0
-            placeholders = ", ".join("?" for _ in orphaned_ids)
-            updated = connection.execute(
-                f"""
-                UPDATE answer_display_outbox
-                SET state = 'deferred', token = NULL,
-                    publisher_owner = NULL, publisher_expires = NULL
-                WHERE session_id = ? AND state = 'pending' AND token IS NULL
-                  AND answer_id IN ({placeholders})
-                """,  # noqa: S608 - placeholders match bounded orphaned answer ids
-                (session_id, *orphaned_ids),
-            )
-            return updated.rowcount
+            with hosting_guard() if hosting_guard is not None else nullcontext():
+                if should_defer is not None and not should_defer():
+                    return 0
+                placeholders = ", ".join("?" for _ in orphaned_ids)
+                updated = connection.execute(
+                    f"""
+                    UPDATE answer_display_outbox
+                    SET state = 'deferred', token = NULL,
+                        publisher_owner = NULL, publisher_expires = NULL
+                    WHERE session_id = ? AND state = 'pending' AND token IS NULL
+                      AND answer_id IN ({placeholders})
+                    """,  # noqa: S608 - placeholders match bounded orphaned answer ids
+                    (session_id, *orphaned_ids),
+                )
+                count = updated.rowcount
+                if count:
+                    # Commit while still inside both `write_fence.durable()` and
+                    # `hosting_guard` so a slot attaching next never observes an
+                    # uncommitted pending row that is about to turn deferred.
+                    connection.commit()
+                return count
 
     def conversation_marks(self, session_id: str) -> tuple[int, int]:
         """The newest turn id and intake ordinal of a session, 0 for none."""
