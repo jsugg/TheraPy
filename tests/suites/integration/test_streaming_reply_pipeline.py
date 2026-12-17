@@ -1810,6 +1810,47 @@ def test_a_long_reply_is_read_for_sentence_ends_about_once(
     assert [(t["text"], t["interrupted_reason"]) for t in turns] == [(reply, None)]
 
 
+_NEXT_REPLY_OPENING: Final = "Thank you for telling me that."
+_NEXT_REPLY_REST: Final = (
+    " It takes great courage to say something like that out loud, and I am really glad"
+    " that you trusted me with it today."
+)
+
+
+def test_a_reply_is_read_for_sentence_ends_from_its_own_start(tmp_path: Path) -> None:
+    """Reply 2 follows a streamed reply 1 and arrives first as more than reply 1 was
+    long, mid-sentence: it is voiced as its own two sentences. Reddening value: the
+    sentence reader keeping reply 1's place, so reply 2's opening is cut where reply
+    1's sentences ended, mid-word ("...out lou")."""
+    rig = _rig(tmp_path)
+    first_piece = _NEXT_REPLY_OPENING + _NEXT_REPLY_REST.removesuffix(" that you trusted me with it today.")
+
+    def generation(frame: Frame, number: int) -> Frame:
+        frame.metadata[pipeline._REPLY_GENERATION] = number  # pyright: ignore[reportPrivateUsage]
+        return frame
+
+    async def drive(worker: PipelineWorker) -> None:
+        await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
+        await asyncio.wait_for(rig.heard.first_audio.wait(), timeout=3.0)
+        await worker.queue_frames([
+            LLMTextFrame(text=_S2_REST + " What"), LLMTextFrame(text=S3.removeprefix(" What")), _end(),
+        ])
+        await _until(lambda: bool(rig.archived), "reply 1 archived")
+        assert rig.seed is not None
+        await asyncio.to_thread(rig.seed, "c-stream-2")
+        await worker.queue_frames([generation(_start(), 2), LLMTextFrame(text=first_piece)])
+        await _until(lambda: len(rig.voice.voiced) == 4, "reply 2's opening voiced")
+        await worker.queue_frames([
+            LLMTextFrame(text=_NEXT_REPLY_REST.removeprefix(first_piece.removeprefix(_NEXT_REPLY_OPENING))),
+            generation(_end(), 2),
+        ])
+        await _until(lambda: len(rig.archived) == 2, "reply 2 archived")
+
+    asyncio.run(_run(_processors(rig), drive))
+    assert len(S1 + S2) < len(first_piece)
+    assert rig.voice.voiced == [S1, S2, S3, _NEXT_REPLY_OPENING, _NEXT_REPLY_REST]
+
+
 @pytest.mark.parametrize("ending", ["whole", "deadline"])
 def test_each_streamed_elevenlabs_request_is_billed_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str,
