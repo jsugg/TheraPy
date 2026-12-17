@@ -1780,3 +1780,164 @@ def test_keyboard_seek_while_pointer_scrub_held_does_not_start_next_clip(
         f"moving pointer to 35% after End-while-held did not resume clip 4: {after_up}"
     )
     assert _played_runs(app) == [4, 5]
+
+
+def test_rebuilding_full_transcript_during_deferred_end_still_auto_advances(
+    app: AppHarness,
+) -> None:
+    """Rebuilding the full transcript container via `replaceChildren` while a pointer
+    scrub holds clip 1 at its natural end must defer `finalizeEndedPlayback()` until
+    the message observer mounts clip 2's Play button, so auto-advance still fires once."""
+    turns = [
+        _turn(1, "user", "Clip 1 full rebuild", duration_ms=600),
+        _turn(2, "assistant", "Clip 2 mounted later in same batch", duration_ms=500),
+    ]
+    _route_audio(app, {1: 0.6, 2: 0.5})
+    _install_recorders(app)
+    _open_session(app, turns, 390)
+
+    page = app.page
+    msg1 = _msg(app, 1)
+    bars1 = msg1.locator(".wave-bars")
+    msg1.locator(".play-button").click()
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.src.includes('/turns/1/audio') && a.currentTime > 0.05; }",
+        timeout=8_000,
+    )
+    box1 = _wave_box(bars1)
+    y1 = box1["y"] + box1["height"] / 2
+    page.mouse.move(box1["x"] + box1["width"] * 0.20, y1)
+    page.mouse.down()
+    expect(bars1).to_have_attribute("data-scrubbing", "true")
+    page.mouse.move(box1["x"] + box1["width"] * 0.45, y1, steps=3)
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/1/audio'); }",
+        timeout=8_000,
+    )
+
+    # Replace the entire #chat transcript in one MutationObserver batch with fresh
+    # un-decorated message nodes (neither has a .voice-wave/.play-button yet).
+    page.evaluate(
+        """() => {
+            const chat = document.getElementById('chat');
+            const fresh = (tid) => {
+                const orig = chat.querySelector(`.msg[data-turn-id="${tid}"]`);
+                const node = orig.cloneNode(true);
+                node.querySelector('.voice-wave, .message-playback')?.remove();
+                delete node.dataset.companionDecorated;
+                node.querySelector(':scope > .assistant-chip')?.remove();
+                return node;
+            };
+            chat.replaceChildren(fresh(1), fresh(2));
+        }"""
+    )
+    page.mouse.up()
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/2/audio'); }",
+        timeout=8_000,
+    )
+    assert _played_runs(app) == [1, 2], (
+        f"full transcript rebuild dropped auto-advance after deferred end: {_played_runs(app)}"
+    )
+    _expect_reset_idle(_msg(app, 1))
+    _expect_reset_idle(_msg(app, 2))
+    _assert_containment(page, 390, "after-full-transcript-rebuild-deferred-end")
+
+
+def test_rebuilding_waveform_while_buffering_preserves_pending_seek_preview(
+    app: AppHarness,
+) -> None:
+    """Rebuilding a paused buffering clip's waveform after tapping a 65% pending seek
+    must transfer the 65% visual preview to the replacement button both immediately
+    after rebuild and after pressing Play while bytes remain stalled."""
+    turns = [_turn(1, "user", "Stalled clip rebuilt", duration_ms=10_000)]
+    wav_long = _make_wav(10.0)
+    held: list[Route] = []
+    released = False
+
+    def handle(route: Route) -> None:
+        if "/turns/1/audio" in route.request.url:
+            if released:
+                _serve_ranged(route, wav_long)
+            else:
+                held.append(route)
+            return
+        route.fulfill(status=404, content_type="text/plain", body="missing")
+
+    def release() -> None:
+        nonlocal released
+        released = True
+        while held:
+            route = held.pop(0)
+            try:
+                _serve_ranged(route, wav_long)
+            except Exception:
+                pass
+
+    app.page.route(f"**/api/sessions/{SESSION}/turns/*/audio", handle)
+    _install_recorders(app)
+    _open_session(app, turns, 390)
+
+    page = app.page
+    msg1 = _msg(app, 1)
+    try:
+        msg1.locator(".play-button").click()
+        for _ in range(60):
+            if held:
+                break
+            page.wait_for_timeout(50)
+        assert held, "expected clip 1 initial request to be held"
+
+        # Pause while buffering and tap 65%.
+        msg1.locator(".play-button").click()
+        page.wait_for_function("() => document.querySelector('audio[hidden]').paused", timeout=8_000)
+        bars1 = msg1.locator(".wave-bars")
+        _tap_wave(bars1, 0.65)
+        aria_before = int(bars1.get_attribute("aria-valuenow") or "0")
+        assert 56 <= aria_before <= 74, f"expected ~65% before rebuild, got {aria_before}"
+
+        # Rebuild the message waveform in #chat while bytes remain stalled.
+        page.evaluate(
+            """() => {
+                const chat = document.getElementById('chat');
+                const orig = chat.querySelector('.msg[data-turn-id="1"]');
+                const node = orig.cloneNode(true);
+                node.querySelector('.voice-wave, .message-playback')?.remove();
+                delete node.dataset.companionDecorated;
+                node.querySelector(':scope > .assistant-chip')?.remove();
+                chat.replaceChildren(node);
+            }"""
+        )
+        new_msg1 = _msg(app, 1)
+        new_bars1 = new_msg1.locator(".wave-bars")
+        expect(new_bars1).to_be_visible()
+        aria_rebuilt = int(new_bars1.get_attribute("aria-valuenow") or "0")
+        played_rebuilt = new_msg1.locator(".wave-bar.played").count()
+        assert 56 <= aria_rebuilt <= 74, (
+            f"rebuild while buffering reset pending 65% preview to {aria_rebuilt}%"
+        )
+        assert played_rebuilt >= 20, f"expected ~26 played bars after rebuild, got {played_rebuilt}"
+
+        # Press Play while still buffering: preview stays at ~65% (not 0%).
+        new_msg1.locator(".play-button").click()
+        expect(new_msg1.locator(".play-button")).to_have_attribute("aria-label", "Pause message audio")
+        page.wait_for_timeout(120)
+        aria_playing = int(new_bars1.get_attribute("aria-valuenow") or "0")
+        assert 56 <= aria_playing <= 74, (
+            f"pressing Play after rebuild reset pending preview to {aria_playing}%"
+        )
+
+        # Release bytes: playback begins near 6.5s.
+        release()
+        page.wait_for_function(
+            """() => {
+                const a = document.querySelector('audio[hidden]');
+                return a && !a.paused && !a.seeking && a.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+            }""",
+            timeout=8_000,
+        )
+        page.wait_for_timeout(200)
+        current_time = float(page.evaluate("() => document.querySelector('audio[hidden]').currentTime"))
+        assert 5.5 <= current_time <= 8.2, f"expected playback near 6.5s, got {current_time}"
+    finally:
+        release()

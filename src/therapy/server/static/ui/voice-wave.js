@@ -31,7 +31,8 @@
 
   window.VoiceWave = Object.freeze({
     create, update, setMediaDuration, setPlayback, setLive, endLive, resetProgress,
-    paintProgress, clearPendingProgress, isScrubbing, cancelScrubFor,
+    paintProgress, clearPendingProgress, setPendingProgress, transferPendingProgress,
+    isScrubbing, cancelScrubFor,
   });
 
   function create({ peaks, transcript = "", durationMs, onSeek, onScrubCancel } = {}) {
@@ -189,6 +190,30 @@
       }
     }
     return false;
+  }
+
+  function setPendingProgress(button, ratio, previousRatio = 0) {
+    if (!(button instanceof HTMLButtonElement)) return;
+    if (pending.button && pending.button !== button) {
+      clearPendingProgress(pending.button, { restore: true });
+    }
+    const normalized = clampRatio(ratio);
+    pending.button = button;
+    pending.ratio = normalized;
+    pending.previousRatio = clampRatio(previousRatio);
+    paintProgress(button, normalized);
+  }
+
+  function transferPendingProgress(fromButton, toButton) {
+    if (!(fromButton instanceof HTMLButtonElement) || !(toButton instanceof HTMLButtonElement)) {
+      return false;
+    }
+    if (selected.button === fromButton) selected.button = toButton;
+    if (active.button === fromButton) active.button = toButton;
+    if (pending.button !== fromButton) return false;
+    pending.button = toButton;
+    paintProgress(toButton, pending.ratio);
+    return true;
   }
 
   // Luna is speaking this bubble over the live downlink: there is no archived
