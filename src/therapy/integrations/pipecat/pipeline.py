@@ -12157,6 +12157,11 @@ class _ReplyStreamHandle:
     #: Its turn, transcript and end were handed on.
     handed_on: bool = False
 
+    @property
+    def released(self) -> bool:
+        """Open, and not called off while the store was still reserving it."""
+        return not self.closed and not (self.cancelled.is_set() and self.stream is None)
+
 
 class BotTextRelay(FrameProcessor):
     """Relay only replies in TheraPy's supported output languages.
@@ -12331,7 +12336,7 @@ class BotTextRelay(FrameProcessor):
         """The reply in flight is past its release intent: its first sentence is
         reserved or voiced, so the owner speaking now cuts it instead of holding it."""
         stream = self._stream
-        return self._speaking or (stream is not None and not stream.closed)
+        return self._speaking or (stream is not None and stream.released)
 
     @property
     def streaming_open(self) -> bool:
@@ -12341,7 +12346,7 @@ class BotTextRelay(FrameProcessor):
     def released(self, generation: int) -> bool:
         """Whether `generation`'s reply is past its release intent and not yet ended."""
         stream = self._stream
-        return stream is not None and not stream.closed and stream.generation == generation
+        return stream is not None and stream.released and stream.generation == generation
 
     @property
     def active_stream_execution_id(self) -> str | None:
@@ -25888,8 +25893,10 @@ async def run_bot(
         if not text:
             _count_app_message("text", "rejected")
             return
-        # Typed words end any hold on the floor; their request takes a held reply over.
+        # Typed words end any hold on the floor; their request takes a held reply over,
+        # and an opening still being reserved is called off, never voiced after them.
         user_floor.let_go()
+        bot_text_relay.cancel_pending_reservation()
         # No audio to detect from: lingua's word-level majority picks the reply
         # language (es/en/pt); label_language names the turn honestly for the
         # shown/stored tag (German stays "de", not forced onto Portuguese).
