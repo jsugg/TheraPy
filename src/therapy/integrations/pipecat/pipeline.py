@@ -12159,9 +12159,15 @@ class _ReplyStreamHandle:
     handed_on: bool = False
 
     @property
+    def called_off(self) -> bool:
+        """The owner took the floor while the store was reserving it: never voiced, it
+        is withdrawn and the reply held whole."""
+        return self.cancelled.is_set() and self.cut_reason is None
+
+    @property
     def released(self) -> bool:
         """Open, and not called off while the store was still reserving it."""
-        return not self.closed and not (self.cancelled.is_set() and self.stream is None)
+        return not self.closed and not self.called_off
 
 
 class BotTextRelay(FrameProcessor):
@@ -12232,6 +12238,8 @@ class BotTextRelay(FrameProcessor):
         self._committing: _ReplyStreamHandle | None = None
         #: A released reply was cut: the rest of what the model writes for it is dropped.
         self._dropping = False
+        #: The last opening called off while the store reserved it.
+        self._called_off: _ReplyStreamHandle | None = None
         #: Generations whose end this relay already reported, cut off or committed.
         self._ended_streams: set[int] = set()
         self._capture_mode: str | None = None
@@ -12360,10 +12368,28 @@ class BotTextRelay(FrameProcessor):
         is called off there, never voiced. Whether one was."""
         stream = self._stream
         reserving = None if stream is None else stream.reserving
-        if stream is None or stream.closed or reserving is None or reserving.done():
+        if stream is None or stream.closed or reserving is None:
             return False
         stream.cancelled.set()
+        self._called_off = stream
         return True
+
+    async def called_off_reservation_settled(self) -> None:
+        """Wait until an opening called off while the store reserved it is out of the
+        store: a request prepared before then finds its turns still covered by it."""
+        stream = self._called_off
+        if stream is None:
+            return
+        reserving = stream.reserving
+        if reserving is not None:
+            with suppress(Exception):
+                await asyncio.shield(reserving)
+        if stream.stream is not None:
+            await asyncio.shield(
+                run_in_thread(WorkloadClass.REALTIME, self._withdraw_from_store, stream)
+            )
+        if self._called_off is stream:
+            self._called_off = None
 
     def _advance_canonical_epoch(self, interruption: Frame | None = None) -> None:
         if (
@@ -12602,14 +12628,18 @@ class BotTextRelay(FrameProcessor):
             reserved = None
         if stream.closed:
             return
+        if self._floor_holds():
+            self.cancel_pending_reservation()
+        if reserved is not None and stream.called_off:
+            await asyncio.shield(
+                run_in_thread(WorkloadClass.REALTIME, self._withdraw_from_store, stream)
+            )
+            reserved = None
+        stream.reserving = None
         if reserved is None:
-            self._stream = None
-            self._stream_declined = True
-            return
-        if stream.cancelled.is_set() or self._floor_holds():
-            # The owner took the floor while the store reserved it: none of it is
-            # voiced over them; what it reserved is committed as words.
-            await self._cut_stream(stream.cut_reason or "cancelled", direction)
+            if self._stream is stream:
+                self._stream = None
+                self._stream_declined = True
             return
         await self._voice_opening(opening, actual, start, stream, direction)
 
@@ -12750,6 +12780,10 @@ class BotTextRelay(FrameProcessor):
         reserved = publisher.reserve(stream.opening, language, start, stream.cancelled)
         with stream.lock:
             stream.stream = reserved
+            if reserved is not None and stream.called_off:
+                self._withdraw_locked(stream)
+                stream.stream = None
+                return None
             if reserved is not None and stream.cancelled.is_set():
                 if stream.withdrawn:
                     self._withdraw_locked(stream)
@@ -12866,8 +12900,10 @@ class BotTextRelay(FrameProcessor):
             return
         if stream.closed:
             return
+        called_off = stream.called_off
         stream.closed = True
-        stream.cut_reason = reason
+        if not called_off:
+            stream.cut_reason = reason
         stream.cancelled.set()
         if stream.renewal is not None:
             stream.renewal.cancel()
@@ -12876,7 +12912,12 @@ class BotTextRelay(FrameProcessor):
         if stream.stream is None and stream.reserving is not None:
             with suppress(Exception):
                 await asyncio.shield(stream.reserving)
-        if stream.stream is None:
+        if called_off and stream.stream is not None:
+            # Never voiced: what the store reserved for it is withdrawn, not committed.
+            await asyncio.shield(
+                run_in_thread(WorkloadClass.REALTIME, self._withdraw_from_store, stream)
+            )
+        if stream.stream is None or called_off:
             self._report_stream_end(stream, handed_on=False)
             return
         persisted = await asyncio.shield(
@@ -20089,6 +20130,7 @@ async def run_bot(
         return False
 
     async def _prepare_shared_reply(generation: int, frame: _ReplyRequestFrame) -> bool:
+        await bot_text_relay.called_off_reservation_settled()
         obligation = reply_ledger.obligation(generation)
         if obligation is None:
             return False

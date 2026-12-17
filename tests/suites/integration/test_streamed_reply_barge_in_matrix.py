@@ -96,17 +96,50 @@ def _run_cell(
     outcome = _Outcome()
     holds: dict[str, Any] = {}
 
-    if window == "reserving" and streamed:
+    if window in _RESERVING and streamed:
+        called_off = asyncio.Event()
+        cancel_reservation = pipeline.BotTextRelay.cancel_pending_reservation
+
+        def cancel_pending_reservation(self: pipeline.BotTextRelay) -> bool:
+            cancelled = cancel_reservation(self)
+            if cancelled:
+                called_off.set()
+            return cancelled
+
+        monkeypatch.setattr(pipeline.BotTextRelay, "cancel_pending_reservation", cancel_pending_reservation)
+        holds["called_off"] = called_off
+
+    if window in ("reserving", "reserving_late") and streamed:
         entered, release = threading.Event(), threading.Event()
         real_reserve = pipeline.MemoryStoreReplyStreams.reserve
 
         def reserve(self: pipeline.MemoryStoreReplyStreams, *args: Any) -> object:
+            if entered.is_set():
+                return real_reserve(self, *args)
+            # reserving_late: the store has checked `cancelled` and reserved when the
+            # owner's input lands.
+            reserved = real_reserve(self, *args) if window == "reserving_late" else None
+            entered.set()
+            assert release.wait(15.0)
+            return reserved if window == "reserving_late" else real_reserve(self, *args)
+
+        monkeypatch.setattr(pipeline.MemoryStoreReplyStreams, "reserve", reserve)
+        holds["reserve"] = (entered, release)
+
+    if window == "reserved_unseen" and streamed:
+        entered, release = threading.Event(), threading.Event()
+        real_reserve_stream = pipeline.BotTextRelay._reserve_stream  # pyright: ignore[reportPrivateUsage]
+
+        def reserve_stream(self: pipeline.BotTextRelay, *args: Any) -> object:
+            # Reserved, and checked for a call-off on its store thread, before the
+            # owner's input lands; the relay has not yet seen what it returned.
+            reserved = real_reserve_stream(self, *args)
             if not entered.is_set():
                 entered.set()
                 assert release.wait(15.0)
-            return real_reserve(self, *args)
+            return reserved
 
-        monkeypatch.setattr(pipeline.MemoryStoreReplyStreams, "reserve", reserve)
+        monkeypatch.setattr(pipeline.BotTextRelay, "_reserve_stream", reserve_stream)
         holds["reserve"] = (entered, release)
 
     if window == "final_commit":
@@ -158,7 +191,7 @@ def _run_cell(
         if window == "before_release":
             await _until(lambda: bool(scene.requests), "the request")
             return
-        if window == "reserving":
+        if window in _RESERVING:
             if streamed:
                 await _until(holds["reserve"][0].is_set, "the reservation under way")
             else:
@@ -244,6 +277,8 @@ def _run_cell(
         outcome.voiced_at_barge = voiced(scene)
         await asyncio.sleep(0.5)
         outcome.handled_at_once = speaking.done()
+        if "called_off" in holds:
+            await _until(holds["called_off"].is_set, "the opening called off")
         release_all(scene)
         await speaking
         await asyncio.sleep(1.0)
@@ -283,14 +318,18 @@ def _run_cell(
 
 
 _WINDOWS: Final = (
-    "before_release", "reserving", "synthesizing", "s1_playing", "gap_short", "gap_long",
+    "before_release", "reserving", "reserving_late", "reserved_unseen", "synthesizing",
+    "s1_playing", "gap_short", "gap_long",
     "s2_playing", "final_commit", "committed_tail", "bound_last_playing", "playout_finished",
 )
 _SOURCES: Final = ("audio_turn", "user_speaking", "typed")
 #: `ptt` streams only push to talk, `on` hands-free too; each beside its oracle.
 _MODES: Final = (("off", "manual"), ("ptt", "manual"), ("off", "hands_free"), ("on", "hands_free"))
 #: Nothing of the reply reached the voice yet, in any mode.
-_UNVOICED: Final = frozenset({"before_release", "reserving"})
+#: The owner's input lands while the opening is reserved: before the store checks for a
+#: call-off, inside its reservation, or after it but before the relay sees the result.
+_RESERVING: Final = frozenset({"reserving", "reserving_late", "reserved_unseen"})
+_UNVOICED: Final = frozenset({"before_release", *_RESERVING})
 #: The words a streamed reply had released, while its model still wrote.
 _RELEASED: Final = {
     "synthesizing": S1.strip(), "s1_playing": S1.strip(), "gap_short": S1.strip(),
