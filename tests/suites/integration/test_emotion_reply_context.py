@@ -32,6 +32,7 @@ from therapy.perception.ser_adapter import (
     Reading,
     analyser_from_environment,
     context_line,
+    late_carryover_line,
 )
 
 CLIENT_TURN = "37a669fe-75ef-4983-8f96-304a5163875b"
@@ -298,6 +299,49 @@ def test_an_unusable_estimate_leaves_the_serialized_request_unchanged(
         assert stored.rows == ([(17, record)] if reason == "floor" else [])
     finally:
         readings.close()
+
+
+def test_dimensions_of_a_low_confidence_reading_never_reach_the_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.perception.emotion_adapter import from_record
+    from therapy.perception.emotion_mapping import EmotionMapping
+
+    fixture = Path(__file__).resolve().parents[2] / "fixtures" / "ser_v3" / "low_confidence.json"
+    record = json.loads(fixture.read_text(encoding="utf-8"))
+    values = [json.dumps(v) for v in record["dimensions"].values()]
+    stored = _Stored()
+
+    class Returns(FakeAnalyser):
+        def analyze(
+            self, pcm16: bytes, sample_rate_hz: int, *, language: str | None = None,
+        ) -> dict[str, object]:
+            return copy.deepcopy(record)
+
+    readings = EmotionReadings(Returns(), stored)
+    try:
+        readings.start(RECORDING, ONE_SECOND)
+        assert readings.wait_idle(5)
+        messages = _messages(_request(monkeypatch, readings))
+        assert readings.wait_idle(5)
+    finally:
+        readings.close()
+    assert stored.rows == [(17, record)]
+    assert messages == _base(monkeypatch)
+    for request in _provider_requests(monkeypatch)(LLMContext(messages=messages)):  # type: ignore[arg-type]
+        sent = json.dumps(request, default=str)
+        assert "valence" not in sent
+        assert not any(v in sent for v in values)
+
+    reading = Reading("low_confidence", record)
+    assert context_line(reading) == (
+        "No voice-tone estimate for the user's next message: the reading was too uncertain to use."
+    )
+    assert late_carryover_line(reading) is None
+    projected = from_record("turn", 0.0, 1.4, record)
+    assert projected.status == "low_confidence"
+    assert projected.frame is None
+    assert EmotionMapping.load().project(projected) is None
 
 
 def test_a_message_that_was_never_analysed_leaves_the_request_unchanged(

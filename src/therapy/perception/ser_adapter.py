@@ -339,7 +339,7 @@ def _status(record: object) -> str:
             return "ok"
         floor = _MIN_CONFIDENCE.get(sha256, 0.9)
         return "ok" if cast(float, fields["confidence"]) >= floor else "low_confidence"
-    if v3 and (dimensions is not None or fields["uncertainty"] is not None):
+    if v3 and (fields["uncertainty"] is not None or (dimensions is not None and status != "low_confidence")):
         return "unusable"
     if any(fields.get(name) is not None for name in ("labels", "top_label", "confidence", "frames")):
         return "unusable"
