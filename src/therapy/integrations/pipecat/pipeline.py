@@ -201,7 +201,7 @@ from pipecat.turns.user_stop.base_user_turn_stop_strategy import (
     BaseUserTurnStopStrategy,
 )
 from pipecat.utils.env import env_truthy
-from pipecat.utils.string import match_endofsentence
+from pipecat.utils.string import SENTENCE_ENDING_PUNCTUATION, match_endofsentence
 from pipecat.utils.text.base_text_aggregator import (
     Aggregation,
     AggregationType,
@@ -10384,25 +10384,65 @@ _ABBREVIATIONS: Final = frozenset(
 )
 
 
-def _sentence_end(text: str) -> int:
-    """Where the last sentence of `text` that a later word already follows ends, 0 if
-    none does. An ending is confirmed as Pipecat's own aggregator confirms it, by the
+#: The last words of what has arrived, whose reading a later word can still change: a
+#: period's reading depends only on its own word and the next one.
+_UNSETTLED_WORDS: Final = 3
+
+
+def _sentence_end(text: str, at: int = 0) -> tuple[int, int]:
+    """Where the last sentence of `text` past `at` that a later word already follows
+    ends (0 if none does), and where a later reading of the same text grown longer can
+    start from. An ending is confirmed as Pipecat's own aggregator confirms it, by the
     next word (`match_endofsentence`), so "6.5" and "Dr. Smith" are never cut; a period
     after an abbreviation or before a lowercase word is not an ending either."""
-    end = at = 0
+    end = 0
     while True:
         rest = text[at:]
         body = rest.lstrip()
-        found = match_endofsentence(body)
+        found = match_endofsentence(body) if _MAY_END.search(body) else 0
         if not found:
-            return end
+            return end, max(at, _last_words_start(text, at))
         cut = at + len(rest) - len(body) + found
         after = text[cut:]
-        if not after[:1].isspace() or not after.strip():
-            return end
-        if not _period_runs_on(text[at:cut], after):
+        if not after.strip():
+            return end, at
+        if after[:1].isspace() and not _period_runs_on(text[at:cut], after):
             end = cut
         at = cut
+
+
+_MAY_END: Final = re.compile(
+    "[" + re.escape("".join(sorted(SENTENCE_ENDING_PUNCTUATION))) + "]"
+)
+
+
+def _last_words_start(text: str, at: int) -> int:
+    start = len(text)
+    for _ in range(_UNSETTLED_WORDS):
+        while start > at and text[start - 1].isspace():
+            start -= 1
+        while start > at and not text[start - 1].isspace():
+            start -= 1
+    return start
+
+
+class _SentenceEnds:
+    """The confirmed sentence ends of one reply as it arrives a piece at a time. Each
+    reading starts where the last one stopped being sure, so a reply is read about once
+    however many pieces it comes in."""
+
+    __slots__ = ("_end", "_from")
+
+    def __init__(self) -> None:
+        self._end = self._from = 0
+
+    def last(self, text: str, spoken: int) -> int:
+        """The last confirmed end in `text` past `spoken`, `spoken` if there is none."""
+        if self._from < spoken or self._from > len(text):
+            self._end = self._from = spoken
+        end, self._from = _sentence_end(text, self._from)
+        self._end = max(self._end, end, spoken)
+        return self._end
 
 
 def _period_runs_on(sentence: str, after: str) -> bool:
@@ -12176,6 +12216,7 @@ class BotTextRelay(FrameProcessor):
         #: the companion apologising for something never said in it.
         self._pc_id = pc_id
         self._parts: list[str] = []
+        self._sentence_ends = _SentenceEnds()
         self._persona = persona
         self._get_language = get_language
         self._tts_language: str | None = initial_tts_language
@@ -12371,6 +12412,7 @@ class BotTextRelay(FrameProcessor):
     def _begin_reply(self) -> None:
         """Forget the last reply completely before taking in the next one."""
         self._parts = []
+        self._sentence_ends = _SentenceEnds()
         self._buffering = True
         self._speaking = False
         self._withheld = False
@@ -12400,7 +12442,7 @@ class BotTextRelay(FrameProcessor):
             cut = max(pending.rfind(ending) for ending in _SENTENCE_ENDINGS) + 1
         else:
             # A stream's segments are voiced as they are cut: only a confirmed end.
-            cut = _sentence_end(pending)
+            cut = self._sentence_ends.last(pending, 0)
         return pending[:cut] if cut else None
 
     async def _set_tts_language(self, language: str, direction: FrameDirection) -> None:
@@ -12582,7 +12624,7 @@ class BotTextRelay(FrameProcessor):
         else:
             if stream.closed:
                 return
-            cut = self._spoken_chars + _sentence_end(pending[self._spoken_chars :])
+            cut = self._sentence_ends.last(pending, self._spoken_chars)
             if cut <= self._spoken_chars:
                 return
             unsaid = pending[self._spoken_chars : cut]
@@ -13291,6 +13333,7 @@ class BotTextRelay(FrameProcessor):
                 if canonical_key is not None:
                     self._canonical_reply_epochs.pop(canonical_key, None)
                 self._parts = []
+                self._sentence_ends = _SentenceEnds()
                 self._buffering = False
                 self._buffered_start = None
                 self._reply_recovery = None
@@ -13325,6 +13368,7 @@ class BotTextRelay(FrameProcessor):
             await self._end_unreserved(text, frame, direction)
             return
         self._parts = []
+        self._sentence_ends = _SentenceEnds()
         expected_language = self._get_language()
         if expected_language not in LANGUAGE_ENUM:
             expected_language = "en"

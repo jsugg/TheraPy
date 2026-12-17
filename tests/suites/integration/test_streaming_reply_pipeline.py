@@ -1513,6 +1513,53 @@ def test_the_production_voice_is_asked_only_for_whole_sentences(
     assert pcm == expected
 
 
+_ABBREVIATED_SENTENCE = (
+    "Hablé con la Dra. López y con el Sr. Pérez el lunes a las 3 p.m. sobre el "
+    "trabajo, la casa, etc. y al final salió bien."
+)
+
+
+def test_a_long_reply_is_read_for_sentence_ends_about_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 2,200-character reply full of periods that end no sentence, the last half of
+    it one lowercase run that is never cut, written four characters at a time: the
+    sentence reader is handed about the reply's length in all, not the unsaid text
+    again for each piece and each period, and every sentence is still voiced once,
+    whole and in order. Reddening value: each piece reading the unsaid text again
+    from its start, once per period it rejects."""
+    read: list[int] = []
+    sentence_end = pipeline.match_endofsentence
+
+    def counted(text: str) -> int:
+        read.append(len(text))
+        return sentence_end(text)
+
+    monkeypatch.setattr(pipeline, "match_endofsentence", counted)
+    run_on = "Bueno, " + " ".join(["sí. te escucho. eso pesa mucho, de verdad."] * 27)
+    sentences = [_ABBREVIATED_SENTENCE] * 9 + [run_on]
+    reply = " ".join(sentences)
+    assert len(reply) >= 2_200
+    rig = _rig(tmp_path)
+
+    async def drive(worker: PipelineWorker) -> None:
+        await worker.queue_frame(_start())
+        for at in range(0, len(reply), 4):
+            await worker.queue_frame(LLMTextFrame(text=reply[at : at + 4]))
+        await worker.queue_frame(_end())
+        await _until(
+            lambda: bool(rig.archived) and bool(rig.heard.messages("transcript")),
+            "the turn archived", within_s=15.0,
+        )
+
+    asyncio.run(_run(_processors(rig), drive))
+    assert sum(read) <= 4 * len(reply), (sum(read), len(read))
+    assert [segment.strip() for segment in rig.voice.voiced] == sentences
+    assert "".join(rig.voice.voiced) == reply
+    turns = _assistant_turns(rig.store, rig.session_id)
+    assert [(t["text"], t["interrupted_reason"]) for t in turns] == [(reply, None)]
+
+
 @pytest.mark.parametrize("ending", ["whole", "deadline"])
 def test_each_streamed_elevenlabs_request_is_billed_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str,
