@@ -155,6 +155,71 @@ def test_audio_endpoint_serves_wav_byte_ranges(data_dir: Path, client: HttpTestC
     assert outside.headers["content-range"] == f"bytes */{len(wav)}"
 
 
+def test_audio_endpoint_serves_full_and_seek_byte_ranges_for_long_wav(
+    data_dir: Path, client: HttpTestClient
+) -> None:
+    """Seeking near the end of an archived WAV depends on 206 byte ranges end-to-end.
+
+    Checks the full FastAPI app + middleware stack on a realistic 10-second archive:
+    full GET advertises Accept-Ranges without compression, browser probe (`bytes=0-1`),
+    open-ended (`bytes=0-`), 95%-seek range, and suffix (`bytes=-256`) all return 206
+    with exact byte slices and headers.
+    """
+    store = MemoryStore(data_dir)
+    session_id = store.create_session()
+    sample_rate = 16000
+    seconds = 10
+    # Distinct non-repeating 16-bit PCM frames so any wrong byte offset fails loudly.
+    pcm = b"".join(struct.pack("<H", index % 65536) for index in range(sample_rate * seconds))
+    turn_id = store.add_turn(
+        session_id, "user", "voice", "en", "Long voice note", audio=pcm, sample_rate=sample_rate
+    )
+    url = f"/api/sessions/{session_id}/turns/{turn_id}/audio"
+    archive = store.turn_audio_path(session_id, turn_id)
+    assert archive is not None
+    wav = archive.read_bytes()
+    total = len(wav)
+    assert total > 320_000
+
+    full = client.get(url)
+    assert full.status_code == 200
+    assert full.headers["content-type"] == "audio/wav"
+    assert full.headers["accept-ranges"] == "bytes"
+    assert full.headers["content-length"] == str(total)
+    assert "content-encoding" not in full.headers
+    assert full.content == wav
+
+    probe = client.get(url, headers={"Range": "bytes=0-1"})
+    assert probe.status_code == 206
+    assert probe.headers["accept-ranges"] == "bytes"
+    assert probe.headers["content-range"] == f"bytes 0-1/{total}"
+    assert probe.headers["content-length"] == "2"
+    assert probe.content == wav[:2]
+
+    open_ended = client.get(url, headers={"Range": "bytes=0-"})
+    assert open_ended.status_code == 206
+    assert open_ended.headers["accept-ranges"] == "bytes"
+    assert open_ended.headers["content-range"] == f"bytes 0-{total - 1}/{total}"
+    assert open_ended.headers["content-length"] == str(total)
+    assert open_ended.content == wav
+
+    seek_start = int(total * 0.95)
+    seek_end = total - 1
+    near_end = client.get(url, headers={"Range": f"bytes={seek_start}-{seek_end}"})
+    assert near_end.status_code == 206
+    assert near_end.headers["accept-ranges"] == "bytes"
+    assert near_end.headers["content-range"] == f"bytes {seek_start}-{seek_end}/{total}"
+    assert near_end.headers["content-length"] == str(seek_end - seek_start + 1)
+    assert near_end.content == wav[seek_start : seek_end + 1]
+
+    tail = client.get(url, headers={"Range": "bytes=-256"})
+    assert tail.status_code == 206
+    assert tail.headers["accept-ranges"] == "bytes"
+    assert tail.headers["content-range"] == f"bytes {total - 256}-{total - 1}/{total}"
+    assert tail.headers["content-length"] == "256"
+    assert tail.content == wav[-256:]
+
+
 def test_owner_data_enrollment_preserves_archived_duration(
     data_dir: Path, clean_app_singletons: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

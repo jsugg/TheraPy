@@ -1757,15 +1757,27 @@ html[data-voice-cue] .halo::after { animation: voice-cue 0.8s ease-out 2; }
   overflow: hidden;
   cursor: pointer;
   touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
 }
+/* Beat `#chat .msg * { user-select: auto; }` without lifting `--wave-gap` specificity. */
+#chat .msg .wave-bars {
+  user-select: none;
+  -webkit-user-select: none;
+}
+.wave-bars[data-scrubbing="true"] { cursor: grabbing; }
 .wave-bar {
   flex: 1;
   min-width: 1px;
   border-radius: 999px;
+  pointer-events: none;
   /* 3:1 on either bubble: the bars are the seek control, not decoration. */
   background: color-mix(in srgb, var(--text-low) 70%, var(--ink-200));
 }
 .wave-bar.played { background: var(--accent); }
+.wave-bars[data-scrubbing="true"] .wave-bar.played { background: var(--accent-glow); }
 .voice-duration {
   flex: 0 0 auto;
   color: var(--text-mid);

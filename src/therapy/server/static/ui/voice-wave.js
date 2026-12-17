@@ -8,11 +8,26 @@
   // The clip last played stays seekable once paused: the waveform is its slider.
   const selected = { button: null, audio: null };
   const live = { button: null, frame: null, startedAt: 0, durationMs: NaN, progress: 0 };
+  // Visual progress held while a seek is loading or seeking so rAF never flashes back to 0.
+  const pending = { button: null, ratio: 0 };
+  // Active pointer drag/scrub state across .wave-bars.
+  const scrub = {
+    seek: null,
+    button: null,
+    pointerId: null,
+    ratio: 0,
+    previousRatio: 0,
+    windowBound: false,
+  };
+  const seekHandlers = new WeakMap();
+  const progressByWave = new WeakMap();
+
   window.VoiceWave = Object.freeze({
     create, update, setMediaDuration, setPlayback, setLive, endLive, resetProgress,
+    paintProgress, clearPendingProgress,
   });
 
-  function create({ peaks, transcript = "", durationMs } = {}) {
+  function create({ peaks, transcript = "", durationMs, onSeek } = {}) {
     const root = document.createElement("div");
     root.className = "voice-wave";
 
@@ -34,13 +49,18 @@
     seek.setAttribute("aria-valuemin", "0");
     seek.setAttribute("aria-valuemax", "100");
     seek.setAttribute("aria-valuenow", "0");
+    if (typeof onSeek === "function") seekHandlers.set(seek, onSeek);
     for (const value of normalizePeaks(peaks)) {
       const bar = document.createElement("span");
       bar.className = "wave-bar";
       bar.style.height = `${Math.max(0.18, value / 255) * 100}%`;
       seek.appendChild(bar);
     }
-    seek.addEventListener("pointerdown", (event) => seekTo(event, seek));
+    seek.addEventListener("pointerdown", (event) => startScrub(event, seek));
+    seek.addEventListener("pointermove", (event) => moveScrub(event, seek));
+    seek.addEventListener("pointerup", (event) => endScrub(event, seek));
+    seek.addEventListener("pointercancel", (event) => cancelScrubEvent(event, seek));
+    seek.addEventListener("lostpointercapture", (event) => cancelScrubEvent(event, seek));
     seek.addEventListener("keydown", (event) => keyboardSeek(event, seek));
 
     const duration = document.createElement("span");
@@ -70,7 +90,14 @@
   function update(root, { peaks, durationMs }, sourceChanged) {
     const label = root.querySelector(".voice-duration");
     updateDuration(label, durationMs, sourceChanged);
-    if (sourceChanged) paintProgress(root.querySelector(".play-button"), 0);
+    if (sourceChanged) {
+      const button = root.querySelector(".play-button");
+      if (button) {
+        clearPendingProgress(button);
+        if (scrub.button === button) cancelScrub();
+        paintProgress(button, 0);
+      }
+    }
     if (peaks != null || sourceChanged) {
       const values = normalizePeaks(peaks);
       root.querySelectorAll(".wave-bar").forEach((bar, index) => {
@@ -85,6 +112,7 @@
       paintDuration(label, durationMs / 1000);
     } else if (sourceChanged) {
       delete label.dataset.archivedDuration;
+      delete label.dataset.durationSeconds;
       label.textContent = "–:––";
       label.dataset.i18nTitle = "durationUnknown";
       label.title = window.I18n.t("durationUnknown");
@@ -98,6 +126,7 @@
   }
 
   function paintDuration(label, seconds) {
+    label.dataset.durationSeconds = String(seconds);
     label.textContent = formatDuration(seconds);
     delete label.dataset.i18nTitle;
     label.removeAttribute("title");
@@ -122,6 +151,7 @@
     if (!(button instanceof HTMLButtonElement)) return;
     if (!playing) {
       paintButton(button, false);
+      clearPendingProgress(button);
       if (active.button === button) {
         stopFrame();
         active.button = null;
@@ -131,6 +161,7 @@
     }
     if (live.button) endLive(live.button);
     if (active.button && active.button !== button) paintButton(active.button, false);
+    if (pending.button && pending.button !== button) pending.button = null;
     stopFrame();
     active.button = button;
     active.audio = audio;
@@ -138,6 +169,10 @@
     selected.audio = audio;
     paintButton(button, true);
     frame();
+  }
+
+  function clearPendingProgress(button) {
+    if (!button || pending.button === button) pending.button = null;
   }
 
   // Luna is speaking this bubble over the live downlink: there is no archived
@@ -170,7 +205,7 @@
       ? elapsed / live.durationMs
       : LIVE_RAMP_CEILING * (1 - Math.exp(-elapsed / LIVE_RAMP_MS));
     live.progress = Math.max(live.progress, Math.min(1, target));
-    paintProgress(button, live.progress);
+    if (scrub.button !== button) paintProgress(button, live.progress);
     live.frame = requestAnimationFrame(liveFrame);
   }
 
@@ -188,10 +223,14 @@
   function frame() {
     const { button, audio } = active;
     if (!button || !audio) return;
-    if (audio.currentSrc === button.dataset.audioUrl) {
-      const duration = audio.duration;
-      const progress = Number.isFinite(duration) && duration > 0 ? audio.currentTime / duration : 0;
-      paintProgress(button, progress);
+    if (scrub.button !== button) {
+      if (pending.button === button) {
+        paintProgress(button, pending.ratio);
+      } else if (sameMediaUrl(audio.currentSrc, button.dataset.audioUrl)) {
+        const duration = audio.duration;
+        const progress = Number.isFinite(duration) && duration > 0 ? audio.currentTime / duration : 0;
+        paintProgress(button, progress);
+      }
     }
     if (!audio.paused && !audio.ended) active.frame = requestAnimationFrame(frame);
   }
@@ -202,13 +241,24 @@
   }
 
   function paintProgress(button, progress) {
-    const root = button.closest(".voice-wave");
+    const root = button?.closest?.(".voice-wave");
     if (!root) return;
-    const normalized = Math.min(1, Math.max(0, progress));
+    const normalized = clampRatio(progress);
+    progressByWave.set(root, normalized);
     const bars = root.querySelectorAll(".wave-bar");
     bars.forEach((bar, index) => bar.classList.toggle("played", index / bars.length < normalized));
     const seek = root.querySelector(".wave-bars");
-    seek?.setAttribute("aria-valuenow", String(normalized > 0 ? Math.max(1, Math.round(normalized * 100)) : 0));
+    if (!seek) return;
+    seek.setAttribute("aria-valuenow", String(normalized > 0 ? Math.max(1, Math.round(normalized * 100)) : 0));
+    const durationSeconds = knownDurationSeconds(seek);
+    if (Number.isFinite(durationSeconds) && durationSeconds > 0) {
+      seek.setAttribute(
+        "aria-valuetext",
+        `${formatDuration(normalized * durationSeconds)} / ${formatDuration(durationSeconds)}`,
+      );
+    } else {
+      seek.removeAttribute("aria-valuetext");
+    }
   }
 
   function paintButton(button, playing) {
@@ -217,39 +267,217 @@
     button.setAttribute("aria-label", window.I18n.t(playing ? "pauseAudio" : "playAudio"));
   }
 
+  function clampRatio(value) {
+    if (!Number.isFinite(value)) return 0;
+    return Math.min(1, Math.max(0, value));
+  }
+
+  function resolveUrl(url) {
+    if (!url) return "";
+    try { return new URL(url, document.baseURI).href; }
+    catch { return url; }
+  }
+
+  function sameMediaUrl(currentSrc, datasetUrl) {
+    return Boolean(currentSrc && datasetUrl && currentSrc === resolveUrl(datasetUrl));
+  }
+
+  function waveButton(seek) {
+    const button = seek.closest(".voice-wave")?.querySelector("button.play-button");
+    return button instanceof HTMLButtonElement && button.isConnected ? button : null;
+  }
+
+  function knownDurationSeconds(seek) {
+    const root = seek.closest(".voice-wave");
+    const label = root?.querySelector(".voice-duration");
+    const fromLabel = Number(label?.dataset.durationSeconds);
+    if (Number.isFinite(fromLabel) && fromLabel > 0) return fromLabel;
+    const fromMsg = Number(root?.closest(".msg")?.dataset.audioDurationMs);
+    return Number.isFinite(fromMsg) && fromMsg > 0 ? fromMsg / 1000 : NaN;
+  }
+
+  function pointerRatio(event, seek) {
+    const rect = seek.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    return clampRatio((event.clientX - rect.left) / rect.width);
+  }
+
   function seekTarget(seek) {
     const { button, audio } = active.audio ? active : selected;
     if (
       audio === null || !Number.isFinite(audio.duration) || audio.duration <= 0
-      || !button?.isConnected || audio.currentSrc !== button.dataset.audioUrl
+      || !button?.isConnected || !sameMediaUrl(audio.currentSrc, button.dataset.audioUrl)
       || button.closest(".voice-wave") !== seek.closest(".voice-wave")
     ) return null;
     return { button, audio };
   }
 
-  function seekTo(event, seek) {
-    const target = seekTarget(seek);
-    if (!target) return;
+  function onWindowPointerMove(event) {
+    if (scrub.seek) moveScrub(event, scrub.seek);
+  }
+
+  function onWindowPointerUp(event) {
+    if (scrub.seek) endScrub(event, scrub.seek);
+  }
+
+  function onWindowPointerCancel(event) {
+    if (scrub.seek) cancelScrubEvent(event, scrub.seek);
+  }
+
+  function bindWindowScrub() {
+    if (scrub.windowBound) return;
+    scrub.windowBound = true;
+    window.addEventListener("pointermove", onWindowPointerMove);
+    window.addEventListener("pointerup", onWindowPointerUp);
+    window.addEventListener("pointercancel", onWindowPointerCancel);
+  }
+
+  function unbindWindowScrub() {
+    if (!scrub.windowBound) return;
+    scrub.windowBound = false;
+    window.removeEventListener("pointermove", onWindowPointerMove);
+    window.removeEventListener("pointerup", onWindowPointerUp);
+    window.removeEventListener("pointercancel", onWindowPointerCancel);
+  }
+
+  function clearScrubState() {
+    const { seek, pointerId } = scrub;
+    scrub.seek = null;
+    scrub.button = null;
+    scrub.pointerId = null;
+    unbindWindowScrub();
+    if (seek) {
+      seek.removeAttribute("data-scrubbing");
+      if (pointerId !== null) {
+        try {
+          if (typeof seek.hasPointerCapture !== "function" || seek.hasPointerCapture(pointerId)) {
+            seek.releasePointerCapture?.(pointerId);
+          }
+        } catch { /* capture already released */ }
+      }
+    }
+  }
+
+  function cancelScrub() {
+    const { button, previousRatio } = scrub;
+    clearScrubState();
+    if (button?.isConnected) paintProgress(button, previousRatio);
+  }
+
+  function startScrub(event, seek) {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    if (scrub.pointerId !== null) return;
+    const button = waveButton(seek);
+    if (!button || !button.dataset.audioUrl) return;
     const rect = seek.getBoundingClientRect();
-    const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
-    target.audio.currentTime = ratio * target.audio.duration;
-    paintProgress(target.button, ratio);
+    if (rect.width <= 0) return;
+    event.preventDefault();
+
+    const root = seek.closest(".voice-wave");
+    const ratio = pointerRatio(event, seek);
+    scrub.seek = seek;
+    scrub.button = button;
+    scrub.pointerId = event.pointerId;
+    scrub.ratio = ratio;
+    scrub.previousRatio = progressByWave.get(root) ?? 0;
+    seek.setAttribute("data-scrubbing", "true");
+
+    let captured = false;
+    try {
+      if (typeof seek.setPointerCapture === "function") {
+        seek.setPointerCapture(event.pointerId);
+        captured = typeof seek.hasPointerCapture === "function"
+          ? seek.hasPointerCapture(event.pointerId)
+          : true;
+      }
+    } catch {
+      captured = false;
+    }
+    if (!captured) bindWindowScrub();
+    paintProgress(button, ratio);
+  }
+
+  function moveScrub(event, seek) {
+    if (scrub.seek !== seek || scrub.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    scrub.ratio = pointerRatio(event, seek);
+    paintProgress(scrub.button, scrub.ratio);
+  }
+
+  function endScrub(event, seek) {
+    if (scrub.seek !== seek || scrub.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    const button = scrub.button;
+    const ratio = Number.isFinite(event.clientX) ? pointerRatio(event, seek) : scrub.ratio;
+    clearScrubState();
+    if (!button?.isConnected) return;
+    commitSeek(seek, button, { ratio });
+  }
+
+  function cancelScrubEvent(event, seek) {
+    if (scrub.seek !== seek || scrub.pointerId !== event.pointerId) return;
+    cancelScrub();
+  }
+
+  function commitSeek(seek, button, target) {
+    const ratio = clampRatio(target?.ratio);
+    const handler = seekHandlers.get(seek);
+    if (typeof handler === "function") {
+      pending.button = button;
+      pending.ratio = ratio;
+      paintProgress(button, ratio);
+      handler(button, { ...target, ratio });
+      return;
+    }
+    const direct = seekTarget(seek);
+    if (!direct) return;
+    const seconds = Number.isFinite(target?.seconds)
+      ? Math.min(direct.audio.duration, Math.max(0, target.seconds))
+      : ratio * direct.audio.duration;
+    direct.audio.currentTime = seconds;
+    paintProgress(direct.button, seconds / direct.audio.duration);
   }
 
   function keyboardSeek(event, seek) {
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    const button = waveButton(seek);
+    if (!button || !button.dataset.audioUrl) return;
+    const handler = seekHandlers.get(seek);
     const target = seekTarget(seek);
-    if (!target) return;
+    if (!target && typeof handler !== "function") return;
     event.preventDefault();
-    const { button, audio } = target;
-    if (event.key === "Home") audio.currentTime = 0;
-    else if (event.key === "End") audio.currentTime = audio.duration;
-    else {
-      const delta = event.key === "ArrowRight" ? 5 : -5;
-      audio.currentTime = Math.min(audio.duration, Math.max(0, audio.currentTime + delta));
+
+    if (target) {
+      const { audio } = target;
+      let seconds;
+      if (event.key === "Home") seconds = 0;
+      else if (event.key === "End") seconds = audio.duration;
+      else {
+        const delta = event.key === "ArrowRight" ? 5 : -5;
+        seconds = Math.min(audio.duration, Math.max(0, audio.currentTime + delta));
+      }
+      commitSeek(seek, button, { ratio: seconds / audio.duration, seconds });
+      return;
     }
-    paintProgress(button, audio.currentTime / audio.duration);
-    seek.setAttribute("aria-valuenow", String(Math.round(100 * audio.currentTime / audio.duration)));
+
+    const durationSeconds = knownDurationSeconds(seek);
+    if (event.key === "Home") {
+      commitSeek(seek, button, { ratio: 0, seconds: 0 });
+    } else if (event.key === "End") {
+      commitSeek(seek, button, { ratio: 1 });
+    } else {
+      const root = seek.closest(".voice-wave");
+      const currentRatio = progressByWave.get(root) ?? 0;
+      const delta = event.key === "ArrowRight" ? 5 : -5;
+      if (Number.isFinite(durationSeconds) && durationSeconds > 0) {
+        const seconds = Math.min(durationSeconds, Math.max(0, currentRatio * durationSeconds + delta));
+        commitSeek(seek, button, { ratio: seconds / durationSeconds, seconds });
+      } else {
+        const seconds = Math.max(0, delta);
+        const ratio = clampRatio(currentRatio + (event.key === "ArrowRight" ? 0.1 : -0.1));
+        commitSeek(seek, button, { ratio, seconds });
+      }
+    }
   }
 
   function formatDuration(value) {

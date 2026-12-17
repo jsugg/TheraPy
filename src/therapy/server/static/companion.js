@@ -1020,7 +1020,10 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     }
 
     if (window.VoiceWave) {
-      wrap = VoiceWave.create(options);
+      wrap = VoiceWave.create({
+        ...options,
+        onSeek: (targetButton, target) => seekAudio(targetButton.dataset.audioUrl, targetButton, target),
+      });
       const button = wrap.querySelector("button.play-button");
       button.dataset.audioUrl = url;
       button.addEventListener("click", () => onPlayClick(button));
@@ -1057,6 +1060,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     selection.sessionId = msgEl?.dataset?.sessionId || selection.sessionId || null;
     if (audio.currentSrc === selection.url) {
       window.VoiceWave?.setMediaDuration(button, audio.duration);
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        window.VoiceWave?.paintProgress?.(button, audio.currentTime / audio.duration);
+      }
     }
     if (!audio.paused && !audio.ended) {
       state.activePlayButton = button;
@@ -1133,7 +1139,9 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
       // with a promise that never settles (observed: zero resource requests,
       // duration NaN, hung play). `load()` kicks the fetch deterministically.
       audio.load();
-      if (resumeAt > 0) seekWhenLoaded(audio, selection, resumeAt);
+      if (resumeAt > 0) {
+        seekWhenLoaded(audio, selection, { seconds: resumeAt }, { clampBeforeEnd: true, wrapFromEnd: true });
+      }
     }
     state.activePlayButton = button;
     const started = audio.play();
@@ -1218,6 +1226,71 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     msgEl.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "nearest" });
   }
 
+  // Jumps any voice message's playback to the tapped/scrubbed position:
+  // - Currently playing this clip: seeks immediately and keeps playing.
+  // - Paused or ended on this clip (already loaded): seeks and stays paused.
+  // - Unstarted, live-speaking, or a different clip: stops any other playback,
+  //   loads this archive, seeks once decodable, and plays from the target position.
+  function seekAudio(url, button, target = {}) {
+    if (!url || !(button instanceof HTMLButtonElement)) return Promise.resolve(false);
+    const audio = sharedPlaybackAudio();
+    const resolvedUrl = new URL(url, document.baseURI).href;
+    const wasLiveSelf = button === liveButton();
+    const sameSelected = state.playbackSelection?.button === button
+      && state.playbackSelection?.url === resolvedUrl
+      && !audio.error;
+
+    delete button.dataset.resumeAt;
+
+    if (sameSelected && !wasLiveSelf
+        && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+        && audio.currentSrc === resolvedUrl) {
+      const selection = state.playbackSelection;
+      const playing = !audio.paused && !audio.ended;
+      const token = (selection.pendingSeekToken || 0) + 1;
+      selection.pendingSeekToken = token;
+      applySeek(audio, selection, target, {
+        clampBeforeEnd: playing,
+        resumeOnSeeked: playing,
+        token,
+      });
+      return Promise.resolve(playing);
+    }
+
+    silenceLiveReply();
+    if (wasLiveSelf) endLiveSpeaking(true, { keepProgress: true });
+    else if (state.speaking) interruptLiveSpeaking();
+    else endLiveSpeaking();
+
+    if (sameSelected && !wasLiveSelf && !audio.paused) {
+      const selection = state.playbackSelection;
+      seekWhenLoaded(audio, selection, target, { clampBeforeEnd: true });
+      return Promise.resolve(true);
+    }
+
+    if (state.activePlayButton) setPlayButton(state.activePlayButton, false);
+    const selection = { button, url: resolvedUrl, pendingSeekToken: 1 };
+    audio.pause();
+    state.playbackSelection = selection;
+    audio.src = url;
+    audio.load();
+    seekWhenLoaded(audio, selection, target, {
+      clampBeforeEnd: true,
+      token: selection.pendingSeekToken,
+    });
+    state.activePlayButton = button;
+    const started = audio.play();
+    setPlayButton(button, true);
+    return started.then(() => state.playbackSelection === selection, (error) => {
+      console.debug("message audio did not start", error?.name, playbackDiagnostics(audio));
+      if (state.playbackSelection === selection) {
+        window.VoiceWave?.clearPendingProgress?.(selection.button);
+        setPlayButton(selection.button, false);
+      }
+      return false;
+    });
+  }
+
   // Talk was pressed. A message still playing pauses where it is, so playing it again
   // picks up there; dismissing live progress while nothing is spoken would hide the next reply's.
   function stopPlayback() {
@@ -1233,23 +1306,59 @@ Companion ids: #avatar, #presence, #presence-label, #presence-dot,
     setPlayButton(state.activePlayButton, false);
   }
 
-  // Seeking before the first frame is decoded stalls playback on Android Chrome.
-  function seekWhenLoaded(audio, selection, seconds) {
-    const seek = () => {
+  function resolveSeekSeconds(end, target, { clampBeforeEnd = false, wrapFromEnd = false } = {}) {
+    const hasSeconds = Number.isFinite(target?.seconds);
+    const hasRatio = Number.isFinite(target?.ratio);
+    const ratio = hasRatio ? Math.min(1, Math.max(0, target.ratio)) : NaN;
+    if (!Number.isFinite(end) || end <= 0) {
+      return hasSeconds ? Math.max(0, target.seconds) : 0;
+    }
+    const wanted = hasSeconds ? target.seconds : hasRatio ? ratio * end : 0;
+    if (wrapFromEnd && wanted >= end) return 0;
+    if (clampBeforeEnd && (!hasRatio || ratio < 1)) {
+      return Math.max(0, Math.min(wanted, Math.max(0, end - 0.15)));
+    }
+    return Math.max(0, Math.min(wanted, end));
+  }
+
+  function applySeek(audio, selection, target, options = {}) {
+    if (state.playbackSelection !== selection) return;
+    const { duration, seekable } = audio;
+    const end = Number.isFinite(duration) && duration > 0 ? duration
+      : seekable.length > 0 ? seekable.end(seekable.length - 1) : NaN;
+    const nextTime = resolveSeekSeconds(end, target, options);
+    const shouldResume = options.resumeOnSeeked !== false;
+    const settle = () => {
       if (state.playbackSelection !== selection) return;
-      const { duration, seekable } = audio;
-      const end = Number.isFinite(duration) ? duration
-        : seekable.length > 0 ? seekable.end(seekable.length - 1) : NaN;
-      audio.addEventListener("seeked", () => {
-        if (state.playbackSelection === selection && !audio.paused
-            && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
-          audio.play().catch(() => console.debug("message audio stalled after seek", playbackDiagnostics(audio)));
-        }
-      }, { once: true });
-      audio.currentTime = !Number.isFinite(end) ? seconds
-        : seconds >= end ? 0 : Math.max(0, Math.min(seconds, end - 0.15));
+      if (options.token !== undefined && selection.pendingSeekToken !== options.token) return;
+      window.VoiceWave?.clearPendingProgress?.(selection.button);
+      if (Number.isFinite(end) && end > 0) {
+        window.VoiceWave?.paintProgress?.(selection.button, audio.currentTime / end);
+      }
+      if (shouldResume && !audio.paused
+          && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+        audio.play().catch(() => console.debug("message audio stalled after seek", playbackDiagnostics(audio)));
+      }
     };
-    if (audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) seek();
+    audio.currentTime = nextTime;
+    if (Number.isFinite(end) && end > 0) {
+      window.VoiceWave?.paintProgress?.(selection.button, nextTime / end);
+    }
+    if (audio.seeking) {
+      audio.addEventListener("seeked", settle, { once: true });
+    } else {
+      settle();
+    }
+  }
+
+  // Seeking before the first frame is decoded stalls playback on Android Chrome.
+  function seekWhenLoaded(audio, selection, target, options = {}) {
+    const token = options.token ?? (selection.pendingSeekToken = (selection.pendingSeekToken || 0) + 1);
+    const seek = () => {
+      if (state.playbackSelection !== selection || selection.pendingSeekToken !== token) return;
+      applySeek(audio, selection, target, { ...options, token });
+    };
+    if (audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && audio.currentSrc === selection.url) seek();
     else audio.addEventListener("loadeddata", seek, { once: true });
   }
 

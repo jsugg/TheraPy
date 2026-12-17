@@ -119,6 +119,20 @@ test("a cold service-worker install caches every UI script the page loads", asyn
   assert.deepEqual(uiScripts.filter((url) => !probe.active.has(url)), []);
 });
 
+test("service worker passes /api audio range requests straight through without intercepting", () => {
+  const probe = worker();
+  for (const audioPath of [
+    "/api/sessions/s1/turns/17/audio",
+    "/api/sessions/s1/turns/merged-audio?ids=17,18",
+  ]) {
+    assert.equal(
+      probe.request(audioPath, "no-cors"),
+      undefined,
+      `${audioPath} must bypass SW so HTTP 206 byte ranges stay intact`,
+    );
+  }
+});
+
 test("cold install caches account-gate.js when present and skips it on 404", async () => {
   for (const status of [200, 404]) {
     const probe = worker({ fetch: async (url) => asset("gate", manifest,
