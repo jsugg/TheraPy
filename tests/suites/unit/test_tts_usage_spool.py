@@ -2411,8 +2411,55 @@ def test_adjacent_retryable_poison_receipts_are_dead_lettered_and_unblock_the_re
     assert [json.loads(line)["attempt_id"] for line in rows] == ["bad-1", "bad-2"]
     assert not spool.has_pending()
     # bad-1: five passes (three probing bad-2) plus the confirming retry.
-    # bad-2: three probes, one own attempt and its confirming retry.
-    assert attempts == {"bad-1": 6, "bad-2": 5, "ok-1": 1, "ok-2": 1}
+    # bad-2: three probes, its own three head attempts and its confirming retry.
+    assert attempts == {"bad-1": 6, "bad-2": 7, "ok-1": 1, "ok-2": 1}
+
+
+def test_three_adjacent_retryable_poison_receipts_each_get_their_head_retries(
+    tmp_path: Path,
+) -> None:
+    spool = TTSUsageSpool(tmp_path / "three-poison")
+    for attempt_id in ("bad-1", "bad-2", "bad-3", "ok-1", "ok-2", "ok-3"):
+        spool.append(_report(attempt_id))
+    attempts: dict[str, int] = {}
+    delivered: list[str] = []
+
+    def deliver(report: TTSUsageReport) -> None:
+        attempts[report.attempt_id] = attempts.get(report.attempt_id, 0) + 1
+        if report.attempt_id.startswith("bad-"):
+            raise RuntimeError("corrupt row")
+        delivered.append(report.attempt_id)
+
+    async def scenario() -> None:
+        drain = TTSUsageSpoolDrain(
+            spool,
+            deliver,
+            retry_base_s=0.001,
+            retry_max_s=0.005,
+            max_delivery_attempts=3,
+        )
+        await drain.drain(timeout_s=3.0)
+
+    asyncio.run(scenario())
+    assert delivered == ["ok-1", "ok-2", "ok-3"]
+    rows = spool.deadletter_path.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["attempt_id"] for line in rows] == [
+        "bad-1",
+        "bad-2",
+        "bad-3",
+    ]
+    assert not spool.has_pending()
+    # bad-1: seven passes plus the confirming retry.
+    # bad-2: five probes, five head passes and the confirming retry.
+    # bad-3: six probes, three head attempts and the confirming retry.
+    assert attempts == {
+        "bad-1": 8,
+        "bad-2": 11,
+        "bad-3": 10,
+        "ok-1": 1,
+        "ok-2": 1,
+        "ok-3": 1,
+    }
 
 
 def test_poison_receipt_with_no_healthy_receipt_behind_it_stays_pending(
@@ -2491,6 +2538,51 @@ def test_long_outage_on_many_receipts_with_low_max_attempts_dead_letters_nothing
     assert not spool.deadletter_path.exists(), "an outage dead-lettered receipts"
     assert sorted(delivered) == expected
     assert len(delivered) == len(expected), "a receipt was delivered twice"
+    assert not spool.has_pending()
+
+
+def test_unreliable_recovery_after_a_long_outage_dead_letters_nothing(
+    tmp_path: Path,
+) -> None:
+    """Outage probes never spend the head retries a receipt gets once it is the head."""
+    spool = TTSUsageSpool(tmp_path / "unreliable-recovery")
+    expected = [f"r-{i}" for i in range(4)]
+    for attempt_id in expected:
+        spool.append(_report(attempt_id))
+    outage_attempts: dict[str, int] = {}
+    outage = True
+    r1_recovery_failures = 0
+    delivered: list[str] = []
+
+    def deliver(report: TTSUsageReport) -> None:
+        nonlocal outage, r1_recovery_failures
+        if outage:
+            outage_attempts[report.attempt_id] = (
+                outage_attempts.get(report.attempt_id, 0) + 1
+            )
+            if all(outage_attempts.get(a, 0) >= 3 for a in expected[1:]):
+                outage = False
+            raise ConnectionError("recorder unreachable")
+        if report.attempt_id == "r-1" and r1_recovery_failures < 2:
+            r1_recovery_failures += 1
+            raise ConnectionError("recorder flapping")
+        delivered.append(report.attempt_id)
+
+    async def scenario() -> None:
+        drain = TTSUsageSpoolDrain(
+            spool,
+            deliver,
+            retry_base_s=0.001,
+            retry_max_s=0.002,
+            max_delivery_attempts=3,
+        )
+        await drain.drain(timeout_s=10.0)
+
+    asyncio.run(scenario())
+    assert not outage
+    assert r1_recovery_failures == 2
+    assert not spool.deadletter_path.exists(), "a good receipt was dead-lettered"
+    assert delivered == expected
     assert not spool.has_pending()
 
 

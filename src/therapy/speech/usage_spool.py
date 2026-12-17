@@ -790,6 +790,7 @@ class TTSUsageSpoolDrain:
         self._pending_writes: deque[TTSUsageReport] = deque()
         self._writer_running = False
         self._failure_counts: dict[SpoolEntryKey, int] = {}
+        self._probe_failures: dict[SpoolEntryKey, int] = {}
         self._held_lease: _DrainLease | None = None
         self._pass_in_flight = False
         if auto_start and self._spool.has_pending():
@@ -1038,6 +1039,8 @@ class TTSUsageSpoolDrain:
             live = {_entry_key(report) for report in pending}
             for stale in self._failure_counts.keys() - live:
                 del self._failure_counts[stale]
+            for stale in self._probe_failures.keys() - live:
+                del self._probe_failures[stale]
             handled: set[SpoolEntryKey] = set()
             for idx, report in enumerate(pending):
                 if self._should_stop(run_stop):
@@ -1060,6 +1063,7 @@ class TTSUsageSpoolDrain:
                         return ("retry", progressed)
                     continue
                 self._failure_counts.pop(key, None)
+                self._probe_failures.clear()
                 progressed = True
                 if (
                     self._record_ack(key)
@@ -1119,6 +1123,7 @@ class TTSUsageSpoolDrain:
             )
             return (verdict, True)
         self._failure_counts.pop(key, None)
+        self._probe_failures.clear()
         self._record_ack(key)
         return ("moved", True)
 
@@ -1142,8 +1147,10 @@ class TTSUsageSpoolDrain:
                 if not isinstance(exc, self._non_retryable_errors):
                     # A probe failing `max_delivery_attempts` times may be bad itself;
                     # probe past it so adjacent bad receipts cannot block the spool.
-                    probe_attempts = self._failure_counts.get(key, 0) + 1
-                    self._failure_counts[key] = min(
+                    # Probe failures stay apart from head attempts: an outage must
+                    # not spend the retries a receipt gets once it reaches the head.
+                    probe_attempts = self._probe_failures.get(key, 0) + 1
+                    self._probe_failures[key] = min(
                         probe_attempts, self._max_delivery_attempts
                     )
                     if probe_attempts < self._max_delivery_attempts:
@@ -1162,6 +1169,7 @@ class TTSUsageSpoolDrain:
                     return ("unknown", progressed)
                 continue
             self._failure_counts.pop(key, None)
+            self._probe_failures.clear()
             handled.add(key)
             self._record_ack(key)
             return ("healthy", True)
