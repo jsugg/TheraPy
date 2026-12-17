@@ -1429,8 +1429,9 @@ class _RealVoice:
     posted: list[tuple[float, dict[str, Any]]] = field(default_factory=list[tuple[float, dict[str, Any]]])
 
     def requests(self) -> list[str]:
+        """Exactly what its provider was asked to say, each request."""
         if self.provider == "kokoro":
-            return [request["text"].strip() for request in self.synthesis.requests]
+            return [request["text"] for request in self.synthesis.requests]
         return [body["text"] for _at, body in self.posted]
 
     def pcm(self, text: str) -> bytes:
