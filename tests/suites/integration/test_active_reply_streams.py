@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -82,7 +83,7 @@ def _make_text_service(
     store: MemoryStore,
     responder: _SpyResponder,
     *,
-    hosted: bool = False,
+    hosted: bool | Callable[[str, str], bool] = False,
 ) -> TextTurnService:
     model = UserModel(root)
     context = ContextAssembler(model, store)
@@ -94,12 +95,15 @@ def _make_text_service(
         return {}
 
     context.assemble = _empty_assemble  # type: ignore[method-assign]
+    hosted_check: Callable[[str, str], bool] = (
+        hosted if callable(hosted) else (lambda _owner, _sid: hosted)
+    )
     return TextTurnService(
         store=store,
         model=model,
         context=context,
         responder=responder,
-        is_session_hosted=lambda _owner, _sid: hosted,
+        is_session_hosted=hosted_check,
     )
 
 
@@ -2461,3 +2465,428 @@ def test_unhosted_exhaustion_cleanup_does_not_queue_a1_on_sigkill(
     hf2 = _raw_turn(store, hu2)["reconnect_failure_turn"]
     assert hf2 is not None
     assert _count_rows(store, "answer_display_outbox", "answer_id = ?", (hf2,)) == 0
+
+
+def test_outbox_reentry_across_store_handles_and_promotion_vs_drain_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+
+    # 1a. Hook opens a second MemoryStore(tmp_path) during reap_dead_reply_streams
+    # and calls drain_assistant_commit_outbox() / reap_dead_reply_streams() -> no recursion.
+    u1 = store.add_turn(sid, "user", "text", "en", "Cross-handle reap")
+    store.reserve_reply_stream(
+        sid, u1, committed_text="Reaped once across handles.", language="en", publisher_owner=uuid.uuid4().hex
+    )
+    seen_reap: list[int] = []
+
+    def _cross_handle_reap_hook(commit: AssistantTurnCommit) -> None:
+        seen_reap.append(commit.turn_id)
+        if len(seen_reap) <= 3:
+            second = MemoryStore(tmp_path)
+            assert second.drain_assistant_commit_outbox(session_id=sid) == 0
+            assert second.reap_dead_reply_streams(session_id=sid, queue_display=False) == []
+
+    monkeypatch.setattr(
+        extensions, "_worker_policies", (WorkerPolicy(on_assistant_turn_committed=_cross_handle_reap_hook),)
+    )
+    promoted1 = store.reap_dead_reply_streams(session_id=sid, queue_display=False)
+    assert len(promoted1) == 1
+    assert seen_reap == [promoted1[0].turn_id]
+    assert store.pending_assistant_commits(session_id=sid) == []
+
+    # 1b. Hook opens a second MemoryStore(tmp_path) during drain_assistant_commit_outbox.
+    u2 = store.add_turn(sid, "user", "text", "en", "Cross-handle drain")
+    store.reserve_reply_stream(
+        sid, u2, committed_text="Drained once across handles.", language="en", publisher_owner=uuid.uuid4().hex
+    )
+    promoted2 = store.reap_dead_reply_streams(session_id=sid, queue_display=False, deliver_commits=False)
+    assert len(promoted2) == 1
+    seen_drain: list[int] = []
+
+    def _cross_handle_drain_hook(commit: AssistantTurnCommit) -> None:
+        seen_drain.append(commit.turn_id)
+        if len(seen_drain) <= 3:
+            second = MemoryStore(tmp_path)
+            assert second.drain_assistant_commit_outbox(session_id=sid) == 0
+            assert second.reap_dead_reply_streams(session_id=sid, queue_display=False) == []
+
+    monkeypatch.setattr(
+        extensions, "_worker_policies", (WorkerPolicy(on_assistant_turn_committed=_cross_handle_drain_hook),)
+    )
+    assert store.drain_assistant_commit_outbox(session_id=sid) == 1
+    assert seen_drain == [promoted2[0].turn_id]
+    assert store.pending_assistant_commits(session_id=sid) == []
+
+    # 1c. Concurrent thread using a second MemoryStore(tmp_path) cannot duplicate an in-flight event.
+    u3 = store.add_turn(sid, "user", "text", "en", "Cross-handle concurrent")
+    store.reserve_reply_stream(
+        sid, u3, committed_text="Concurrent across handles.", language="en", publisher_owner=uuid.uuid4().hex
+    )
+    promoted3 = store.reap_dead_reply_streams(session_id=sid, queue_display=False, deliver_commits=False)
+    assert len(promoted3) == 1
+    entered = threading.Event()
+    release = threading.Event()
+    seen_concurrent: list[int] = []
+
+    def _blocking_cross_hook(commit: AssistantTurnCommit) -> None:
+        seen_concurrent.append(commit.turn_id)
+        entered.set()
+        release.wait(timeout=5.0)
+
+    monkeypatch.setattr(
+        extensions, "_worker_policies", (WorkerPolicy(on_assistant_turn_committed=_blocking_cross_hook),)
+    )
+    t1_result: list[int] = []
+    t1 = threading.Thread(
+        target=lambda: t1_result.append(store.drain_assistant_commit_outbox(session_id=sid))
+    )
+    t1.start()
+    try:
+        assert entered.wait(timeout=5.0)
+        other_store = MemoryStore(tmp_path)
+        assert other_store.drain_assistant_commit_outbox(session_id=sid) == 0
+        assert other_store.reap_dead_reply_streams(session_id=sid, queue_display=False) == []
+    finally:
+        release.set()
+        t1.join(timeout=5.0)
+    assert t1_result == [1]
+    assert seen_concurrent == [promoted3[0].turn_id]
+
+    # 1d. Second MemoryStore(tmp_path) on the same thread inside read_snapshot() skips delivery.
+    u4 = store.add_turn(sid, "user", "text", "en", "Cross-handle snapshot")
+    store.reserve_reply_stream(
+        sid, u4, committed_text="Snapshot across handles.", language="en", publisher_owner=uuid.uuid4().hex
+    )
+    promoted4 = store.reap_dead_reply_streams(session_id=sid, queue_display=False, deliver_commits=False)
+    assert len(promoted4) == 1
+    seen_snap: list[int] = []
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (WorkerPolicy(on_assistant_turn_committed=lambda c: seen_snap.append(c.turn_id)),),
+    )
+    with store.read_snapshot():
+        other_snap_store = MemoryStore(tmp_path)
+        assert other_snap_store.drain_assistant_commit_outbox(session_id=sid) == 0
+        assert seen_snap == []
+    assert store.drain_assistant_commit_outbox(session_id=sid) == 1
+    assert seen_snap == [promoted4[0].turn_id]
+
+
+def test_outbox_promotion_vs_concurrent_drain_does_not_double_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = MemoryStore(tmp_path)
+    sid = store.create_session()
+
+    # Same-store concurrent drain delivers an event AFTER promotion commits and BEFORE
+    # the promotion thread calls _dispatch_promoted_commits -> must not dispatch a second time.
+    u5 = store.add_turn(sid, "user", "text", "en", "Promotion vs drain race")
+    store.reserve_reply_stream(
+        sid, u5, committed_text="Promote once not twice.", language="en", publisher_owner=uuid.uuid4().hex
+    )
+    seen_race: list[int] = []
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (WorkerPolicy(on_assistant_turn_committed=lambda c: seen_race.append(c.turn_id)),),
+    )
+    orig_dispatch = store._dispatch_promoted_commits  # pyright: ignore[reportPrivateUsage]
+    drained_before_dispatch: list[int] = []
+
+    def _drain_before_promoted_dispatch(promoted: list[Any]) -> None:
+        if promoted and not drained_before_dispatch:
+            # Simulate a concurrent thread draining the freshly committed outbox row
+            # right before the promotion thread dispatches it.
+            drain_thread = threading.Thread(
+                target=lambda: drained_before_dispatch.append(
+                    store.drain_assistant_commit_outbox(session_id=sid)
+                )
+            )
+            drain_thread.start()
+            drain_thread.join(timeout=5.0)
+            assert not drain_thread.is_alive()
+        orig_dispatch(promoted)
+
+    monkeypatch.setattr(store, "_dispatch_promoted_commits", _drain_before_promoted_dispatch)
+    promoted5 = store.reap_dead_reply_streams(session_id=sid, queue_display=False)
+    assert len(promoted5) == 1
+    assert drained_before_dispatch == [1]
+    assert seen_race == [promoted5[0].turn_id]
+    assert store.pending_assistant_commits(session_id=sid) == []
+
+
+def test_history_order_late_transcribed_u1_and_u3_sharing_a1_before_a2(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    owner = publisher_identity(tmp_path)
+    gen = store.transcript_generation()
+
+    # Exact reproduction: U1 (late voice, pseq=1) + U3 (pseq=3) share A1 at pseq=4,
+    # while U2 (pseq=2) has A2 at pseq=5; read history for U4 (pseq=6) both while
+    # A1 is a live projected stream and after A1 is finalized.
+    sid = store.create_session()
+    store.accept_voice_intake(sid, "c-late-u1", PCM, 16_000)
+    claimed_u1 = store.claim_voice_intake("c-late-u1", claimant="voice-worker")
+    assert claimed_u1 is not None
+    assert claimed_u1.claim_token is not None
+    tok1 = claimed_u1.claim_token
+
+    u2 = store.add_turn(sid, "user", "text", "en", "Typed U2")
+    u3 = store.add_turn(sid, "user", "text", "en", "Typed U3")
+    u1_write = store.add_turn_once(
+        sid,
+        "user",
+        "voice",
+        "en",
+        "Late voice U1",
+        client_turn_id="c-late-u1",
+        voice_intake_claim=tok1,
+    )
+    u1 = u1_write.turn_id
+    assert _raw_turn(store, u1)["presentation_seq"] == 1
+    assert _raw_turn(store, u2)["presentation_seq"] == 2
+    assert _raw_turn(store, u3)["presentation_seq"] == 3
+    assert u2 < u3 < u1
+
+    a1_stream = store.reserve_reply_stream(
+        sid,
+        u3,
+        committed_text="Reply A1.",
+        language="en",
+        modality="text",
+        client_turn_ids=["c-late-u1"],
+        claim_token=tok1,
+        covered_turn_ids=[u1, u3],
+        publisher_owner=owner,
+        lease_ttl_s=30.0,
+    )
+    assert a1_stream is not None
+    assert a1_stream.presentation_seq == 4
+
+    a2 = store.commit_answer(sid, u2, "text", "en", "Reply A2.", reap_queue_display=False)
+    assert _raw_turn(store, a2.turn_id)["presentation_seq"] == 5
+
+    u4 = store.add_turn(sid, "user", "text", "en", "Follow-up U4")
+    assert _raw_turn(store, u4)["presentation_seq"] == 6
+
+    expected = [
+        {"role": "user", "text": "Late voice U1"},
+        {"role": "user", "text": "Typed U3"},
+        {"role": "assistant", "text": "Reply A1."},
+        {"role": "user", "text": "Typed U2"},
+        {"role": "assistant", "text": "Reply A2."},
+    ]
+    live_history, live_pending = store.resolved_http_history_with_pending_voice(
+        sid, u4, reap_queue_display=False
+    )
+    assert live_pending is False
+    assert live_history == expected
+
+    a1_final = store.finalize_reply_stream(
+        a1_stream.stream_id,
+        publisher_owner=owner,
+        lease_epoch=a1_stream.lease_epoch,
+        owner_generation=gen,
+        final_text="Reply A1.",
+        queue_display=False,
+    )
+    assert a1_final is not None
+    assert _raw_turn(store, a1_final.turn_id)["presentation_seq"] == 4
+    assert a1_final.turn_id > a2.turn_id
+
+    final_history, final_pending = store.resolved_http_history_with_pending_voice(
+        sid, u4, reap_queue_display=False
+    )
+    assert final_pending is False
+    assert final_history == expected
+
+    # Preserve timeout causality when an earlier exchange (U0 -> A0) completed before late U1
+    # finished transcribing: A0 stays ahead of late U1, while A1 still precedes A2.
+    sid2 = store.create_session()
+    store.accept_voice_intake(sid2, "c-late-u1-b", PCM, 16_000)
+    claimed_u1_b = store.claim_voice_intake("c-late-u1-b", claimant="voice-worker")
+    assert claimed_u1_b is not None
+    assert claimed_u1_b.claim_token is not None
+    tok1_b = claimed_u1_b.claim_token
+
+    u0 = store.add_turn(sid2, "user", "text", "en", "Earlier U0")
+    a0 = store.commit_answer(sid2, u0, "text", "en", "Still transcribing A0.", reap_queue_display=False)
+    u2_b = store.add_turn(sid2, "user", "text", "en", "Middle U2")
+    u3_b = store.add_turn(sid2, "user", "text", "en", "Later U3")
+    u1_b = store.add_turn_once(
+        sid2,
+        "user",
+        "voice",
+        "en",
+        "Late voice U1b",
+        client_turn_id="c-late-u1-b",
+        voice_intake_claim=tok1_b,
+    ).turn_id
+    a1_b_stream = store.reserve_reply_stream(
+        sid2,
+        u3_b,
+        committed_text="Reply A1b.",
+        language="en",
+        modality="text",
+        client_turn_ids=["c-late-u1-b"],
+        claim_token=tok1_b,
+        covered_turn_ids=[u1_b, u3_b],
+        publisher_owner=owner,
+        lease_ttl_s=30.0,
+    )
+    assert a1_b_stream is not None
+    a2_b = store.commit_answer(sid2, u2_b, "text", "en", "Reply A2b.", reap_queue_display=False)
+    assert _raw_turn(store, a0.turn_id)["presentation_seq"] < a1_b_stream.presentation_seq
+    assert a1_b_stream.presentation_seq < _raw_turn(store, a2_b.turn_id)["presentation_seq"]
+    u4_b = store.add_turn(sid2, "user", "text", "en", "Follow-up U4b")
+
+    expected_b = [
+        {"role": "user", "text": "Earlier U0"},
+        {"role": "assistant", "text": "Still transcribing A0."},
+        {"role": "user", "text": "Late voice U1b"},
+        {"role": "user", "text": "Later U3"},
+        {"role": "assistant", "text": "Reply A1b."},
+        {"role": "user", "text": "Middle U2"},
+        {"role": "assistant", "text": "Reply A2b."},
+    ]
+    live_b, _ = store.resolved_http_history_with_pending_voice(sid2, u4_b, reap_queue_display=False)
+    assert live_b == expected_b
+    a1_b_final = store.finalize_reply_stream(
+        a1_b_stream.stream_id,
+        publisher_owner=owner,
+        lease_epoch=a1_b_stream.lease_epoch,
+        owner_generation=gen,
+        final_text="Reply A1b.",
+        queue_display=False,
+    )
+    assert a1_b_final is not None
+    final_b, _ = store.resolved_http_history_with_pending_voice(sid2, u4_b, reap_queue_display=False)
+    assert final_b == expected_b
+
+
+def test_hosting_flip_to_unhosted_before_worker_reap_does_not_queue_display(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = MemoryStore(tmp_path)
+    gen = store.transcript_generation()
+
+    # 1. Exhaustion retirement race: session is hosted when the event loop dispatches
+    # run_in_thread(_retire_exhausted, ...), then publisher dies and hosting flips to False
+    # right before the retirement worker runs retire_exhausted_reconnect_answer().
+    sid = store.create_session()
+    u1, tok1, _ = _seed_transcribed_voice_turn(store, sid, "c-race-retire", "Spoken U1")
+    proc, owner = _spawn_live_publisher(tmp_path)
+    hosted = True
+    flipped = False
+    try:
+        stream = store.reserve_reply_stream(
+            sid,
+            u1,
+            committed_text="On air before hosting race.",
+            language="en",
+            client_turn_ids=["c-race-retire"],
+            claim_token=tok1,
+            publisher_owner=owner,
+            lease_ttl_s=30.0,
+        )
+        assert stream is not None
+        _, u2_write, _, _ = store.accept_http_turn(
+            sid, "Exhausted U2", "en", submission_id="sub-race-u2", expected_generation=gen
+        )
+        with closing(sqlite3.connect(store.db_path)) as conn, conn:
+            conn.execute(
+                "UPDATE turns SET reconnect_attempt_count = ?, reconnect_attempt_token = NULL, "
+                "reconnect_attempt_expires = NULL WHERE id = ?",
+                (VOICE_RECOVERY_ATTEMPTS, u2_write.turn_id),
+            )
+
+        orig_retire = store.retire_exhausted_reconnect_answer
+
+        def _flip_unhosted_in_worker(*args: object, **kwargs: object) -> tuple[int, str] | None:
+            nonlocal hosted, flipped
+            if not flipped:
+                flipped = True
+                _kill_publisher(proc)
+                hosted = False
+            return orig_retire(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(store, "retire_exhausted_reconnect_answer", _flip_unhosted_in_worker)
+        monkeypatch.setattr(text_turn_mod, "recognized_reply_observation_s", lambda: 1.0)
+        service = _make_text_service(
+            tmp_path, store, _SpyResponder(), hosted=lambda _owner, _sid: hosted
+        )
+        result = asyncio.run(
+            asyncio.wait_for(
+                service.turn("Exhausted U2", "en", session_id=sid, submission_id="sub-race-u2"),
+                timeout=3.0,
+            )
+        )
+    finally:
+        _kill_publisher(proc)
+
+    assert flipped
+    assert result.processing_failed is True
+    assert result.deferred is False
+    assert "couldn't be processed" in result.reply
+    a1 = store.reconnect_answer(sid, u1)
+    assert a1 is not None
+    assert _count_rows(store, "answer_display_outbox", "answer_id = ?", (a1.turn_id,)) == 0
+    assert (
+        _count_rows(
+            store,
+            "answer_display_outbox",
+            "answer_id = ? AND state = 'delivered'",
+            (result.answer_id,),
+        )
+        == 1
+    )
+
+    # 2. Normal admission/reap race: session is hosted when run_in_thread starts
+    # admit_reconnect_answer(), then publisher dies and hosting flips to False before
+    # the worker promotes the dead stream.
+    sid2 = store.create_session()
+    u1_b, tok1_b, _ = _seed_transcribed_voice_turn(store, sid2, "c-race-admit", "Spoken U1b")
+    proc2, owner2 = _spawn_live_publisher(tmp_path)
+    hosted2 = True
+    flipped2 = False
+    try:
+        stream2 = store.reserve_reply_stream(
+            sid2,
+            u1_b,
+            committed_text="On air before admit race.",
+            language="en",
+            client_turn_ids=["c-race-admit"],
+            claim_token=tok1_b,
+            publisher_owner=owner2,
+            lease_ttl_s=30.0,
+        )
+        assert stream2 is not None
+        orig_admit = store.admit_reconnect_answer
+
+        def _flip_unhosted_in_admit(*args: object, **kwargs: object) -> bool:
+            nonlocal hosted2, flipped2
+            if not flipped2 and args and args[0] == sid2:
+                flipped2 = True
+                _kill_publisher(proc2)
+                hosted2 = False
+            return orig_admit(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(store, "admit_reconnect_answer", _flip_unhosted_in_admit)
+        responder2 = _SpyResponder("Reply to U2b")
+        service2 = _make_text_service(
+            tmp_path, store, responder2, hosted=lambda _owner, _sid: hosted2
+        )
+        result2 = asyncio.run(
+            asyncio.wait_for(service2.turn("Follow-up U2b", "en", session_id=sid2), timeout=3.0)
+        )
+    finally:
+        _kill_publisher(proc2)
+
+    assert flipped2
+    assert result2.deferred is False
+    assert result2.reply == "Reply to U2b"
+    a1_b = store.reconnect_answer(sid2, u1_b)
+    assert a1_b is not None
+    assert _count_rows(store, "answer_display_outbox", "answer_id = ?", (a1_b.turn_id,)) == 0

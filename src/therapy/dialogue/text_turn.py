@@ -481,6 +481,10 @@ class TextTurnService:
             if account_for_release
             else DEFAULT_ACCOUNT_ID
         )
+
+        def _reap_hosted() -> bool:
+            return self._is_session_hosted(owner_for_release, active)
+
         processing_failed = False
         safety_action = False
         last_store_error: Exception | None = None
@@ -501,13 +505,12 @@ class TextTurnService:
                 )
                 if answer is not None:
                     break
-                hosted_for_reap = self._is_session_hosted(owner_for_release, active)
                 owed = await run_in_thread(
                     WorkloadClass.REALTIME,
                     self.store.owed_reconnect_reply,
                     active,
                     turn_id=accepted.turn_id,
-                    reap_queue_display=hosted_for_reap,
+                    reap_queue_display=_reap_hosted,
                 )
                 if owed is None:
                     # Re-check canonical membership in case the live worker committed a
@@ -551,7 +554,7 @@ class TextTurnService:
                     expected_generation=generation,
                     allow_earlier_pending_voice=allow_pending_voice,
                     allow_earlier_active_streams=allow_active_streams,
-                    reap_queue_display=hosted_for_reap,
+                    reap_queue_display=_reap_hosted,
                 )
                 last_store_error = None
             except (OSError, sqlite3.Error) as store_error:
@@ -595,7 +598,7 @@ class TextTurnService:
                             generation,
                             owner_for_release,
                             True,
-                            reap_queue_display=self._is_session_hosted(owner_for_release, active),
+                            reap_queue_display=_reap_hosted,
                         )
                 if own_retired:
                     continue
@@ -605,7 +608,6 @@ class TextTurnService:
                 # answer is read from history, so it queues no display event that
                 # would hold this reply back.
                 blocking: BlockingUserTurn | None = None
-                blocker_hosted = self._is_session_hosted(owner_for_release, active)
                 with suppress(OSError, sqlite3.Error):
                     blocking = await run_in_thread(
                         WorkloadClass.REALTIME,
@@ -613,7 +615,7 @@ class TextTurnService:
                         active,
                         before_turn_id=accepted.turn_id,
                         allow_earlier_active_streams=allow_active_streams,
-                        reap_queue_display=blocker_hosted,
+                        reap_queue_display=_reap_hosted,
                     )
                 now_wall = time.time()
                 if blocking is None or blocking.has_active_stream:
@@ -632,7 +634,7 @@ class TextTurnService:
                             generation,
                             owner_for_release,
                             False,
-                            reap_queue_display=self._is_session_hosted(owner_for_release, active),
+                            reap_queue_display=_reap_hosted,
                         )
                     if blocker_retired:
                         continue
@@ -673,9 +675,7 @@ class TextTurnService:
                                 allow_earlier_pending_voice=allow_pending_voice,
                                 allow_earlier_active_streams=allow_active_streams,
                                 track_display=False,
-                                reap_queue_display=self._is_session_hosted(
-                                    owner_for_release, active
-                                ),
+                                reap_queue_display=_reap_hosted,
                             )
                         except (OSError, sqlite3.Error):
                             e_admitted = False
@@ -754,7 +754,7 @@ class TextTurnService:
         allow_earlier_pending_voice: bool = False,
         allow_earlier_active_streams: bool = False,
         track_display: bool = True,
-        reap_queue_display: bool,
+        reap_queue_display: bool | Callable[[], bool],
     ) -> bool:
         """Reserve an attempt off-loop and release/refund it if cancelled before transfer."""
         admit_lock = threading.Lock()
@@ -772,7 +772,7 @@ class TextTurnService:
                     attempt,
                     language=language,
                     never_dispatched=True,
-                    reap_queue_display=self._is_session_hosted(owner, session_id),
+                    reap_queue_display=lambda: self._is_session_hosted(owner, session_id),
                 )
 
         def _admit_worker() -> bool:
@@ -841,6 +841,10 @@ class TextTurnService:
         cancelled_in_answer = False
         account = current_account.get()
         owner = account.account_id if account else DEFAULT_ACCOUNT_ID
+
+        def _answer_reap_hosted() -> bool:
+            return self._is_session_hosted(owner, session_id)
+
         self.store.consume_admitted_pending_voice(attempt)
         try:
             if extensions.worker_policies():
@@ -893,7 +897,6 @@ class TextTurnService:
                     with self.model._connect() as conn:  # pyright: ignore[reportPrivateUsage]
                         return user_model_mod.owner_memory_revision(conn)
 
-                hosted_for_reap = self._is_session_hosted(owner, session_id)
                 async with asyncio.timeout_at(deadline):
                     # Wait briefly while an earlier unexpired stream is still live
                     # so a short finishing stream lands its full final text. Once
@@ -915,13 +918,12 @@ class TextTurnService:
                         )
                     )
                     while loop.time() < stream_wait_until:
-                        hosted_for_reap = self._is_session_hosted(owner, session_id)
                         earlier_streams = await run_in_thread(
                             WorkloadClass.REALTIME,
                             self.store.earlier_active_reply_streams,
                             session_id,
                             turn_id,
-                            reap_queue_display=hosted_for_reap,
+                            reap_queue_display=_answer_reap_hosted,
                         )
                         if not earlier_streams:
                             break
@@ -929,13 +931,12 @@ class TextTurnService:
                         if rem_stream <= 0:
                             break
                         await asyncio.sleep(min(0.05, rem_stream))
-                    hosted_for_reap = self._is_session_hosted(owner, session_id)
                     history, history_has_pending_voice = await run_in_thread(
                         WorkloadClass.REALTIME,
                         self._history_with_pending_voice,
                         session_id,
                         before_turn_id=turn_id,
-                        reap_queue_display=hosted_for_reap,
+                        reap_queue_display=_answer_reap_hosted,
                     )
                     if history_has_pending_voice:
                         history.append({
@@ -1115,14 +1116,12 @@ class TextTurnService:
                     outcome="retry", session_id=session_id, error_type=type(error).__name__,
                 )
                 raise _ProviderAttemptFailed from error
-            commit_hosted = self._is_session_hosted(owner, session_id)
-
             def _commit() -> VoiceReplyWriteResult:
                 with track_display_delivery(track_display):
                     return self.store.commit_answer(
                         session_id, turn_id, "text", language, reply,
                         reconnect_token=attempt, expected_generation=generation,
-                        reap_queue_display=commit_hosted,
+                        reap_queue_display=_answer_reap_hosted,
                     )
 
             answer = await run_in_thread(WorkloadClass.REALTIME, _commit)
@@ -1186,7 +1185,7 @@ class TextTurnService:
                             attempt,
                             language=language,
                             never_dispatched=never_dispatched,
-                            reap_queue_display=self._is_session_hosted(owner, session_id),
+                            reap_queue_display=_answer_reap_hosted,
                         )
 
                 release_task = _schedule_background_release(
@@ -1209,10 +1208,10 @@ class TextTurnService:
         owner: str,
         track_display: bool,
         *,
-        reap_queue_display: bool | None = None,
+        reap_queue_display: bool | Callable[[], bool] | None = None,
     ) -> bool:
-        resolved_reap = (
-            self._is_session_hosted(owner, session_id)
+        resolved_reap: bool | Callable[[], bool] = (
+            (lambda: self._is_session_hosted(owner, session_id))
             if reap_queue_display is None
             else reap_queue_display
         )
@@ -1229,7 +1228,11 @@ class TextTurnService:
         return True
 
     def _history_with_pending_voice(
-        self, session_id: str, *, before_turn_id: int, reap_queue_display: bool
+        self,
+        session_id: str,
+        *,
+        before_turn_id: int,
+        reap_queue_display: bool | Callable[[], bool],
     ) -> tuple[list[Message], bool]:
         turns, has_pending = self.store.resolved_http_history_with_pending_voice(
             session_id, before_turn_id, reap_queue_display=reap_queue_display

@@ -26,6 +26,7 @@ import threading
 import time
 import uuid
 import wave
+import weakref
 from array import array
 from bisect import bisect_right
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
@@ -405,6 +406,45 @@ class AnswerMemberWriteError(sqlite3.IntegrityError):
 ACTIVE_REPLY_STREAM_LEASE_S: Final[float] = 15.0
 #: Retention window for delivered `assistant_commit_outbox` rows before opportunistic pruning.
 ASSISTANT_COMMIT_OUTBOX_RETENTION_S: Final[float] = 7 * 24 * 3600.0
+
+
+class _DbDrainLock:
+    """Weak-referenceable holder for a per-database outbox drain lock."""
+
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
+_COMMIT_OUTBOX_DRAIN_LOCKS_GUARD = threading.Lock()
+_COMMIT_OUTBOX_DRAIN_LOCKS: weakref.WeakValueDictionary[str, _DbDrainLock] = (
+    weakref.WeakValueDictionary()
+)
+_COMMIT_OUTBOX_INFLIGHT_LOCK = threading.Lock()
+_COMMIT_OUTBOX_INFLIGHT: set[tuple[str, str, str, str, int]] = set()
+_OUTBOX_DELIVERY_LOCAL = threading.local()
+
+
+def _drain_lock_for_db(db_key: str) -> _DbDrainLock:
+    with _COMMIT_OUTBOX_DRAIN_LOCKS_GUARD:
+        holder = _COMMIT_OUTBOX_DRAIN_LOCKS.get(db_key)
+        if holder is None:
+            holder = _DbDrainLock()
+            _COMMIT_OUTBOX_DRAIN_LOCKS[db_key] = holder
+        return holder
+
+
+def _outbox_local_depths(attr: str) -> dict[str, int]:
+    depths = cast(dict[str, int] | None, getattr(_OUTBOX_DELIVERY_LOCAL, attr, None))
+    if depths is None:
+        depths = {}
+        setattr(_OUTBOX_DELIVERY_LOCAL, attr, depths)
+    return depths
+
+
+def _resolve_queue_display(queue_display: bool | Callable[[], bool]) -> bool:
+    return bool(queue_display()) if callable(queue_display) else bool(queue_display)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1030,7 +1070,7 @@ def _settle_voice_recovery(
     claimant_pattern: str | None = None,
     exclude_sessions: Collection[str] = (),
     data_dir: Path | None = None,
-    queue_display: bool = True,
+    queue_display: bool | Callable[[], bool] = True,
     account_id: str | None = None,
     promoted: list[PromotedStream] | None = None,
 ) -> int:
@@ -1518,9 +1558,9 @@ class MemoryStore:
         self._thread_local = threading.local()
         self._admitted_pending_voice_lock = threading.Lock()
         self._admitted_pending_voice: dict[str, bool] = {}
-        self._commit_outbox_drain_lock = threading.Lock()
-        self._commit_outbox_inflight_lock = threading.Lock()
-        self._commit_outbox_inflight: set[tuple[str, str, str, int]] = set()
+        self._outbox_db_key = str(self._db_path.resolve())
+        self._commit_outbox_drain_holder = _drain_lock_for_db(self._outbox_db_key)
+        self._commit_outbox_drain_lock = self._commit_outbox_drain_holder.lock
         self._init_schema()
         self._quality_archive = (self._db_path.absolute(), self.data_dir.absolute())
         self._quality_wake_root = deployment_root(self.data_dir)
@@ -1587,23 +1627,35 @@ class MemoryStore:
             connection.execute(
                 "BEGIN IMMEDIATE" if _snapshot_immediate.get() else "BEGIN"
             )
-            depth = int(getattr(self._thread_local, "read_snapshot_depth", 0))
-            self._thread_local.read_snapshot_depth = depth + 1
+            depths = _outbox_local_depths("read_snapshot_depths")
+            depth = depths.get(self._outbox_db_key, 0)
+            depths[self._outbox_db_key] = depth + 1
             try:
                 yield
             finally:
-                self._thread_local.read_snapshot_depth = depth
+                if depth == 0:
+                    depths.pop(self._outbox_db_key, None)
+                else:
+                    depths[self._outbox_db_key] = depth
                 if getattr(self._thread_local, "conn", None) is connection:
                     connection.rollback()
 
     def _in_active_transaction(self) -> bool:
-        if int(getattr(self._thread_local, "read_snapshot_depth", 0)) > 0:
+        depths = cast(
+            dict[str, int] | None,
+            getattr(_OUTBOX_DELIVERY_LOCAL, "read_snapshot_depths", None),
+        )
+        if depths is not None and depths.get(self._outbox_db_key, 0) > 0:
             return True
         connection = cast(sqlite3.Connection | None, getattr(self._thread_local, "conn", None))
         return connection is not None and bool(connection.in_transaction)
 
     def _in_outbox_delivery(self) -> bool:
-        return int(getattr(self._thread_local, "delivering_outbox", 0)) > 0
+        depths = cast(
+            dict[str, int] | None,
+            getattr(_OUTBOX_DELIVERY_LOCAL, "delivering_outbox_depths", None),
+        )
+        return depths is not None and depths.get(self._outbox_db_key, 0) > 0
 
     def durability_mode(self) -> int:
         """Return this thread's SQLite synchronous mode for durability checks."""
@@ -3887,7 +3939,7 @@ class MemoryStore:
         text: str,
         *,
         covered_turn_ids: Sequence[int] = (),
-        reap_queue_display: bool = True,
+        reap_queue_display: bool | Callable[[], bool] = True,
     ) -> VoiceReplyWriteResult:
         """Answer one claimed reply boundary: the stored user turn of its newest intake,
         through the one operation that answers a user turn (`_answer_user_turn`).
@@ -3948,7 +4000,7 @@ class MemoryStore:
         covered_turn_ids: Sequence[int] = (),
         reconnect_token: str | None = None,
         expected_generation: str | None = None,
-        reap_queue_display: bool = True,
+        reap_queue_display: bool | Callable[[], bool] = True,
     ) -> VoiceReplyWriteResult:
         """Answer one stored user turn by whichever path wrote the reply (a typed turn,
         `/api/turn`, the acceptance agent, a return's courtesy), through the one
@@ -4085,7 +4137,7 @@ class MemoryStore:
         reply_turn_id: int,
         claim_tokens: Mapping[str, str],
         *,
-        reap_queue_display: bool = True,
+        reap_queue_display: bool | Callable[[], bool] = True,
     ) -> VoiceReplyWriteResult:
         """Answer a claimed reply boundary with a reply already stored for it while its
         intakes were still being recognized: the intake deadline's note, which the owner
@@ -6353,7 +6405,7 @@ class MemoryStore:
     def retire_exhausted_reconnect_answer(
         self, session_id: str, *, turn_id: int | None = None,
         expected_generation: str | None = None, track_display: bool | None = None,
-        reap_queue_display: bool = True,
+        reap_queue_display: bool | Callable[[], bool] = True,
     ) -> tuple[int, str] | None:
         """Settle the exhausted head if its last admitted worker died."""
         with self._promoted_commits() as promoted, self._connect() as connection:
@@ -6455,7 +6507,7 @@ class MemoryStore:
         hold_seconds: float, refund_window_seconds: float = 0.0, expected_generation: str | None = None,
         oldest_first: bool = False, allow_earlier_pending_voice: bool = False,
         allow_earlier_active_streams: bool = False,
-        reap_queue_display: bool = True,
+        reap_queue_display: bool | Callable[[], bool] = True,
     ) -> bool:
         """Reserve a reply attempt and retain the first verified-refund horizon."""
         with self._promoted_commits() as promoted, self._connect() as connection:
@@ -6595,7 +6647,7 @@ class MemoryStore:
 
     def charge_failed_shared_member(
         self, session_id: str, user_turn_id: int, *, language: str,
-        reap_queue_display: bool = True,
+        reap_queue_display: bool | Callable[[], bool] = True,
     ) -> tuple[int, str] | None:
         """After shared rollback, count only the identified unclaimed write failure."""
         with self._promoted_commits() as promoted, self._connect() as connection:
@@ -6630,7 +6682,7 @@ class MemoryStore:
     def release_reconnect_answer(
         self, session_id: str, user_turn_id: int, token: str, *,
         language: str, never_dispatched: bool = False,
-        reap_queue_display: bool = True,
+        reap_queue_display: bool | Callable[[], bool] = True,
     ) -> tuple[int, str] | None:
         """Release this token, refund verified nondispatch, and settle exhaustion."""
         with self._promoted_commits() as promoted, self._connect() as connection:
@@ -6683,7 +6735,7 @@ class MemoryStore:
     def owed_reconnect_reply(
         self, session_id: str, *, turn_id: int | None = None, before_turn_id: int | None = None,
         excluding_turn_ids: tuple[int, ...] = (),
-        reap_queue_display: bool = True,
+        reap_queue_display: bool | Callable[[], bool] = True,
     ) -> int | None:
         """Find the next uncovered user row outside the voice intake scheduler."""
         sql = """
@@ -6728,7 +6780,7 @@ class MemoryStore:
         *,
         before_turn_id: int,
         allow_earlier_active_streams: bool = False,
-        reap_queue_display: bool = True,
+        reap_queue_display: bool | Callable[[], bool] = True,
     ) -> BlockingUserTurn | None:
         """The earlier question that `admit_reconnect_answer(oldest_first=True)` waits behind."""
         with self._promoted_commits() as promoted, self._connect() as connection:
@@ -6785,7 +6837,11 @@ class MemoryStore:
         return history
 
     def resolved_http_history_with_pending_voice(
-        self, session_id: str, before_turn_id: int, *, reap_queue_display: bool = True
+        self,
+        session_id: str,
+        before_turn_id: int,
+        *,
+        reap_queue_display: bool | Callable[[], bool] = True,
     ) -> tuple[list[RowDict], bool]:
         """Read prior resolved history and whether an earlier pending voice intake exists in the same snapshot."""
         with self._promoted_commits() as promoted, self._connect() as prep_conn:
@@ -7053,13 +7109,61 @@ class MemoryStore:
                 cur_idx = next(
                     idx for idx, item in enumerate(raw) if item.get("id") == move_tid
                 )
-                floor_idx = 0
-                for idx in range(cur_idx):
-                    other = raw[idx]
-                    if other.get("role") == "user":
-                        oid = other.get("id")
-                        if isinstance(oid, int) and reply_for_user.get(oid) == move_tid:
-                            floor_idx = idx + 1
+                covered_indices = [
+                    idx
+                    for idx in range(cur_idx)
+                    if raw[idx].get("role") == "user"
+                    and isinstance(raw[idx].get("id"), int)
+                    and reply_for_user.get(cast(int, raw[idx]["id"])) == move_tid
+                ]
+                if move_tid in late_replies and covered_indices:
+                    group_indices = [*covered_indices, cur_idx]
+                    group_start = group_indices[0]
+                    dest_idx = group_start
+                    for idx in range(group_start):
+                        other = raw[idx]
+                        other_raw_pseq = other.get("presentation_seq")
+                        if not isinstance(other_raw_pseq, int):
+                            continue
+                        other_eff_pseq = other_raw_pseq
+                        if other.get("role") == "user":
+                            oid = other.get("id")
+                            other_rid = (
+                                reply_for_user.get(oid) if isinstance(oid, int) else None
+                            )
+                            if other_rid is not None and other_rid in late_replies:
+                                other_eff_pseq = reply_pseq.get(other_rid, other_raw_pseq)
+                        if other_eff_pseq > target_pseq:
+                            dest_idx = idx
+                            break
+                    if dest_idx < group_start:
+                        while dest_idx > 0:
+                            prev = raw[dest_idx - 1]
+                            if prev.get("role") != "user":
+                                break
+                            prev_id = prev.get("id")
+                            if not isinstance(prev_id, int):
+                                break
+                            prev_rid = reply_for_user.get(prev_id)
+                            if prev_rid is None or prev_id >= prev_rid:
+                                break
+                            prev_reply_pseq = reply_pseq.get(prev_rid)
+                            if prev_reply_pseq is None or prev_reply_pseq <= target_pseq:
+                                break
+                            dest_idx -= 1
+                        group_set = set(group_indices)
+                        group_items = [raw[idx] for idx in group_indices]
+                        raw = (
+                            [raw[idx] for idx in range(dest_idx) if idx not in group_set]
+                            + group_items
+                            + [
+                                raw[idx]
+                                for idx in range(dest_idx, len(raw))
+                                if idx not in group_set
+                            ]
+                        )
+                    continue
+                floor_idx = covered_indices[-1] + 1 if covered_indices else 0
                 dest_idx = cur_idx
                 for idx in range(floor_idx, cur_idx):
                     other = raw[idx]
@@ -7455,7 +7559,7 @@ class MemoryStore:
         connection: sqlite3.Connection,
         *,
         session_id: str | None,
-        queue_display: bool,
+        queue_display: bool | Callable[[], bool],
         now: float | None = None,
     ) -> list[PromotedStream]:
         """Read-first reap: take no write lock when no stream is dead or expired."""
@@ -7507,19 +7611,41 @@ class MemoryStore:
 
     def _deliver_outbox_event(self, commit: AssistantTurnCommit) -> bool:
         """Deliver one durable outbox event outside any write transaction."""
-        if self._in_active_transaction():
+        if self._in_active_transaction() or self._in_outbox_delivery():
             return False
-        key = (commit.account_id, commit.generation, commit.session_id, commit.turn_id)
-        with self._commit_outbox_inflight_lock:
-            if key in self._commit_outbox_inflight:
+        key = (
+            self._outbox_db_key,
+            commit.account_id,
+            commit.generation,
+            commit.session_id,
+            commit.turn_id,
+        )
+        with _COMMIT_OUTBOX_INFLIGHT_LOCK:
+            if key in _COMMIT_OUTBOX_INFLIGHT:
                 return False
-            self._commit_outbox_inflight.add(key)
-        depth = int(getattr(self._thread_local, "delivering_outbox", 0))
-        self._thread_local.delivering_outbox = depth + 1
+            _COMMIT_OUTBOX_INFLIGHT.add(key)
+        depths = _outbox_local_depths("delivering_outbox_depths")
+        depth = depths.get(self._outbox_db_key, 0)
+        depths[self._outbox_db_key] = depth + 1
         try:
             try:
                 with self._connect() as connection:
                     if owner_generation(connection) != commit.generation:
+                        return False
+                    pending = connection.execute(
+                        """
+                        SELECT 1 FROM assistant_commit_outbox
+                        WHERE account_id = ? AND owner_generation = ?
+                          AND session_id = ? AND turn_id = ? AND delivered_at IS NULL
+                        """,
+                        (
+                            commit.account_id,
+                            commit.generation,
+                            commit.session_id,
+                            commit.turn_id,
+                        ),
+                    ).fetchone()
+                    if pending is None:
                         return False
             except (DurableWritesRevoked, sqlite3.Error):
                 return False
@@ -7574,9 +7700,12 @@ class MemoryStore:
                 return False
             return result.rowcount == 1
         finally:
-            self._thread_local.delivering_outbox = depth
-            with self._commit_outbox_inflight_lock:
-                self._commit_outbox_inflight.discard(key)
+            if depth == 0:
+                depths.pop(self._outbox_db_key, None)
+            else:
+                depths[self._outbox_db_key] = depth
+            with _COMMIT_OUTBOX_INFLIGHT_LOCK:
+                _COMMIT_OUTBOX_INFLIGHT.discard(key)
 
     def _maybe_drain_assistant_commit_outbox(
         self,
@@ -7622,7 +7751,7 @@ class MemoryStore:
         reconnect_token: str | None = None,
         lease_ttl_s: float = ACTIVE_REPLY_STREAM_LEASE_S,
         cancelled: threading.Event | None = None,
-        reap_queue_display: bool = True,
+        reap_queue_display: bool | Callable[[], bool] = True,
         now: float | None = None,
     ) -> ActiveReplyStream | None:
         """Arbitrate and reserve an `active_reply_streams` row at `release_intent=1`.
@@ -8155,7 +8284,7 @@ class MemoryStore:
         lease_epoch: int,
         owner_generation: str,
         interrupted_reason: str | None = None,
-        queue_display: bool = True,
+        queue_display: bool | Callable[[], bool] = True,
         deliver_commits: bool = True,
         now: float | None = None,
     ) -> PromotedStream | None:
@@ -8184,7 +8313,7 @@ class MemoryStore:
         self,
         *,
         session_id: str | None = None,
-        queue_display: bool = True,
+        queue_display: bool | Callable[[], bool] = True,
         deliver_commits: bool = True,
         now: float | None = None,
     ) -> list[PromotedStream]:
@@ -8232,7 +8361,7 @@ class MemoryStore:
         session_id: str,
         before_turn_id: int,
         *,
-        reap_queue_display: bool = True,
+        reap_queue_display: bool | Callable[[], bool] = True,
     ) -> list[ActiveReplyStream]:
         """Reap dead streams, then return live streams covering turns before `before_turn_id`."""
         with self._promoted_commits() as promoted, self._connect() as connection:
@@ -9612,7 +9741,7 @@ def _answer_user_turn(
     settle_words_only: bool = False,
     published_by_claim: str | None = None,
     data_dir: Path | None = None,
-    queue_display_on_reap: bool = True,
+    queue_display_on_reap: bool | Callable[[], bool] = True,
     account_id: str | None = None,
     promoted: list[PromotedStream] | None = None,
     reap_dead_streams: bool = True,
@@ -9960,7 +10089,7 @@ def _materialize_reply_stream(
     final_text: str | None = None,
     modality: str | None = None,
     interrupted_reason: str | None = None,
-    queue_display: bool | None = None,
+    queue_display: bool | Callable[[], bool] | None = None,
     now: float | None = None,
 ) -> PromotedStream | None:
     """Single canonical commit shared by normal finalize and crash promotion.
@@ -10123,7 +10252,9 @@ def _materialize_reply_stream(
     allow_expired = takeover or is_interrupted or not claims_all_current
     words_only = is_interrupted or not claims_all_current
     effective_queue_display = (
-        _track_display_delivery.get() if queue_display is None else queue_display
+        _track_display_delivery.get()
+        if queue_display is None
+        else _resolve_queue_display(queue_display)
     )
     # On crash takeover, stamp a dead publisher_owner (with token=NULL) so
     # recoverable_answer_display picks A1 up immediately instead of skipping
@@ -10200,7 +10331,7 @@ def _reap_dead_reply_streams(
     *,
     session_id: str | None = None,
     exclude_sessions: Collection[str] = (),
-    queue_display: bool,
+    queue_display: bool | Callable[[], bool],
     account_id: str | None = None,
     now: float | None = None,
     promoted: list[PromotedStream] | None = None,

@@ -456,7 +456,7 @@ class DispatchState:
         """Every non-terminal slot of a session, oldest first."""
         return tuple(
             slot
-            for slot in self._slots.values()
+            for slot in self._slots.copy().values()
             if slot.account == account and slot.session == session
         )
 
