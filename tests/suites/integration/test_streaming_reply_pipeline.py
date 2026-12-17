@@ -972,10 +972,12 @@ def _streaming_scene(
     start_frame: bool = True,
     resume_session_id: str | None = None,
     paced: bool = False,
+    voice: FrameProcessor | None = None,
 ) -> list[float]:
     """Run test mode with `THERAPY_REPLY_STREAMING=mode`; the model writes `words[0]`,
     waits on the scene's gate, then the rest, waiting on each event among them.
-    `paced`, the output plays each segment for as long as its words take to say.
+    `paced`, the output plays each segment for as long as its words take to say;
+    `voice`, the pipeline speaks through it rather than the test voice.
     Returns when each LLM frame was sent."""
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setenv("THERAPY_REPLY_STREAMING", mode)
@@ -986,7 +988,9 @@ def _streaming_scene(
         monkeypatch.setattr(pipeline, "SmallWebRTCTransport", scenario._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
     scenario._simulate_stt_on_release(monkeypatch, user_words)  # pyright: ignore[reportPrivateUsage]
     _StreamingTestTTS.instances = []
-    monkeypatch.setattr(pipeline, "_DeterministicTestTTS", _StreamingTestTTS)
+    monkeypatch.setattr(
+        pipeline, "_DeterministicTestTTS", _StreamingTestTTS if voice is None else lambda: voice,
+    )
     gate = asyncio.Event()
     opening = asyncio.Event() if hold_opening else None
     requests: list[list[dict[str, Any]]] = []
