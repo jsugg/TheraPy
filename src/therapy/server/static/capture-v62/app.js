@@ -9317,10 +9317,11 @@ async function hangUpTheLivePeer() {
   }
 }
 
-async function runConversationSwitch(action) {
+async function runConversationSwitch(action, { targetSessionId = null } = {}) {
   conversationInterruptedByHide = false;
   conversationWaitsForUnlock = false;
   const sequence = ++conversationSwitchSequence;
+  window.Companion?.setConversationSwitching?.(true, { targetSessionId });
   captureRuntime?.cutoffParked();
   try {
     if (peerConnectionId) await hangUpTheLivePeer();
@@ -9336,12 +9337,19 @@ async function runConversationSwitch(action) {
     Toast.show({
       message, duration: 6000, noticeKey: "connection-failed",
     });
+  } finally {
+    if (sequence === conversationSwitchSequence) {
+      window.Companion?.setConversationSwitching?.(false);
+    }
   }
 }
 
 function switchConversation(options) {
   const conversationIntent = ownerConversationIntentFor(options);
-  return runConversationSwitch(() => startConversation(options, conversationIntent));
+  return runConversationSwitch(
+    () => startConversation(options, conversationIntent),
+    { targetSessionId: typeof options?.sessionId === "string" ? options.sessionId : null },
+  );
 }
 
 document.addEventListener("therapy:session-open", (event) => {
@@ -9354,7 +9362,7 @@ document.addEventListener("therapy:session-open", (event) => {
   void runConversationSwitch(() => {
     resumableSessionId = null;
     return readConversation(sessionId, {keptPermit});
-  });
+  }, { targetSessionId: sessionId });
 });
 document.addEventListener("therapy:session-deleted", (event) => {
   const sessionId = event.detail?.sessionId;
