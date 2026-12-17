@@ -2434,6 +2434,71 @@ def test_the_owner_talking_over_a_committed_reply_before_its_voice_is_bound_stop
     assert row["audio_path"] is None
 
 
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_the_owner_talking_over_a_bound_streamed_reply_whose_voice_is_still_owed_stops_it(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    """The voice, as Pipecat's does, sends control frames on ahead of the audio it still
+    owes: the reply is committed and bound to its turn while S2 waits at the voice and
+    the output has gone quiet; the owner starts a new recording then. S2 is never
+    voiced. Reddening value: a streamed voice no longer counted once its turn is bound,
+    so the recording talks over nothing and S2 plays over the owner."""
+    del data_dir
+    held = asyncio.Event()
+    owed: list[tuple[Frame, FrameDirection]] = []
+    real = _StreamingTestTTS.process_frame
+
+    async def pay(voice: _StreamingTestTTS) -> None:
+        await held.wait()
+        while owed:
+            frame, direction = owed.pop(0)
+            await real(voice, frame, direction)
+
+    async def process_frame(self: _StreamingTestTTS, frame: Frame, direction: FrameDirection) -> None:
+        if isinstance(frame, InterruptionFrame):
+            owed.clear()
+        elif direction == DOWN and isinstance(frame, (LLMTextFrame, LLMFullResponseEndFrame)) and (
+            owed or (isinstance(frame, LLMTextFrame) and frame.text.strip() == S2.strip())
+        ):
+            if not owed:
+                asyncio.get_running_loop().create_task(pay(self))
+            owed.append((frame, direction))
+            return
+        await real(self, frame, direction)
+
+    monkeypatch.setattr(_StreamingTestTTS, "process_frame", process_frame)
+    turn = f"stream-{uuid.uuid4().hex}"
+    later = f"later-{turn}"
+    voiced: list[str] = []
+
+    async def script(scene: _Scene) -> None:
+        await scenario._deliver_audio_turn(  # pyright: ignore[reportPrivateUsage]
+            scene.handler, scene.transport, turn, capture_mode="manual",
+        )
+        await scenario._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: bool(scene.voice) and _voice(scene).first_audio_at is not None,
+            "S1 voiced", 10.0,
+        )
+        scene.gate.set()
+        await scenario._until(lambda: bool(owed), "S2 owed at the voice", 10.0)  # pyright: ignore[reportPrivateUsage]
+        await scenario._until(lambda: bool(_stored_assistant(turn)), "the reply committed", 10.0)  # pyright: ignore[reportPrivateUsage]
+        await asyncio.sleep(0.3)
+        await scene.handler(
+            scene.transport,
+            {"type": "audio_turn", "phase": "begin", "seq": 0, "rate": 16_000, "turn_id": later},
+            "test-client",
+        )
+        await asyncio.sleep(0.3)
+        held.set()
+        await asyncio.sleep(0.5)
+        voiced.extend(_voice(scene).voiced)
+
+    _streaming_scene(monkeypatch, "ptt", script, words=[S1 + _S2_HEAD, _S2_REST])
+    assert voiced == [S1]
+    turns = _stored_assistant(turn)
+    assert turns[0]["text"] == (S1 + S2).strip()
+
+
 _LATER_REPLY: Final = "Thank you for telling me more."
 _CUT_OFF_NOTES: Final = (
     pipeline._UNHEARD_CUT_OFF_NOTE,  # pyright: ignore[reportPrivateUsage]
