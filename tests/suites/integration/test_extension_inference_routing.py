@@ -541,10 +541,17 @@ def test_active_cloud_tts_truncates_on_hard_revocation(monkeypatch: pytest.Monke
 
     class FakeEleven(ElevenLabsProvider):
         async def synthesize_stream(
-            self, text: str, *, voice: str, language: str, speed: float = 1.0,
+            self,
+            text: str,
+            *,
+            voice: str,
+            language: str,
+            speed: float = 1.0,
+            previous_text: str | None = None,
+            next_text: str | None = None,
         ) -> AsyncGenerator[bytes, None]:
             nonlocal yielded_source_chunks
-            del text, voice, language, speed
+            del text, voice, language, speed, previous_text, next_text
             for _ in range(4):
                 yielded_source_chunks += 1
                 yield b"\x01\x00" * 480

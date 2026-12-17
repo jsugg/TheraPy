@@ -121,6 +121,8 @@ _URL_TOKEN: Final = re.compile(r"https?://[^\s<>＜＞\"']+")
 _FULLWIDTH: Final = str.maketrans({"＜": "<", "＞": ">"})
 _SPACE_BEFORE_CLOSING: Final = re.compile(r"\s+([.,!?;:…»”’])")
 _SPACE_AFTER_OPENING: Final = re.compile(r"([¿¡«“‘])\s+")
+_PARAGRAPH_BREAK: Final = re.compile(r"\n[ \t]*\n+")
+ELEVENLABS_CONTEXT_MAX_CHARS: Final = 400
 
 
 class SpeechProviderError(Exception):
@@ -153,10 +155,26 @@ class SpeechProvider(Protocol):
 
     def voice_for(self, language: str, persona: str | None = None) -> str: ...
 
-    def synthesize(self, text: str, *, voice: str, language: str, speed: float = 1.0) -> bytes: ...
+    def synthesize(
+        self,
+        text: str,
+        *,
+        voice: str,
+        language: str,
+        speed: float = 1.0,
+        previous_text: str | None = None,
+        next_text: str | None = None,
+    ) -> bytes: ...
 
     def synthesize_stream(
-        self, text: str, *, voice: str, language: str, speed: float = 1.0
+        self,
+        text: str,
+        *,
+        voice: str,
+        language: str,
+        speed: float = 1.0,
+        previous_text: str | None = None,
+        next_text: str | None = None,
     ) -> AsyncGenerator[bytes, None]: ...
 
     async def aclose(self) -> None: ...
@@ -422,9 +440,41 @@ def strip_angle_markup(text: str, *, after_word: bool = False) -> str:
 
 
 def clean_neutralized_spacing(text: str) -> str:
-    """Collapse whitespace left by stripped markup and tighten space around punctuation."""
-    collapsed = " ".join(text.split())
-    return _SPACE_AFTER_OPENING.sub(r"\1", _SPACE_BEFORE_CLOSING.sub(r"\1", collapsed))
+    """Collapse intra-paragraph whitespace left by stripped markup while keeping `\\n\\n` breaks."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    paragraphs: list[str] = []
+    for raw_para in _PARAGRAPH_BREAK.split(normalized):
+        collapsed = " ".join(raw_para.split())
+        cleaned = _SPACE_AFTER_OPENING.sub(
+            r"\1", _SPACE_BEFORE_CLOSING.sub(r"\1", collapsed)
+        )
+        if cleaned:
+            paragraphs.append(cleaned)
+    return "\n\n".join(paragraphs)
+
+
+def _context_tail(text: str, limit: int) -> str:
+    """Keep the trailing `limit` chars of `previous_text`, trimming to a word boundary."""
+    if len(text) <= limit:
+        return text
+    tail = text[-limit:]
+    if not text[-limit - 1].isspace():
+        space = tail.find(" ")
+        if space > 0:
+            tail = tail[space + 1 :]
+    return tail.strip()
+
+
+def _context_head(text: str, limit: int) -> str:
+    """Keep the leading `limit` chars of `next_text`, trimming to a word boundary."""
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    if not text[limit].isspace():
+        space = head.rfind(" ")
+        if space > 0:
+            head = head[:space]
+    return head.strip()
 
 
 def neutralize_markup(text: str) -> str:
@@ -464,8 +514,7 @@ def neutralize_markup(text: str) -> str:
             stripped = next_pass
     if not modified:
         return text
-    collapsed = " ".join(stripped.split())
-    cleaned = _SPACE_AFTER_OPENING.sub(r"\1", _SPACE_BEFORE_CLOSING.sub(r"\1", collapsed))
+    cleaned = clean_neutralized_spacing(stripped)
     for idx, url in enumerate(urls):
         cleaned = cleaned.replace(f"\ue000{idx}\ue001", url)
     return cleaned
@@ -551,14 +600,32 @@ class KokoroProvider:
             raise ValueError(f"Kokoro produced {rate} Hz audio")
         return (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes()
 
-    def synthesize(self, text: str, *, voice: str, language: str, speed: float = 1.0) -> bytes:
+    def synthesize(
+        self,
+        text: str,
+        *,
+        voice: str,
+        language: str,
+        speed: float = 1.0,
+        previous_text: str | None = None,
+        next_text: str | None = None,
+    ) -> bytes:
+        del previous_text, next_text
         return b"".join(
             self._pcm(batch) for batch in self._batches(text, voice, language, speed)
         )
 
     async def synthesize_stream(
-        self, text: str, *, voice: str, language: str, speed: float = 1.0
+        self,
+        text: str,
+        *,
+        voice: str,
+        language: str,
+        speed: float = 1.0,
+        previous_text: str | None = None,
+        next_text: str | None = None,
     ) -> AsyncGenerator[bytes, None]:
+        del previous_text, next_text
         batches = await asyncio.to_thread(self._batches, text, voice, language, speed)
         for batch in batches:
             yield await asyncio.to_thread(self._pcm, batch)
@@ -685,7 +752,16 @@ class ElevenLabsProvider:
     def voice_for(self, language: str, persona: str | None = None) -> str:
         return resolve_elevenlabs_voice(self._voices, language, persona)
 
-    def _body(self, text: str, voice: str, language: str, speed: float) -> dict[str, object]:
+    def _body(
+        self,
+        text: str,
+        voice: str,
+        language: str,
+        speed: float,
+        *,
+        previous_text: str | None = None,
+        next_text: str | None = None,
+    ) -> dict[str, object]:
         body: dict[str, object] = {
             "text": neutralize_markup(text),
             "model_id": self._model,
@@ -698,6 +774,18 @@ class ElevenLabsProvider:
         }
         if self._model not in _NO_LANGUAGE_CODE:
             body["language_code"] = _primary_language(language)
+        if previous_text:
+            cleaned_prev = neutralize_markup(previous_text).strip()
+            if cleaned_prev:
+                body["previous_text"] = _context_tail(
+                    cleaned_prev, ELEVENLABS_CONTEXT_MAX_CHARS
+                )
+        if next_text:
+            cleaned_next = neutralize_markup(next_text).strip()
+            if cleaned_next:
+                body["next_text"] = _context_head(
+                    cleaned_next, ELEVENLABS_CONTEXT_MAX_CHARS
+                )
         return body
 
     def _stream_args(self, voice: str) -> tuple[str, dict[str, str | bool], dict[str, str]]:
@@ -739,7 +827,14 @@ class ElevenLabsProvider:
             )
 
     async def synthesize_stream(
-        self, text: str, *, voice: str, language: str, speed: float = 1.0,
+        self,
+        text: str,
+        *,
+        voice: str,
+        language: str,
+        speed: float = 1.0,
+        previous_text: str | None = None,
+        next_text: str | None = None,
     ) -> AsyncGenerator[bytes, None]:
         if _tts_before_request.get() is None:
             await asyncio.to_thread(
@@ -758,7 +853,14 @@ class ElevenLabsProvider:
         failure: SpeechProviderError | None = None
         samples = _WholeSamples()
         url, params, headers = self._stream_args(voice)
-        body = self._body(text, voice, language, speed)
+        body = self._body(
+            text,
+            voice,
+            language,
+            speed,
+            previous_text=previous_text,
+            next_text=next_text,
+        )
         try:
             async with self._client.stream(
                 "POST",
@@ -780,13 +882,29 @@ class ElevenLabsProvider:
         if failure is not None:
             raise failure
 
-    def synthesize(self, text: str, *, voice: str, language: str, speed: float = 1.0) -> bytes:
+    def synthesize(
+        self,
+        text: str,
+        *,
+        voice: str,
+        language: str,
+        speed: float = 1.0,
+        previous_text: str | None = None,
+        next_text: str | None = None,
+    ) -> bytes:
         require_credential("tts", self._credential_ref, self._credential_generation)
         failure: SpeechProviderError | None = None
         samples = _WholeSamples()
         pcm = b""
         url, params, headers = self._stream_args(voice)
-        body = self._body(text, voice, language, speed)
+        body = self._body(
+            text,
+            voice,
+            language,
+            speed,
+            previous_text=previous_text,
+            next_text=next_text,
+        )
         try:
             with (
                 httpx.Client(

@@ -75,7 +75,7 @@ from collections.abc import (
 )
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AsyncExitStack, aclosing, contextmanager, suppress
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
@@ -196,6 +196,7 @@ from pipecat.turns.user_stop.base_user_turn_stop_strategy import (
 from pipecat.utils.env import env_truthy
 from pipecat.utils.text.base_text_aggregator import (
     Aggregation,
+    AggregationType,
     BaseTextAggregator,
 )
 from pipecat.utils.time import time_now_iso8601
@@ -353,6 +354,7 @@ from therapy.perception.stt import (
     whisper_model,
 )
 from therapy.speech import espeak_copies
+from therapy.speech.chunking import chunk_elevenlabs_text
 from therapy.speech.providers import (
     ElevenLabsProvider,
     KokoroProvider,
@@ -4283,6 +4285,7 @@ def _trim_native_audio(samples: NDArray[np.float32]) -> NDArray[np.float32]:
 
 _STANDALONE_TTS_PREFIX = "standalone-tts:"
 _standalone_tts = ContextVar("standalone_tts", default=False)
+_tts_call_epoch: ContextVar[int | None] = ContextVar("tts_call_epoch", default=None)
 
 
 def _is_standalone_tts(context_id: str | None) -> bool:
@@ -4473,6 +4476,138 @@ class _MarkupSanitizingTextAggregator(BaseTextAggregator):
         await self._inner.reset()
 
 
+#: Remaining buffered PCM runway at which the next ElevenLabs chunk dispatches.
+#: 900 ms absorbs ~500-800 ms p99 ElevenLabs TTFB for a 0 ms audible gap while
+#: keeping later paragraphs unrequested and unbilled if the user barges in.
+_ELEVENLABS_PACING_LEAD_S: Final = 0.90
+#: Maximum interval between audio-context keepalives during a paced wait.
+_ELEVENLABS_PACING_KEEPALIVE_S: Final = 5.0
+#: Maximum sleep between liveness checks so a departing session wakes promptly
+#: to finish archival instead of waiting out the full keepalive interval.
+_ELEVENLABS_PACING_POLL_S: Final = 0.25
+
+
+class _SpeechAborted(Exception):
+    """Raised inside a speech before-request hook once its context aborts."""
+
+
+class _StreamStop(Enum):
+    END = "end"
+    ABORTED = "aborted"
+
+
+async def _await_or_abort[T](
+    awaitable: Coroutine[object, object, T], abort: asyncio.Event
+) -> T | Literal[_StreamStop.ABORTED]:
+    """Await `awaitable`, cancelling and unwinding it promptly if `abort` fires."""
+    if abort.is_set():
+        awaitable.close()
+        return _StreamStop.ABORTED
+    work_task: asyncio.Task[T] = asyncio.create_task(awaitable)
+    abort_task: asyncio.Task[bool] = asyncio.create_task(abort.wait())
+    current = asyncio.current_task()
+    cancelling_before = current.cancelling() if current is not None else 0
+    caller_cancelled = False
+    try:
+        done, _pending = await asyncio.wait(
+            {work_task, abort_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if abort_task in done or abort.is_set():
+            if not work_task.done():
+                work_task.cancel()
+            try:
+                await work_task
+            except asyncio.CancelledError:
+                if current is not None and current.cancelling() > cancelling_before:
+                    caller_cancelled = True
+                    raise
+            except Exception:
+                pass
+            if current is not None and current.cancelling() > cancelling_before:
+                caller_cancelled = True
+                raise asyncio.CancelledError
+            return _StreamStop.ABORTED
+        try:
+            return work_task.result()
+        except _SpeechAborted:
+            return _StreamStop.ABORTED
+    except asyncio.CancelledError:
+        caller_cancelled = True
+        raise
+    finally:
+        pending = {child for child in (abort_task, work_task) if not child.done()}
+        for child in pending:
+            child.cancel()
+        if pending:
+            try:
+                await asyncio.wait(pending)
+            except asyncio.CancelledError:
+                caller_cancelled = True
+                for child in pending:
+                    if not child.done():
+                        child.cancel()
+                raise
+        for child in (abort_task, work_task):
+            if child.done() and not child.cancelled():
+                with suppress(Exception):
+                    child.exception()
+        if (
+            not caller_cancelled
+            and current is not None
+            and current.cancelling() > cancelling_before
+        ):
+            raise asyncio.CancelledError
+
+
+async def _next_stream_chunk(
+    stream: AsyncIterator[bytes], abort: asyncio.Event
+) -> bytes | _StreamStop:
+    """Pull the next PCM chunk from `stream`, cancelling promptly on `abort`."""
+
+    async def _pull() -> bytes:
+        return await anext(stream)
+
+    try:
+        return await _await_or_abort(_pull(), abort)
+    except StopAsyncIteration:
+        return _StreamStop.END
+
+
+class _WholeReplyTextAggregator(BaseTextAggregator):
+    """Buffer an entire reply without sentence splitting until `flush()`.
+
+    Used for ElevenLabs so Pipecat's `SimpleTextAggregator` never slices
+    replies on `.`/`!`/`?` into isolated micro-sentences before `run_tts`
+    applies paragraph-aware chunking and `previous_text`/`next_text`.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(aggregation_type=AggregationType.SENTENCE)
+        self._text = ""
+
+    @property
+    def text(self) -> Aggregation:
+        return Aggregation(text=self._text.strip(" "), type=self._aggregation_type)
+
+    async def aggregate(self, text: str) -> AsyncIterator[Aggregation]:
+        self._text += text
+        if False:  # pragma: no cover - marks async generator
+            yield Aggregation(text="", type=self._aggregation_type)
+
+    async def flush(self) -> Aggregation | None:
+        if not self._text:
+            return None
+        result = self._text.strip(" ")
+        self._text = ""
+        return Aggregation(text=result, type=self._aggregation_type) if result else None
+
+    async def handle_interruption(self) -> None:
+        self._text = ""
+
+    async def reset(self) -> None:
+        self._text = ""
+
+
 class _SharedVoiceKokoroTTSService(KokoroTTSService):
     """A Kokoro voice that borrows the process-wide ONNX session."""
 
@@ -4500,6 +4635,18 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         self.get_synthesis_speed: Callable[[], float] | None = None
         self._context_speeds: dict[str, float] = {}
         self._speech_cutoffs: set[str] = set()
+        self._external_spoke_contexts: set[str] = set()
+        self._local_spoke_contexts: set[str] = set()
+        self._speech_aborts: dict[str, asyncio.Event] = {}
+        self._interrupted_contexts = _CancelledExecutions()
+        self._interrupted_canonical_keys = _CancelledExecutions()
+        self._canonical_reply_epochs: dict[str, int] = {}
+        self._queued_execution_epochs: dict[str, int] = {}
+        self._interrupted_execution_ids = _CancelledExecutions()
+        self._canonical_epoch = 0
+        self._seen_canonical_interruptions: set[int] = set()
+        self._interruption_epoch = 0
+        self._elevenlabs_pacing_lead_s: float = _ELEVENLABS_PACING_LEAD_S
         if _uses_inference_service():
             self._initialize_delegated_voice(settings)
         else:
@@ -4507,7 +4654,12 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 super().__init__(  # pyright: ignore[reportUnknownMemberType]
                     settings=settings, stop_frame_timeout_s=_SYNTHESIS_GAP_S
                 )
-        self._text_aggregator = _MarkupSanitizingTextAggregator(self._text_aggregator)
+        inner_aggregator: BaseTextAggregator = (
+            _WholeReplyTextAggregator()
+            if isinstance(self._speech, ElevenLabsProvider)
+            else self._text_aggregator
+        )
+        self._text_aggregator = _MarkupSanitizingTextAggregator(inner_aggregator)
         self._first_audio_metrics: dict[str, FrameProcessorMetrics] = {}
         self._first_audio_context: str | None = None
         self._first_audio_reported = False
@@ -4558,9 +4710,156 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         )
         self._resampler = create_stream_resampler()
 
+    async def on_turn_context_created(self, context_id: str) -> None:
+        await super().on_turn_context_created(context_id)
+        self._speech_aborts.setdefault(context_id, asyncio.Event())
+
+    async def on_turn_context_completed(self) -> None:
+        context_id = self._turn_context_id
+        await super().on_turn_context_completed()
+        if context_id is not None and not self.audio_context_available(context_id):
+            self._speech_aborts.pop(context_id, None)
+
     async def create_audio_context(self, context_id: str) -> None:
+        if self._speech_context_is_aborted(context_id):
+            return
         await super().create_audio_context(context_id)
         self._first_audio_context = context_id
+        self._speech_aborts.setdefault(context_id, asyncio.Event())
+
+    async def append_to_audio_context(
+        self, context_id: str | None, frame: object
+    ) -> None:
+        if context_id and self._speech_context_is_aborted(context_id) and not self.audio_context_available(context_id):
+            return
+        await super().append_to_audio_context(context_id, cast(Frame | None, frame))
+
+    def _active_speech_context_ids(self) -> set[str]:
+        active: set[str] = set(self._speech_aborts)
+        active.update(self._context_executions)
+        active.update(self._context_consumers)
+        active.update(self.get_audio_contexts())
+        for candidate in (
+            self._turn_context_id,
+            self._first_audio_context,
+            self.get_active_audio_context_id(),
+        ):
+            if candidate is not None:
+                active.add(candidate)
+        return active
+
+    def _advance_canonical_epoch(self, interruption: Frame | None = None) -> None:
+        if (
+            interruption is not None
+            and id(interruption) in self._seen_canonical_interruptions
+        ):
+            self._seen_canonical_interruptions.discard(id(interruption))
+            return
+        self._canonical_epoch += 1
+        for key, epoch in list(self._canonical_reply_epochs.items()):
+            if epoch < self._canonical_epoch:
+                self._interrupted_canonical_keys.add(key)
+                self._canonical_reply_epochs.pop(key, None)
+        for exec_id, epoch in list(self._queued_execution_epochs.items()):
+            if epoch < self._canonical_epoch:
+                self._interrupted_execution_ids.add(exec_id)
+                self._queued_execution_epochs.pop(exec_id, None)
+
+    def _drop_queued_canonical_executions(self, canonical_key: str) -> list[str]:
+        kept: deque[_SynthesisExecutionFrame] = deque()
+        dropped_ids: list[str] = []
+        for execution in self._execution_queue:
+            if _canonical_reply_key(execution) == canonical_key:
+                self._interrupted_execution_ids.add(execution.execution_id)
+                self._queued_execution_epochs.pop(execution.execution_id, None)
+                dropped_ids.append(execution.execution_id)
+            else:
+                kept.append(execution)
+        self._execution_queue = kept
+        return dropped_ids
+
+    def _abort_active_speech_contexts(self, interruption: Frame | None = None) -> None:
+        self._interruption_epoch += 1
+        self._advance_canonical_epoch(interruption)
+        for ctx_id in self._active_speech_context_ids():
+            self._interrupted_contexts.add(ctx_id)
+            self._speech_cutoffs.add(ctx_id)
+        for abort in self._speech_aborts.values():
+            abort.set()
+
+    async def queue_frame(
+        self,
+        frame: Frame,
+        direction: FrameDirection = FrameDirection.DOWNSTREAM,
+        callback: FrameCallback | None = None,
+    ) -> None:
+        if direction == FrameDirection.DOWNSTREAM:
+            if isinstance(frame, InterruptionFrame):
+                self._advance_canonical_epoch()
+                self._seen_canonical_interruptions.add(id(frame))
+            elif (
+                isinstance(frame, _CancelSynthesisFrame)
+                and frame.canonical_key is not None
+            ):
+                self._interrupted_canonical_keys.add(frame.canonical_key)
+                self._interrupted_execution_ids.add(frame.execution_id)
+                self._canonical_reply_epochs.pop(frame.canonical_key, None)
+                self._queued_execution_epochs.pop(frame.execution_id, None)
+            else:
+                if isinstance(frame, _SynthesisExecutionFrame):
+                    if frame.execution_id not in self._interrupted_execution_ids:
+                        self._queued_execution_epochs.setdefault(
+                            frame.execution_id, self._canonical_epoch
+                        )
+                canonical_key = _canonical_reply_key(frame)
+                if (
+                    canonical_key is not None
+                    and canonical_key not in self._interrupted_canonical_keys
+                ):
+                    self._canonical_reply_epochs.setdefault(
+                        canonical_key, self._canonical_epoch
+                    )
+        await super().queue_frame(frame, direction, callback)
+
+    def _canonical_frame_key(self, frame: Frame) -> str | None:
+        recovery = _canonical_reply_recovery(frame)
+        if recovery is None:
+            return None
+        return _canonical_key_for_recovery(recovery)
+
+    def _speech_context_is_aborted(
+        self, context_id: str, abort: asyncio.Event | None = None
+    ) -> bool:
+        if abort is not None and abort.is_set():
+            return True
+        existing = self._speech_aborts.get(context_id)
+        if existing is not None and existing.is_set():
+            return True
+        if (
+            context_id in self._speech_cutoffs
+            or context_id in self._interrupted_contexts
+            or context_id in self._cancelled_contexts
+        ):
+            return True
+        call_epoch = _tts_call_epoch.get()
+        return call_epoch is not None and call_epoch != self._interruption_epoch
+
+    async def _keep_audio_context_alive(
+        self, context_id: str, abort: asyncio.Event
+    ) -> None:
+        """Keep Pipecat's audio context open during slow external admission/reads."""
+        keepalive_s = max(
+            0.005,
+            min(self._stop_frame_timeout_s / 3.0, _ELEVENLABS_PACING_KEEPALIVE_S),
+        )
+        while True:
+            if self._speech_context_is_aborted(context_id, abort):
+                return
+            if not self.audio_context_available(context_id):
+                return
+            self._refresh_audio_context(context_id)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(abort.wait(), timeout=keepalive_s)
 
     async def start_ttfb_metrics(self, *, start_time: float | None = None) -> None:
         context_id = self._first_audio_context
@@ -4600,40 +4899,101 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         await super().remove_audio_context(context_id)
 
     async def on_audio_context_interrupted(self, context_id: str) -> None:
+        self._interrupted_contexts.add(context_id)
+        if (abort := self._speech_aborts.pop(context_id, None)) is not None:
+            abort.set()
         self._discard_context_ttfb_metrics(context_id)
+        self._context_runways.pop(context_id, None)
         self._context_speeds.pop(context_id, None)
         self._speech_cutoffs.discard(context_id)
+        self._external_spoke_contexts.discard(context_id)
+        self._local_spoke_contexts.discard(context_id)
         await super().on_audio_context_interrupted(context_id)
 
     async def cancel(self, frame: CancelFrame) -> None:
+        self._interruption_epoch += 1
+        self._canonical_epoch += 1
+        self._interrupted_contexts.forget_at(frame)
+        self._interrupted_canonical_keys.forget_at(frame)
+        self._interrupted_execution_ids.forget_at(frame)
+        self._canonical_reply_epochs.clear()
+        self._queued_execution_epochs.clear()
+        self._seen_canonical_interruptions.clear()
+        for abort in self._speech_aborts.values():
+            abort.set()
+        self._speech_aborts.clear()
         self._first_audio_metrics.clear()
         self._first_audio_context = None
+        self._context_runways.clear()
         self._context_speeds.clear()
         self._speech_cutoffs.clear()
+        self._external_spoke_contexts.clear()
+        self._local_spoke_contexts.clear()
         await super().cancel(frame)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         """Bind durable executions and release only their cancelled context."""
         if direction == FrameDirection.DOWNSTREAM:
+            if isinstance(frame, InterruptionFrame):
+                self._abort_active_speech_contexts(frame)
             if isinstance(frame, TTSSpeakFrame):
                 standalone = _standalone_tts.set(True)
+                call_epoch = _tts_call_epoch.set(self._interruption_epoch)
                 try:
                     await super().process_frame(frame, direction)
                 finally:
+                    _tts_call_epoch.reset(call_epoch)
                     _standalone_tts.reset(standalone)
                 return
             if isinstance(frame, _SynthesisExecutionFrame):
+                exec_epoch = self._queued_execution_epochs.pop(frame.execution_id, None)
+                exec_canonical_key = _canonical_reply_key(frame)
+                if (
+                    frame.metadata.get(_CANONICAL_INTERRUPTED) is True
+                    or frame.execution_id in self._interrupted_execution_ids
+                    or (exec_epoch is not None and exec_epoch != self._canonical_epoch)
+                    or (
+                        exec_canonical_key is not None
+                        and (
+                            exec_canonical_key in self._interrupted_canonical_keys
+                            or (
+                                exec_canonical_key in self._canonical_reply_epochs
+                                and self._canonical_reply_epochs[exec_canonical_key]
+                                != self._canonical_epoch
+                            )
+                        )
+                    )
+                ):
+                    # Interrupted before TTS processed it: drop here so neither
+                    # TTS nor downstream supervisor/archiver queues a stale
+                    # execution for the next reply.
+                    return
                 if frame.execution_id in self._cancelled_executions:
                     # Cancelled on its way here: its response is not spoken.
                     self._response_cancelled = True
                     return
                 self._execution_queue.append(frame)
             elif isinstance(frame, _CancelSynthesisFrame):
-                self._cancelled_executions.add(frame.execution_id)
+                for_canonical_interruption = frame.canonical_key is not None
+                if frame.canonical_key is not None:
+                    self._interrupted_canonical_keys.add(frame.canonical_key)
+                    self._interrupted_execution_ids.add(frame.execution_id)
+                    self._canonical_reply_epochs.pop(frame.canonical_key, None)
+                    self._queued_execution_epochs.pop(frame.execution_id, None)
+                else:
+                    self._cancelled_executions.add(frame.execution_id)
                 context_id = self._execution_contexts.get(frame.execution_id)
                 if context_id is not None:
                     self._discard_context_ttfb_metrics(context_id)
-                if context_id is None and self._drop_queued(frame.execution_id):
+                    self._interrupted_contexts.add(context_id)
+                    self._speech_cutoffs.add(context_id)
+                    if (abort := self._speech_aborts.pop(context_id, None)) is not None:
+                        abort.set()
+                if (
+                    context_id is None
+                    and self._drop_queued(frame.execution_id)
+                    and not for_canonical_interruption
+                ):
                     # Bound to no context yet: its response is not spoken.
                     self._response_cancelled = True
                 consumer = (
@@ -4652,7 +5012,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                     and consumer is not None
                     and not consumer.done()
                 ):
-                    self._response_cancelled = True
+                    if not for_canonical_interruption:
+                        self._response_cancelled = True
                     self._cancelled_contexts.add(context_id)
                     if self._turn_context_id == context_id:
                         self._turn_context_id = None
@@ -4661,7 +5022,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                     with suppress(asyncio.CancelledError):
                         await consumer
                 elif context_id is not None and work is not None:
-                    self._response_cancelled = True
+                    if not for_canonical_interruption:
+                        self._response_cancelled = True
                 if context_id is not None:
                     self._cancel_native_producers(context_id)
                     await self._settle_remote_synthesis(context_id)
@@ -4673,11 +5035,55 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                     self._abandoned_contexts.discard(context_id)
                 await self.push_frame(frame, direction)
                 if remove_context:
+                    if context_id is not None:
+                        self._speech_cutoffs.discard(context_id)
+                        self._external_spoke_contexts.discard(context_id)
+                        self._local_spoke_contexts.discard(context_id)
                     await self.remove_audio_context(context_id)
                 return
+        canonical_key: str | None = None
+        if direction == FrameDirection.DOWNSTREAM:
+            canonical_key = self._canonical_frame_key(frame)
+            if canonical_key is not None:
+                if (
+                    frame.metadata.get(_CANONICAL_INTERRUPTED) is True
+                    or canonical_key in self._interrupted_canonical_keys
+                    or (
+                        canonical_key in self._canonical_reply_epochs
+                        and self._canonical_reply_epochs[canonical_key] != self._canonical_epoch
+                    )
+                ):
+                    for dropped_exec_id in self._drop_queued_canonical_executions(
+                        canonical_key
+                    ):
+                        await self.push_frame(
+                            _CancelSynthesisFrame(
+                                execution_id=dropped_exec_id,
+                                canonical_key=canonical_key,
+                            ),
+                            direction,
+                        )
+                    if isinstance(frame, _CanonicalReplyEndFrame):
+                        self._canonical_reply_epochs.pop(canonical_key, None)
+                        self._response_cancelled = False
+                    await self.push_frame(frame, direction)
+                    return
+                if isinstance(frame, _CanonicalReplyStartFrame):
+                    self._canonical_reply_epochs.setdefault(
+                        canonical_key, self._canonical_epoch
+                    )
+        epoch_token: Token[int | None] | None = None
+        if direction == FrameDirection.DOWNSTREAM and isinstance(
+            frame, (LLMFullResponseEndFrame, EndFrame, TextFrame, AggregatedTextFrame)
+        ):
+            epoch_token = _tts_call_epoch.set(self._interruption_epoch)
         try:
             await super().process_frame(frame, direction)
         finally:
+            if canonical_key is not None and isinstance(frame, _CanonicalReplyEndFrame):
+                self._canonical_reply_epochs.pop(canonical_key, None)
+            if epoch_token is not None:
+                _tts_call_epoch.reset(epoch_token)
             if direction == FrameDirection.DOWNSTREAM and isinstance(
                 frame, LLMFullResponseEndFrame
             ):
@@ -4701,7 +5107,17 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         self._execution_queue.clear()
         self._response_cancelled = False
         if boundary == "abort":
+            if not isinstance(frame, InterruptionFrame):
+                self._interruption_epoch += 1
+                self._advance_canonical_epoch()
             self._cancelled_executions.forget_at(frame)
+            self._interrupted_contexts.forget_at(frame)
+            self._interrupted_canonical_keys.forget_at(frame)
+            self._interrupted_execution_ids.forget_at(frame)
+            if isinstance(frame, (CancelFrame, EndFrame)):
+                self._canonical_reply_epochs.clear()
+                self._queued_execution_epochs.clear()
+                self._seen_canonical_interruptions.clear()
             producers = [
                 producer
                 for work in self._context_native_work.values()
@@ -4712,6 +5128,9 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 producer.cancel()
             if producers:
                 await asyncio.gather(*producers, return_exceptions=True)
+            for abort in self._speech_aborts.values():
+                abort.set()
+            self._speech_aborts.clear()
             self._execution_contexts.clear()
             self._context_executions.clear()
             self._context_consumers.clear()
@@ -4721,6 +5140,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             self._execution_turns.clear()
             self._context_speeds.clear()
             self._speech_cutoffs.clear()
+            self._external_spoke_contexts.clear()
+            self._local_spoke_contexts.clear()
 
     def _drop_queued(self, execution_id: str) -> bool:
         """Forget a queued execution not yet bound to a context; whether it was."""
@@ -4991,6 +5412,64 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             context_id=context_id,
         )
 
+    async def _wait_for_elevenlabs_runway(
+        self, context_id: str, runway: _ContextRunway, abort: asyncio.Event
+    ) -> bool:
+        """Pace the next ElevenLabs chunk until buffered audio reaches the lead window.
+
+        Returns False if the context was cut off or aborted while waiting (without
+        raising `CancelledError`, so interrupting an uninterruptible canonical reply
+        never kills Pipecat's serial frame-processing task). Keeps Pipecat's audio
+        context idle timer refreshed and pauses the execution supervisor's quiet
+        clock so long paragraphs never trigger premature timeouts.
+        """
+        if self._speech_context_is_aborted(context_id, abort):
+            return False
+        if not session_is_live():
+            return True
+        lead_s = max(0.0, self._elevenlabs_pacing_lead_s)
+        remaining_s = runway.remaining_ms(time.monotonic()) / 1000.0
+        if remaining_s - lead_s <= 0.0:
+            return True
+        keepalive_s = max(
+            0.01,
+            min(self._stop_frame_timeout_s / 3.0, _ELEVENLABS_PACING_KEEPALIVE_S),
+        )
+        supervised = context_id in self._context_executions
+        paused = False
+        if supervised:
+            self._report_phase(context_id, "held")
+            paused = True
+        try:
+            next_keepalive_at = 0.0
+            while True:
+                if self._speech_context_is_aborted(context_id, abort):
+                    paused = False
+                    return False
+                if not session_is_live():
+                    self._refresh_audio_context(context_id)
+                    return True
+                now = time.monotonic()
+                remaining_s = runway.remaining_ms(now) / 1000.0
+                wait_s = remaining_s - lead_s
+                if wait_s <= 0.0:
+                    self._refresh_audio_context(context_id)
+                    return True
+                if now >= next_keepalive_at:
+                    self._refresh_audio_context(context_id)
+                    next_keepalive_at = now + keepalive_s
+                sleep_s = min(
+                    wait_s, max(0.01, next_keepalive_at - now), _ELEVENLABS_PACING_POLL_S
+                )
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(abort.wait(), timeout=sleep_s)
+        except asyncio.CancelledError:
+            paused = False
+            raise
+        finally:
+            if paused:
+                self._report_phase(context_id, "running")
+
     @_traced_tts
     async def run_tts(
         self, text: str, context_id: str
@@ -4998,10 +5477,15 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         """Synthesize with a service-owned producer for this context."""
         text = spoken_text(text)
         text = neutralize_markup(text)
-        if context_id in self._speech_cutoffs or not has_spoken_words(text):
+        abort = self._speech_aborts.setdefault(context_id, asyncio.Event())
+        if self._speech_context_is_aborted(context_id, abort) or not has_spoken_words(text):
             return
+        external_spoke = context_id in self._external_spoke_contexts
+        local_spoke = context_id in self._local_spoke_contexts
         try:
             await self.start_tts_usage_metrics(text)
+            if self._speech_context_is_aborted(context_id, abort):
+                return
             voice_name = self._settings.voice
             if not isinstance(voice_name, str):
                 raise ValueError("Kokoro TTS voice must be specified")
@@ -5016,6 +5500,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                     if self.get_synthesis_speed is not None else 1.0
                 )
                 self._context_speeds[context_id] = speed
+            if self._speech_context_is_aborted(context_id, abort):
+                return
             speech = self._speech
             route = self._speech_route
             permit_local = (
@@ -5034,84 +5520,313 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
 
                 return await asyncio.to_thread(local_speech_permitted, self._speech_account, "tts")
 
-            if speech is not None and speech.available:
-                spoke = False
-                try:
-                    voice = speech.voice_for(language, self._persona)
-                    _authorize_tts: Callable[[], Awaitable[None]] | None = None
-                    _record_usage: Callable[[int, float | None, str | None], None] | None = None
-                    if self._speech_account is not None and isinstance(speech, ElevenLabsProvider):
-                        from therapy.inference_routing import (
-                            require_credential,
-                            require_route_current,
-                            require_speech_admission,
-                        )
-
-                        tts_account = self._speech_account
-                        tts_identity = speech.identity(route, voice)
-                        tts_stamp = route.route_stamp if route is not None else ""
-
-                        def _check_tts() -> None:
-                            require_credential("tts", tts_identity.credential_ref, tts_identity.credential_generation)
-                            require_speech_admission(tts_account, tts_identity)
-                            require_route_current(tts_account, "tts", tts_stamp)
-
-                        async def _authorize_tts_async() -> None:
-                            await asyncio.to_thread(_check_tts)
-
-                        _authorize_tts = _authorize_tts_async
-                        if any(policy.record_tts_usage is not None for policy in extensions.worker_policies()):
-                            tts_model = speech.model
-                            tts_route_id = route.route_id if route is not None else ""
-
-                            def _record_usage_off_the_audio_path(
-                                characters: int, cost_units: float | None, request_id: str | None,
-                            ) -> None:
-                                _report_tts_usage_in_background(TTSUsageReport(
-                                    account_id=tts_account, attempt_id=uuid.uuid4().hex,
-                                    provider="elevenlabs", model=tts_model,
-                                    credential_ref=tts_identity.credential_ref or "",
-                                    route_id=tts_route_id, route_stamp=tts_stamp, characters=characters,
-                                    provider_cost_units=cost_units, provider_request_id=request_id,
-                                ))
-
-                            _record_usage = _record_usage_off_the_audio_path
-                    from therapy.speech.providers import elevenlabs_before_request
-
-                    with elevenlabs_before_request(_authorize_tts), elevenlabs_usage(_record_usage):
-                        async with aclosing(
-                            speech.synthesize_stream(
-                                text, voice=voice, language=language,
-                                **({"speed": speed} if speed != 1.0 else {}),
-                            )
-                        ) as chunks:
-                            async for pcm in chunks:
-                                if _authorize_tts is not None:
-                                    await _authorize_tts()
-                                spoke = True
-                                yield await self._pcm_frame(pcm, speech.sample_rate, context_id)
-                    if spoke:
-                        return
-                except (SpeechProviderError, InferenceRouteUnavailable) as failure:
-                    if not spoke:
-                        permit_local = await _recheck_local_tts(permit_local)
-                    emit_event(
-                        "tts.provider_fallback",
-                        severity=logging.WARNING,
-                        component="voice",
-                        operation=speech.name,
-                        outcome="truncated" if spoke else "fallback" if permit_local else "text_only",
-                        error_type=failure.reason,
-                        http_status=failure.status if isinstance(failure, SpeechProviderError) else None,
+            spoke = external_spoke
+            if speech is not None and not local_spoke and (speech.available or spoke):
+                had_audio_context = self.audio_context_available(context_id)
+                keepalive_task: asyncio.Task[None] | None = (
+                    asyncio.create_task(
+                        self._keep_audio_context_alive(context_id, abort),
+                        name=f"therapy-tts-keepalive-{context_id}",
                     )
-                    if spoke:
-                        self._speech_cutoffs.add(context_id)
-                        yield _SynthesisTruncatedFrame(context_id=context_id)
-                        return
-            permit_local = await _recheck_local_tts(permit_local)
+                    if had_audio_context
+                    else None
+                )
+                try:
+                    try:
+                        if self._speech_context_is_aborted(context_id, abort):
+                            return
+                        if not speech.available:
+                            raise SpeechProviderError(speech.name, "provider_resting")
+                        voice = speech.voice_for(language, self._persona)
+                        _authorize_tts: Callable[[], Coroutine[object, object, None]] | None = None
+                        _record_usage: Callable[[int, float | None, str | None], None] | None = None
+                        if self._speech_account is not None and isinstance(speech, ElevenLabsProvider):
+                            from therapy.inference_routing import (
+                                require_credential,
+                                require_route_current,
+                                require_speech_admission,
+                            )
+
+                            tts_account = self._speech_account
+                            tts_identity = speech.identity(route, voice)
+                            tts_stamp = route.route_stamp if route is not None else ""
+
+                            def _check_tts() -> None:
+                                require_credential("tts", tts_identity.credential_ref, tts_identity.credential_generation)
+                                require_speech_admission(tts_account, tts_identity)
+                                require_route_current(tts_account, "tts", tts_stamp)
+
+                            async def _authorize_tts_async() -> None:
+                                await asyncio.to_thread(_check_tts)
+
+                            _authorize_tts = _authorize_tts_async
+                            if any(policy.record_tts_usage is not None for policy in extensions.worker_policies()):
+                                tts_model = speech.model
+                                tts_route_id = route.route_id if route is not None else ""
+
+                                def _record_usage_off_the_audio_path(
+                                    characters: int, cost_units: float | None, request_id: str | None,
+                                ) -> None:
+                                    _report_tts_usage_in_background(TTSUsageReport(
+                                        account_id=tts_account, attempt_id=uuid.uuid4().hex,
+                                        provider="elevenlabs", model=tts_model,
+                                        credential_ref=tts_identity.credential_ref or "",
+                                        route_id=tts_route_id, route_stamp=tts_stamp, characters=characters,
+                                        provider_cost_units=cost_units, provider_request_id=request_id,
+                                    ))
+
+                                _record_usage = _record_usage_off_the_audio_path
+                        from therapy.speech.providers import elevenlabs_before_request
+
+                        before_request_hook: Callable[[], Awaitable[None]] | None = _authorize_tts
+                        if isinstance(speech, ElevenLabsProvider):
+                            from therapy.inference_routing import require_credential
+
+                            hook_identity = speech.identity(route, voice)
+                            raw_authorize = _authorize_tts
+
+                            async def _guarded_before_request() -> None:
+                                if self._speech_context_is_aborted(context_id, abort):
+                                    raise _SpeechAborted
+                                if raw_authorize is not None:
+                                    await raw_authorize()
+                                else:
+                                    await asyncio.to_thread(
+                                        require_credential,
+                                        "tts",
+                                        hook_identity.credential_ref,
+                                        hook_identity.credential_generation,
+                                    )
+                                if self._speech_context_is_aborted(context_id, abort):
+                                    raise _SpeechAborted
+
+                            before_request_hook = _guarded_before_request
+
+                        with elevenlabs_before_request(before_request_hook), elevenlabs_usage(_record_usage):
+                            if isinstance(speech, ElevenLabsProvider):
+                                el_chunks = chunk_elevenlabs_text(text)
+                                if not el_chunks:
+                                    return
+                                runway = self._context_runways.setdefault(
+                                    context_id, _ContextRunway()
+                                )
+                                try:
+                                    for chunk_idx, chunk_text in enumerate(el_chunks):
+                                        if self._speech_context_is_aborted(context_id, abort):
+                                            return
+                                        if had_audio_context and not self.audio_context_available(context_id):
+                                            if spoke:
+                                                self._speech_cutoffs.add(context_id)
+                                                yield _SynthesisTruncatedFrame(context_id=context_id)
+                                            return
+                                        if chunk_idx > 0:
+                                            if not await self._wait_for_elevenlabs_runway(
+                                                context_id, runway, abort
+                                            ):
+                                                return
+                                            if had_audio_context and not self.audio_context_available(context_id):
+                                                if spoke:
+                                                    self._speech_cutoffs.add(context_id)
+                                                    yield _SynthesisTruncatedFrame(context_id=context_id)
+                                                return
+                                            if not speech.available:
+                                                raise SpeechProviderError(
+                                                    speech.name, "provider_resting"
+                                                )
+                                        prev_chunk = (
+                                            el_chunks[chunk_idx - 1] if chunk_idx > 0 else None
+                                        )
+                                        next_chunk = (
+                                            el_chunks[chunk_idx + 1]
+                                            if chunk_idx + 1 < len(el_chunks)
+                                            else None
+                                        )
+                                        if prev_chunk is not None or next_chunk is not None:
+                                            stream = (
+                                                speech.synthesize_stream(
+                                                    chunk_text,
+                                                    voice=voice,
+                                                    language=language,
+                                                    speed=speed,
+                                                    previous_text=prev_chunk,
+                                                    next_text=next_chunk,
+                                                )
+                                                if speed != 1.0
+                                                else speech.synthesize_stream(
+                                                    chunk_text,
+                                                    voice=voice,
+                                                    language=language,
+                                                    previous_text=prev_chunk,
+                                                    next_text=next_chunk,
+                                                )
+                                            )
+                                        else:
+                                            stream = (
+                                                speech.synthesize_stream(
+                                                    chunk_text,
+                                                    voice=voice,
+                                                    language=language,
+                                                    speed=speed,
+                                                )
+                                                if speed != 1.0
+                                                else speech.synthesize_stream(
+                                                    chunk_text,
+                                                    voice=voice,
+                                                    language=language,
+                                                )
+                                            )
+                                        chunk_spoke = False
+                                        async with aclosing(stream) as pcm_chunks:
+                                            while True:
+                                                item = await _next_stream_chunk(pcm_chunks, abort)
+                                                if item is _StreamStop.ABORTED:
+                                                    return
+                                                if item is _StreamStop.END:
+                                                    break
+                                                if self._speech_context_is_aborted(context_id, abort):
+                                                    return
+                                                if _authorize_tts is not None:
+                                                    if (
+                                                        await _await_or_abort(_authorize_tts(), abort)
+                                                        is _StreamStop.ABORTED
+                                                    ):
+                                                        return
+                                                if self._speech_context_is_aborted(context_id, abort):
+                                                    return
+                                                if had_audio_context and not self.audio_context_available(context_id):
+                                                    if spoke:
+                                                        self._speech_cutoffs.add(context_id)
+                                                        yield _SynthesisTruncatedFrame(context_id=context_id)
+                                                    return
+                                                if len(item) < 2:
+                                                    continue
+                                                frame = await self._pcm_frame(
+                                                    item, speech.sample_rate, context_id
+                                                )
+                                                if self._speech_context_is_aborted(context_id, abort):
+                                                    return
+                                                chunk_spoke = True
+                                                spoke = True
+                                                external_spoke = True
+                                                self._external_spoke_contexts.add(context_id)
+                                                if speech.sample_rate > 0:
+                                                    runway.delivered(
+                                                        time.monotonic(),
+                                                        len(item) / (2 * speech.sample_rate),
+                                                    )
+                                                yield frame
+                                        if self._speech_context_is_aborted(context_id, abort):
+                                            return
+                                        if had_audio_context and not self.audio_context_available(context_id):
+                                            if spoke:
+                                                self._speech_cutoffs.add(context_id)
+                                                yield _SynthesisTruncatedFrame(context_id=context_id)
+                                            return
+                                        if not chunk_spoke and has_spoken_words(chunk_text):
+                                            raise SpeechProviderError(speech.name, "empty_audio")
+                                except _SpeechAborted:
+                                    return
+                            else:
+                                other_stream = (
+                                    speech.synthesize_stream(
+                                        text, voice=voice, language=language, speed=speed
+                                    )
+                                    if speed != 1.0
+                                    else speech.synthesize_stream(
+                                        text, voice=voice, language=language
+                                    )
+                                )
+                                async with aclosing(other_stream) as chunks:
+                                    while True:
+                                        item = await _next_stream_chunk(chunks, abort)
+                                        if item is _StreamStop.ABORTED:
+                                            return
+                                        if item is _StreamStop.END:
+                                            break
+                                        if self._speech_context_is_aborted(context_id, abort):
+                                            return
+                                        if _authorize_tts is not None:
+                                            if (
+                                                await _await_or_abort(_authorize_tts(), abort)
+                                                is _StreamStop.ABORTED
+                                            ):
+                                                return
+                                        if self._speech_context_is_aborted(context_id, abort):
+                                            return
+                                        if had_audio_context and not self.audio_context_available(context_id):
+                                            if spoke:
+                                                self._speech_cutoffs.add(context_id)
+                                                yield _SynthesisTruncatedFrame(context_id=context_id)
+                                            return
+                                        frame = await self._pcm_frame(
+                                            item, speech.sample_rate, context_id
+                                        )
+                                        if self._speech_context_is_aborted(context_id, abort):
+                                            return
+                                        spoke = True
+                                        external_spoke = True
+                                        self._external_spoke_contexts.add(context_id)
+                                        yield frame
+                        if spoke:
+                            return
+                    except (SpeechProviderError, InferenceRouteUnavailable) as failure:
+                        if self._speech_context_is_aborted(context_id, abort):
+                            return
+                        if not spoke:
+                            rechecked = await _await_or_abort(_recheck_local_tts(permit_local), abort)
+                            if (
+                                rechecked is _StreamStop.ABORTED
+                                or self._speech_context_is_aborted(context_id, abort)
+                            ):
+                                return
+                            permit_local = rechecked
+                        emit_event(
+                            "tts.provider_fallback",
+                            severity=logging.WARNING,
+                            component="voice",
+                            operation=speech.name,
+                            outcome="truncated" if spoke else "fallback" if permit_local else "text_only",
+                            error_type=failure.reason,
+                            http_status=failure.status if isinstance(failure, SpeechProviderError) else None,
+                        )
+                        if spoke:
+                            self._speech_cutoffs.add(context_id)
+                            yield _SynthesisTruncatedFrame(context_id=context_id)
+                            return
+                finally:
+                    if keepalive_task is not None:
+                        if not keepalive_task.done():
+                            keepalive_task.cancel()
+                        current = asyncio.current_task()
+                        cancelling_before = (
+                            current.cancelling() if current is not None else 0
+                        )
+                        try:
+                            await keepalive_task
+                        except asyncio.CancelledError:
+                            if (
+                                current is not None
+                                and current.cancelling() > cancelling_before
+                            ):
+                                raise
+            if self._speech_context_is_aborted(context_id, abort):
+                return
+            if spoke:
+                self._speech_cutoffs.add(context_id)
+                yield _SynthesisTruncatedFrame(context_id=context_id)
+                return
+            rechecked_local = await _await_or_abort(_recheck_local_tts(permit_local), abort)
+            if (
+                rechecked_local is _StreamStop.ABORTED
+                or self._speech_context_is_aborted(context_id, abort)
+            ):
+                return
+            permit_local = rechecked_local
             if not permit_local:
                 self._speech_cutoffs.add(context_id)
-                yield _SynthesisTruncatedFrame(context_id=context_id, text_only=True)
+                yield _SynthesisTruncatedFrame(
+                    context_id=context_id, text_only=not local_spoke
+                )
                 return
 
             kokoro_reported = False
@@ -5186,6 +5901,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                                 samples, sample_rate, context_id
                             )
                             if frame.audio:
+                                self._local_spoke_contexts.add(context_id)
                                 _report_kokoro_usage_once()
                             runway.delivered(
                                 time.monotonic(), samples.size / sample_rate
@@ -5226,6 +5942,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                     samples, sample_rate = item
                     frame = await self._audio_frame(samples, sample_rate, context_id)
                     if frame.audio:
+                        self._local_spoke_contexts.add(context_id)
                         _report_kokoro_usage_once()
                     yield frame
             finally:
@@ -5237,8 +5954,19 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            yield _SynthesisTruncatedFrame(context_id=context_id)
+            yield _SynthesisTruncatedFrame(
+                context_id=context_id, keep_partial_audio=not external_spoke
+            )
             yield ErrorFrame(error=f"Synthesis failed ({type(exc).__name__})")
+        finally:
+            if (
+                self._speech_aborts.get(context_id) is abort
+                and not abort.is_set()
+                and not self.audio_context_available(context_id)
+                and context_id != self._turn_context_id
+                and context_id not in self._context_consumers
+            ):
+                self._speech_aborts.pop(context_id, None)
 
     async def _push_tts_frames(
         self,
@@ -5249,6 +5977,9 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
     ) -> None:
         """Discard remaining aggregates after their response is cancelled."""
         if self._response_cancelled and not _standalone_tts.get():
+            return
+        call_epoch = _tts_call_epoch.get()
+        if call_epoch is not None and call_epoch != self._interruption_epoch:
             return
         await super()._push_tts_frames(
             src_frame,
@@ -5263,6 +5994,10 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         generator: AsyncGenerator[Frame | None, None],
     ) -> bool:
         """Consume stock Kokoro output in one cancellable context task."""
+        if self._speech_context_is_aborted(context_id):
+            await generator.aclose()
+            return False
+        self._speech_aborts.setdefault(context_id, asyncio.Event())
         if (not _is_standalone_tts(context_id)
                 and context_id not in self._context_executions and self._execution_queue):
             execution = self._execution_queue.popleft()
@@ -5290,6 +6025,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 return False
             raise
         finally:
+            if not consumer.done():
+                consumer.cancel()
             if self._context_consumers.get(context_id) is consumer:
                 self._context_consumers.pop(context_id, None)
 
@@ -5302,7 +6039,10 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             self._execution_turns.pop(execution_id, None)
         self._context_runways.pop(context_id, None)
         self._context_speeds.pop(context_id, None)
+        self._speech_aborts.pop(context_id, None)
         self._speech_cutoffs.discard(context_id)
+        self._external_spoke_contexts.discard(context_id)
+        self._local_spoke_contexts.discard(context_id)
         await super().on_audio_context_completed(context_id)
 
     async def process_ttfa_metrics(self, frame: TTSAudioRawFrame) -> None:
@@ -7040,6 +7780,7 @@ class _CancelSynthesisFrame(SystemFrame):
     synthesis_released: bool = False
     synthesis_delegated: bool = False
     synthesis_let_go: asyncio.Future[None] | None = None
+    canonical_key: str | None = None
 
 
 #: What a TTS context's request is, as its supervisor hears it: the service's
@@ -7065,6 +7806,7 @@ class _SynthesisTruncatedFrame(ControlFrame):
 
     context_id: str
     text_only: bool = False
+    keep_partial_audio: bool = False
 
 
 @dataclass
@@ -7309,6 +8051,10 @@ def _canonical_reply_response_frames(
     )
 
 
+_CANONICAL_INTERRUPTED: Final = "therapy.canonical_interrupted"
+_CANONICAL_REPLY_KEY: Final = "therapy.canonical_reply_key"
+
+
 def _canonical_reply_recovery(frame: Frame) -> VoiceReplyRecovery | None:
     """Read a validated canonical recovery identity from a response frame."""
     if isinstance(
@@ -7316,6 +8062,26 @@ def _canonical_reply_recovery(frame: Frame) -> VoiceReplyRecovery | None:
         (_CanonicalReplyStartFrame, _CanonicalReplyTextFrame, _CanonicalReplyEndFrame),
     ):
         return frame.recovery
+    return None
+
+
+def _canonical_key_for_recovery(recovery: VoiceReplyRecovery | None) -> str | None:
+    if recovery is None:
+        return None
+    return f"{recovery.assistant_turn_id}:{recovery.claim_token}"
+
+
+def _canonical_reply_key(frame: Frame) -> str | None:
+    """Map canonical reply frames and their synthesis executions to one key."""
+    recovery = _canonical_reply_recovery(frame)
+    if recovery is not None:
+        return _canonical_key_for_recovery(recovery)
+    if isinstance(frame, _SynthesisExecutionFrame):
+        if frame.turn_id is not None and frame.claim_token is not None:
+            return f"{frame.turn_id}:{frame.claim_token}"
+        tagged = frame.metadata.get(_CANONICAL_REPLY_KEY)
+        if isinstance(tagged, str):
+            return tagged
     return None
 
 
@@ -10579,6 +11345,7 @@ class BotTextRelay(FrameProcessor):
         self._recorder = recorder
         self._buffering = False
         self._buffered_start: LLMFullResponseStartFrame | None = None
+        self._reply_recovery: VoiceReplyRecovery | None = None
         self._reply_in_flight = False
         #: The model has finished but its reply is still being stored and handed
         #: downstream; an owner leaving now still has an answer coming.
@@ -10600,6 +11367,14 @@ class BotTextRelay(FrameProcessor):
         self._reply_language: str | None = None
         #: See `_begin_reply`, which is the only other place this is set.
         self._timed_first_word = False
+        self._canonical_epoch = 0
+        self._canonical_reply_epochs: dict[str, int] = {}
+        self._interrupted_canonical_keys = _CancelledExecutions()
+        self._seen_canonical_interruptions: set[int] = set()
+        #: Canonical replies suspended inside a relay await (e.g. `_record`,
+        #: `_set_tts_language`, or `push_frame` of downstream frames), NOT
+        #: merely queued/buffered awaiting their own `_CanonicalReplyEndFrame`.
+        self._active_canonical_keys: set[str] = set()
 
     @property
     def reply_in_flight(self) -> bool:
@@ -10625,6 +11400,30 @@ class BotTextRelay(FrameProcessor):
         ahead of its record (`may_stream` false)."""
         return not self._may_stream()
 
+    def _advance_canonical_epoch(self, interruption: Frame | None = None) -> None:
+        if (
+            interruption is not None
+            and id(interruption) in self._seen_canonical_interruptions
+        ):
+            self._seen_canonical_interruptions.discard(id(interruption))
+            return
+        self._canonical_epoch += 1
+        for key, epoch in list(self._canonical_reply_epochs.items()):
+            if epoch < self._canonical_epoch and key in self._active_canonical_keys:
+                self._interrupted_canonical_keys.add(key)
+                self._canonical_reply_epochs.pop(key, None)
+
+    def _bind_canonical_key(self, frame: Frame) -> str | None:
+        key = _canonical_reply_key(frame)
+        if key is not None and key not in self._interrupted_canonical_keys:
+            self._canonical_reply_epochs.setdefault(key, self._canonical_epoch)
+        return key
+
+    def _canonical_is_interrupted(self, key: str | None) -> bool:
+        if key is None:
+            return False
+        return key in self._interrupted_canonical_keys
+
     async def queue_frame(
         self,
         frame: Frame,
@@ -10636,11 +11435,15 @@ class BotTextRelay(FrameProcessor):
         if direction == FrameDirection.DOWNSTREAM:
             if isinstance(frame, InterruptionFrame):
                 self._ends_ahead_of[id(frame)] = tuple(self._ends_queued)
-            elif (
-                isinstance(frame, LLMFullResponseEndFrame)
-                and (generation := _reply_generation(frame)) is not None
-            ):
-                self._ends_queued.append(generation)
+                self._advance_canonical_epoch()
+                self._seen_canonical_interruptions.add(id(frame))
+            else:
+                self._bind_canonical_key(frame)
+                if (
+                    isinstance(frame, LLMFullResponseEndFrame)
+                    and (generation := _reply_generation(frame)) is not None
+                ):
+                    self._ends_queued.append(generation)
         await super().queue_frame(frame, direction, callback)
 
     def _report_flushed_ends(self, interruption: InterruptionFrame) -> None:
@@ -10707,9 +11510,18 @@ class BotTextRelay(FrameProcessor):
         self._withheld = False
         self._spoken_chars = 0
         self._reply_language = None
+        self._reply_recovery = None
         #: Whether the clock has been told the model started writing. The `llm`
         #: stage is that first word arriving, and only the first one is it.
         self._timed_first_word = False
+
+    def _text_frame(
+        self, text: str, recovery: VoiceReplyRecovery | None = None
+    ) -> LLMTextFrame:
+        resolved = recovery or self._reply_recovery
+        if resolved is not None:
+            return _CanonicalReplyTextFrame(text=text, recovery=resolved)
+        return LLMTextFrame(text=text)
 
     def _finished_sentence(self, pending: str) -> str | None:
         """The part of what has arrived that is safe to start saying, if any."""
@@ -10749,11 +11561,37 @@ class BotTextRelay(FrameProcessor):
             self._withheld = True
             return
         self._reply_language = actual
-        await self._set_tts_language(actual, direction)
-        if self._buffered_start is not None:
-            await self.push_frame(self._buffered_start, direction)
-            self._buffered_start = None
-        await self.push_frame(LLMTextFrame(text=opening), direction)
+        buffered_start = self._buffered_start
+        recovery = self._reply_recovery or (
+            _canonical_reply_recovery(buffered_start)
+            if buffered_start is not None
+            else None
+        )
+        canonical_key = _canonical_key_for_recovery(recovery)
+        if self._canonical_is_interrupted(canonical_key):
+            return
+        if canonical_key is not None:
+            self._active_canonical_keys.add(canonical_key)
+        try:
+            await self._set_tts_language(actual, direction)
+            if self._canonical_is_interrupted(canonical_key):
+                return
+            if buffered_start is not None:
+                if self._buffered_start is buffered_start:
+                    self._buffered_start = None
+                await self.push_frame(buffered_start, direction)
+            if self._canonical_is_interrupted(canonical_key):
+                return
+            resolved = recovery or self._reply_recovery
+            opening_frame: LLMTextFrame = (
+                _CanonicalReplyTextFrame(text=opening, recovery=resolved)
+                if resolved is not None
+                else LLMTextFrame(text=opening)
+            )
+            await self.push_frame(opening_frame, direction)
+        finally:
+            if canonical_key is not None:
+                self._active_canonical_keys.discard(canonical_key)
         # The hold is over: everything since the model's first word was this
         # relay waiting for a sentence long enough to read the language off.
         self._turn_clock.mark("reply_gate")
@@ -10772,14 +11610,28 @@ class BotTextRelay(FrameProcessor):
         )
         self._tts_started_at = clock.now()
 
-    async def _say_what_is_left(self, direction: FrameDirection) -> bool:
+    async def _say_what_is_left(
+        self,
+        direction: FrameDirection,
+        *,
+        recovery: VoiceReplyRecovery | None = None,
+    ) -> bool:
         """Send on the part of the reply that has arrived but not gone out."""
+        canonical_key = _canonical_key_for_recovery(recovery or self._reply_recovery)
+        if self._canonical_is_interrupted(canonical_key):
+            return False
         pending = "".join(self._parts)
         unsaid = pending[self._spoken_chars :]
         self._spoken_chars = len(pending)
         if not unsaid:
             return False
-        await self.push_frame(LLMTextFrame(text=unsaid), direction)
+        resolved = recovery or self._reply_recovery
+        unsaid_frame: LLMTextFrame = (
+            _CanonicalReplyTextFrame(text=unsaid, recovery=resolved)
+            if resolved is not None
+            else LLMTextFrame(text=unsaid)
+        )
+        await self.push_frame(unsaid_frame, direction)
         return True
 
     async def _finish_spoken_reply(
@@ -10822,9 +11674,29 @@ class BotTextRelay(FrameProcessor):
                 "outcome": "success" if text else "incomplete",
             },
         )
+        recovery = _canonical_reply_recovery(frame) or self._reply_recovery
+        canonical_key = _canonical_key_for_recovery(recovery)
+        if self._canonical_is_interrupted(canonical_key):
+            frame.skip_tts = True
+            frame.metadata[_CANONICAL_INTERRUPTED] = True
+            if canonical_key is not None:
+                self._canonical_reply_epochs.pop(canonical_key, None)
+            await self.push_frame(frame, direction)
+            self._tts_started_at = None
+            self._begin_reply()
+            return
         persisted = await self._record(text, frame)
         # TTS may still have text to synthesize when the end frame flushes it.
         await self._set_tts_language(spoken_language, direction)
+        if self._canonical_is_interrupted(canonical_key):
+            frame.skip_tts = True
+            frame.metadata[_CANONICAL_INTERRUPTED] = True
+            if canonical_key is not None:
+                self._canonical_reply_epochs.pop(canonical_key, None)
+            await self.push_frame(frame, direction)
+            self._tts_started_at = None
+            self._begin_reply()
+            return
         if isinstance(persisted, SupersededReply):
             # Another answer to the turn is the one stored: say no more of this one,
             # and give the page that answer in its place.
@@ -10872,7 +11744,7 @@ class BotTextRelay(FrameProcessor):
                 self._parked_answer_handed_on(generation)
         _count_data_channel("transcript", "sent")
         _record_reply_words_sent(text)
-        await self._say_what_is_left(direction)
+        await self._say_what_is_left(direction, recovery=_canonical_reply_recovery(frame))
         await self.push_frame(frame, direction)
         # The tail has reached the peer: this reply's audio episode is done.
         # Its duration is the whole speak turn, from the opening sentence out to
@@ -10923,9 +11795,16 @@ class BotTextRelay(FrameProcessor):
             isinstance(frame, InterruptionFrame)
             and direction == FrameDirection.DOWNSTREAM
         ):
+            self._advance_canonical_epoch(frame)
             self._report_flushed_ends(frame)
             if self._interrupted is not None:
                 self._interrupted(id(frame))
+        elif isinstance(frame, (CancelFrame, EndFrame)):
+            self._canonical_epoch += 1
+            self._canonical_reply_epochs.clear()
+            self._active_canonical_keys.clear()
+            self._seen_canonical_interruptions.clear()
+            self._interrupted_canonical_keys.forget_at(frame)
         # An error belongs here with the three that stop a reply, because it
         # stops one too: the model's connection drops, this frame comes down the
         # pipeline, and without it the reply is in flight for the rest of the
@@ -11004,12 +11883,21 @@ class BotTextRelay(FrameProcessor):
             return
 
         if isinstance(frame, LLMFullResponseStartFrame):
+            canonical_key = self._bind_canonical_key(frame)
+            if self._canonical_is_interrupted(canonical_key):
+                return
             self._reply_sequence += 1
             self._reply_in_flight = True
             self._begin_reply()
             self._buffered_start = frame
+            self._reply_recovery = _canonical_reply_recovery(frame)
             return
         elif isinstance(frame, LLMTextFrame):
+            canonical_key = self._bind_canonical_key(frame) or _canonical_key_for_recovery(
+                self._reply_recovery
+            )
+            if self._canonical_is_interrupted(canonical_key):
+                return
             if not self._reply_in_flight:
                 self._reply_sequence += 1
             if not self._timed_first_word:
@@ -11019,6 +11907,8 @@ class BotTextRelay(FrameProcessor):
                 self._timed_first_word = True
                 self._turn_clock.mark("llm")
             self._reply_in_flight = True
+            if self._reply_recovery is None:
+                self._reply_recovery = _canonical_reply_recovery(frame)
             self._parts.append(frame.text)
             # Some Pipecat providers omit FullResponseStart; never let an
             # unvalidated chunk reach TTS in that framing variant.
@@ -11030,228 +11920,368 @@ class BotTextRelay(FrameProcessor):
                 # because the cut after that opening sentence usually lands
                 # mid-whitespace and the words either side of it have to stay
                 # apart — "necessary.How did" is not what anyone wrote.
+                recovery = _canonical_reply_recovery(frame) or self._reply_recovery
                 await self._set_tts_language(
                     self._reply_language or DEFAULT_LANGUAGE, direction
                 )
-                await self._say_what_is_left(direction)
+                await self._say_what_is_left(direction, recovery=recovery)
                 return
             if not self._withheld and self._may_stream():
                 await self._start_speaking_if_ready(direction)
             return
         elif isinstance(frame, LLMFullResponseEndFrame):
+            buffered_start = self._buffered_start
+            recovery = (
+                _canonical_reply_recovery(frame)
+                or (
+                    _canonical_reply_recovery(buffered_start)
+                    if buffered_start is not None
+                    else None
+                )
+                or self._reply_recovery
+            )
+            canonical_key = self._bind_canonical_key(frame) or _canonical_key_for_recovery(
+                recovery
+            )
             self._reply_in_flight = False
             # The answer is written. Speaking it is the voice's work and not
             # the model's, so anything held back for the owner's sake has the
             # machine again from here.
             attention.the_owner_was_answered()
-            text = "".join(self._parts).strip()
-            if self._speaking:
-                await self._finish_spoken_reply(text, frame, direction)
-                return
-            self._parts = []
-            expected_language = self._get_language()
-            if expected_language not in LANGUAGE_ENUM:
-                expected_language = "en"
-            actual_language = label_language(text, fallback=expected_language)
-            # Two very different things used to be one comparison. A reply I
-            # cannot speak has to go, and so does one that ignores the language
-            # they asked me for outright. But with nothing pinned, the language
-            # I expected is only my guess at what they were speaking — and that
-            # guess is the half that gets Spanish wrong, hearing it as
-            # Portuguese. Their companion's real words outrank my guess: I say
-            # them, tagged honestly, rather than replacing them with a refusal
-            # that is both a lie and written in the language I got wrong.
-            pinned_language = self._get_pinned()
-            output_mismatch = actual_language not in LANGUAGE_ENUM or (
-                pinned_language is not None and actual_language != pinned_language
-            )
-            reply_language = expected_language if output_mismatch else actual_language
-            self._on_reply_language(reply_language)
-            output_text = text
-            if not output_text:
-                # The model returned nothing. That is my failure, not theirs,
-                # but from where they sit an empty answer and being ignored are
-                # the same thing — and they may have just said something hard
-                # out loud. So I say I am still here and ask again. The turn is
-                # still counted incomplete below, because it was: this keeps the
-                # owner company without telling the dashboards a story.
-                output_text = _EMPTY_REPLY_NOTES.get(
-                    reply_language, _EMPTY_REPLY_NOTES["en"]
-                )
-            if output_mismatch:
-                output_text = {
-                    "en": "I can reply only in English, Spanish, or Portuguese.",
-                    "es": "Solo puedo responder en inglés, español o portugués.",
-                    "pt": "Só posso responder em inglês, espanhol ou português.",
-                }.get(
-                    expected_language,
-                    "I can reply only in English, Spanish, or Portuguese.",
-                )
-            generation = _reply_generation(frame)
-            if (
-                output_text
-                and generation is not None
-                and self._hold_for_the_floor is not None
-                and self._hold_for_the_floor(
-                    generation, _StagedReply(self._buffered_start, output_text, frame)
-                )
-            ):
-                # The owner holds the floor: the finished words wait, unrecorded, never
-                # awaited here, where an interruption would cut their claim loose.
-                self._held_for_the_floor = generation
+            if self._canonical_is_interrupted(canonical_key):
+                frame.skip_tts = True
+                frame.metadata[_CANONICAL_INTERRUPTED] = True
+                if canonical_key is not None:
+                    self._canonical_reply_epochs.pop(canonical_key, None)
+                self._parts = []
                 self._buffering = False
                 self._buffered_start = None
+                self._reply_recovery = None
+                self._speaking = False
+                await self.push_frame(frame, direction)
                 return
-            from therapy.observability.model import (
-                LanguageGroup,
-                Modality,
-                normalize_enum,
-            )
-            from therapy.observability.telemetry import record_metric
+            if canonical_key is not None:
+                self._active_canonical_keys.add(canonical_key)
+            try:
+                await self._relay_response_end(
+                    frame, direction, buffered_start, recovery, canonical_key
+                )
+            finally:
+                if canonical_key is not None:
+                    self._active_canonical_keys.discard(canonical_key)
+            return
+        await self.push_frame(frame, direction)
 
+    async def _relay_response_end(
+        self,
+        frame: LLMFullResponseEndFrame,
+        direction: FrameDirection,
+        buffered_start: LLMFullResponseStartFrame | None,
+        recovery: VoiceReplyRecovery | None,
+        canonical_key: str | None,
+    ) -> None:
+        text = "".join(self._parts).strip()
+        if self._speaking:
+            await self._finish_spoken_reply(text, frame, direction)
+            return
+        self._parts = []
+        expected_language = self._get_language()
+        if expected_language not in LANGUAGE_ENUM:
+            expected_language = "en"
+        actual_language = label_language(text, fallback=expected_language)
+        # Two very different things used to be one comparison. A reply I
+        # cannot speak has to go, and so does one that ignores the language
+        # they asked me for outright. But with nothing pinned, the language
+        # I expected is only my guess at what they were speaking — and that
+        # guess is the half that gets Spanish wrong, hearing it as
+        # Portuguese. Their companion's real words outrank my guess: I say
+        # them, tagged honestly, rather than replacing them with a refusal
+        # that is both a lie and written in the language I got wrong.
+        pinned_language = self._get_pinned()
+        output_mismatch = actual_language not in LANGUAGE_ENUM or (
+            pinned_language is not None and actual_language != pinned_language
+        )
+        reply_language = expected_language if output_mismatch else actual_language
+        self._on_reply_language(reply_language)
+        output_text = text
+        if not output_text:
+            # The model returned nothing. That is my failure, not theirs,
+            # but from where they sit an empty answer and being ignored are
+            # the same thing — and they may have just said something hard
+            # out loud. So I say I am still here and ask again. The turn is
+            # still counted incomplete below, because it was: this keeps the
+            # owner company without telling the dashboards a story.
+            output_text = _EMPTY_REPLY_NOTES.get(
+                reply_language, _EMPTY_REPLY_NOTES["en"]
+            )
+        if output_mismatch:
+            output_text = {
+                "en": "I can reply only in English, Spanish, or Portuguese.",
+                "es": "Solo puedo responder en inglés, español o portugués.",
+                "pt": "Só posso responder em inglês, espanhol ou português.",
+            }.get(
+                expected_language,
+                "I can reply only in English, Spanish, or Portuguese.",
+            )
+        generation = _reply_generation(frame)
+        if (
+            output_text
+            and generation is not None
+            and self._hold_for_the_floor is not None
+            and self._hold_for_the_floor(
+                generation, _StagedReply(self._buffered_start, output_text, frame)
+            )
+        ):
+            # The owner holds the floor: the finished words wait, unrecorded, never
+            # awaited here, where an interruption would cut their claim loose.
+            self._held_for_the_floor = generation
+            self._buffering = False
+            self._buffered_start = None
+            return
+        from therapy.observability.model import (
+            LanguageGroup,
+            Modality,
+            normalize_enum,
+        )
+        from therapy.observability.telemetry import record_metric
+
+        record_metric(
+            "therapy_conversation_turns_total",
+            1,
+            {
+                "modality": normalize_enum(
+                    self._get_modality(), Modality, Modality.UNKNOWN
+                ).value,
+                "language_group": normalize_enum(
+                    actual_language,
+                    LanguageGroup,
+                    LanguageGroup.UNKNOWN,
+                ).value,
+                "outcome": "success" if text else "incomplete",
+            },
+        )
+        if output_mismatch:
             record_metric(
-                "therapy_conversation_turns_total",
+                "therapy_language_transitions_total",
                 1,
-                {
-                    "modality": normalize_enum(
-                        self._get_modality(), Modality, Modality.UNKNOWN
-                    ).value,
-                    "language_group": normalize_enum(
-                        actual_language,
-                        LanguageGroup,
-                        LanguageGroup.UNKNOWN,
-                    ).value,
-                    "outcome": "success" if text else "incomplete",
-                },
+                {"kind": "reply_output", "outcome": "mismatch"},
             )
-            if output_mismatch:
-                record_metric(
-                    "therapy_language_transitions_total",
-                    1,
-                    {"kind": "reply_output", "outcome": "mismatch"},
-                )
-            persisted = await self._record(output_text, frame) if output_text else None
-            if isinstance(persisted, SupersededReply):
-                # Another answer to the turn is the one stored: this one is dropped
-                # whole, its words never shown, never spoken, never in the context,
-                # and the page is given the stored answer in its place.
-                await self.give_the_stored_answer(persisted)
-                self._buffering = False
-                self._buffered_start = None
-                return
-            if isinstance(persisted, WithdrawnReply):
-                # Let go of before its record: its turns are owed again or answered
-                # elsewhere, and none of its words is said, shown or stored.
-                self._buffering = False
-                self._buffered_start = None
-                return
-            parked: _ParkedReply | None = None
-            if isinstance(persisted, _ParkedReply):
-                parked, persisted = persisted, None
-            # The recording decision governs every completed reply.
-            expects_audio = (
-                persisted.expects_audio
-                if persisted is not None
-                else parked is not None and parked.expects_audio
-            )
-            if persisted is not None:
-                output_text = persisted.text or output_text
-                reply_language = persisted.language or reply_language
-                # Which stored reply these words are, for the context's record of them.
-                frame.metadata[_STORED_REPLY] = persisted.id
-                if self._buffered_start is not None:
-                    self._buffered_start.metadata[_STORED_REPLY] = persisted.id
-            # The original start flag determined whether TTS handed an
-            # unfinished fragment into the context before the recorder set mute.
-            if (
-                expects_audio
-                or output_text != text
-                or (
-                    self._buffered_start is not None
-                    and self._buffered_start.skip_tts is not True
-                )
-            ):
-                frame.metadata.pop(_PARTIAL_DEADLINE, None)
-            frame.skip_tts = not expects_audio
+        persisted = await self._record(output_text, frame) if output_text else None
+        if isinstance(persisted, SupersededReply):
+            # Another answer to the turn is the one stored: this one is dropped
+            # whole, its words never shown, never spoken, never in the context,
+            # and the page is given the stored answer in its place.
+            await self.give_the_stored_answer(persisted)
+            self._buffering = False
+            self._buffered_start = None
+            return
+        if isinstance(persisted, WithdrawnReply):
+            # Let go of before its record: its turns are owed again or answered
+            # elsewhere, and none of its words is said, shown or stored.
+            self._buffering = False
+            self._buffered_start = None
+            return
+        parked: _ParkedReply | None = None
+        if isinstance(persisted, _ParkedReply):
+            parked, persisted = persisted, None
+        # The recording decision governs every completed reply.
+        expects_audio = (
+            persisted.expects_audio
+            if persisted is not None
+            else parked is not None and parked.expects_audio
+        )
+        if persisted is not None:
+            output_text = persisted.text or output_text
+            reply_language = persisted.language or reply_language
+            # Which stored reply these words are, for the context's record of them.
+            frame.metadata[_STORED_REPLY] = persisted.id
             if self._buffered_start is not None:
-                self._buffered_start.skip_tts = frame.skip_tts
-            await self._set_tts_language(reply_language, direction)
-            if output_text:
-                message: dict[str, object] = {
-                    "type": "transcript",
-                    "role": "assistant",
-                    "language": reply_language,
-                    "text": output_text,
-                    "pc_id": self._pc_id,
-                }
-                if frame.metadata.get(_SAFETY_ACTION) is True:
-                    message["safety_action"] = True
-                if persisted is not None:
-                    message.update(
-                        {
-                            "id": persisted.id,
-                            "session_id": persisted.session_id,
-                            "audio_pending": persisted.expects_audio,
-                            "_audio_claim": persisted.audio_claim,
-                            "_synthesis_id": persisted.synthesis_id,
-                        }
-                    )
-                    if persisted.retry_user_turn_id is not None:
-                        message["retry_user_turn_id"] = persisted.retry_user_turn_id
-                    if persisted.reply_to_voice_turn_ids:
-                        message["reply_to_voice_turn_ids"] = list(persisted.reply_to_voice_turn_ids)
-                    self._answer_handed_on()
-                intake_deadline_turn = frame.metadata.get("therapy.intake_deadline_turn_id")
-                if isinstance(intake_deadline_turn, str):
-                    message["reply_to_voice_turn_ids"] = [intake_deadline_turn]
-                await self.push_frame(
-                    OutputTransportMessageUrgentFrame(message=message)
+                self._buffered_start.metadata[_STORED_REPLY] = persisted.id
+        # The original start flag determined whether TTS handed an
+        # unfinished fragment into the context before the recorder set mute.
+        if (
+            expects_audio
+            or output_text != text
+            or (
+                self._buffered_start is not None
+                and self._buffered_start.skip_tts is not True
+            )
+        ):
+            frame.metadata.pop(_PARTIAL_DEADLINE, None)
+        frame.skip_tts = not expects_audio
+        if buffered_start is not None:
+            buffered_start.skip_tts = frame.skip_tts
+        if self._canonical_is_interrupted(canonical_key):
+            frame.skip_tts = True
+            frame.metadata[_CANONICAL_INTERRUPTED] = True
+            if canonical_key is not None:
+                self._canonical_reply_epochs.pop(canonical_key, None)
+            self._buffering = False
+            self._buffered_start = None
+            self._reply_recovery = None
+            await self.push_frame(frame, direction)
+            return
+        await self._set_tts_language(reply_language, direction)
+        if self._canonical_is_interrupted(canonical_key):
+            frame.skip_tts = True
+            frame.metadata[_CANONICAL_INTERRUPTED] = True
+            if canonical_key is not None:
+                self._canonical_reply_epochs.pop(canonical_key, None)
+            self._buffering = False
+            self._buffered_start = None
+            self._reply_recovery = None
+            await self.push_frame(frame, direction)
+            return
+        if output_text:
+            message: dict[str, object] = {
+                "type": "transcript",
+                "role": "assistant",
+                "language": reply_language,
+                "text": output_text,
+                "pc_id": self._pc_id,
+            }
+            if frame.metadata.get(_SAFETY_ACTION) is True:
+                message["safety_action"] = True
+            if persisted is not None:
+                message.update(
+                    {
+                        "id": persisted.id,
+                        "session_id": persisted.session_id,
+                        "audio_pending": persisted.expects_audio,
+                        "_audio_claim": persisted.audio_claim,
+                        "_synthesis_id": persisted.synthesis_id,
+                    }
                 )
-                if persisted is None and self._parked_answer_handed_on is not None:
-                    generation = _reply_generation(frame)
-                    if generation is not None:
-                        self._parked_answer_handed_on(generation)
-                _count_data_channel("transcript", "sent")
-                _record_reply_words_sent(output_text)
-            if self._buffering:
-                execution: _SynthesisExecutionFrame | None = None
+                if persisted.retry_user_turn_id is not None:
+                    message["retry_user_turn_id"] = persisted.retry_user_turn_id
+                if persisted.reply_to_voice_turn_ids:
+                    message["reply_to_voice_turn_ids"] = list(persisted.reply_to_voice_turn_ids)
+                self._answer_handed_on()
+            intake_deadline_turn = frame.metadata.get("therapy.intake_deadline_turn_id")
+            if isinstance(intake_deadline_turn, str):
+                message["reply_to_voice_turn_ids"] = [intake_deadline_turn]
+            await self.push_frame(
+                OutputTransportMessageUrgentFrame(message=message)
+            )
+            if persisted is None and self._parked_answer_handed_on is not None:
+                generation = _reply_generation(frame)
+                if generation is not None:
+                    self._parked_answer_handed_on(generation)
+            _count_data_channel("transcript", "sent")
+            _record_reply_words_sent(output_text)
+        if self._buffering:
+            if self._canonical_is_interrupted(canonical_key):
                 if (
                     persisted is not None
                     and persisted.expects_audio
                     and persisted.synthesis_id is not None
                 ):
-                    execution = _SynthesisExecutionFrame(
-                        turn_id=persisted.id,
-                        claim_token=persisted.audio_claim,
-                        execution_id=persisted.synthesis_id,
-                        client_turn_id=persisted.client_turn_id,
-                    )
-                elif parked is not None and parked.expects_audio and output_text:
-                    execution = _SynthesisExecutionFrame(
-                        turn_id=None,
-                        claim_token=None,
-                        execution_id=f"live:{self._pc_id}:{uuid.uuid4().hex}",
-                        live_owner_id=self._pc_id,
-                    )
-                if execution is not None:
                     await self.push_frame(
-                        execution,
+                        _CancelSynthesisFrame(
+                            execution_id=persisted.synthesis_id,
+                            canonical_key=canonical_key,
+                        ),
                         direction,
                     )
-                    if self._synthesis_handed_on is not None:
-                        self._synthesis_handed_on(execution)
-                if self._buffered_start is not None:
-                    await self.push_frame(self._buffered_start, direction)
-                if output_text:
-                    text_frame = LLMTextFrame(text=output_text)
-                    text_frame.skip_tts = frame.skip_tts
-                    if frame.metadata.get(_PARTIAL_DEADLINE) is True:
-                        text_frame.append_to_context = False
-                    await self.push_frame(text_frame, direction)
-                await self.push_frame(frame, direction)
+                frame.skip_tts = True
+                frame.metadata[_CANONICAL_INTERRUPTED] = True
+                if canonical_key is not None:
+                    self._canonical_reply_epochs.pop(canonical_key, None)
                 self._buffering = False
                 self._buffered_start = None
+                self._reply_recovery = None
+                await self.push_frame(frame, direction)
                 return
+            execution: _SynthesisExecutionFrame | None = None
+            if (
+                persisted is not None
+                and persisted.expects_audio
+                and persisted.synthesis_id is not None
+            ):
+                execution = _SynthesisExecutionFrame(
+                    turn_id=persisted.id,
+                    claim_token=persisted.audio_claim,
+                    execution_id=persisted.synthesis_id,
+                    client_turn_id=persisted.client_turn_id,
+                )
+            elif parked is not None and parked.expects_audio and output_text:
+                execution = _SynthesisExecutionFrame(
+                    turn_id=None,
+                    claim_token=None,
+                    execution_id=f"live:{self._pc_id}:{uuid.uuid4().hex}",
+                    live_owner_id=self._pc_id,
+                )
+            if execution is not None:
+                if canonical_key is not None:
+                    execution.metadata[_CANONICAL_REPLY_KEY] = canonical_key
+                await self.push_frame(
+                    execution,
+                    direction,
+                )
+                if self._synthesis_handed_on is not None:
+                    self._synthesis_handed_on(execution)
+            if self._canonical_is_interrupted(canonical_key):
+                if execution is not None:
+                    await self.push_frame(
+                        _CancelSynthesisFrame(
+                            execution_id=execution.execution_id,
+                            canonical_key=canonical_key,
+                        ),
+                        direction,
+                    )
+                frame.skip_tts = True
+                frame.metadata[_CANONICAL_INTERRUPTED] = True
+                if canonical_key is not None:
+                    self._canonical_reply_epochs.pop(canonical_key, None)
+                self._buffering = False
+                self._buffered_start = None
+                self._reply_recovery = None
+                await self.push_frame(frame, direction)
+                return
+            if buffered_start is not None:
+                await self.push_frame(buffered_start, direction)
+            if self._canonical_is_interrupted(canonical_key):
+                if execution is not None:
+                    await self.push_frame(
+                        _CancelSynthesisFrame(
+                            execution_id=execution.execution_id,
+                            canonical_key=canonical_key,
+                        ),
+                        direction,
+                    )
+                frame.skip_tts = True
+                frame.metadata[_CANONICAL_INTERRUPTED] = True
+                if canonical_key is not None:
+                    self._canonical_reply_epochs.pop(canonical_key, None)
+                self._buffering = False
+                self._buffered_start = None
+                self._reply_recovery = None
+                await self.push_frame(frame, direction)
+                return
+            if output_text:
+                text_frame = self._text_frame(output_text, recovery)
+                text_frame.skip_tts = frame.skip_tts
+                if frame.metadata.get(_PARTIAL_DEADLINE) is True:
+                    text_frame.append_to_context = False
+                await self.push_frame(text_frame, direction)
+            if self._canonical_is_interrupted(canonical_key):
+                if execution is not None:
+                    await self.push_frame(
+                        _CancelSynthesisFrame(
+                            execution_id=execution.execution_id,
+                            canonical_key=canonical_key,
+                        ),
+                        direction,
+                    )
+                frame.skip_tts = True
+                frame.metadata[_CANONICAL_INTERRUPTED] = True
+            if canonical_key is not None:
+                self._canonical_reply_epochs.pop(canonical_key, None)
+            await self.push_frame(frame, direction)
+            self._buffering = False
+            self._buffered_start = None
+            self._reply_recovery = None
+            return
         await self.push_frame(frame, direction)
 
 
@@ -12971,6 +14001,7 @@ class _SynthesisBuffer:
     sample_rate: int = 24_000
     progressed_at: float = field(default_factory=lambda: time.monotonic())
     playout_truncated: bool = False
+    keep_partial_audio: bool = False
     text_only: bool = False
 
 
@@ -13093,6 +14124,12 @@ class AssistantVoiceArchiver(FrameProcessor):
         self._playout: _LiveAnswerPlayout | None = None
         self._transport_tts_start: TTSStartedFrame | None = None
         self._transport_tts_overlap = False
+
+    @staticmethod
+    def _discards_audio(context: _SynthesisBuffer) -> bool:
+        return context.text_only or (
+            context.playout_truncated and not context.keep_partial_audio
+        )
 
     def bind_live_playout(
         self, output: FrameProcessor, generation: Callable[[], str],
@@ -13292,8 +14329,18 @@ class AssistantVoiceArchiver(FrameProcessor):
             if isinstance(frame, _SynthesisTruncatedFrame):
                 context = self._contexts.get(frame.context_id)
                 if context is not None:
+                    allow_partial = (
+                        frame.keep_partial_audio
+                        and not frame.text_only
+                        and not context.text_only
+                    )
+                    context.keep_partial_audio = (
+                        allow_partial
+                        if not context.playout_truncated
+                        else (context.keep_partial_audio and allow_partial)
+                    )
                     context.playout_truncated = True
-                    context.text_only = frame.text_only
+                    context.text_only = context.text_only or frame.text_only
                     if self._playout is not None and self._playout.context is context:
                         await self._finish_playout(completed=False)
                 return
@@ -13349,7 +14396,8 @@ class AssistantVoiceArchiver(FrameProcessor):
                 ):
                     return
                 await self._note_playout_samples(context, frame)
-                context.chunks.append(frame.audio)
+                if not self._discards_audio(context):
+                    context.chunks.append(frame.audio)
                 context.sample_rate = frame.sample_rate
                 now = time.monotonic()
                 if frame.audio and now < context.progressed_at + _VOICE_HOLD_S:
@@ -13667,7 +14715,10 @@ class AssistantVoiceArchiver(FrameProcessor):
         execution_id = execution.execution_id
         task = self._flush_tasks.get(execution_id)
         if task is None:
-            buffered_bytes = sum(len(chunk) for chunk in context.chunks)
+            buffered_bytes = (
+                0 if self._discards_audio(context)
+                else sum(len(chunk) for chunk in context.chunks)
+            )
             predecessor = self._release_tail
             task = asyncio.create_task(
                 self._flush_owned(context, direction, predecessor),
@@ -13699,6 +14750,9 @@ class AssistantVoiceArchiver(FrameProcessor):
         """Persist and release one transcript independently of frame cancellation."""
         execution = context.execution
         execution_id = execution.execution_id
+        discard_audio = self._discards_audio(context)
+        if discard_audio:
+            context.chunks.clear()
         has_candidate_audio = bool(context.chunks)
         archived = False
         archive_failed = False
@@ -13721,14 +14775,27 @@ class AssistantVoiceArchiver(FrameProcessor):
                 )
             else:
                 archive_failed = not archived
-        text_settled = (
-            context.text_only and not has_candidate_audio and self._settle_text is not None
-            and await run_in_thread(WorkloadClass.REALTIME, self._settle_text, execution)
-        )
+        text_settled = False
+        if discard_audio and not has_candidate_audio and self._settle_text is not None:
+            try:
+                text_settled = await run_in_thread(
+                    WorkloadClass.REALTIME, self._settle_text, execution
+                )
+            except Exception as exc:
+                emit_event(
+                    "voice.reply_text_settle_failed",
+                    severity=logging.WARNING,
+                    component="voice",
+                    operation="settle_text",
+                    outcome="error",
+                    error_type=type(exc).__name__,
+                    turn_id=execution.client_turn_id,
+                )
         outcome = (
             "archived" if archived else
             "archive_failed" if archive_failed else
-            "text_only" if text_settled else "released_no_audio"
+            ("text_only" if context.text_only else "truncated") if text_settled else
+            "released_no_audio"
         )
         self._archive_outcomes[execution_id] = outcome
         await self._wait_for_predecessor(predecessor)
@@ -13937,7 +15004,7 @@ class AssistantVoiceArchiver(FrameProcessor):
         # signal here told a waiter its answer was safe when no answer existed,
         # which ended the wait early and let the cancel kill a reply that was
         # still streaming.
-        if has_audio or outcome == "text_only":
+        if has_audio or outcome in {"text_only", "truncated"}:
             self._note_answer_complete(execution)
 
     def _flush_finished(self, execution_id: str, finished: asyncio.Task[None]) -> None:

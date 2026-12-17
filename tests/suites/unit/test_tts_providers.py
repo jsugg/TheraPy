@@ -1059,21 +1059,37 @@ def test_every_context_teardown_forgets_its_speed_and_cutoff(monkeypatch: pytest
         for context_id in contexts:
             voice._context_speeds[context_id] = 0.85
             voice._speech_cutoffs.add(context_id)
+            voice._external_spoke_contexts.add(context_id)
+            voice._local_spoke_contexts.add(context_id)
+            voice._speech_aborts[context_id] = asyncio.Event()
 
     async def scenario() -> None:
-        remember("interrupted", "kept")
+        remember("completed", "interrupted", "kept")
+        await voice.on_audio_context_completed("completed")
+        assert voice._external_spoke_contexts == {"interrupted", "kept"}
+        assert voice._local_spoke_contexts == {"interrupted", "kept"}
+        assert set(voice._speech_aborts) == {"interrupted", "kept"}
         await voice.on_audio_context_interrupted("interrupted")
         assert voice._context_speeds == {"kept": 0.85}
         assert voice._speech_cutoffs == {"kept"}
+        assert voice._external_spoke_contexts == {"kept"}
+        assert voice._local_spoke_contexts == {"kept"}
+        assert set(voice._speech_aborts) == {"kept"}
         remember("aborted")
         await voice.reset_tts_path_state("abort", CancelFrame(), pipeline.FrameDirection.DOWNSTREAM)
         assert voice._context_speeds == {}
         assert voice._speech_cutoffs == set()
+        assert voice._external_spoke_contexts == set()
+        assert voice._local_spoke_contexts == set()
+        assert voice._speech_aborts == {}
         remember("cancelled")
         monkeypatch.setattr(pipeline.KokoroTTSService, "cancel", _noop_cancel)
         await voice.cancel(CancelFrame())
         assert voice._context_speeds == {}
         assert voice._speech_cutoffs == set()
+        assert voice._external_spoke_contexts == set()
+        assert voice._local_spoke_contexts == set()
+        assert voice._speech_aborts == {}
 
     asyncio.run(scenario())
 
@@ -1302,24 +1318,40 @@ def test_apostrophe_inside_angle_tag_does_not_stall_streamed_sentences(
     chunks: tuple[str, ...],
     first_sentence: str,
 ) -> None:
-    """An apostrophe like `<don't>` or `<don't rush>` is not an attribute quote
-    and must not stall subsequent sentences until flush()."""
+    """An apostrophe like `<don't>` or `<don't rush>` is not an attribute quote:
+    on Kokoro it must not stall subsequent sentences until flush(), and on
+    ElevenLabs the sanitizer must release it immediately while buffering the
+    whole reply until flush()."""
+    kokoro_voice = _delegated_voice(monkeypatch, _AnsweringSynthesis())
     recorder = _Recorder(_pcm(b"\x10\x00"))
-    voice, _synthesis = _live_voice(monkeypatch, recorder)
+    el_voice, _synthesis = _live_voice(monkeypatch, recorder)
 
-    async def scenario() -> list[str]:
-        before_flush: list[str] = []
+    async def scenario() -> tuple[list[str], list[str], str, str]:
+        kokoro_before_flush: list[str] = []
         for chunk in chunks:
-            async for agg in voice._text_aggregator.aggregate(chunk):
-                before_flush.append(agg.text)
-        assert voice._speech is not None
-        await voice._speech.aclose()
-        return before_flush
+            async for agg in kokoro_voice._text_aggregator.aggregate(chunk):
+                kokoro_before_flush.append(agg.text)
 
-    emitted_before_flush = asyncio.run(scenario())
-    assert len(emitted_before_flush) >= 2
-    assert emitted_before_flush[0] == first_sentence
-    assert emitted_before_flush[1] == "Second sentence."
+        el_before_flush: list[str] = []
+        for chunk in chunks:
+            async for agg in el_voice._text_aggregator.aggregate(chunk):
+                el_before_flush.append(agg.text)
+        el_agg = el_voice._text_aggregator
+        assert isinstance(el_agg, pipeline._MarkupSanitizingTextAggregator)
+        pending_after_feed = el_agg._sanitizer.buffered_text
+        flushed = await el_agg.flush()
+        assert flushed is not None
+        assert el_voice._speech is not None
+        await el_voice._speech.aclose()
+        return kokoro_before_flush, el_before_flush, pending_after_feed, flushed.text
+
+    kokoro_emitted, el_emitted, pending_after_feed, el_flushed = asyncio.run(scenario())
+    assert len(kokoro_emitted) >= 2
+    assert kokoro_emitted[0] == first_sentence
+    assert kokoro_emitted[1] == "Second sentence."
+    assert el_emitted == []
+    assert pending_after_feed == ""
+    assert el_flushed == f"{first_sentence} Second sentence. Tail"
 
 
 @pytest.mark.parametrize(
@@ -1499,15 +1531,8 @@ def test_comparisons_survive_and_unfinished_ssml_before_new_tag_is_dropped_on_bo
 ) -> None:
     """Compact comparisons like `If x<s then leave it alone.` must reach
     synthesis intact, while an unfinished SSML opener followed by another `<`
-    must be discarded on both ElevenLabs and the Kokoro fallback."""
-    # 1. ElevenLabs path
-    recorder = _Recorder(_pcm(b"\x10\x00"))
-    voice, _synthesis = _live_voice(monkeypatch, recorder)
-
-    # 2. Kokoro fallback path (ElevenLabs fails with 500 -> Kokoro speaks)
-    fallback_recorder = _Recorder(_refuse(500))
-    fallback_voice, fallback_synthesis = _live_voice(monkeypatch, fallback_recorder)
-
+    must be discarded on Kokoro primary (sentence-split), ElevenLabs primary
+    (whole-reply when <= 300 chars), and the ElevenLabs -> Kokoro fallback."""
     async def drive(target: Any, ctx: str) -> None:
         aggregated: list[str] = []
         for chunk in chunks:
@@ -1519,25 +1544,48 @@ def test_comparisons_survive_and_unfinished_ssml_before_new_tag_is_dropped_on_bo
         for sentence in aggregated:
             async for _ in target.run_tts(sentence, ctx):
                 pass
-        assert target._speech is not None
-        await target._speech.aclose()
+        if target._speech is not None:
+            await target._speech.aclose()
 
-    async def scenario() -> None:
+    async def scenario() -> tuple[list[str], list[str], list[str]]:
+        # 1. Kokoro primary path (sentence-by-sentence)
+        kokoro_synthesis = _AnsweringSynthesis()
+        kokoro_voice = _delegated_voice(monkeypatch, kokoro_synthesis)
+        await drive(kokoro_voice, "ctx-kokoro-primary")
+
+        # 2. ElevenLabs path (whole-reply aggregation, no micro-sentence split)
+        recorder = _Recorder(_pcm(b"\x10\x00"))
+        voice, _synthesis = _live_voice(monkeypatch, recorder)
         await drive(voice, "ctx-el")
-        await drive(fallback_voice, "ctx-kokoro")
 
-    asyncio.run(scenario())
-    assert [str(body["text"]) for body in _wire(recorder)] == expected
-    assert [request["text"] for request in fallback_synthesis.requests] == expected
+        # 3. Kokoro fallback path (ElevenLabs fails with 500 -> Kokoro speaks full reply)
+        fallback_recorder = _Recorder(_refuse(500))
+        fallback_voice, fallback_synthesis = _live_voice(monkeypatch, fallback_recorder)
+        await drive(fallback_voice, "ctx-kokoro-fallback")
+        return (
+            [request["text"] for request in kokoro_synthesis.requests],
+            [str(body["text"]) for body in _wire(recorder)],
+            [request["text"] for request in fallback_synthesis.requests],
+        )
+
+    kokoro_texts, el_texts, fallback_texts = asyncio.run(scenario())
+    joined = [" ".join(expected)] if expected else []
+    assert kokoro_texts == expected
+    assert el_texts == joined
+    assert fallback_texts == joined
 
 
 def test_long_streamed_paragraph_and_inline_s_emit_per_chunk_without_stalling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A >2,700-char `<p>...</p>` paragraph streamed sentence by sentence must
-    strip `<p>`/`</p>` and synthesize after EACH chunk (never stalling until a
-    later chunk or flush), AND `If x <s>z.` followed by two more sentences must
-    synthesize sentence-by-sentence on both ElevenLabs and the Kokoro fallback."""
+    strip `<p>`/`</p>` and synthesize after EACH chunk on Kokoro primary (never
+    stalling until flush), AND `If x <s>z.` followed by two more sentences must
+    synthesize sentence-by-sentence on Kokoro primary. On ElevenLabs, the
+    sanitizer must still release immediately (no pending tag buffer stall) while
+    `_WholeReplyTextAggregator` buffers until flush and smart-chunks the long
+    paragraph without dropping words; on chunk-0 failure, Kokoro speaks the full
+    sanitized reply."""
     # 1. 2,794-char streamed <p>...</p> paragraph (41 sentences, 1 per chunk)
     sentence = "Take one steady breath and let your shoulders drop slowly right now."
     sentences = [sentence] * 41
@@ -1551,20 +1599,41 @@ def test_long_streamed_paragraph_and_inline_s_emit_per_chunk_without_stalling(
     # 2. Complete `<s>` followed by two more sentences (must emit on chunk 2 & 3, before flush!)
     comp_chunks = ["If x <s>z.", " A new sentence.", " A third sentence."]
 
-    async def drive(
-        recorder: _Recorder, chunks: list[str], ctx: str, *, fallback: bool
+    async def drive_kokoro_primary(
+        chunks: list[str], ctx: str
     ) -> tuple[list[str], list[int]]:
-        voice, synthesis = _live_voice(monkeypatch, recorder)
+        synthesis = _AnsweringSynthesis()
+        voice = _delegated_voice(monkeypatch, synthesis)
         counts_after_chunk: list[int] = []
         for chunk in chunks:
             async for agg in voice._text_aggregator.aggregate(chunk):
                 async for _ in voice.run_tts(agg.text, ctx):
                     pass
+            counts_after_chunk.append(len(synthesis.requests))
+        flushed = await voice._text_aggregator.flush()
+        if flushed is not None and flushed.text:
+            async for _ in voice.run_tts(flushed.text, ctx):
+                pass
+        return [request["text"] for request in synthesis.requests], counts_after_chunk
+
+    async def drive_elevenlabs(
+        recorder: _Recorder, chunks: list[str], ctx: str, *, fallback: bool
+    ) -> tuple[list[str], list[int], list[str]]:
+        voice, synthesis = _live_voice(monkeypatch, recorder)
+        agg_wrapper = voice._text_aggregator
+        assert isinstance(agg_wrapper, pipeline._MarkupSanitizingTextAggregator)
+        counts_after_chunk: list[int] = []
+        pending_after_chunk: list[str] = []
+        for chunk in chunks:
+            async for agg in agg_wrapper.aggregate(chunk):
+                async for _ in voice.run_tts(agg.text, ctx):
+                    pass
+            pending_after_chunk.append(agg_wrapper._sanitizer.buffered_text)
             current = (
                 len(synthesis.requests) if fallback else len(_wire(recorder))
             )
             counts_after_chunk.append(current)
-        flushed = await voice._text_aggregator.flush()
+        flushed = await agg_wrapper.flush()
         if flushed is not None and flushed.text:
             async for _ in voice.run_tts(flushed.text, ctx):
                 pass
@@ -1575,31 +1644,51 @@ def test_long_streamed_paragraph_and_inline_s_emit_per_chunk_without_stalling(
             if fallback
             else [str(body["text"]) for body in _wire(recorder)]
         )
-        return texts, counts_after_chunk
+        return texts, counts_after_chunk, pending_after_chunk
 
-    async def scenario() -> dict[str, tuple[list[str], list[int]]]:
+    async def scenario() -> dict[str, Any]:
         return {
-            "el-para": await drive(_Recorder(_pcm(b"\x10\x00")), paragraph_chunks, "ctx-el-p", fallback=False),
-            "ko-para": await drive(_Recorder(_refuse(500)), paragraph_chunks, "ctx-ko-p", fallback=True),
-            "el-comp": await drive(_Recorder(_pcm(b"\x10\x00")), comp_chunks, "ctx-el-c", fallback=False),
-            "ko-comp": await drive(_Recorder(_refuse(500)), comp_chunks, "ctx-ko-c", fallback=True),
+            "ko-primary-para": await drive_kokoro_primary(paragraph_chunks, "ctx-kop-p"),
+            "ko-primary-comp": await drive_kokoro_primary(comp_chunks, "ctx-kop-c"),
+            "el-para": await drive_elevenlabs(_Recorder(_pcm(b"\x10\x00")), paragraph_chunks, "ctx-el-p", fallback=False),
+            "ko-fb-para": await drive_elevenlabs(_Recorder(_refuse(500)), paragraph_chunks, "ctx-kofb-p", fallback=True),
+            "el-comp": await drive_elevenlabs(_Recorder(_pcm(b"\x10\x00")), comp_chunks, "ctx-el-c", fallback=False),
+            "ko-fb-comp": await drive_elevenlabs(_Recorder(_refuse(500)), comp_chunks, "ctx-kofb-c", fallback=True),
         }
 
     results = asyncio.run(scenario())
 
-    # SimpleTextAggregator emits each sentence as soon as the next non-whitespace
-    # character arrives (chunk 2 emits sentence 1, ..., chunk 41 emits sentence 40).
-    expected_para_per_chunk = [0, *range(1, 41)]
-    for key in ("el-para", "ko-para"):
-        texts, counts = results[key]
-        assert texts == sentences
-        assert counts == expected_para_per_chunk
+    # Kokoro primary: SimpleTextAggregator emits each sentence as soon as the next
+    # non-whitespace character arrives (chunk 2 emits sentence 1, ..., chunk 41 emits sentence 40).
+    kp_texts, kp_counts = results["ko-primary-para"]
+    assert kp_texts == sentences
+    assert kp_counts == [0, *range(1, 41)]
+    kc_texts, kc_counts = results["ko-primary-comp"]
+    assert kc_counts == [0, 1, 2]
+    assert kc_texts == ["If x z.", "A new sentence.", "A third sentence."]
 
-    # Chunk 1 buffers "If x z.", chunk 2 emits it (count=1), chunk 3 emits "A new sentence." (count=2).
-    for key in ("el-comp", "ko-comp"):
-        texts, counts = results[key]
-        assert counts == [0, 1, 2]
-        assert texts == ["If x z.", "A new sentence.", "A third sentence."]
+    # ElevenLabs primary & fallback: sanitizer never stalls pending markup; whole reply
+    # flushes once, then ElevenLabs smart-chunks the 2,794-char paragraph (~285 chars/chunk)
+    # and keeps the 3-sentence short comparison in 1 chunk.
+    el_p_texts, el_p_counts, el_p_pending = results["el-para"]
+    assert el_p_counts == [0] * len(paragraph_chunks)
+    assert all(p == "" for p in el_p_pending)
+    assert " ".join(el_p_texts) == " ".join(sentences)
+    assert len(el_p_texts) < len(sentences)
+    assert all(100 <= len(t) <= 420 for t in el_p_texts)
+
+    kofb_p_texts, kofb_p_counts, _ = results["ko-fb-para"]
+    assert kofb_p_counts == [0] * len(paragraph_chunks)
+    assert kofb_p_texts == [" ".join(sentences)]
+
+    el_c_texts, el_c_counts, el_c_pending = results["el-comp"]
+    assert el_c_counts == [0, 0, 0]
+    assert all(p == "" for p in el_c_pending)
+    assert el_c_texts == ["If x z. A new sentence. A third sentence."]
+
+    kofb_c_texts, kofb_c_counts, _ = results["ko-fb-comp"]
+    assert kofb_c_counts == [0, 0, 0]
+    assert kofb_c_texts == ["If x z. A new sentence. A third sentence."]
 
 
 def test_markup_stream_sanitizer_is_chunk_invariant_and_neutralize_is_idempotent() -> None:

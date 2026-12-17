@@ -2607,12 +2607,24 @@ def test_cancel_without_running_consumer_releases_synthesis(
     service._cancelled_executions = pipeline._CancelledExecutions()  # pyright: ignore[reportPrivateUsage]
     service._first_audio_metrics = {}  # pyright: ignore[reportPrivateUsage]
     service._first_audio_context = None  # pyright: ignore[reportPrivateUsage]
+    service._speech_aborts = {}  # pyright: ignore[reportPrivateUsage]
+    service._speech_cutoffs = set()  # pyright: ignore[reportPrivateUsage]
+    service._external_spoke_contexts = set()  # pyright: ignore[reportPrivateUsage]
+    service._local_spoke_contexts = set()  # pyright: ignore[reportPrivateUsage]
+    service._interrupted_contexts = pipeline._CancelledExecutions()  # pyright: ignore[reportPrivateUsage]
     with monkeypatch.context() as delegated:
         delegated.setattr(pipeline, "_uses_inference_service", lambda: True)
         fresh = pipeline._SharedVoiceKokoroTTSService(  # pyright: ignore[reportPrivateUsage]
             settings=KokoroTTSSettings(voice="af_heart", language=Language.EN)
         )
-    fields = ("_first_audio_metrics", "_first_audio_context")
+    fields = (
+        "_first_audio_metrics",
+        "_first_audio_context",
+        "_speech_aborts",
+        "_speech_cutoffs",
+        "_external_spoke_contexts",
+        "_local_spoke_contexts",
+    )
     assert all(vars(service)[field] == vars(fresh)[field] for field in fields)
     pushed = _capture(monkeypatch, service)
     cancellation = pipeline._CancelSynthesisFrame(  # pyright: ignore[reportPrivateUsage]
