@@ -631,6 +631,25 @@ def test_fallback_giant_url_followed_by_prose_respects_hard_cap(
     assert "".join(chunk.replace(" ", "") for chunk in chunks) == para.replace(" ", "")
 
 
+def test_short_closing_paragraph_does_not_merge_past_hard_cap() -> None:
+    # 894-char single-sentence paragraph + "\n\n" + "Okay." = 901 chars > HARD_CAP_CHARS (900).
+    p_894 = ("word " * 178 + "end.").strip()
+    p_894 = p_894 + "x" * (894 - len(p_894))
+    assert len(p_894) == 894
+    reply = f"{p_894}\n\nOkay."
+    chunks = chunk_elevenlabs_text(reply)
+    assert all(len(c) <= HARD_CAP_CHARS for c in chunks), [len(c) for c in chunks]
+    assert chunks == [p_894, "Okay."]
+    assert _rejoined_words(chunks) == _words(reply)
+
+    # Exact 900-char boundary (893 + 2 + 5 == 900) still coalesces cleanly.
+    p_893 = p_894[:-1]
+    assert len(p_893) == 893
+    reply_fit = f"{p_893}\n\nOkay."
+    assert len(reply_fit) == HARD_CAP_CHARS
+    assert chunk_elevenlabs_text(reply_fit) == [reply_fit]
+
+
 # --- ElevenLabsProvider previous_text & next_text ----------------------------
 
 

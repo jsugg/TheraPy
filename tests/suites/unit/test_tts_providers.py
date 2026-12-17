@@ -1060,26 +1060,36 @@ def test_every_context_teardown_forgets_its_speed_and_cutoff(monkeypatch: pytest
             voice._context_speeds[context_id] = 0.85
             voice._speech_cutoffs.add(context_id)
             voice._external_spoke_contexts.add(context_id)
+            voice._local_spoke_contexts.add(context_id)
+            voice._speech_aborts[context_id] = asyncio.Event()
 
     async def scenario() -> None:
         remember("completed", "interrupted", "kept")
         await voice.on_audio_context_completed("completed")
         assert voice._external_spoke_contexts == {"interrupted", "kept"}
+        assert voice._local_spoke_contexts == {"interrupted", "kept"}
+        assert set(voice._speech_aborts) == {"interrupted", "kept"}
         await voice.on_audio_context_interrupted("interrupted")
         assert voice._context_speeds == {"kept": 0.85}
         assert voice._speech_cutoffs == {"kept"}
         assert voice._external_spoke_contexts == {"kept"}
+        assert voice._local_spoke_contexts == {"kept"}
+        assert set(voice._speech_aborts) == {"kept"}
         remember("aborted")
         await voice.reset_tts_path_state("abort", CancelFrame(), pipeline.FrameDirection.DOWNSTREAM)
         assert voice._context_speeds == {}
         assert voice._speech_cutoffs == set()
         assert voice._external_spoke_contexts == set()
+        assert voice._local_spoke_contexts == set()
+        assert voice._speech_aborts == {}
         remember("cancelled")
         monkeypatch.setattr(pipeline.KokoroTTSService, "cancel", _noop_cancel)
         await voice.cancel(CancelFrame())
         assert voice._context_speeds == {}
         assert voice._speech_cutoffs == set()
         assert voice._external_spoke_contexts == set()
+        assert voice._local_spoke_contexts == set()
+        assert voice._speech_aborts == {}
 
     asyncio.run(scenario())
 

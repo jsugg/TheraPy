@@ -527,11 +527,12 @@ def chunk_elevenlabs_text(
         threshold_chars=min_paragraph_chars,
         max_combined_chars=max_chunk_chars,
     )
-    # Pass 2: guarantee no isolated micro-chunk / orphan tail (< 100 chars) ever escapes.
+    # Pass 2: coalesce remaining micro-chunks / orphan tails (< 100 chars)
+    # with neighbors while strictly respecting `hard_cap_chars`.
     _coalesce_segments(
         segments,
         separators,
         threshold_chars=min_tail_chars,
-        max_combined_chars=None,
+        max_combined_chars=hard_cap_chars,
     )
     return segments

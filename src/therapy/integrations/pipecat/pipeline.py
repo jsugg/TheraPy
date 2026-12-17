@@ -75,7 +75,7 @@ from collections.abc import (
 )
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AsyncExitStack, aclosing, contextmanager, suppress
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
@@ -4285,6 +4285,7 @@ def _trim_native_audio(samples: NDArray[np.float32]) -> NDArray[np.float32]:
 
 _STANDALONE_TTS_PREFIX = "standalone-tts:"
 _standalone_tts = ContextVar("standalone_tts", default=False)
+_tts_call_epoch: ContextVar[int | None] = ContextVar("tts_call_epoch", default=None)
 
 
 def _is_standalone_tts(context_id: str | None) -> bool:
@@ -4504,6 +4505,9 @@ async def _await_or_abort[T](
         return _StreamStop.ABORTED
     work_task: asyncio.Task[T] = asyncio.create_task(awaitable)
     abort_task: asyncio.Task[bool] = asyncio.create_task(abort.wait())
+    current = asyncio.current_task()
+    cancelling_before = current.cancelling() if current is not None else 0
+    caller_cancelled = False
     try:
         done, _pending = await asyncio.wait(
             {work_task, abort_task}, return_when=asyncio.FIRST_COMPLETED
@@ -4511,22 +4515,48 @@ async def _await_or_abort[T](
         if abort_task in done or abort.is_set():
             if not work_task.done():
                 work_task.cancel()
-            with suppress(Exception, asyncio.CancelledError):
+            try:
                 await work_task
+            except asyncio.CancelledError:
+                if current is not None and current.cancelling() > cancelling_before:
+                    caller_cancelled = True
+                    raise
+            except Exception:
+                pass
+            if current is not None and current.cancelling() > cancelling_before:
+                caller_cancelled = True
+                raise asyncio.CancelledError
             return _StreamStop.ABORTED
         try:
             return work_task.result()
         except _SpeechAborted:
             return _StreamStop.ABORTED
+    except asyncio.CancelledError:
+        caller_cancelled = True
+        raise
     finally:
-        if not abort_task.done():
-            abort_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await abort_task
-        if not work_task.done():
-            work_task.cancel()
-            with suppress(Exception, asyncio.CancelledError):
-                await work_task
+        pending = {child for child in (abort_task, work_task) if not child.done()}
+        for child in pending:
+            child.cancel()
+        if pending:
+            try:
+                await asyncio.wait(pending)
+            except asyncio.CancelledError:
+                caller_cancelled = True
+                for child in pending:
+                    if not child.done():
+                        child.cancel()
+                raise
+        for child in (abort_task, work_task):
+            if child.done() and not child.cancelled():
+                with suppress(Exception):
+                    child.exception()
+        if (
+            not caller_cancelled
+            and current is not None
+            and current.cancelling() > cancelling_before
+        ):
+            raise asyncio.CancelledError
 
 
 async def _next_stream_chunk(
@@ -4606,7 +4636,10 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         self._context_speeds: dict[str, float] = {}
         self._speech_cutoffs: set[str] = set()
         self._external_spoke_contexts: set[str] = set()
+        self._local_spoke_contexts: set[str] = set()
         self._speech_aborts: dict[str, asyncio.Event] = {}
+        self._interrupted_contexts = _CancelledExecutions()
+        self._interruption_epoch = 0
         self._elevenlabs_pacing_lead_s: float = _ELEVENLABS_PACING_LEAD_S
         if _uses_inference_service():
             self._initialize_delegated_voice(settings)
@@ -4671,9 +4704,78 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         )
         self._resampler = create_stream_resampler()
 
+    async def on_turn_context_created(self, context_id: str) -> None:
+        await super().on_turn_context_created(context_id)
+        self._speech_aborts.setdefault(context_id, asyncio.Event())
+
+    async def on_turn_context_completed(self) -> None:
+        context_id = self._turn_context_id
+        await super().on_turn_context_completed()
+        if context_id is not None and not self.audio_context_available(context_id):
+            self._speech_aborts.pop(context_id, None)
+
     async def create_audio_context(self, context_id: str) -> None:
+        if self._speech_context_is_aborted(context_id):
+            return
         await super().create_audio_context(context_id)
         self._first_audio_context = context_id
+        self._speech_aborts.setdefault(context_id, asyncio.Event())
+
+    def _active_speech_context_ids(self) -> set[str]:
+        active: set[str] = set(self._speech_aborts)
+        active.update(self._context_executions)
+        active.update(self._context_consumers)
+        active.update(self.get_audio_contexts())
+        for candidate in (
+            self._turn_context_id,
+            self._first_audio_context,
+            self.get_active_audio_context_id(),
+        ):
+            if candidate is not None:
+                active.add(candidate)
+        return active
+
+    def _abort_active_speech_contexts(self) -> None:
+        self._interruption_epoch += 1
+        for ctx_id in self._active_speech_context_ids():
+            self._interrupted_contexts.add(ctx_id)
+            self._speech_cutoffs.add(ctx_id)
+        for abort in self._speech_aborts.values():
+            abort.set()
+
+    def _speech_context_is_aborted(
+        self, context_id: str, abort: asyncio.Event | None = None
+    ) -> bool:
+        if abort is not None and abort.is_set():
+            return True
+        existing = self._speech_aborts.get(context_id)
+        if existing is not None and existing.is_set():
+            return True
+        if (
+            context_id in self._speech_cutoffs
+            or context_id in self._interrupted_contexts
+            or context_id in self._cancelled_contexts
+        ):
+            return True
+        call_epoch = _tts_call_epoch.get()
+        return call_epoch is not None and call_epoch != self._interruption_epoch
+
+    async def _keep_audio_context_alive(
+        self, context_id: str, abort: asyncio.Event
+    ) -> None:
+        """Keep Pipecat's audio context open during slow external admission/reads."""
+        keepalive_s = max(
+            0.005,
+            min(self._stop_frame_timeout_s / 3.0, _ELEVENLABS_PACING_KEEPALIVE_S),
+        )
+        while True:
+            if self._speech_context_is_aborted(context_id, abort):
+                return
+            if not self.audio_context_available(context_id):
+                return
+            self._refresh_audio_context(context_id)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(abort.wait(), timeout=keepalive_s)
 
     async def start_ttfb_metrics(self, *, start_time: float | None = None) -> None:
         context_id = self._first_audio_context
@@ -4713,6 +4815,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         await super().remove_audio_context(context_id)
 
     async def on_audio_context_interrupted(self, context_id: str) -> None:
+        self._interrupted_contexts.add(context_id)
         if (abort := self._speech_aborts.pop(context_id, None)) is not None:
             abort.set()
         self._discard_context_ttfb_metrics(context_id)
@@ -4720,9 +4823,12 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         self._context_speeds.pop(context_id, None)
         self._speech_cutoffs.discard(context_id)
         self._external_spoke_contexts.discard(context_id)
+        self._local_spoke_contexts.discard(context_id)
         await super().on_audio_context_interrupted(context_id)
 
     async def cancel(self, frame: CancelFrame) -> None:
+        self._interruption_epoch += 1
+        self._interrupted_contexts.forget_at(frame)
         for abort in self._speech_aborts.values():
             abort.set()
         self._speech_aborts.clear()
@@ -4732,19 +4838,21 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         self._context_speeds.clear()
         self._speech_cutoffs.clear()
         self._external_spoke_contexts.clear()
+        self._local_spoke_contexts.clear()
         await super().cancel(frame)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         """Bind durable executions and release only their cancelled context."""
         if direction == FrameDirection.DOWNSTREAM:
             if isinstance(frame, InterruptionFrame):
-                for abort in self._speech_aborts.values():
-                    abort.set()
+                self._abort_active_speech_contexts()
             if isinstance(frame, TTSSpeakFrame):
                 standalone = _standalone_tts.set(True)
+                call_epoch = _tts_call_epoch.set(self._interruption_epoch)
                 try:
                     await super().process_frame(frame, direction)
                 finally:
+                    _tts_call_epoch.reset(call_epoch)
                     _standalone_tts.reset(standalone)
                 return
             if isinstance(frame, _SynthesisExecutionFrame):
@@ -4758,6 +4866,8 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 context_id = self._execution_contexts.get(frame.execution_id)
                 if context_id is not None:
                     self._discard_context_ttfb_metrics(context_id)
+                    self._interrupted_contexts.add(context_id)
+                    self._speech_cutoffs.add(context_id)
                     if (abort := self._speech_aborts.pop(context_id, None)) is not None:
                         abort.set()
                 if context_id is None and self._drop_queued(frame.execution_id):
@@ -4801,12 +4911,21 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 await self.push_frame(frame, direction)
                 if remove_context:
                     if context_id is not None:
+                        self._speech_cutoffs.discard(context_id)
                         self._external_spoke_contexts.discard(context_id)
+                        self._local_spoke_contexts.discard(context_id)
                     await self.remove_audio_context(context_id)
                 return
+        epoch_token: Token[int | None] | None = None
+        if direction == FrameDirection.DOWNSTREAM and isinstance(
+            frame, (LLMFullResponseEndFrame, EndFrame, TextFrame, AggregatedTextFrame)
+        ):
+            epoch_token = _tts_call_epoch.set(self._interruption_epoch)
         try:
             await super().process_frame(frame, direction)
         finally:
+            if epoch_token is not None:
+                _tts_call_epoch.reset(epoch_token)
             if direction == FrameDirection.DOWNSTREAM and isinstance(
                 frame, LLMFullResponseEndFrame
             ):
@@ -4830,7 +4949,9 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         self._execution_queue.clear()
         self._response_cancelled = False
         if boundary == "abort":
+            self._interruption_epoch += 1
             self._cancelled_executions.forget_at(frame)
+            self._interrupted_contexts.forget_at(frame)
             producers = [
                 producer
                 for work in self._context_native_work.values()
@@ -4854,6 +4975,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             self._context_speeds.clear()
             self._speech_cutoffs.clear()
             self._external_spoke_contexts.clear()
+            self._local_spoke_contexts.clear()
 
     def _drop_queued(self, execution_id: str) -> bool:
         """Forget a queued execution not yet bound to a context; whether it was."""
@@ -5135,7 +5257,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         context idle timer refreshed and pauses the execution supervisor's quiet
         clock so long paragraphs never trigger premature timeouts.
         """
-        if abort.is_set() or context_id in self._speech_cutoffs:
+        if self._speech_context_is_aborted(context_id, abort):
             return False
         if not session_is_live():
             return True
@@ -5155,7 +5277,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         try:
             next_keepalive_at = 0.0
             while True:
-                if abort.is_set() or context_id in self._speech_cutoffs:
+                if self._speech_context_is_aborted(context_id, abort):
                     paused = False
                     return False
                 if not session_is_live():
@@ -5189,15 +5311,14 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         """Synthesize with a service-owned producer for this context."""
         text = spoken_text(text)
         text = neutralize_markup(text)
-        if context_id in self._speech_cutoffs or not has_spoken_words(text):
+        abort = self._speech_aborts.setdefault(context_id, asyncio.Event())
+        if self._speech_context_is_aborted(context_id, abort) or not has_spoken_words(text):
             return
         external_spoke = context_id in self._external_spoke_contexts
-        abort = asyncio.Event()
-        previous_abort = self._speech_aborts.get(context_id)
-        self._speech_aborts[context_id] = abort
+        local_spoke = context_id in self._local_spoke_contexts
         try:
             await self.start_tts_usage_metrics(text)
-            if abort.is_set() or context_id in self._speech_cutoffs:
+            if self._speech_context_is_aborted(context_id, abort):
                 return
             voice_name = self._settings.voice
             if not isinstance(voice_name, str):
@@ -5213,7 +5334,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                     if self.get_synthesis_speed is not None else 1.0
                 )
                 self._context_speeds[context_id] = speed
-            if abort.is_set() or context_id in self._speech_cutoffs:
+            if self._speech_context_is_aborted(context_id, abort):
                 return
             speech = self._speech
             route = self._speech_route
@@ -5234,245 +5355,295 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                 return await asyncio.to_thread(local_speech_permitted, self._speech_account, "tts")
 
             spoke = external_spoke
-            if speech is not None and (speech.available or spoke):
-                try:
-                    if abort.is_set() or context_id in self._speech_cutoffs:
-                        return
-                    if not speech.available:
-                        raise SpeechProviderError(speech.name, "provider_resting")
-                    voice = speech.voice_for(language, self._persona)
-                    _authorize_tts: Callable[[], Coroutine[object, object, None]] | None = None
-                    _record_usage: Callable[[int, float | None, str | None], None] | None = None
-                    if self._speech_account is not None and isinstance(speech, ElevenLabsProvider):
-                        from therapy.inference_routing import (
-                            require_credential,
-                            require_route_current,
-                            require_speech_admission,
-                        )
-
-                        tts_account = self._speech_account
-                        tts_identity = speech.identity(route, voice)
-                        tts_stamp = route.route_stamp if route is not None else ""
-
-                        def _check_tts() -> None:
-                            require_credential("tts", tts_identity.credential_ref, tts_identity.credential_generation)
-                            require_speech_admission(tts_account, tts_identity)
-                            require_route_current(tts_account, "tts", tts_stamp)
-
-                        async def _authorize_tts_async() -> None:
-                            await asyncio.to_thread(_check_tts)
-
-                        _authorize_tts = _authorize_tts_async
-                        if any(policy.record_tts_usage is not None for policy in extensions.worker_policies()):
-                            tts_model = speech.model
-                            tts_route_id = route.route_id if route is not None else ""
-
-                            def _record_usage_off_the_audio_path(
-                                characters: int, cost_units: float | None, request_id: str | None,
-                            ) -> None:
-                                _report_tts_usage_in_background(TTSUsageReport(
-                                    account_id=tts_account, attempt_id=uuid.uuid4().hex,
-                                    provider="elevenlabs", model=tts_model,
-                                    credential_ref=tts_identity.credential_ref or "",
-                                    route_id=tts_route_id, route_stamp=tts_stamp, characters=characters,
-                                    provider_cost_units=cost_units, provider_request_id=request_id,
-                                ))
-
-                            _record_usage = _record_usage_off_the_audio_path
-                    from therapy.speech.providers import elevenlabs_before_request
-
-                    before_request_hook: Callable[[], Awaitable[None]] | None = _authorize_tts
-                    if isinstance(speech, ElevenLabsProvider):
-                        from therapy.inference_routing import require_credential
-
-                        hook_identity = speech.identity(route, voice)
-                        raw_authorize = _authorize_tts
-
-                        async def _guarded_before_request() -> None:
-                            if abort.is_set() or context_id in self._speech_cutoffs:
-                                raise _SpeechAborted
-                            if raw_authorize is not None:
-                                await raw_authorize()
-                            else:
-                                await asyncio.to_thread(
-                                    require_credential,
-                                    "tts",
-                                    hook_identity.credential_ref,
-                                    hook_identity.credential_generation,
-                                )
-                            if abort.is_set() or context_id in self._speech_cutoffs:
-                                raise _SpeechAborted
-
-                        before_request_hook = _guarded_before_request
-
-                    with elevenlabs_before_request(before_request_hook), elevenlabs_usage(_record_usage):
-                        if isinstance(speech, ElevenLabsProvider):
-                            el_chunks = chunk_elevenlabs_text(text)
-                            if not el_chunks:
-                                return
-                            runway = self._context_runways.setdefault(
-                                context_id, _ContextRunway()
-                            )
-                            try:
-                                for chunk_idx, chunk_text in enumerate(el_chunks):
-                                    if abort.is_set() or context_id in self._speech_cutoffs:
-                                        return
-                                    if chunk_idx > 0:
-                                        if not await self._wait_for_elevenlabs_runway(
-                                            context_id, runway, abort
-                                        ):
-                                            return
-                                        if not speech.available:
-                                            raise SpeechProviderError(
-                                                speech.name, "provider_resting"
-                                            )
-                                    prev_chunk = (
-                                        el_chunks[chunk_idx - 1] if chunk_idx > 0 else None
-                                    )
-                                    next_chunk = (
-                                        el_chunks[chunk_idx + 1]
-                                        if chunk_idx + 1 < len(el_chunks)
-                                        else None
-                                    )
-                                    if prev_chunk is not None or next_chunk is not None:
-                                        stream = (
-                                            speech.synthesize_stream(
-                                                chunk_text,
-                                                voice=voice,
-                                                language=language,
-                                                speed=speed,
-                                                previous_text=prev_chunk,
-                                                next_text=next_chunk,
-                                            )
-                                            if speed != 1.0
-                                            else speech.synthesize_stream(
-                                                chunk_text,
-                                                voice=voice,
-                                                language=language,
-                                                previous_text=prev_chunk,
-                                                next_text=next_chunk,
-                                            )
-                                        )
-                                    else:
-                                        stream = (
-                                            speech.synthesize_stream(
-                                                chunk_text,
-                                                voice=voice,
-                                                language=language,
-                                                speed=speed,
-                                            )
-                                            if speed != 1.0
-                                            else speech.synthesize_stream(
-                                                chunk_text,
-                                                voice=voice,
-                                                language=language,
-                                            )
-                                        )
-                                    chunk_spoke = False
-                                    async with aclosing(stream) as pcm_chunks:
-                                        while True:
-                                            item = await _next_stream_chunk(pcm_chunks, abort)
-                                            if item is _StreamStop.ABORTED:
-                                                return
-                                            if item is _StreamStop.END:
-                                                break
-                                            if abort.is_set() or context_id in self._speech_cutoffs:
-                                                return
-                                            if _authorize_tts is not None:
-                                                if (
-                                                    await _await_or_abort(_authorize_tts(), abort)
-                                                    is _StreamStop.ABORTED
-                                                ):
-                                                    return
-                                            if abort.is_set() or context_id in self._speech_cutoffs:
-                                                return
-                                            if len(item) < 2:
-                                                continue
-                                            frame = await self._pcm_frame(
-                                                item, speech.sample_rate, context_id
-                                            )
-                                            if abort.is_set() or context_id in self._speech_cutoffs:
-                                                return
-                                            chunk_spoke = True
-                                            spoke = True
-                                            external_spoke = True
-                                            self._external_spoke_contexts.add(context_id)
-                                            if speech.sample_rate > 0:
-                                                runway.delivered(
-                                                    time.monotonic(),
-                                                    len(item) / (2 * speech.sample_rate),
-                                                )
-                                            yield frame
-                                    if abort.is_set() or context_id in self._speech_cutoffs:
-                                        return
-                                    if not chunk_spoke and has_spoken_words(chunk_text):
-                                        raise SpeechProviderError(speech.name, "empty_audio")
-                            except _SpeechAborted:
-                                return
-                        else:
-                            other_stream = (
-                                speech.synthesize_stream(
-                                    text, voice=voice, language=language, speed=speed
-                                )
-                                if speed != 1.0
-                                else speech.synthesize_stream(
-                                    text, voice=voice, language=language
-                                )
-                            )
-                            async with aclosing(other_stream) as chunks:
-                                while True:
-                                    item = await _next_stream_chunk(chunks, abort)
-                                    if item is _StreamStop.ABORTED:
-                                        return
-                                    if item is _StreamStop.END:
-                                        break
-                                    if abort.is_set() or context_id in self._speech_cutoffs:
-                                        return
-                                    if _authorize_tts is not None:
-                                        if (
-                                            await _await_or_abort(_authorize_tts(), abort)
-                                            is _StreamStop.ABORTED
-                                        ):
-                                            return
-                                    if abort.is_set() or context_id in self._speech_cutoffs:
-                                        return
-                                    frame = await self._pcm_frame(
-                                        item, speech.sample_rate, context_id
-                                    )
-                                    if abort.is_set() or context_id in self._speech_cutoffs:
-                                        return
-                                    spoke = True
-                                    external_spoke = True
-                                    self._external_spoke_contexts.add(context_id)
-                                    yield frame
-                    if spoke:
-                        return
-                except (SpeechProviderError, InferenceRouteUnavailable) as failure:
-                    if abort.is_set() or context_id in self._speech_cutoffs:
-                        return
-                    if not spoke:
-                        rechecked = await _await_or_abort(_recheck_local_tts(permit_local), abort)
-                        if (
-                            rechecked is _StreamStop.ABORTED
-                            or abort.is_set()
-                            or context_id in self._speech_cutoffs
-                        ):
-                            return
-                        permit_local = rechecked
-                    emit_event(
-                        "tts.provider_fallback",
-                        severity=logging.WARNING,
-                        component="voice",
-                        operation=speech.name,
-                        outcome="truncated" if spoke else "fallback" if permit_local else "text_only",
-                        error_type=failure.reason,
-                        http_status=failure.status if isinstance(failure, SpeechProviderError) else None,
+            if speech is not None and not local_spoke and (speech.available or spoke):
+                had_audio_context = self.audio_context_available(context_id)
+                keepalive_task: asyncio.Task[None] | None = (
+                    asyncio.create_task(
+                        self._keep_audio_context_alive(context_id, abort),
+                        name=f"therapy-tts-keepalive-{context_id}",
                     )
-                    if spoke:
-                        self._speech_cutoffs.add(context_id)
-                        yield _SynthesisTruncatedFrame(context_id=context_id)
-                        return
-            if abort.is_set() or context_id in self._speech_cutoffs:
+                    if had_audio_context
+                    else None
+                )
+                try:
+                    try:
+                        if self._speech_context_is_aborted(context_id, abort):
+                            return
+                        if not speech.available:
+                            raise SpeechProviderError(speech.name, "provider_resting")
+                        voice = speech.voice_for(language, self._persona)
+                        _authorize_tts: Callable[[], Coroutine[object, object, None]] | None = None
+                        _record_usage: Callable[[int, float | None, str | None], None] | None = None
+                        if self._speech_account is not None and isinstance(speech, ElevenLabsProvider):
+                            from therapy.inference_routing import (
+                                require_credential,
+                                require_route_current,
+                                require_speech_admission,
+                            )
+
+                            tts_account = self._speech_account
+                            tts_identity = speech.identity(route, voice)
+                            tts_stamp = route.route_stamp if route is not None else ""
+
+                            def _check_tts() -> None:
+                                require_credential("tts", tts_identity.credential_ref, tts_identity.credential_generation)
+                                require_speech_admission(tts_account, tts_identity)
+                                require_route_current(tts_account, "tts", tts_stamp)
+
+                            async def _authorize_tts_async() -> None:
+                                await asyncio.to_thread(_check_tts)
+
+                            _authorize_tts = _authorize_tts_async
+                            if any(policy.record_tts_usage is not None for policy in extensions.worker_policies()):
+                                tts_model = speech.model
+                                tts_route_id = route.route_id if route is not None else ""
+
+                                def _record_usage_off_the_audio_path(
+                                    characters: int, cost_units: float | None, request_id: str | None,
+                                ) -> None:
+                                    _report_tts_usage_in_background(TTSUsageReport(
+                                        account_id=tts_account, attempt_id=uuid.uuid4().hex,
+                                        provider="elevenlabs", model=tts_model,
+                                        credential_ref=tts_identity.credential_ref or "",
+                                        route_id=tts_route_id, route_stamp=tts_stamp, characters=characters,
+                                        provider_cost_units=cost_units, provider_request_id=request_id,
+                                    ))
+
+                                _record_usage = _record_usage_off_the_audio_path
+                        from therapy.speech.providers import elevenlabs_before_request
+
+                        before_request_hook: Callable[[], Awaitable[None]] | None = _authorize_tts
+                        if isinstance(speech, ElevenLabsProvider):
+                            from therapy.inference_routing import require_credential
+
+                            hook_identity = speech.identity(route, voice)
+                            raw_authorize = _authorize_tts
+
+                            async def _guarded_before_request() -> None:
+                                if self._speech_context_is_aborted(context_id, abort):
+                                    raise _SpeechAborted
+                                if raw_authorize is not None:
+                                    await raw_authorize()
+                                else:
+                                    await asyncio.to_thread(
+                                        require_credential,
+                                        "tts",
+                                        hook_identity.credential_ref,
+                                        hook_identity.credential_generation,
+                                    )
+                                if self._speech_context_is_aborted(context_id, abort):
+                                    raise _SpeechAborted
+
+                            before_request_hook = _guarded_before_request
+
+                        with elevenlabs_before_request(before_request_hook), elevenlabs_usage(_record_usage):
+                            if isinstance(speech, ElevenLabsProvider):
+                                el_chunks = chunk_elevenlabs_text(text)
+                                if not el_chunks:
+                                    return
+                                runway = self._context_runways.setdefault(
+                                    context_id, _ContextRunway()
+                                )
+                                try:
+                                    for chunk_idx, chunk_text in enumerate(el_chunks):
+                                        if self._speech_context_is_aborted(context_id, abort):
+                                            return
+                                        if had_audio_context and not self.audio_context_available(context_id):
+                                            if spoke:
+                                                self._speech_cutoffs.add(context_id)
+                                                yield _SynthesisTruncatedFrame(context_id=context_id)
+                                            return
+                                        if chunk_idx > 0:
+                                            if not await self._wait_for_elevenlabs_runway(
+                                                context_id, runway, abort
+                                            ):
+                                                return
+                                            if had_audio_context and not self.audio_context_available(context_id):
+                                                if spoke:
+                                                    self._speech_cutoffs.add(context_id)
+                                                    yield _SynthesisTruncatedFrame(context_id=context_id)
+                                                return
+                                            if not speech.available:
+                                                raise SpeechProviderError(
+                                                    speech.name, "provider_resting"
+                                                )
+                                        prev_chunk = (
+                                            el_chunks[chunk_idx - 1] if chunk_idx > 0 else None
+                                        )
+                                        next_chunk = (
+                                            el_chunks[chunk_idx + 1]
+                                            if chunk_idx + 1 < len(el_chunks)
+                                            else None
+                                        )
+                                        if prev_chunk is not None or next_chunk is not None:
+                                            stream = (
+                                                speech.synthesize_stream(
+                                                    chunk_text,
+                                                    voice=voice,
+                                                    language=language,
+                                                    speed=speed,
+                                                    previous_text=prev_chunk,
+                                                    next_text=next_chunk,
+                                                )
+                                                if speed != 1.0
+                                                else speech.synthesize_stream(
+                                                    chunk_text,
+                                                    voice=voice,
+                                                    language=language,
+                                                    previous_text=prev_chunk,
+                                                    next_text=next_chunk,
+                                                )
+                                            )
+                                        else:
+                                            stream = (
+                                                speech.synthesize_stream(
+                                                    chunk_text,
+                                                    voice=voice,
+                                                    language=language,
+                                                    speed=speed,
+                                                )
+                                                if speed != 1.0
+                                                else speech.synthesize_stream(
+                                                    chunk_text,
+                                                    voice=voice,
+                                                    language=language,
+                                                )
+                                            )
+                                        chunk_spoke = False
+                                        async with aclosing(stream) as pcm_chunks:
+                                            while True:
+                                                item = await _next_stream_chunk(pcm_chunks, abort)
+                                                if item is _StreamStop.ABORTED:
+                                                    return
+                                                if item is _StreamStop.END:
+                                                    break
+                                                if self._speech_context_is_aborted(context_id, abort):
+                                                    return
+                                                if _authorize_tts is not None:
+                                                    if (
+                                                        await _await_or_abort(_authorize_tts(), abort)
+                                                        is _StreamStop.ABORTED
+                                                    ):
+                                                        return
+                                                if self._speech_context_is_aborted(context_id, abort):
+                                                    return
+                                                if had_audio_context and not self.audio_context_available(context_id):
+                                                    if spoke:
+                                                        self._speech_cutoffs.add(context_id)
+                                                        yield _SynthesisTruncatedFrame(context_id=context_id)
+                                                    return
+                                                if len(item) < 2:
+                                                    continue
+                                                frame = await self._pcm_frame(
+                                                    item, speech.sample_rate, context_id
+                                                )
+                                                if self._speech_context_is_aborted(context_id, abort):
+                                                    return
+                                                chunk_spoke = True
+                                                spoke = True
+                                                external_spoke = True
+                                                self._external_spoke_contexts.add(context_id)
+                                                if speech.sample_rate > 0:
+                                                    runway.delivered(
+                                                        time.monotonic(),
+                                                        len(item) / (2 * speech.sample_rate),
+                                                    )
+                                                yield frame
+                                        if self._speech_context_is_aborted(context_id, abort):
+                                            return
+                                        if had_audio_context and not self.audio_context_available(context_id):
+                                            if spoke:
+                                                self._speech_cutoffs.add(context_id)
+                                                yield _SynthesisTruncatedFrame(context_id=context_id)
+                                            return
+                                        if not chunk_spoke and has_spoken_words(chunk_text):
+                                            raise SpeechProviderError(speech.name, "empty_audio")
+                                except _SpeechAborted:
+                                    return
+                            else:
+                                other_stream = (
+                                    speech.synthesize_stream(
+                                        text, voice=voice, language=language, speed=speed
+                                    )
+                                    if speed != 1.0
+                                    else speech.synthesize_stream(
+                                        text, voice=voice, language=language
+                                    )
+                                )
+                                async with aclosing(other_stream) as chunks:
+                                    while True:
+                                        item = await _next_stream_chunk(chunks, abort)
+                                        if item is _StreamStop.ABORTED:
+                                            return
+                                        if item is _StreamStop.END:
+                                            break
+                                        if self._speech_context_is_aborted(context_id, abort):
+                                            return
+                                        if _authorize_tts is not None:
+                                            if (
+                                                await _await_or_abort(_authorize_tts(), abort)
+                                                is _StreamStop.ABORTED
+                                            ):
+                                                return
+                                        if self._speech_context_is_aborted(context_id, abort):
+                                            return
+                                        if had_audio_context and not self.audio_context_available(context_id):
+                                            if spoke:
+                                                self._speech_cutoffs.add(context_id)
+                                                yield _SynthesisTruncatedFrame(context_id=context_id)
+                                            return
+                                        frame = await self._pcm_frame(
+                                            item, speech.sample_rate, context_id
+                                        )
+                                        if self._speech_context_is_aborted(context_id, abort):
+                                            return
+                                        spoke = True
+                                        external_spoke = True
+                                        self._external_spoke_contexts.add(context_id)
+                                        yield frame
+                        if spoke:
+                            return
+                    except (SpeechProviderError, InferenceRouteUnavailable) as failure:
+                        if self._speech_context_is_aborted(context_id, abort):
+                            return
+                        if not spoke:
+                            rechecked = await _await_or_abort(_recheck_local_tts(permit_local), abort)
+                            if (
+                                rechecked is _StreamStop.ABORTED
+                                or self._speech_context_is_aborted(context_id, abort)
+                            ):
+                                return
+                            permit_local = rechecked
+                        emit_event(
+                            "tts.provider_fallback",
+                            severity=logging.WARNING,
+                            component="voice",
+                            operation=speech.name,
+                            outcome="truncated" if spoke else "fallback" if permit_local else "text_only",
+                            error_type=failure.reason,
+                            http_status=failure.status if isinstance(failure, SpeechProviderError) else None,
+                        )
+                        if spoke:
+                            self._speech_cutoffs.add(context_id)
+                            yield _SynthesisTruncatedFrame(context_id=context_id)
+                            return
+                finally:
+                    if keepalive_task is not None:
+                        if not keepalive_task.done():
+                            keepalive_task.cancel()
+                        current = asyncio.current_task()
+                        cancelling_before = (
+                            current.cancelling() if current is not None else 0
+                        )
+                        try:
+                            await keepalive_task
+                        except asyncio.CancelledError:
+                            if (
+                                current is not None
+                                and current.cancelling() > cancelling_before
+                            ):
+                                raise
+            if self._speech_context_is_aborted(context_id, abort):
                 return
             if spoke:
                 self._speech_cutoffs.add(context_id)
@@ -5481,14 +5652,15 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             rechecked_local = await _await_or_abort(_recheck_local_tts(permit_local), abort)
             if (
                 rechecked_local is _StreamStop.ABORTED
-                or abort.is_set()
-                or context_id in self._speech_cutoffs
+                or self._speech_context_is_aborted(context_id, abort)
             ):
                 return
             permit_local = rechecked_local
             if not permit_local:
                 self._speech_cutoffs.add(context_id)
-                yield _SynthesisTruncatedFrame(context_id=context_id, text_only=True)
+                yield _SynthesisTruncatedFrame(
+                    context_id=context_id, text_only=not local_spoke
+                )
                 return
 
             kokoro_reported = False
@@ -5563,6 +5735,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                                 samples, sample_rate, context_id
                             )
                             if frame.audio:
+                                self._local_spoke_contexts.add(context_id)
                                 _report_kokoro_usage_once()
                             runway.delivered(
                                 time.monotonic(), samples.size / sample_rate
@@ -5603,6 +5776,7 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
                     samples, sample_rate = item
                     frame = await self._audio_frame(samples, sample_rate, context_id)
                     if frame.audio:
+                        self._local_spoke_contexts.add(context_id)
                         _report_kokoro_usage_once()
                     yield frame
             finally:
@@ -5619,11 +5793,14 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             )
             yield ErrorFrame(error=f"Synthesis failed ({type(exc).__name__})")
         finally:
-            if self._speech_aborts.get(context_id) is abort:
-                if previous_abort is not None:
-                    self._speech_aborts[context_id] = previous_abort
-                else:
-                    self._speech_aborts.pop(context_id, None)
+            if (
+                self._speech_aborts.get(context_id) is abort
+                and not abort.is_set()
+                and not self.audio_context_available(context_id)
+                and context_id != self._turn_context_id
+                and context_id not in self._context_consumers
+            ):
+                self._speech_aborts.pop(context_id, None)
 
     async def _push_tts_frames(
         self,
@@ -5634,6 +5811,9 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
     ) -> None:
         """Discard remaining aggregates after their response is cancelled."""
         if self._response_cancelled and not _standalone_tts.get():
+            return
+        call_epoch = _tts_call_epoch.get()
+        if call_epoch is not None and call_epoch != self._interruption_epoch:
             return
         await super()._push_tts_frames(
             src_frame,
@@ -5648,6 +5828,10 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
         generator: AsyncGenerator[Frame | None, None],
     ) -> bool:
         """Consume stock Kokoro output in one cancellable context task."""
+        if self._speech_context_is_aborted(context_id):
+            await generator.aclose()
+            return False
+        self._speech_aborts.setdefault(context_id, asyncio.Event())
         if (not _is_standalone_tts(context_id)
                 and context_id not in self._context_executions and self._execution_queue):
             execution = self._execution_queue.popleft()
@@ -5689,8 +5873,10 @@ class _SharedVoiceKokoroTTSService(KokoroTTSService):
             self._execution_turns.pop(execution_id, None)
         self._context_runways.pop(context_id, None)
         self._context_speeds.pop(context_id, None)
+        self._speech_aborts.pop(context_id, None)
         self._speech_cutoffs.discard(context_id)
         self._external_spoke_contexts.discard(context_id)
+        self._local_spoke_contexts.discard(context_id)
         await super().on_audio_context_completed(context_id)
 
     async def process_ttfa_metrics(self, frame: TTSAudioRawFrame) -> None:
@@ -14134,10 +14320,22 @@ class AssistantVoiceArchiver(FrameProcessor):
                 )
             else:
                 archive_failed = not archived
-        text_settled = (
-            discard_audio and not has_candidate_audio and self._settle_text is not None
-            and await run_in_thread(WorkloadClass.REALTIME, self._settle_text, execution)
-        )
+        text_settled = False
+        if discard_audio and not has_candidate_audio and self._settle_text is not None:
+            try:
+                text_settled = await run_in_thread(
+                    WorkloadClass.REALTIME, self._settle_text, execution
+                )
+            except Exception as exc:
+                emit_event(
+                    "voice.reply_text_settle_failed",
+                    severity=logging.WARNING,
+                    component="voice",
+                    operation="settle_text",
+                    outcome="error",
+                    error_type=type(exc).__name__,
+                    turn_id=execution.client_turn_id,
+                )
         outcome = (
             "archived" if archived else
             "archive_failed" if archive_failed else
