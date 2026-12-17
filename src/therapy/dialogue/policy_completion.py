@@ -502,10 +502,7 @@ def _backend_model_compatible(backend_model: str, identity: ProviderIdentity) ->
             actual_vendor = bedrock_match.group(1).casefold()
             actual_slug = bedrock_match.group(2)
     if expected_vendor and actual_vendor and actual_vendor != expected_vendor:
-        exp_root = _provider_slug(expected_vendor).split("-", 1)[0]
-        act_root = _provider_slug(actual_vendor).split("-", 1)[0]
-        if act_root != exp_root and not _provider_matches(actual_vendor, identity):
-            return False
+        return False
     expected_parsed = _parse_model_signature(expected_base, allow_bedrock_revision=False)
     actual_parsed = _parse_model_signature(actual_slug, allow_bedrock_revision=True)
     if expected_parsed is None or actual_parsed is None:

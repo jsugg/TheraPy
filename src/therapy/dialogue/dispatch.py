@@ -66,15 +66,37 @@ def prefix_qualifiers(dispatch: ReplyDispatch) -> tuple[object, ...]:
     )
 
 
+def draft_prefix_aborters(dispatch: ReplyDispatch) -> tuple[object, ...]:
+    """Return the ordered tuple of configured draft-prefix abort callables."""
+    return tuple(
+        hook.abort_draft_prefix
+        for hook in dispatch.hooks
+        if hook.abort_draft_prefix is not None
+    )
+
+
+def direct_reply_requires_qualification(
+    dispatch: ReplyDispatch,
+    prior_required_replies: Collection[str] = (),
+) -> bool:
+    """Return True when a direct reply must be qualified before release."""
+    candidate = dispatch.override.direct_reply
+    if candidate is None:
+        return False
+    if dispatch.override.requires_draft_qualification:
+        return True
+    stripped = candidate.strip()
+    return any(item.strip() == stripped for item in prior_required_replies)
+
+
 def direct_reply_missing_qualifiers(
     dispatch: ReplyDispatch,
     prior_required_replies: Collection[str] = (),
 ) -> bool:
     """Return True when a direct reply requires qualification but has zero verifiers."""
-    candidate = dispatch.override.direct_reply
-    if candidate is None or reply_qualifiers(dispatch):
+    if not direct_reply_requires_qualification(dispatch, prior_required_replies):
         return False
-    return dispatch.override.requires_draft_qualification or candidate in prior_required_replies
+    return not reply_qualifiers(dispatch)
 
 
 def resolve_reply_dispatch(context: ReplyPolicyContext) -> ReplyDispatch | None:
@@ -382,7 +404,7 @@ async def qualified_reply_outcome(
                         return QualifiedReply(reply_fallback(dispatch.context.locale, dispatch), safety_action)
                     if direct_reply_missing_qualifiers(dispatch, required_direct_replies):
                         return QualifiedReply(reply_fallback(dispatch.context.locale, dispatch), safety_action)
-                    if dispatch.override.requires_draft_qualification:
+                    if direct_reply_requires_qualification(dispatch, required_direct_replies):
                         required_direct_replies.add(candidate)
                         result = await qualify_reply(dispatch, candidate, attempt_token, attempt)
                         safety_action |= result.safety_action
@@ -398,9 +420,9 @@ async def qualified_reply_outcome(
                         )
                     if refreshed.context == dispatch.context and refreshed.override == dispatch.override:
                         qualifiers_stable = True
-                        if refreshed.override.requires_draft_qualification and (
-                            reply_qualifiers(refreshed) != reply_qualifiers(dispatch)
-                        ):
+                        if direct_reply_requires_qualification(
+                            refreshed, required_direct_replies
+                        ) and (reply_qualifiers(refreshed) != reply_qualifiers(dispatch)):
                             result = await qualify_reply(refreshed, candidate, attempt_token, attempt)
                             safety_action |= result.safety_action
                             if result.approved or bool(result.replacement and result.replacement.strip()):

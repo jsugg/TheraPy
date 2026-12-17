@@ -13,6 +13,7 @@ import contextlib
 import hashlib
 import inspect
 import uuid
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Literal, cast
@@ -22,6 +23,8 @@ from therapy.dialogue.dispatch import (
     ReplyDispatchRefresh,
     abort_draft_prefix,
     direct_reply_missing_qualifiers,
+    direct_reply_requires_qualification,
+    draft_prefix_aborters,
     has_prefix_qualification,
     invoke_dispatch_refresh,
     prefix_qualifiers,
@@ -42,6 +45,8 @@ from therapy.extensions import (
 
 MAX_SPECULATIVE_CHARS = 350
 _PREFIX_CHECK_STRIDE_CHARS = 80
+_STREAM_CLOSE_GRACE_S = 0.5
+_CANCELLED_TASKS: weakref.WeakSet[asyncio.Task[object]] = weakref.WeakSet()
 _SENTENCE_END_CHARS = frozenset(".!?。！？\n")
 _CLAUSE_CHECK_CHARS = frozenset(".!?。！？,;:—\n")
 
@@ -253,22 +258,80 @@ class _StreamError:
 type _PumpItem = _StreamChunk | _StreamEnd | _StreamError
 
 
-async def _close_async_iter(iterator: AsyncIterator[str]) -> None:
+async def _close_async_iter(
+    iterator: AsyncIterator[str],
+    *,
+    deadline: float | None = None,
+) -> None:
     aclose = getattr(iterator, "aclose", None)
-    if callable(aclose):
-        result = aclose()
-        if isinstance(result, Awaitable):
-            await result
+    if not callable(aclose):
+        return
+    result = aclose()
+    if not isinstance(result, Awaitable):
+        return
+    close_awaitable = cast("Awaitable[object]", result)
+
+    async def _run_close() -> object:
+        return await close_awaitable
+
+    loop = asyncio.get_running_loop()
+    current = asyncio.current_task()
+    ctx = current.get_context() if current is not None else None
+    close_task: asyncio.Task[object] = loop.create_task(_run_close(), context=ctx)
+    cancelled = False
+    grace_deadline: float | None = None
+    if current is not None and current.cancelling() > 0:
+        now = loop.time()
+        grace_deadline = (
+            max(deadline, now + _STREAM_CLOSE_GRACE_S)
+            if deadline is not None
+            else now + _STREAM_CLOSE_GRACE_S
+        )
+    while not close_task.done():
+        try:
+            if grace_deadline is None:
+                await asyncio.shield(close_task)
+            else:
+                if loop.time() >= grace_deadline:
+                    break
+                async with asyncio.timeout_at(grace_deadline):
+                    await asyncio.shield(close_task)
+        except asyncio.CancelledError:
+            if close_task.done() and not (current is not None and current.cancelling() > 0):
+                raise
+            cancelled = True
+            if grace_deadline is None:
+                grace_deadline = loop.time() + _STREAM_CLOSE_GRACE_S
+        except TimeoutError:
+            break
+        except Exception:
+            if cancelled or (current is not None and current.cancelling() > 0):
+                raise asyncio.CancelledError from None
+            raise
+    if not close_task.done():
+        close_task.cancel()
+        with contextlib.suppress(BaseException):
+            await close_task
+    elif not close_task.cancelled():
+        with contextlib.suppress(BaseException):
+            close_task.exception()
+    if cancelled or (current is not None and current.cancelling() > 0):
+        raise asyncio.CancelledError
+
+
+def _request_cancel_once(task: asyncio.Task[object]) -> None:
+    if not task.done() and task not in _CANCELLED_TASKS and task.cancelling() == 0:
+        _CANCELLED_TASKS.add(task)
+        task.cancel()
 
 
 async def _cancel_task(task: asyncio.Task[object] | None) -> None:
     if task is None:
         return
-    if not task.done():
-        task.cancel()
+    _request_cancel_once(task)
     current = asyncio.current_task()
     try:
-        await task
+        await asyncio.shield(task)
     except asyncio.CancelledError:
         if not task.done() or (current is not None and current.cancelling() > 0):
             raise
@@ -285,16 +348,38 @@ async def _drain_cancelled_tasks(*tasks: asyncio.Task[object] | None) -> None:
     if not active:
         return
     for task in active:
+        _request_cancel_once(task)
+    loop = asyncio.get_running_loop()
+    current = asyncio.current_task()
+    grace_deadline: float | None = (
+        loop.time() + _STREAM_CLOSE_GRACE_S
+        if current is not None and current.cancelling() > 0
+        else None
+    )
+    for task in active:
+        while not task.done():
+            try:
+                if grace_deadline is None:
+                    await asyncio.shield(task)
+                else:
+                    if loop.time() >= grace_deadline:
+                        break
+                    async with asyncio.timeout_at(grace_deadline):
+                        await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if task.done():
+                    break
+                if grace_deadline is None:
+                    grace_deadline = loop.time() + _STREAM_CLOSE_GRACE_S
+            except BaseException:
+                break
         if not task.done():
             task.cancel()
-    for task in active:
-        if task.done():
+            with contextlib.suppress(BaseException):
+                await task
+        else:
             with contextlib.suppress(BaseException):
                 task.exception()
-            continue
-        with contextlib.suppress(BaseException):
-            await task
-    current = asyncio.current_task()
     if current is not None and current.cancelling() > 0:
         raise asyncio.CancelledError
 
@@ -429,6 +514,21 @@ class EgressHoldbackGate:
         self._on_disposition = on_speculative_disposition
         self._active_slots: list[_SpeculativeSlot] = []
         self._turn_safety_action = False
+        self._turn_requires_qualification = False
+        self._turn_had_qualifier = False
+
+    def _latch_qualification_requirement(self, dispatch: ReplyDispatch) -> bool:
+        has_prefix = bool(prefix_qualifiers(dispatch))
+        has_whole = bool(reply_qualifiers(dispatch))
+        if has_prefix or has_whole:
+            self._turn_had_qualifier = True
+        if dispatch.override.requires_draft_qualification or has_prefix:
+            self._turn_requires_qualification = True
+        return self._turn_requires_qualification
+
+    def _missing_whole_verifier(self, dispatch: ReplyDispatch) -> bool:
+        must_qualify = self._latch_qualification_requirement(dispatch)
+        return (must_qualify or self._turn_had_qualifier) and not reply_qualifiers(dispatch)
 
     async def _read_runtime(self) -> GateRuntimeState:
         raw = self._check_runtime()
@@ -491,12 +591,11 @@ class EgressHoldbackGate:
                 slot.settled = True
                 if slot in self._active_slots:
                     self._active_slots.remove(slot)
-                if not slot.task.done():
-                    slot.task.cancel()
+                _request_cancel_once(cast("asyncio.Task[object]", slot.task))
                 discarded_bindings.append(slot.binding)
         for task in extra_tasks:
-            if task is not None and not task.done():
-                task.cancel()
+            if task is not None:
+                _request_cancel_once(task)
         try:
             await _drain_cancelled_tasks(*tasks)
         finally:
@@ -573,8 +672,7 @@ class EgressHoldbackGate:
         slot.settled = True
         if slot in self._active_slots:
             self._active_slots.remove(slot)
-        if not slot.task.done():
-            slot.task.cancel()
+        _request_cancel_once(cast("asyncio.Task[object]", slot.task))
         try:
             await _cancel_task(cast("asyncio.Task[object]", slot.task))
         finally:
@@ -663,6 +761,7 @@ class EgressHoldbackGate:
             and refreshed.override == dispatch.override
             and reply_qualifiers(refreshed) == reply_qualifiers(dispatch)
             and prefix_qualifiers(refreshed) == prefix_qualifiers(dispatch)
+            and draft_prefix_aborters(refreshed) == draft_prefix_aborters(dispatch)
             and runtime.claim_valid
             and runtime.route_valid
             and runtime.policy_revision == dispatch.override.policy_revision
@@ -703,7 +802,7 @@ class EgressHoldbackGate:
                 safety_action,
             )
         attempt_token = uuid.uuid4().hex
-        if dispatch.override.requires_draft_qualification:
+        if direct_reply_requires_qualification(dispatch, required_direct_replies):
             required_direct_replies.add(candidate)
             result = await qualify_reply(dispatch, candidate, attempt_token, attempt)
             safety_action |= result.safety_action
@@ -863,11 +962,23 @@ class EgressHoldbackGate:
         safety_action: bool,
         outcome: _FinalizeOutcome,
     ) -> AsyncGenerator[EgressEvent]:
-        if dispatch.override.requires_draft_qualification:
+        self._turn_safety_action |= safety_action
+        if self._missing_whole_verifier(dispatch):
+            discard = await self._discard_slot(spec_slot, "policy_unavailable")
+            if discard is not None:
+                yield discard
+            yield FallbackReply(
+                text=reply_fallback(dispatch.context.locale, dispatch),
+                reason="policy_unavailable",
+                safety_action=self._turn_safety_action,
+            )
+            outcome.done = True
+            return
+        if self._turn_requires_qualification:
             result = await qualify_reply(dispatch, full_text, attempt_token, attempt)
         else:
             result = ReplyQualification(True)
-        self._turn_safety_action |= safety_action | result.safety_action
+        self._turn_safety_action |= result.safety_action
 
         can_publish = result.approved or bool(result.replacement and result.replacement.strip())
         if can_publish:
@@ -1080,6 +1191,14 @@ class EgressHoldbackGate:
                 dispatch = next_dispatch
                 continue
 
+            if self._missing_whole_verifier(dispatch):
+                yield FallbackReply(
+                    text=reply_fallback(dispatch.context.locale, dispatch),
+                    reason="policy_unavailable",
+                    safety_action=self._turn_safety_action,
+                )
+                return
+
             attempt_token = uuid.uuid4().hex
             chunks: list[str] = []
             accumulator = _ClauseAccumulator()
@@ -1116,8 +1235,8 @@ class EgressHoldbackGate:
             except Exception:
                 discard_exc: DiscardSpeculative | None = None
                 try:
-                    await _close_async_iter(stream)
                     stream_closed = True
+                    await _close_async_iter(stream, deadline=self._deadline)
                 finally:
                     discard_exc = await self._discard_slot(spec_slot, "stream_interrupted")
                 if discard_exc is not None:
@@ -1125,14 +1244,14 @@ class EgressHoldbackGate:
                 raise
             except BaseException:
                 try:
-                    await _close_async_iter(stream)
                     stream_closed = True
+                    await _close_async_iter(stream, deadline=self._deadline)
                 finally:
                     await self._discard_slot_on_cancel(spec_slot)
                 raise
             finally:
                 if not stream_closed:
-                    await _close_async_iter(stream)
+                    await _close_async_iter(stream, deadline=self._deadline)
 
             try:
                 if aborted_by_prefix:
@@ -1240,6 +1359,14 @@ class EgressHoldbackGate:
         *,
         safety_action: bool,
     ) -> AsyncGenerator[EgressEvent]:
+        self._turn_safety_action |= safety_action
+        if self._missing_whole_verifier(dispatch):
+            yield FallbackReply(
+                text=reply_fallback(dispatch.context.locale, dispatch),
+                reason="policy_unavailable",
+                safety_action=self._turn_safety_action,
+            )
+            return
         attempt_token = uuid.uuid4().hex
         queue: asyncio.Queue[_PumpItem] = asyncio.Queue()
 
@@ -1258,7 +1385,7 @@ class EgressHoldbackGate:
                 await queue.put(_StreamError(exc))
             finally:
                 if stream is not None:
-                    await _close_async_iter(stream)
+                    await _close_async_iter(stream, deadline=self._deadline)
 
         pump_task: asyncio.Task[None] = asyncio.create_task(_pump())
         s1_slot: _SpeculativeSlot | None = None
@@ -1328,10 +1455,7 @@ class EgressHoldbackGate:
                 # Stream hit EOF without sentence punctuation: run one whole-draft verdict.
                 full_eof_text = "".join(seen_chunks).strip()
                 await _cancel_task(cast("asyncio.Task[object]", pump_task))
-                if (
-                    dispatch.override.requires_draft_qualification
-                    or prefix_qualifiers(dispatch)
-                ) and not reply_qualifiers(dispatch):
+                if self._missing_whole_verifier(dispatch):
                     yield FallbackReply(
                         text=reply_fallback(dispatch.context.locale, dispatch),
                         reason="policy_unavailable",
@@ -1391,7 +1515,7 @@ class EgressHoldbackGate:
             s1_slot = await self._start_speculative(
                 dispatch, s1_text, previous_text=None, attempt_token=attempt_token,
             )
-            if dispatch.override.requires_draft_qualification:
+            if self._latch_qualification_requirement(dispatch):
                 prefix_qual_task = asyncio.create_task(
                     qualify_reply_prefix(dispatch, s1_text, attempt_token, 1)
                 )
@@ -1454,10 +1578,7 @@ class EgressHoldbackGate:
                         async for event in retry_iter:
                             yield event
                     return
-                if (
-                    dispatch.override.requires_draft_qualification
-                    or prefix_qualifiers(dispatch)
-                ) and not reply_qualifiers(dispatch):
+                if self._missing_whole_verifier(dispatch):
                     discard = await self._discard_slot(s1_slot, "policy_unavailable")
                     if discard is not None:
                         yield discard
@@ -1748,7 +1869,7 @@ class EgressHoldbackGate:
             whole_approved = False
             whole_safety = s1_safety
             if tail_stream_error is None and not tail_lexical_abort:
-                if dispatch.override.requires_draft_qualification:
+                if self._latch_qualification_requirement(dispatch):
                     if not reply_qualifiers(dispatch):
                         whole_result = ReplyQualification(False)
                     else:
@@ -1932,6 +2053,7 @@ class EgressHoldbackGate:
         s1_policy_revision: str,
         s1_safety: bool,
         tail_attempt_token: str,
+        regen_deadline: float,
     ) -> list[EgressEvent]:
         tail_safety = s1_safety
         tail_dispatch = await _invoke_tail_refresh(self._refresh, s1_text)
@@ -1965,7 +2087,7 @@ class EgressHoldbackGate:
                 )
             ]
 
-        s2_prime = await self._collect_tail(tail_dispatch)
+        s2_prime = await self._collect_tail(tail_dispatch, deadline=regen_deadline)
         s2_prime_clean = s2_prime.strip()
         if not s2_prime_clean:
             return [
@@ -2010,6 +2132,7 @@ class EgressHoldbackGate:
             and refreshed_after.override.policy_revision == s1_policy_revision
             and refreshed_after.override.direct_reply is None
             and not refreshed_after.override.safety_action
+            and draft_prefix_aborters(refreshed_after) == draft_prefix_aborters(tail_dispatch)
             and runtime_after.claim_valid
             and runtime_after.route_valid
             and runtime_after.policy_revision == s1_policy_revision
@@ -2025,6 +2148,7 @@ class EgressHoldbackGate:
                 )
             ]
         assert refreshed_after is not None
+        final_dispatch = refreshed_after
         if reply_qualifiers(refreshed_after) != reply_qualifiers(tail_dispatch):
             if not reply_qualifiers(refreshed_after):
                 return [
@@ -2053,6 +2177,7 @@ class EgressHoldbackGate:
                 or refreshed_final.override.policy_revision != s1_policy_revision
                 or reply_qualifiers(refreshed_final) != reply_qualifiers(refreshed_after)
                 or prefix_qualifiers(refreshed_final) != prefix_qualifiers(refreshed_after)
+                or draft_prefix_aborters(refreshed_final) != draft_prefix_aborters(refreshed_after)
                 or not runtime_final.claim_valid
                 or not runtime_final.route_valid
                 or runtime_final.policy_revision != s1_policy_revision
@@ -2066,6 +2191,18 @@ class EgressHoldbackGate:
                         safety_action=tail_safety,
                     )
                 ]
+            final_dispatch = refreshed_final
+
+        if abort_draft_prefix(final_dispatch, combined_prime):
+            return [
+                ReleaseComplete(
+                    text=s1_text,
+                    attempt=1,
+                    truncated=True,
+                    reason="tail_regen_aborted",
+                    safety_action=tail_safety,
+                )
+            ]
 
         if tail_qual.approved:
             return [
@@ -2141,6 +2278,7 @@ class EgressHoldbackGate:
                     s1_policy_revision=s1_policy_revision,
                     s1_safety=s1_safety,
                     tail_attempt_token=tail_attempt_token,
+                    regen_deadline=regen_deadline,
                 )
         except TimeoutError:
             events = [
@@ -2167,7 +2305,13 @@ class EgressHoldbackGate:
         for event in events:
             yield event
 
-    async def _collect_tail(self, tail_dispatch: ReplyDispatch) -> str:
+    async def _collect_tail(
+        self,
+        tail_dispatch: ReplyDispatch,
+        *,
+        deadline: float | None = None,
+    ) -> str:
+        close_deadline = self._deadline if deadline is None else deadline
         continuation_prefix = tail_dispatch.context.continuation_prefix
         with reply_dispatch_scope(tail_dispatch):
             if self._generate_tail is not None:
@@ -2185,7 +2329,7 @@ class EgressHoldbackGate:
                     async for chunk in raw:
                         parts.append(chunk)
                 finally:
-                    await _close_async_iter(raw)
+                    await _close_async_iter(raw, deadline=close_deadline)
                 return "".join(parts)
             if not _callable_accepts_continuation(self._stream_attempt):
                 raise RuntimeError("No continuation-capable tail generator configured")
@@ -2197,7 +2341,7 @@ class EgressHoldbackGate:
                 async for chunk in stream:
                     parts.append(chunk)
             finally:
-                await _close_async_iter(stream)
+                await _close_async_iter(stream, deadline=close_deadline)
             return "".join(parts)
 
     async def run(self) -> AsyncGenerator[EgressEvent]:
@@ -2205,8 +2349,11 @@ class EgressHoldbackGate:
         dispatch = self._dispatch
         safety_action = dispatch.override.safety_action
         self._turn_safety_action = safety_action
+        self._turn_requires_qualification = False
+        self._turn_had_qualifier = False
         released_any = False
         released_text = ""
+        final_segment_emitted = False
         loop = asyncio.get_running_loop()
         mode = self._effective_mode(dispatch)
         if mode == "prefix_g2":
@@ -2218,16 +2365,21 @@ class EgressHoldbackGate:
         try:
             async with contextlib.aclosing(iterator) as events:
                 while True:
-                    if loop.time() >= self._deadline:
+                    if not final_segment_emitted and loop.time() >= self._deadline:
                         raise TimeoutError
                     try:
                         # Scope timeout strictly to advancing the gate, never across yield.
-                        async with asyncio.timeout_at(self._deadline):
+                        if final_segment_emitted:
                             event = await anext(events)
+                        else:
+                            async with asyncio.timeout_at(self._deadline):
+                                event = await anext(events)
                     except StopAsyncIteration:
                         break
                     if isinstance(event, ReleaseSegment):
                         released_any = True
+                        if event.is_final:
+                            final_segment_emitted = True
                         safety_action |= event.safety_action
                         released_text = (
                             _join_prefix_and_tail(released_text, event.text)

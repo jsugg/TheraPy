@@ -2151,6 +2151,10 @@ def test_openrouter_sse_rejects_incompatible_selected_backend_model_version(
         ("openai/gpt-4", "openai/gpt-4o-mini", False),
         ("openai/gpt-4.1", "openai/gpt-4.1-mini", False),
         ("anthropic/claude-3-5-sonnet-20241022", "anthropic/claude-3-5-sonnet-20240620", False),
+        ("anthropic/claude-haiku-4.5", "Anthropic/claude-4.5-haiku-20251001", True),
+        ("anthropic/claude-haiku-4.5", "anthropic-unrelated/claude-4.5-haiku-20251001", False),
+        ("meta-llama/llama-3.3-70b-instruct", "meta-llama/llama-3.3-70b-instruct", True),
+        ("meta-llama/llama-3.3-70b-instruct", "meta-unrelated/llama-3.3-70b-instruct", False),
     ],
 )
 def test_backend_model_compatible_matches_exact_family_and_version(
@@ -2222,6 +2226,198 @@ def test_openrouter_sse_requires_explicit_int_attempt_one_for_selected_endpoint(
 
     async def handle(
         _transport: httpx.AsyncHTTPTransport, _request: httpx.Request
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_ChunkedByteStream([(c, None) for c in chunks]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    emitted: list[str] = []
+
+    async def run() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            async for delta in stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hi"}], route
+            ):
+                emitted.append(delta)
+
+    with pytest.raises(ProviderNotAdmitted):
+        asyncio.run(run())
+    assert emitted == []
+
+
+@pytest.mark.parametrize("attempt2_text", ["Blocked direct.", "Blocked direct. "])
+@pytest.mark.parametrize("same_revision", [True, False])
+def test_round3_qualified_reply_direct_reply_cannot_bypass_when_flag_cleared(
+    attempt2_text: str,
+    same_revision: bool,
+) -> None:
+    llm_calls = 0
+    reject_calls = 0
+
+    async def generate(_dispatch: ReplyDispatch) -> str:
+        nonlocal llm_calls
+        llm_calls += 1
+        return "LLM must not run."
+
+    async def reject(_draft: ReplyDraft) -> ReplyQualification:
+        nonlocal reject_calls
+        reject_calls += 1
+        return ReplyQualification(approved=False, safety_action=(reject_calls == 1))
+
+    initial = ReplyDispatch(
+        _context(attempt=1),
+        ReplyPolicyOverride(
+            direct_reply="Blocked direct.",
+            requires_draft_qualification=True,
+            fallback_reply="Safe fallback.",
+            policy_revision="rev-1",
+        ),
+        (WorkerPolicy(qualify_reply=reject),),
+    )
+    attempt2 = ReplyDispatch(
+        _context(attempt=2),
+        ReplyPolicyOverride(
+            direct_reply=attempt2_text,
+            requires_draft_qualification=False,
+            fallback_reply="Safe fallback.",
+            policy_revision="rev-1" if same_revision else "rev-2",
+        ),
+        (WorkerPolicy(qualify_reply=reject),),
+    )
+
+    async def run() -> tuple[str, bool]:
+        outcome = await qualified_reply_outcome(
+            initial,
+            generate,
+            lambda _attempt: attempt2,
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return outcome.text, outcome.safety_action
+
+    text, safety_action = asyncio.run(run())
+    assert text == "Safe fallback."
+    assert safety_action is True
+    assert llm_calls == 0
+    assert reject_calls == 2
+
+
+def test_round3_qualified_reply_direct_reply_mid_attempt2_verifier_swap_with_flag_cleared() -> None:
+    refresh_calls = 0
+    reject_calls = 0
+
+    async def generate(_dispatch: ReplyDispatch) -> str:
+        raise AssertionError("generate must not run")
+
+    async def reject(_draft: ReplyDraft) -> bool:
+        nonlocal reject_calls
+        reject_calls += 1
+        return False
+
+    async def approve(_draft: ReplyDraft) -> bool:
+        return True
+
+    initial = ReplyDispatch(
+        _context(attempt=1),
+        ReplyPolicyOverride(
+            direct_reply="Blocked direct.",
+            requires_draft_qualification=True,
+            fallback_reply="Safe fallback.",
+            policy_revision="rev-1",
+        ),
+        (WorkerPolicy(qualify_reply=reject),),
+    )
+    cleared_approve = ReplyDispatch(
+        _context(attempt=2),
+        ReplyPolicyOverride(
+            direct_reply="Blocked direct.",
+            requires_draft_qualification=False,
+            fallback_reply="Safe fallback.",
+            policy_revision="rev-2",
+        ),
+        (WorkerPolicy(qualify_reply=approve),),
+    )
+    cleared_reject = ReplyDispatch(
+        _context(attempt=2),
+        cleared_approve.override,
+        (WorkerPolicy(qualify_reply=reject),),
+    )
+
+    def refresh(_attempt: Literal[1, 2]) -> ReplyDispatch:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return cleared_approve if refresh_calls <= 2 else cleared_reject
+
+    async def run() -> str:
+        outcome = await qualified_reply_outcome(
+            initial,
+            generate,
+            refresh,
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return outcome.text
+
+    assert asyncio.run(run()) == "Safe fallback."
+    assert reject_calls == 2
+
+
+@pytest.mark.parametrize(
+    "spoofed_model",
+    [
+        "anthropic-unrelated/claude-4.5-haiku-20251001",
+        "fake-anthropic/claude-4.5-haiku-20251001",
+        "anthropic2/claude-4.5-haiku-20251001",
+        "anthropic_other/claude-4.5-haiku-20251001",
+        "us.anthropic-unrelated.claude-haiku-4-5-20251001-v1:0",
+        "publishers/anthropic-unrelated/models/claude-haiku-4-5@20251001",
+        "amazon-bedrock/claude-4.5-haiku-20251001",
+    ],
+)
+def test_round3_openrouter_sse_rejects_vendor_prefix_spoof(
+    spoofed_model: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = _openrouter_route(
+        model="anthropic/claude-haiku-4.5",
+        tag="amazon-bedrock/global",
+        provider_name="Amazon Bedrock",
+    )
+    dispatch = _openrouter_dispatch(route)
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    chunks = [
+        _sse_data(
+            {
+                "id": "gen-vendor-spoof",
+                "model": "anthropic/claude-haiku-4.5",
+                "choices": [{"delta": {"content": "Must not flush."}}],
+            }
+        ),
+        _sse_data(
+            {
+                "openrouter_metadata": {
+                    "requested": "anthropic/claude-haiku-4.5",
+                    "attempt": 1,
+                    "endpoints": {
+                        "available": [
+                            {
+                                "provider": "Amazon Bedrock",
+                                "model": spoofed_model,
+                                "selected": True,
+                            }
+                        ]
+                    },
+                }
+            }
+        ),
+        _sse_data("[DONE]"),
+    ]
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request,
     ) -> httpx.Response:
         return httpx.Response(
             200,
