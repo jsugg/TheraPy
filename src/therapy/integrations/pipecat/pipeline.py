@@ -98,6 +98,7 @@ from typing import (
     NamedTuple,
     Protocol,
     TypedDict,
+    TypeGuard,
     cast,
     get_args,
     runtime_checkable,
@@ -4393,6 +4394,17 @@ def _is_standalone_tts(context_id: str | None) -> bool:
     return context_id is not None and context_id.startswith(_STANDALONE_TTS_PREFIX)
 
 
+def _is_spoken_text(frame: Frame) -> TypeGuard[TextFrame]:
+    """The words a voice sends on behind the audio it made of them: not the sentence
+    it announces ahead of that audio."""
+    return (
+        isinstance(frame, TextFrame)
+        and not isinstance(frame, (TranscriptionFrame, InterimTranscriptionFrame))
+        and (type(frame) is not AggregatedTextFrame)
+        and bool(frame.text.strip())
+    )
+
+
 _tts_attempt_id: ContextVar[str | None] = ContextVar("tts_attempt_id", default=None)
 
 
@@ -7547,6 +7559,9 @@ class _BargedInReply:
     words: str
     heard_ms: int
     interrupter_turn_id: str | None = field(default=None, compare=False)
+    #: How many of its words were played, when its output counted them (a streamed
+    #: reply); otherwise read off `heard_ms`.
+    heard_words: int | None = None
 
 
 @dataclass
@@ -7577,10 +7592,12 @@ def _barge_in_heard_ms(wire: object, *, speaking_since: float | None, now: float
     return min(max(0, spoken_ms), _BARGE_IN_HEARD_MAX_MS)
 
 
-def _spoken_prefix(words: str, heard_ms: int) -> str:
-    """The whole words of `words` spoken in `heard_ms`, at least the first."""
+def _spoken_prefix(words: str, heard_ms: int, heard_words: int | None = None) -> str:
+    """The whole words of `words` spoken in `heard_ms`, or the first `heard_words` of
+    them when those were counted, at least the first."""
     said = words.split()
-    return " ".join(said[: min(max(1, heard_ms // _BARGE_IN_MS_PER_WORD), len(said))])
+    count = heard_ms // _BARGE_IN_MS_PER_WORD if heard_words is None else heard_words
+    return " ".join(said[: min(max(1, count), len(said))])
 
 
 def _project_barge_in(
@@ -7605,11 +7622,11 @@ def _project_barge_in(
         context.omit_rows(frozenset({row}))
         note = _UNHEARD_CUT_OFF_NOTE
     elif reply.heard_ms < _BARGE_IN_BARELY_HEARD_MS:
-        prefix = _spoken_prefix(reply.words, reply.heard_ms)
+        prefix = _spoken_prefix(reply.words, reply.heard_ms, reply.heard_words)
         context.replace_words(row, f"{prefix} [cut off as user kept talking]")
         note = _BARELY_HEARD_CUT_OFF_NOTE
     else:
-        prefix = _spoken_prefix(reply.words, reply.heard_ms)
+        prefix = _spoken_prefix(reply.words, reply.heard_ms, reply.heard_words)
         context.replace_words(row, f"{prefix} [interrupted by user]")
         return
     if include_note and anchor is not None:
@@ -7636,6 +7653,7 @@ class _BargeIns:
                 words=r.words,
                 heard_ms=r.heard_ms,
                 interrupter_turn_id=r.interrupter_turn_id or turn_id,
+                heard_words=r.heard_words,
             )
             for r in replies
         )
@@ -11885,21 +11903,25 @@ class _StreamedBargeIns:
     _LIMIT: Final = 8
 
     def __init__(self) -> None:
-        self._notes: OrderedDict[str, tuple[str, int]] = OrderedDict()
+        self._notes: OrderedDict[str, tuple[str, int, int | None]] = OrderedDict()
         self._lock = threading.Lock()
 
     def __len__(self) -> int:
         with self._lock:
             return len(self._notes)
 
-    def note(self, execution_id: str, turn_id: str, heard_ms: int) -> None:
+    def note(
+        self, execution_id: str, turn_id: str, heard_ms: int, heard_words: int | None = None
+    ) -> None:
         with self._lock:
-            self._notes[execution_id] = (turn_id, heard_ms)
+            self._notes[execution_id] = (turn_id, heard_ms, heard_words)
             self._notes.move_to_end(execution_id)
             while len(self._notes) > self._LIMIT:
                 self._notes.popitem(last=False)
 
-    def take(self, execution_id: str, *, barged_in: bool) -> tuple[str, int] | None:
+    def take(
+        self, execution_id: str, *, barged_in: bool
+    ) -> tuple[str, int, int | None] | None:
         """The note for `execution_id`'s reply, gone either way; None unless it was
         cut by the barge-in noted."""
         with self._lock:
@@ -15458,6 +15480,39 @@ class _LiveAnswerPlayout:
         }
 
 
+@dataclass(slots=True)
+class _StreamPlayout:
+    """What the output has played of one streamed reply: each segment whose audio it
+    finished, known by the text that follows that audio out, and how far into the
+    one playing now."""
+
+    #: Each segment's word count, in the order voiced.
+    segment_words: list[int] = field(default_factory=list[int])
+    played_segments: int = 0
+    played_samples: int = 0
+    segment_samples: int = 0
+    sample_rate: int = 0
+    played_at: float = 0.0
+
+    def heard(self, now: float) -> tuple[int, int]:
+        """How long the owner has heard it, and how many of its words: the audio still
+        in the playout behind the output is not heard yet."""
+        if not self.sample_rate:
+            return 0, 0
+        behind_ms = max(0, _BARGE_IN_PLAYOUT_LAG_MS - int((now - self.played_at) * 1000))
+        heard_ms = max(0, self.played_samples * 1000 // self.sample_rate - behind_ms)
+        into_ms = max(0, self.segment_samples * 1000 // self.sample_rate - behind_ms)
+        words = sum(self.segment_words[: self.played_segments])
+        into = into_ms // _BARGE_IN_MS_PER_WORD
+        if self.played_segments < len(self.segment_words):
+            into = min(into, self.segment_words[self.played_segments])
+        return heard_ms, words + into
+
+
+#: Streamed replies whose playout is kept for a barge-in to read.
+_STREAM_PLAYOUTS_KEPT: Final = 8
+
+
 @dataclass(frozen=True, slots=True)
 class _PendingAssistantPublication:
     transcript: OutputTransportMessageUrgentFrame
@@ -15557,6 +15612,12 @@ class AssistantVoiceArchiver(FrameProcessor):
         self._playout: _LiveAnswerPlayout | None = None
         self._transport_tts_start: TTSStartedFrame | None = None
         self._transport_tts_overlap = False
+        #: Each streamed reply's playout, by execution, and its voice's context.
+        self._stream_playouts: OrderedDict[str, _StreamPlayout] = OrderedDict()
+        self._stream_contexts: OrderedDict[str, _StreamPlayout] = OrderedDict()
+        #: The streamed reply being voiced here, and the one the output is playing.
+        self._voicing_stream: _StreamPlayout | None = None
+        self._playing_stream: _StreamPlayout | None = None
 
     @staticmethod
     def _discards_audio(context: _SynthesisBuffer) -> bool:
@@ -15615,6 +15676,7 @@ class AssistantVoiceArchiver(FrameProcessor):
             live is not None and start is not None
             and start.id == live.context.start_frame_id and not self._transport_tts_overlap
         )
+        self._observe_stream_playout(frame)
         if isinstance(frame, TTSStartedFrame):
             if start is None:
                 self._transport_tts_start = frame
@@ -15649,6 +15711,58 @@ class AssistantVoiceArchiver(FrameProcessor):
         elif isinstance(frame, (InterruptionFrame, CancelFrame, EndFrame)):
             self._transport_tts_start = None
             self._transport_tts_overlap = False
+
+    def _observe_stream_playout(self, frame: Frame) -> None:
+        if isinstance(frame, TTSStartedFrame):
+            self._playing_stream = (
+                None if frame.context_id is None else self._stream_contexts.get(frame.context_id)
+            )
+            return
+        playing = self._playing_stream
+        if playing is None:
+            return
+        if isinstance(frame, TTSAudioRawFrame) and frame.audio and frame.sample_rate > 0:
+            samples = len(frame.audio) // (2 * max(1, frame.num_channels))
+            playing.played_samples += samples
+            playing.segment_samples += samples
+            playing.sample_rate = frame.sample_rate
+            playing.played_at = time.monotonic()
+        elif _is_spoken_text(frame):
+            playing.played_segments += 1
+            playing.segment_samples = 0
+        elif isinstance(frame, (TTSStoppedFrame, InterruptionFrame, CancelFrame, EndFrame)):
+            self._playing_stream = None
+
+    def _voice_stream(self, context_id: str, execution: _SynthesisExecutionFrame) -> None:
+        playout = _StreamPlayout()
+        self._stream_playouts[execution.execution_id] = playout
+        self._stream_contexts[context_id] = playout
+        for kept in (self._stream_playouts, self._stream_contexts):
+            while len(kept) > _STREAM_PLAYOUTS_KEPT:
+                kept.popitem(last=False)
+        self._voicing_stream = playout
+
+    def heard_of_stream(self, execution_id: str) -> tuple[int, int] | None:
+        """How long the owner has heard the streamed reply `execution_id` and how many
+        of its words, across its segments; None if its voice never reached me."""
+        playout = self._stream_playouts.get(execution_id)
+        return None if playout is None else playout.heard(time.monotonic())
+
+    def heard_of_streamed_turn(self, turn_id: int) -> tuple[int, int] | None:
+        """`heard_of_stream` for the streamed reply committed as `turn_id`."""
+        executions = (
+            *self._execution_queue,
+            *(context.execution for context in self._contexts.values()),
+            *(waiting.execution for waiting, _direction in self._awaiting_bind.values()),
+        )
+        for execution in executions:
+            if execution.turn_id == turn_id and execution.execution_id in self._stream_playouts:
+                return self.heard_of_stream(execution.execution_id)
+        for execution_id in self._pending_transcripts:
+            stored = self._stored_words(execution_id)
+            if stored is not None and stored[0] == turn_id:
+                return self.heard_of_stream(execution_id)
+        return None
 
     async def _finish_playout(self, *, completed: bool) -> None:
         live = self._playout
@@ -15876,6 +15990,9 @@ class AssistantVoiceArchiver(FrameProcessor):
                 context_id = frame.context_id or execution.execution_id
                 self._contexts[context_id] = _SynthesisBuffer(execution, [], frame.id)
                 self._on_air = self._stored_words(execution.execution_id)
+                self._voicing_stream = None
+                if execution.stream_id is not None:
+                    self._voice_stream(frame.context_id, execution)
             elif isinstance(frame, TTSAudioRawFrame):
                 context = self._context_for(frame.context_id)
                 if context is None or not self._generation_is_current(
@@ -15926,7 +16043,11 @@ class AssistantVoiceArchiver(FrameProcessor):
                     return
                 self._hold_text_for_audio(execution_id, frame, direction)
                 return
+            elif _is_spoken_text(frame):
+                if self._voicing_stream is not None:
+                    self._voicing_stream.segment_words.append(len(frame.text.split()))
             elif isinstance(frame, TTSStoppedFrame):
+                self._voicing_stream = None
                 context = self._pop_context(frame.context_id)
                 if context is None or not self._generation_is_current(
                     context.execution
@@ -20516,9 +20637,10 @@ async def run_bot(
         the turn they talked over it with, only when it was cut by their barge-in."""
         noted = streamed_barge_ins.take(execution_id, barged_in=barged_in)
         if noted is not None:
-            interrupter, heard_ms = noted
+            interrupter, heard_ms, heard_words = noted
             pipeline_loop.call_soon_threadsafe(
-                barge_ins.note, interrupter, (_BargedInReply(turn_id, words, heard_ms),),
+                barge_ins.note, interrupter,
+                (_BargedInReply(turn_id, words, heard_ms, heard_words=heard_words),),
             )
 
     def _stream_settled_as_words(turn: PersistedVoiceTurn, execution_id: str) -> None:
@@ -20973,18 +21095,28 @@ async def run_bot(
         )
         barged_in_replies.update(reply for reply, _words in subjects)
         barging_turns.add(turn_id)
-        # Only the first was playing; those queued behind it were never heard.
+
+        # A streamed reply goes quiet between its segments, which restarts both the
+        # page's count and the bot's time speaking: what it played is counted at
+        # its output instead, across its segments.
+        def heard_of(reply: int, words: str, index: int) -> _BargedInReply:
+            played = assistant_voice_archiver.heard_of_streamed_turn(reply)
+            if played is not None:
+                return _BargedInReply(reply, words, played[0], heard_words=played[1])
+            # Only the first was playing; those queued behind it were never heard.
+            return _BargedInReply(reply, words, heard_ms if index == 0 else 0)
+
         barge_ins.note(
             turn_id,
             tuple(
-                _BargedInReply(reply, words, heard_ms if index == 0 else 0)
-                for index, (reply, words) in enumerate(subjects)
+                heard_of(reply, words, index) for index, (reply, words) in enumerate(subjects)
             ),
         )
         if streaming and not subjects and (
             execution_id := bot_text_relay.active_stream_execution_id
         ) is not None:
-            streamed_barge_ins.note(execution_id, turn_id, heard_ms)
+            played = assistant_voice_archiver.heard_of_stream(execution_id)
+            streamed_barge_ins.note(execution_id, turn_id, *(played or (heard_ms, None)))
         _reply_timing(
             "barge_in",
             capture_mode=capture_modes.get(turn_id),

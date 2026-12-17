@@ -13,6 +13,7 @@ import base64
 import hashlib
 import json
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -40,7 +41,9 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
+    OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
+    StartFrame,
     TTSAudioRawFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
@@ -53,6 +56,8 @@ from pipecat.processors.aggregators.llm_response_universal import LLMUserAggrega
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.kokoro.tts import KokoroTTSSettings
 from pipecat.transcriptions.language import Language
+from pipecat.transports.base_output import BaseOutputTransport
+from pipecat.transports.base_transport import TransportParams
 
 from tests.suites.integration import test_voice_turn_pipeline as scenario
 from tests.suites.integration.test_voice_turn_pipeline import (
@@ -928,18 +933,25 @@ def _streaming_scene(
     mode: str,
     script: Callable[[_Scene], Awaitable[None]],
     *,
-    words: list[str],
+    words: list[str | asyncio.Event],
     user_words: str = "Tell me about my week.",
     hold_opening: bool = False,
     later_words: list[str] | None = None,
     start_frame: bool = True,
     resume_session_id: str | None = None,
+    paced: bool = False,
 ) -> list[float]:
     """Run test mode with `THERAPY_REPLY_STREAMING=mode`; the model writes `words[0]`,
-    waits on the scene's gate, then the rest. Returns when each LLM frame was sent."""
+    waits on the scene's gate, then the rest, waiting on each event among them.
+    `paced`, the output plays each segment for as long as its words take to say.
+    Returns when each LLM frame was sent."""
     monkeypatch.setenv("THERAPY_TEST_MODE", "1")
     monkeypatch.setenv("THERAPY_REPLY_STREAMING", mode)
-    monkeypatch.setattr(pipeline, "SmallWebRTCTransport", scenario._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
+    if paced:
+        monkeypatch.setattr(pipeline, "SmallWebRTCTransport", _PacedTransport)
+        monkeypatch.setattr(sys.modules[__name__], "_pcm_for", _spoken_pcm)
+    else:
+        monkeypatch.setattr(pipeline, "SmallWebRTCTransport", scenario._RecordingTransport)  # pyright: ignore[reportPrivateUsage]
     scenario._simulate_stt_on_release(monkeypatch, user_words)  # pyright: ignore[reportPrivateUsage]
     _StreamingTestTTS.instances = []
     monkeypatch.setattr(pipeline, "_DeterministicTestTTS", _StreamingTestTTS)
@@ -958,15 +970,21 @@ def _streaming_scene(
                 dict(message) for message in frame.context.get_messages()
                 if isinstance(message, dict)
             ])
-            written = words if len(requests) == 1 or later_words is None else later_words
+            written: list[str | asyncio.Event] = (
+                words if len(requests) == 1 or later_words is None else [*later_words]
+            )
             if start_frame:
                 await self.push_frame(LLMFullResponseStartFrame())
             if opening is not None:
                 await opening.wait()
+            assert isinstance(written[0], str)
             await self.push_frame(LLMTextFrame(text=written[0]))
             sent.append(time.monotonic())
             await gate.wait()
             for text in written[1:]:
+                if isinstance(text, asyncio.Event):
+                    await text.wait()
+                    continue
                 await self.push_frame(LLMTextFrame(text=text))
             sent.append(time.monotonic())
             await self.push_frame(LLMFullResponseEndFrame())
@@ -992,6 +1010,66 @@ def _streaming_scene(
             resume_session_id=resume_session_id,
         )
     return sent
+
+
+#: How long the paced scene's voice takes over each word.
+_SPOKEN_MS_PER_WORD: Final = 320
+
+
+def _spoken_pcm(text: str) -> bytes:
+    """Never-silent PCM keyed by `text`, as long as its words take to say."""
+    size = 2 * _RATE * _SPOKEN_MS_PER_WORD // 1000 * max(1, len(text.split()))
+    digest = hashlib.sha256(text.encode()).digest()
+    return (bytes(byte | 0x01 for byte in digest) * (size // len(digest) + 1))[:size]
+
+
+def _spoken_ms(text: str) -> int:
+    return len(_spoken_pcm(text)) * 1000 // (2 * _RATE)
+
+
+class _PacedOutput(BaseOutputTransport):
+    """Pipecat's own output, writing each chunk as fast as it plays, as SmallWebRTC's
+    track does: a frame it sends on behind audio was heard."""
+
+    def __init__(self) -> None:
+        super().__init__(  # pyright: ignore[reportUnknownMemberType]
+            TransportParams(audio_out_enabled=True, audio_out_sample_rate=_RATE),
+        )
+        self.messages: list[object] = []
+        self.tts_audio: list[TTSAudioRawFrame] = []
+
+    async def start(self, frame: StartFrame) -> None:
+        await super().start(frame)
+        await self.set_transport_ready(frame)
+
+    async def send_message(
+        self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame,
+    ) -> None:
+        self.messages.append(frame.message)
+
+    async def write_audio_frame(self, frame: Any) -> bool:
+        await asyncio.sleep(len(frame.audio) / (2 * self.sample_rate))
+        if isinstance(frame, TTSAudioRawFrame):
+            self.tts_audio.append(frame)
+        return True
+
+    def played_ms(self) -> int:
+        return sum(len(frame.audio) for frame in self.tts_audio) * 1000 // (2 * _RATE)
+
+
+class _PacedTransport(scenario._RecordingTransport):  # pyright: ignore[reportPrivateUsage]
+    def __init__(self, *, webrtc_connection: object, params: object) -> None:
+        super().__init__(webrtc_connection=webrtc_connection, params=params)
+        self.output_processor = _PacedOutput()
+        scenario._RecordingTransport.current = self  # pyright: ignore[reportPrivateUsage]
+
+
+def _played_ms() -> int:
+    transport = scenario._RecordingTransport.current  # pyright: ignore[reportPrivateUsage]
+    assert transport is not None
+    output = transport.output_processor
+    assert isinstance(output, _PacedOutput)
+    return output.played_ms()
 
 
 def _stored_assistant(session_turn: str) -> list[dict[str, Any]]:
@@ -1402,6 +1480,9 @@ def test_the_production_voice_speaks_the_first_sentence_while_the_model_writes(
     rig = _rig(tmp_path)
     marks: dict[str, float] = {}
     before_s2: list[str] = []
+    processors = _processors(rig, voice=voice.service)
+    assert rig.archiver is not None
+    rig.archiver.bind_live_playout(processors[3], lambda: "playout")
 
     async def drive(worker: PipelineWorker) -> None:
         await worker.queue_frames([_start(), LLMTextFrame(text=S1 + _S2_HEAD)])
@@ -1418,9 +1499,13 @@ def test_the_production_voice_speaks_the_first_sentence_while_the_model_writes(
             "the turn archived",
         )
 
-    asyncio.run(_run(_processors(rig, voice=voice.service), drive))
+    asyncio.run(_run(processors, drive))
 
     assert "s1_heard" in marks, "S1 was not voiced before the model wrote S2"
+    # Each segment's words follow its audio out once: counted as played, never twice.
+    [playout] = rig.archiver._stream_playouts.values()  # pyright: ignore[reportPrivateUsage]
+    assert playout.segment_words == [len(S1.split()), len(S2.split()), len(S3.split())]
+    assert playout.played_segments == 3
     assert before_s2 == [S1.strip()]
     assert voice.requests() == [S1.strip(), S2.strip(), S3.strip()]
     expected = voice.pcm(S1) + voice.pcm(S2) + voice.pcm(S3)
@@ -1968,6 +2053,28 @@ def test_an_invalid_streaming_flag_is_warned_of_once(monkeypatch: pytest.MonkeyP
     assert len(warned) == 1, warned
 
 
+def test_a_streamed_reply_is_heard_as_far_as_its_output_played_it() -> None:
+    """What the owner heard of a streamed reply, read off its output: the audio
+    written in the last moments is still on its way to them, audio written earlier is
+    heard; segments played whole count all their words, the one playing as many as
+    its time allows and never more than it has. Reddening values: the playout lag
+    taken off audio played long ago, so a whole short S1 reads as barely begun;
+    words of an unplayed segment credited to a slow one."""
+    rate = 24_000
+    played = pipeline._StreamPlayout(  # pyright: ignore[reportPrivateUsage]
+        segment_words=[6, 3], played_segments=1, played_samples=rate * 21 // 10,
+        segment_samples=0, sample_rate=rate, played_at=100.0,
+    )
+    assert played.heard(101.0) == (2_100, 6)
+    assert played.heard(100.0) == (1_800, 6)
+    slow = pipeline._StreamPlayout(  # pyright: ignore[reportPrivateUsage]
+        segment_words=[6, 3, 5], played_segments=1, played_samples=rate * 5,
+        segment_samples=rate * 3, sample_rate=rate, played_at=100.0,
+    )
+    assert slow.heard(101.0) == (5_000, 9)
+    assert pipeline._StreamPlayout().heard(101.0) == (0, 0)  # pyright: ignore[reportPrivateUsage]
+
+
 def test_a_barge_in_noted_for_one_stream_is_never_credited_to_another() -> None:
     """What the owner heard of a streamed reply they talked over is kept for that stream
     alone: dropped when it commits otherwise, never handed to a later stream cut by
@@ -1976,9 +2083,9 @@ def test_a_barge_in_noted_for_one_stream_is_never_credited_to_another() -> None:
     notes.note("stream:a", "turn-1", 600)
     assert notes.take("stream:a", barged_in=False) is None
     assert notes.take("stream:b", barged_in=True) is None
-    notes.note("stream:c", "turn-2", 300)
+    notes.note("stream:c", "turn-2", 300, 4)
     assert notes.take("stream:d", barged_in=True) is None
-    assert notes.take("stream:c", barged_in=True) == ("turn-2", 300)
+    assert notes.take("stream:c", barged_in=True) == ("turn-2", 300, 4)
     assert notes.take("stream:c", barged_in=True) is None
     for index in range(40):
         notes.note(f"stream:{index}", "turn-3", index)
@@ -1993,14 +2100,14 @@ def test_a_barge_in_noted_on_the_loop_while_a_commit_takes_it_is_never_lost() ->
     notes = pipeline._StreamedBargeIns()  # pyright: ignore[reportPrivateUsage]
     inside, taken = threading.Event(), threading.Event()
 
-    class Racing(OrderedDict[str, tuple[str, int]]):
-        def __setitem__(self, key: str, value: tuple[str, int]) -> None:
+    class Racing(OrderedDict[str, tuple[str, int, int | None]]):
+        def __setitem__(self, key: str, value: tuple[str, int, int | None]) -> None:
             super().__setitem__(key, value)
             inside.set()
             taken.wait(0.3)
 
     notes._notes = Racing()  # pyright: ignore[reportPrivateUsage]
-    took: list[tuple[str, int] | None] = []
+    took: list[tuple[str, int, int | None] | None] = []
 
     def commit() -> None:
         assert inside.wait(5.0)
@@ -2011,7 +2118,7 @@ def test_a_barge_in_noted_on_the_loop_while_a_commit_takes_it_is_never_lost() ->
     committing.start()
     notes.note("stream:a", "turn-1", 600)
     committing.join(5.0)
-    assert took == [("turn-1", 600)]
+    assert took == [("turn-1", 600, None)]
     assert len(notes) == 0
 
 
@@ -2096,13 +2203,14 @@ def test_the_running_pipeline_reports_each_step_of_a_stream_to_its_voice(
 def test_the_owner_talking_over_a_reply_as_its_stream_commits_is_heard(
     monkeypatch: pytest.MonkeyPatch, data_dir: Path, how: str,
 ) -> None:
-    """In the running pipeline the owner talks over a streamed reply while its whole
-    commit is held in the store: once it lands its transcript is shown once, its
-    intake settles, no voice of it is kept, and the next request carries it as the
-    owner had it: whole for a later turn, unheard for the one that talked over it.
-    Reddening values: no transcript; the reply missing from the next request or
-    handed whole to the turn that cut it off; the intake left `transcribed` for
-    recovery to voice again."""
+    """In the running pipeline the owner talks over a streamed reply a second into S2,
+    while its whole commit is held in the store: once it lands its transcript is shown
+    once, its intake settles, no voice of it is kept, and the next request carries it
+    as the owner had it: whole for a later turn; for the one that talked over it, S1
+    and the words of S2 played by then, as interrupted. Reddening values: no
+    transcript; the reply handed whole to the turn that cut it off, or left out as
+    unheard though S1 played; the intake left `transcribed` for recovery to voice
+    again."""
     del data_dir
     entered, release = threading.Event(), threading.Event()
     real_finalize = MemoryStore.finalize_reply_stream
@@ -2128,6 +2236,9 @@ def test_the_owner_talking_over_a_reply_as_its_stream_commits_is_heard(
         )
         scene.gate.set()
         await scenario._until(entered.is_set, "the commit under way", 10.0)  # pyright: ignore[reportPrivateUsage]
+        await scenario._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: _played_ms() >= _spoken_ms(S1) + 1000, "S2 partly played", 10.0,
+        )
         if how == "audio_turn":
             await scene.handler(
                 scene.transport,
@@ -2173,14 +2284,21 @@ def test_the_owner_talking_over_a_reply_as_its_stream_commits_is_heard(
     context: list[dict[str, Any]] = []
     _streaming_scene(
         monkeypatch, "ptt", script, words=[S1 + _S2_HEAD, _S2_REST], later_words=[later_reply],
+        paced=True,
     )
     whole = (S1 + S2).strip()
     said = [str(m.get("content")) for m in context if m.get("role") == "assistant"]
     noted = [str(m.get("content")) for m in context if m.get("role") == "system"]
     if how == "audio_turn":
-        # The turn that talked over it is told it went unheard, never handed it whole.
-        assert pipeline._UNHEARD_CUT_OFF_NOTE in noted  # pyright: ignore[reportPrivateUsage]
-        assert not any(S1.strip() in words for words in said), said
+        # The turn that talked over it is told what it heard, never handed it whole.
+        [told] = said
+        assert told.endswith(" [interrupted by user]"), told
+        heard = told.removesuffix(" [interrupted by user]")
+        assert heard.startswith(f"{S1.strip()} "), told
+        of_s2 = heard.removeprefix(f"{S1.strip()} ").split()
+        assert 1 <= len(of_s2) < len(S2.split()), told
+        assert of_s2 == S2.split()[: len(of_s2)]
+        assert not set(_CUT_OFF_NOTES) & set(noted)
     else:
         assert said.count(whole) == 1, said
     turns = _stored_assistant(turn)
@@ -2203,11 +2321,11 @@ def test_the_owner_talking_over_a_committed_reply_before_its_voice_is_bound_stop
     monkeypatch: pytest.MonkeyPatch, data_dir: Path,
 ) -> None:
     """The reply is committed and handed on while its voice is still on S2, so the bind
-    to its turn waits behind S2 at the voice; the owner starts a new recording then.
-    S2 is never voiced, the reply is settled as words with no .wav, and the turn that
-    talked over it is told it went unheard rather than handed it whole. Reddening
-    values: S2 voiced after the owner began; the whole reply archived; the next request
-    given the whole reply with no unheard note."""
+    to its turn waits behind S2 at the voice; the owner starts a new recording once S1
+    has played. S2 is never voiced, the reply is settled as words with no .wav, and the
+    turn that talked over it is told S1, as heard and interrupted, rather than the
+    whole reply. Reddening values: S2 voiced after the owner began; the whole reply
+    archived; the next request given the whole reply, or told S1 went unheard."""
     del data_dir
     hold: dict[str, asyncio.Event] = {"entered": asyncio.Event(), "release": asyncio.Event()}
     real = _StreamingTestTTS.process_frame
@@ -2236,7 +2354,8 @@ def test_the_owner_talking_over_a_committed_reply_before_its_voice_is_bound_stop
         scene.gate.set()
         await scenario._until(hold["entered"].is_set, "S2 held at the voice", 10.0)  # pyright: ignore[reportPrivateUsage]
         await scenario._until(lambda: bool(_stored_assistant(turn)), "the reply committed", 10.0)  # pyright: ignore[reportPrivateUsage]
-        await asyncio.sleep(0.3)
+        await scenario._until(lambda: _played_ms() >= _spoken_ms(S1), "S1 played", 10.0)  # pyright: ignore[reportPrivateUsage]
+        await asyncio.sleep(0.5)
         await scene.handler(
             scene.transport,
             {"type": "audio_turn", "phase": "begin", "seq": 0, "rate": 16_000, "turn_id": later},
@@ -2261,13 +2380,14 @@ def test_the_owner_talking_over_a_committed_reply_before_its_voice_is_bound_stop
 
     _streaming_scene(
         monkeypatch, "ptt", script, words=[S1 + _S2_HEAD, _S2_REST], later_words=[later_reply],
+        paced=True,
     )
     assert voiced == [S1, later_reply]
     whole = (S1 + S2).strip()
     said = [str(m.get("content")) for m in context if m.get("role") == "assistant"]
     noted = [str(m.get("content")) for m in context if m.get("role") == "system"]
-    assert pipeline._UNHEARD_CUT_OFF_NOTE in noted  # pyright: ignore[reportPrivateUsage]
-    assert not any(S1.strip() in words for words in said), said
+    assert said == [f"{S1.strip()} [interrupted by user]"]
+    assert not set(_CUT_OFF_NOTES) & set(noted)
     turns = _stored_assistant(turn)
     assert turns[0]["text"] == whole
     shown = [
@@ -2280,6 +2400,198 @@ def test_the_owner_talking_over_a_committed_reply_before_its_voice_is_bound_stop
     assert intake.state == "completed"
     [row] = _rows(store, "SELECT audio_path FROM turns WHERE id = ?", (turns[0]["id"],))
     assert row["audio_path"] is None
+
+
+_LATER_REPLY: Final = "Thank you for telling me more."
+_CUT_OFF_NOTES: Final = (
+    pipeline._UNHEARD_CUT_OFF_NOTE,  # pyright: ignore[reportPrivateUsage]
+    pipeline._BARELY_HEARD_CUT_OFF_NOTE,  # pyright: ignore[reportPrivateUsage]
+)
+
+
+async def _talk_over(scene: _Scene, later: str, how: str) -> None:
+    """The owner starts recording `later` over the reply: a new recording, or speech
+    the page reports with its own count of the reply, which restarts at each segment."""
+    message: dict[str, object] = (
+        {"type": "audio_turn", "phase": "begin", "seq": 0, "rate": 16_000, "turn_id": later}
+        if how == "audio_turn"
+        else {
+            "type": "user_speaking", "active": True, "turn_id": later, "seq": 1,
+            "reason": "onset", "client_heard_ms": 0,
+        }
+    )
+    await scene.handler(scene.transport, message, "test-client")
+
+
+async def _finish_recording(scene: _Scene, later: str, how: str) -> list[dict[str, Any]]:
+    """The recording begun over the reply, finished; the request that answers it."""
+    if how == "audio_turn":
+        pcm = base64.b64encode(b"\x10\x27\xf0\xd8" * 800).decode("ascii")
+        for message in (
+            {"type": "audio_turn", "phase": "chunk", "seq": 1, "rate": 16_000, "turn_id": later, "pcm": pcm},
+            {"type": "audio_turn", "phase": "end", "seq": 2, "rate": 16_000, "turn_id": later},
+        ):
+            await scene.handler(scene.transport, message, "test-client")
+    else:
+        await scenario._deliver_audio_turn(  # pyright: ignore[reportPrivateUsage]
+            scene.handler, scene.transport, later, capture_mode="hands_free",
+        )
+    await scenario._until(lambda: len(scene.requests) >= 2, "the next request", 10.0)  # pyright: ignore[reportPrivateUsage]
+    return scene.requests[1]
+
+
+def _told(request: list[dict[str, Any]], role: str) -> list[str]:
+    return [str(m.get("content")) for m in request if m.get("role") == role]
+
+
+#: Longer than Pipecat's output waits, with no audio, before it says the bot stopped.
+_LONG_PAUSE_S: Final = 3.5
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+@pytest.mark.parametrize("pause_s", [0.6, _LONG_PAUSE_S])
+@pytest.mark.parametrize("how", ["audio_turn", "user_speaking"])
+def test_talking_over_a_streamed_reply_between_its_segments_keeps_what_was_heard(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path, how: str, pause_s: float,
+) -> None:
+    """S1 has played to its end and the model has not yet written S2 when the owner
+    starts recording: the turn that talked over it is told S1, every word of it, as
+    heard and interrupted, as a whole reply heard that long is, with no cut-off note;
+    S2 is never voiced; S1 is stored as words with no voice kept and its intake
+    settled. Reddening values: after a long pause the bot's time speaking and the
+    page's count restarted, so S1 counts as unheard, is left out and the model is told
+    to answer both as one; after a short one, words credited by time spent rather
+    than by the audio played."""
+    del data_dir
+    turn = f"stream-{uuid.uuid4().hex}"
+    later = f"later-{turn}"
+    request: list[dict[str, Any]] = []
+    voiced: list[str] = []
+
+    async def script(scene: _Scene) -> None:
+        await scenario._deliver_audio_turn(  # pyright: ignore[reportPrivateUsage]
+            scene.handler, scene.transport, turn, capture_mode="manual",
+        )
+        await scenario._until(lambda: _played_ms() >= _spoken_ms(S1), "S1 played", 10.0)  # pyright: ignore[reportPrivateUsage]
+        await asyncio.sleep(pause_s)
+        await _talk_over(scene, later, how)
+        await asyncio.sleep(0.3)
+        scene.gate.set()
+        request.extend(await _finish_recording(scene, later, how))
+        await scenario._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: _LATER_REPLY in _voice(scene).voiced, "the next reply voiced", 10.0,
+        )
+        voiced.extend(_voice(scene).voiced)
+
+    _streaming_scene(
+        monkeypatch, "ptt", script, words=[S1 + _S2_HEAD, _S2_REST],
+        later_words=[_LATER_REPLY], paced=True,
+    )
+    assert voiced == [S1, _LATER_REPLY]
+    assert _told(request, "assistant") == [f"{S1.strip()} [interrupted by user]"]
+    assert not set(_CUT_OFF_NOTES) & set(_told(request, "system"))
+    turns = _stored_assistant(turn)
+    assert [(t["text"], t["interrupted_reason"]) for t in turns[:1]] == [(S1.strip(), "barge_in")]
+    store = MemoryStore()
+    [row] = _rows(store, "SELECT audio_path FROM turns WHERE id = ?", (turns[0]["id"],))
+    assert row["audio_path"] is None
+    intake = store.voice_intake(turn, include_pcm=False)
+    assert intake is not None
+    assert intake.state == "completed"
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_talking_over_a_streamed_reply_midway_through_a_later_segment_credits_each_in_order(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    """S1 plays whole, the bot goes quiet for longer than its output waits before
+    saying it stopped while the model writes, S2 starts, and the owner starts
+    recording 1.5 s into it while the model still holds the rest of S3: the turn
+    that talked over it is told S1 and the words of S2 played by then, in order, as
+    interrupted. Reddening values: only S2's own play time counted, so the words
+    credited are S1's first few, cut off as barely begun; S2 credited whole."""
+    del data_dir
+    turn = f"stream-{uuid.uuid4().hex}"
+    later = f"later-{turn}"
+    hold = asyncio.Event()
+    request: list[dict[str, Any]] = []
+
+    async def script(scene: _Scene) -> None:
+        await scenario._deliver_audio_turn(  # pyright: ignore[reportPrivateUsage]
+            scene.handler, scene.transport, turn, capture_mode="manual",
+        )
+        await scenario._until(lambda: _played_ms() >= _spoken_ms(S1), "S1 played", 10.0)  # pyright: ignore[reportPrivateUsage]
+        await asyncio.sleep(_LONG_PAUSE_S)
+        scene.gate.set()
+        await scenario._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: _played_ms() >= _spoken_ms(S1) + 1500, "S2 partly played", 10.0,
+        )
+        await _talk_over(scene, later, "audio_turn")
+        await asyncio.sleep(0.3)
+        hold.set()
+        request.extend(await _finish_recording(scene, later, "audio_turn"))
+
+    _streaming_scene(
+        monkeypatch, "ptt", script,
+        words=[S1 + _S2_HEAD, _S2_REST + " What", hold, S3.removeprefix(" What")],
+        later_words=[_LATER_REPLY], paced=True,
+    )
+    [said] = _told(request, "assistant")
+    assert said.endswith(" [interrupted by user]"), said
+    heard = said.removesuffix(" [interrupted by user]")
+    assert heard.startswith(f"{S1.strip()} "), said
+    of_s2 = heard.removeprefix(f"{S1.strip()} ").split()
+    assert 1 <= len(of_s2) < len(S2.split()), said
+    assert of_s2 == S2.split()[: len(of_s2)]
+    assert not set(_CUT_OFF_NOTES) & set(_told(request, "system"))
+    turns = _stored_assistant(turn)
+    assert [(t["text"], t["interrupted_reason"]) for t in turns[:1]] == [
+        ((S1 + S2).strip(), "barge_in")
+    ]
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_talking_over_a_streamed_reply_before_any_of_it_played_leaves_it_unheard(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    """The owner starts recording after S1 is released but before any of its audio
+    plays: the turn that talked over it is told it went unheard and never given its
+    words. Reddening value: S1 credited as heard."""
+    del data_dir
+    held = asyncio.Event()
+    entered = asyncio.Event()
+    real = _StreamingTestTTS.process_frame
+
+    async def process_frame(self: _StreamingTestTTS, frame: Frame, direction: FrameDirection) -> None:
+        if isinstance(frame, LLMTextFrame) and frame.text == S1:
+            entered.set()
+            await held.wait()
+        await real(self, frame, direction)
+
+    monkeypatch.setattr(_StreamingTestTTS, "process_frame", process_frame)
+    turn = f"stream-{uuid.uuid4().hex}"
+    later = f"later-{turn}"
+    request: list[dict[str, Any]] = []
+    played: list[int] = []
+
+    async def script(scene: _Scene) -> None:
+        await scenario._deliver_audio_turn(  # pyright: ignore[reportPrivateUsage]
+            scene.handler, scene.transport, turn, capture_mode="manual",
+        )
+        await scenario._until(entered.is_set, "S1 at the voice", 10.0)  # pyright: ignore[reportPrivateUsage]
+        await _talk_over(scene, later, "audio_turn")
+        played.append(_played_ms())
+        held.set()
+        scene.gate.set()
+        request.extend(await _finish_recording(scene, later, "audio_turn"))
+
+    _streaming_scene(
+        monkeypatch, "ptt", script, words=[S1 + _S2_HEAD, _S2_REST],
+        later_words=[_LATER_REPLY], paced=True,
+    )
+    assert played == [0]
+    assert pipeline._UNHEARD_CUT_OFF_NOTE in _told(request, "system")  # pyright: ignore[reportPrivateUsage]
+    assert not any(S1.strip() in words for words in _told(request, "assistant"))
 
 
 @pytest.mark.usefixtures("fixed_session_artifacts")
