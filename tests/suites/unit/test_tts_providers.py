@@ -59,9 +59,10 @@ _ENVIRONMENT = (
 
 
 @pytest.fixture(autouse=True)
-def clean_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+def clean_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for name in _ENVIRONMENT:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path / "data"))
 
 
 def _elevenlabs(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1159,7 +1160,7 @@ def test_synchronous_elevenlabs_synthesize_reports_usage_headers() -> None:
     assert seen == [(len("Olá mundo."), 19.0, "req-sync")]
 
 
-def test_tts_usage_backlog_is_bounded_surfaces_errors_and_drains_on_cleanup(
+def test_tts_usage_backlog_is_spooled_without_drops_retries_errors_and_drains_on_cleanup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import threading
@@ -1170,17 +1171,22 @@ def test_tts_usage_backlog_is_bounded_surfaces_errors_and_drains_on_cleanup(
     entered, release = threading.Event(), threading.Event()
     recorded: list[str] = []
     events: list[tuple[str, dict[str, object]]] = []
+    boom_failed = False
 
-    def blocked_then_fail(report: TTSUsageReport) -> None:
+    def blocked_then_fail_once(report: TTSUsageReport) -> None:
+        nonlocal boom_failed
         if report.attempt_id == "first":
             entered.set()
             release.wait(5)
-        if report.attempt_id == "boom":
+        if report.attempt_id == "boom" and not boom_failed:
+            boom_failed = True
             raise RuntimeError("sqlite locked")
         recorded.append(report.attempt_id)
 
     monkeypatch.setattr(extensions, "_extensions", ())
-    monkeypatch.setattr(extensions, "_worker_policies", (WorkerPolicy(record_tts_usage=blocked_then_fail),))
+    monkeypatch.setattr(
+        extensions, "_worker_policies", (WorkerPolicy(record_tts_usage=blocked_then_fail_once),)
+    )
     def _capture_event(name: str, **kwargs: object) -> None:
         events.append((name, kwargs))
 
@@ -1201,20 +1207,23 @@ def test_tts_usage_backlog_is_bounded_surfaces_errors_and_drains_on_cleanup(
             provider_request_id=None,
         )
 
+    burst = 100
+
     async def scenario() -> None:
-        cap = pipeline._TTS_USAGE_REPORT_MAX_PENDING
         pipeline._report_tts_usage_in_background(_mk("first"))
         await asyncio.to_thread(entered.wait, 2)
         pipeline._report_tts_usage_in_background(_mk("boom"))
-        for i in range(cap + 10):
+        for i in range(burst):
             pipeline._report_tts_usage_in_background(_mk(f"item-{i}"))
-        # Pending backlog must remain bounded (never unbounded tasks) and drop overflow visibly.
-        assert any(name == "tts.usage_report" and kw.get("outcome") == "dropped" for name, kw in events)
+        # Backlog is durably spooled on disk with zero dropped receipts.
+        assert not any(
+            name == "tts.usage_report" and kw.get("outcome") == "dropped" for name, kw in events
+        )
         release.set()
         await pipeline.drain_tts_usage_reports(timeout_s=5.0)
 
     asyncio.run(scenario())
-    assert "first" in recorded
+    assert recorded == ["first", "boom", *(f"item-{i}" for i in range(burst))]
     assert any(
         name == "tts.usage_report" and kw.get("outcome") == "error" and kw.get("error_type") == "RuntimeError"
         for name, kw in events
@@ -2238,5 +2247,42 @@ def test_slow_billing_recorder_never_delays_unrelated_call_cleanup_and_closed_lo
         release2.set()
         timed_out_loop.close()
     del timed_out_loop
+    # The released delivery commits its ack on a background thread, whose executor
+    # future pins the loop until that thread returns.
+    import time
+
+    from therapy.speech.usage_spool import TTSUsageSpool
+
+    deadline = time.monotonic() + 2.0
     gc.collect()
+    while timed_out_ref() is not None and time.monotonic() < deadline:
+        time.sleep(0.01)
+        gc.collect()
     assert timed_out_ref() is None
+    assert "timeout-blocked" not in [r.attempt_id for r in TTSUsageSpool().read_pending()]
+
+
+def test_before_request_hook_survives_a_repeat_run_on_the_same_request() -> None:
+    ambient_hits: list[str] = []
+    explicit_hits: list[str] = []
+
+    async def ambient() -> None:
+        ambient_hits.append("ambient")
+
+    async def explicit() -> None:
+        explicit_hits.append("explicit")
+
+    async def scenario() -> None:
+        with providers.elevenlabs_before_request(ambient):
+            for hook in (explicit, None):
+                request = httpx.Request(
+                    "POST",
+                    "https://api.elevenlabs.io/v1/text-to-speech/x/stream",
+                    extensions={providers._BEFORE_REQUEST_EXTENSION: hook},
+                )
+                await providers._run_tts_before_request(request)
+                await providers._run_tts_before_request(request)
+
+    asyncio.run(scenario())
+    assert explicit_hits == ["explicit", "explicit"]
+    assert ambient_hits == []

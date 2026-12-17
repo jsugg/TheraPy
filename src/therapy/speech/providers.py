@@ -27,7 +27,8 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapp
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol, cast
+from weakref import WeakKeyDictionary
 
 import httpx
 import numpy as np
@@ -175,6 +176,9 @@ class SpeechProvider(Protocol):
         speed: float = 1.0,
         previous_text: str | None = None,
         next_text: str | None = None,
+        before_request: Callable[[], Awaitable[None]] | None = None,
+        on_usage: Callable[[int, float | None, str | None], None] | None = None,
+        require_explicit_callbacks: bool = False,
     ) -> AsyncGenerator[bytes, None]: ...
 
     async def aclose(self) -> None: ...
@@ -624,8 +628,15 @@ class KokoroProvider:
         speed: float = 1.0,
         previous_text: str | None = None,
         next_text: str | None = None,
+        before_request: Callable[[], Awaitable[None]] | None = None,
+        on_usage: Callable[[int, float | None, str | None], None] | None = None,
+        require_explicit_callbacks: bool = False,
     ) -> AsyncGenerator[bytes, None]:
-        del previous_text, next_text
+        # Local synthesis is not an external metered HTTP call; honor an explicit
+        # `before_request` hook when supplied without enforcing metered callbacks.
+        del previous_text, next_text, on_usage, require_explicit_callbacks
+        if before_request is not None:
+            await before_request()
         batches = await asyncio.to_thread(self._batches, text, voice, language, speed)
         for batch in batches:
             yield await asyncio.to_thread(self._pcm, batch)
@@ -647,6 +658,8 @@ class _WholeSamples:
         return data[:whole]
 
 
+_BEFORE_REQUEST_EXTENSION: Final = "therapy_tts_before_request"
+
 _tts_before_request: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar(
     "tts_before_request", default=None,
 )
@@ -663,8 +676,25 @@ def elevenlabs_before_request(
         _tts_before_request.reset(token)
 
 
-async def _run_tts_before_request(_request: httpx.Request) -> None:
-    if (hook := _tts_before_request.get()) is not None:
+# The hook leaves `request.extensions` before the transport sees the request; a repeat
+# run of the event hook on the same request still uses it, never the ambient ContextVar.
+_consumed_before_request: Final[
+    WeakKeyDictionary[httpx.Request, Callable[[], Awaitable[None]] | None]
+] = WeakKeyDictionary()
+
+
+async def _run_tts_before_request(request: httpx.Request) -> None:
+    if _BEFORE_REQUEST_EXTENSION in request.extensions:
+        hook = cast(
+            "Callable[[], Awaitable[None]] | None",
+            request.extensions.pop(_BEFORE_REQUEST_EXTENSION),
+        )
+        _consumed_before_request[request] = hook
+    elif request in _consumed_before_request:
+        hook = _consumed_before_request[request]
+    else:
+        hook = _tts_before_request.get()
+    if hook is not None:
         await hook()
 
 
@@ -818,8 +848,20 @@ class ElevenLabsProvider:
         if (denial := denial_from_response(response)) is not None:
             report_provider_status("tts", self._credential_ref, self._credential_generation, denial)
 
-    def _emit_usage_receipt(self, body: Mapping[str, object], response: httpx.Response) -> None:
-        if (record := _tts_usage.get()) is not None:
+    def _emit_usage_receipt(
+        self,
+        body: Mapping[str, object],
+        response: httpx.Response,
+        *,
+        on_usage: Callable[[int, float | None, str | None], None] | None = None,
+        use_context_var: bool = True,
+    ) -> None:
+        record = (
+            on_usage
+            if on_usage is not None or not use_context_var
+            else _tts_usage.get()
+        )
+        if record is not None:
             record(
                 len(str(body["text"])),
                 _cost_units(response),
@@ -835,8 +877,35 @@ class ElevenLabsProvider:
         speed: float = 1.0,
         previous_text: str | None = None,
         next_text: str | None = None,
+        before_request: Callable[[], Awaitable[None]] | None = None,
+        on_usage: Callable[[int, float | None, str | None], None] | None = None,
+        require_explicit_callbacks: bool = False,
     ) -> AsyncGenerator[bytes, None]:
-        if _tts_before_request.get() is None:
+        if require_explicit_callbacks:
+            missing = [
+                name
+                for name, callback in (
+                    ("before_request", before_request),
+                    ("on_usage", on_usage),
+                )
+                if callback is None
+            ]
+            if missing:
+                raise ValueError(
+                    f"{type(self).__name__}.synthesize_stream requires explicit "
+                    f"{' and '.join(missing)} when require_explicit_callbacks=True"
+                )
+        effective_before_request = (
+            before_request
+            if before_request is not None or require_explicit_callbacks
+            else _tts_before_request.get()
+        )
+        effective_on_usage = (
+            on_usage
+            if on_usage is not None or require_explicit_callbacks
+            else _tts_usage.get()
+        )
+        if effective_before_request is None:
             await asyncio.to_thread(
                 require_credential, "tts", self._credential_ref, self._credential_generation,
             )
@@ -868,12 +937,18 @@ class ElevenLabsProvider:
                 params=params,
                 headers=headers,
                 json=body,
+                extensions={_BEFORE_REQUEST_EXTENSION: effective_before_request},
             ) as response:
                 failure = self._refusal(response)
                 if failure is not None:
                     await asyncio.to_thread(self._report_denial, response)
                 else:
-                    self._emit_usage_receipt(body, response)
+                    self._emit_usage_receipt(
+                        body,
+                        response,
+                        on_usage=effective_on_usage,
+                        use_context_var=False,
+                    )
                     async for chunk in response.aiter_bytes():
                         if pcm := samples.feed(chunk):
                             yield pcm
