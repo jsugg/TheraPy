@@ -692,17 +692,28 @@ async def stream_openai_sse_response(
 
                 if require_pin:
                     assert identity is not None
-                    if "model" in chunk and chunk["model"] is not None:
+                    has_model = "model" in chunk and chunk["model"] is not None
+                    has_provider = "provider" in chunk and chunk["provider"] is not None
+                    has_metadata = (
+                        "openrouter_metadata" in chunk
+                        and chunk["openrouter_metadata"] is not None
+                    )
+                    if (has_model or has_provider or has_metadata) and chunk_id is None:
+                        buffered_deltas.clear()
+                        raise ProviderNotAdmitted(
+                            "Routing gateway omitted generation id on routing metadata chunk"
+                        )
+                    if has_model:
                         if not _model_matches(chunk["model"], identity):
                             buffered_deltas.clear()
                             raise ProviderNotAdmitted("Routing gateway did not confirm the model")
                         confirmed_model = True
-                    if "provider" in chunk and chunk["provider"] is not None:
+                    if has_provider:
                         if not _provider_matches(chunk["provider"], identity):
                             buffered_deltas.clear()
                             raise ProviderNotAdmitted("Routing gateway did not confirm the provider")
                         confirmed_provider = True
-                    if "openrouter_metadata" in chunk and chunk["openrouter_metadata"] is not None:
+                    if has_metadata:
                         meta_model, meta_provider = _verify_openrouter_metadata(
                             chunk["openrouter_metadata"], identity,
                         )

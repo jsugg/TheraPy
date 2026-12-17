@@ -1293,6 +1293,7 @@ def test_openrouter_sse_accepts_exact_live_selected_endpoint_payload(
         ),
         _sse_data(
             {
+                "id": "gen-live-1",
                 "openrouter_metadata": {
                     "requested": "anthropic/claude-haiku-4.5",
                     "attempt": 1,
@@ -1362,6 +1363,7 @@ def test_openrouter_sse_confirms_provider_from_selected_endpoint_when_top_level_
         ),
         _sse_data(
             {
+                "id": "gen-live-2",
                 "openrouter_metadata": {
                     "requested": "anthropic/claude-haiku-4.5",
                     "attempt": 1,
@@ -1423,6 +1425,7 @@ def test_openrouter_sse_confirms_provider_from_selected_endpoint_when_top_level_
                 ),
                 _sse_data(
                     {
+                        "id": "gen-bad-1",
                         "openrouter_metadata": {
                             "requested": "anthropic/claude-haiku-4.5",
                             "attempt": 1,
@@ -1455,6 +1458,7 @@ def test_openrouter_sse_confirms_provider_from_selected_endpoint_when_top_level_
                 ),
                 _sse_data(
                     {
+                        "id": "gen-bad-2",
                         "openrouter_metadata": {
                             "requested": "anthropic/claude-haiku-4.5",
                             "attempt": 1,
@@ -1491,6 +1495,7 @@ def test_openrouter_sse_confirms_provider_from_selected_endpoint_when_top_level_
                 ),
                 _sse_data(
                     {
+                        "id": "gen-bad-3",
                         "openrouter_metadata": {
                             "requested": "anthropic/claude-haiku-4.5",
                             "attempt": 1,
@@ -1521,6 +1526,7 @@ def test_openrouter_sse_confirms_provider_from_selected_endpoint_when_top_level_
                 ),
                 _sse_data(
                     {
+                        "id": "gen-bad-4",
                         "openrouter_metadata": {
                             "requested": "anthropic/claude-haiku-4.5",
                             "attempt": 1,
@@ -1553,6 +1559,7 @@ def test_openrouter_sse_confirms_provider_from_selected_endpoint_when_top_level_
                 ),
                 _sse_data(
                     {
+                        "id": "gen-bad-5",
                         "openrouter_metadata": {
                             "requested": "anthropic/claude-haiku-4.5",
                             "attempt": 1,
@@ -1585,6 +1592,7 @@ def test_openrouter_sse_confirms_provider_from_selected_endpoint_when_top_level_
                 ),
                 _sse_data(
                     {
+                        "id": "gen-bad-6",
                         "openrouter_metadata": {
                             "requested": "anthropic/claude-haiku-4.5",
                             "attempt": 2,
@@ -2087,6 +2095,7 @@ def test_openrouter_sse_rejects_incompatible_selected_backend_model_version(
         ),
         _sse_data(
             {
+                "id": "gen-opus-mismatch",
                 "openrouter_metadata": {
                     "requested": "anthropic/claude-opus-4",
                     "attempt": 1,
@@ -2220,7 +2229,7 @@ def test_openrouter_sse_requires_explicit_int_attempt_one_for_selected_endpoint(
                 "choices": [{"delta": {"content": "Must not leak."}}],
             }
         ),
-        _sse_data({"openrouter_metadata": metadata}),
+        _sse_data({"id": "gen-attempt-check", "openrouter_metadata": metadata}),
         _sse_data("[DONE]"),
     ]
 
@@ -2398,6 +2407,7 @@ def test_round3_openrouter_sse_rejects_vendor_prefix_spoof(
         ),
         _sse_data(
             {
+                "id": "gen-vendor-spoof",
                 "openrouter_metadata": {
                     "requested": "anthropic/claude-haiku-4.5",
                     "attempt": 1,
@@ -3139,3 +3149,618 @@ def test_round4_openrouter_sse_rejects_unvendored_selected_backend_model(
     with pytest.raises(ProviderNotAdmitted):
         asyncio.run(run())
     assert emitted == []
+
+
+# ---------------------------------------------------------------------------
+# 8. Round-5 hardening regressions (findings 1, 2, 3, 4)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("case", "chunks"),
+    [
+        (
+            "anon_model_provider_before_identified_content",
+            [
+                _sse_data(
+                    {
+                        "model": "maker/model:exact",
+                        "provider": "Azure",
+                        "choices": [],
+                    }
+                ),
+                _sse_data(
+                    {
+                        "id": "gen-1",
+                        "choices": [{"delta": {"content": "leaked"}}],
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+        ),
+        (
+            "anon_model_provider_after_identified_content",
+            [
+                _sse_data(
+                    {
+                        "id": "gen-1",
+                        "choices": [{"delta": {"content": "buffered"}}],
+                    }
+                ),
+                _sse_data(
+                    {
+                        "model": "maker/model:exact",
+                        "provider": "Azure",
+                        "choices": [],
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+        ),
+        (
+            "anon_provider_after_identified_model_content",
+            [
+                _sse_data(
+                    {
+                        "id": "gen-1",
+                        "model": "maker/model:exact",
+                        "choices": [{"delta": {"content": "buffered"}}],
+                    }
+                ),
+                _sse_data(
+                    {
+                        "provider": "Azure",
+                        "choices": [],
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+        ),
+        (
+            "anon_model_after_identified_provider_content",
+            [
+                _sse_data(
+                    {
+                        "id": "gen-1",
+                        "provider": "Azure",
+                        "choices": [{"delta": {"content": "buffered"}}],
+                    }
+                ),
+                _sse_data(
+                    {
+                        "model": "maker/model:exact",
+                        "choices": [],
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+        ),
+        (
+            "anon_metadata_selected_before_identified_content",
+            [
+                _sse_data(
+                    {
+                        "choices": [],
+                        "openrouter_metadata": {
+                            "selected": {
+                                "model": "maker/model:exact",
+                                "provider": "Azure",
+                            },
+                        },
+                    }
+                ),
+                _sse_data(
+                    {
+                        "id": "gen-1",
+                        "choices": [{"delta": {"content": "leaked"}}],
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+        ),
+        (
+            "anon_metadata_selected_after_identified_content",
+            [
+                _sse_data(
+                    {
+                        "id": "gen-1",
+                        "choices": [{"delta": {"content": "buffered"}}],
+                    }
+                ),
+                _sse_data(
+                    {
+                        "choices": [],
+                        "openrouter_metadata": {
+                            "selected": {
+                                "model": "maker/model:exact",
+                                "provider": "Azure",
+                            },
+                        },
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+        ),
+        (
+            "anon_metadata_endpoints_after_identified_model_content",
+            [
+                _sse_data(
+                    {
+                        "id": "gen-1",
+                        "model": "maker/model:exact",
+                        "choices": [{"delta": {"content": "buffered"}}],
+                    }
+                ),
+                _sse_data(
+                    {
+                        "choices": [],
+                        "openrouter_metadata": {
+                            "requested": "maker/model:exact",
+                            "attempt": 1,
+                            "endpoints": {
+                                "available": [
+                                    {
+                                        "provider": "Azure",
+                                        "model": "maker/model:exact",
+                                        "selected": True,
+                                    }
+                                ]
+                            },
+                        },
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+        ),
+        (
+            "null_id_on_routing_metadata_before_identified_content",
+            [
+                _sse_data(
+                    {
+                        "id": None,
+                        "model": "maker/model:exact",
+                        "provider": "Azure",
+                        "choices": [],
+                    }
+                ),
+                _sse_data(
+                    {
+                        "id": "gen-1",
+                        "choices": [{"delta": {"content": "leaked"}}],
+                    }
+                ),
+                _sse_data("[DONE]"),
+            ],
+        ),
+    ],
+)
+def test_round5_pinned_openrouter_rejects_anonymous_routing_evidence(
+    case: str,
+    chunks: list[bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del case
+    route = _openrouter_route()
+    dispatch = _openrouter_dispatch(route)
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request,
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_ChunkedByteStream([(c, None) for c in chunks]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    emitted: list[str] = []
+
+    async def run() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            async for delta in stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hi"}], route
+            ):
+                emitted.append(delta)
+
+    with pytest.raises(ProviderNotAdmitted):
+        asyncio.run(run())
+    assert emitted == []
+
+
+def test_round5_pinned_openrouter_accepts_id_free_usage_only_chunk_after_confirmation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    usage_reports: list[LLMUsageReport] = []
+    route = _openrouter_route()
+    dispatch = _openrouter_dispatch(route, usage_reports=usage_reports)
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    chunks = [
+        _sse_data(
+            {
+                "id": "gen-usage-1",
+                "model": "maker/model:exact",
+                "provider": "Azure",
+                "choices": [{"delta": {"content": "Verified."}}],
+            }
+        ),
+        _sse_data(
+            {
+                "choices": [],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 4},
+            }
+        ),
+        _sse_data("[DONE]"),
+    ]
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request,
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_ChunkedByteStream([(c, None) for c in chunks]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    emitted: list[str] = []
+
+    async def run() -> None:
+        with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+            async for delta in stream_policy_reply(
+                lambda: [{"role": "user", "content": "Hi"}], route
+            ):
+                emitted.append(delta)
+
+    asyncio.run(run())
+    assert emitted == ["Verified."]
+    assert len(usage_reports) == 1
+    assert usage_reports[0].input_tokens == 11
+    assert usage_reports[0].output_tokens == 4
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "direct_dispatch_flag_true",
+        "resolved_policy_flag_true",
+        "prefix_only_without_whole_verifier",
+        "mid_attempt1_refresh_drops_verifier",
+    ],
+)
+def test_round5_qualified_reply_outcome_attempt1_missing_verifier_fails_closed(
+    case: Literal[
+        "direct_dispatch_flag_true",
+        "resolved_policy_flag_true",
+        "prefix_only_without_whole_verifier",
+        "mid_attempt1_refresh_drops_verifier",
+    ],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gen_calls = 0
+
+    async def generate(_dispatch: ReplyDispatch) -> str:
+        nonlocal gen_calls
+        gen_calls += 1
+        return "Unverified generated draft."
+
+    async def approve(_draft: ReplyDraft) -> bool:
+        return True
+
+    if case == "direct_dispatch_flag_true":
+        dispatch = ReplyDispatch(
+            _context(attempt=1),
+            ReplyPolicyOverride(
+                requires_draft_qualification=True,
+                fallback_reply="Safe fallback.",
+                safety_action=True,
+                policy_revision="rev-1",
+            ),
+            (),
+        )
+        refreshed = dispatch
+    elif case == "resolved_policy_flag_true":
+        monkeypatch.setattr(
+            extensions,
+            "worker_policies",
+            lambda: (
+                WorkerPolicy(
+                    reply_policy=lambda _ctx: ReplyPolicyOverride(
+                        requires_draft_qualification=True,
+                        fallback_reply="Safe fallback.",
+                        policy_revision="rev-1",
+                    ),
+                ),
+            ),
+        )
+        resolved = resolve_reply_dispatch(_context(attempt=1))
+        assert resolved is not None
+        dispatch = resolved
+        refreshed = resolved
+    elif case == "prefix_only_without_whole_verifier":
+        dispatch = ReplyDispatch(
+            _context(attempt=1),
+            ReplyPolicyOverride(
+                requires_draft_qualification=False,
+                fallback_reply="Safe fallback.",
+                policy_revision="rev-1",
+            ),
+            (WorkerPolicy(qualify_reply_prefix=lambda _d: True),),
+        )
+        refreshed = dispatch
+    else:
+        dispatch = ReplyDispatch(
+            _context(attempt=1),
+            ReplyPolicyOverride(
+                requires_draft_qualification=True,
+                fallback_reply="Safe fallback.",
+                policy_revision="rev-1",
+            ),
+            (WorkerPolicy(qualify_reply=approve),),
+        )
+        refreshed = ReplyDispatch(
+            dispatch.context,
+            dispatch.override,
+            (),
+        )
+
+    async def run() -> tuple[str, bool]:
+        outcome = await qualified_reply_outcome(
+            dispatch,
+            generate,
+            lambda _attempt: refreshed,
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return outcome.text, outcome.safety_action
+
+    text, safety_action = asyncio.run(run())
+    assert text == "Safe fallback."
+    if case == "direct_dispatch_flag_true":
+        assert safety_action is True
+    if case == "mid_attempt1_refresh_drops_verifier":
+        assert gen_calls == 1
+    else:
+        assert gen_calls == 0
+
+
+def test_round5_resolve_reply_dispatch_admit_only_does_not_require_nonexistent_verifier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        extensions,
+        "worker_policies",
+        lambda: (WorkerPolicy(admit_provider=lambda _ctx, _ident: True),),
+    )
+    admit_only = resolve_reply_dispatch(_context(attempt=1))
+    assert admit_only is not None
+    assert admit_only.override.requires_draft_qualification is False
+
+    async def generate(_dispatch: ReplyDispatch) -> str:
+        return "Admitted draft."
+
+    async def run() -> str:
+        outcome = await qualified_reply_outcome(
+            admit_only,
+            generate,
+            lambda _attempt: admit_only,
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return outcome.text
+
+    assert asyncio.run(run()) == "Admitted draft."
+
+    async def approve(_draft: ReplyDraft) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        extensions,
+        "worker_policies",
+        lambda: (WorkerPolicy(qualify_reply=approve),),
+    )
+    qual_only = resolve_reply_dispatch(_context(attempt=1))
+    assert qual_only is not None
+    assert qual_only.override.requires_draft_qualification is True
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "generated_vetoed_then_direct_retry_vetoed",
+        "generated_vetoed_then_direct_retry_drops_aborter",
+        "initial_direct_vetoed",
+    ],
+)
+def test_round5_qualified_reply_outcome_enforces_lexical_veto_on_direct_and_generated(
+    case: Literal[
+        "generated_vetoed_then_direct_retry_vetoed",
+        "generated_vetoed_then_direct_retry_drops_aborter",
+        "initial_direct_vetoed",
+    ],
+) -> None:
+    def veto(_ctx: ReplyPolicyContext, text: str) -> bool:
+        return "FORBIDDEN" in text
+
+    async def generate(_dispatch: ReplyDispatch) -> str:
+        return "FORBIDDEN generated draft."
+
+    if case == "initial_direct_vetoed":
+        attempt1 = ReplyDispatch(
+            _context(attempt=1),
+            ReplyPolicyOverride(
+                direct_reply="FORBIDDEN direct.",
+                requires_draft_qualification=False,
+                fallback_reply="Lexical fallback.",
+                policy_revision="rev-1",
+            ),
+            (WorkerPolicy(abort_draft_prefix=veto),),
+        )
+        attempt2 = attempt1
+    else:
+        attempt1 = ReplyDispatch(
+            _context(attempt=1),
+            ReplyPolicyOverride(
+                requires_draft_qualification=False,
+                fallback_reply="Lexical fallback.",
+                policy_revision="rev-1",
+            ),
+            (WorkerPolicy(abort_draft_prefix=veto),),
+        )
+        attempt2 = ReplyDispatch(
+            _context(attempt=2),
+            ReplyPolicyOverride(
+                direct_reply="FORBIDDEN generated draft.",
+                requires_draft_qualification=False,
+                fallback_reply="Lexical fallback.",
+                policy_revision="rev-2",
+            ),
+            () if case == "generated_vetoed_then_direct_retry_drops_aborter" else (
+                WorkerPolicy(abort_draft_prefix=veto),
+            ),
+        )
+
+    async def run() -> str:
+        outcome = await qualified_reply_outcome(
+            attempt1,
+            generate,
+            lambda attempt: attempt1 if attempt == 1 else attempt2,
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return outcome.text
+
+    assert asyncio.run(run()) == "Lexical fallback."
+
+
+@pytest.mark.parametrize("pooled", [True, False])
+@pytest.mark.parametrize("trigger", ["midstream_cancel", "eof_cancel"])
+def test_round5_http_stream_aclose_suspending_in_finally_is_bounded_and_preserves_client_order(
+    pooled: bool,
+    trigger: Literal["midstream_cancel", "eof_cancel"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import TracebackType
+
+    from therapy.dialogue import llm_transport as llm_transport_mod
+
+    monkeypatch.setattr(llm_transport_mod, "_STREAM_CLOSE_GRACE_S", 0.05, raising=False)
+    monkeypatch.setattr(llm_transport_mod, "outbound_tls_context", lambda: False)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    aclose_entered = asyncio.Event()
+    finally_entered = asyncio.Event()
+    unblock_finally = asyncio.Event()
+    client_closed = asyncio.Event()
+    close_order: list[str] = []
+
+    class _FinallySuspendingStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield _sse_data({"choices": [{"delta": {"content": "Hi"}}]})
+            if trigger == "eof_cancel":
+                yield b"data: [DONE]"
+            else:
+                await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            aclose_entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                pass
+            finally:
+                finally_entered.set()
+                await unblock_finally.wait()
+                close_order.append("response")
+
+    real_aexit = httpx.AsyncHTTPTransport.__aexit__
+    real_aclose = httpx.AsyncHTTPTransport.aclose
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request,
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_FinallySuspendingStream(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async def tracked_aexit(
+        transport: httpx.AsyncHTTPTransport,
+        exc_type: type[BaseException] | None = None,
+        exc_value: BaseException | None = None,
+        traceback: TracebackType | None = None,
+    ) -> None:
+        assert "response" in close_order
+        await real_aexit(transport, exc_type, exc_value, traceback)
+        close_order.append("client")
+        client_closed.set()
+
+    async def tracked_aclose(transport: httpx.AsyncHTTPTransport) -> None:
+        assert "response" in close_order
+        await real_aclose(transport)
+        close_order.append("client")
+        client_closed.set()
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "__aexit__", tracked_aexit)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "aclose", tracked_aclose)
+
+    route = LLMRoute(
+        provider="openai_compatible",
+        model="compat-model",
+        model_revision="compat-model",
+        api_key="compat-key",
+        base_url="https://compat.invalid/v1",
+        credential_ref="compat-ref" if pooled else None,
+        credential_generation="g1" if pooled else "",
+        retention_policy="zero_retention",
+    )
+    dispatch = ReplyDispatch(
+        _context(),
+        ReplyPolicyOverride(
+            capture_policy=CapturePolicy(metadata_only=True, template_id="compat"),
+            policy_revision="r1",
+            requires_draft_qualification=False,
+        ),
+        (WorkerPolicy(admit_provider=lambda _ctx, _ident: True),),
+    )
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+
+    async def run() -> float:
+        try:
+            with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+                first_delta = asyncio.Event()
+
+                async def consume() -> None:
+                    async for _delta in stream_policy_reply(
+                        lambda: [{"role": "user", "content": "Hi"}], route
+                    ):
+                        first_delta.set()
+
+                task = asyncio.create_task(consume())
+                if trigger == "eof_cancel":
+                    await asyncio.wait_for(aclose_entered.wait(), timeout=1.0)
+                else:
+                    await asyncio.wait_for(first_delta.wait(), timeout=1.0)
+                started = asyncio.get_running_loop().time()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=0.4)
+                elapsed = asyncio.get_running_loop().time() - started
+                assert finally_entered.is_set() is True
+                assert close_order == []
+                if pooled:
+                    await asyncio.wait_for(llm_transport_mod.close_llm_clients(), timeout=0.2)
+                    assert close_order == []
+                unblock_finally.set()
+                await asyncio.wait_for(client_closed.wait(), timeout=0.5)
+                assert close_order == ["response", "client"]
+                return elapsed
+        finally:
+            unblock_finally.set()
+            await llm_transport_mod.close_llm_clients()
+
+    elapsed = asyncio.run(run())
+    assert elapsed >= 0.04
+    assert elapsed < 0.35

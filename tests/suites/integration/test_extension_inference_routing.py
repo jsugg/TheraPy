@@ -96,7 +96,13 @@ def test_http_provider_denial_commits_once(
             base_url="https://gateway.invalid/v1", credential_ref="fixture",
             credential_generation="2",
         ),
-        reply_policy=(lambda _context: ReplyPolicyOverride(fallback_reply=fallback, safety_action=True))
+        reply_policy=(
+            lambda _context: ReplyPolicyOverride(
+                fallback_reply=fallback,
+                safety_action=True,
+                requires_draft_qualification=False,
+            )
+        )
         if fallback else None,
         report_provider_status=report,
     ),))

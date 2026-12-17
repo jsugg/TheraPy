@@ -2674,7 +2674,13 @@ def test_r11_release_gate_regressions(
         mp.setattr(
             ext_mod,
             "worker_policies",
-            lambda: (WorkerPolicy(reply_policy=lambda _ctx: ReplyPolicyOverride()),),
+            lambda: (
+                WorkerPolicy(
+                    reply_policy=lambda _ctx: ReplyPolicyOverride(
+                        requires_draft_qualification=False,
+                    )
+                ),
+            ),
         )
         mp.setattr(data_pol.store, "has_session", _delete_during_policy_has)
         with pytest.raises(AnswerMembershipConflict):

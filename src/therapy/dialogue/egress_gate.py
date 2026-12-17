@@ -47,7 +47,9 @@ MAX_SPECULATIVE_CHARS = 350
 _PREFIX_CHECK_STRIDE_CHARS = 80
 _STREAM_CLOSE_GRACE_S = 0.5
 _DISPOSITION_CALLBACK_TIMEOUT_S = 0.5
+_CANCEL_SETTLE_GRACE_S = 0.005
 _CANCELLED_TASKS: weakref.WeakSet[asyncio.Task[object]] = weakref.WeakSet()
+_DETACHED_CLEANUP_TASKS: set[asyncio.Future[object]] = set()
 _SENTENCE_END_CHARS = frozenset(".!?。！？\n")
 _CLAUSE_CHECK_CHARS = frozenset(".!?。！？,;:—\n")
 
@@ -259,6 +261,39 @@ class _StreamError:
 type _PumpItem = _StreamChunk | _StreamEnd | _StreamError
 
 
+def _detach_task(task: asyncio.Future[object]) -> None:
+    _DETACHED_CLEANUP_TASKS.add(task)
+
+    def _on_done(done_task: asyncio.Future[object]) -> None:
+        _DETACHED_CLEANUP_TASKS.discard(done_task)
+        if not done_task.cancelled():
+            with contextlib.suppress(BaseException):
+                done_task.exception()
+
+    task.add_done_callback(_on_done)
+
+
+async def _cancel_and_bound_task(
+    task: asyncio.Future[object],
+    *,
+    settle_s: float = _CANCEL_SETTLE_GRACE_S,
+) -> None:
+    if not task.done():
+        task.cancel()
+    if not task.done():
+        try:
+            await asyncio.wait({task}, timeout=max(0.0, settle_s))
+        except asyncio.CancelledError:
+            if not task.done():
+                _detach_task(task)
+            raise
+    if not task.done():
+        _detach_task(task)
+    elif not task.cancelled():
+        with contextlib.suppress(BaseException):
+            task.exception()
+
+
 async def _close_async_iter(
     iterator: AsyncIterator[str],
     *,
@@ -310,9 +345,10 @@ async def _close_async_iter(
                 raise asyncio.CancelledError from None
             raise
     if not close_task.done():
-        close_task.cancel()
-        with contextlib.suppress(BaseException):
-            await close_task
+        try:
+            await _cancel_and_bound_task(close_task)
+        except asyncio.CancelledError:
+            cancelled = True
     elif not close_task.cancelled():
         with contextlib.suppress(BaseException):
             close_task.exception()
@@ -375,9 +411,8 @@ async def _drain_cancelled_tasks(*tasks: asyncio.Task[object] | None) -> None:
             except BaseException:
                 break
         if not task.done():
-            task.cancel()
             with contextlib.suppress(BaseException):
-                await task
+                await _cancel_and_bound_task(task)
         else:
             with contextlib.suppress(BaseException):
                 task.exception()
@@ -392,6 +427,8 @@ async def _await_notifications(
 ) -> None:
     first_cancel: asyncio.CancelledError | None = None
     loop = asyncio.get_running_loop()
+    current = asyncio.current_task()
+    ctx = current.get_context() if current is not None else None
     deadline = loop.time() + max(0.0, timeout_s) if timeout_s is not None else None
     for pending in notifications:
         if pending is None:
@@ -405,19 +442,49 @@ async def _await_notifications(
                 if callable(close):
                     close()
             continue
-        try:
-            if deadline is None:
+        if deadline is None:
+            try:
                 await pending
-            else:
-                async with asyncio.timeout_at(deadline):
-                    await pending
+            except asyncio.CancelledError as exc:
+                if first_cancel is None:
+                    first_cancel = exc
+            except BaseException:
+                pass
+            continue
+
+        task_or_fut: asyncio.Future[object]
+        if isinstance(pending, asyncio.Future):
+            task_or_fut = cast("asyncio.Future[object]", pending)
+        else:
+            async def _run_notification(item: Awaitable[None] = pending) -> None:
+                await item
+
+            task_or_fut = cast(
+                "asyncio.Future[object]",
+                loop.create_task(_run_notification(), context=ctx),
+            )
+        try:
+            remaining = max(0.0, deadline - loop.time())
+            done, _ = await asyncio.wait({task_or_fut}, timeout=remaining)
+            if task_or_fut not in done:
+                await _cancel_and_bound_task(task_or_fut, settle_s=_CANCEL_SETTLE_GRACE_S)
+            elif not task_or_fut.cancelled():
+                with contextlib.suppress(BaseException):
+                    task_or_fut.exception()
         except asyncio.CancelledError as exc:
             if first_cancel is None:
                 first_cancel = exc
+            if not task_or_fut.done():
+                task_or_fut.cancel()
+                _detach_task(task_or_fut)
+            elif not task_or_fut.cancelled():
+                with contextlib.suppress(BaseException):
+                    task_or_fut.exception()
         except BaseException:
-            pass
+            if not task_or_fut.done():
+                task_or_fut.cancel()
+                _detach_task(task_or_fut)
     if first_cancel is not None:
-        current = asyncio.current_task()
         if current is not None and current.cancelling() > 0:
             raise first_cancel
 
@@ -536,6 +603,7 @@ class EgressHoldbackGate:
         self._turn_safety_action: bool = False
         self._turn_requires_qualification: bool = False
         self._turn_had_qualifier: bool = False
+        self._turn_had_aborter: bool = False
 
     def _effective_disposition_timeout_s(self) -> float:
         if self._disposition_callback_timeout_s is not None:
@@ -551,6 +619,8 @@ class EgressHoldbackGate:
         has_whole = bool(reply_qualifiers(dispatch))
         if has_prefix or has_whole:
             self._turn_had_qualifier = True
+        if draft_prefix_aborters(dispatch):
+            self._turn_had_aborter = True
         if dispatch.override.requires_draft_qualification or has_prefix:
             self._turn_requires_qualification = True
         return self._turn_requires_qualification
@@ -558,6 +628,16 @@ class EgressHoldbackGate:
     def _missing_whole_verifier(self, dispatch: ReplyDispatch) -> bool:
         must_qualify = self._latch_qualification_requirement(dispatch)
         return (must_qualify or self._turn_had_qualifier) and not reply_qualifiers(dispatch)
+
+    def _missing_lexical_aborter(self, dispatch: ReplyDispatch) -> bool:
+        self._latch_qualification_requirement(dispatch)
+        return self._turn_had_aborter and not draft_prefix_aborters(dispatch)
+
+    async def _refresh_dispatch(self, attempt: Literal[1, 2]) -> ReplyDispatch | None:
+        refreshed = await invoke_dispatch_refresh(self._refresh, attempt)
+        if refreshed is not None:
+            self._latch_qualification_requirement(refreshed)
+        return refreshed
 
     async def _read_runtime(self) -> GateRuntimeState:
         raw = self._check_runtime()
@@ -782,7 +862,7 @@ class EgressHoldbackGate:
         dispatch: ReplyDispatch,
         attempt: Literal[1, 2],
     ) -> tuple[bool, ReplyDispatch | None, GateRuntimeState]:
-        refreshed = await invoke_dispatch_refresh(self._refresh, attempt)
+        refreshed = await self._refresh_dispatch(attempt)
         runtime = await self._read_runtime()
         stable = (
             refreshed is not None
@@ -837,6 +917,75 @@ class EgressHoldbackGate:
                 None,
                 safety_action,
             )
+        if self._missing_lexical_aborter(dispatch):
+            return (
+                [
+                    FallbackReply(
+                        text=reply_fallback(dispatch.context.locale, dispatch),
+                        reason="policy_unavailable",
+                        safety_action=safety_action,
+                    )
+                ],
+                None,
+                safety_action,
+            )
+        if abort_draft_prefix(dispatch, candidate):
+            if attempt == 2:
+                return (
+                    [
+                        FallbackReply(
+                            text=reply_fallback(dispatch.context.locale, dispatch),
+                            reason="prefix_aborted",
+                            safety_action=safety_action,
+                        )
+                    ],
+                    None,
+                    safety_action,
+                )
+            refreshed = await self._refresh_dispatch(2)
+            if refreshed is None:
+                return (
+                    [
+                        FallbackReply(
+                            text=reply_fallback(dispatch.context.locale),
+                            reason="policy_unavailable",
+                            safety_action=safety_action,
+                        )
+                    ],
+                    None,
+                    safety_action,
+                )
+            safety_action |= refreshed.override.safety_action
+            self._turn_safety_action |= safety_action
+            if direct_reply_missing_qualifiers(
+                refreshed,
+                required_direct_replies,
+                required=self._turn_required_qualification,
+            ) or self._missing_lexical_aborter(refreshed):
+                return (
+                    [
+                        FallbackReply(
+                            text=reply_fallback(refreshed.context.locale, refreshed),
+                            reason="policy_unavailable",
+                            safety_action=safety_action,
+                        )
+                    ],
+                    None,
+                    safety_action,
+                )
+            if refreshed.override.direct_reply is None:
+                return (
+                    [
+                        FallbackReply(
+                            text=reply_fallback(refreshed.context.locale, refreshed),
+                            reason="direct_reply_removed",
+                            safety_action=safety_action,
+                        )
+                    ],
+                    None,
+                    safety_action,
+                )
+            return [], refreshed, safety_action
         attempt_token = uuid.uuid4().hex
         if direct_required:
             required_direct_replies.add(candidate)
@@ -868,7 +1017,7 @@ class EgressHoldbackGate:
             refreshed,
             required_direct_replies,
             required=attempt_requires_qualification or direct_required,
-        ):
+        ) or self._missing_lexical_aborter(refreshed):
             return (
                 [
                     FallbackReply(
@@ -882,6 +1031,18 @@ class EgressHoldbackGate:
             )
         if stable:
             if result.approved:
+                if abort_draft_prefix(refreshed, candidate):
+                    return (
+                        [
+                            FallbackReply(
+                                text=reply_fallback(refreshed.context.locale, refreshed),
+                                reason="prefix_aborted",
+                                safety_action=safety_action,
+                            )
+                        ],
+                        None,
+                        safety_action,
+                    )
                 return (
                     [
                         ReleaseSegment(
@@ -953,7 +1114,7 @@ class EgressHoldbackGate:
                 safety_action,
             )
         if attempt == 1 and refresh_accepts_attempt(self._refresh) != "none":
-            refreshed = await invoke_dispatch_refresh(self._refresh, 2)
+            refreshed = await self._refresh_dispatch(2)
             if refreshed is None:
                 return (
                     [
@@ -973,7 +1134,7 @@ class EgressHoldbackGate:
                 refreshed,
                 required_direct_replies,
                 required=self._turn_required_qualification,
-            ):
+            ) or self._missing_lexical_aborter(refreshed):
                 return (
                     [
                         FallbackReply(
@@ -1172,6 +1333,9 @@ class EgressHoldbackGate:
             if discard is not None:
                 yield discard
             if refreshed is None or not runtime.claim_valid or not runtime.route_valid:
+                if refreshed is not None:
+                    safety_action |= refreshed.override.safety_action
+                    self._turn_safety_action |= safety_action
                 yield FallbackReply(
                     text=reply_fallback(dispatch.context.locale),
                     reason="policy_or_route_changed",
@@ -1179,8 +1343,10 @@ class EgressHoldbackGate:
                 )
                 outcome.done = True
                 return
+            safety_action |= refreshed.override.safety_action
+            self._turn_safety_action |= safety_action
             if attempt == 1 and refresh_accepts_attempt(self._refresh) != "none":
-                refreshed = await invoke_dispatch_refresh(self._refresh, 2)
+                refreshed = await self._refresh_dispatch(2)
                 if refreshed is None:
                     yield FallbackReply(
                         text=reply_fallback(dispatch.context.locale),
@@ -1200,7 +1366,7 @@ class EgressHoldbackGate:
         discard = await self._discard_slot(spec_slot, "draft_rejected")
         if discard is not None:
             yield discard
-        refreshed = await invoke_dispatch_refresh(self._refresh, 2)
+        refreshed = await self._refresh_dispatch(2)
         if refreshed is None:
             yield FallbackReply(
                 text=reply_fallback(dispatch.context.locale),
@@ -1245,7 +1411,7 @@ class EgressHoldbackGate:
                 dispatch = next_dispatch
                 continue
 
-            if self._missing_whole_verifier(dispatch):
+            if self._missing_whole_verifier(dispatch) or self._missing_lexical_aborter(dispatch):
                 yield FallbackReply(
                     text=reply_fallback(dispatch.context.locale, dispatch),
                     reason="policy_unavailable",
@@ -1313,7 +1479,7 @@ class EgressHoldbackGate:
                     if discard is not None:
                         yield discard
                     if attempt == 1:
-                        refreshed = await invoke_dispatch_refresh(self._refresh, 2)
+                        refreshed = await self._refresh_dispatch(2)
                         if refreshed is None:
                             yield FallbackReply(
                                 text=reply_fallback(dispatch.context.locale),
@@ -1337,7 +1503,7 @@ class EgressHoldbackGate:
                     if discard is not None:
                         yield discard
                     if attempt == 1:
-                        refreshed = await invoke_dispatch_refresh(self._refresh, 2)
+                        refreshed = await self._refresh_dispatch(2)
                         if refreshed is None:
                             yield FallbackReply(
                                 text=reply_fallback(dispatch.context.locale),
@@ -1360,7 +1526,7 @@ class EgressHoldbackGate:
                     if discard is not None:
                         yield discard
                     if attempt == 1:
-                        refreshed = await invoke_dispatch_refresh(self._refresh, 2)
+                        refreshed = await self._refresh_dispatch(2)
                         if refreshed is None:
                             yield FallbackReply(
                                 text=reply_fallback(dispatch.context.locale),
@@ -1486,7 +1652,7 @@ class EgressHoldbackGate:
 
             if s1_lexical_abort:
                 await _cancel_task(cast("asyncio.Task[object]", pump_task))
-                refreshed = await invoke_dispatch_refresh(self._refresh, 2)
+                refreshed = await self._refresh_dispatch(2)
                 if refreshed is None:
                     yield FallbackReply(
                         text=reply_fallback(dispatch.context.locale),
@@ -1517,7 +1683,7 @@ class EgressHoldbackGate:
                     )
                     return
                 if not full_eof_text or abort_draft_prefix(dispatch, full_eof_text):
-                    refreshed = await invoke_dispatch_refresh(self._refresh, 2)
+                    refreshed = await self._refresh_dispatch(2)
                     if refreshed is None:
                         yield FallbackReply(
                             text=reply_fallback(dispatch.context.locale),
@@ -1616,7 +1782,7 @@ class EgressHoldbackGate:
                     discard = await self._discard_slot(s1_slot, "prefix_aborted")
                     if discard is not None:
                         yield discard
-                    refreshed = await invoke_dispatch_refresh(self._refresh, 2)
+                    refreshed = await self._refresh_dispatch(2)
                     if refreshed is None:
                         yield FallbackReply(
                             text=reply_fallback(dispatch.context.locale),
@@ -1708,7 +1874,7 @@ class EgressHoldbackGate:
                     discard = await self._discard_slot(s1_slot, "prefix_rejected")
                     if discard is not None:
                         yield discard
-                refreshed = await invoke_dispatch_refresh(self._refresh, 2)
+                refreshed = await self._refresh_dispatch(2)
                 if refreshed is None:
                     yield FallbackReply(
                         text=reply_fallback(dispatch.context.locale),
@@ -1759,14 +1925,19 @@ class EgressHoldbackGate:
                 if discard is not None:
                     yield discard
                 if refreshed is None or not runtime.claim_valid or not runtime.route_valid:
+                    if refreshed is not None:
+                        safety_action |= refreshed.override.safety_action
+                        self._turn_safety_action |= safety_action
                     yield FallbackReply(
                         text=reply_fallback(dispatch.context.locale),
                         reason="policy_or_route_changed",
                         safety_action=safety_action,
                     )
                     return
+                safety_action |= refreshed.override.safety_action
+                self._turn_safety_action |= safety_action
                 if refresh_accepts_attempt(self._refresh) != "none":
-                    refreshed = await invoke_dispatch_refresh(self._refresh, 2)
+                    refreshed = await self._refresh_dispatch(2)
                     if refreshed is None:
                         yield FallbackReply(
                             text=reply_fallback(dispatch.context.locale),
@@ -2116,11 +2287,13 @@ class EgressHoldbackGate:
         if tail_dispatch is not None:
             tail_safety |= tail_dispatch.override.safety_action
             self._turn_safety_action |= tail_safety
+            self._latch_qualification_requirement(tail_dispatch)
         if (
             tail_dispatch is None
             or tail_dispatch.override.policy_revision != s1_policy_revision
             or tail_dispatch.override.direct_reply is not None
             or tail_dispatch.override.safety_action
+            or (self._turn_had_aborter and not draft_prefix_aborters(tail_dispatch))
         ):
             return [
                 ReleaseComplete(
@@ -2407,6 +2580,7 @@ class EgressHoldbackGate:
         self._turn_safety_action = safety_action
         self._turn_requires_qualification = False
         self._turn_had_qualifier = False
+        self._turn_had_aborter = False
         released_any = False
         released_text = ""
         final_segment_emitted = False
