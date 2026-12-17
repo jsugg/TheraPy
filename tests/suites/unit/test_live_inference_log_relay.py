@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
-import select
+import os
+import resource
+import selectors
 import subprocess
 import sys
 import time
@@ -31,15 +34,17 @@ def _line(row: dict[str, Any]) -> bytes:
 
 def _receive(stream: IO[bytes], kind: str) -> dict[str, Any]:
     deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        assert select.select([stream], [], [], max(0, deadline - time.monotonic()))[
-            0
-        ], f"live relay never delivered {kind} before the observation closed"
-        raw = stream.readline()
-        assert raw, f"live relay exited before delivering {kind}"
-        record = json.loads(raw)
-        if record["kind"] == kind:
-            return record
+    with selectors.DefaultSelector() as selector:
+        selector.register(stream, selectors.EVENT_READ)
+        while time.monotonic() < deadline:
+            assert selector.select(timeout=max(0.0, deadline - time.monotonic())), (
+                f"live relay never delivered {kind} before the observation closed"
+            )
+            raw = stream.readline()
+            assert raw, f"live relay exited before delivering {kind}"
+            record = json.loads(raw)
+            if record["kind"] == kind:
+                return record
     pytest.fail(f"live relay never delivered {kind}")
 
 
@@ -160,3 +165,32 @@ def test_live_inference_log_relay_refuses_a_changed_source(
         failure = _receive(process.stdout, "source_error")
         assert failure["error_type"] == "SourceChanged"
         assert process.wait(timeout=5) == 2
+
+
+def test_receive_reads_from_file_descriptor_above_select_limit() -> None:
+    """_receive must use selectors rather than select.select so fds >= 1024 work."""
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != resource.RLIM_INFINITY and soft <= 1024:
+        pytest.skip("RLIMIT_NOFILE too low for high-fd test")
+    raw_r, write_fd = os.pipe()
+    high_r: int | None = None
+    reader: IO[bytes] | None = None
+    try:
+        high_r = fcntl.fcntl(raw_r, fcntl.F_DUPFD_CLOEXEC, 1024)
+        os.close(raw_r)
+        raw_r = -1
+        reader = os.fdopen(high_r, "rb", buffering=0)
+        high_r = None
+        assert reader.fileno() >= 1024
+        expected = {"kind": "source_opened", "source": "server.log"}
+        payload = _line({"kind": "source_progress"}) + _line(expected)
+        assert os.write(write_fd, payload) == len(payload)
+        assert _receive(reader, "source_opened") == expected
+    finally:
+        if reader is not None:
+            reader.close()
+        elif high_r is not None:
+            os.close(high_r)
+        if raw_r >= 0:
+            os.close(raw_r)
+        os.close(write_fd)
