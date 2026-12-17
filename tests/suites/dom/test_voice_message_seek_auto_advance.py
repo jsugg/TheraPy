@@ -734,3 +734,572 @@ def test_tap_different_clip_blocks_old_auto_advance_and_session_events_clean_lis
                 route.abort()
             except Exception:
                 pass
+
+
+def test_paused_seek_during_stalled_buffering_stays_paused_after_bytes_arrive(
+    app: AppHarness,
+) -> None:
+    """Pausing a clip while buffering (HAVE_NOTHING on Chromium & WebKit, plus mid-seek
+    stalled HTTP 206 range at HAVE_METADATA on Chromium) and tapping the same waveform
+    must preserve paused intent and remain paused once bytes arrive.
+    """
+    turns = [
+        _turn(1, "user", "Initial stalled clip", duration_ms=10_000),
+        _turn(2, "assistant", "Long ranged clip", duration_ms=120_000),
+    ]
+    wav1 = _make_wav(10.0)
+    wav2 = _make_wav(120.0)
+    held1: list[Route] = []
+    held2: list[Route] = []
+    released1 = False
+    released2 = False
+
+    def handle(route: Route) -> None:
+        url = route.request.url
+        if "/turns/1/audio" in url:
+            if released1:
+                _serve_ranged(route, wav1)
+                return
+            held1.append(route)
+            return
+        if "/turns/2/audio" in url:
+            if released2:
+                _serve_ranged(route, wav2)
+                return
+            rng = route.request.headers.get("range", "")
+            if not rng or rng.startswith("bytes=0-"):
+                end = min(327_679, len(wav2) - 1)
+                route.fulfill(
+                    status=206,
+                    content_type="audio/wav",
+                    headers={
+                        "Accept-Ranges": "bytes",
+                        "Content-Range": f"bytes 0-{end}/{len(wav2)}",
+                        "Content-Length": str(end + 1),
+                    },
+                    body=wav2[: end + 1],
+                )
+                return
+            spec = rng.strip().removeprefix("bytes=")
+            first, _, last = spec.partition("-")
+            start = int(first) if first else 0
+            req_end = int(last) if last else len(wav2) - 1
+            if start < 500_000:
+                end = min(req_end, start + 65_535, len(wav2) - 1)
+                chunk = wav2[start : end + 1]
+                route.fulfill(
+                    status=206,
+                    content_type="audio/wav",
+                    headers={
+                        "Accept-Ranges": "bytes",
+                        "Content-Range": f"bytes {start}-{end}/{len(wav2)}",
+                        "Content-Length": str(len(chunk)),
+                    },
+                    body=chunk,
+                )
+                return
+            held2.append(route)
+            return
+        route.fulfill(status=404, content_type="text/plain", body="missing")
+
+    app.page.route(f"**/api/sessions/{SESSION}/turns/*/audio", handle)
+    _install_recorders(app)
+    _open_session(app, turns, 390)
+
+    page = app.page
+    msg1, msg2 = _msg(app, 1), _msg(app, 2)
+    bars1, bars2 = msg1.locator(".wave-bars"), msg2.locator(".wave-bars")
+
+    try:
+        # 1. Both Chromium & WebKit: pause clip 1 while initial load is stalled (HAVE_NOTHING),
+        # then tap clip 1 at 45% -> once bytes arrive, seek to ~4.5s and STAY PAUSED.
+        msg1.locator(".play-button").click()
+        for _ in range(60):
+            if held1:
+                break
+            page.wait_for_timeout(50)
+        assert held1, "expected initial clip 1 request to be held"
+        assert page.evaluate(
+            "() => { const a = document.querySelector('audio[hidden]'); return Boolean(a && a.readyState <= HTMLMediaElement.HAVE_METADATA); }"
+        ) is True
+
+        msg1.locator(".play-button").click()
+        page.wait_for_function("() => document.querySelector('audio[hidden]').paused", timeout=8_000)
+        expect(msg1.locator(".play-button")).to_have_attribute("aria-label", "Play message audio")
+        play_calls_before_1 = cast(int, page.evaluate("() => window.__playbackLog.length"))
+
+        _tap_wave(bars1, 0.45)
+
+        released1 = True
+        while held1:
+            route = held1.pop(0)
+            try:
+                _serve_ranged(route, wav1)
+            except Exception:
+                pass
+
+        page.wait_for_function(
+            """() => {
+                const a = document.querySelector('audio[hidden]');
+                return a && !a.seeking && a.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+                    && a.currentTime >= 3.6 && a.currentTime <= 5.4;
+            }""",
+            timeout=8_000,
+        )
+        page.wait_for_timeout(300)
+        state1 = cast(
+            dict[str, object],
+            page.evaluate(
+                """() => {
+                    const a = document.querySelector('audio[hidden]');
+                    return {
+                        paused: a.paused,
+                        ended: a.ended,
+                        currentTime: a.currentTime,
+                        readyState: a.readyState,
+                        playCalls: window.__playbackLog.length,
+                    };
+                }"""
+            ),
+        )
+        assert state1["paused"] is True, f"paused seek while loading auto-played: {state1}"
+        assert state1["playCalls"] == play_calls_before_1, (
+            f"paused seek while loading called audio.play(): {state1} (before={play_calls_before_1})"
+        )
+        assert 3.6 <= cast(float, state1["currentTime"]) <= 5.4, state1
+        expect(msg1.locator(".play-button")).to_have_attribute("aria-label", "Play message audio")
+        aria1 = int(bars1.get_attribute("aria-valuenow") or "0")
+        assert 36 <= aria1 <= 54, f"unexpected waveform aria-valuenow after paused load seek: {aria1}"
+
+        # Explicitly pressing Play afterward resumes from the sought offset (~4.5s).
+        msg1.locator(".play-button").click()
+        page.wait_for_function(
+            "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.currentTime >= 3.6; }",
+            timeout=8_000,
+        )
+        msg1.locator(".play-button").click()
+        page.wait_for_function("() => document.querySelector('audio[hidden]').paused", timeout=8_000)
+
+        # 2. Chromium HTTP 206 range-request stall after loadeddata (readyState drops back to HAVE_METADATA).
+        browser = page.context.browser
+        if browser is not None and browser.browser_type.name == "chromium":
+            msg2.locator(".play-button").click()
+            page.wait_for_function(
+                "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.src.includes('/turns/2/audio') && a.currentTime > 0.05; }",
+                timeout=8_000,
+            )
+            _tap_wave(bars2, 0.90)
+            for _ in range(100):
+                stalled = page.evaluate(
+                    "() => { const a = document.querySelector('audio[hidden]'); return Boolean(a && a.seeking && a.readyState === HTMLMediaElement.HAVE_METADATA); }"
+                )
+                if held2 and stalled:
+                    break
+                page.wait_for_timeout(50)
+            assert held2, "expected Chromium 90% seek byte range to be held"
+            assert page.evaluate(
+                "() => { const a = document.querySelector('audio[hidden]'); return Boolean(a && a.seeking && a.readyState === HTMLMediaElement.HAVE_METADATA); }"
+            ) is True
+
+            msg2.locator(".play-button").click()
+            page.wait_for_function("() => document.querySelector('audio[hidden]').paused", timeout=8_000)
+            expect(msg2.locator(".play-button")).to_have_attribute("aria-label", "Play message audio")
+            play_calls_before_2 = cast(int, page.evaluate("() => window.__playbackLog.length"))
+
+            _tap_wave(bars2, 0.45)
+
+            released2 = True
+            while held2:
+                route = held2.pop(0)
+                try:
+                    _serve_ranged(route, wav2)
+                except Exception:
+                    pass
+
+            page.wait_for_function(
+                """() => {
+                    const a = document.querySelector('audio[hidden]');
+                    return a && !a.seeking && a.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+                        && a.currentTime >= 46.0 && a.currentTime <= 62.0;
+                }""",
+                timeout=8_000,
+            )
+            page.wait_for_timeout(350)
+            state2 = cast(
+                dict[str, object],
+                page.evaluate(
+                    """() => {
+                        const a = document.querySelector('audio[hidden]');
+                        return {
+                            paused: a.paused,
+                            ended: a.ended,
+                            currentTime: a.currentTime,
+                            readyState: a.readyState,
+                            playCalls: window.__playbackLog.length,
+                        };
+                    }"""
+                ),
+            )
+            assert state2["paused"] is True, f"paused seek while HAVE_METADATA range buffering auto-played: {state2}"
+            assert state2["playCalls"] == play_calls_before_2, (
+                f"paused seek while HAVE_METADATA buffering called audio.play(): {state2} (before={play_calls_before_2})"
+            )
+            assert 46.0 <= cast(float, state2["currentTime"]) <= 62.0, state2
+            expect(msg2.locator(".play-button")).to_have_attribute("aria-label", "Play message audio")
+            aria2 = int(bars2.get_attribute("aria-valuenow") or "0")
+            assert 38 <= aria2 <= 52, f"unexpected waveform aria-valuenow after HAVE_METADATA paused seek: {aria2}"
+
+            msg2.locator(".play-button").click()
+            page.wait_for_function(
+                "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.currentTime >= 46.0; }",
+                timeout=8_000,
+            )
+            expect(msg2.locator(".play-button")).to_have_attribute("aria-label", "Pause message audio")
+    finally:
+        released1 = True
+        released2 = True
+        for route in (*held1, *held2):
+            try:
+                route.abort()
+            except Exception:
+                pass
+
+
+def test_active_drag_through_clip_end_defers_auto_advance_and_resolves_cleanly(
+    app: AppHarness,
+) -> None:
+    """Holding a drag/scrub through natural end must not start clip 2 mid-drag;
+    releasing mid-track plays clip 1 smoothly and auto-advances at its later end,
+    pointercancel resolves deferred end without sticking, and releasing at 100% completes cleanly.
+    """
+    turns = [
+        _turn(1, "user", "Drag release mid", duration_ms=700),
+        _turn(2, "assistant", "Next after mid", duration_ms=400),
+        _turn(3, "assistant", "Barrier 1", has_audio=False),
+        _turn(4, "user", "Drag pointercancel", duration_ms=700),
+        _turn(5, "assistant", "Next after cancel", duration_ms=400),
+        _turn(6, "assistant", "Barrier 2", has_audio=False),
+        _turn(7, "user", "Drag release end", duration_ms=700),
+        _turn(8, "assistant", "Next after end", duration_ms=400),
+    ]
+    _route_audio(app, {1: 0.7, 2: 0.4, 4: 0.7, 5: 0.4, 7: 0.7, 8: 0.4})
+    _install_recorders(app)
+    _open_session(app, turns, 390)
+
+    page = app.page
+    msg1, msg2 = _msg(app, 1), _msg(app, 2)
+    msg4, msg5 = _msg(app, 4), _msg(app, 5)
+    msg7, msg8 = _msg(app, 7), _msg(app, 8)
+
+    # 1. Hold pointer drag at 50% across natural end of clip 1, then release at 50%.
+    bars1 = msg1.locator(".wave-bars")
+    msg1.locator(".play-button").click()
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.currentTime > 0.05; }",
+        timeout=8_000,
+    )
+    box1 = _wave_box(bars1)
+    y1 = box1["y"] + box1["height"] / 2
+    page.mouse.move(box1["x"] + box1["width"] * 0.20, y1)
+    page.mouse.down()
+    expect(bars1).to_have_attribute("data-scrubbing", "true")
+    page.mouse.move(box1["x"] + box1["width"] * 0.50, y1, steps=4)
+
+    # Wait for clip 1 to hit natural end (or wrongly advance to clip 2) while drag is still held.
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && ((a.ended && a.src.includes('/turns/1/audio')) || a.src.includes('/turns/2/audio')); }",
+        timeout=8_000,
+    )
+    page.wait_for_timeout(250)
+    assert _played_runs(app) == [1], f"auto-advance interrupted active drag: {_played_runs(app)}"
+    expect(bars1).to_have_attribute("data-scrubbing", "true")
+    held_val = int(bars1.get_attribute("aria-valuenow") or "0")
+    assert 42 <= held_val <= 58, f"drag position was clobbered at clip end: {held_val}"
+    expect(msg2.locator(".play-button")).to_have_attribute("aria-label", "Play message audio")
+
+    # Release at 50%: clip 1 resumes playing from ~50% without flip-flopping through clip 2,
+    # then auto-advances once to clip 2 when clip 1 finishes.
+    log_len_before_release = cast(int, page.evaluate("() => window.__playbackLog.length"))
+    page.mouse.up()
+    expect(bars1).not_to_have_attribute("data-scrubbing", "true")
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/2/audio'); }",
+        timeout=8_000,
+    )
+    assert _played_runs(app) == [1, 2], (
+        f"releasing drag after end flip-flopped or failed to advance: {_played_runs(app)}"
+    )
+    after_release = cast(
+        list[dict[str, object]],
+        page.evaluate("(n) => window.__playbackLog.slice(n)", log_len_before_release),
+    )
+    assert len(after_release) >= 2, f"expected clip 1 resume then clip 2 advance: {after_release}"
+    assert "/turns/1/audio" in str(after_release[0]["src"]), (
+        f"release at 50% skipped resuming clip 1: {after_release}"
+    )
+    resumed_at = cast(float, after_release[0]["currentTimeAtCall"])
+    assert 0.18 <= resumed_at <= 0.55, f"clip 1 did not resume near 50% (0.35s): {after_release}"
+    assert "/turns/2/audio" in str(after_release[-1]["src"]), (
+        f"clip 1 did not auto-advance to clip 2 after resumed playback: {after_release}"
+    )
+    _expect_reset_idle(msg1)
+    _expect_reset_idle(msg2)
+
+    # 2. Hold drag across natural end of clip 4, then cancel via pointercancel -> advances once, not stuck.
+    bars4 = msg4.locator(".wave-bars")
+    msg4.locator(".play-button").click()
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.src.includes('/turns/4/audio') && a.currentTime > 0.05; }",
+        timeout=8_000,
+    )
+    page.evaluate(
+        """() => {
+            const el = document.querySelector('#chat .msg[data-turn-id="4"] .wave-bars');
+            const r = el.getBoundingClientRect();
+            el.dispatchEvent(new PointerEvent('pointerdown', {
+                bubbles: true, pointerId: 41, pointerType: 'mouse', button: 0,
+                clientX: r.left + r.width * 0.25, clientY: r.top + r.height / 2,
+            }));
+            window.dispatchEvent(new PointerEvent('pointermove', {
+                bubbles: true, pointerId: 41, pointerType: 'mouse',
+                clientX: r.left + r.width * 0.55, clientY: r.top + r.height / 2,
+            }));
+        }"""
+    )
+    expect(bars4).to_have_attribute("data-scrubbing", "true")
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/4/audio'); }",
+        timeout=8_000,
+    )
+    page.wait_for_timeout(200)
+    assert _played_runs(app) == [1, 2, 4], f"clip 5 started before pointercancel: {_played_runs(app)}"
+
+    page.evaluate(
+        """() => {
+            const el = document.querySelector('#chat .msg[data-turn-id="4"] .wave-bars');
+            el.dispatchEvent(new PointerEvent('pointercancel', {
+                bubbles: true, pointerId: 41, pointerType: 'mouse',
+            }));
+        }"""
+    )
+    expect(bars4).not_to_have_attribute("data-scrubbing", "true")
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/5/audio'); }",
+        timeout=8_000,
+    )
+    assert _played_runs(app) == [1, 2, 4, 5], f"pointercancel left ended stuck: {_played_runs(app)}"
+    _expect_reset_idle(msg4)
+    _expect_reset_idle(msg5)
+
+    # 3. Hold drag at 100% across natural end of clip 7, then release at 100% -> completes cleanly.
+    bars7 = msg7.locator(".wave-bars")
+    msg7.locator(".play-button").click()
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.src.includes('/turns/7/audio') && a.currentTime > 0.05; }",
+        timeout=8_000,
+    )
+    box7 = _wave_box(bars7)
+    y7 = box7["y"] + box7["height"] / 2
+    page.mouse.move(box7["x"] + box7["width"] * 0.25, y7)
+    page.mouse.down()
+    page.mouse.move(box7["x"] + box7["width"] + 30, y7, steps=4)
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/7/audio'); }",
+        timeout=8_000,
+    )
+    page.wait_for_timeout(200)
+    assert _played_runs(app) == [1, 2, 4, 5, 7], f"clip 8 started during 100% drag hold: {_played_runs(app)}"
+
+    page.mouse.up()
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/8/audio'); }",
+        timeout=8_000,
+    )
+    assert _played_runs(app) == [1, 2, 4, 5, 7, 8], (
+        f"releasing 100% drag after natural end did not complete cleanly: {_played_runs(app)}"
+    )
+    _expect_reset_idle(msg7)
+    _expect_reset_idle(msg8)
+    _assert_single_audio_element(app)
+
+
+def test_play_after_paused_end_seek_preserves_auto_advance_opt_out(app: AppHarness) -> None:
+    """Replaying a clip after pause + End must preserve playMessage({ autoAdvanceEnabled: false })
+    opt-out while still restoring auto-advance for normal clips that had autoAdvanceEnabled=true.
+    """
+    turns = [
+        _turn(1, "assistant", "Opt-out clip", duration_ms=1000),
+        _turn(2, "assistant", "Must not play", duration_ms=500),
+        _turn(3, "assistant", "Barrier", has_audio=False),
+        _turn(4, "user", "Normal clip", duration_ms=1000),
+        _turn(5, "assistant", "Should auto-advance", duration_ms=500),
+    ]
+    _route_audio(app, {1: 1.0, 2: 0.5, 4: 1.0, 5: 0.5})
+    _install_recorders(app)
+    _open_session(app, turns, 390)
+
+    page = app.page
+    msg1, msg2 = _msg(app, 1), _msg(app, 2)
+    msg4, msg5 = _msg(app, 4), _msg(app, 5)
+
+    # Satisfy strict autoplay gesture before programmatic playMessage().
+    page.locator("body").click(position={"x": 10, "y": 10})
+
+    # 1. Start clip 1 with autoAdvanceEnabled: false -> pause -> End -> Play -> must NOT advance to clip 2.
+    started = page.evaluate(
+        """() => window.Companion.playMessage(
+            document.querySelector('#chat .msg[data-turn-id="1"]'),
+            { autoAdvanceEnabled: false }
+        )"""
+    )
+    assert started is True
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.currentTime > 0.05; }",
+        timeout=8_000,
+    )
+    msg1.locator(".play-button").click()
+    page.wait_for_function("() => document.querySelector('audio[hidden]').paused", timeout=8_000)
+
+    bars1 = msg1.locator(".wave-bars")
+    bars1.focus()
+    page.keyboard.press("End")
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && !a.seeking; }",
+        timeout=8_000,
+    )
+    page.wait_for_timeout(200)
+    assert _played_runs(app) == [1]
+
+    # Press Play to replay clip 1 from the ended state.
+    msg1.locator(".play-button").click()
+    page.wait_for_function(
+        """() => {
+            const a = document.querySelector('audio[hidden]');
+            return window.__playbackLog.length >= 2 && a && (
+                (a.ended && a.src.includes('/turns/1/audio'))
+                || a.src.includes('/turns/2/audio')
+            );
+        }""",
+        timeout=8_000,
+    )
+    page.wait_for_timeout(300)
+    assert _played_runs(app) == [1], (
+        f"Play after paused End seek lost autoAdvanceEnabled=false opt-out: {_played_runs(app)}"
+    )
+    _expect_reset_idle(msg1)
+    _expect_reset_idle(msg2)
+
+    # 2. Normal clip (autoAdvanceEnabled: true) -> pause -> End -> Play -> MUST still auto-advance to clip 5.
+    msg4.locator(".play-button").click()
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && !a.paused && a.src.includes('/turns/4/audio') && a.currentTime > 0.05; }",
+        timeout=8_000,
+    )
+    msg4.locator(".play-button").click()
+    page.wait_for_function("() => document.querySelector('audio[hidden]').paused", timeout=8_000)
+    bars4 = msg4.locator(".wave-bars")
+    bars4.focus()
+    page.keyboard.press("End")
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && !a.seeking; }",
+        timeout=8_000,
+    )
+    msg4.locator(".play-button").click()
+    page.wait_for_function(
+        "() => { const a = document.querySelector('audio[hidden]'); return a && a.ended && a.src.includes('/turns/5/audio'); }",
+        timeout=8_000,
+    )
+    assert _played_runs(app) == [1, 4, 5], (
+        f"normal clip after paused End seek failed to restore auto-advance: {_played_runs(app)}"
+    )
+    _expect_reset_idle(msg4)
+    _expect_reset_idle(msg5)
+
+
+def test_replacing_stalled_seek_restores_previous_waveform_progress(app: AppHarness) -> None:
+    """Tapping clip 1 at 80% while stalled and then switching to clip 2 (by waveform tap
+    or Play button) must restore clip 1's waveform to its prior (0%) progress.
+    """
+    turns = [
+        _turn(1, "user", "Stalled clip 1", duration_ms=20_000),
+        _turn(2, "assistant", "Ready clip 2", duration_ms=1500),
+        _turn(3, "user", "Stalled clip 3", duration_ms=20_000),
+        _turn(4, "assistant", "Ready clip 4", duration_ms=1500),
+    ]
+    wav_ready = _make_wav(1.5)
+    held: list[Route] = []
+
+    def handle(route: Route) -> None:
+        url = route.request.url
+        if "/turns/1/audio" in url or "/turns/3/audio" in url:
+            held.append(route)
+            return
+        if "/turns/2/audio" in url or "/turns/4/audio" in url:
+            _serve_ranged(route, wav_ready)
+            return
+        route.fulfill(status=404, content_type="text/plain", body="missing")
+
+    app.page.route(f"**/api/sessions/{SESSION}/turns/*/audio", handle)
+    _install_recorders(app)
+    _open_session(app, turns, 390)
+
+    page = app.page
+    msg1, msg2 = _msg(app, 1), _msg(app, 2)
+    msg3, msg4 = _msg(app, 3), _msg(app, 4)
+    bars1, bars2 = msg1.locator(".wave-bars"), msg2.locator(".wave-bars")
+    bars3 = msg3.locator(".wave-bars")
+
+    try:
+        # 1. Tap stalled clip 1 at 80%, then tap clip 2's waveform at 50% before clip 1 loads.
+        _tap_wave(bars1, 0.80)
+        assert int(bars1.get_attribute("aria-valuenow") or "0") >= 72
+        assert msg1.locator(".wave-bar.played").count() >= 28
+        for _ in range(40):
+            if held:
+                break
+            page.wait_for_timeout(50)
+
+        _tap_wave(bars2, 0.50)
+        expect(bars1).to_have_attribute("aria-valuenow", "0")
+        expect(msg1.locator(".wave-bar.played")).to_have_count(0)
+        expect(msg1.locator(".play-button")).to_have_attribute("aria-label", "Play message audio")
+
+        page.wait_for_function(
+            """() => {
+                const a = document.querySelector('audio[hidden]');
+                return a && !a.paused && !a.seeking && a.src.includes('/turns/2/audio') && a.currentTime >= 0.55;
+            }""",
+            timeout=8_000,
+        )
+        expect(bars1).to_have_attribute("aria-valuenow", "0")
+        expect(msg1.locator(".wave-bar.played")).to_have_count(0)
+
+        # 2. Tap stalled clip 3 at 80%, then click clip 4's Play button before clip 3 loads.
+        held_before = len(held)
+        _tap_wave(bars3, 0.80)
+        assert int(bars3.get_attribute("aria-valuenow") or "0") >= 72
+        for _ in range(40):
+            if len(held) > held_before:
+                break
+            page.wait_for_timeout(50)
+
+        msg4.locator(".play-button").click()
+        expect(bars3).to_have_attribute("aria-valuenow", "0")
+        expect(msg3.locator(".wave-bar.played")).to_have_count(0)
+        expect(msg3.locator(".play-button")).to_have_attribute("aria-label", "Play message audio")
+
+        page.wait_for_function(
+            """() => {
+                const a = document.querySelector('audio[hidden]');
+                return a && !a.paused && a.src.includes('/turns/4/audio') && a.currentTime > 0.05;
+            }""",
+            timeout=8_000,
+        )
+        expect(bars3).to_have_attribute("aria-valuenow", "0")
+        expect(msg3.locator(".wave-bar.played")).to_have_count(0)
+    finally:
+        for route in held:
+            try:
+                route.abort()
+            except Exception:
+                pass

@@ -25,14 +25,15 @@
     windowBound: false,
   };
   const seekHandlers = new WeakMap();
+  const scrubCancelHandlers = new WeakMap();
   const progressByWave = new WeakMap();
 
   window.VoiceWave = Object.freeze({
     create, update, setMediaDuration, setPlayback, setLive, endLive, resetProgress,
-    paintProgress, clearPendingProgress,
+    paintProgress, clearPendingProgress, isScrubbing,
   });
 
-  function create({ peaks, transcript = "", durationMs, onSeek } = {}) {
+  function create({ peaks, transcript = "", durationMs, onSeek, onScrubCancel } = {}) {
     const root = document.createElement("div");
     root.className = "voice-wave";
 
@@ -55,6 +56,7 @@
     seek.setAttribute("aria-valuemax", "100");
     seek.setAttribute("aria-valuenow", "0");
     if (typeof onSeek === "function") seekHandlers.set(seek, onSeek);
+    if (typeof onScrubCancel === "function") scrubCancelHandlers.set(seek, onScrubCancel);
     for (const value of normalizePeaks(peaks)) {
       const bar = document.createElement("span");
       bar.className = "wave-bar";
@@ -154,7 +156,6 @@
     if (!(button instanceof HTMLButtonElement)) return;
     if (!playing) {
       paintButton(button, false);
-      clearPendingProgress(button);
       if (active.button === button) {
         stopFrame();
         active.button = null;
@@ -164,7 +165,9 @@
     }
     if (live.button) endLive(live.button);
     if (active.button && active.button !== button) paintButton(active.button, false);
-    if (pending.button && pending.button !== button) pending.button = null;
+    if (pending.button && pending.button !== button) {
+      clearPendingProgress(pending.button, { restore: true });
+    }
     stopFrame();
     active.button = button;
     active.audio = audio;
@@ -388,10 +391,20 @@
     }
   }
 
+  function isScrubbing(button) {
+    if (scrub.pointerId === null || !scrub.button) return false;
+    if (!scrub.seek?.isConnected || !scrub.button.isConnected) {
+      clearScrubState();
+      return false;
+    }
+    return button ? scrub.button === button : true;
+  }
+
   function cancelScrub() {
-    const { button, previousRatio, axisLocked } = scrub;
+    const { seek, button, previousRatio, axisLocked } = scrub;
     clearScrubState();
     if (axisLocked === "x" && button?.isConnected) paintProgress(button, previousRatio);
+    if (seek && button) scrubCancelHandlers.get(seek)?.(button);
   }
 
   function activateHorizontalScrub(seek, pointerId) {
@@ -405,7 +418,7 @@
   function startScrub(event, seek) {
     if (event.pointerType === "mouse" && event.button !== 0) return;
     if (scrub.pointerId !== null && (!scrub.seek?.isConnected || !scrub.button?.isConnected)) {
-      clearScrubState();
+      cancelScrub();
     }
     if (scrub.pointerId !== null) return;
     const button = waveButton(seek);
@@ -438,7 +451,7 @@
   function moveScrub(event, seek) {
     if (scrub.seek !== seek || scrub.pointerId !== event.pointerId) return;
     if (!seek.isConnected || !scrub.button?.isConnected) {
-      clearScrubState();
+      cancelScrub();
       return;
     }
     if (scrub.axisLocked === null) {
@@ -459,7 +472,7 @@
   function endScrub(event, seek) {
     if (scrub.seek !== seek || scrub.pointerId !== event.pointerId) return;
     if (!seek.isConnected || !scrub.button?.isConnected) {
-      clearScrubState();
+      cancelScrub();
       return;
     }
     if (scrub.axisLocked === null && scrub.pointerType === "touch" && Number.isFinite(event.clientY)) {
@@ -491,6 +504,7 @@
     const handler = seekHandlers.get(seek);
     if (typeof handler === "function") {
       if (pending.button !== button) {
+        if (pending.button) clearPendingProgress(pending.button, { restore: true });
         pending.previousRatio = Number.isFinite(target?.previousRatio)
           ? clampRatio(target.previousRatio)
           : (progressByWave.get(seek.closest(".voice-wave")) ?? 0);
