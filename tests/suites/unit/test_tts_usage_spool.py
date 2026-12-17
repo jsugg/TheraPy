@@ -1746,11 +1746,12 @@ def test_retryable_failure_dead_letters_only_after_max_attempts(tmp_path: Path) 
 
     asyncio.run(scenario())
     assert delivered == ["r-0", "flaky", "r-3"]
-    # Ten attempts, two more while the "flaky" probe still failed (an outage, so
-    # nothing is dead-lettered), then one confirming retry once "flaky" got through.
+    # Ten attempts per probe of "flaky": its first two failures read as an outage
+    # (nothing is dead-lettered and the count restarts), then one confirming retry
+    # once "flaky" got through.
     assert usage_spool.DEFAULT_MAX_DELIVERY_ATTEMPTS == 10
-    assert poison_attempts_when_flaky_delivered == [12]
-    assert attempts["poison"] == 13
+    assert poison_attempts_when_flaky_delivered == [30]
+    assert attempts["poison"] == 31
     assert attempts["flaky"] == 3
     assert not spool.has_pending()
     rows = (data / _DEADLETTER_FILENAME).read_text(encoding="utf-8").splitlines()
@@ -2410,9 +2411,10 @@ def test_adjacent_retryable_poison_receipts_are_dead_lettered_and_unblock_the_re
     rows = spool.deadletter_path.read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["attempt_id"] for line in rows] == ["bad-1", "bad-2"]
     assert not spool.has_pending()
-    # bad-1: five passes (three probing bad-2) plus the confirming retry.
+    # bad-1: three head attempts per probe of bad-2 (its first two probe failures read
+    # as an outage and restart the count) plus the confirming retry.
     # bad-2: three probes, its own three head attempts and its confirming retry.
-    assert attempts == {"bad-1": 6, "bad-2": 7, "ok-1": 1, "ok-2": 1}
+    assert attempts == {"bad-1": 10, "bad-2": 7, "ok-1": 1, "ok-2": 1}
 
 
 def test_three_adjacent_retryable_poison_receipts_each_get_their_head_retries(
@@ -2449,12 +2451,14 @@ def test_three_adjacent_retryable_poison_receipts_each_get_their_head_retries(
         "bad-3",
     ]
     assert not spool.has_pending()
-    # bad-1: seven passes plus the confirming retry.
-    # bad-2: five probes, five head passes and the confirming retry.
+    # Each probe failure that reads as an outage restarts the head's three attempts.
+    # bad-1: five probe rounds of three head attempts plus the confirming retry.
+    # bad-2: five probes, three probe rounds of three head attempts and the
+    # confirming retry.
     # bad-3: six probes, three head attempts and the confirming retry.
     assert attempts == {
-        "bad-1": 8,
-        "bad-2": 11,
+        "bad-1": 16,
+        "bad-2": 15,
         "bad-3": 10,
         "ok-1": 1,
         "ok-2": 1,
@@ -2582,6 +2586,51 @@ def test_unreliable_recovery_after_a_long_outage_dead_letters_nothing(
     assert not outage
     assert r1_recovery_failures == 2
     assert not spool.deadletter_path.exists(), "a good receipt was dead-lettered"
+    assert delivered == expected
+    assert not spool.has_pending()
+
+
+def test_unreliable_recovery_after_a_long_outage_does_not_dead_letter_head(
+    tmp_path: Path,
+) -> None:
+    """Failures taken while the recorder was down never spend the head's own retries."""
+    spool = TTSUsageSpool(tmp_path / "unreliable-head-recovery")
+    expected = [f"r-{i}" for i in range(4)]
+    for attempt_id in expected:
+        spool.append(_report(attempt_id))
+    outage_attempts: dict[str, int] = {}
+    outage = True
+    r0_recovery_failures = 0
+    delivered: list[str] = []
+
+    def deliver(report: TTSUsageReport) -> None:
+        nonlocal outage, r0_recovery_failures
+        if outage:
+            outage_attempts[report.attempt_id] = (
+                outage_attempts.get(report.attempt_id, 0) + 1
+            )
+            if all(outage_attempts.get(a, 0) >= 3 for a in expected[1:]):
+                outage = False
+            raise ConnectionError("recorder unreachable")
+        if report.attempt_id == "r-0" and r0_recovery_failures < 2:
+            r0_recovery_failures += 1
+            raise ConnectionError("recorder flapping")
+        delivered.append(report.attempt_id)
+
+    async def scenario() -> None:
+        drain = TTSUsageSpoolDrain(
+            spool,
+            deliver,
+            retry_base_s=0.001,
+            retry_max_s=0.002,
+            max_delivery_attempts=3,
+        )
+        await drain.drain(timeout_s=10.0)
+
+    asyncio.run(scenario())
+    assert not outage
+    assert r0_recovery_failures == 2
+    assert not spool.deadletter_path.exists(), "the head receipt was dead-lettered"
     assert delivered == expected
     assert not spool.has_pending()
 

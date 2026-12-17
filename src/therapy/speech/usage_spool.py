@@ -1102,11 +1102,14 @@ class TTSUsageSpoolDrain:
                 "tts usage spool delivery failed (%s); retaining for retry", error_type
             )
             return ("retry", False)
-        self._failure_counts[key] = self._max_delivery_attempts - 1
         probe, progressed = self._probe_behind(run_stop, behind, handled)
         if probe == "stopped":
+            self._failure_counts[key] = self._max_delivery_attempts - 1
             return ("stopped", progressed)
         if probe != "healthy":
+            # Failures taken while the recorder was unavailable never spend this
+            # receipt's own retries.
+            self._failure_counts[key] = 0
             self._settle_before_retry(run_stop)
             _LOGGER.warning(
                 "tts usage spool delivery failed (%s); recorder unavailable, retaining",
@@ -1114,6 +1117,7 @@ class TTSUsageSpoolDrain:
             )
             return ("retry", progressed)
         if self._should_stop(run_stop):
+            self._failure_counts[key] = self._max_delivery_attempts - 1
             return ("stopped", True)
         try:
             self._deliver(report)
