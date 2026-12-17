@@ -481,33 +481,39 @@ class DispatchState:
 
     def slot(self, slot_id: SlotId) -> Slot | None:
         """A non-terminal slot; I1 ends at RETIRED."""
-        return self._slots.get(slot_id)
+        with self._hosting_lock:
+            return self._slots.get(slot_id)
 
     def lane(self, worker: WorkerIndex) -> Lane:
-        slots = [slot for slot in self._slots.values() if slot.worker == worker]
-        holders = {slot.account for slot in slots if slot.state in _HOLDS_LANE}
-        return Lane(
-            worker=worker,
-            account=next(iter(holders), None),
-            committed=sum(slot.state in _COMMITTED for slot in slots),
-            attempts=sum(slot.state in _ATTEMPT for slot in slots),
-            unsent_cancels=sum(_cancel_is_unsent(slot) for slot in slots),
-            departures=sum(slot.state is SlotState.DEPARTING for slot in slots),
-        )
+        with self._hosting_lock:
+            slots = [slot for slot in self._slots.values() if slot.worker == worker]
+            holders = {slot.account for slot in slots if slot.state in _HOLDS_LANE}
+            return Lane(
+                worker=worker,
+                account=next(iter(holders), None),
+                committed=sum(slot.state in _COMMITTED for slot in slots),
+                attempts=sum(slot.state in _ATTEMPT for slot in slots),
+                unsent_cancels=sum(_cancel_is_unsent(slot) for slot in slots),
+                departures=sum(slot.state is SlotState.DEPARTING for slot in slots),
+            )
 
     def lanes(self) -> tuple[Lane, ...]:
         """Every warm worker's lane, by index."""
-        return tuple(self.lane(worker) for worker in sorted(self._warm))
+        with self._hosting_lock:
+            return tuple(self.lane(worker) for worker in sorted(self._warm))
 
     def route(self, account: AccountId, pc_id: PcId) -> Route | None:
         """A live peer's route; a RETIRED or DEAD one resolves to nothing."""
-        return self._ledger(account).routes.get(pc_id)
+        with self._hosting_lock:
+            return self._ledger(account).routes.get(pc_id)
 
     def current_attempt(self, account: AccountId) -> SlotId | None:
-        return self._ledger(account).current_attempt
+        with self._hosting_lock:
+            return self._ledger(account).current_attempt
 
     def session_owner(self, account: AccountId, session: SessionId) -> SlotId | None:
-        return self._ledger(account).owners.get(session)
+        with self._hosting_lock:
+            return self._ledger(account).owners.get(session)
 
     def session_slots(self, account: AccountId, session: SessionId) -> tuple[Slot, ...]:
         """Every non-terminal slot of a session, oldest first."""
@@ -520,23 +526,28 @@ class DispatchState:
 
     def account_slots(self, account: AccountId) -> tuple[Slot, ...]:
         """Every non-terminal slot of an account, oldest first."""
-        return tuple(slot for slot in self._slots.values() if slot.account == account)
+        with self._hosting_lock:
+            return tuple(
+                slot for slot in self._slots.values() if slot.account == account
+            )
 
     def slots_on(
         self, worker: WorkerIndex, incarnation: Incarnation
     ) -> tuple[Slot, ...]:
         """Every non-terminal slot this incarnation hosts, oldest first."""
-        return tuple(
-            slot
-            for slot in self._slots.values()
-            if slot.worker == worker and slot.incarnation == incarnation
-        )
+        with self._hosting_lock:
+            return tuple(
+                slot
+                for slot in self._slots.values()
+                if slot.worker == worker and slot.incarnation == incarnation
+            )
 
     def cancelling(self) -> tuple[Slot, ...]:
         """Every slot being cancelled, whichever path put it there (R21)."""
-        return tuple(
-            slot for slot in self._slots.values() if slot.state is SlotState.CANCELLING
-        )
+        with self._hosting_lock:
+            return tuple(
+                slot for slot in self._slots.values() if slot.state is SlotState.CANCELLING
+            )
 
     def attending(self, account: AccountId, session: SessionId) -> tuple[Slot, ...]:
         """§5.4's attended slots: the session's LIVE ones whose page has not left since.
@@ -544,48 +555,55 @@ class DispatchState:
         LIVE only: a SOFT_LEFT slot's owner has gone (R30 B). A page returns with a new
         attempt, whose slot no earlier owner-left reached.
         """
-        return tuple(
-            slot
-            for slot in self.session_slots(account, session)
-            if slot.state is SlotState.LIVE and not slot.page_left
-        )
+        with self._hosting_lock:
+            return tuple(
+                slot
+                for slot in self.session_slots(account, session)
+                if slot.state is SlotState.LIVE and not slot.page_left
+            )
 
     def turn_owner(self, account: AccountId, turn_id: str) -> TurnOwner | None:
         """I3: whose this accepted, unanswered turn is, if main has heard of it."""
-        return self._ledger(account).turns.get(turn_id)
+        with self._hosting_lock:
+            return self._ledger(account).turns.get(turn_id)
 
     def live_slot(self, account: AccountId, session: SessionId) -> Slot | None:
         """The session's committed conversation, in an incarnation still warm."""
-        return self._live_slot(account, session)
+        with self._hosting_lock:
+            return self._live_slot(account, session)
 
     def recovery_worker(self) -> WorkerIndex | None:
         """Where a recovery job goes: a warm worker taking new work, fewest departures
         first. It takes no lane, so any such worker will do (C3 Part 5)."""
-        lanes = [lane for lane in self.lanes() if not self._is_retiring(lane.worker)]
-        return self._least_loaded(lanes) if lanes else None
+        with self._hosting_lock:
+            lanes = [lane for lane in self.lanes() if not self._is_retiring(lane.worker)]
+            return self._least_loaded(lanes) if lanes else None
 
     def committed_slot(self, account: AccountId) -> Slot | None:
         """The account's conversation (LD2): the committed one, else the one retiring."""
-        slots = [slot for slot in self._slots.values() if slot.account == account]
-        for states in (_COMMITTED, frozenset({SlotState.RETIRING})):
-            for slot in slots:
-                if slot.state in states:
-                    return slot
-        return None
+        with self._hosting_lock:
+            slots = [slot for slot in self._slots.values() if slot.account == account]
+            for states in (_COMMITTED, frozenset({SlotState.RETIRING})):
+                for slot in slots:
+                    if slot.state in states:
+                        return slot
+            return None
 
     # Workers.
 
     def worker_warm(self, worker: WorkerIndex, incarnation: Incarnation) -> None:
         """A hello matched this incarnation; a repeat is harmless."""
-        if not 1 <= worker <= self._worker_count:
-            raise ValueError(f"worker {worker} is outside the pool")
-        if self._warm.get(worker, incarnation) != incarnation:
-            raise ValueError(f"worker {worker} is warm under another incarnation")
-        self._warm[worker] = incarnation
+        with self._hosting_lock:
+            if not 1 <= worker <= self._worker_count:
+                raise ValueError(f"worker {worker} is outside the pool")
+            if self._warm.get(worker, incarnation) != incarnation:
+                raise ValueError(f"worker {worker} is warm under another incarnation")
+            self._warm[worker] = incarnation
 
     def worker_retiring(self, worker: WorkerIndex, incarnation: Incarnation) -> None:
         """LD14, R22: out of assignment now, even one whose attach is still to come."""
-        self._retiring[worker] = incarnation
+        with self._hosting_lock:
+            self._retiring[worker] = incarnation
 
     def worker_dead(self, worker: WorkerIndex, incarnation: Incarnation) -> WorkerDied:
         """T14, for the metadata: the slots that died, as DEAD, and §5.5's wakes."""
@@ -680,33 +698,35 @@ class DispatchState:
         slot gets the cancel held for this moment (§5.3) or, if that cancel
         already went out in a `supersedes`, `close_peer` for the peer it raced.
         """
-        slot = self._slots.get(slot_id)
-        if slot is None or slot.pc_id is not None:
-            return ()
-        self._ledger(slot.account).routes[pc_id] = Route(
-            slot.worker, slot.incarnation, slot.id
-        )
-        answered = replace(slot, pc_id=pc_id, v=max(slot.v, v))
-        if slot.state is SlotState.RESERVED:
-            self._slots[slot_id] = replace(answered, state=SlotState.PENDING)
-            return ()
-        self._slots[slot_id] = answered
-        return self._send_held_cancel(answered) or (ClosePeer(slot.address),)
+        with self._hosting_lock:
+            slot = self._slots.get(slot_id)
+            if slot is None or slot.pc_id is not None:
+                return ()
+            self._ledger(slot.account).routes[pc_id] = Route(
+                slot.worker, slot.incarnation, slot.id
+            )
+            answered = replace(slot, pc_id=pc_id, v=max(slot.v, v))
+            if slot.state is SlotState.RESERVED:
+                self._slots[slot_id] = replace(answered, state=SlotState.PENDING)
+                return ()
+            self._slots[slot_id] = answered
+            return self._send_held_cancel(answered) or (ClosePeer(slot.address),)
 
     def peer_connected(self, slot_id: SlotId, v: int) -> tuple[Effect, ...]:
         """T4: the grant, for the current attempt; the old slot is left alone."""
-        slot = self._slots.get(slot_id)
-        if slot is None or slot.state is not SlotState.PENDING:
-            return ()
-        ledger = self._ledger(slot.account)
-        if ledger.current_attempt != slot_id:
-            return ()
-        ledger.gen += 1
-        version = max(slot.v, v)
-        self._slots[slot_id] = replace(
-            slot, state=SlotState.PROMOTING, g=ledger.gen, v=version
-        )
-        return (PromoteGrant(slot.address, g=ledger.gen, expect_v=version),)
+        with self._hosting_lock:
+            slot = self._slots.get(slot_id)
+            if slot is None or slot.state is not SlotState.PENDING:
+                return ()
+            ledger = self._ledger(slot.account)
+            if ledger.current_attempt != slot_id:
+                return ()
+            ledger.gen += 1
+            version = max(slot.v, v)
+            self._slots[slot_id] = replace(
+                slot, state=SlotState.PROMOTING, g=ledger.gen, v=version
+            )
+            return (PromoteGrant(slot.address, g=ledger.gen, expect_v=version),)
 
     def built(
         self, slot_id: SlotId, *, g: int, v: int, lease_g: int
@@ -716,16 +736,17 @@ class DispatchState:
         A superseded slot is already CANCELLING with its cancel out, so a second
         one would break I9.
         """
-        slot = self._slots.get(slot_id)
-        if slot is None or slot.state is not SlotState.PROMOTING:
-            return ()
-        if g != slot.g or self._ledger(slot.account).current_attempt != slot_id:
-            return self.cancel_attempt(slot_id)
-        version = max(slot.v, v)
-        self._slots[slot_id] = replace(
-            slot, state=SlotState.COMMITTING, v=version, pending_lease_g=lease_g
-        )
-        return (Commit(slot.address, g=g, lease_g=lease_g, expect_v=version),)
+        with self._hosting_lock:
+            slot = self._slots.get(slot_id)
+            if slot is None or slot.state is not SlotState.PROMOTING:
+                return ()
+            if g != slot.g or self._ledger(slot.account).current_attempt != slot_id:
+                return self.cancel_attempt(slot_id)
+            version = max(slot.v, v)
+            self._slots[slot_id] = replace(
+                slot, state=SlotState.COMMITTING, v=version, pending_lease_g=lease_g
+            )
+            return (Commit(slot.address, g=g, lease_g=lease_g, expect_v=version),)
 
     def committed(self, slot_id: SlotId, v: int) -> tuple[Effect, ...]:
         """T5b, one critical section.
@@ -735,46 +756,47 @@ class DispatchState:
         The conversation it replaces keeps its accepted work, even of the same
         session: it finishes and lands it (R34).
         """
-        slot = self._slots.get(slot_id)
-        if slot is None or slot.pending_lease_g is None:
-            return ()
-        state = slot.state
-        slot = replace(slot, pending_lease_g=None)
-        self._slots[slot_id] = slot
-        if state is not SlotState.COMMITTING:
-            return self._commit_answered(slot)
-        ledger = self._ledger(slot.account)
-        if slot.deferred_owner_left:
-            # T5d: its owner left before this commit, so it departs. Nobody is
-            # preempted and nothing is handed off: the session keeps its owner.
-            if ledger.current_attempt == slot_id:
-                ledger.current_attempt = None
-            self._slots[slot_id] = replace(
-                slot, state=SlotState.DEPARTING, v=max(slot.v, v)
+        with self._hosting_lock:
+            slot = self._slots.get(slot_id)
+            if slot is None or slot.pending_lease_g is None:
+                return ()
+            state = slot.state
+            slot = replace(slot, pending_lease_g=None)
+            self._slots[slot_id] = slot
+            if state is not SlotState.COMMITTING:
+                return self._commit_answered(slot)
+            ledger = self._ledger(slot.account)
+            if slot.deferred_owner_left:
+                # T5d: its owner left before this commit, so it departs. Nobody is
+                # preempted and nothing is handed off: the session keeps its owner.
+                if ledger.current_attempt == slot_id:
+                    ledger.current_attempt = None
+                self._slots[slot_id] = replace(
+                    slot, state=SlotState.DEPARTING, v=max(slot.v, v)
+                )
+                return self._release_held_negotiate(slot.worker)
+            replaced = next(
+                (
+                    other
+                    for other in self._slots.values()
+                    if other.account == slot.account and other.state in _COMMITTED
+                ),
+                None,
             )
-            return self._release_held_negotiate(slot.worker)
-        replaced = next(
-            (
-                other
-                for other in self._slots.values()
-                if other.account == slot.account and other.state in _COMMITTED
-            ),
-            None,
-        )
-        self._slots[slot_id] = replace(slot, state=SlotState.LIVE, v=max(slot.v, v))
-        ledger.current_attempt = None
-        if slot.session is not None:
-            ledger.owners[slot.session] = slot_id
-        if replaced is None:
-            return ()
-        self._slots[replaced.id] = replace(replaced, state=SlotState.RETIRING)
-        return (
-            Retire(
-                replaced.address,
-                cause=_retire_cause(replaced, slot),
-                replaced_by_pc_id=slot.pc_id,
-            ),
-        )
+            self._slots[slot_id] = replace(slot, state=SlotState.LIVE, v=max(slot.v, v))
+            ledger.current_attempt = None
+            if slot.session is not None:
+                ledger.owners[slot.session] = slot_id
+            if replaced is None:
+                return ()
+            self._slots[replaced.id] = replace(replaced, state=SlotState.RETIRING)
+            return (
+                Retire(
+                    replaced.address,
+                    cause=_retire_cause(replaced, slot),
+                    replaced_by_pc_id=slot.pc_id,
+                ),
+            )
 
     def session_bound(self, slot_id: SlotId, session: SessionId) -> None:
         """The worker named a new conversation's session, possibly after T5b."""
@@ -820,27 +842,30 @@ class DispatchState:
 
     def promote_failed(self, slot_id: SlotId, *, g: int) -> tuple[Effect, ...]:
         """T6. It may answer an outstanding `commit`, so no cancel waits any more."""
-        slot = self._slots.get(slot_id)
-        if slot is None or slot.g != g:
-            return ()
-        cancel = self.cancel_attempt(slot_id)
-        answered = replace(self._slots[slot_id], pending_lease_g=None)
-        self._slots[slot_id] = answered
-        return cancel or self._commit_answered(answered)
+        with self._hosting_lock:
+            slot = self._slots.get(slot_id)
+            if slot is None or slot.g != g:
+                return ()
+            cancel = self.cancel_attempt(slot_id)
+            answered = replace(self._slots[slot_id], pending_lease_g=None)
+            self._slots[slot_id] = answered
+            return cancel or self._commit_answered(answered)
 
     def cancel_sent(self, slot_id: SlotId) -> None:
         """The dispatcher put this `Cancel` on the wire; capacity frees now (§2)."""
-        slot = self._slots.get(slot_id)
-        if slot is not None and slot.cancel is CancelProgress.QUEUED:
-            self._slots[slot_id] = replace(slot, cancel=CancelProgress.ON_WIRE)
+        with self._hosting_lock:
+            slot = self._slots.get(slot_id)
+            if slot is not None and slot.cancel is CancelProgress.QUEUED:
+                self._slots[slot_id] = replace(slot, cancel=CancelProgress.ON_WIRE)
 
     def owner_left_softly(self, slot_id: SlotId, v: int) -> None:
         """T9; the dispatcher arms the soft timer."""
-        slot = self._slots.get(slot_id)
-        if slot is not None and slot.state is SlotState.LIVE:
-            self._slots[slot_id] = replace(
-                slot, state=SlotState.SOFT_LEFT, v=max(slot.v, v)
-            )
+        with self._hosting_lock:
+            slot = self._slots.get(slot_id)
+            if slot is not None and slot.state is SlotState.LIVE:
+                self._slots[slot_id] = replace(
+                    slot, state=SlotState.SOFT_LEFT, v=max(slot.v, v)
+                )
 
     def retire(
         self,
@@ -879,72 +904,76 @@ class DispatchState:
         later is untouched, and one it made before is still admitted (LD5): nothing
         here records a sequence. No page id is LD2's account-wide answer.
         """
-        named = tuple(sorted(set(named_turn_ids)))
-        if page is None:
-            committed = self.committed_slot(account)
-            standing = PageStanding.ABSENT
-            targets = () if committed is None else (committed,)
-        elif page.client_id not in self._ledger(account).sequences:
-            return PageLeft(PageStanding.UNKNOWN, ())
-        else:
-            standing = PageStanding.KNOWN
-            targets = self._page_slots(account, page)
-        effects: list[Effect] = []
-        for target in targets:
-            slot = replace(target, page_left=True)
-            self._slots[slot.id] = slot
-            if slot.state in _UNCONNECTED:
-                effects.extend(self.cancel_attempt(slot.id))
-                continue
-            deferred = slot.state in _PROMOTED
-            if deferred:
-                self._slots[slot.id] = replace(slot, deferred_owner_left=True)
-            effects.append(
-                OwnerLeft(
-                    slot.address,
-                    page_seq=None if page is None else page.sequence,
-                    named_turn_ids=named,
-                    # LD2 reaches one conversation, which awaits them all, as today.
-                    route_unseen=page is None
-                    or (pc_id is not None and slot.pc_id == pc_id),
-                    deferred=deferred,
-                    awaits_all=page is None,
+        with self._hosting_lock:
+            named = tuple(sorted(set(named_turn_ids)))
+            if page is None:
+                committed = self.committed_slot(account)
+                standing = PageStanding.ABSENT
+                targets = () if committed is None else (committed,)
+            elif page.client_id not in self._ledger(account).sequences:
+                return PageLeft(PageStanding.UNKNOWN, ())
+            else:
+                standing = PageStanding.KNOWN
+                targets = self._page_slots(account, page)
+            effects: list[Effect] = []
+            for target in targets:
+                slot = replace(target, page_left=True)
+                self._slots[slot.id] = slot
+                if slot.state in _UNCONNECTED:
+                    effects.extend(self.cancel_attempt(slot.id))
+                    continue
+                deferred = slot.state in _PROMOTED
+                if deferred:
+                    self._slots[slot.id] = replace(slot, deferred_owner_left=True)
+                effects.append(
+                    OwnerLeft(
+                        slot.address,
+                        page_seq=None if page is None else page.sequence,
+                        named_turn_ids=named,
+                        # LD2 reaches one conversation, which awaits them all, as today.
+                        route_unseen=page is None
+                        or (pc_id is not None and slot.pc_id == pc_id),
+                        deferred=deferred,
+                        awaits_all=page is None,
+                    )
                 )
+            return PageLeft(
+                standing, tuple(effects), tuple(target.id for target in targets)
             )
-        return PageLeft(
-            standing, tuple(effects), tuple(target.id for target in targets)
-        )
 
     def turns_answered(self, slot_id: SlotId, turn_ids: tuple[str, ...]) -> None:
         """A landing of this slot answered these: they leave I3, whoever held them."""
-        slot = self._slots.get(slot_id)
-        if slot is None:
-            return
-        turns = self._ledger(slot.account).turns
-        for turn in turn_ids:
-            turns.pop(turn, None)
+        with self._hosting_lock:
+            slot = self._slots.get(slot_id)
+            if slot is None:
+                return
+            turns = self._ledger(slot.account).turns
+            for turn in turn_ids:
+                turns.pop(turn, None)
 
     def intake_dispatched(self, slot_id: SlotId, turn_ids: tuple[str, ...]) -> None:
         """§5.5: the slot's scheduler dispatched these, so they are OWNED by it, until a
         landing of it answers them or it ends."""
-        slot = self._slots.get(slot_id)
-        if slot is None:
-            return
-        turns = self._ledger(slot.account).turns
-        for turn in turn_ids:
-            turns[turn] = TurnOwner(TurnStanding.OWNED, slot_id)
+        with self._hosting_lock:
+            slot = self._slots.get(slot_id)
+            if slot is None:
+                return
+            turns = self._ledger(slot.account).turns
+            for turn in turn_ids:
+                turns[turn] = TurnOwner(TurnStanding.OWNED, slot_id)
 
     def departure_started(self, slot_id: SlotId, v: int) -> None:
         """T5d, T6, T8, T10: from here the slot holds no capacity."""
-        slot = self._slots.get(slot_id)
-        if slot is None or slot.state not in _DEPARTS_FROM:
-            return
-        ledger = self._ledger(slot.account)
-        if ledger.current_attempt == slot_id:
-            ledger.current_attempt = None
-        self._slots[slot_id] = replace(
-            slot, state=SlotState.DEPARTING, v=max(slot.v, v), cancel=None
-        )
+        with self._hosting_lock:
+            slot = self._slots.get(slot_id)
+            if slot is None or slot.state not in _DEPARTS_FROM:
+                return
+            ledger = self._ledger(slot.account)
+            if ledger.current_attempt == slot_id:
+                ledger.current_attempt = None
+            self._slots[slot_id] = replace(
+                slot, state=SlotState.DEPARTING, v=max(slot.v, v), cancel=None
+            )
 
     def retired(self, slot_id: SlotId, *, now: float) -> tuple[Effect, ...]:
         """T3, T6, T7, T13: absorbing; its session may return here within grace."""
@@ -1189,19 +1218,21 @@ class DispatchState:
 
     def page_high_water(self) -> dict[tuple[str, str], int]:
         """Export per-(account, client_id) offer sequence high-water marks."""
-        marks: dict[tuple[str, str], int] = {}
-        for account, ledger in self._ledgers.items():
-            for client_id, seq in ledger.sequences.items():
-                marks[(str(account), str(client_id))] = seq
-        return marks
+        with self._hosting_lock:
+            marks: dict[tuple[str, str], int] = {}
+            for account, ledger in self._ledgers.items():
+                for client_id, seq in ledger.sequences.items():
+                    marks[(str(account), str(client_id))] = seq
+            return marks
 
     def seed_page_high_water(self, marks: dict[tuple[str, str], int]) -> None:
         """Raise per-(account, client_id) sequence high-water marks without lowering existing ones."""
-        for (account_str, client_id), seq in marks.items():
-            ledger = self._ledger(AccountId(account_str))
-            existing = ledger.sequences.get(client_id)
-            if existing is None or seq > existing:
-                ledger.sequences.put(client_id, seq)
+        with self._hosting_lock:
+            for (account_str, client_id), seq in marks.items():
+                ledger = self._ledger(AccountId(account_str))
+                existing = ledger.sequences.get(client_id)
+                if existing is None or seq > existing:
+                    ledger.sequences.put(client_id, seq)
 
     def residency_parts(
         self,
@@ -1212,43 +1243,47 @@ class DispatchState:
         frozenset[tuple[str, str]],
     ]:
         """Return `(accounts, peers, pages, sessions)` for every non-terminal slot."""
-        accounts: set[str] = set()
-        peers: set[str] = set()
-        pages: set[tuple[str, str]] = set()
-        sessions: set[tuple[str, str]] = set()
-        for slot in self._slots.values():
-            if slot.state in _TERMINAL:
-                continue
-            acc = str(slot.account)
-            accounts.add(acc)
-            if slot.pc_id is not None:
-                peers.add(str(slot.pc_id))
-            if slot.ordering is not None:
-                pages.add((acc, slot.ordering.client_id))
-            if slot.session is not None:
-                sessions.add((acc, str(slot.session)))
-        for account, ledger in self._ledgers.items():
-            acc = str(account)
-            for pc_id in ledger.routes:
+        with self._hosting_lock:
+            accounts: set[str] = set()
+            peers: set[str] = set()
+            pages: set[tuple[str, str]] = set()
+            sessions: set[tuple[str, str]] = set()
+            for slot in self._slots.values():
+                if slot.state in _TERMINAL:
+                    continue
+                acc = str(slot.account)
                 accounts.add(acc)
-                peers.add(str(pc_id))
-        return (
-            frozenset(accounts),
-            frozenset(peers),
-            frozenset(pages),
-            frozenset(sessions),
-        )
+                if slot.pc_id is not None:
+                    peers.add(str(slot.pc_id))
+                if slot.ordering is not None:
+                    pages.add((acc, slot.ordering.client_id))
+                if slot.session is not None:
+                    sessions.add((acc, str(slot.session)))
+            for account, ledger in self._ledgers.items():
+                acc = str(account)
+                for pc_id in ledger.routes:
+                    accounts.add(acc)
+                    peers.add(str(pc_id))
+            return (
+                frozenset(accounts),
+                frozenset(peers),
+                frozenset(pages),
+                frozenset(sessions),
+            )
 
     def strictly_idle_workers(self) -> tuple[int, ...]:
         """Worker indices that are warm and hold zero non-terminal slots."""
-        busy = {
-            int(slot.worker)
-            for slot in self._slots.values()
-            if slot.state not in _TERMINAL
-        }
-        return tuple(
-            sorted(int(worker) for worker in self._warm if int(worker) not in busy)
-        )
+        with self._hosting_lock:
+            busy = {
+                int(slot.worker)
+                for slot in self._slots.values()
+                if slot.state not in _TERMINAL
+            }
+            return tuple(
+                sorted(
+                    int(worker) for worker in self._warm if int(worker) not in busy
+                )
+            )
 
 
 def _cancel_is_unsent(slot: Slot) -> bool:

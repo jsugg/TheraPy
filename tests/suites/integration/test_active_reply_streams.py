@@ -3505,3 +3505,60 @@ def test_defer_orphaned_promoted_display_serializes_with_dispatcher_slot_registr
     assert recovery_done.is_set()
     assert app_mod._account_hosts(DEFAULT_ACCOUNT_ID, "bound-session")  # pyright: ignore[reportPrivateUsage]
     assert app_mod._account_hosts(DEFAULT_ACCOUNT_ID, "recovered-session")  # pyright: ignore[reportPrivateUsage]
+
+    # Case 4: every remaining slot mutation (`answered`, `peer_connected`, `built`,
+    # `committed`, `owner_left_softly`, `turns_answered`, `intake_dispatched`,
+    # `departure_started`, `owner_left`) also serializes behind `hosting_lock()`.
+    answered_done = threading.Event()
+    with discovered_guard():
+        ans_thread = threading.Thread(
+            target=lambda: (
+                state3.answered(unbound.slot, PcId("pc-unbound"), 1),
+                answered_done.set(),
+            ),
+            daemon=True,
+        )
+        ans_thread.start()
+        assert not answered_done.wait(0.15)
+        slot_before = state3.slot(unbound.slot)
+        assert slot_before is not None
+        assert slot_before.state.name == "RESERVED"
+    ans_thread.join(timeout=2.0)
+    assert answered_done.is_set()
+    slot_after = state3.slot(unbound.slot)
+    assert slot_after is not None
+    assert slot_after.state.name == "PENDING"
+
+    step_actions: tuple[tuple[str, Callable[[], object]], ...] = (
+        ("peer_connected", lambda: state3.peer_connected(unbound.slot, 2)),
+        ("built", lambda: state3.built(unbound.slot, g=1, v=3, lease_g=1)),
+        ("committed", lambda: state3.committed(unbound.slot, 4)),
+        ("intake_dispatched", lambda: state3.intake_dispatched(unbound.slot, ("t-1",))),
+        ("turns_answered", lambda: state3.turns_answered(unbound.slot, ("t-1",))),
+        ("owner_left_softly", lambda: state3.owner_left_softly(unbound.slot, 5)),
+        ("departure_started", lambda: state3.departure_started(unbound.slot, 6)),
+        (
+            "owner_left",
+            lambda: state3.owner_left(
+                AccountId(DEFAULT_ACCOUNT_ID),
+                page=None,
+                pc_id=PcId("pc-unbound"),
+                named_turn_ids=(),
+            ),
+        ),
+    )
+    for label, action in step_actions:
+        step_done = threading.Event()
+
+        def _run_step(
+            fn: Callable[[], object] = action, ev: threading.Event = step_done
+        ) -> None:
+            fn()
+            ev.set()
+
+        with discovered_guard():
+            step_thread = threading.Thread(target=_run_step, daemon=True)
+            step_thread.start()
+            assert not step_done.wait(0.1), f"{label} ran while hosting_lock was held"
+        step_thread.join(timeout=2.0)
+        assert step_done.is_set(), f"{label} never finished after releasing hosting_lock"
