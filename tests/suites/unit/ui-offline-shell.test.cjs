@@ -78,10 +78,10 @@ function worker(options = {}) {
     handlers.get(name)({ ...args, waitUntil: (result) => { promise = result; } });
     return promise;
   }
-  function request(pathname, mode = "navigate") {
+  function request(pathname, mode = "navigate", headers = new Headers()) {
     let response;
     handlers.get("fetch")({
-      request: { url: "https://example.test" + pathname, method: "GET", mode },
+      request: { url: "https://example.test" + pathname, method: "GET", mode, headers },
       respondWith: (result) => { response = result; },
     });
     return response;
@@ -125,11 +125,13 @@ test("service worker passes /api audio range requests straight through without i
     "/api/sessions/s1/turns/17/audio",
     "/api/sessions/s1/turns/merged-audio?ids=17,18",
   ]) {
-    assert.equal(
-      probe.request(audioPath, "no-cors"),
-      undefined,
-      `${audioPath} must bypass SW so HTTP 206 byte ranges stay intact`,
-    );
+    for (const range of ["bytes=0-1023", "bytes=1024-"]) {
+      assert.equal(
+        probe.request(audioPath, "no-cors", new Headers({ Range: range })),
+        undefined,
+        `${audioPath} (${range}) must bypass SW so HTTP 206 byte ranges stay intact`,
+      );
+    }
   }
 });
 

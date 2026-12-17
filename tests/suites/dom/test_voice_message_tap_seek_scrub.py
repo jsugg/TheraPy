@@ -793,8 +793,8 @@ def test_voice_wave_layout_containment_at_rest_and_while_scrubbing(
                       }
                     }
                     const trackStyle = getComputedStyle(barsWrap);
-                    if (trackStyle.touchAction !== 'none') {
-                      issues.push(`turn ${id} touch-action is ${trackStyle.touchAction}, expected none`);
+                    if (trackStyle.touchAction !== 'pan-y') {
+                      issues.push(`turn ${id} touch-action is ${trackStyle.touchAction}, expected pan-y`);
                     }
                     if (trackStyle.userSelect !== 'none') {
                       issues.push(`turn ${id} user-select is ${trackStyle.userSelect}, expected none`);
@@ -830,3 +830,228 @@ def test_voice_wave_layout_containment_at_rest_and_while_scrubbing(
         assert abs(scrub_metrics[turn_key]["trackWidth"] - rest_metrics[turn_key]["trackWidth"]) <= 0.5
         assert abs(scrub_metrics[turn_key]["durationLeft"] - rest_metrics[turn_key]["durationLeft"]) <= 0.5
     page.mouse.up()
+
+
+@pytest.mark.parametrize("dom_browser", ["chromium", "webkit"], indirect=True)
+def test_detaching_waveform_mid_drag_does_not_lock_subsequent_seeks(app: AppHarness) -> None:
+    """Switching conversations while a waveform has pointer capture must clear scrub state."""
+    page = app.page
+    wav = _make_wav(20.0)
+    page.route("**/turns/901/audio", lambda route: _serve_ranged(route, wav))
+    page.route("**/turns/902/audio", lambda route: _serve_ranged(route, wav))
+    _open_session(app, [_voice_turn(901, duration_ms=20_000, text="Session one clip")])
+
+    bars1 = _bubble_turn(page, 901).locator(".wave-bars")
+    box1 = _wave_box(bars1)
+    page.mouse.move(box1["x"] + box1["width"] * 0.25, box1["y"] + box1["height"] / 2)
+    page.mouse.down()
+    expect(bars1).to_have_attribute("data-scrubbing", "true")
+
+    other_sid = "seek-other-session"
+    app.api[f"/api/sessions/{other_sid}"] = {
+        "session": {"id": other_sid, "title": "Other"},
+        "turns": [
+            {
+                **_voice_turn(902, role="assistant", duration_ms=20_000, text="Session two clip"),
+                "session_id": other_sid,
+            }
+        ],
+    }
+    page.evaluate(
+        """sid => document.dispatchEvent(new CustomEvent("therapy:session-open",
+          {detail: {sessionId: sid}}))""",
+        other_sid,
+    )
+    bars2 = _bubble_turn(page, 902).locator(".wave-bars")
+    expect(bars2).to_have_count(1)
+    page.mouse.up()
+    _wait_layout_settled(page)
+
+    _tap_wave(page, bars2, 0.70)
+    page.wait_for_function(
+        """() => {
+          const a = document.querySelector('audio[hidden]');
+          return a && a.currentSrc.endsWith('/turns/902/audio')
+            && !a.paused && !a.seeking && a.currentTime >= 12.5;
+        }"""
+    )
+    state = _audio_state(page)
+    assert 12.5 <= cast(float, state["currentTime"]) <= 16.0, state
+
+
+@pytest.mark.parametrize("dom_browser", ["chromium", "webkit"], indirect=True)
+def test_delayed_seek_cancelled_when_switching_conversation(app: AppHarness) -> None:
+    """A held WAV archive response must not start playing after switching away from its session."""
+    page = app.page
+    wav = _make_wav(20.0)
+    held: list[Route] = []
+    page.route("**/turns/911/audio", lambda route: held.append(route))
+    _open_session(app, [_voice_turn(911, duration_ms=20_000, text="Delayed clip")])
+
+    _tap_wave(page, _bubble_turn(page, 911).locator(".wave-bars"), 0.60)
+    page.wait_for_timeout(150)
+
+    other_sid = "seek-empty-other"
+    app.api[f"/api/sessions/{other_sid}"] = {
+        "session": {"id": other_sid, "title": "Other empty"},
+        "turns": [],
+    }
+    page.evaluate(
+        """sid => document.dispatchEvent(new CustomEvent("therapy:session-open",
+          {detail: {sessionId: sid}}))""",
+        other_sid,
+    )
+    expect(page.locator("#chat .msg")).to_have_count(0)
+
+    for route in held:
+        try:
+            _serve_ranged(route, wav)
+        except Exception:
+            pass
+    page.wait_for_timeout(400)
+    state = _audio_state(page)
+    assert state.get("paused", True) is True, f"stale delayed seek started playing: {state}"
+
+
+def test_delayed_seek_cancelled_when_new_live_reply_starts(app: AppHarness) -> None:
+    """A held archive seek must not play over a brand-new unmuted live reply."""
+    _live_conversation(app)
+    page = app.page
+    wav = _make_wav(20.0)
+    held: list[Route] = []
+    page.route("**/api/sessions/test-session/turns/921/audio", lambda route: held.append(route))
+
+    old_reply: dict[str, object] = {
+        "type": "transcript",
+        "role": "assistant",
+        "id": 921,
+        "session_id": "test-session",
+        "text": "Earlier archived reply.",
+        "language": "en",
+    }
+    app.receive(old_reply)
+    app.receive({**old_reply, "type": "transcript_audio", "has_audio": True, "audio_duration_ms": 20_000})
+    bubble_old = _bubble_turn(page, 921)
+    expect(bubble_old.locator(".wave-bars")).to_have_count(1)
+    _wait_layout_settled(page)
+
+    _tap_wave(page, bubble_old.locator(".wave-bars"), 0.60)
+    page.wait_for_timeout(150)
+
+    app.receive({
+        "type": "transcript",
+        "role": "assistant",
+        "id": 922,
+        "session_id": "test-session",
+        "text": "Fresh live reply arriving now.",
+        "language": "en",
+    })
+    app.receive({"type": "presence", "state": "speaking"})
+    page.wait_for_timeout(100)
+
+    for route in held:
+        try:
+            _serve_ranged(route, wav)
+        except Exception:
+            pass
+    page.wait_for_timeout(400)
+    assert page.evaluate("() => document.getElementById('bot-audio').muted") is False
+    state = _audio_state(page)
+    assert state.get("paused", True) is True, f"delayed archive played over live reply: {state}"
+
+
+@pytest.mark.parametrize("width", [320, 414])
+def test_vertical_touch_swipe_on_waveform_scrolls_and_does_not_play(
+    app: AppHarness, width: int
+) -> None:
+    """Starting a vertical touch swipe over a waveform must scroll chat, not trigger playback."""
+    page = app.page
+    page.set_viewport_size({"width": width, "height": 640})
+    wav = _make_wav(20.0)
+    page.route("**/turns/*/audio", lambda route: _serve_ranged(route, wav))
+    turns = [
+        _voice_turn(930 + i, role="user" if i % 2 == 0 else "assistant", duration_ms=20_000, text=f"Msg {i}")
+        for i in range(16)
+    ]
+    _open_session(app, turns)
+    page.evaluate("() => { const c = document.getElementById('chat'); c.scrollTop = c.scrollHeight; }")
+    before_scroll = cast(float, page.evaluate("() => document.getElementById('chat').scrollTop"))
+    assert before_scroll > 50
+
+    target_bars = _bubble_turn(page, 943).locator(".wave-bars")
+    box = _wave_box(target_bars)
+    x = box["x"] + box["width"] * 0.65
+    y_start = box["y"] + box["height"] / 2
+
+    cdp: Any = page.context.new_cdp_session(page)
+    cdp.send("Input.dispatchTouchEvent", {
+        "type": "touchStart",
+        "touchPoints": [{"x": x, "y": y_start, "id": 1}],
+    })
+    for step in range(1, 11):
+        cdp.send("Input.dispatchTouchEvent", {
+            "type": "touchMove",
+            "touchPoints": [{"x": x, "y": y_start + step * 12, "id": 1}],
+        })
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    page.wait_for_timeout(300)
+
+    after_scroll = cast(float, page.evaluate("() => document.getElementById('chat').scrollTop"))
+    assert after_scroll < before_scroll - 20, (
+        f"vertical swipe over waveform did not scroll chat at {width}px: {before_scroll} -> {after_scroll}"
+    )
+    state = _audio_state(page)
+    assert state.get("paused", True) is True, f"vertical swipe started playback: {state}"
+
+    # Horizontal touch drag on a visible waveform still scrubs and commits playback.
+    horiz_bars = _bubble_turn(page, 942).locator(".wave-bars")
+    hbox = _wave_box(horiz_bars)
+    hx_start = hbox["x"] + hbox["width"] * 0.15
+    hy = hbox["y"] + hbox["height"] / 2
+    cdp.send("Input.dispatchTouchEvent", {
+        "type": "touchStart",
+        "touchPoints": [{"x": hx_start, "y": hy, "id": 2}],
+    })
+    for step in range(1, 9):
+        cdp.send("Input.dispatchTouchEvent", {
+            "type": "touchMove",
+            "touchPoints": [{"x": hx_start + hbox["width"] * 0.65 * (step / 8), "y": hy, "id": 2}],
+        })
+    expect(horiz_bars).to_have_attribute("data-scrubbing", "true")
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    page.wait_for_function(
+        """() => {
+          const a = document.querySelector('audio[hidden]');
+          return a && a.currentSrc.endsWith('/turns/942/audio')
+            && !a.paused && !a.seeking && a.currentTime >= 13.0;
+        }"""
+    )
+
+
+@pytest.mark.parametrize("dom_browser", ["chromium", "webkit"], indirect=True)
+def test_short_140ms_clip_midpoint_seek_not_clamped_to_zero(app: AppHarness) -> None:
+    """Explicit midpoint seek on a 140ms clip must not be clamped to 0 by the 150ms resume guard."""
+    page = app.page
+    wav_short = _make_wav(0.14)
+    page.route("**/turns/951/audio", lambda route: _serve_ranged(route, wav_short))
+    _open_session(app, [_voice_turn(951, duration_ms=140, text="Oi!")])
+
+    page.evaluate(
+        """() => {
+          window.__seekTimes = [];
+          const orig = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime');
+          Object.defineProperty(HTMLMediaElement.prototype, 'currentTime', {
+            configurable: true,
+            get() { return orig.get.call(this); },
+            set(v) {
+              if (this.hidden) window.__seekTimes.push(v);
+              return orig.set.call(this, v);
+            },
+          });
+        }"""
+    )
+    bars = _bubble_turn(page, 951).locator(".wave-bars")
+    _tap_wave(page, bars, 0.50)
+    page.wait_for_function("() => window.__seekTimes.length > 0")
+    sought = cast(list[float], page.evaluate("() => window.__seekTimes"))
+    assert 0.04 <= sought[-1] <= 0.11, f"initial midpoint seek on 140ms clip was clamped: {sought}"

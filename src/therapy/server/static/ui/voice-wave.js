@@ -4,6 +4,7 @@
   const BAR_COUNT = 40;
   const LIVE_RAMP_MS = 8000;
   const LIVE_RAMP_CEILING = 0.9;
+  const SCRUB_SLOP_PX = 8;
   const active = { button: null, audio: null, frame: null };
   // The clip last played stays seekable once paused: the waveform is its slider.
   const selected = { button: null, audio: null };
@@ -15,6 +16,10 @@
     seek: null,
     button: null,
     pointerId: null,
+    pointerType: "",
+    startX: 0,
+    startY: 0,
+    axisLocked: null,
     ratio: 0,
     previousRatio: 0,
     windowBound: false,
@@ -57,8 +62,6 @@
       seek.appendChild(bar);
     }
     seek.addEventListener("pointerdown", (event) => startScrub(event, seek));
-    seek.addEventListener("pointermove", (event) => moveScrub(event, seek));
-    seek.addEventListener("pointerup", (event) => endScrub(event, seek));
     seek.addEventListener("pointercancel", (event) => cancelScrubEvent(event, seek));
     seek.addEventListener("lostpointercapture", (event) => cancelScrubEvent(event, seek));
     seek.addEventListener("keydown", (event) => keyboardSeek(event, seek));
@@ -205,7 +208,7 @@
       ? elapsed / live.durationMs
       : LIVE_RAMP_CEILING * (1 - Math.exp(-elapsed / LIVE_RAMP_MS));
     live.progress = Math.max(live.progress, Math.min(1, target));
-    if (scrub.button !== button) paintProgress(button, live.progress);
+    if (!(scrub.button === button && scrub.axisLocked === "x")) paintProgress(button, live.progress);
     live.frame = requestAnimationFrame(liveFrame);
   }
 
@@ -223,7 +226,7 @@
   function frame() {
     const { button, audio } = active;
     if (!button || !audio) return;
-    if (scrub.button !== button) {
+    if (!(scrub.button === button && scrub.axisLocked === "x")) {
       if (pending.button === button) {
         paintProgress(button, pending.ratio);
       } else if (sameMediaUrl(audio.currentSrc, button.dataset.audioUrl)) {
@@ -324,12 +327,23 @@
     if (scrub.seek) cancelScrubEvent(event, scrub.seek);
   }
 
+  function onDocumentLostPointerCapture(event) {
+    // Disconnecting a captured element delivers `lostpointercapture` to `document`.
+    if (scrub.seek && scrub.pointerId === event.pointerId) cancelScrub();
+  }
+
+  function onWindowTouchMove(event) {
+    if (scrub.axisLocked === "x" && event.cancelable) event.preventDefault();
+  }
+
   function bindWindowScrub() {
     if (scrub.windowBound) return;
     scrub.windowBound = true;
     window.addEventListener("pointermove", onWindowPointerMove);
     window.addEventListener("pointerup", onWindowPointerUp);
     window.addEventListener("pointercancel", onWindowPointerCancel);
+    window.addEventListener("touchmove", onWindowTouchMove, { passive: false });
+    document.addEventListener("lostpointercapture", onDocumentLostPointerCapture);
   }
 
   function unbindWindowScrub() {
@@ -338,6 +352,8 @@
     window.removeEventListener("pointermove", onWindowPointerMove);
     window.removeEventListener("pointerup", onWindowPointerUp);
     window.removeEventListener("pointercancel", onWindowPointerCancel);
+    window.removeEventListener("touchmove", onWindowTouchMove);
+    document.removeEventListener("lostpointercapture", onDocumentLostPointerCapture);
   }
 
   function clearScrubState() {
@@ -345,6 +361,10 @@
     scrub.seek = null;
     scrub.button = null;
     scrub.pointerId = null;
+    scrub.pointerType = "";
+    scrub.startX = 0;
+    scrub.startY = 0;
+    scrub.axisLocked = null;
     unbindWindowScrub();
     if (seek) {
       seek.removeAttribute("data-scrubbing");
@@ -359,54 +379,90 @@
   }
 
   function cancelScrub() {
-    const { button, previousRatio } = scrub;
+    const { button, previousRatio, axisLocked } = scrub;
     clearScrubState();
-    if (button?.isConnected) paintProgress(button, previousRatio);
+    if (axisLocked === "x" && button?.isConnected) paintProgress(button, previousRatio);
+  }
+
+  function activateHorizontalScrub(seek, pointerId) {
+    scrub.axisLocked = "x";
+    seek.setAttribute("data-scrubbing", "true");
+    try {
+      seek.setPointerCapture?.(pointerId);
+    } catch { /* window listeners remain attached */ }
   }
 
   function startScrub(event, seek) {
     if (event.pointerType === "mouse" && event.button !== 0) return;
+    if (scrub.pointerId !== null && (!scrub.seek?.isConnected || !scrub.button?.isConnected)) {
+      clearScrubState();
+    }
     if (scrub.pointerId !== null) return;
     const button = waveButton(seek);
     if (!button || !button.dataset.audioUrl) return;
     const rect = seek.getBoundingClientRect();
     if (rect.width <= 0) return;
-    event.preventDefault();
+
+    const isTouch = event.pointerType === "touch";
+    if (!isTouch) event.preventDefault();
 
     const root = seek.closest(".voice-wave");
     const ratio = pointerRatio(event, seek);
     scrub.seek = seek;
     scrub.button = button;
     scrub.pointerId = event.pointerId;
+    scrub.pointerType = event.pointerType || "";
+    scrub.startX = Number.isFinite(event.clientX) ? event.clientX : 0;
+    scrub.startY = Number.isFinite(event.clientY) ? event.clientY : 0;
+    scrub.axisLocked = null;
     scrub.ratio = ratio;
     scrub.previousRatio = progressByWave.get(root) ?? 0;
-    seek.setAttribute("data-scrubbing", "true");
 
-    let captured = false;
-    try {
-      if (typeof seek.setPointerCapture === "function") {
-        seek.setPointerCapture(event.pointerId);
-        captured = typeof seek.hasPointerCapture === "function"
-          ? seek.hasPointerCapture(event.pointerId)
-          : true;
-      }
-    } catch {
-      captured = false;
+    bindWindowScrub();
+    if (!isTouch) {
+      activateHorizontalScrub(seek, event.pointerId);
+      paintProgress(button, ratio);
     }
-    if (!captured) bindWindowScrub();
-    paintProgress(button, ratio);
   }
 
   function moveScrub(event, seek) {
     if (scrub.seek !== seek || scrub.pointerId !== event.pointerId) return;
-    event.preventDefault();
+    if (!seek.isConnected || !scrub.button?.isConnected) {
+      clearScrubState();
+      return;
+    }
+    if (scrub.axisLocked === null) {
+      const dx = Math.abs((Number.isFinite(event.clientX) ? event.clientX : scrub.startX) - scrub.startX);
+      const dy = Math.abs((Number.isFinite(event.clientY) ? event.clientY : scrub.startY) - scrub.startY);
+      if (dy >= SCRUB_SLOP_PX && dy > dx) {
+        cancelScrub();
+        return;
+      }
+      if (dx < SCRUB_SLOP_PX) return;
+      activateHorizontalScrub(seek, event.pointerId);
+    }
+    if (event.cancelable) event.preventDefault();
     scrub.ratio = pointerRatio(event, seek);
     paintProgress(scrub.button, scrub.ratio);
   }
 
   function endScrub(event, seek) {
     if (scrub.seek !== seek || scrub.pointerId !== event.pointerId) return;
-    event.preventDefault();
+    if (!seek.isConnected || !scrub.button?.isConnected) {
+      clearScrubState();
+      return;
+    }
+    if (scrub.axisLocked === null && scrub.pointerType === "touch" && Number.isFinite(event.clientY)) {
+      const dx = Math.abs((Number.isFinite(event.clientX) ? event.clientX : scrub.startX) - scrub.startX);
+      const dy = Math.abs(event.clientY - scrub.startY);
+      if (dy >= SCRUB_SLOP_PX && dy > dx) {
+        cancelScrub();
+        return;
+      }
+    }
+    if (scrub.axisLocked === "x" || scrub.pointerType !== "touch") {
+      if (event.cancelable) event.preventDefault();
+    }
     const button = scrub.button;
     const ratio = Number.isFinite(event.clientX) ? pointerRatio(event, seek) : scrub.ratio;
     clearScrubState();
