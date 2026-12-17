@@ -58,6 +58,14 @@ async def _serve_until_terminated(service: WorkerService, index: int) -> None:
         else None
     )
     try:
+        from therapy.speech.usage_spool import start_tts_usage_spool_replay
+
+        try:
+            start_tts_usage_spool_replay()
+        except OSError as exc:
+            logging.getLogger(__name__).warning(
+                "tts usage spool startup replay skipped (%s)", type(exc).__name__
+            )
         with suppress(asyncio.CancelledError):
             await service.run()
     finally:

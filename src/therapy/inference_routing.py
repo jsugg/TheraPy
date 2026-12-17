@@ -271,15 +271,18 @@ def report_llm_usage(report: LLMUsageReport) -> None:
             continue
 
 
-def report_tts_usage(report: TTSUsageReport) -> None:
+def report_tts_usage(report: TTSUsageReport, *, raise_on_error: bool = False) -> None:
     from therapy.observability.logging import emit_event
 
+    first_error: Exception | None = None
     for policy in extensions.worker_policies():
         if policy.record_tts_usage is None:
             continue
         try:
             policy.record_tts_usage(report)
         except Exception as exc:
+            if first_error is None:
+                first_error = exc
             _LOGGER.warning("tts usage report failed (%s)", type(exc).__name__)
             emit_event(
                 "tts.usage_report",
@@ -289,6 +292,8 @@ def report_tts_usage(report: TTSUsageReport) -> None:
                 outcome="error",
                 error_type=type(exc).__name__,
             )
+    if first_error is not None and raise_on_error:
+        raise first_error
 
 
 def _secret_file(path: Path) -> str:

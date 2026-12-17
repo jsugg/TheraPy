@@ -24,6 +24,7 @@ import struct
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -68,6 +69,11 @@ from therapy.integrations.pipecat import pipeline
 from therapy.speech.providers import PCM_SAMPLE_RATE, ElevenLabsProvider
 
 _KEY = "sk-test-secret-0123456789"
+
+
+@pytest.fixture(autouse=True)
+def isolate_tts_usage_data_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(tmp_path / "data"))
 
 
 def _tone_pcm(duration_s: float, *, amplitude: int = 1200, sample_rate: int = PCM_SAMPLE_RATE) -> bytes:

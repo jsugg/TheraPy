@@ -555,9 +555,22 @@ def test_active_cloud_tts_truncates_on_hard_revocation(monkeypatch: pytest.Monke
             speed: float = 1.0,
             previous_text: str | None = None,
             next_text: str | None = None,
+            before_request: Any = None,
+            on_usage: Any = None,
+            require_explicit_callbacks: bool = False,
         ) -> AsyncGenerator[bytes, None]:
             nonlocal yielded_source_chunks
-            del text, voice, language, speed, previous_text, next_text
+            del (
+                text,
+                voice,
+                language,
+                speed,
+                previous_text,
+                next_text,
+                before_request,
+                on_usage,
+                require_explicit_callbacks,
+            )
             for _ in range(4):
                 yielded_source_chunks += 1
                 yield b"\x01\x00" * 480
