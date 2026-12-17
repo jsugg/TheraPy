@@ -259,8 +259,10 @@ from therapy.inference_routing import (
     canonical_account_id,
     default_credential_ref,
     llm_key,
+    note_tts_usage_spool_failure,
     report_provider_status,
     report_tts_usage,
+    report_tts_usage_after_spool_failure,
     require_credential,
     require_route_current,
     resolve_chat_route,
@@ -4355,31 +4357,9 @@ _TTS_USAGE_FALLBACKS: Final[
 ] = WeakKeyDictionary()
 
 
-def _note_tts_usage_spool_failure(exc: Exception) -> None:
-    logger.warning(
-        "tts usage spool write failed (%s); delivering in memory", type(exc).__name__
-    )
-    emit_event(
-        "tts.usage_report",
-        severity=logging.WARNING,
-        component="tts",
-        operation="usage_report",
-        outcome="spool_failed",
-        error_type=type(exc).__name__,
-    )
-
-
-def _deliver_tts_usage_after_write_failure(
-    report: TTSUsageReport, exc: Exception
-) -> None:
-    """Deferred-write failure: runs on the drain's writer thread, so deliver right here."""
-    _note_tts_usage_spool_failure(exc)
-    report_tts_usage(report)
-
-
 def _deliver_tts_usage_without_spool(report: TTSUsageReport, exc: Exception) -> None:
     """Best-effort bounded in-memory delivery when the receipt could not be spooled."""
-    _note_tts_usage_spool_failure(exc)
+    note_tts_usage_spool_failure(exc)
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -4443,7 +4423,7 @@ class _TTSUsageDrain(TTSUsageSpoolDrain):
             auto_start=auto_start,
             can_deliver=_has_tts_usage_recorder,
             on_idle=remove_loop_drain,
-            on_write_error=_deliver_tts_usage_after_write_failure,
+            on_write_error=report_tts_usage_after_spool_failure,
         )
 
 
@@ -4513,7 +4493,10 @@ async def drain_tts_usage_reports(
     except Exception as exc:
         logger.warning("tts usage spool probe failed (%s)", type(exc).__name__)
     for drain in drains:
-        await drain.drain(max(0.0, deadline - time.monotonic()))
+        try:
+            await drain.drain(max(0.0, deadline - time.monotonic()))
+        except Exception as exc:
+            logger.warning("tts usage spool drain failed (%s)", type(exc).__name__)
     fallbacks = _TTS_USAGE_FALLBACKS.get(asyncio.get_running_loop())
     if fallbacks:
         await asyncio.wait(

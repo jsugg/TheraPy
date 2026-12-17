@@ -14,14 +14,16 @@ Delivery is single-consumer: every drain, in this process or another worker shar
 the data directory, first takes a non-blocking lease (`.tts-usage-spool.drain.lock`),
 so concurrent drains never deliver a receipt twice. A crash between `deliver` and the
 acknowledgement compaction can still replay a receipt, so recorders must be idempotent
-on `(attempt_id, disposition)`. A receipt that fails permanently moves to
-`.tts-usage-spool.deadletter.jsonl` (same format and mode) instead of blocking the rest.
+on `(attempt_id, disposition)`. A drain whose acknowledgement compaction fails keeps
+the lease until it succeeds. A receipt that fails permanently moves to
+`.tts-usage-spool.deadletter.jsonl` (same format and mode) instead of blocking the rest:
+at once on a non-retryable error, otherwise only after `max_delivery_attempts` and a
+later receipt proving the recorder healthy, so a recorder outage never dead-letters.
 """
 
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import errno
 import fcntl
 import json
@@ -34,13 +36,13 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Generator
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Final, Literal, Protocol, cast
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
-from therapy.extensions import TTSUsageReport
-from therapy.server.data_marker import require_data_marker
+from therapy.extensions import TTSUsageDisposition, TTSUsageReport
+from therapy.server.data_marker import DataVolumeRefused, require_data_marker
 
 _LOGGER: Final = logging.getLogger(__name__)
 
@@ -60,6 +62,10 @@ DEFAULT_NON_RETRYABLE_ERRORS: Final[tuple[type[BaseException], ...]] = (
 _DEFAULT_COMPACT_BATCH: Final = 16
 _BUSY_BACKOFF_CAP_S: Final = 0.25
 _READ_CHUNK_BYTES: Final = 65_536
+_SPOOL_IO_ERRORS: Final[tuple[type[Exception], ...]] = (OSError, DataVolumeRefused)
+_VALID_DISPOSITIONS: Final[frozenset[str]] = frozenset(
+    {"delivered", "speculative", "speculative_delivered", "speculative_discarded"}
+)
 
 _REQUIRED_STR_FIELDS: Final[tuple[str, ...]] = (
     "account_id",
@@ -80,9 +86,11 @@ _ALLOWED_KEYS: Final[frozenset[str]] = frozenset(
     }
 )
 
-type SpoolEntryKey = tuple[str, str | None]
+type SpoolEntryKey = tuple[str, str]
 type _PassOutcome = Literal["empty", "stopped", "retry", "busy"]
 type _FlushStatus = Literal["flushed", "noop", "failed"]
+type _FailureVerdict = Literal["moved", "retry", "stopped"]
+type _ProbeVerdict = Literal["healthy", "outage", "unknown", "stopped"]
 
 
 class SyncRunner(Protocol):
@@ -140,15 +148,8 @@ def _canonical_dir_key(data_dir: Path) -> Path:
     return Path(os.path.abspath(os.fspath(data_dir)))
 
 
-def _has_disposition_field() -> bool:
-    return any(
-        item.name == "disposition" for item in dataclasses.fields(TTSUsageReport)
-    )
-
-
 def _entry_key(report: TTSUsageReport) -> SpoolEntryKey:
-    disposition = getattr(report, "disposition", None)
-    return (report.attempt_id, disposition if isinstance(disposition, str) else None)
+    return (report.attempt_id, report.disposition)
 
 
 def _normalize_cost_units(value: object) -> float | None:
@@ -171,12 +172,11 @@ def serialize_tts_usage_report(report: TTSUsageReport) -> bytes:
         "characters": report.characters,
         "provider_cost_units": _normalize_cost_units(report.provider_cost_units),
         "provider_request_id": report.provider_request_id,
+        "disposition": report.disposition,
     }
-    disposition = getattr(report, "disposition", None)
-    if disposition is not None:
-        if not isinstance(disposition, str):
-            raise ValueError("TTSUsageReport.disposition must be a string or None")
-        payload["disposition"] = disposition
+    disposition = payload["disposition"]
+    if not isinstance(disposition, str) or disposition not in _VALID_DISPOSITIONS:
+        raise ValueError("TTSUsageReport.disposition is not a known disposition")
     if not payload.keys() <= _ALLOWED_KEYS:
         raise ValueError("TTSUsageReport serialization contained disallowed keys")
     for field_name in _REQUIRED_STR_FIELDS:
@@ -222,7 +222,7 @@ def deserialize_tts_usage_report(raw_line: bytes) -> TTSUsageReport | None:
     characters = data["characters"]
     raw_cost = data.get("provider_cost_units")
     request_id = data.get("provider_request_id")
-    disposition = data.get("disposition")
+    disposition = data.get("disposition", "delivered")
     if not (
         isinstance(account_id, str)
         and isinstance(attempt_id, str)
@@ -247,9 +247,9 @@ def deserialize_tts_usage_report(raw_line: bytes) -> TTSUsageReport | None:
             return None
     if request_id is not None and not isinstance(request_id, str):
         return None
-    if disposition is not None and not isinstance(disposition, str):
+    if not isinstance(disposition, str) or disposition not in _VALID_DISPOSITIONS:
         return None
-    report = TTSUsageReport(
+    return TTSUsageReport(
         account_id=account_id,
         attempt_id=attempt_id,
         provider=provider,
@@ -260,12 +260,8 @@ def deserialize_tts_usage_report(raw_line: bytes) -> TTSUsageReport | None:
         characters=characters,
         provider_cost_units=cost_units,
         provider_request_id=request_id,
+        disposition=cast("TTSUsageDisposition", disposition),
     )
-    if disposition is not None and _has_disposition_field():
-        return cast("Callable[..., TTSUsageReport]", dataclasses.replace)(
-            report, disposition=disposition
-        )
-    return report
 
 
 def _open_root_fd(root: Path, *, create: bool) -> int | None:
@@ -427,6 +423,34 @@ def _replace_spool(root_fd: int, payload: bytes, *, fsync: bool) -> None:
         os.fsync(root_fd)
 
 
+class _DrainLease:
+    """A held single-consumer drain lease; `release` is idempotent and does no disk I/O."""
+
+    __slots__ = ("_guard", "_lock_box", "_lock_fd")
+
+    def __init__(self, lock_box: _LockBox, lock_fd: int) -> None:
+        self._guard = threading.Lock()
+        self._lock_box: _LockBox | None = lock_box
+        self._lock_fd = lock_fd
+
+    def release(self) -> None:
+        with self._guard:
+            lock_box = self._lock_box
+            self._lock_box = None
+        if lock_box is None:
+            return
+        try:
+            with suppress(OSError):
+                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+            with suppress(OSError):
+                os.close(self._lock_fd)
+        finally:
+            lock_box.drain_lock.release()
+
+    def __del__(self) -> None:
+        self.release()
+
+
 class TTSUsageSpool:
     """Append-only `0o600` JSONL spool for pending `TTSUsageReport` receipts."""
 
@@ -499,28 +523,25 @@ class TTSUsageSpool:
         finally:
             self._lock_box.lock.release()
 
-    @contextmanager
-    def try_drain_lease(self) -> Generator[bool | None]:
-        """Try to take the single-consumer drain lease without waiting.
+    def acquire_drain_lease(self) -> Literal["empty", "busy"] | _DrainLease:
+        """Take the single-consumer drain lease without waiting.
 
-        Yields `True` while held, `False` when another drain holds it, and `None`
-        when there is no spool file to drain (creating no files).
+        Returns `"busy"` when another drain holds it and `"empty"` when there is no
+        spool file to drain (creating no files).
         """
         if not self._lock_box.drain_lock.acquire(blocking=False):
-            yield False
-            return
+            return "busy"
+        lease: _DrainLease | None = None
         try:
             root = resolve_tts_usage_data_dir(self._data_dir)
             root_fd = _open_root_fd(root, create=False)
             if root_fd is None:
-                yield None
-                return
+                return "empty"
             try:
                 try:
                     info = os.lstat(TTS_USAGE_SPOOL_FILENAME, dir_fd=root_fd)
                 except FileNotFoundError:
-                    yield None
-                    return
+                    return "empty"
                 _require_regular_entry(info)
                 lock_fd = os.open(
                     TTS_USAGE_SPOOL_DRAIN_LOCK_FILENAME,
@@ -535,18 +556,29 @@ class TTSUsageSpool:
                 try:
                     _enforce_regular_0600(lock_fd, "TTS usage spool drain lock")
                     if not _flock_exclusive(lock_fd, blocking=False):
-                        yield False
-                        return
-                    try:
-                        yield True
-                    finally:
-                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                        return "busy"
+                    lease = _DrainLease(self._lock_box, lock_fd)
+                    return lease
                 finally:
-                    os.close(lock_fd)
+                    if lease is None:
+                        os.close(lock_fd)
             finally:
                 os.close(root_fd)
         finally:
-            self._lock_box.drain_lock.release()
+            if lease is None:
+                self._lock_box.drain_lock.release()
+
+    @contextmanager
+    def try_drain_lease(self) -> Generator[bool | None]:
+        """Hold the drain lease for a block: `True` held, `False` busy, `None` no spool."""
+        lease = self.acquire_drain_lease()
+        if not isinstance(lease, _DrainLease):
+            yield None if lease == "empty" else False
+            return
+        try:
+            yield True
+        finally:
+            lease.release()
 
     def has_pending(self) -> bool:
         """Return whether the spool file exists and is non-empty without creating files."""
@@ -758,6 +790,8 @@ class TTSUsageSpoolDrain:
         self._pending_writes: deque[TTSUsageReport] = deque()
         self._writer_running = False
         self._failure_counts: dict[SpoolEntryKey, int] = {}
+        self._held_lease: _DrainLease | None = None
+        self._pass_in_flight = False
         if auto_start and self._spool.has_pending():
             self.start()
 
@@ -879,15 +913,26 @@ class TTSUsageSpoolDrain:
         with self._state_lock:
             return bool(self._pending_acks)
 
+    def _is_pending_ack(self, key: SpoolEntryKey) -> bool:
+        with self._state_lock:
+            return key in self._pending_acks
+
     def _notify_idle(self) -> None:
-        if self._on_idle is not None and not self._has_pending_writes():
+        if (
+            self._on_idle is not None
+            and not self._has_pending_writes()
+            and not self._has_pending_acks()
+        ):
             with suppress(Exception):
                 self._on_idle(self)
 
-    def _record_ack(self, run_stop: threading.Event, key: SpoolEntryKey) -> bool:
+    def _should_stop(self, run_stop: threading.Event) -> bool:
+        return run_stop.is_set() or (
+            self._can_deliver is not None and not self._can_deliver()
+        )
+
+    def _record_ack(self, key: SpoolEntryKey) -> bool:
         with self._state_lock:
-            if run_stop.is_set():
-                return False
             self._pending_acks.add(key)
             return len(self._pending_acks) >= self._compact_batch
 
@@ -902,50 +947,83 @@ class TTSUsageSpoolDrain:
                 self._pending_acks.clear()
             try:
                 self._spool.acknowledge(batch, fsync=True)
-            except OSError as exc:
+            except _SPOOL_IO_ERRORS as exc:
                 _LOGGER.warning(
                     "tts usage spool compact failed (%s)", type(exc).__name__
                 )
                 with self._state_lock:
-                    if run_stop is None or not run_stop.is_set():
-                        self._pending_acks.update(batch)
+                    self._pending_acks.update(batch)
                 return "failed"
             return "flushed"
 
     def _settle_before_retry(self, run_stop: threading.Event) -> None:
         if self._flush_pending_acks(run_stop) != "flushed":
-            with suppress(OSError):
+            with suppress(*_SPOOL_IO_ERRORS):
                 self._spool.sync()
 
+    def _release_held_lease(self) -> None:
+        with self._state_lock:
+            lease = self._held_lease
+            self._held_lease = None
+        if lease is not None:
+            lease.release()
+
     def _deliver_pass(self, run_stop: threading.Event) -> tuple[_PassOutcome, bool]:
-        with ExitStack() as stack:
-            try:
-                lease = stack.enter_context(self._spool.try_drain_lease())
-            except OSError as exc:
-                _LOGGER.warning(
-                    "tts usage spool drain lease failed (%s)", type(exc).__name__
-                )
-                return ("retry", False)
-            if lease is None:
-                return ("empty", False)
-            if not lease:
+        with self._state_lock:
+            if self._pass_in_flight:
                 return ("busy", False)
-            result: tuple[_PassOutcome, bool] | None = None
-            try:
-                result = self._deliver_leased(run_stop)
+            self._pass_in_flight = True
+            lease = self._held_lease
+        result: tuple[_PassOutcome, bool] | None = None
+        try:
+            if run_stop.is_set():
+                result = ("stopped", False)
                 return result
-            finally:
+            if lease is None:
+                try:
+                    acquired = self._spool.acquire_drain_lease()
+                except _SPOOL_IO_ERRORS as exc:
+                    _LOGGER.warning(
+                        "tts usage spool drain lease failed (%s)", type(exc).__name__
+                    )
+                    result = ("retry", False)
+                    return result
+                if not isinstance(acquired, _DrainLease):
+                    result = (acquired, False)
+                    return result
+                with self._state_lock:
+                    self._held_lease = acquired
+            result = self._deliver_leased(run_stop)
+            return result
+        finally:
+            self._end_pass(run_stop, result)
+
+    def _end_pass(
+        self, run_stop: threading.Event, result: tuple[_PassOutcome, bool] | None
+    ) -> None:
+        stopped = result is None or result[0] == "stopped" or run_stop.is_set()
+        try:
+            if stopped:
                 # Acknowledge what this pass delivered before another drain can take the lease.
-                if result is None or result[0] == "stopped":
-                    self._flush_pending_acks(None)
-        raise AssertionError("unreachable")
+                self._flush_pending_acks(None)
+        finally:
+            # Unacknowledged deliveries keep the lease so no other drain redelivers them.
+            keep = (
+                not stopped
+                and result is not None
+                and result[0] == "retry"
+                and self._has_pending_acks()
+            )
+            with self._state_lock:
+                self._pass_in_flight = False
+                release = not keep or run_stop.is_set()
+            if release:
+                self._release_held_lease()
 
     def _deliver_leased(self, run_stop: threading.Event) -> tuple[_PassOutcome, bool]:
         progressed = False
         while True:
-            if run_stop.is_set():
-                return ("stopped", progressed)
-            if self._can_deliver is not None and not self._can_deliver():
+            if self._should_stop(run_stop):
                 return ("stopped", progressed)
             if self._has_pending_acks():
                 if self._flush_pending_acks(run_stop) == "failed":
@@ -954,7 +1032,7 @@ class TTSUsageSpoolDrain:
                     return ("stopped", progressed)
             try:
                 pending = self._spool.read_pending()
-            except OSError as exc:
+            except _SPOOL_IO_ERRORS as exc:
                 _LOGGER.warning("tts usage spool read failed (%s)", type(exc).__name__)
                 return ("retry", progressed)
             if not pending:
@@ -962,54 +1040,136 @@ class TTSUsageSpoolDrain:
             live = {_entry_key(report) for report in pending}
             for stale in self._failure_counts.keys() - live:
                 del self._failure_counts[stale]
-            for report in pending:
-                if run_stop.is_set():
-                    return ("stopped", progressed)
-                if self._can_deliver is not None and not self._can_deliver():
+            handled: set[SpoolEntryKey] = set()
+            for idx, report in enumerate(pending):
+                if self._should_stop(run_stop):
                     return ("stopped", progressed)
                 key = _entry_key(report)
-                with self._state_lock:
-                    if key in self._pending_acks:
-                        continue
+                if key in handled or self._is_pending_ack(key):
+                    continue
                 try:
                     self._deliver(report)
                 except Exception as exc:
-                    if not self._dead_letter_if_permanent(run_stop, report, key, exc):
-                        return ("retry", progressed)
+                    verdict, probed = self._on_delivery_failure(
+                        run_stop, report, key, exc, pending[idx + 1 :], handled
+                    )
+                    progressed = progressed or probed
+                    if verdict != "moved":
+                        return (verdict, progressed)
                     progressed = True
+                    handled.add(key)
                     if self._flush_pending_acks(None) == "failed":
                         return ("retry", progressed)
                     continue
                 self._failure_counts.pop(key, None)
                 progressed = True
                 if (
-                    self._record_ack(run_stop, key)
+                    self._record_ack(key)
                     and self._flush_pending_acks(run_stop) == "failed"
                 ):
                     return ("retry", progressed)
             if self._flush_pending_acks(run_stop) == "failed":
                 return ("retry", progressed)
 
-    def _dead_letter_if_permanent(
+    def _on_delivery_failure(
         self,
         run_stop: threading.Event,
         report: TTSUsageReport,
         key: SpoolEntryKey,
         exc: Exception,
-    ) -> bool:
-        """Move a permanently failing receipt aside; `False` means retry the spool later."""
+        behind: list[TTSUsageReport],
+        handled: set[SpoolEntryKey],
+    ) -> tuple[_FailureVerdict, bool]:
+        """Decide whether a failed receipt is retried, dead-lettered or stays put.
+
+        Retryable failures keep strict FIFO order until `max_delivery_attempts`; then a
+        receipt behind it probes the recorder, and only a healthy recorder (plus one more
+        failure of this receipt) dead-letters it. An outage keeps everything spooled.
+        """
         attempts = self._failure_counts.get(key, 0) + 1
         self._failure_counts[key] = attempts
         error_type = type(exc).__name__
-        if (
-            not isinstance(exc, self._non_retryable_errors)
-            and attempts < self._max_delivery_attempts
-        ):
+        if isinstance(exc, self._non_retryable_errors):
+            return (
+                self._dead_letter(run_stop, report, key, attempts, error_type),
+                False,
+            )
+        if attempts < self._max_delivery_attempts:
             self._settle_before_retry(run_stop)
             _LOGGER.warning(
                 "tts usage spool delivery failed (%s); retaining for retry", error_type
             )
-            return False
+            return ("retry", False)
+        self._failure_counts[key] = self._max_delivery_attempts - 1
+        probe, progressed = self._probe_behind(run_stop, behind, handled)
+        if probe == "stopped":
+            return ("stopped", progressed)
+        if probe != "healthy":
+            self._settle_before_retry(run_stop)
+            _LOGGER.warning(
+                "tts usage spool delivery failed (%s); recorder unavailable, retaining",
+                error_type,
+            )
+            return ("retry", progressed)
+        if self._should_stop(run_stop):
+            return ("stopped", True)
+        try:
+            self._deliver(report)
+        except Exception as confirm_exc:
+            verdict = self._dead_letter(
+                run_stop, report, key, attempts + 1, type(confirm_exc).__name__
+            )
+            return (verdict, True)
+        self._failure_counts.pop(key, None)
+        self._record_ack(key)
+        return ("moved", True)
+
+    def _probe_behind(
+        self,
+        run_stop: threading.Event,
+        behind: list[TTSUsageReport],
+        handled: set[SpoolEntryKey],
+    ) -> tuple[_ProbeVerdict, bool]:
+        """Deliver the next pending receipt to tell an outage from a bad receipt."""
+        progressed = False
+        for probe in behind:
+            if self._should_stop(run_stop):
+                return ("stopped", progressed)
+            key = _entry_key(probe)
+            if key in handled or self._is_pending_ack(key):
+                continue
+            try:
+                self._deliver(probe)
+            except Exception as exc:
+                if not isinstance(exc, self._non_retryable_errors):
+                    return ("outage", progressed)
+                attempts = self._failure_counts.get(key, 0) + 1
+                self._failure_counts[key] = attempts
+                verdict = self._dead_letter(
+                    run_stop, probe, key, attempts, type(exc).__name__
+                )
+                if verdict != "moved":
+                    return ("unknown", progressed)
+                handled.add(key)
+                progressed = True
+                if self._flush_pending_acks(None) == "failed":
+                    return ("unknown", progressed)
+                continue
+            self._failure_counts.pop(key, None)
+            handled.add(key)
+            self._record_ack(key)
+            return ("healthy", True)
+        return ("unknown", progressed)
+
+    def _dead_letter(
+        self,
+        run_stop: threading.Event,
+        report: TTSUsageReport,
+        key: SpoolEntryKey,
+        attempts: int,
+        error_type: str,
+    ) -> Literal["moved", "retry"]:
+        """Move a permanently failing receipt aside; `"retry"` keeps it in the spool."""
         try:
             self._spool.dead_letter(report)
         except Exception as dead_letter_exc:
@@ -1018,7 +1178,7 @@ class TTSUsageSpoolDrain:
                 "tts usage spool dead-letter failed (%s); retaining for retry",
                 type(dead_letter_exc).__name__,
             )
-            return False
+            return "retry"
         self._failure_counts.pop(key, None)
         _LOGGER.warning(
             "tts usage receipt dead-lettered after %d attempt(s) (%s)",
@@ -1028,7 +1188,7 @@ class TTSUsageSpoolDrain:
         _emit_usage_event("dead_lettered", error_type)
         with self._state_lock:
             self._pending_acks.add(key)
-        return True
+        return "moved"
 
     async def _run(self) -> None:
         current = asyncio.current_task()
@@ -1075,11 +1235,15 @@ class TTSUsageSpoolDrain:
                 except TimeoutError:
                     delay = min(self._retry_max_s, delay * 2.0)
         finally:
-            if run_stop is not None:
-                with self._state_lock:
+            with self._state_lock:
+                if run_stop is not None:
                     run_stop.set()
                     if self._active_stop is run_stop:
                         self._active_stop = None
+                in_flight = self._pass_in_flight
+            # An in-flight pass sees `run_stop` and releases the lease itself.
+            if not in_flight:
+                self._release_held_lease()
             if self._worker is current:
                 self._worker = None
             self._wake = None
@@ -1105,7 +1269,7 @@ class TTSUsageSpoolDrain:
         if self._worker is None or self._worker.done():
             try:
                 pending = await self._run_sync(self._spool.has_pending)
-            except OSError as exc:
+            except _SPOOL_IO_ERRORS as exc:
                 _LOGGER.warning("tts usage spool probe failed (%s)", type(exc).__name__)
                 pending = False
             if pending:
@@ -1137,7 +1301,7 @@ class TTSUsageSpoolDrain:
     ) -> None:
         try:
             await asyncio.wait_for(
-                self._run_sync(settle), timeout=max(0.5, min(timeout_s, 2.0))
+                self._run_sync(settle), timeout=min(0.25, max(0.05, timeout_s))
             )
         except TimeoutError:
             _LOGGER.warning("tts usage spool final flush timed out")
@@ -1152,7 +1316,7 @@ class TTSUsageSpoolDrain:
                 self._active_stop.set()
         self._flush_pending_writes_sync()
         if self._flush_pending_acks(None) != "flushed":
-            with suppress(OSError):
+            with suppress(*_SPOOL_IO_ERRORS):
                 self._spool.sync()
 
 
@@ -1224,7 +1388,10 @@ def start_tts_usage_spool_replay(
         return False
     if factory is None:
         from therapy import extensions
-        from therapy.inference_routing import report_tts_usage
+        from therapy.inference_routing import (
+            report_tts_usage,
+            report_tts_usage_after_spool_failure,
+        )
 
         def _has_recorder() -> bool:
             return any(
@@ -1242,6 +1409,7 @@ def start_tts_usage_spool_replay(
                 run_sync=_run_in_background_thread,
                 can_deliver=_has_recorder,
                 on_idle=remove_loop_drain,
+                on_write_error=report_tts_usage_after_spool_failure,
             )
 
         factory = _default_factory

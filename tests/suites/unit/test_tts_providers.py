@@ -2247,8 +2247,19 @@ def test_slow_billing_recorder_never_delays_unrelated_call_cleanup_and_closed_lo
         release2.set()
         timed_out_loop.close()
     del timed_out_loop
+    # The released delivery commits its ack on a background thread, whose executor
+    # future pins the loop until that thread returns.
+    import time
+
+    from therapy.speech.usage_spool import TTSUsageSpool
+
+    deadline = time.monotonic() + 2.0
     gc.collect()
+    while timed_out_ref() is not None and time.monotonic() < deadline:
+        time.sleep(0.01)
+        gc.collect()
     assert timed_out_ref() is None
+    assert "timeout-blocked" not in [r.attempt_id for r in TTSUsageSpool().read_pending()]
 
 
 def test_before_request_hook_survives_a_repeat_run_on_the_same_request() -> None:

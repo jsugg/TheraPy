@@ -296,6 +296,30 @@ def report_tts_usage(report: TTSUsageReport, *, raise_on_error: bool = False) ->
         raise first_error
 
 
+def note_tts_usage_spool_failure(exc: Exception) -> None:
+    from therapy.observability.logging import emit_event
+
+    _LOGGER.warning(
+        "tts usage spool write failed (%s); delivering in memory", type(exc).__name__
+    )
+    emit_event(
+        "tts.usage_report",
+        severity=logging.WARNING,
+        component="tts",
+        operation="usage_report",
+        outcome="spool_failed",
+        error_type=type(exc).__name__,
+    )
+
+
+def report_tts_usage_after_spool_failure(
+    report: TTSUsageReport, exc: Exception
+) -> None:
+    """Deliver a receipt whose spool write failed, right on the calling thread."""
+    note_tts_usage_spool_failure(exc)
+    report_tts_usage(report)
+
+
 def _secret_file(path: Path) -> str:
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("Invalid credential path")
