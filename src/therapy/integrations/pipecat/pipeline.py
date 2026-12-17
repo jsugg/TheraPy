@@ -10375,11 +10375,30 @@ def _decode_hold_s() -> float:
 
 #: What ends a sentence, and so what is safe to start speaking.
 _SENTENCE_ENDINGS = (".", "!", "?", "…", "\n")
-#: Words whose period does not end a sentence, whatever follows it.
+#: Words whose period does not end a sentence, whatever follows it. Capitalised ones
+#: of up to `_SHORT_CAPITALISED` letters, three-letter months among them, are held
+#: anyway; these are the longer ones and those written in lowercase.
 _ABBREVIATIONS: Final = frozenset(
     {
-        "dr", "dra", "mr", "mrs", "ms", "prof", "sr", "sra", "srta", "jr", "st", "ud", "uds",
-        "vs", "etc", "approx", "aprox", "cf", "e.g", "i.e", "p.ej", "p.ex", "a.m", "p.m",
+        "dr", "dra", "mr", "mrs", "ms", "mx", "prof", "profa", "sr", "sra", "srta", "jr",
+        "st", "sta", "sto", "ud", "uds", "vd", "vds", "dña", "lic", "lda", "ldo", "ing",
+        "eng", "arq", "pe", "mt", "ft", "av", "ave", "rd", "blvd", "gen", "col", "lt",
+        "sgt", "capt", "gov", "sen", "rep", "pres", "hon", "rev", "dept", "corp", "inc",
+        "ltd", "ltda", "co", "cia", "cía", "fig", "figs", "vol", "vols", "ch", "pp", "pg",
+        "pág", "pag", "núm", "num", "tel", "ext", "ed", "sept", "vs", "etc", "approx",
+        "aprox", "cf", "e.g", "i.e", "p.ej", "p.ex", "a.m", "p.m",
+    }
+)
+#: A capitalised word this short before a period is read as an abbreviation ("Lic.",
+#: "Av.", "Mt."): a cut there is a pause mid-sentence, a hold only waits for the next
+#: sentence.
+_SHORT_CAPITALISED: Final = 3
+#: Short capitalised words that are a sentence on their own.
+_SHORT_SENTENCES: Final = frozenset(
+    {
+        "yes", "no", "ok", "oh", "ah", "aw", "hey", "hi", "bye", "wow", "yep", "yup",
+        "hmm", "mm", "mmm", "um", "uh", "sí", "si", "ya", "ay", "eh", "uy", "uf", "eso",
+        "ajá", "sim", "não", "oi", "ai", "tá", "já", "ué", "bom",
     }
 )
 
@@ -10446,15 +10465,26 @@ class _SentenceEnds:
 
 
 def _period_runs_on(sentence: str, after: str) -> bool:
-    """Whether the period closing `sentence` belongs to an abbreviation or an initial, or
-    runs on into a lowercase word."""
+    """Whether the period closing `sentence` belongs to an abbreviation, an initial or a
+    number ("No. 5", a list's "1."), or runs on into a lowercase word."""
     if not sentence.endswith("."):
         return False
-    if after.lstrip()[:1].islower():
+    following = after.lstrip()
+    if following[:1].islower():
+        return True
+    if following[:1].isdigit() and "\n" not in after[: len(after) - len(following)]:
         return True
     words = sentence[:-1].split()
-    word = words[-1].lstrip("(\"'¿¡").lower() if words else ""
-    return word in _ABBREVIATIONS or (len(word) == 1 and word.isalpha())
+    word = words[-1].lstrip("(\"'¿¡") if words else ""
+    lowered = word.lower()
+    if lowered in _ABBREVIATIONS or word.isdigit() or (len(word) == 1 and word.isalpha()):
+        return True
+    return (
+        word[:1].isupper()
+        and word.isalpha()
+        and len(word) <= _SHORT_CAPITALISED
+        and lowered not in _SHORT_SENTENCES
+    )
 
 
 #: Below this, a "sentence" is a fragment — "Yes." says almost nothing about

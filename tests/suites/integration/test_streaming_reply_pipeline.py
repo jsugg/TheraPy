@@ -1474,6 +1474,82 @@ _SEGMENTED_REPLIES: Final = {
         [S1, S2, S3],
         [S1.strip(), S2.strip(), S3.strip()],
     ),
+    "No. 5": (
+        ["Go to room No.", " 5 and wait for the nurse there.", " Tell me more please."],
+        ["Go to room No. 5 and wait for the nurse there.", "Tell me more please."],
+    ),
+    "Mt.": (
+        ["Last summer you climbed Mt.", " Rainier with your brother.", " How did that feel?"],
+        ["Last summer you climbed Mt. Rainier with your brother.", "How did that feel?"],
+    ),
+    "fig. 2": (
+        ["The numbers are in the chart, see fig.", " 2 on the last page.", " Does that help?"],
+        ["The numbers are in the chart, see fig. 2 on the last page.", "Does that help?"],
+    ),
+    "numbered list": (
+        ["Here are some ideas for tonight.\n1.", " Take a walk.\n2.", " Drink water.\n3.", " Sleep early."],
+        ["Here are some ideas for tonight.", "1. Take a walk.", "2. Drink water.", "3. Sleep early."],
+    ),
+    "Yes. first": (
+        ["Yes.", " I think that is a good place to start.", " Tell me more."],
+        ["Yes.", "I think that is a good place to start.", "Tell me more."],
+    ),
+    "short name": (
+        ["You said you met Tom.", " He was kind to you that day.", " Tell me more."],
+        ["You said you met Tom. He was kind to you that day.", "Tell me more."],
+    ),
+    "Lic.": (
+        ["Hablaste con la Lic.", " Gómez sobre eso ayer.", " Cuéntame más."],
+        ["Hablaste con la Lic. Gómez sobre eso ayer.", "Cuéntame más."],
+    ),
+    "Ing.": (
+        ["Ayer te llamó el Ing.", " Ramírez por la cita.", " ¿Cómo te fue?"],
+        ["Ayer te llamó el Ing. Ramírez por la cita.", "¿Cómo te fue?"],
+    ),
+    "pág. 12": (
+        ["Eso lo leíste en el libro, en la pág.", " 12 del primer capítulo.", " ¿Te ayudó?"],
+        ["Eso lo leíste en el libro, en la pág. 12 del primer capítulo.", "¿Te ayudó?"],
+    ),
+    "Av.": (
+        ["Ella vive ahora en la Av.", " Reforma, cerca del parque.", " ¿La visitas seguido?"],
+        ["Ella vive ahora en la Av. Reforma, cerca del parque.", "¿La visitas seguido?"],
+    ),
+    "Profa.": (
+        ["Eso te lo explicó la Profa.", " Martínez en la clase.", " ¿Qué opinas?"],
+        ["Eso te lo explicó la Profa. Martínez en la clase.", "¿Qué opinas?"],
+    ),
+    "Sta.": (
+        ["El domingo fuiste a Sta.", " Teresa con tu familia.", " ¿Qué sentiste?"],
+        ["El domingo fuiste a Sta. Teresa con tu familia.", "¿Qué sentiste?"],
+    ),
+    "dpto. de": (
+        ["Hablaste con el dpto.", " de personal ayer por la tarde.", " ¿Qué te dijeron?"],
+        ["Hablaste con el dpto. de personal ayer por la tarde.", "¿Qué te dijeron?"],
+    ),
+    "Sí. first": (
+        ["Sí.", " Entiendo lo que dices y me parece importante.", " Cuéntame más."],
+        ["Sí.", "Entiendo lo que dices y me parece importante.", "Cuéntame más."],
+    ),
+    "Profa. pt": (
+        ["Você conversou com a Profa.", " Ana sobre isso ontem.", " Como foi?"],
+        ["Você conversou com a Profa. Ana sobre isso ontem.", "Como foi?"],
+    ),
+    "Eng.": (
+        ["Quem ligou foi o Eng.", " Carlos, sobre a obra.", " Como você se sentiu?"],
+        ["Quem ligou foi o Eng. Carlos, sobre a obra.", "Como você se sentiu?"],
+    ),
+    "Sto.": (
+        ["No sábado vocês foram a Sto.", " André ver a família.", " Como foi?"],
+        ["No sábado vocês foram a Sto. André ver a família.", "Como foi?"],
+    ),
+    "tel.": (
+        ["Ela deixou o número do tel.", " 5555 1234 para você ligar.", " Vai ligar?"],
+        ["Ela deixou o número do tel. 5555 1234 para você ligar.", "Vai ligar?"],
+    ),
+    "Não. first": (
+        ["Não.", " Acho que não foi isso que aconteceu com você.", " Conte mais."],
+        ["Não.", "Acho que não foi isso que aconteceu com você.", "Conte mais."],
+    ),
 }
 
 
