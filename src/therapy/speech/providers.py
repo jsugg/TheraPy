@@ -28,6 +28,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Protocol, cast
+from weakref import WeakKeyDictionary
 
 import httpx
 import numpy as np
@@ -675,12 +676,22 @@ def elevenlabs_before_request(
         _tts_before_request.reset(token)
 
 
+# The hook leaves `request.extensions` before the transport sees the request; a repeat
+# run of the event hook on the same request still uses it, never the ambient ContextVar.
+_consumed_before_request: Final[
+    WeakKeyDictionary[httpx.Request, Callable[[], Awaitable[None]] | None]
+] = WeakKeyDictionary()
+
+
 async def _run_tts_before_request(request: httpx.Request) -> None:
     if _BEFORE_REQUEST_EXTENSION in request.extensions:
         hook = cast(
             "Callable[[], Awaitable[None]] | None",
             request.extensions.pop(_BEFORE_REQUEST_EXTENSION),
         )
+        _consumed_before_request[request] = hook
+    elif request in _consumed_before_request:
+        hook = _consumed_before_request[request]
     else:
         hook = _tts_before_request.get()
     if hook is not None:

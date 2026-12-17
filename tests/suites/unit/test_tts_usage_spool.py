@@ -89,7 +89,9 @@ class _Recorder:
         return self._answer(request)
 
 
-def _pcm(*chunks: bytes, headers: dict[str, str] | None = None) -> Callable[[httpx.Request], httpx.Response]:
+def _pcm(
+    *chunks: bytes, headers: dict[str, str] | None = None
+) -> Callable[[httpx.Request], httpx.Response]:
     async def body() -> AsyncIterator[bytes]:
         for chunk in chunks:
             yield chunk
@@ -97,7 +99,9 @@ def _pcm(*chunks: bytes, headers: dict[str, str] | None = None) -> Callable[[htt
     return lambda _request: httpx.Response(200, content=body(), headers=headers)
 
 
-async def _wait_for_condition(predicate: Callable[[], bool], *, timeout_s: float = 5.0) -> None:
+async def _wait_for_condition(
+    predicate: Callable[[], bool], *, timeout_s: float = 5.0
+) -> None:
     deadline = time.monotonic() + timeout_s
     while not predicate():
         if time.monotonic() >= deadline:
@@ -265,7 +269,9 @@ def test_new_drain_auto_replays_existing_spool_on_startup(
     async def scenario() -> None:
         drain = pipeline._TTSUsageDrain(data_dir=data)
         # No enqueue call — initializing against a non-empty spool triggers replay automatically.
-        await _wait_for_condition(lambda: len(delivered) == len(expected), timeout_s=5.0)
+        await _wait_for_condition(
+            lambda: len(delivered) == len(expected), timeout_s=5.0
+        )
         await drain.drain(timeout_s=5.0)
 
     asyncio.run(scenario())
@@ -396,7 +402,9 @@ def test_concurrent_append_during_compaction_is_never_lost(
     assert [r.attempt_id for r in spool.read_pending()] == ["r-1", "r-2-concurrent"]
 
 
-def test_cross_process_flock_serializes_append_with_external_lock_holder(tmp_path: Path) -> None:
+def test_cross_process_flock_serializes_append_with_external_lock_holder(
+    tmp_path: Path,
+) -> None:
     data = tmp_path / "flock"
     spool = TTSUsageSpool(data)
     spool.append(_report("seed"))
@@ -477,7 +485,11 @@ def test_corrupt_lines_skipped_without_dropping_valid_receipts_or_logging_raw_co
     assert len([rec for rec in caplog.records if rec.levelno >= logging.WARNING]) >= 1
     # Corrupt lines were compacted away and trailing newline normalized before next append.
     spool.append(_report("valid-3"))
-    assert [r.attempt_id for r in spool.read_pending()] == ["valid-1", "valid-2", "valid-3"]
+    assert [r.attempt_id for r in spool.read_pending()] == [
+        "valid-1",
+        "valid-2",
+        "valid-3",
+    ]
     assert stat.S_IMODE(spool.spool_path.lstat().st_mode) == 0o600
 
 
@@ -519,7 +531,9 @@ def test_symlink_rejected_and_permissive_mode_tightened(tmp_path: Path) -> None:
     real_dir.mkdir()
     sym_dir = tmp_path / "sym-dir"
     sym_dir.symlink_to(real_dir)
-    with pytest.raises(OSError, match=r"Not a directory|symbolic links|symlink") as exc6:
+    with pytest.raises(
+        OSError, match=r"Not a directory|symbolic links|symlink"
+    ) as exc6:
         TTSUsageSpool(sym_dir).append(_report("x"))
     assert exc6.value.errno in (errno.ENOTDIR, errno.ELOOP)
     assert not (real_dir / TTS_USAGE_SPOOL_FILENAME).exists()
@@ -564,7 +578,10 @@ def test_serialization_is_metadata_only_and_disposition_forward_compatible(
     }
 
     # Replay tolerates a serialized `disposition` key even before PR #66 adds the field.
-    with_disp = json.dumps({**parsed, "disposition": "speculative_discarded"}).encode("utf-8") + b"\n"
+    with_disp = (
+        json.dumps({**parsed, "disposition": "speculative_discarded"}).encode("utf-8")
+        + b"\n"
+    )
     replayed = deserialize_tts_usage_report(with_disp)
     assert replayed is not None
     assert replayed.attempt_id == "meta-1"
@@ -627,7 +644,9 @@ def test_clean_context_requires_explicit_callbacks_even_when_contextvars_set(
     pass_before: bool,
     pass_usage: bool,
 ) -> None:
-    recorder = _Recorder(_pcm(b"\x01\x00", headers={"character-cost": "5", "request-id": "req-x"}))
+    recorder = _Recorder(
+        _pcm(b"\x01\x00", headers={"character-cost": "5", "request-id": "req-x"})
+    )
     provider = ElevenLabsProvider(_KEY, transport=recorder.transport)
     ambient_hits: list[str] = []
     explicit_hits: list[str] = []
@@ -683,7 +702,9 @@ def test_clean_context_requires_explicit_callbacks_even_when_contextvars_set(
     assert explicit_hits == []
 
 
-def test_clean_context_explicit_callbacks_run_override_contextvars_and_isolate_concurrency() -> None:
+def test_clean_context_explicit_callbacks_run_override_contextvars_and_isolate_concurrency() -> (
+    None
+):
     first_entered = asyncio.Event()
     second_entered = asyncio.Event()
     release_hooks = asyncio.Event()
@@ -695,9 +716,10 @@ def test_clean_context_explicit_callbacks_run_override_contextvars_and_isolate_c
         text = str(json.loads(request.content)["text"])
         events.append(f"http:{text}")
         assert "therapy_tts_before_request" not in request.extensions
-        return _pcm(b"\x10\x00", headers={"character-cost": str(len(text)), "request-id": f"id-{text}"})(
-            request
-        )
+        return _pcm(
+            b"\x10\x00",
+            headers={"character-cost": str(len(text)), "request-id": f"id-{text}"},
+        )(request)
 
     recorder = _Recorder(answer)
     provider = ElevenLabsProvider(_KEY, transport=recorder.transport)
@@ -784,7 +806,9 @@ def test_clean_context_explicit_callbacks_run_override_contextvars_and_isolate_c
                 voice=_LUNA,
                 language="en",
                 before_request=deny,
-                on_usage=lambda _c, _u, _r: usage_calls.append(("blocked", 0, None, None)),
+                on_usage=lambda _c, _u, _r: usage_calls.append(
+                    ("blocked", 0, None, None)
+                ),
                 require_explicit_callbacks=True,
             ):
                 pass
@@ -856,7 +880,10 @@ def test_pipeline_pre_mints_unique_attempt_id_before_each_http_post_and_passes_e
         minted_at_post.append((text, list(minted)))
         return _pcm(
             b"\x10\x00" * 120,
-            headers={"character-cost": str(len(text)), "request-id": f"req-{len(minted_at_post)}"},
+            headers={
+                "character-cost": str(len(text)),
+                "request-id": f"req-{len(minted_at_post)}",
+            },
         )(request)
 
     recorder = _Recorder(answer)
@@ -912,6 +939,7 @@ def test_pipeline_pre_mints_unique_attempt_id_before_each_http_post_and_passes_e
             providers.elevenlabs_before_request(ambient_before),
             providers.elevenlabs_usage(ambient_usage),
         ):
+
             async def run_in_clean_ctx() -> None:
                 async for _ in voice.run_tts(reply, "ctx-attempt"):
                     pass
@@ -964,7 +992,9 @@ def test_kokoro_and_custom_provider_accept_explicit_callbacks(
         def bind(self, voice: str, /) -> object:
             return voice
 
-        def prepare(self, voice: object, text: str, language: str, /, *, speed: float = 1.0) -> list[object]:
+        def prepare(
+            self, voice: object, text: str, language: str, /, *, speed: float = 1.0
+        ) -> list[object]:
             del voice, language, speed
             return [text]
 
@@ -1091,7 +1121,9 @@ def test_pipeline_run_tts_spool_never_contains_transcript_text_or_api_key(
             ),
         ),
     )
-    recorder = _Recorder(_pcm(b"\x10\x00", headers={"character-cost": "50", "request-id": "req-leak"}))
+    recorder = _Recorder(
+        _pcm(b"\x10\x00", headers={"character-cost": "50", "request-id": "req-leak"})
+    )
     route = TTSRoute(
         "elevenlabs",
         api_key=_KEY,
@@ -1113,7 +1145,9 @@ def test_pipeline_run_tts_spool_never_contains_transcript_text_or_api_key(
 
     async def scenario() -> None:
         try:
-            async for _ in voice.run_tts(f"Secret note: {_TRANSCRIPT_CANARY}.", "ctx-leak"):
+            async for _ in voice.run_tts(
+                f"Secret note: {_TRANSCRIPT_CANARY}.", "ctx-leak"
+            ):
                 pass
             assert await asyncio.to_thread(entered.wait, 5.0)
             raw = spool_path.read_text(encoding="utf-8")
@@ -1174,4 +1208,759 @@ assert not loaded, loaded
 """
     env = {**os.environ}
     env.pop("THERAPY_REQUIRE_DATA_MARKER", None)
-    subprocess.run([sys.executable, "-c", script], check=True, env=env, capture_output=True, text=True)
+    subprocess.run(
+        [sys.executable, "-c", script],
+        check=True,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+# --- Round-1 review regressions -----------------------------------------------
+
+_DRAIN_LOCK_FILENAME = getattr(
+    usage_spool, "TTS_USAGE_SPOOL_DRAIN_LOCK_FILENAME", ".tts-usage-spool.drain.lock"
+)
+_DEADLETTER_FILENAME = getattr(
+    usage_spool,
+    "TTS_USAGE_SPOOL_DEADLETTER_FILENAME",
+    ".tts-usage-spool.deadletter.jsonl",
+)
+_ALLOWED_SPOOL_KEYS = {
+    "account_id",
+    "attempt_id",
+    "provider",
+    "model",
+    "credential_ref",
+    "route_id",
+    "route_stamp",
+    "characters",
+    "provider_cost_units",
+    "provider_request_id",
+    "disposition",
+}
+
+
+def _capture_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str, dict[str, object]]]:
+    events: list[tuple[str, dict[str, object]]] = []
+
+    def capture(name: str, **kwargs: object) -> None:
+        events.append((name, kwargs))
+
+    monkeypatch.setattr("therapy.observability.logging.emit_event", capture)
+    monkeypatch.setattr(pipeline, "emit_event", capture)
+    return events
+
+
+def test_two_drains_sharing_one_spool_deliver_each_receipt_exactly_once(
+    tmp_path: Path,
+) -> None:
+    data = tmp_path / "two-drains"
+    delivered: list[str] = []
+    guard = threading.Lock()
+
+    def deliver(report: TTSUsageReport) -> None:
+        time.sleep(0.002)
+        with guard:
+            delivered.append(report.attempt_id)
+
+    expected = [f"d-{i:02d}" for i in range(40)]
+
+    async def scenario() -> None:
+        drain_a = TTSUsageSpoolDrain(
+            TTSUsageSpool(data), deliver, retry_base_s=0.01, retry_max_s=0.05
+        )
+        drain_b = TTSUsageSpoolDrain(
+            TTSUsageSpool(data), deliver, retry_base_s=0.01, retry_max_s=0.05
+        )
+        for idx, attempt_id in enumerate(expected):
+            (drain_a if idx % 2 == 0 else drain_b).enqueue(_report(attempt_id))
+            await asyncio.sleep(0.001)
+        for _ in range(3):
+            await drain_a.drain(timeout_s=10.0)
+            await drain_b.drain(timeout_s=10.0)
+
+    asyncio.run(scenario())
+    assert sorted(delivered) == expected
+    assert len(delivered) == len(expected)
+    assert not TTSUsageSpool(data).has_pending()
+
+
+_REPLAY_RACER = """
+import asyncio, sys, time
+from pathlib import Path
+from therapy import extensions
+from therapy.extensions import WorkerPolicy
+from therapy.speech.usage_spool import active_loop_drains, start_tts_usage_spool_replay
+
+data, out, go = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+
+def record(report):
+    time.sleep(0.003)
+    with out.open("a", encoding="utf-8") as handle:
+        handle.write(report.attempt_id + "\\n")
+
+extensions._extensions = ()
+extensions._worker_policies = (WorkerPolicy(record_tts_usage=record),)
+print("READY", flush=True)
+while not go.exists():
+    time.sleep(0.001)
+
+async def main():
+    start_tts_usage_spool_replay(data)
+    for drain in active_loop_drains():
+        await drain.drain(20.0)
+
+asyncio.run(main())
+"""
+
+
+def test_two_worker_processes_replaying_one_spool_deliver_each_receipt_exactly_once(
+    tmp_path: Path,
+) -> None:
+    data = tmp_path / "two-workers"
+    spool = TTSUsageSpool(data)
+    expected = [f"w-{i:02d}" for i in range(30)]
+    for attempt_id in expected:
+        spool.append(_report(attempt_id))
+    go = tmp_path / "go"
+    outs = [tmp_path / f"worker-{n}.txt" for n in (1, 2)]
+    env = {**os.environ}
+    env.pop("THERAPY_REQUIRE_DATA_MARKER", None)
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", _REPLAY_RACER, str(data), str(out), str(go)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        for out in outs
+    ]
+    try:
+        for proc in procs:
+            assert proc.stdout is not None
+            assert proc.stdout.readline().strip() == "READY"
+        go.touch()
+        for proc in procs:
+            _, err = proc.communicate(timeout=30)
+            assert proc.returncode == 0, err
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+    delivered = [
+        line
+        for out in outs
+        if out.exists()
+        for line in out.read_text(encoding="utf-8").splitlines()
+    ]
+    assert sorted(delivered) == expected, (
+        f"{len(delivered)} deliveries for {len(expected)} receipts"
+    )
+    assert not spool.has_pending()
+
+
+def test_drain_waits_while_another_process_holds_the_lease_and_takes_over_when_it_dies(
+    tmp_path: Path,
+) -> None:
+    data = tmp_path / "lease"
+    spool = TTSUsageSpool(data)
+    expected = [f"l-{i}" for i in range(5)]
+    for attempt_id in expected:
+        spool.append(_report(attempt_id))
+    lease_path = data / _DRAIN_LOCK_FILENAME
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import fcntl, os, sys, time; "
+                f"fd = os.open({str(lease_path)!r}, os.O_CREAT | os.O_RDWR, 0o600); "
+                "fcntl.flock(fd, fcntl.LOCK_EX); "
+                "sys.stdout.write('LOCKED\\n'); sys.stdout.flush(); "
+                "time.sleep(60)"
+            ),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    delivered: list[str] = []
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "LOCKED"
+
+        async def scenario() -> None:
+            drain = TTSUsageSpoolDrain(
+                spool, lambda r: delivered.append(r.attempt_id), retry_base_s=0.01
+            )
+            await asyncio.sleep(0.3)
+            assert delivered == [], (
+                "a second consumer delivered while another held the drain lease"
+            )
+            holder.kill()
+            await asyncio.to_thread(holder.wait, 5.0)
+            await _wait_for_condition(
+                lambda: len(delivered) == len(expected), timeout_s=3.0
+            )
+            await drain.drain(timeout_s=5.0)
+
+        asyncio.run(scenario())
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait(timeout=5.0)
+    assert delivered == expected
+    assert not spool.has_pending()
+
+
+def test_failing_acknowledge_never_redelivers_backs_off_and_recovers(
+    tmp_path: Path,
+) -> None:
+    data = tmp_path / "ack-enospc"
+    spool = TTSUsageSpool(data)
+    expected = ["r-0", "r-1", "r-2"]
+    for attempt_id in expected:
+        spool.append(_report(attempt_id))
+    delivered: list[str] = []
+    ack_times: list[float] = []
+    failing = True
+    real_acknowledge = spool.acknowledge
+
+    def acknowledge(keys: Any, *, fsync: bool = True) -> int:
+        ack_times.append(time.monotonic())
+        if failing:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_acknowledge(keys, fsync=fsync)
+
+    spool.acknowledge = acknowledge
+
+    async def scenario() -> None:
+        nonlocal failing
+        drain = TTSUsageSpoolDrain(
+            spool,
+            lambda r: delivered.append(r.attempt_id),
+            retry_base_s=0.05,
+            retry_max_s=0.4,
+        )
+        await asyncio.sleep(0.7)
+        assert delivered == expected, (
+            f"{len(delivered)} deliveries while acknowledge failed"
+        )
+        assert 2 <= len(ack_times) <= 10, (
+            f"{len(ack_times)} acknowledge attempts in 0.7 s"
+        )
+        gaps = [b - a for a, b in zip(ack_times, ack_times[1:], strict=False)]
+        assert gaps[-1] >= 0.15, gaps
+        failing = False
+        await _wait_for_condition(lambda: not spool.has_pending(), timeout_s=3.0)
+        await drain.drain(timeout_s=5.0)
+
+    asyncio.run(scenario())
+    assert delivered == expected
+
+
+def test_torn_last_line_does_not_swallow_the_next_appended_receipt(
+    tmp_path: Path,
+) -> None:
+    spool = TTSUsageSpool(tmp_path / "torn")
+    spool.append(_report("r-0"))
+    torn = serialize_tts_usage_report(_report("torn"))[:25]
+    with spool.spool_path.open("ab") as handle:
+        handle.write(torn)
+    spool.append(_report("r-1"))
+    spool.append(_report("r-2"))
+    assert [r.attempt_id for r in spool.read_pending()] == ["r-0", "r-1", "r-2"]
+
+    with spool.spool_path.open("ab") as handle:
+        handle.write(torn)
+    assert spool.try_append(_report("r-3")) is True
+    assert [r.attempt_id for r in spool.read_pending()] == ["r-0", "r-1", "r-2", "r-3"]
+
+    with spool.deadletter_path.open("ab") as handle:
+        handle.write(torn)
+    spool.dead_letter(_report("dl-1"))
+    lines = spool.deadletter_path.read_bytes().splitlines()
+    assert lines[0] == torn
+    assert json.loads(lines[1])["attempt_id"] == "dl-1"
+
+
+class _PcmVoice:
+    """A pipeline voice bound to a mocked ElevenLabs route."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from pipecat.services.kokoro.tts import KokoroTTSSettings
+        from pipecat.transcriptions.language import Language
+
+        from tests.utils.pipecat_frames_harness import (
+            _delegated_voice,
+            _DelegatedSynthesis,
+        )
+
+        _delegated_voice(monkeypatch, _DelegatedSynthesis())
+        self.recorder = _Recorder(
+            _pcm(
+                b"\x10\x00" * 240,
+                headers={"character-cost": "11", "request-id": "req-a"},
+            )
+        )
+        route = TTSRoute(
+            "elevenlabs",
+            api_key=_KEY,
+            model="eleven_v4_turbo",
+            credential_ref="tts-key",
+            route_id="voice-route",
+            route_stamp="voice:1:1:1",
+        )
+        self.voice = pipeline._bind_connection_voice(
+            KokoroTTSSettings(voice="af_heart", language=Language.EN),
+            persona="luna",
+            account_id="acct-1",
+            route=route,
+        )
+        assert isinstance(self.voice._speech, ElevenLabsProvider)
+        self.voice._speech._transport = self.recorder.transport
+        vars(self.voice)["_sample_rate"] = 16_000
+
+    async def audio(self, text: str, context_id: str) -> bytes:
+        out = bytearray()
+        async for frame in self.voice.run_tts(text, context_id):
+            audio = getattr(frame, "audio", None)
+            if isinstance(audio, bytes):
+                out += audio
+        return bytes(out)
+
+    async def aclose(self) -> None:
+        assert self.voice._speech is not None
+        await self.voice._speech.aclose()
+
+
+@pytest.mark.parametrize("failure", ["enospc", "symlink", "refused"])
+def test_spool_write_failure_never_silences_the_reply_and_falls_back_to_memory(
+    failure: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = tmp_path / "spool-fail"
+    data.mkdir(mode=0o700)
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(data))
+    reports: list[TTSUsageReport] = []
+    monkeypatch.setattr(extensions, "_extensions", ())
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (
+            WorkerPolicy(
+                is_route_current=lambda _a, _s, _st: True,
+                record_tts_usage=reports.append,
+            ),
+        ),
+    )
+    events = _capture_events(monkeypatch)
+    voice = _PcmVoice(monkeypatch)
+    expected_error = "OSError"
+    if failure == "enospc":
+
+        def no_space(*_args: object, **_kwargs: object) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(TTSUsageSpool, "append", no_space)
+        monkeypatch.setattr(TTSUsageSpool, "try_append", no_space, raising=False)
+    elif failure == "symlink":
+        outside = tmp_path / "outside.txt"
+        outside.write_text("UNTOUCHED", encoding="utf-8")
+        (data / TTS_USAGE_SPOOL_FILENAME).symlink_to(outside)
+    else:
+        monkeypatch.setenv("THERAPY_REQUIRE_DATA_MARKER", "1")
+        expected_error = "DataVolumeRefused"
+
+    async def scenario() -> bytes:
+        try:
+            return await voice.audio(
+                f"Hello there, {_TRANSCRIPT_CANARY}.", "ctx-spool-fail"
+            )
+        finally:
+            await pipeline.drain_tts_usage_reports(timeout_s=5.0)
+            await voice.aclose()
+
+    audio = asyncio.run(scenario())
+    assert len(audio) > 0, "spool failure silenced the reply"
+    assert len(voice.recorder.requests) == 1
+    assert [r.provider_request_id for r in reports] == ["req-a"]
+    failed = [
+        kw
+        for name, kw in events
+        if name == "tts.usage_report" and kw.get("outcome") == "spool_failed"
+    ]
+    assert failed
+    assert failed[0]["error_type"] == expected_error
+    assert all(_TRANSCRIPT_CANARY not in repr(kw) for _name, kw in events)
+    if failure == "symlink":
+        assert (tmp_path / "outside.txt").read_text(encoding="utf-8") == "UNTOUCHED"
+
+
+def test_spool_failure_fallback_is_bounded_and_reports_drops(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = tmp_path / "fallback-cap"
+    data.mkdir(mode=0o700)
+    monkeypatch.setenv("THERAPY_DATA_DIR", str(data))
+    (data / TTS_USAGE_SPOOL_FILENAME).symlink_to(tmp_path / "elsewhere")
+    release = threading.Event()
+    recorded: list[str] = []
+    guard = threading.Lock()
+
+    def blocked(report: TTSUsageReport) -> None:
+        release.wait(timeout=10.0)
+        with guard:
+            recorded.append(report.attempt_id)
+
+    monkeypatch.setattr(extensions, "_extensions", ())
+    monkeypatch.setattr(
+        extensions, "_worker_policies", (WorkerPolicy(record_tts_usage=blocked),)
+    )
+    events = _capture_events(monkeypatch)
+    cap = getattr(pipeline, "_TTS_USAGE_FALLBACK_MAX_PENDING", 64)
+    extra = 5
+
+    async def scenario() -> None:
+        try:
+            for i in range(cap + extra):
+                pipeline._report_tts_usage_in_background(_report(f"f-{i:03d}"))
+            dropped = [
+                kw
+                for name, kw in events
+                if name == "tts.usage_report" and kw.get("outcome") == "dropped"
+            ]
+            assert len(dropped) == extra
+        finally:
+            release.set()
+            await pipeline.drain_tts_usage_reports(timeout_s=10.0)
+
+    asyncio.run(scenario())
+    assert sorted(recorded) == [f"f-{i:03d}" for i in range(cap)]
+
+
+def test_non_retryable_receipt_is_dead_lettered_and_unblocks_the_rest_across_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = tmp_path / "poison"
+    spool = TTSUsageSpool(data)
+    expected = [f"r-{i}" for i in range(5)]
+    for attempt_id in expected:
+        spool.append(_report(attempt_id))
+    secret = "EXCEPTION-MESSAGE-CANARY-5521"
+    delivered: list[str] = []
+    poison_attempts = 0
+
+    def recorder(report: TTSUsageReport) -> None:
+        nonlocal poison_attempts
+        if report.attempt_id == "r-1":
+            poison_attempts += 1
+            raise KeyError(secret)
+        delivered.append(report.attempt_id)
+
+    monkeypatch.setattr(extensions, "_extensions", ())
+    monkeypatch.setattr(
+        extensions, "_worker_policies", (WorkerPolicy(record_tts_usage=recorder),)
+    )
+    events = _capture_events(monkeypatch)
+    from therapy.inference_routing import report_tts_usage
+
+    async def first_boot() -> None:
+        drain = TTSUsageSpoolDrain(
+            spool,
+            lambda r: report_tts_usage(r, raise_on_error=True),
+            retry_base_s=0.01,
+            retry_max_s=0.05,
+        )
+        await drain.drain(timeout_s=3.0)
+
+    asyncio.run(first_boot())
+    assert delivered == ["r-0", "r-2", "r-3", "r-4"]
+    assert poison_attempts == 1
+    assert not spool.has_pending()
+    deadletter = data / _DEADLETTER_FILENAME
+    info = deadletter.lstat()
+    assert stat.S_ISREG(info.st_mode)
+    assert stat.S_IMODE(info.st_mode) == 0o600
+    raw = deadletter.read_text(encoding="utf-8")
+    assert secret not in raw
+    assert "KeyError" not in raw
+    rows = [json.loads(line) for line in raw.splitlines()]
+    assert [row["attempt_id"] for row in rows] == ["r-1"]
+    assert set(rows[0]) <= _ALLOWED_SPOOL_KEYS
+    assert any(
+        name == "tts.usage_report"
+        and kw.get("outcome") == "dead_lettered"
+        and kw.get("error_type") == "KeyError"
+        for name, kw in events
+    )
+    assert all(secret not in repr(kw) for _name, kw in events)
+
+    replayed: list[str] = []
+
+    async def restart() -> None:
+        drain = TTSUsageSpoolDrain(
+            TTSUsageSpool(data), lambda r: replayed.append(r.attempt_id)
+        )
+        spool.append(_report("r-5"))
+        drain.start()
+        await drain.drain(timeout_s=3.0)
+
+    asyncio.run(restart())
+    assert replayed == ["r-5"]
+    assert [
+        json.loads(line)["attempt_id"] for line in deadletter.read_text().splitlines()
+    ] == ["r-1"]
+
+
+def test_retryable_failure_dead_letters_only_after_max_attempts(tmp_path: Path) -> None:
+    data = tmp_path / "max-attempts"
+    spool = TTSUsageSpool(data)
+    for attempt_id in ("r-0", "poison", "flaky", "r-3"):
+        spool.append(_report(attempt_id))
+    attempts: dict[str, int] = {}
+    delivered: list[str] = []
+
+    def deliver(report: TTSUsageReport) -> None:
+        attempts[report.attempt_id] = attempts.get(report.attempt_id, 0) + 1
+        if report.attempt_id == "poison":
+            raise RuntimeError("database is locked")
+        if report.attempt_id == "flaky" and attempts["flaky"] < 3:
+            raise RuntimeError("database is locked")
+        delivered.append(report.attempt_id)
+
+    async def scenario() -> None:
+        drain = TTSUsageSpoolDrain(
+            spool, deliver, retry_base_s=0.001, retry_max_s=0.005
+        )
+        await drain.drain(timeout_s=3.0)
+
+    asyncio.run(scenario())
+    assert delivered == ["r-0", "flaky", "r-3"]
+    assert attempts["poison"] == usage_spool.DEFAULT_MAX_DELIVERY_ATTEMPTS == 10
+    assert attempts["flaky"] == 3
+    assert not spool.has_pending()
+    rows = (data / _DEADLETTER_FILENAME).read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["attempt_id"] for line in rows] == ["poison"]
+
+
+def test_dead_letter_write_failure_keeps_the_receipt_in_the_spool(
+    tmp_path: Path,
+) -> None:
+    data = tmp_path / "deadletter-fails"
+    spool = TTSUsageSpool(data)
+    for attempt_id in ("r-0", "r-1", "r-2"):
+        spool.append(_report(attempt_id))
+    (data / _DEADLETTER_FILENAME).mkdir()
+    delivered: list[str] = []
+
+    def deliver(report: TTSUsageReport) -> None:
+        if report.attempt_id == "r-1":
+            raise KeyError("missing account")
+        delivered.append(report.attempt_id)
+
+    async def scenario() -> None:
+        drain = TTSUsageSpoolDrain(spool, deliver, retry_base_s=0.01, retry_max_s=0.05)
+        await drain.drain(timeout_s=0.3)
+
+    asyncio.run(scenario())
+    assert delivered == ["r-0"]
+    assert [r.attempt_id for r in spool.read_pending()] == ["r-1", "r-2"]
+
+
+def _held_in_process(spool: TTSUsageSpool, hold_s: float) -> Callable[[], object]:
+    locked = threading.Event()
+
+    def hold() -> None:
+        with spool._lock(create=True):
+            locked.set()
+            time.sleep(hold_s)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    assert locked.wait(5.0)
+    return lambda: thread.join(timeout=5.0)
+
+
+def _held_by_other_process(spool: TTSUsageSpool, hold_s: float) -> Callable[[], object]:
+    spool.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import fcntl, os, sys, time; "
+                f"fd = os.open({str(spool.lock_path)!r}, os.O_CREAT | os.O_RDWR, 0o600); "
+                "fcntl.flock(fd, fcntl.LOCK_EX); "
+                "sys.stdout.write('LOCKED\\n'); sys.stdout.flush(); "
+                f"time.sleep({hold_s}); fcntl.flock(fd, fcntl.LOCK_UN)"
+            ),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert holder.stdout is not None
+    assert holder.stdout.readline().strip() == "LOCKED"
+    return lambda: holder.wait(timeout=5.0)
+
+
+@pytest.mark.parametrize("holder", ["thread", "process"])
+def test_enqueue_never_blocks_the_event_loop_while_the_spool_lock_is_held(
+    holder: str,
+    tmp_path: Path,
+) -> None:
+    spool = TTSUsageSpool(tmp_path / f"loop-{holder}")
+    delivered: list[str] = []
+    hold_s = 0.3
+
+    async def scenario() -> float:
+        drain = TTSUsageSpoolDrain(
+            spool, lambda r: delivered.append(r.attempt_id), retry_base_s=0.01
+        )
+        loop = asyncio.get_running_loop()
+        fired: asyncio.Future[float] = loop.create_future()
+        hold = _held_in_process if holder == "thread" else _held_by_other_process
+        join = await asyncio.to_thread(hold, spool, hold_s)
+        started = time.monotonic()
+        loop.call_later(0.01, lambda: fired.set_result(time.monotonic()))
+        drain.enqueue(_report("q-1"))
+        drain.enqueue(_report("q-2"))
+        lateness = await fired - started
+        drain.enqueue(_report("q-3"))
+        await asyncio.to_thread(join)
+        await _wait_for_condition(lambda: len(delivered) == 3, timeout_s=3.0)
+        await drain.drain(timeout_s=3.0)
+        return lateness
+
+    lateness = asyncio.run(scenario())
+    assert lateness < 0.1, (
+        f"the event loop stalled {lateness * 1000:.0f} ms on a held spool lock"
+    )
+    assert delivered == ["q-1", "q-2", "q-3"]
+    assert not spool.has_pending()
+
+
+def test_drain_never_fsyncs_on_the_event_loop_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spool = TTSUsageSpool(tmp_path / "no-loop-fsync")
+    for attempt_id in ("r-0", "r-1", "r-2"):
+        spool.append(_report(attempt_id))
+    entered = threading.Event()
+    release = threading.Event()
+    delivered: list[str] = []
+
+    def deliver(report: TTSUsageReport) -> None:
+        if report.attempt_id == "r-1":
+            entered.set()
+            release.wait(timeout=10.0)
+        delivered.append(report.attempt_id)
+
+    fsync_threads: list[int] = []
+    real_fsync = os.fsync
+
+    def spy_fsync(fd: int) -> None:
+        fsync_threads.append(threading.get_ident())
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    loop_thread = threading.get_ident()
+
+    async def scenario() -> None:
+        drain = TTSUsageSpoolDrain(spool, deliver, retry_base_s=0.01)
+        assert await asyncio.to_thread(entered.wait, 5.0)
+        await drain.drain(timeout_s=0.1)
+        release.set()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+    assert fsync_threads, "drain flushed nothing"
+    assert loop_thread not in fsync_threads
+    assert [r.attempt_id for r in spool.read_pending()][-1] == "r-2"
+    assert "r-0" not in [r.attempt_id for r in spool.read_pending()]
+
+
+@pytest.mark.parametrize("error", ["DataVolumeRefused", "RuntimeError", "ValueError"])
+def test_worker_startup_survives_a_failing_spool_replay(
+    error: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from therapy.dialogue import llm_transport
+    from therapy.server.data_marker import DataVolumeRefused
+    from therapy.voice.workers import __main__ as worker_main
+
+    errors: dict[str, Exception] = {
+        "DataVolumeRefused": DataVolumeRefused("SPOOL-REFUSAL-CANARY"),
+        "RuntimeError": RuntimeError("SPOOL-REFUSAL-CANARY"),
+        "ValueError": ValueError("SPOOL-REFUSAL-CANARY"),
+    }
+
+    def refuse(*_args: object, **_kwargs: object) -> bool:
+        raise errors[error]
+
+    async def noop(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.delenv("THERAPY_E2E_WORKER_STALL_FAULT", raising=False)
+    monkeypatch.setattr(usage_spool, "start_tts_usage_spool_replay", refuse)
+    monkeypatch.setattr(llm_transport, "close_llm_clients", noop)
+    monkeypatch.setattr(pipeline, "drain_tts_usage_reports", noop)
+    served: list[bool] = []
+
+    class _Service:
+        async def run(self) -> None:
+            served.append(True)
+
+    with caplog.at_level(logging.WARNING, logger=worker_main.__name__):
+        asyncio.run(worker_main._serve_until_terminated(_Service(), 1))  # type: ignore[arg-type]
+    assert served == [True]
+    assert error in caplog.text
+    assert "SPOOL-REFUSAL-CANARY" not in caplog.text
+
+
+def test_startup_replay_runs_deliveries_on_the_background_workload_pool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from therapy.observability import telemetry
+    from therapy.observability.model import WorkloadClass
+
+    data = tmp_path / "replay-pool"
+    TTSUsageSpool(data).append(_report("boot-1"))
+    delivered: list[str] = []
+    classes: list[WorkloadClass] = []
+
+    async def spy_run_in_thread(
+        workload_class: WorkloadClass, func: Callable[[], Any], /
+    ) -> Any:
+        classes.append(workload_class)
+        return await asyncio.to_thread(func)
+
+    monkeypatch.setattr(telemetry, "run_in_thread", spy_run_in_thread)
+    monkeypatch.setattr(extensions, "_extensions", ())
+    monkeypatch.setattr(
+        extensions,
+        "_worker_policies",
+        (WorkerPolicy(record_tts_usage=lambda r: delivered.append(r.attempt_id)),),
+    )
+
+    async def scenario() -> None:
+        assert usage_spool.start_tts_usage_spool_replay(data) is True
+        for drain in usage_spool.active_loop_drains():
+            await drain.drain(5.0)
+
+    asyncio.run(scenario())
+    assert delivered == ["boot-1"]
+    assert classes
+    assert set(classes) == {WorkloadClass.BACKGROUND}

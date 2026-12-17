@@ -4349,6 +4349,71 @@ def _deliver_tts_usage(report: TTSUsageReport) -> None:
     report_tts_usage(report, raise_on_error=True)
 
 
+_TTS_USAGE_FALLBACK_MAX_PENDING: Final = 64
+_TTS_USAGE_FALLBACKS: Final[
+    WeakKeyDictionary[asyncio.AbstractEventLoop, set[asyncio.Task[None]]]
+] = WeakKeyDictionary()
+
+
+def _note_tts_usage_spool_failure(exc: Exception) -> None:
+    logger.warning(
+        "tts usage spool write failed (%s); delivering in memory", type(exc).__name__
+    )
+    emit_event(
+        "tts.usage_report",
+        severity=logging.WARNING,
+        component="tts",
+        operation="usage_report",
+        outcome="spool_failed",
+        error_type=type(exc).__name__,
+    )
+
+
+def _deliver_tts_usage_after_write_failure(
+    report: TTSUsageReport, exc: Exception
+) -> None:
+    """Deferred-write failure: runs on the drain's writer thread, so deliver right here."""
+    _note_tts_usage_spool_failure(exc)
+    report_tts_usage(report)
+
+
+def _deliver_tts_usage_without_spool(report: TTSUsageReport, exc: Exception) -> None:
+    """Best-effort bounded in-memory delivery when the receipt could not be spooled."""
+    _note_tts_usage_spool_failure(exc)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        report_tts_usage(report)
+        return
+    tasks = _TTS_USAGE_FALLBACKS.setdefault(loop, set())
+    if len(tasks) >= _TTS_USAGE_FALLBACK_MAX_PENDING:
+        logger.warning("tts usage receipt dropped: in-memory fallback is full")
+        emit_event(
+            "tts.usage_report",
+            severity=logging.WARNING,
+            component="tts",
+            operation="usage_report",
+            outcome="dropped",
+            error_type=type(exc).__name__,
+        )
+        return
+    task = loop.create_task(
+        run_in_thread(WorkloadClass.BACKGROUND, report_tts_usage, report),
+        name="therapy-tts-usage-fallback",
+    )
+    tasks.add(task)
+
+    def _forget(done: asyncio.Task[None]) -> None:
+        tasks.discard(done)
+        if not done.cancelled() and done.exception() is not None:
+            logger.warning(
+                "tts usage in-memory delivery failed (%s)",
+                type(done.exception()).__name__,
+            )
+
+    task.add_done_callback(_forget)
+
+
 async def _run_tts_usage_sync[R](func: Callable[[], R], /) -> R:
     return await run_in_thread(WorkloadClass.BACKGROUND, func)
 
@@ -4378,6 +4443,7 @@ class _TTSUsageDrain(TTSUsageSpoolDrain):
             auto_start=auto_start,
             can_deliver=_has_tts_usage_recorder,
             on_idle=remove_loop_drain,
+            on_write_error=_deliver_tts_usage_after_write_failure,
         )
 
 
@@ -4386,14 +4452,21 @@ def _make_tts_usage_drain(data_dir: Path) -> _TTSUsageDrain:
 
 
 def _report_tts_usage_in_background(report: TTSUsageReport) -> None:
-    """Persist and drain a TTS usage receipt independently of the reply lifecycle."""
-    drain = get_or_create_loop_drain(
-        data_dir=None,
-        factory=_make_tts_usage_drain,
-        create=True,
-    )
-    assert drain is not None
-    drain.enqueue(report)
+    """Persist and drain a TTS usage receipt independently of the reply lifecycle.
+
+    A spool that cannot be written never reaches the caller: it runs on the audio
+    path, so the receipt falls back to bounded in-memory delivery instead.
+    """
+    try:
+        drain = get_or_create_loop_drain(
+            data_dir=None,
+            factory=_make_tts_usage_drain,
+            create=True,
+        )
+        assert drain is not None
+        drain.enqueue(report)
+    except Exception as exc:
+        _deliver_tts_usage_without_spool(report, exc)
 
 
 def start_tts_usage_replay(data_dir: Path | None = None) -> bool:
@@ -4423,30 +4496,29 @@ async def drain_tts_usage_reports(
     timeout_s: float = 5.0, *, data_dir: Path | None = None
 ) -> None:
     """Flush queued and spooled TTS usage receipts for the running loop."""
-    drains: list[TTSUsageSpoolDrain] = []
-    if data_dir is not None:
-        resolved = resolve_tts_usage_data_dir(data_dir)
-        drain = get_or_create_loop_drain(
-            data_dir=resolved,
-            factory=_make_tts_usage_drain,
-            create=_has_tts_usage_recorder() and TTSUsageSpool(resolved).has_pending(),
-        )
-        if drain is not None:
-            drains.append(drain)
-    else:
-        drains.extend(active_loop_drains())
-        if _has_tts_usage_recorder():
-            resolved = resolve_tts_usage_data_dir()
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    drains: list[TTSUsageSpoolDrain] = (
+        [] if data_dir is not None else list(active_loop_drains())
+    )
+    try:
+        if data_dir is not None or _has_tts_usage_recorder():
+            resolved = resolve_tts_usage_data_dir(data_dir)
             drain = get_or_create_loop_drain(
                 data_dir=resolved,
                 factory=_make_tts_usage_drain,
-                create=TTSUsageSpool(resolved).has_pending(),
+                create=_has_tts_usage_recorder() and TTSUsageSpool(resolved).has_pending(),
             )
             if drain is not None and drain not in drains:
                 drains.append(drain)
-    deadline = time.monotonic() + max(0.0, timeout_s)
+    except Exception as exc:
+        logger.warning("tts usage spool probe failed (%s)", type(exc).__name__)
     for drain in drains:
         await drain.drain(max(0.0, deadline - time.monotonic()))
+    fallbacks = _TTS_USAGE_FALLBACKS.get(asyncio.get_running_loop())
+    if fallbacks:
+        await asyncio.wait(
+            set(fallbacks), timeout=max(0.0, deadline - time.monotonic())
+        )
 
 
 class _MarkupSanitizingTextAggregator(BaseTextAggregator):

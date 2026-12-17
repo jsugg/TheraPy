@@ -2249,3 +2249,29 @@ def test_slow_billing_recorder_never_delays_unrelated_call_cleanup_and_closed_lo
     del timed_out_loop
     gc.collect()
     assert timed_out_ref() is None
+
+
+def test_before_request_hook_survives_a_repeat_run_on_the_same_request() -> None:
+    ambient_hits: list[str] = []
+    explicit_hits: list[str] = []
+
+    async def ambient() -> None:
+        ambient_hits.append("ambient")
+
+    async def explicit() -> None:
+        explicit_hits.append("explicit")
+
+    async def scenario() -> None:
+        with providers.elevenlabs_before_request(ambient):
+            for hook in (explicit, None):
+                request = httpx.Request(
+                    "POST",
+                    "https://api.elevenlabs.io/v1/text-to-speech/x/stream",
+                    extensions={providers._BEFORE_REQUEST_EXTENSION: hook},
+                )
+                await providers._run_tts_before_request(request)
+                await providers._run_tts_before_request(request)
+
+    asyncio.run(scenario())
+    assert explicit_hits == ["explicit", "explicit"]
+    assert ambient_hits == []
