@@ -1,3 +1,5 @@
+import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -6,6 +8,8 @@ from tests.utils.fake_ser import ser_record
 from therapy.perception.ser_adapter import (
     _status,  # pyright: ignore[reportPrivateUsage]
 )
+
+FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "ser_v3"
 
 
 def native(status: str) -> dict[str, Any]:
@@ -86,3 +90,69 @@ def test_v3_record_without_embedded_confidence_floor_still_applies_adapter_floor
         malformed = native("ok")
         malformed["confidence_floor"] = bad_floor
         assert _status(malformed) == "unusable"
+
+
+def recorded(status: str) -> dict[str, Any]:
+    """A record written by a SER v1.7.1 candidate for a public test clip."""
+    return json.loads((FIXTURES / f"{status}.json").read_text(encoding="utf-8"))
+
+
+def test_v171_records_validate_as_written() -> None:
+    assert _status(recorded("ok")) == "ok"
+    low = recorded("low_confidence")
+    assert low["dimensions"] is not None
+    assert _status(low) == "low_confidence"
+
+
+def test_v170_low_confidence_without_top_level_dimensions_still_validates() -> None:
+    low = recorded("low_confidence")
+    low["dimensions"] = None
+    assert _status(low) == "low_confidence"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "uncertainty",
+        "out_of_range",
+        "nan",
+        "infinite",
+        "boolean",
+        "missing_axis",
+        "extra_axis",
+        "not_an_object",
+        "language_unproven",
+        "failure_status",
+    ],
+)
+def test_v171_low_confidence_shape_rejects_what_the_contract_forbids(change: str) -> None:
+    record = recorded("low_confidence")
+    dimensions = record["dimensions"]
+    if change == "uncertainty":
+        record["uncertainty"] = recorded("ok")["uncertainty"]
+    elif change == "out_of_range":
+        dimensions["arousal"] = 1.01
+    elif change == "nan":
+        dimensions["valence"] = float("nan")
+    elif change == "infinite":
+        dimensions["dominance"] = float("-inf")
+    elif change == "boolean":
+        dimensions["dominance"] = True
+    elif change == "missing_axis":
+        del dimensions["dominance"]
+    elif change == "extra_axis":
+        dimensions["tension"] = 0.1
+    elif change == "not_an_object":
+        record["dimensions"] = [0.1, 0.2, 0.3]
+    elif change == "language_unproven":
+        record["status"] = "language_unproven"
+    else:
+        record["status"] = "timeout"
+        del record["unaccepted_model_output"]
+    assert _status(record) == "unusable"
+
+
+def test_a_failure_status_with_dimensions_is_unusable() -> None:
+    record = native("silent")
+    record["dimensions"] = {"valence": 0.0, "arousal": 0.0, "dominance": 0.0}
+    assert _status(record) == "unusable"
