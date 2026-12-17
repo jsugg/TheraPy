@@ -590,6 +590,7 @@ async def open_completion_stream(
                         fallback_payload = dict(request_payload)
                         fallback_payload.pop("reasoning_effort", None)
                         await before_send()
+                        close_deadline[0] = None
                         async with _shielded_stream(
                             http,
                             "POST",

@@ -4272,3 +4272,112 @@ def test_round7_explicit_aclose_shares_single_grace_across_response_and_unpooled
     assert close_order[0] == "response"
     assert "client_start" in close_order
     assert client_cancelled is True
+
+
+def test_round8_ollama_fallback_retry_gets_fresh_shared_close_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When Ollama compat retries after a 400 rejecting `reasoning_effort`, closing
+    the 400 body during `aread()` must not consume the retry's close grace deadline;
+    the retry response and eventual unpooled client close must share a fresh deadline."""
+    from types import TracebackType
+
+    from therapy.dialogue import llm_transport as llm_transport_mod
+
+    grace_s = 0.08
+    monkeypatch.setattr(llm_transport_mod, "_STREAM_CLOSE_GRACE_S", grace_s, raising=False)
+    monkeypatch.setattr(llm_transport_mod, "outbound_tls_context", lambda: False)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    calls = 0
+    retry_close_completed = False
+    retry_close_cancelled = False
+    close_order: list[str] = []
+
+    class _RetryStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield _sse_data({"choices": [{"delta": {"content": "Ok"}}]})
+
+        async def aclose(self) -> None:
+            nonlocal retry_close_completed, retry_close_cancelled
+            try:
+                await asyncio.sleep(0.025)
+                retry_close_completed = True
+                close_order.append("retry_response")
+            except asyncio.CancelledError:
+                retry_close_cancelled = True
+                raise
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request,
+    ) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            class _ErrStream(httpx.AsyncByteStream):
+                async def __aiter__(self) -> AsyncIterator[bytes]:
+                    yield b"{\"error\": {\"message\": \"unknown field: reasoning_effort\"}}"
+
+                async def aclose(self) -> None:
+                    await asyncio.sleep(0)
+
+            return httpx.Response(
+                400,
+                stream=_ErrStream(),
+                headers={"content-type": "application/json"},
+            )
+        return httpx.Response(
+            200,
+            stream=_RetryStream(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async def tracked_aexit(
+        transport: httpx.AsyncHTTPTransport,
+        exc_type: type[BaseException] | None = None,
+        exc_value: BaseException | None = None,
+        traceback: TracebackType | None = None,
+    ) -> None:
+        close_order.append("client")
+        del transport, exc_type, exc_value, traceback
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "__aexit__", tracked_aexit)
+
+    route = LLMRoute(
+        provider="ollama",
+        model="llama3.2",
+        model_revision="llama3.2",
+        api_key="",
+        base_url="http://127.0.0.1:11434/v1",
+        credential_ref=None,
+        credential_generation="",
+    )
+
+    async def run() -> float:
+        with llm_request_scope("acct-1", "chat"):
+            async with llm_transport_mod.open_completion_stream(
+                "http://127.0.0.1:11434/v1/chat/completions",
+                {"model": "llama3.2", "stream": True, "reasoning_effort": "low"},
+                None,
+                route=route,
+                ollama_compat=True,
+            ) as response:
+                # Stream longer than the original 400's grace window.
+                await asyncio.sleep(0.11)
+                data = await response.aread()
+                assert b"Ok" in data
+                close_started = asyncio.get_running_loop().time()
+            return asyncio.get_running_loop().time() - close_started
+
+    elapsed_after_stream = asyncio.run(run())
+    assert calls == 2
+    assert retry_close_completed is True, (
+        f"retry 25ms close was cancelled (cancelled={retry_close_cancelled})"
+    )
+    assert retry_close_cancelled is False
+    assert close_order == ["retry_response", "client"]
+    assert elapsed_after_stream < 0.14, (
+        f"retry + unpooled client close exceeded single {grace_s:.2f}s grace: {elapsed_after_stream:.3f}s"
+    )
