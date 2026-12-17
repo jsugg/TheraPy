@@ -4452,3 +4452,706 @@ def test_round5_disposition_callback_suspending_in_finally_cannot_stall_release_
     assert complete.truncated is False
     assert complete.reason is None
     assert delivered_calls == target_call
+
+
+# ---------------------------------------------------------------------------
+# 8. Round-6 hardening regressions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["whole", "prefix_g2"])
+@pytest.mark.parametrize(
+    "retry_kind",
+    ["direct_same_draft", "generated_retry", "refresh_adds_then_drops"],
+)
+def test_round6_egress_gate_partial_aborter_removal_fails_closed(
+    mode: Literal["whole", "prefix_g2"],
+    retry_kind: Literal["direct_same_draft", "generated_retry", "refresh_adds_then_drops"],
+) -> None:
+    def blocking(_ctx_arg: ReplyPolicyContext, text: str) -> bool:
+        return "FORBIDDEN" in text
+
+    def unrelated(_ctx_arg: ReplyPolicyContext, _text: str) -> bool:
+        return False
+
+    if retry_kind == "refresh_adds_then_drops":
+        attempt1 = ReplyDispatch(
+            _ctx(attempt=1),
+            ReplyPolicyOverride(
+                policy_revision="rev-1",
+                egress_gate_mode=mode,
+                requires_draft_qualification=False,
+                fallback_reply="Lexical fallback.",
+            ),
+            (WorkerPolicy(abort_draft_prefix=unrelated),),
+        )
+        refresh1 = ReplyDispatch(
+            _ctx(attempt=1),
+            ReplyPolicyOverride(
+                policy_revision="rev-2",
+                egress_gate_mode=mode,
+                requires_draft_qualification=False,
+                fallback_reply="Lexical fallback.",
+            ),
+            (WorkerPolicy(abort_draft_prefix=unrelated), WorkerPolicy(abort_draft_prefix=blocking)),
+        )
+        attempt2 = ReplyDispatch(
+            _ctx(attempt=2),
+            ReplyPolicyOverride(
+                policy_revision="rev-3",
+                egress_gate_mode="whole",
+                direct_reply="FORBIDDEN draft.",
+                requires_draft_qualification=False,
+                fallback_reply="Lexical fallback.",
+            ),
+            (WorkerPolicy(abort_draft_prefix=unrelated),),
+        )
+    else:
+        attempt1 = ReplyDispatch(
+            _ctx(attempt=1),
+            ReplyPolicyOverride(
+                policy_revision="rev-1",
+                egress_gate_mode=mode,
+                requires_draft_qualification=False,
+                fallback_reply="Lexical fallback.",
+            ),
+            (WorkerPolicy(abort_draft_prefix=blocking), WorkerPolicy(abort_draft_prefix=unrelated)),
+        )
+        refresh1 = attempt1
+        attempt2 = ReplyDispatch(
+            _ctx(attempt=2),
+            ReplyPolicyOverride(
+                policy_revision="rev-2",
+                egress_gate_mode="whole",
+                direct_reply="FORBIDDEN draft." if retry_kind == "direct_same_draft" else None,
+                requires_draft_qualification=False,
+                fallback_reply="Lexical fallback.",
+            ),
+            (WorkerPolicy(abort_draft_prefix=unrelated),),
+        )
+
+    stream_calls = 0
+
+    async def stream_attempt(_dispatch: ReplyDispatch) -> AsyncIterator[str]:
+        nonlocal stream_calls
+        stream_calls += 1
+        yield "FORBIDDEN draft."
+        if mode == "prefix_g2":
+            yield " Extra sentence."
+
+    async def run() -> list[EgressEvent]:
+        gate = EgressHoldbackGate(
+            dispatch=attempt1,
+            stream_attempt=stream_attempt,
+            refresh=lambda attempt: refresh1 if attempt == 1 else attempt2,
+            check_runtime=lambda: _runtime(policy_revision=attempt2.override.policy_revision),
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return await _collect(gate.run())
+
+    events = asyncio.run(run())
+    assert [e for e in events if isinstance(e, ReleaseSegment)] == []
+    [fallback] = [e for e in events if isinstance(e, FallbackReply)]
+    assert fallback.text == "Lexical fallback."
+    assert fallback.reason == "policy_unavailable"
+    assert stream_calls == 1
+
+
+def test_round6_tail_regen_partial_aborter_removal_truncates() -> None:
+    def blocking(_ctx_arg: ReplyPolicyContext, text: str) -> bool:
+        return "FORBIDDEN" in text
+
+    def unrelated(_ctx_arg: ReplyPolicyContext, _text: str) -> bool:
+        return False
+
+    async def approve(_draft: ReplyDraft) -> bool:
+        return True
+
+    attempt1 = ReplyDispatch(
+        _ctx(attempt=1),
+        ReplyPolicyOverride(
+            policy_revision="rev-1",
+            egress_gate_mode="prefix_g2",
+            requires_draft_qualification=False,
+        ),
+        (WorkerPolicy(abort_draft_prefix=blocking), WorkerPolicy(abort_draft_prefix=unrelated)),
+    )
+    tail_calls = 0
+
+    async def generate_tail(_dispatch: ReplyDispatch) -> str:
+        nonlocal tail_calls
+        tail_calls += 1
+        return "FORBIDDEN tail."
+
+    def refresh(attempt: Literal[1, 2], *, continuation_prefix: str | None = None) -> ReplyDispatch:
+        if attempt == 1:
+            return attempt1
+        return ReplyDispatch(
+            _ctx(attempt=2, continuation_prefix=continuation_prefix),
+            ReplyPolicyOverride(
+                policy_revision="rev-1",
+                egress_gate_mode="prefix_g2",
+                requires_draft_qualification=False,
+            ),
+            (WorkerPolicy(abort_draft_prefix=unrelated, qualify_reply=approve),),
+        )
+
+    async def run() -> list[EgressEvent]:
+        gate = EgressHoldbackGate(
+            dispatch=attempt1,
+            stream_attempt=lambda _d: _async_chunks(["Safe opening.", " FORBIDDEN tail."]),
+            refresh=refresh,
+            check_runtime=lambda: _runtime(policy_revision="rev-1"),
+            generate_tail=generate_tail,
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return await _collect(gate.run())
+
+    events = asyncio.run(run())
+    releases = [e for e in events if isinstance(e, ReleaseSegment)]
+    assert [r.text for r in releases] == ["Safe opening."]
+    [complete] = [e for e in events if isinstance(e, ReleaseComplete)]
+    assert complete.truncated is True
+    assert complete.reason == "policy_changed"
+    assert tail_calls == 0
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "whole_no_spec",
+        "whole_with_spec_pcm",
+        "whole_with_spec_remainder",
+        "prefix_g2_s1",
+        "prefix_g2_s2_text",
+        "prefix_g2_s2_spec_pcm",
+    ],
+)
+def test_round6_stateful_aborter_flip_before_release_is_blocked(
+    path: Literal[
+        "whole_no_spec",
+        "whole_with_spec_pcm",
+        "whole_with_spec_remainder",
+        "prefix_g2_s1",
+        "prefix_g2_s2_text",
+        "prefix_g2_s2_spec_pcm",
+    ],
+) -> None:
+    reject = {"active": False}
+    target_token = "TARGET_VETO"
+
+    def stateful_aborter(_ctx_arg: ReplyPolicyContext, text: str) -> bool:
+        return reject["active"] and target_token in text
+
+    async def approve(_draft: ReplyDraft) -> bool:
+        return True
+
+    mode: Literal["whole", "prefix_g2"] = "prefix_g2" if path.startswith("prefix_g2") else "whole"
+    use_spec = path in (
+        "whole_with_spec_pcm",
+        "whole_with_spec_remainder",
+        "prefix_g2_s1",
+        "prefix_g2_s2_spec_pcm",
+    )
+    synth_done_count = 0
+    s1_delivered = False
+    whole_qual_called = False
+    dispositions: list[str] = []
+
+    async def approve_whole(_draft: ReplyDraft) -> bool:
+        nonlocal whole_qual_called
+        whole_qual_called = True
+        return True
+
+    needs_qual = path in ("prefix_g2_s2_text", "prefix_g2_s2_spec_pcm")
+    hooks = (
+        WorkerPolicy(
+            abort_draft_prefix=stateful_aborter,
+            qualify_reply=approve_whole if needs_qual else None,
+            qualify_reply_prefix=approve if (needs_qual and mode == "prefix_g2") else None,
+        ),
+    )
+    attempt1 = ReplyDispatch(
+        _ctx(attempt=1),
+        ReplyPolicyOverride(
+            policy_revision="rev-1",
+            egress_gate_mode=mode,
+            allow_speculative_tts=use_spec,
+            requires_draft_qualification=needs_qual,
+            fallback_reply="Stateful fallback.",
+        ),
+        hooks,
+    )
+    attempt2 = ReplyDispatch(
+        _ctx(attempt=2),
+        ReplyPolicyOverride(
+            policy_revision="rev-1",
+            egress_gate_mode="whole",
+            allow_speculative_tts=use_spec,
+            requires_draft_qualification=needs_qual,
+            fallback_reply="Stateful fallback.",
+        ),
+        hooks,
+    )
+    tail_called = False
+
+    def refresh(attempt: Literal[1, 2], *, continuation_prefix: str | None = None) -> ReplyDispatch:
+        if path == "whole_no_spec":
+            reject["active"] = True
+        elif path in ("whole_with_spec_pcm", "prefix_g2_s1") and synth_done_count >= 1:
+            reject["active"] = True
+        elif path == "whole_with_spec_remainder" and s1_delivered:
+            reject["active"] = True
+        elif path == "prefix_g2_s2_text" and whole_qual_called:
+            reject["active"] = True
+        elif path == "prefix_g2_s2_spec_pcm" and synth_done_count >= 2:
+            reject["active"] = True
+        if continuation_prefix is not None:
+            return ReplyDispatch(
+                _ctx(attempt=2, continuation_prefix=continuation_prefix),
+                attempt1.override,
+                hooks,
+            )
+        return attempt1 if attempt == 1 else attempt2
+
+    async def synthesize(req: SpeculativeTTSRequest) -> bytes:
+        nonlocal synth_done_count
+        await asyncio.sleep(0)
+        synth_done_count += 1
+        return b"pcm:" + req.text.encode()
+
+    def on_disp(
+        _binding: SpeculativeBinding,
+        disposition: Literal["speculative_delivered", "speculative_discarded"],
+    ) -> None:
+        nonlocal s1_delivered
+        dispositions.append(disposition)
+        if disposition == "speculative_delivered":
+            s1_delivered = True
+
+    async def stream_attempt(_dispatch: ReplyDispatch) -> AsyncIterator[str]:
+        if path in ("whole_with_spec_remainder", "prefix_g2_s2_text", "prefix_g2_s2_spec_pcm"):
+            yield "Safe first sentence."
+            yield f" Second {target_token}."
+        else:
+            yield f"Draft {target_token}."
+
+    async def generate_tail(_dispatch: ReplyDispatch) -> str:
+        nonlocal tail_called
+        tail_called = True
+        return "Clean regenerated second."
+
+    async def run() -> list[EgressEvent]:
+        gate = EgressHoldbackGate(
+            dispatch=attempt1,
+            stream_attempt=stream_attempt,
+            refresh=refresh,
+            check_runtime=lambda: _runtime(policy_revision="rev-1"),
+            synthesize_speculative=synthesize if use_spec else None,
+            tts_is_zdr_or_local=use_spec,
+            generate_tail=generate_tail if mode == "prefix_g2" else None,
+            on_speculative_disposition=on_disp,
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return await _collect(gate.run())
+
+    events = asyncio.run(run())
+    releases = [e for e in events if isinstance(e, ReleaseSegment)]
+    assert all(target_token not in r.text for r in releases)
+    if path == "whole_with_spec_remainder":
+        assert [r.text for r in releases] == ["Safe first sentence."]
+        [complete] = [e for e in events if isinstance(e, ReleaseComplete)]
+        assert complete.text == "Safe first sentence."
+        assert complete.truncated is True
+        assert complete.reason == "prefix_aborted"
+    elif path in ("prefix_g2_s2_text", "prefix_g2_s2_spec_pcm"):
+        assert tail_called is True
+        assert [r.text for r in releases] == ["Safe first sentence.", "Clean regenerated second."]
+        if path == "prefix_g2_s2_spec_pcm":
+            assert any(
+                isinstance(e, DiscardSpeculative) and e.reason == "prefix_aborted" for e in events
+            )
+            assert "speculative_discarded" in dispositions
+    else:
+        assert releases == []
+        [fallback] = [e for e in events if isinstance(e, FallbackReply)]
+        assert fallback.text == "Stateful fallback."
+        assert fallback.reason == "prefix_aborted"
+        if use_spec:
+            assert "speculative_delivered" not in dispositions
+            assert any(
+                isinstance(e, DiscardSpeculative) and e.reason == "prefix_aborted" for e in events
+            )
+            assert "speculative_discarded" in dispositions
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "direct_attempt2_fallback",
+        "direct_attempt1_retry_clean",
+        "whole_attempt2_fallback",
+        "whole_attempt1_retry_clean",
+        "prefix_g2_s1_replacement_retries",
+        "whole_replacement_missing_aborter_fails_closed",
+    ],
+)
+def test_round6_verifier_replacement_vetoed_by_aborter_is_not_released(
+    path: Literal[
+        "direct_attempt2_fallback",
+        "direct_attempt1_retry_clean",
+        "whole_attempt2_fallback",
+        "whole_attempt1_retry_clean",
+        "prefix_g2_s1_replacement_retries",
+        "whole_replacement_missing_aborter_fails_closed",
+    ],
+) -> None:
+    def blocking(_ctx_arg: ReplyPolicyContext, text: str) -> bool:
+        return "FORBIDDEN_REPL" in text
+
+    def unrelated(_ctx_arg: ReplyPolicyContext, _text: str) -> bool:
+        return False
+
+    async def qualify_whole(draft: ReplyDraft) -> ReplyQualification:
+        if "CLEAN" in draft.text:
+            return ReplyQualification(approved=True)
+        repl = (
+            "Safe replacement."
+            if path == "whole_replacement_missing_aborter_fails_closed"
+            else "FORBIDDEN_REPL"
+        )
+        return ReplyQualification(approved=False, replacement=repl, safety_action=True)
+
+    async def qualify_prefix(_draft: ReplyDraft) -> ReplyQualification:
+        return ReplyQualification(approved=False, replacement="FORBIDDEN_REPL", safety_action=False)
+
+    is_direct = path.startswith("direct_")
+    is_prefix = path == "prefix_g2_s1_replacement_retries"
+    is_retry_clean = path.endswith("_retry_clean") or is_prefix
+    is_missing = path == "whole_replacement_missing_aborter_fails_closed"
+
+    hooks_a1 = (
+        WorkerPolicy(
+            abort_draft_prefix=blocking,
+            qualify_reply=qualify_whole,
+            qualify_reply_prefix=qualify_prefix if is_prefix else None,
+        ),
+        *((WorkerPolicy(abort_draft_prefix=unrelated),) if is_missing else ()),
+    )
+    hooks_missing = (WorkerPolicy(abort_draft_prefix=unrelated, qualify_reply=qualify_whole),)
+    attempt1 = ReplyDispatch(
+        _ctx(attempt=1),
+        ReplyPolicyOverride(
+            policy_revision="rev-1",
+            egress_gate_mode="prefix_g2" if is_prefix else "whole",
+            direct_reply="Initial direct." if is_direct else None,
+            requires_draft_qualification=True,
+            fallback_reply="Replacement fallback.",
+        ),
+        hooks_a1,
+    )
+    attempt2 = ReplyDispatch(
+        _ctx(attempt=2),
+        ReplyPolicyOverride(
+            policy_revision="rev-1",
+            egress_gate_mode="whole",
+            direct_reply=("CLEAN direct." if is_retry_clean else "Initial direct.")
+            if is_direct
+            else None,
+            requires_draft_qualification=True,
+            fallback_reply="Replacement fallback.",
+        ),
+        hooks_missing if is_missing else hooks_a1,
+    )
+    refresh_calls = 0
+
+    def refresh(attempt: Literal[1, 2]) -> ReplyDispatch:
+        nonlocal refresh_calls
+        refresh_calls += 1
+        if is_missing:
+            return replace(attempt1, hooks=hooks_missing) if attempt == 1 else attempt2
+        return attempt1 if attempt == 1 else attempt2
+
+    stream_calls = 0
+
+    async def stream_attempt(dispatch: ReplyDispatch) -> AsyncIterator[str]:
+        nonlocal stream_calls
+        stream_calls += 1
+        if dispatch.context.attempt == 2 and is_retry_clean:
+            yield "CLEAN retry."
+            return
+        yield "Initial sentence."
+        if is_prefix:
+            yield " Second sentence."
+
+    async def run() -> list[EgressEvent]:
+        gate = EgressHoldbackGate(
+            dispatch=attempt1,
+            stream_attempt=stream_attempt,
+            refresh=refresh,
+            check_runtime=lambda: _runtime(policy_revision="rev-1"),
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return await _collect(gate.run())
+
+    events = asyncio.run(run())
+    releases = [e for e in events if isinstance(e, ReleaseSegment)]
+    assert all("FORBIDDEN_REPL" not in r.text for r in releases)
+    assert refresh_calls >= 1
+    if is_retry_clean:
+        [release] = releases
+        assert release.text == ("CLEAN direct." if is_direct else "CLEAN retry.")
+        assert release.attempt == 2
+        if not is_prefix:
+            assert release.safety_action is True
+    else:
+        assert releases == []
+        [fallback] = [e for e in events if isinstance(e, FallbackReply)]
+        assert fallback.text == "Replacement fallback."
+        assert fallback.safety_action is True
+        if is_missing:
+            assert fallback.reason == "policy_unavailable"
+        else:
+            assert fallback.reason == "prefix_aborted"
+            if not is_direct:
+                assert stream_calls == 2
+
+
+def test_round6_await_notifications_skipped_task_exceptions_never_logged() -> None:
+    import gc
+
+    async def run() -> list[dict[str, object]]:
+        loop = asyncio.get_running_loop()
+        loop_errors: list[dict[str, object]] = []
+        previous_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(dict(ctx)))
+        unblock_stalled = asyncio.Event()
+        unblock_delayed = asyncio.Event()
+        second_started = asyncio.Event()
+        delayed_started = asyncio.Event()
+        second_done = asyncio.Event()
+        delayed_done = asyncio.Event()
+        already_failed_done = asyncio.Event()
+        cb_unblock = asyncio.Event()
+
+        try:
+            async def stalled() -> None:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    await unblock_stalled.wait()
+
+            async def raise_on_cancel() -> None:
+                second_started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError as exc:
+                    second_done.set()
+                    raise RuntimeError("skipped boom") from exc
+
+            async def raise_delayed_in_finally() -> None:
+                delayed_started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    await unblock_delayed.wait()
+                    delayed_done.set()
+                    raise RuntimeError("delayed skipped boom")
+
+            async def already_failed() -> None:
+                already_failed_done.set()
+                raise RuntimeError("already failed boom")
+
+            async def plain_coro() -> None:
+                await asyncio.sleep(0)
+
+            t_stalled = asyncio.create_task(stalled())
+            t_second = asyncio.create_task(raise_on_cancel())
+            t_delayed = asyncio.create_task(raise_delayed_in_finally())
+            t_failed = asyncio.create_task(already_failed())
+            await asyncio.wait_for(second_started.wait(), timeout=1.0)
+            await asyncio.wait_for(delayed_started.wait(), timeout=1.0)
+            await asyncio.wait_for(already_failed_done.wait(), timeout=1.0)
+            await asyncio.sleep(0)
+
+            await egress_gate_mod._await_notifications(  # pyright: ignore[reportPrivateUsage]
+                [t_stalled, t_second, t_delayed, t_failed, plain_coro()],
+                timeout_s=0.02,
+            )
+            unblock_delayed.set()
+            unblock_stalled.set()
+            await asyncio.wait_for(second_done.wait(), timeout=1.0)
+            await asyncio.wait_for(delayed_done.wait(), timeout=1.0)
+            await asyncio.wait({t_stalled, t_second, t_delayed, t_failed}, timeout=1.0)
+            del t_stalled, t_second, t_delayed, t_failed
+
+            # Also cover _notify_dispositions_safe returning pre-created tasks.
+            cb_second_done = asyncio.Event()
+            cb_tasks: list[asyncio.Task[None]] = []
+            cb_count = 0
+
+            def on_disp(
+                _binding: SpeculativeBinding,
+                _disposition: Literal["speculative_delivered", "speculative_discarded"],
+            ) -> asyncio.Task[None]:
+                nonlocal cb_count
+                cb_count += 1
+                if cb_count == 1:
+                    async def slow() -> None:
+                        await asyncio.sleep(1.0)
+
+                    task = asyncio.create_task(slow())
+                    cb_tasks.append(task)
+                    return task
+
+                async def boom() -> None:
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        await cb_unblock.wait()
+                        cb_second_done.set()
+                        raise RuntimeError("callback skipped boom")
+
+                task = asyncio.create_task(boom())
+                cb_tasks.append(task)
+                return task
+
+            dispatch = ReplyDispatch(
+                _ctx(),
+                ReplyPolicyOverride(policy_revision="rev-1", requires_draft_qualification=False),
+                (),
+            )
+            gate = EgressHoldbackGate(
+                dispatch=dispatch,
+                stream_attempt=lambda _d: _async_chunks(["Hi."]),
+                refresh=lambda: dispatch,
+                check_runtime=lambda: _runtime(),
+                on_speculative_disposition=on_disp,
+                disposition_callback_timeout_s=0.02,
+                deadline=loop.time() + 5.0,
+            )
+            binding1 = SpeculativeBinding("a1", "h1", "v1", "en", "r1", "rev-1")
+            binding2 = SpeculativeBinding("a2", "h2", "v1", "en", "r1", "rev-1")
+            await gate._notify_dispositions_safe(  # pyright: ignore[reportPrivateUsage]
+                (binding1, binding2), "speculative_discarded",
+            )
+            cb_unblock.set()
+            await asyncio.wait_for(cb_second_done.wait(), timeout=1.0)
+            await asyncio.wait(set(cb_tasks), timeout=1.0)
+            cb_tasks.clear()
+
+            for _ in range(3):
+                await asyncio.sleep(0)
+            gc.collect()
+            for _ in range(3):
+                await asyncio.sleep(0)
+            return loop_errors
+        finally:
+            unblock_stalled.set()
+            unblock_delayed.set()
+            cb_unblock.set()
+            loop.set_exception_handler(previous_handler)
+
+    assert asyncio.run(run()) == []
+
+
+@pytest.mark.parametrize("stage", ["after_first_qual", "after_second_qual"])
+def test_round6_tail_regen_later_refreshes_latch_policy_state(
+    stage: Literal["after_first_qual", "after_second_qual"],
+) -> None:
+    def aborter_a(_ctx_arg: ReplyPolicyContext, text: str) -> bool:
+        return "LEXICAL_HIT" in text
+
+    def aborter_new(_ctx_arg: ReplyPolicyContext, _text: str) -> bool:
+        return False
+
+    async def approve_1(_draft: ReplyDraft) -> bool:
+        return True
+
+    async def approve_2(_draft: ReplyDraft) -> bool:
+        return True
+
+    attempt1 = ReplyDispatch(
+        _ctx(attempt=1),
+        ReplyPolicyOverride(
+            policy_revision="rev-1",
+            egress_gate_mode="prefix_g2",
+            requires_draft_qualification=False,
+        ),
+        (WorkerPolicy(abort_draft_prefix=aborter_a),),
+    )
+    tail_refreshes = 0
+
+    def refresh(attempt: Literal[1, 2], *, continuation_prefix: str | None = None) -> ReplyDispatch:
+        nonlocal tail_refreshes
+        if attempt == 1:
+            return attempt1
+        tail_refreshes += 1
+        if tail_refreshes == 1:
+            return ReplyDispatch(
+                _ctx(attempt=2, continuation_prefix=continuation_prefix),
+                ReplyPolicyOverride(
+                    policy_revision="rev-1",
+                    egress_gate_mode="prefix_g2",
+                    requires_draft_qualification=False,
+                ),
+                (WorkerPolicy(abort_draft_prefix=aborter_a, qualify_reply=approve_1),),
+            )
+        if stage == "after_first_qual":
+            return ReplyDispatch(
+                _ctx(attempt=2, continuation_prefix=continuation_prefix),
+                ReplyPolicyOverride(
+                    policy_revision="rev-1",
+                    egress_gate_mode="prefix_g2",
+                    requires_draft_qualification=True,
+                    safety_action=True,
+                ),
+                (
+                    WorkerPolicy(abort_draft_prefix=aborter_a, qualify_reply=approve_1),
+                    WorkerPolicy(abort_draft_prefix=aborter_new),
+                ),
+            )
+        if tail_refreshes == 2:
+            return ReplyDispatch(
+                _ctx(attempt=2, continuation_prefix=continuation_prefix),
+                ReplyPolicyOverride(
+                    policy_revision="rev-1",
+                    egress_gate_mode="prefix_g2",
+                    requires_draft_qualification=False,
+                ),
+                (WorkerPolicy(abort_draft_prefix=aborter_a, qualify_reply=approve_2),),
+            )
+        return ReplyDispatch(
+            _ctx(attempt=2, continuation_prefix=continuation_prefix),
+            ReplyPolicyOverride(
+                policy_revision="rev-1",
+                egress_gate_mode="prefix_g2",
+                requires_draft_qualification=True,
+                safety_action=True,
+            ),
+            (
+                WorkerPolicy(abort_draft_prefix=aborter_a, qualify_reply=approve_2),
+                WorkerPolicy(abort_draft_prefix=aborter_new),
+            ),
+        )
+
+    async def run() -> tuple[list[EgressEvent], EgressHoldbackGate]:
+        gate = EgressHoldbackGate(
+            dispatch=attempt1,
+            stream_attempt=lambda _d: _async_chunks(["Safe opening.", " Tail LEXICAL_HIT."]),
+            refresh=refresh,
+            check_runtime=lambda: _runtime(policy_revision="rev-1"),
+            generate_tail=lambda _d: asyncio.sleep(0, result="Clean tail."),
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return await _collect(gate.run()), gate
+
+    events, gate = asyncio.run(run())
+    [complete] = [e for e in events if isinstance(e, ReleaseComplete)]
+    assert complete.truncated is True
+    assert complete.reason == "policy_changed"
+    assert complete.safety_action is True
+    assert gate._turn_requires_qualification is True  # pyright: ignore[reportPrivateUsage]
+    assert gate._turn_safety_action is True  # pyright: ignore[reportPrivateUsage]
+    seen_aborters = getattr(gate, "_turn_seen_aborters", ())
+    assert aborter_new in seen_aborters

@@ -3764,3 +3764,412 @@ def test_round5_http_stream_aclose_suspending_in_finally_is_bounded_and_preserve
     elapsed = asyncio.run(run())
     assert elapsed >= 0.04
     assert elapsed < 0.35
+
+
+# ---------------------------------------------------------------------------
+# Round-6 hardening regressions (partial aborter removal, replacement/stateful
+# lexical veto, and explicit HTTP stream aclose grace on entry)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "generated_vetoed_direct_retry_keeps_unrelated",
+        "generated_vetoed_generated_retry_keeps_unrelated",
+        "initial_direct_vetoed_retry_keeps_unrelated",
+        "refresh_adds_then_drops_aborter_keeps_unrelated",
+        "unhashable_aborter_partial_removal",
+    ],
+)
+def test_round6_qualified_reply_partial_aborter_removal_fails_closed(
+    case: Literal[
+        "generated_vetoed_direct_retry_keeps_unrelated",
+        "generated_vetoed_generated_retry_keeps_unrelated",
+        "initial_direct_vetoed_retry_keeps_unrelated",
+        "refresh_adds_then_drops_aborter_keeps_unrelated",
+        "unhashable_aborter_partial_removal",
+    ],
+) -> None:
+    from dataclasses import dataclass
+
+    def blocking(_ctx: ReplyPolicyContext, text: str) -> bool:
+        return "FORBIDDEN" in text
+
+    def unrelated(_ctx: ReplyPolicyContext, _text: str) -> bool:
+        return False
+
+    @dataclass
+    class _UnhashableAborter:
+        token: str
+
+        def __call__(self, _ctx: ReplyPolicyContext, text: str) -> bool:
+            return bool(self.token) and self.token in text
+
+    blocking_dc = _UnhashableAborter("FORBIDDEN")
+    unrelated_dc = _UnhashableAborter("")
+    gen_calls = 0
+
+    async def generate(_dispatch: ReplyDispatch) -> str:
+        nonlocal gen_calls
+        gen_calls += 1
+        return "FORBIDDEN draft."
+
+    if case == "initial_direct_vetoed_retry_keeps_unrelated":
+        attempt1 = ReplyDispatch(
+            _context(attempt=1),
+            ReplyPolicyOverride(
+                direct_reply="FORBIDDEN direct.",
+                requires_draft_qualification=False,
+                fallback_reply="Lexical fallback.",
+                policy_revision="rev-1",
+            ),
+            (WorkerPolicy(abort_draft_prefix=blocking), WorkerPolicy(abort_draft_prefix=unrelated)),
+        )
+        attempt2 = ReplyDispatch(
+            _context(attempt=2),
+            ReplyPolicyOverride(
+                direct_reply="FORBIDDEN direct.",
+                requires_draft_qualification=False,
+                fallback_reply="Lexical fallback.",
+                policy_revision="rev-2",
+            ),
+            (WorkerPolicy(abort_draft_prefix=unrelated),),
+        )
+        first_refresh = attempt1
+    elif case == "refresh_adds_then_drops_aborter_keeps_unrelated":
+        attempt1 = ReplyDispatch(
+            _context(attempt=1),
+            ReplyPolicyOverride(
+                requires_draft_qualification=False,
+                fallback_reply="Lexical fallback.",
+                policy_revision="rev-1",
+            ),
+            (WorkerPolicy(abort_draft_prefix=unrelated),),
+        )
+        first_refresh = ReplyDispatch(
+            _context(attempt=1),
+            ReplyPolicyOverride(
+                requires_draft_qualification=False,
+                fallback_reply="Lexical fallback.",
+                policy_revision="rev-2",
+            ),
+            (WorkerPolicy(abort_draft_prefix=unrelated), WorkerPolicy(abort_draft_prefix=blocking)),
+        )
+        attempt2 = ReplyDispatch(
+            _context(attempt=2),
+            ReplyPolicyOverride(
+                direct_reply="FORBIDDEN draft.",
+                requires_draft_qualification=False,
+                fallback_reply="Lexical fallback.",
+                policy_revision="rev-3",
+            ),
+            (WorkerPolicy(abort_draft_prefix=unrelated),),
+        )
+    else:
+        first_hooks = (
+            (
+                WorkerPolicy(abort_draft_prefix=blocking_dc),
+                WorkerPolicy(abort_draft_prefix=unrelated_dc),
+            )
+            if case == "unhashable_aborter_partial_removal"
+            else (
+                WorkerPolicy(abort_draft_prefix=blocking),
+                WorkerPolicy(abort_draft_prefix=unrelated),
+            )
+        )
+        second_hooks = (
+            (WorkerPolicy(abort_draft_prefix=unrelated_dc),)
+            if case == "unhashable_aborter_partial_removal"
+            else (WorkerPolicy(abort_draft_prefix=unrelated),)
+        )
+        retry_direct = (
+            None
+            if case == "generated_vetoed_generated_retry_keeps_unrelated"
+            else "FORBIDDEN draft."
+        )
+        attempt1 = ReplyDispatch(
+            _context(attempt=1),
+            ReplyPolicyOverride(
+                requires_draft_qualification=False,
+                fallback_reply="Lexical fallback.",
+                policy_revision="rev-1",
+            ),
+            first_hooks,
+        )
+        attempt2 = ReplyDispatch(
+            _context(attempt=2),
+            ReplyPolicyOverride(
+                direct_reply=retry_direct,
+                requires_draft_qualification=False,
+                fallback_reply="Lexical fallback.",
+                policy_revision="rev-2",
+            ),
+            second_hooks,
+        )
+        first_refresh = attempt1
+
+    def refresh_fn(attempt: Literal[1, 2]) -> ReplyDispatch:
+        return first_refresh if attempt == 1 else attempt2
+
+    async def run() -> str:
+        outcome = await qualified_reply_outcome(
+            attempt1,
+            generate,
+            refresh_fn,
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return outcome.text
+
+    assert asyncio.run(run()) == "Lexical fallback."
+    if case == "generated_vetoed_generated_retry_keeps_unrelated":
+        assert gen_calls == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "direct_replacement_vetoed_fallback",
+        "direct_replacement_vetoed_retry_clean",
+        "generated_replacement_vetoed_fallback",
+        "generated_replacement_vetoed_retry_clean",
+        "generated_stateful_aborter_flip_before_release",
+    ],
+)
+def test_round6_qualified_reply_replacement_and_stateful_aborter_vetoed(
+    case: Literal[
+        "direct_replacement_vetoed_fallback",
+        "direct_replacement_vetoed_retry_clean",
+        "generated_replacement_vetoed_fallback",
+        "generated_replacement_vetoed_retry_clean",
+        "generated_stateful_aborter_flip_before_release",
+    ],
+) -> None:
+    reject_state = {"flipped": False}
+
+    def aborter(_ctx: ReplyPolicyContext, text: str) -> bool:
+        if "FORBIDDEN_REPL" in text:
+            return True
+        return reject_state["flipped"] and "FLIP_ME" in text
+
+    async def qualify(draft: ReplyDraft) -> ReplyQualification:
+        if "CLEAN" in draft.text:
+            return ReplyQualification(approved=True)
+        return ReplyQualification(
+            approved=False,
+            replacement="FORBIDDEN_REPL",
+            safety_action=True,
+        )
+
+    is_direct = case.startswith("direct_")
+    is_retry_clean = case.endswith("_retry_clean")
+    is_flip = case == "generated_stateful_aborter_flip_before_release"
+
+    hooks = (
+        (WorkerPolicy(abort_draft_prefix=aborter),)
+        if is_flip
+        else (WorkerPolicy(abort_draft_prefix=aborter, qualify_reply=qualify),)
+    )
+    attempt1 = ReplyDispatch(
+        _context(attempt=1),
+        ReplyPolicyOverride(
+            direct_reply="Initial direct." if is_direct else None,
+            requires_draft_qualification=not is_flip,
+            fallback_reply="Safe fallback.",
+            policy_revision="rev-1",
+        ),
+        hooks,
+    )
+    attempt2 = ReplyDispatch(
+        _context(attempt=2),
+        ReplyPolicyOverride(
+            direct_reply=("CLEAN direct." if is_retry_clean else "Initial direct.")
+            if is_direct
+            else None,
+            requires_draft_qualification=not is_flip,
+            fallback_reply="Safe fallback.",
+            policy_revision="rev-1",
+        ),
+        hooks,
+    )
+    gen_calls = 0
+
+    async def generate(dispatch: ReplyDispatch) -> str:
+        nonlocal gen_calls
+        gen_calls += 1
+        if is_flip:
+            return "FLIP_ME draft."
+        if dispatch.context.attempt == 2 and is_retry_clean:
+            return "CLEAN generated."
+        return "Initial generated."
+
+    def refresh(attempt: Literal[1, 2]) -> ReplyDispatch:
+        if is_flip:
+            reject_state["flipped"] = True
+        return attempt1 if attempt == 1 else attempt2
+
+    async def run() -> tuple[str, bool]:
+        outcome = await qualified_reply_outcome(
+            attempt1,
+            generate,
+            refresh,
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+        return outcome.text, outcome.safety_action
+
+    text, safety_action = asyncio.run(run())
+    if is_retry_clean:
+        assert text == ("CLEAN direct." if is_direct else "CLEAN generated.")
+        assert safety_action is True
+    else:
+        assert text == "Safe fallback."
+        if not is_flip:
+            assert safety_action is True
+    if not is_direct and not is_flip:
+        assert gen_calls == 2
+
+
+@pytest.mark.parametrize("pooled", [True, False])
+@pytest.mark.parametrize("close_kind", ["hang_cancel", "catch_and_suspend_finally"])
+@pytest.mark.parametrize("entry", ["generator_aclose", "response_aclose"])
+def test_round6_explicit_http_stream_aclose_bounded_without_caller_cancel(
+    pooled: bool,
+    close_kind: Literal["hang_cancel", "catch_and_suspend_finally"],
+    entry: Literal["generator_aclose", "response_aclose"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import TracebackType
+
+    from therapy.dialogue import llm_transport as llm_transport_mod
+
+    monkeypatch.setattr(llm_transport_mod, "_STREAM_CLOSE_GRACE_S", 0.05, raising=False)
+    monkeypatch.setattr(llm_transport_mod, "outbound_tls_context", lambda: False)
+    monkeypatch.delenv("THERAPY_TEST_MODE", raising=False)
+
+    finally_entered = asyncio.Event()
+    unblock_finally = asyncio.Event()
+    client_closed = asyncio.Event()
+    inner_cancelled = False
+    close_order: list[str] = []
+
+    class _SlowCloseStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield _sse_data({"choices": [{"delta": {"content": "Hi"}}]})
+            await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            nonlocal inner_cancelled
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                inner_cancelled = True
+                if close_kind == "hang_cancel":
+                    close_order.append("response")
+                    raise
+            if close_kind == "catch_and_suspend_finally":
+                try:
+                    return
+                finally:
+                    finally_entered.set()
+                    await unblock_finally.wait()
+                    close_order.append("response")
+
+    real_aexit = httpx.AsyncHTTPTransport.__aexit__
+    real_aclose = httpx.AsyncHTTPTransport.aclose
+
+    async def handle(
+        _transport: httpx.AsyncHTTPTransport, _request: httpx.Request,
+    ) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_SlowCloseStream(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async def tracked_aexit(
+        transport: httpx.AsyncHTTPTransport,
+        exc_type: type[BaseException] | None = None,
+        exc_value: BaseException | None = None,
+        traceback: TracebackType | None = None,
+    ) -> None:
+        assert "response" in close_order
+        await real_aexit(transport, exc_type, exc_value, traceback)
+        close_order.append("client")
+        client_closed.set()
+
+    async def tracked_aclose(transport: httpx.AsyncHTTPTransport) -> None:
+        assert "response" in close_order
+        await real_aclose(transport)
+        close_order.append("client")
+        client_closed.set()
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "__aexit__", tracked_aexit)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "aclose", tracked_aclose)
+
+    route = LLMRoute(
+        provider="openai_compatible",
+        model="compat-model",
+        model_revision="compat-model",
+        api_key="compat-key",
+        base_url="https://compat.invalid/v1",
+        credential_ref="compat-ref" if pooled else None,
+        credential_generation="g1" if pooled else "",
+        retention_policy="zero_retention",
+    )
+    dispatch = ReplyDispatch(
+        _context(),
+        ReplyPolicyOverride(
+            capture_policy=CapturePolicy(metadata_only=True, template_id="compat"),
+            policy_revision="r1",
+            requires_draft_qualification=False,
+        ),
+        (WorkerPolicy(admit_provider=lambda _ctx, _ident: True),),
+    )
+    monkeypatch.setattr(extensions, "worker_policies", lambda: dispatch.hooks)
+
+    async def run() -> float:
+        try:
+            with reply_dispatch_scope(dispatch), llm_request_scope("acct-1", "chat"):
+                if entry == "generator_aclose":
+                    stream = stream_policy_reply(
+                        lambda: [{"role": "user", "content": "Hi"}], route,
+                    )
+                    first = await anext(stream)
+                    assert first == "Hi"
+                    started = asyncio.get_running_loop().time()
+                    await asyncio.wait_for(stream.aclose(), timeout=0.4)
+                    elapsed = asyncio.get_running_loop().time() - started
+                else:
+                    async with llm_transport_mod.open_completion_stream(
+                        "https://compat.invalid/v1/chat/completions",
+                        {"model": "compat-model", "stream": True},
+                        None,
+                        route=route,
+                    ) as response:
+                        started = asyncio.get_running_loop().time()
+                        await asyncio.wait_for(response.aclose(), timeout=0.4)
+                        elapsed = asyncio.get_running_loop().time() - started
+                assert inner_cancelled is True
+                if close_kind == "catch_and_suspend_finally":
+                    assert finally_entered.is_set() is True
+                    assert close_order == []
+                    if pooled:
+                        await asyncio.wait_for(llm_transport_mod.close_llm_clients(), timeout=0.2)
+                        assert close_order == []
+                    unblock_finally.set()
+                    await asyncio.wait_for(client_closed.wait(), timeout=0.5)
+                    assert close_order == ["response", "client"]
+                else:
+                    if pooled:
+                        await asyncio.wait_for(llm_transport_mod.close_llm_clients(), timeout=0.2)
+                    await asyncio.wait_for(client_closed.wait(), timeout=0.5)
+                    assert close_order == ["response", "client"]
+                return elapsed
+        finally:
+            unblock_finally.set()
+            await llm_transport_mod.close_llm_clients()
+
+    elapsed = asyncio.run(run())
+    assert elapsed >= 0.04
+    assert elapsed < 0.35

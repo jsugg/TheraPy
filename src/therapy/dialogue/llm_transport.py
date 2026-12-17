@@ -128,26 +128,17 @@ async def _await_shielded_close[T](
     close_task: asyncio.Task[T] = loop.create_task(_run_close(), context=ctx)
     _SHIELDED_CLOSE_TASKS.add(cast("asyncio.Task[object]", close_task))
     cancelled = False
-    grace_deadline: float | None = (
-        loop.time() + effective_grace
-        if current is not None and current.cancelling() > 0
-        else None
-    )
+    grace_deadline = loop.time() + effective_grace
     while not close_task.done():
         try:
-            if grace_deadline is None:
+            if loop.time() >= grace_deadline:
+                break
+            async with asyncio.timeout_at(grace_deadline):
                 await asyncio.shield(close_task)
-            else:
-                if loop.time() >= grace_deadline:
-                    break
-                async with asyncio.timeout_at(grace_deadline):
-                    await asyncio.shield(close_task)
         except asyncio.CancelledError:
             if close_task.done() and not (current is not None and current.cancelling() > 0):
                 raise
             cancelled = True
-            if grace_deadline is None:
-                grace_deadline = loop.time() + effective_grace
         except TimeoutError:
             break
         except BaseException:
@@ -165,7 +156,10 @@ async def _await_shielded_close[T](
         elif not close_task.cancelled():
             with contextlib.suppress(BaseException):
                 close_task.exception()
-    elif not close_task.cancelled():
+        if cancelled or (current is not None and current.cancelling() > 0):
+            raise asyncio.CancelledError
+        return None
+    if not close_task.cancelled():
         exc = close_task.exception()
         if exc is not None and not (cancelled or (current is not None and current.cancelling() > 0)):
             raise exc

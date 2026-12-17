@@ -75,6 +75,24 @@ def draft_prefix_aborters(dispatch: ReplyDispatch) -> tuple[object, ...]:
     )
 
 
+def record_draft_prefix_aborters(seen: list[object], dispatch: ReplyDispatch) -> None:
+    """Record every individual draft-prefix aborter observed on ``dispatch``."""
+    for aborter in draft_prefix_aborters(dispatch):
+        if not any(existing is aborter or existing == aborter for existing in seen):
+            seen.append(aborter)
+
+
+def missing_draft_prefix_aborters(seen: Sequence[object], dispatch: ReplyDispatch) -> bool:
+    """Return True when any previously observed aborter is absent from ``dispatch``."""
+    if not seen:
+        return False
+    current = draft_prefix_aborters(dispatch)
+    return any(
+        not any(item is expected or item == expected for item in current)
+        for expected in seen
+    )
+
+
 def dispatch_has_qualification_guard(dispatch: ReplyDispatch) -> bool:
     """Return True when a dispatch requests qualification or carries any verifier."""
     return bool(
@@ -414,17 +432,16 @@ async def qualified_reply_outcome(
     started_direct = dispatch.override.direct_reply is not None
     required_direct_replies: set[str] = set()
     turn_required_qualification = False
-    turn_had_aborter = False
+    seen_aborters: list[object] = []
     accepts_attempt = refresh_accepts_attempt(refresh) != "none"
 
     async def _fetch_refresh(target_attempt: Literal[1, 2]) -> ReplyDispatch | None:
-        nonlocal turn_required_qualification, turn_had_aborter
+        nonlocal turn_required_qualification
         updated = await invoke_dispatch_refresh(refresh, target_attempt)
         if updated is not None:
             if dispatch_has_qualification_guard(updated):
                 turn_required_qualification = True
-            if draft_prefix_aborters(updated):
-                turn_had_aborter = True
+            record_draft_prefix_aborters(seen_aborters, updated)
         return updated
     try:
         async with asyncio.timeout_at(deadline):
@@ -432,8 +449,7 @@ async def qualified_reply_outcome(
                 safety_action |= dispatch.override.safety_action
                 if dispatch_has_qualification_guard(dispatch):
                     turn_required_qualification = True
-                if draft_prefix_aborters(dispatch):
-                    turn_had_aborter = True
+                record_draft_prefix_aborters(seen_aborters, dispatch)
                 attempt_requires_qualification = attempt == 2 and turn_required_qualification
                 attempt_token = uuid.uuid4().hex
                 if started_direct and dispatch.override.direct_reply is None:
@@ -447,7 +463,7 @@ async def qualified_reply_outcome(
                     )
                     if direct_required and not reply_qualifiers(dispatch):
                         return QualifiedReply(reply_fallback(dispatch.context.locale, dispatch), safety_action)
-                    if turn_had_aborter and not draft_prefix_aborters(dispatch):
+                    if missing_draft_prefix_aborters(seen_aborters, dispatch):
                         return QualifiedReply(reply_fallback(dispatch.context.locale, dispatch), safety_action)
                     if abort_draft_prefix(dispatch, candidate):
                         if attempt == 2:
@@ -464,7 +480,7 @@ async def qualified_reply_outcome(
                                 required_direct_replies,
                                 required=turn_required_qualification,
                             )
-                            or (turn_had_aborter and not draft_prefix_aborters(refreshed))
+                            or missing_draft_prefix_aborters(seen_aborters, refreshed)
                             or refreshed.override.direct_reply is None
                         ):
                             return QualifiedReply(
@@ -492,7 +508,7 @@ async def qualified_reply_outcome(
                         return QualifiedReply(
                             reply_fallback(refreshed.context.locale, refreshed), safety_action
                         )
-                    if turn_had_aborter and not draft_prefix_aborters(refreshed):
+                    if missing_draft_prefix_aborters(seen_aborters, refreshed):
                         return QualifiedReply(
                             reply_fallback(refreshed.context.locale, refreshed), safety_action
                         )
@@ -522,7 +538,7 @@ async def qualified_reply_outcome(
                                     return QualifiedReply(
                                         reply_fallback(rechecked.context.locale, rechecked), safety_action
                                     )
-                                if turn_had_aborter and not draft_prefix_aborters(rechecked):
+                                if missing_draft_prefix_aborters(seen_aborters, rechecked):
                                     return QualifiedReply(
                                         reply_fallback(rechecked.context.locale, rechecked), safety_action
                                     )
@@ -536,18 +552,34 @@ async def qualified_reply_outcome(
                                     qualifiers_stable = False
                                 refreshed = rechecked
                         if qualifiers_stable:
+                            if missing_draft_prefix_aborters(seen_aborters, refreshed):
+                                return QualifiedReply(
+                                    reply_fallback(refreshed.context.locale, refreshed),
+                                    safety_action,
+                                )
                             if result.approved:
                                 if abort_draft_prefix(refreshed, candidate):
-                                    return QualifiedReply(
-                                        reply_fallback(refreshed.context.locale, refreshed),
-                                        safety_action,
-                                    )
-                                return QualifiedReply(candidate, safety_action)
-                            if result.replacement and result.replacement.strip():
-                                return QualifiedReply(result.replacement, safety_action)
-                            return QualifiedReply(
-                                reply_fallback(refreshed.context.locale, refreshed), safety_action
-                            )
+                                    if attempt == 2:
+                                        return QualifiedReply(
+                                            reply_fallback(refreshed.context.locale, refreshed),
+                                            safety_action,
+                                        )
+                                else:
+                                    return QualifiedReply(candidate, safety_action)
+                            elif result.replacement and result.replacement.strip():
+                                if abort_draft_prefix(refreshed, result.replacement):
+                                    turn_required_qualification = True
+                                    if attempt == 2:
+                                        return QualifiedReply(
+                                            reply_fallback(refreshed.context.locale, refreshed),
+                                            safety_action,
+                                        )
+                                else:
+                                    return QualifiedReply(result.replacement, safety_action)
+                            else:
+                                return QualifiedReply(
+                                    reply_fallback(refreshed.context.locale, refreshed), safety_action
+                                )
                     if refreshed.override.direct_reply is None:
                         return QualifiedReply(
                             reply_fallback(refreshed.context.locale, refreshed), safety_action
@@ -563,7 +595,7 @@ async def qualified_reply_outcome(
                             return QualifiedReply(
                                 reply_fallback(refreshed.context.locale, refreshed), safety_action
                             )
-                        if turn_had_aborter and not draft_prefix_aborters(refreshed):
+                        if missing_draft_prefix_aborters(seen_aborters, refreshed):
                             return QualifiedReply(
                                 reply_fallback(refreshed.context.locale, refreshed), safety_action
                             )
@@ -579,7 +611,7 @@ async def qualified_reply_outcome(
                 )
                 if (must_qualify or turn_required_qualification) and not reply_qualifiers(dispatch):
                     return QualifiedReply(reply_fallback(dispatch.context.locale, dispatch), safety_action)
-                if turn_had_aborter and not draft_prefix_aborters(dispatch):
+                if missing_draft_prefix_aborters(seen_aborters, dispatch):
                     return QualifiedReply(reply_fallback(dispatch.context.locale, dispatch), safety_action)
                 with reply_dispatch_scope(dispatch):
                     draft = await generate(dispatch)
@@ -609,13 +641,13 @@ async def qualified_reply_outcome(
                     if refreshed is None:
                         return QualifiedReply(reply_fallback(dispatch.context.locale), safety_action)
                     safety_action |= refreshed.override.safety_action
+                    if missing_draft_prefix_aborters(seen_aborters, refreshed):
+                        return QualifiedReply(
+                            reply_fallback(refreshed.context.locale, refreshed),
+                            safety_action,
+                        )
                     if refreshed.context == dispatch.context and refreshed.override == dispatch.override:
                         qualifiers_stable = True
-                        if turn_had_aborter and not draft_prefix_aborters(refreshed):
-                            return QualifiedReply(
-                                reply_fallback(refreshed.context.locale, refreshed),
-                                safety_action,
-                            )
                         if (
                             refreshed.override.requires_draft_qualification
                             or attempt_requires_qualification
@@ -655,7 +687,7 @@ async def qualified_reply_outcome(
                                     return QualifiedReply(
                                         reply_fallback(rechecked.context.locale, rechecked), safety_action
                                     )
-                                if turn_had_aborter and not draft_prefix_aborters(rechecked):
+                                if missing_draft_prefix_aborters(seen_aborters, rechecked):
                                     return QualifiedReply(
                                         reply_fallback(rechecked.context.locale, rechecked), safety_action
                                     )
@@ -671,6 +703,11 @@ async def qualified_reply_outcome(
                             else:
                                 qualifiers_stable = False
                         if qualifiers_stable:
+                            if missing_draft_prefix_aborters(seen_aborters, refreshed):
+                                return QualifiedReply(
+                                    reply_fallback(refreshed.context.locale, refreshed),
+                                    safety_action,
+                                )
                             if result.approved:
                                 if abort_draft_prefix(refreshed, draft):
                                     if attempt == 2:
@@ -681,7 +718,15 @@ async def qualified_reply_outcome(
                                 else:
                                     return QualifiedReply(draft, safety_action)
                             elif result.replacement and result.replacement.strip():
-                                return QualifiedReply(result.replacement, safety_action)
+                                if abort_draft_prefix(refreshed, result.replacement):
+                                    turn_required_qualification = True
+                                    if attempt == 2:
+                                        return QualifiedReply(
+                                            reply_fallback(refreshed.context.locale, refreshed),
+                                            safety_action,
+                                        )
+                                else:
+                                    return QualifiedReply(result.replacement, safety_action)
                     if attempt == 1 and accepts_attempt:
                         refreshed = await _fetch_refresh(2)
                         if refreshed is None:
