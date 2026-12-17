@@ -15582,9 +15582,10 @@ class AssistantVoiceArchiver(FrameProcessor):
 
     @property
     def streaming_voice(self) -> bool:
-        """A streamed reply is being voiced here, its turn not yet bound to it."""
-        return any(
-            execution.stream_id is not None and execution.turn_id is None
+        """A streamed reply is still being voiced here, or its voice waits for its turn to
+        be bound: the owner speaking now talks over it."""
+        return bool(self._awaiting_bind) or any(
+            execution.stream_id is not None
             for execution in (
                 *self._execution_queue,
                 *(context.execution for context in self._contexts.values()),
@@ -25117,6 +25118,7 @@ async def run_bot(
                         foreground_reply_finalizer.reply_has_words
                         or bot_text_relay.reply_has_words
                         or presence_relay.bot_speaking
+                        or assistant_voice_archiver.streaming_voice
                     )
                 ):
                     assert isinstance(turn_ref, str)

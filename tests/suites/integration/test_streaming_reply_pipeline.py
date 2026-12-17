@@ -1662,6 +1662,41 @@ def test_a_streamed_voice_cancelled_after_it_stopped_leaves_nothing_pending() ->
     assert archived == []
 
 
+def test_a_streamed_voice_waiting_for_its_bind_can_still_be_talked_over() -> None:
+    """A streamed reply's voice stopped before its turn was bound to it: until the bind
+    arrives the owner speaking still talks over it, and once its voice is archived
+    there is nothing left to talk over. Reddening value: a voice waiting for its bind
+    taken for no reply at all, so the owner's new turn never stops it."""
+    archived: list[int] = []
+    archiver = pipeline.AssistantVoiceArchiver(
+        persist=lambda turn_id, _claim, _pcm, _rate: archived.append(turn_id) is None,
+    )
+    seen: list[bool] = []
+
+    async def drive(worker: PipelineWorker) -> None:
+        await worker.queue_frames([
+            pipeline._SynthesisExecutionFrame(  # pyright: ignore[reportPrivateUsage]
+                turn_id=None, claim_token="claim", execution_id="stream:y", stream_id="s-y",
+            ),
+            TTSStartedFrame(context_id="ctx-y"),
+            TTSAudioRawFrame(audio=_pcm_for(S1), sample_rate=_RATE, num_channels=1, context_id="ctx-y"),
+            TTSStoppedFrame(context_id="ctx-y"),
+        ])
+        await _until(lambda: bool(archiver._awaiting_bind), "waiting for its bind")  # pyright: ignore[reportPrivateUsage]
+        seen.append(archiver.streaming_voice)
+        await worker.queue_frame(
+            pipeline._BindSynthesisTurnFrame(  # pyright: ignore[reportPrivateUsage]
+                execution_id="stream:y", turn_id=7, claim_token="claim", stream_id="s-y",
+            )
+        )
+        await _until(lambda: bool(archived), "its voice archived")
+        seen.append(archiver.streaming_voice)
+
+    asyncio.run(_run([archiver, _Output(_Heard())], drive))
+    assert seen == [True, False]
+    assert archived == [7]
+
+
 def test_an_invalid_streaming_flag_is_warned_of_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """An unknown `THERAPY_REPLY_STREAMING` reads as `off` and is reported once, not at
     every milestone of every turn. Reddening value: one warning per milestone."""
@@ -1832,6 +1867,90 @@ def test_the_owner_talking_over_a_reply_as_its_stream_commits_is_heard(
     ]
     assert [m.get("text") for m in shown].count(whole) == 1
     assert next(m for m in shown if m.get("text") == whole).get("audio_pending") is not True
+    store = MemoryStore()
+    intake = store.voice_intake(turn, include_pcm=False)
+    assert intake is not None
+    assert intake.state == "completed"
+    [row] = _rows(store, "SELECT audio_path FROM turns WHERE id = ?", (turns[0]["id"],))
+    assert row["audio_path"] is None
+
+
+@pytest.mark.usefixtures("fixed_session_artifacts")
+def test_the_owner_talking_over_a_committed_reply_before_its_voice_is_bound_stops_it(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path,
+) -> None:
+    """The reply is committed and handed on while its voice is still on S2, so the bind
+    to its turn waits behind S2 at the voice; the owner starts a new recording then.
+    S2 is never voiced, the reply is settled as words with no .wav, and the turn that
+    talked over it is told it went unheard rather than handed it whole. Reddening
+    values: S2 voiced after the owner began; the whole reply archived; the next request
+    given the whole reply with no unheard note."""
+    del data_dir
+    hold: dict[str, asyncio.Event] = {"entered": asyncio.Event(), "release": asyncio.Event()}
+    real = _StreamingTestTTS.process_frame
+
+    async def process_frame(self: _StreamingTestTTS, frame: Frame, direction: FrameDirection) -> None:
+        if isinstance(frame, LLMTextFrame) and frame.text.strip() == S2.strip():
+            hold["entered"].set()
+            await hold["release"].wait()
+        await real(self, frame, direction)
+
+    monkeypatch.setattr(_StreamingTestTTS, "process_frame", process_frame)
+    turn = f"stream-{uuid.uuid4().hex}"
+    later = f"later-{turn}"
+    later_reply = "Thank you for telling me more."
+    context: list[dict[str, Any]] = []
+    voiced: list[str] = []
+
+    async def script(scene: _Scene) -> None:
+        await scenario._deliver_audio_turn(  # pyright: ignore[reportPrivateUsage]
+            scene.handler, scene.transport, turn, capture_mode="manual",
+        )
+        await scenario._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: bool(scene.voice) and _voice(scene).first_audio_at is not None,
+            "S1 voiced", 10.0,
+        )
+        scene.gate.set()
+        await scenario._until(hold["entered"].is_set, "S2 held at the voice", 10.0)  # pyright: ignore[reportPrivateUsage]
+        await scenario._until(lambda: bool(_stored_assistant(turn)), "the reply committed", 10.0)  # pyright: ignore[reportPrivateUsage]
+        await asyncio.sleep(0.3)
+        await scene.handler(
+            scene.transport,
+            {"type": "audio_turn", "phase": "begin", "seq": 0, "rate": 16_000, "turn_id": later},
+            "test-client",
+        )
+        await asyncio.sleep(0.5)
+        hold["release"].set()
+        await asyncio.sleep(0.5)
+        pcm = base64.b64encode(b"\x10\x27\xf0\xd8" * 800).decode("ascii")
+        for message in (
+            {"type": "audio_turn", "phase": "chunk", "seq": 1, "rate": 16_000, "turn_id": later, "pcm": pcm},
+            {"type": "audio_turn", "phase": "end", "seq": 2, "rate": 16_000, "turn_id": later},
+        ):
+            await scene.handler(scene.transport, message, "test-client")
+        await scenario._until(lambda: len(scene.requests) >= 2, "the next request", 10.0)  # pyright: ignore[reportPrivateUsage]
+        context.extend(scene.requests[1])
+        await scenario._until(  # pyright: ignore[reportPrivateUsage]
+            lambda: later_reply in _voice(scene).voiced, "the next reply voiced", 10.0,
+        )
+        await asyncio.sleep(0.5)
+        voiced.extend(_voice(scene).voiced)
+
+    _streaming_scene(
+        monkeypatch, "ptt", script, words=[S1 + _S2_HEAD, _S2_REST], later_words=[later_reply],
+    )
+    assert voiced == [S1, later_reply]
+    whole = (S1 + S2).strip()
+    said = [str(m.get("content")) for m in context if m.get("role") == "assistant"]
+    noted = [str(m.get("content")) for m in context if m.get("role") == "system"]
+    assert pipeline._UNHEARD_CUT_OFF_NOTE in noted  # pyright: ignore[reportPrivateUsage]
+    assert not any(S1.strip() in words for words in said), said
+    turns = _stored_assistant(turn)
+    assert turns[0]["text"] == whole
+    shown = [
+        cast(Mapping[str, object], m) for m in scenario._recorded_assistant_transcripts()  # pyright: ignore[reportPrivateUsage]
+    ]
+    assert [m.get("text") for m in shown].count(whole) == 1
     store = MemoryStore()
     intake = store.voice_intake(turn, include_pcm=False)
     assert intake is not None
